@@ -768,7 +768,8 @@ async fn a_grouped_node_is_one_statement_over_many_series() {
     let t = (now_ms() / 60_000) * 60_000;
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_one");
     let h = harness(&db, &wide_corpus(t)).await;
-    let c = format!("{db}_one");
+    // A run of its own: an earlier run's statements stay in the query log.
+    let c = format!("{db}_one_{}", now_ms());
     let e = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&h.cache),
