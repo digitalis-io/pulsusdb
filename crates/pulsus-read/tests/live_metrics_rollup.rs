@@ -63,6 +63,7 @@ static DB_Q13: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q14");
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
+static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
 
 /// The default levels and their switch points: 60 s first, the resolution
 /// from 3 h; a shorter range reads raw (owner, 2026-10-31).
@@ -6995,4 +6996,221 @@ async fn a_kept_node_is_read_again_over_its_tail() {
         failures.push("differs from routing off over the tail".to_string());
     }
     assert!(failures.is_empty(), "T38:\n{}", failures.join("\n"));
+}
+
+// ------------------------------------------------------- issue #904, part 1
+
+/// Issue #904: 4,000 series of `w904_total` with 10 labels each, over the 6
+/// hours before `end`: the series table, one registration per series per
+/// hour, and a sample every 15 s.
+fn w904_land(db: &str, end: i64) -> Vec<String> {
+    let from = end - 6 * HOUR;
+    vec![
+        format!(
+            "CREATE TABLE {db}.w904_series ENGINE = Memory AS \
+             SELECT toUInt32(number) AS s, 'w904_total' AS metric, \
+                    concat('{{\"instance\":\"i', toString(s), '\",\"job\":\"api\",\"k1\":\"a', toString(s % 3), \
+                           '\",\"k2\":\"b', toString(s % 5), '\",\"k3\":\"c', toString(s % 7), \
+                           '\",\"k4\":\"d', toString(s % 11), '\",\"k5\":\"e', toString(s % 13), \
+                           '\",\"k6\":\"f', toString(s % 17), '\",\"k7\":\"g', toString(s % 19), \
+                           '\",\"k8\":\"h', toString(s % 23), '\"}}') AS labels, \
+                    bitOr(bitShiftLeft(toUInt128(cityHash64(metric, s)), 64), toUInt128(xxHash64(metric, s))) AS fp \
+             FROM numbers(4000)"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                    toInt64({from}) + toInt64(n.number) * {HOUR} + 1000, labels, 0 \
+             FROM {db}.w904_series, numbers(7) AS n"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, \
+                    toInt64({from}) + 15000 * toInt64(n.number) + (s % 1000) * 10, \
+                    toFloat64((n.number * (1 + s % 4)) % (500 + s % 300)) \
+             FROM {db}.w904_series, numbers(1440) AS n"
+        ),
+    ]
+}
+
+/// **L1 (issue #904, part 1): a known side past the syntax tree limit
+/// answers as in process.** 4,000 listed series of 10 labels over 4 h at
+/// 60 s, routed to the 60 s level, where a members list of tuples would
+/// pass the server's 50,000-node limit. (a) three aggregates answer
+/// bit-equal to the in-process route; (b) `count by (k3)` has its literal
+/// answer; (c) each is one statement and the two-aggregate query two, all
+/// naming their members by the JSON form; (d) a split node this large
+/// takes today's route, one statement; (e) a split node under the limit is
+/// pushed as before, two statements; (f) at and just over the text cap,
+/// one statement each and no more rows read when pushed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
+    skip_unless_live!();
+    let db = DB_W904.name();
+    let end = p_end();
+    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    let comment = format!("{db}_w904_{}", now_ms());
+    let on = built.pushed_engine(Some(&comment)).await;
+    let off = built.engine(true, None).await;
+    let p = range(end - 4 * HOUR - MIN, end - MIN, MIN);
+    let t = no_tenant();
+    let json_members = "JSONExtractKeysAndValues(m.3, 'String')";
+    let mut failures = Vec::new();
+
+    // (a) answers, (b) the literal count.
+    let sum_q = "sum(rate(w904_total[5m]))";
+    let count_q = "count by (k3) (increase(w904_total[5m]))";
+    let mut sum_answers = None;
+    let mut count_answer = None;
+    for q in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
+        let (a, b, f) = pushed_against_in_process(&on, &off, q, &p).await;
+        failures.extend(f);
+        if q == sum_q {
+            sum_answers = Some((a, b));
+        } else if q == count_q {
+            count_answer = Some(a);
+        }
+    }
+    let (sum_on, sum_off) = sum_answers.expect("the sum was asked");
+    let mut want = BTreeMap::new();
+    for k in 0..7 {
+        let key = format!("{:?}", vec![("k3".to_string(), format!("c{k}"))]);
+        for at in times_of(&p) {
+            want.insert((key.clone(), at), if k < 3 { 572.0 } else { 571.0 });
+        }
+    }
+    if count_answer.expect("the count was asked").points() != want {
+        failures.push(format!(
+            "(b) {count_q}: not 572 for c0 to c2 and 571 for c3 to c6"
+        ));
+    }
+
+    // (c) one statement per aggregate, each with the JSON members.
+    failures.extend(
+        pushed_against_in_process(
+            &on,
+            &off,
+            "sum(rate(w904_total[5m])) / sum(rate(w904_total[5m]))",
+            &p,
+        )
+        .await
+        .2,
+    );
+    let sent = statements(&built.admin, &comment).await;
+    if sent.len() != 5 {
+        failures.push(format!("(c) {} statements, want 5", sent.len()));
+    }
+    if let Some((q, _)) = sent.iter().find(|(q, _)| !q.contains(json_members)) {
+        failures.push(format!(
+            "(c) a statement without the JSON members: {}",
+            q.lines().next().unwrap_or("")
+        ));
+    }
+
+    // (d) split, listed and large: today's route, one statement.
+    let c_d = format!("{db}_w904d_{}", now_ms());
+    let split = built
+        .pushed_engine(Some(&c_d))
+        .await
+        .with_pushed_series_steps_cap(500_000);
+    let d = ask(&split, &t, sum_q, &p).await;
+    if !d.declines().contains(&"declined: SplitListedMembers") {
+        failures.push(format!("(d) declines {:?}", d.declines()));
+    }
+    if vector_or_matrix(&d) != vector_or_matrix(&sum_off) {
+        failures.push("(d) differs from the in-process answer".to_string());
+    }
+    let sent = statements(&built.admin, &c_d).await;
+    if sent.len() != 1
+        || !sent[0].0.starts_with("WITH ifNull(")
+        || sent[0].0.contains("JSONExtractKeysAndValues(m.3")
+    {
+        let heads: Vec<&str> = sent
+            .iter()
+            .map(|(q, _)| q.lines().next().unwrap_or(""))
+            .collect();
+        failures.push(format!(
+            "(d) statements {heads:?}, want today's route's one"
+        ));
+    }
+
+    // (e) split, listed and small: pushed in two statements, as before.
+    let c_e = format!("{db}_w904e_{}", now_ms());
+    let small = built
+        .pushed_engine(Some(&c_e))
+        .await
+        .with_pushed_series_steps_cap(100_000);
+    failures.extend(
+        pushed_against_in_process(&small, &off, "sum(rate(w904_total{k3=\"c0\"}[5m]))", &p)
+            .await
+            .2,
+    );
+    let sent = statements(&built.admin, &c_e).await;
+    if sent.len() != 2
+        || sent
+            .iter()
+            .any(|(q, _)| !q.contains("JSONExtractKeysAndValues(m.3"))
+    {
+        failures.push(format!(
+            "(e) {} statements, want 2 with the JSON members",
+            sent.len()
+        ));
+    }
+
+    // (f) the text cap: declined at it, pushed just over it, no more rows.
+    let len = sum_on.pushed().first().map_or(0, |s| s.len()) as u64;
+    let c_at = format!("{db}_w904at_{}", now_ms());
+    let c_over = format!("{db}_w904over_{}", now_ms());
+    let at = built
+        .pushed_engine(Some(&c_at))
+        .await
+        .with_statement_cap(len);
+    let over = built
+        .pushed_engine(Some(&c_over))
+        .await
+        .with_statement_cap(len + 1);
+    let a_at = ask(&at, &t, sum_q, &p).await;
+    let a_over = ask(&over, &t, sum_q, &p).await;
+    if !a_at.pushed().is_empty() || a_at.declines().is_empty() {
+        failures.push(format!(
+            "(f) at the cap, not declined: {:?}",
+            a_at.declines()
+        ));
+    }
+    if a_over.pushed().is_empty() {
+        failures.push(format!(
+            "(f) over the cap, not pushed: {:?}",
+            a_over.declines()
+        ));
+    }
+    for (name, x) in [("at", &a_at), ("over", &a_over)] {
+        if vector_or_matrix(x) != vector_or_matrix(&sum_off) {
+            failures.push(format!(
+                "(f) {name} the cap: differs from the in-process answer"
+            ));
+        }
+    }
+    let mut rows = BTreeMap::new();
+    for c in [&c_at, &c_over] {
+        let sent = statements(&built.admin, c).await;
+        if sent.len() != 1 {
+            failures.push(format!("(f) {c}: {} statements, want 1", sent.len()));
+        }
+        let read = ints(
+            &built.admin,
+            &format!(
+                "SELECT toInt64(sum(read_rows)) AS v FROM system.query_log \
+                 WHERE type = 'QueryFinish' AND log_comment = '{c}'"
+            ),
+        )
+        .await[0];
+        rows.insert(c.clone(), read);
+    }
+    let (r_at, r_over) = (rows[&c_at], rows[&c_over]);
+    if r_over > r_at + r_at / 1000 {
+        failures.push(format!("(f) pushed read {r_over} rows, declined {r_at}"));
+    }
+
+    built.finish().await;
+    assert!(failures.is_empty(), "L1 (#904):\n{}", failures.join("\n"));
 }

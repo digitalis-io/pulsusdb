@@ -807,8 +807,9 @@ UNION ALL
 SELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg
 ORDER BY gid, gi
 -- golden[members_known two series]
-SELECT m.1 AS fingerprint, m.2 AS rank, m.3 AS kv
-FROM (SELECT arrayJoin(CAST([('101', 1, [('device', 'd0'), ('instance', 'i0')]), ('205', 2, [('__unit__', 'bytes'), ('instance', 'i\'3')])], 'Array(Tuple(UInt128, UInt64, Array(Tuple(String, String))))')) AS m)
+SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
+FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST(['{"device":"d0","instance":"i0"}', '{"__unit__":"bytes","instance":"i\'3"}'], 'Array(String)'))) AS m
+      FROM (SELECT CAST(['101', '205'], 'Array(UInt128)') AS f))
 -- golden[series_steps 720s known]
 SELECT fingerprint, toUInt32(st.4) AS gi,
   st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,

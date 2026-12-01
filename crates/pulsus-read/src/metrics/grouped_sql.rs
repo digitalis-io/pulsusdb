@@ -2209,10 +2209,53 @@ mod tests {
             "p_tx_total",
         );
         assert!(
-            known.contains("('instance', '__pulsus_series_cap__')"),
+            known.contains(r#""instance":"__pulsus_series_cap__""#),
             "{known}"
         );
         assert!(known.contains("series_n * grid_n <= 8192"), "{known}");
+    }
+
+    /// **U4 (issue #904): known members add no term per series.** The
+    /// members of 1 and of 3,000 series of 10 labels each have the same
+    /// number of `(` and `[`, so their parse tree does not grow with the
+    /// series.
+    #[test]
+    fn known_members_add_no_term_per_series() {
+        let labels = |s: u128| {
+            let mut pairs = vec![
+                ("instance".to_string(), format!("i{s}")),
+                ("job".to_string(), "api".to_string()),
+            ];
+            for (k, (p, m)) in [
+                ("a", 3),
+                ("b", 5),
+                ("c", 7),
+                ("d", 11),
+                ("e", 13),
+                ("f", 17),
+                ("g", 19),
+                ("h", 23),
+            ]
+            .iter()
+            .enumerate()
+            {
+                pairs.push((format!("k{}", k + 1), format!("{p}{}", s % m)));
+            }
+            pulsus_model::LabelSet::from_verbatim(pairs)
+        };
+        let render = |n: u128| {
+            let sets: Vec<pulsus_model::LabelSet> = (0..n).map(labels).collect();
+            let fps: Vec<FpLiteral> = (0..n)
+                .map(|s| Fingerprint::from_raw(s + 1).sql_literal())
+                .collect();
+            let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
+                fps.iter().cloned().zip(sets.iter()).collect();
+            members_known(&pairs)
+        };
+        let terms = |text: &str| (text.matches('(').count(), text.matches('[').count());
+        let (one, many) = (render(1), render(3_000));
+        assert_eq!(terms(&one), (11, 2), "{one}");
+        assert_eq!(terms(&many), terms(&one), "3,000 series against 1");
     }
 
     /// **T13 (issue #810, D10): every read of a counted statement is gated.**
@@ -2284,7 +2327,7 @@ mod tests {
             n(&sql, " AND series_n * grid_n <= 8192") + n(&sql, "WHERE series_n * grid_n <= 8192");
         let reads = n(&sql, "fingerprint IN (")
             + n(&sql, "fingerprint GLOBAL IN (")
-            + n(&sql, "arrayJoin(CAST([")
+            + n(&sql, "arrayJoin(arrayZip(")
             - n(&hist_where, "fingerprint IN (");
         assert!(reads > 0, "{sql}");
         assert_eq!(gates, reads, "every read gated:\n{sql}");
