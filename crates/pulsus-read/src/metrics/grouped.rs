@@ -5,7 +5,7 @@
 //! Two shapes, at any node of the query:
 //!
 //! - **shape B** (#549): `min`/`max`/`count`/`group` over a plain instant
-//!   selector, one run statement per fingerprint chunk;
+//!   selector, one run statement;
 //! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
 //!   `rate`/`irate`/`increase` of a plain range selector, one statement
 //!   per node — split by time over [`PUSHED_SERIES_STEPS_PER_STATEMENT`] —
@@ -152,7 +152,8 @@ impl GroupedOp {
     }
 }
 
-/// Why [`decide`] declined, and **only** what `decide` can produce.
+/// Why [`decide`] declined: what `decide` and the staging of its push can
+/// produce.
 ///
 /// [`node_verdicts`] consumes the aggregate shape, the plain-selector
 /// checks, the grid arithmetic and the flag, so none of them has a variant
@@ -168,6 +169,10 @@ pub enum DeclineReason {
     /// bound: see this module's header for a declined corpus that would
     /// have returned 3 rows against 723.
     TooFewSeriesPerGroup,
+    /// The node's one run statement would pass the query text cap; the
+    /// selector takes the sample fetch. Set by `stage_instant_push`, not
+    /// by `decide`.
+    StatementTooLarge,
 }
 
 /// The evaluation grid the statement reduces onto.
@@ -227,7 +232,7 @@ pub struct GroupedPush {
     pub selector: SelectorId,
     pub metric_name: Option<String>,
     /// In member order, `(metric_name, fingerprint)`: the order the run
-    /// statement's chunks and its NaN payload rule fold in.
+    /// statement's NaN payload rule folds in.
     pub fingerprints: Vec<Fingerprint>,
     /// Parallel to `fingerprints`: `gids[i]` is the group id of
     /// `fingerprints[i]`.
@@ -1131,8 +1136,8 @@ pub fn decide(
     let (fingerprints, gids, groups) = assign_groups(members, shape.grouping.as_ref());
 
     // The threshold. An empty resolution passes it (0 >= 0) and yields
-    // zero chunks, zero statements and an empty answer — the same answer
-    // today's route gives, by the same route through `chunk_fingerprints`.
+    // no statement and an empty answer — the same answer the sample fetch
+    // gives.
     if fingerprints.len() < 2 * groups.len() {
         return Err(DeclineReason::TooFewSeriesPerGroup);
     }
@@ -1158,7 +1163,7 @@ pub fn decide(
 /// fetch sorts its series by it, and a concrete name's series share their
 /// name, so for them it is ascending fingerprint (issue #579 part 2). The
 /// statements fold by a member's position in this list, never by its
-/// fingerprint: the run statement's chunks and NaN payload rule, and the
+/// fingerprint: the run statement's NaN payload rule, and the
 /// shape-A statement's compensated `sum` and `avg`.
 #[allow(clippy::type_complexity)]
 fn assign_groups(
@@ -1200,7 +1205,7 @@ fn assign_groups(
 /// identity, and its points in ascending grid order.
 type FoldedSeries = (Labels, Option<String>, Vec<(i64, f64)>);
 
-/// One group's answer at one grid index, folded across chunks.
+/// One group's answer at one grid index, folded across runs.
 #[derive(Debug, Clone, Copy)]
 struct Cell {
     seen: bool,
@@ -1216,22 +1221,9 @@ const EMPTY_CELL: Cell = Cell {
 
 /// Folds every statement's partial runs into the query's answer.
 ///
-/// # The flags fold is bitwise, never additive
-///
-/// `flags` bit 0 says the group had a float member. Two chunks of one
-/// float-only group each return `1`; `1 | 1 == 1` keeps bit 0 set, where
-/// `1 + 1 == 2` reads as "histogram only" and DROPS a group that must be
-/// emitted. That is not a hypothetical about a rare shape — it is every
-/// `min`/`max` group whose members span a chunk boundary.
-///
-/// # The extremum fold is the reference's replacement rule
-///
-/// Replace when the comparison says to **or the accumulator is NaN**,
-/// which is `aggregate_reduce`'s `Min | Max` arm verbatim. A NaN member
-/// never displaces a number; a NaN accumulator is displaced by anything,
-/// including a later NaN — so an all-NaN group answers the payload of its
-/// last member in fold order, and fold order is chunk order, which is
-/// member order, `(metric_name, fingerprint)`.
+/// `chunks` holds one entry per statement and the read sends one, so each
+/// cell takes at most one run; `fold_one` folds any number of entries, as
+/// the tests below do.
 ///
 /// # It is CPU-bound, so it is cancellable and belongs off the reactor
 ///
@@ -1727,7 +1719,7 @@ mod tests {
     }
 
     /// An empty resolution passes the threshold and yields an empty push:
-    /// zero fingerprints, so zero chunks and zero statements.
+    /// zero fingerprints, so no statement.
     #[test]
     fn an_empty_resolution_pushes_nothing_and_declines_nothing() {
         let s = shape_for("max by (status) (m)");

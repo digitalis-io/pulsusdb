@@ -527,20 +527,6 @@ pub struct MetricsEngine {
     fetch_probe: Option<std::sync::Arc<FetchProbe>>,
     /// TEST SEAM (issue #623): see [`StatementProbe`]. `None` in production.
     statement_probe: Option<std::sync::Arc<StatementProbe>>,
-    /// TEST SEAM (issue #549) — how many fingerprints one grouped
-    /// statement carries. Always [`sample_sql::CHUNK_THRESHOLD`] in
-    /// production; `pulsus-server` never calls
-    /// [`MetricsEngine::with_grouped_chunk_size`].
-    ///
-    /// It exists because where the chunk boundary falls is **observable
-    /// in the charge**: the budget counts per-statement partial runs, so
-    /// one answer over 501 fingerprints charges differently as two
-    /// statements than as one. `CHUNK_THRESHOLD` is a compile-time
-    /// constant, so a test cannot reach the second reading without a
-    /// seam, and a boundary property nothing can exercise is a property
-    /// nobody has checked. Read at ONE site, `build_grouped_sqls`; the
-    /// sample fetch's own chunker is untouched by it.
-    grouped_chunk_size: usize,
     /// TEST SEAM (issue #579): the largest `series x steps` one pushed
     /// shape-A statement computes —
     /// [`super::grouped::PUSHED_SERIES_STEPS_PER_STATEMENT`] in
@@ -632,7 +618,6 @@ impl MetricsEngine {
             )),
             fetch_probe: None,
             statement_probe: None,
-            grouped_chunk_size: sample_sql::CHUNK_THRESHOLD,
             pushed_series_steps_cap: super::grouped::PUSHED_SERIES_STEPS_PER_STATEMENT,
             lookback_ms: DEFAULT_LOOKBACK_MS,
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
@@ -810,14 +795,6 @@ impl MetricsEngine {
     #[doc(hidden)]
     pub fn with_statement_probe(mut self, probe: std::sync::Arc<StatementProbe>) -> Self {
         self.statement_probe = Some(probe);
-        self
-    }
-
-    /// TEST SEAM (issue #549) — see [`MetricsEngine::grouped_chunk_size`].
-    /// Never called by `pulsus-server`.
-    #[doc(hidden)]
-    pub fn with_grouped_chunk_size(mut self, chunk: usize) -> Self {
-        self.grouped_chunk_size = chunk;
         self
     }
 
@@ -1301,7 +1278,7 @@ impl MetricsEngine {
                         let members = super::grouped::members_of_groups(&groups);
                         match super::grouped::decide(shape, &members, shape.grid) {
                             Ok(push) => {
-                                self.stage_instant_push(
+                                if self.stage_instant_push(
                                     tenant,
                                     selector_id,
                                     self_pos,
@@ -1310,9 +1287,10 @@ impl MetricsEngine {
                                     explain.as_deref_mut(),
                                     &mut reads,
                                     &mut pending,
-                                );
-                                fetch_plans.push(SelectorFetchPlan::Empty);
-                                continue;
+                                ) {
+                                    fetch_plans.push(SelectorFetchPlan::Empty);
+                                    continue;
+                                }
                             }
                             Err(reason) => instant_push_declined(explain.as_deref_mut(), reason),
                         }
@@ -1627,7 +1605,7 @@ impl MetricsEngine {
                         .and_then(|members| super::grouped::decide(shape, &members, shape.grid))
                     {
                         Ok(push) => {
-                            self.stage_instant_push(
+                            if self.stage_instant_push(
                                 tenant,
                                 selector_id,
                                 self_pos,
@@ -1636,9 +1614,10 @@ impl MetricsEngine {
                                 explain.as_deref_mut(),
                                 &mut reads,
                                 &mut pending,
-                            );
-                            fetch_plans.push(SelectorFetchPlan::Empty);
-                            continue;
+                            ) {
+                                fetch_plans.push(SelectorFetchPlan::Empty);
+                                continue;
+                            }
                         }
                         Err(reason) => instant_push_declined(explain.as_deref_mut(), reason),
                     }
@@ -2166,8 +2145,9 @@ impl MetricsEngine {
     }
 
     /// Issues #549 and #579: a shape-B node whose decision confirmed it —
-    /// its run statements, its read and its explain entry, and the pending
-    /// push.
+    /// its run statement, its read and its explain entry, and the pending
+    /// push. Issue #904 part 2: `false` when the one statement would pass
+    /// the query text cap, and the selector takes the sample fetch.
     #[allow(clippy::too_many_arguments)]
     fn stage_instant_push(
         &self,
@@ -2179,50 +2159,42 @@ impl MetricsEngine {
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
-    ) {
-        let sqls = build_grouped_sqls(
+    ) -> bool {
+        let sql = grouped_statement(
             tenant,
-            &self.config,
+            &self.config.samples_table,
+            &self.config.hist_samples_table,
             &push,
             lower_excl,
             upper_incl,
-            self.grouped_chunk_size,
         );
+        if let Some(sql) = &sql
+            && !fits_text(sql, self.statement_cap)
+        {
+            instant_push_declined(explain, super::grouped::DeclineReason::StatementTooLarge);
+            return false;
+        }
         if let Some(e) = explain {
             // The same rule the sample fetch follows: a read is recorded
-            // only where a statement is sent, and it carries the FIRST
-            // chunk's fingerprint list.
-            if let Some(first_chunk) = sample_sql::chunk_fingerprints(
-                &sql_literals(&push.fingerprints),
-                self.grouped_chunk_size,
-            )
-            .first()
-            {
+            // only where a statement is sent.
+            if let Some(sql) = &sql {
                 reads.push(compile::SelectorRead {
                     selector: selector_id,
                     pred: compile::grouped_selector_pred(
                         &sample_sql::window_predicate(lower_excl, upper_incl),
-                        &sample_sql::fingerprints_predicate(first_chunk),
+                        &sample_sql::fingerprints_predicate(&sql_literals(&push.fingerprints)),
                     ),
                     shape: compile::PqlShape::GroupedRuns,
                 });
-            }
-            if let Some(first) = sqls.first() {
-                let note = (sqls.len() > 1).then(|| {
-                    format!(
-                        "(+{} more chunks like this one, {} fingerprints total)",
-                        sqls.len() - 1,
-                        push.fingerprints.len()
-                    )
-                });
-                e.push("grouped_fetch", first.clone(), note);
+                e.push("grouped_fetch", sql.clone(), None);
             }
         }
         pending.push(PendingPush::Instant {
             self_pos,
             push,
-            sqls,
+            sql,
         });
+        true
     }
 
     /// Issue #579: a shape-A node — its statements split by time, its read
@@ -3393,9 +3365,12 @@ impl MetricsEngine {
             PendingPush::Instant {
                 self_pos,
                 push,
-                sqls,
+                sql,
             } => {
-                let runs = self.fetch_grouped_runs(&push, sqls, budget).await?;
+                let runs = match sql {
+                    Some(sql) => self.fetch_grouped_runs(&push, sql, budget).await?,
+                    None => Vec::new(),
+                };
                 Ok(PushResult::Instant {
                     self_pos,
                     push,
@@ -3454,51 +3429,31 @@ impl MetricsEngine {
         }
     }
 
-    /// Issue #549: runs one grouped statement per chunk, CONCURRENTLY,
-    /// and returns each statement's partial runs as its own vector.
-    ///
-    /// **The per-chunk shape is load-bearing twice.** The charge is
-    /// per-statement partial runs, and the fold's replacement rule walks
-    /// chunks in order — which is member order, because
-    /// `build_grouped_sqls` chunks the member list — so an all-NaN group
-    /// answers the payload its last member carried.
-    ///
-    /// `join_all` returns results in INPUT order regardless of which
-    /// statement finishes first, so a slow first chunk cannot reorder the
-    /// fold.
+    /// Issue #549: runs the node's one grouped statement (issue #904
+    /// part 2) and returns its runs. Its rows are charged as they drain.
     async fn fetch_grouped_runs(
         &self,
         push: &super::grouped::GroupedPush,
-        sqls: Vec<String>,
+        sql: String,
         budget: &SampleBudget,
-    ) -> Result<Vec<Vec<super::grouped::Run>>, ReadError> {
+    ) -> Result<Vec<super::grouped::Run>, ReadError> {
         use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
-        let mut out = Vec::with_capacity(sqls.len());
-        match push.op {
-            GroupedOp::Min | GroupedOp::Max => {
-                let results: Vec<Result<Vec<GroupedRunRow>, ReadError>> = join_all(
-                    sqls.into_iter()
-                        .map(|sql| self.fetch_sample_rows::<GroupedRunRow>(sql, budget)),
-                )
-                .await;
-                for rows in results {
-                    out.push(rows?.into_iter().map(GroupedRunRow::into_run).collect());
-                }
-            }
-            GroupedOp::Count | GroupedOp::Group => {
-                let results: Vec<Result<Vec<GroupedCountRow>, ReadError>> = join_all(
-                    sqls.into_iter()
-                        .map(|sql| self.fetch_sample_rows::<GroupedCountRow>(sql, budget)),
-                )
-                .await;
-                for rows in results {
-                    out.push(rows?.into_iter().map(GroupedCountRow::into_run).collect());
-                }
-            }
-        }
-        Ok(out)
+        Ok(match push.op {
+            GroupedOp::Min | GroupedOp::Max => self
+                .fetch_sample_rows::<GroupedRunRow>(sql, budget)
+                .await?
+                .into_iter()
+                .map(GroupedRunRow::into_run)
+                .collect(),
+            GroupedOp::Count | GroupedOp::Group => self
+                .fetch_sample_rows::<GroupedCountRow>(sql, budget)
+                .await?
+                .into_iter()
+                .map(GroupedCountRow::into_run)
+                .collect(),
+        })
     }
 
     /// [`Self::fetch_rows_with`] under the standard [`metrics_read_settings`]
@@ -5007,11 +4962,11 @@ struct RangeStage {
 /// Issues #549 and #579: a pushed node whose resolution confirmed it, with
 /// the statements it renders.
 enum PendingPush {
-    /// Shape B: one run statement per fingerprint chunk.
+    /// Shape B: one run statement; none for an empty resolution.
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
-        sqls: Vec<String>,
+        sql: Option<String>,
     },
     /// Shapes A and C: one statement per time chunk, each with its first
     /// grid index, and today's fetch for each selector of the node, sent
@@ -5040,7 +4995,7 @@ enum PushResult {
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
-        runs: Vec<Vec<super::grouped::Run>>,
+        runs: Vec<super::grouped::Run>,
     },
     Range {
         self_pos: usize,
@@ -5399,7 +5354,10 @@ async fn nodes_offloaded(
                     self_pos,
                     push,
                     runs,
-                } => out.push((self_pos, super::grouped::instant_node(&push, runs, &token)?)),
+                } => out.push((
+                    self_pos,
+                    super::grouped::instant_node(&push, vec![runs], &token)?,
+                )),
                 PushResult::Range {
                     self_pos,
                     push,
@@ -5611,54 +5569,31 @@ fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRo
     (floats, hists)
 }
 
-/// Issue #904 part 2: stub; the test below pins it.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Issue #549: the node's one run statement over all its members (issue
+/// #904 part 2), or `None` when the resolution is empty and nothing is
+/// sent. `gids` is parallel to `fingerprints`, both in member order.
 fn grouped_statement(
-    _tenant: &Tenant,
-    _samples_table: &str,
-    _hist_samples_table: &str,
-    _push: &super::grouped::GroupedPush,
-    _lower_excl_ms: i64,
-    _upper_incl_ms: i64,
-) -> Option<String> {
-    None
-}
-
-/// Issue #549: one grouped statement per fingerprint chunk, over the
-/// SAME chunker the sample fetch uses — so a chunk boundary falls in the
-/// same place on both routes.
-///
-/// The fingerprint list is in member order (`decide` sorted it), and
-/// `gids` is parallel to it, so each chunk's gid slice is the same
-/// window of the gid vector. For a concrete name member order is
-/// ascending fingerprint, so a chunk boundary falls where the sample
-/// fetch's does; over several names it is `(metric_name, fingerprint)`.
-fn build_grouped_sqls(
     tenant: &Tenant,
-    config: &MetricsConfig,
+    samples_table: &str,
+    hist_samples_table: &str,
     push: &super::grouped::GroupedPush,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
-    chunk_size: usize,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    for chunk in sample_sql::chunk_fingerprints(&sql_literals(&push.fingerprints), chunk_size) {
-        let gids = &push.gids[start..start + chunk.len()];
-        out.push(super::grouped_sql::grouped_fetch(
-            tenant,
-            &config.samples_table,
-            &config.hist_samples_table,
-            chunk,
-            gids,
-            push.grid,
-            lower_excl_ms,
-            upper_incl_ms,
-            push.op,
-        ));
-        start += chunk.len();
+) -> Option<String> {
+    if push.fingerprints.is_empty() {
+        return None;
     }
-    out
+    Some(super::grouped_sql::grouped_fetch(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        &sql_literals(&push.fingerprints),
+        &push.gids,
+        push.grid,
+        lower_excl_ms,
+        upper_incl_ms,
+        push.op,
+    ))
 }
 
 /// Fetches every already-built SQL string concurrently via `join_all`,
