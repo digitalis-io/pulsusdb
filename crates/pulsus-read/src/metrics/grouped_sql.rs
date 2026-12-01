@@ -725,30 +725,28 @@ pub struct Counts<'a> {
 
 /// Issue #18 part 2c: `MEMBERS_KNOWN` — a side's members from the label
 /// cache's pairs, in the order given (ascending fingerprint), ranked from 1.
+/// Issue #904: one ID array and one JSON label string per series.
 pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
-    let members = pairs
+    let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
+    let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
+    let labels = pairs
         .iter()
-        .enumerate()
-        .map(|(i, (fp, labels))| {
-            let mut kv: Vec<(&str, &str)> =
-                labels.iter().filter(|(k, _)| *k != "__name__").collect();
-            kv.sort_unstable();
-            let kv = kv
+        .map(|(_, labels)| {
+            let body = labels
                 .iter()
-                .map(|(k, v)| format!("({}, {})", ch_string(k), ch_string(v)))
+                .filter(|(k, _)| *k != "__name__")
+                .map(|(k, v)| format!("{}:{}", json(k), json(v)))
                 .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "({}, {}, [{kv}])",
-                sample_sql::render_fingerprint_list(std::slice::from_ref(fp)),
-                i + 1
-            )
+                .join(",");
+            ch_string(&format!("{{{body}}}"))
         })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT m.1 AS fingerprint, m.2 AS rank, m.3 AS kv
-FROM (SELECT arrayJoin(CAST([{members}], 'Array(Tuple(UInt128, UInt64, Array(Tuple(String, String))))')) AS m)"
+        "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
+FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(String)'))) AS m
+      FROM (SELECT {} AS f))",
+        sample_sql::render_fingerprint_array(&fps)
     )
 }
 

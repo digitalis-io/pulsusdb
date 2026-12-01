@@ -1490,6 +1490,15 @@ impl MetricsEngine {
                             // Issue #18 part 2c: a side the label cache
                             // answered names the cache's own series and
                             // members, as the in-process route reads them.
+                            let known_nodes: usize = match &series {
+                                RollupSeries::Known(pairs) => pairs
+                                    .iter()
+                                    .map(|(_, l)| {
+                                        5 + l.iter().filter(|(k, _)| *k != "__name__").count()
+                                    })
+                                    .sum(),
+                                RollupSeries::Resolve(_) => 0,
+                            };
                             let known = match &series {
                                 RollupSeries::Known(pairs) => {
                                     let mut sorted: Vec<(Fingerprint, &LabelSet)> =
@@ -1538,6 +1547,7 @@ impl MetricsEngine {
                                 selector: selector_id,
                                 ids_sql,
                                 known,
+                                known_nodes,
                                 series: count,
                                 window: (lower_excl, upper_incl),
                                 fallback,
@@ -1710,6 +1720,7 @@ impl MetricsEngine {
                         selector: selector_id,
                         ids_sql,
                         known: None,
+                        known_nodes: 0,
                         series,
                         window: (lower_excl, upper_incl),
                         fallback,
@@ -2810,6 +2821,19 @@ impl MetricsEngine {
                 );
             }
         };
+        let decline_split = |explain: Option<&mut PlanExplain>| {
+            if let Some(e) = explain {
+                e.push(
+                    "pushed_aggregate",
+                    "declined: SplitListedMembers".to_string(),
+                    Some(
+                        "issue #904: a split node whose listed members origin/main could not \
+                         parse takes today's route"
+                            .to_string(),
+                    ),
+                );
+            }
+        };
         // Addendum r6: the node's statements count its `Level` sides'
         // series as they name them, and the other routed selectors the
         // label cache lists, those dropped from a statement that would pass
@@ -2861,8 +2885,14 @@ impl MetricsEngine {
                 })
                 .collect()
         };
+        let listed_large =
+            sides.iter().map(|s| s.known_nodes).sum::<usize>() > super::grouped::SPLIT_LISTED_NODES;
         let mut fetched = None;
         let sqls: Vec<(u32, String)> = if sides.iter().any(|s| s.series.is_none()) {
+            if listed_large {
+                decline_split(explain);
+                return Ok(Some(sides));
+            }
             let series_n = sides
                 .iter()
                 .map(|s| match s.series {
@@ -2926,6 +2956,10 @@ impl MetricsEngine {
             } else {
                 chunked(series)
             };
+            if listed_large && sqls.len() > 1 {
+                decline_split(explain);
+                return Ok(Some(sides));
+            }
             if sqls.iter().any(|(_, sql)| too_large(sql)) {
                 decline(explain);
                 return Ok(Some(sides));
@@ -4854,6 +4888,8 @@ struct PushSide {
     /// fingerprints as a literal list and its members, in ascending
     /// fingerprint order.
     known: Option<(String, String)>,
+    /// Issue #904: Σ(5 + labels) over the listed members; 0 when not listed.
+    known_nodes: usize,
     /// The series count, when the resolution carried a list.
     series: Option<usize>,
     /// The selector's fetch window `(lo, hi]`.
