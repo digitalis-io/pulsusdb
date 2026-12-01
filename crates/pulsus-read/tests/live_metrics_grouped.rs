@@ -14,7 +14,7 @@
 //!             +------------------+------------------+
 //!             |                                     |
 //!   grouped_push: true                    grouped_push: false
-//!   one statement per chunk               two statements per chunk
+//!   one statement                         two statements per chunk
 //!   the answer arrives REDUCED            every sample arrives
 //!   metrics::grouped::fold                pulsus_promql::evaluate
 //!             |                                     |
@@ -40,14 +40,8 @@
 //! | `the_nan_cases_answer_the_members_own_payloads` | 3 |
 //! | `pushed_rows_never_exceed_twice_the_raw_rows` | 7 |
 //! | `the_charge_is_*` | 10 |
-//!
-//! # Criterion 6's break
-//!
-//! The corpus carries a group whose members span the 500-fingerprint chunk
-//! boundary, exercised under `max` with the push on. Folding `flags`
-//! additively instead of bitwise turns `1 | 1 = 1` into `1 + 1 = 2`, which
-//! reads as "histogram only" and drops the group — and a missing series is
-//! what the differential compares.
+//! | `a_grouped_node_is_one_statement_over_many_series` | issue #904 part 2 |
+//! | `a_grouped_statement_past_the_text_cap_takes_the_sample_fetch` | issue #904 part 2 |
 //!
 //! Gated behind `PULSUS_TEST_CLICKHOUSE=1`. To run it:
 //!
@@ -500,6 +494,30 @@ impl Harness {
         stream.next().await.expect("a row").expect("decode").n
     }
 
+    /// `count`, read after `SYSTEM FLUSH LOGS` until the figure is unchanged
+    /// across two consecutive reads: a flush is not a barrier for query-log
+    /// entries still in flight.
+    async fn settled_count(&self, sql: &str) -> u64 {
+        let mut previous = None;
+        for _ in 0..30u32 {
+            self.admin
+                .execute(
+                    "SYSTEM FLUSH LOGS",
+                    &QuerySettings::new(),
+                    Idempotency::Idempotent,
+                )
+                .await
+                .expect("flush logs");
+            let n = self.count(sql).await;
+            if previous == Some(n) {
+                return n;
+            }
+            previous = Some(n);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        panic!("the query log never settled for {sql}");
+    }
+
     /// Does `sql` drain fully under a `max_rows_to_read` of `rows`, which
     /// throws when breached (issue #624, part 3d)? The pinned block size is
     /// the engine's own (`metrics::exec::metrics_read_settings`).
@@ -625,8 +643,7 @@ impl Harness {
 
 // ------------------------------------------------------ the wide corpus
 
-/// The differential corpus: 606 series over one metric, so every group
-/// spans the 500-fingerprint chunk boundary.
+/// The differential corpus: 606 series over one metric.
 ///
 /// ```text
 ///   fp            labels                            samples
@@ -641,9 +658,8 @@ impl Harness {
 ///   605..=606     status = "mixed"                   floats AND histograms
 /// ```
 ///
-/// `allnan` is the group that spans the boundary as an extremum group; it
-/// and every other group also span it, which is what makes the flags fold
-/// observable at all.
+/// `allnan` is the all-NaN extremum group; `hist` and `mixed` are the
+/// groups the flags column separates.
 const WIDE_METRIC: &str = "grouped_wide";
 const WIDE_POINTS: i64 = 10;
 
@@ -740,19 +756,84 @@ async fn the_twelve_query_and_grouping_combinations_agree_bit_for_bit() {
         h.agree(&q, &instant).await;
     }
     eprintln!("[549] twelve combinations, {total_points} matrix points compared");
+    h.finish().await;
+}
 
-    // The group that spans the chunk boundary, named rather than left
-    // implicit: its members sit either side of 500 and it is a float-only
-    // group under `max`, which is what makes the flags fold observable.
-    let spanning: Vec<u64> = (495..=505).collect();
+/// Issue #904 part 2: a pushed `min`/`max`/`count`/`group` node is ONE
+/// statement over all 606 series, where it was one per 500, and answers
+/// what the in-process route answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_node_is_one_statement_over_many_series() {
+    skip_unless_live!();
+    let t = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_one");
+    let h = harness(&db, &wide_corpus(t)).await;
+    let c = format!("{db}_one");
+    let e = MetricsEngine::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        Arc::clone(&h.cache),
+        engine_config(&db, true),
+    )
+    .with_query_log_comment(&c);
+    let mut asked = 0u64;
+    for q in twelve_queries() {
+        for p in [h.range(), h.instant()] {
+            let expr = parse(&q).expect("parse");
+            let (got, _) = e
+                .query(&no_tenant(), &expr, &p)
+                .await
+                .unwrap_or_else(|err| panic!("{q}: {err:?}"));
+            let want = h.agree(&q, &p).await;
+            assert_eq!(answer_of(got), want, "{q}: the answer");
+            asked += 1;
+        }
+    }
+    assert_eq!(asked, 24);
+    let sent = h
+        .settled_count(&format!(
+            "SELECT toUInt64(count()) AS n FROM system.query_log \
+             WHERE type = 'QueryFinish' AND log_comment = '{c}'"
+        ))
+        .await;
+    assert_eq!(sent, 24, "one statement per query, 24 queries");
+    h.finish().await;
+}
+
+/// Issue #904 part 2: a node whose one statement would pass the query text
+/// cap is declined, and the selector takes the sample fetch, answering the
+/// same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_statement_past_the_text_cap_takes_the_sample_fetch() {
+    skip_unless_live!();
+    let t = (now_ms() / 60_000) * 60_000;
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_cap");
+    let h = harness(&db, &wide_corpus(t)).await;
+    let e = MetricsEngine::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        Arc::clone(&h.cache),
+        engine_config(&db, true),
+    )
+    .with_statement_cap(1);
+    let q = format!("max by (status) ({WIDE_METRIC})");
+    let expr = parse(&q).expect("parse");
+    let (got, _, explain) = e
+        .query_explained(&no_tenant(), &expr, &h.range())
+        .await
+        .unwrap_or_else(|err| panic!("{q}: {err:?}"));
     assert!(
-        spanning.iter().any(|fp| *fp <= 500) && spanning.iter().any(|fp| *fp > 500),
-        "the all-NaN group must span the chunk boundary"
+        explain
+            .stages
+            .iter()
+            .any(|s| s.name == "grouped_push" && s.sql == "declined: StatementTooLarge"),
+        "{q}: no StatementTooLarge decline: {:?}",
+        explain
+            .stages
+            .iter()
+            .map(|s| (&s.name, &s.sql))
+            .collect::<Vec<_>>()
     );
-    assert!(
-        606 > sample_sql::CHUNK_THRESHOLD as u64,
-        "the corpus must span more than one chunk"
-    );
+    let want = h.agree(&q, &h.range()).await;
+    assert_eq!(answer_of(got), want, "{q}: the declined node's answer");
     h.finish().await;
 }
 
@@ -1389,10 +1470,6 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
 struct ChargeCase {
     query: String,
     params: MetricQueryParams,
-    /// How many fingerprints one statement carries. Production is always
-    /// `sample_sql::CHUNK_THRESHOLD`; corpora E and F are one answer at
-    /// two settings of it.
-    chunk: usize,
 }
 
 /// Runs the case at `cap` and reports whether it was served.
@@ -1408,8 +1485,7 @@ async fn served_at(h: &Harness, db: &str, case: &ChargeCase, cap: u64) -> bool {
             max_samples: cap,
             ..engine_config(db, true)
         },
-    )
-    .with_grouped_chunk_size(case.chunk);
+    );
     let expr = parse(&case.query).expect("parse");
     match engine.query(&no_tenant(), &expr, &case.params).await {
         Ok(_) => true,
@@ -1512,7 +1588,6 @@ async fn the_charge_is_the_runs_this_query_materialised() {
     let a = ChargeCase {
         query: "max by (status) (charge_a)".to_string(),
         params,
-        chunk: sample_sql::CHUNK_THRESHOLD,
     };
     let charge_a = measured_charge(&h, &db, &a).await;
     eprintln!("[549] corpus A, max   -> charge {charge_a}");
@@ -1521,7 +1596,6 @@ async fn the_charge_is_the_runs_this_query_materialised() {
     let b = ChargeCase {
         query: "count by (status) (charge_b)".to_string(),
         params,
-        chunk: sample_sql::CHUNK_THRESHOLD,
     };
     let charge_b = measured_charge(&h, &db, &b).await;
     eprintln!("[549] corpus B, count -> charge {charge_b}");
@@ -1566,7 +1640,6 @@ async fn the_charge_of_a_corpus_whose_first_sample_is_stale() {
     let case = ChargeCase {
         query: "max by (status) (charge_c)".to_string(),
         params: corpus_a_params(t),
-        chunk: sample_sql::CHUNK_THRESHOLD,
     };
     let charge = measured_charge(&h, &db, &case).await;
     eprintln!("[549] corpus C, max   -> charge {charge}");
@@ -1581,21 +1654,16 @@ async fn the_charge_of_a_corpus_whose_first_sample_is_stale() {
     h.finish().await;
 }
 
-/// Criterion 10, corpora D, E and F: **where the chunk boundary falls is
-/// part of the charge**, because the charged rows are per-statement
-/// partial runs.
+/// Criterion 10, corpora D and E: the charge is the runs of the node's ONE
+/// statement (issue #904 part 2), however many series it reads.
 ///
 /// ```text
 ///   D  501 fingerprints in one group; 1..500 carry NO samples, 501
-///      carries corpus A's 241 samples.   chunk 500 -> two statements,
-///      the first returning no rows
-///   E  corpus A's values on 501 fingerprints, chunk 500 -> two statements
-///   F  the SAME 501 fingerprints,          chunk 501 -> one statement
+///      carries corpus A's 241 samples
+///   E  corpus A's values on 501 fingerprints
 /// ```
-///
-/// E and F are one answer arriving two ways, and their charges differ.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_charge_depends_on_where_the_chunk_boundary_falls() {
+async fn the_charge_is_one_statements_runs_whatever_the_series_count() {
     skip_unless_live!();
     let t = (now_ms() / 60_000) * 60_000;
     let start = t - 3_600_000;
@@ -1617,7 +1685,7 @@ async fn the_charge_depends_on_where_the_chunk_boundary_falls() {
             .collect(),
         hist_samples: Vec::new(),
     });
-    // E and F share one corpus of 501 fingerprints, all carrying samples.
+    // E: 501 fingerprints, all carrying samples.
     fx.extend((1..=501u64).map(|fp| {
         Series {
             fp: 1000 + fp,
@@ -1637,47 +1705,26 @@ async fn the_charge_depends_on_where_the_chunk_boundary_falls() {
     let d = ChargeCase {
         query: "max by (status) (charge_d)".to_string(),
         params,
-        chunk: 500,
     };
     let charge_d = measured_charge(&h, &db, &d).await;
-    eprintln!("[549] corpus D, max, chunk 500 -> charge {charge_d}");
+    eprintln!("[549] corpus D, max -> charge {charge_d}");
     assert_pair(&h, &db, &d, charge_d, "corpus D / max").await;
 
     let e = ChargeCase {
         query: "max by (status) (charge_ef)".to_string(),
         params,
-        chunk: 500,
     };
     let charge_e = measured_charge(&h, &db, &e).await;
-    eprintln!("[549] corpus E, max, chunk 500 -> charge {charge_e}");
+    eprintln!("[549] corpus E, max -> charge {charge_e}");
     assert_pair(&h, &db, &e, charge_e, "corpus E / max").await;
 
-    let f = ChargeCase {
-        query: "max by (status) (charge_ef)".to_string(),
-        params,
-        chunk: 501,
-    };
-    let charge_f = measured_charge(&h, &db, &f).await;
-    eprintln!("[549] corpus F, max, chunk 501 -> charge {charge_f}");
-    assert_pair(&h, &db, &f, charge_f, "corpus F / max").await;
-
-    // Recorded on the first run of this code.
     assert_eq!(
         charge_d, 241,
-        "corpus D: an empty first chunk charges nothing"
+        "corpus D: the 500 series without samples charge nothing"
     );
     assert_eq!(
-        charge_e, 1_205,
-        "corpus E: 964 runs from the first chunk's 500 fingerprints plus 241 from the second's one"
-    );
-    assert_eq!(
-        charge_f, 964,
-        "corpus F: one statement over the same 501 fingerprints"
-    );
-    assert!(
-        charge_e > charge_f,
-        "one answer, two chunkings: two statements' partial runs ({charge_e}) must charge \
-         more than one statement's ({charge_f})"
+        charge_e, 964,
+        "corpus E: the runs of one statement over the 501 fingerprints"
     );
     h.finish().await;
 }
@@ -1749,19 +1796,19 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     skip_unless_live!();
     let t = (now_ms() / 60_000) * 60_000;
     let start = t - 3_600_000;
-    // The query sends TWO statements of four hundred fingerprints each.
-    // They are the same width and very different weight:
+    // The query sends TWO statements, one per node, of four hundred
+    // fingerprints each. They are the same width and very different weight:
     //
-    //   chunk 1   fingerprints   1..=400   ten samples each     4,000 rows
-    //   chunk 2   fingerprints 401..=800   241 samples each    96,400 rows
+    //   light   fingerprints   1..=400   ten samples each     4,000 rows
+    //   heavy   fingerprints 401..=800   241 samples each    96,400 rows
     //
-    // Chunk 1's ten samples are shared across its four hundred series and
+    // The light node's ten samples are shared across its four hundred series and
     // strictly increasing, so its group's maximum moves at ten
     // consecutive grid points and the statement returns exactly ten runs.
     let mut fx: Vec<Series> = (1..=400u64)
         .map(|fp| Series {
             fp,
-            metric: "charge_prec".to_string(),
+            metric: "charge_prec_light".to_string(),
             labels: lbl(&[("status", "200")]),
             samples: (0..10i64)
                 .map(|k| (start + k * 15_000, (k as f64).to_bits()))
@@ -1772,7 +1819,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     fx.extend((401..=800u64).map(|fp| {
         Series {
             fp,
-            metric: "charge_prec".to_string(),
+            metric: "charge_prec_heavy".to_string(),
             labels: lbl(&[("status", "200")]),
             samples: (0..=240i64)
                 .map(|k| (start + k * 15_000, (fp as f64 + k as f64 * 0.5).to_bits()))
@@ -1783,12 +1830,12 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     let db = pulsus_testkit::test_db("pulsus_read_it_grouped_precedence");
     let h = harness(&db, &fx).await;
     let params = corpus_a_params(t);
-    let query = "max by (status) (charge_prec)";
+    let query = "max by (status) (charge_prec_light) + max by (status) (charge_prec_heavy)";
     let expr = parse(query).expect("parse");
 
-    // The first statement's own run count, measured directly: with a
-    // chunk of 4 the query still sends the heavy second statement, so it
-    // cannot be read off a served/refused boundary.
+    // The first statement's own run count, measured directly: the query
+    // still sends the heavy second statement, so it cannot be read off a
+    // served/refused boundary.
     let first_chunk: Vec<FpLiteral> = (1..=400u128)
         .map(|v| Fingerprint::from_raw(v).sql_literal())
         .collect();
@@ -1824,7 +1871,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     // described.
     //
     // ```text
-    //   rows read   chunk 1 (8,192 read)   chunk 2 (100,400 read)
+    //   rows read   light (8,192 read)     heavy (100,400 read)
     //     5,000     refused                refused
     //    50,000     ran                    refused      <- the test runs here
     //   200,000     ran                    ran
@@ -1905,8 +1952,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
                     max_samples: cap,
                     ..engine_config(&db, true)
                 },
-            )
-            .with_grouped_chunk_size(400);
+            );
             engine
                 .query(&no_tenant(), &expr, &params)
                 .await

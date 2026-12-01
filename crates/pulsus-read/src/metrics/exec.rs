@@ -5611,6 +5611,19 @@ fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRo
     (floats, hists)
 }
 
+/// Issue #904 part 2: stub; the test below pins it.
+#[cfg_attr(not(test), allow(dead_code))]
+fn grouped_statement(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_samples_table: &str,
+    _push: &super::grouped::GroupedPush,
+    _lower_excl_ms: i64,
+    _upper_incl_ms: i64,
+) -> Option<String> {
+    None
+}
+
 /// Issue #549: one grouped statement per fingerprint chunk, over the
 /// SAME chunker the sample fetch uses — so a chunk boundary falls in the
 /// same place on both routes.
@@ -6433,6 +6446,67 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Issue #904 part 2, U1: a shape-B node is ONE run statement over all
+    /// its members, however many there are; an empty resolution is none.
+    #[test]
+    fn a_grouped_read_is_one_statement() {
+        use super::super::grouped::{Grid, GroupedOp, GroupedPush};
+        let fingerprints: Vec<Fingerprint> = (1..=1001u128).map(Fingerprint::from_raw).collect();
+        let mut push = GroupedPush {
+            op: GroupedOp::Max,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            gids: (0..fingerprints.len() as u32).map(|i| i % 3).collect(),
+            fingerprints,
+            groups: (0..3)
+                .map(|i| {
+                    (
+                        pulsus_promql::Labels::new([("g".to_string(), i.to_string())]),
+                        None::<String>,
+                    )
+                })
+                .collect(),
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 60_000,
+                points: 10,
+                lookback_ms: 300_000,
+            },
+            expr_pos: 0,
+            instant: false,
+        };
+        let sql = grouped_statement(
+            &no_tenant(),
+            "metric_samples",
+            "metric_hist_samples",
+            &push,
+            -300_000,
+            540_000,
+        )
+        .expect("1,001 members send a statement");
+        assert_eq!(sql.matches(" AS fps").count(), 1, "one fingerprint array");
+        assert!(
+            sql.contains(&sample_sql::render_fingerprint_array(&sql_literals(
+                &push.fingerprints
+            ))),
+            "the statement carries every member"
+        );
+        push.fingerprints.clear();
+        push.gids.clear();
+        assert_eq!(
+            grouped_statement(
+                &no_tenant(),
+                "metric_samples",
+                "metric_hist_samples",
+                &push,
+                -300_000,
+                540_000,
+            ),
+            None,
+            "an empty resolution sends nothing"
+        );
     }
 
     /// Issue #635 part 3, U1: a selector with no metric name and no
