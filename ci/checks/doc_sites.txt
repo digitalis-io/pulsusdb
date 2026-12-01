@@ -177,7 +177,12 @@ leave docs/traceql-schema-migration.md:2289-2289
 rewrite docs/architecture.md:337-340 refs=#603,#498,#16,#25,#586,#584,#587,#478,#555,#461,#623,#18
 rewrite docs/architecture.md:342-342
 rewrite docs/architecture.md:196-196
-leave docs/configuration.md:126-126
+# Issue #904 part 2 makes this row a rewrite: the sample budget's sentence on
+# the grouped read said a run row is counted before a cross-chunk fold, and the
+# read now sends one statement per node. #579 is carried: the grouped push's
+# row already cited it, and its "one statement per fingerprint chunk" became
+# "one statement", so the rule reads the line as added.
+rewrite docs/configuration.md:126-126 refs=#579
 # The two `crates/pulsus-schema/src/catalog.rs` rows are gone with the file.
 # A row needs its path in BOTH the merge base and the tree (`doc_sites.sh`,
 # the two checks either side of its `git show "$BASE:$file"`), so a site
