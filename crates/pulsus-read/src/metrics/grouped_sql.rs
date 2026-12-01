@@ -725,30 +725,28 @@ pub struct Counts<'a> {
 
 /// Issue #18 part 2c: `MEMBERS_KNOWN` — a side's members from the label
 /// cache's pairs, in the order given (ascending fingerprint), ranked from 1.
+/// Issue #904: one ID array and one JSON label string per series.
 pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
-    let members = pairs
+    let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
+    let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
+    let labels = pairs
         .iter()
-        .enumerate()
-        .map(|(i, (fp, labels))| {
-            let mut kv: Vec<(&str, &str)> =
-                labels.iter().filter(|(k, _)| *k != "__name__").collect();
-            kv.sort_unstable();
-            let kv = kv
+        .map(|(_, labels)| {
+            let body = labels
                 .iter()
-                .map(|(k, v)| format!("({}, {})", ch_string(k), ch_string(v)))
+                .filter(|(k, _)| *k != "__name__")
+                .map(|(k, v)| format!("{}:{}", json(k), json(v)))
                 .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "({}, {}, [{kv}])",
-                sample_sql::render_fingerprint_list(std::slice::from_ref(fp)),
-                i + 1
-            )
+                .join(",");
+            ch_string(&format!("{{{body}}}"))
         })
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT m.1 AS fingerprint, m.2 AS rank, m.3 AS kv
-FROM (SELECT arrayJoin(CAST([{members}], 'Array(Tuple(UInt128, UInt64, Array(Tuple(String, String))))')) AS m)"
+        "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
+FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(String)'))) AS m
+      FROM (SELECT {} AS f))",
+        sample_sql::render_fingerprint_array(&fps)
     )
 }
 
@@ -2209,10 +2207,53 @@ mod tests {
             "p_tx_total",
         );
         assert!(
-            known.contains("('instance', '__pulsus_series_cap__')"),
+            known.contains(r#""instance":"__pulsus_series_cap__""#),
             "{known}"
         );
         assert!(known.contains("series_n * grid_n <= 8192"), "{known}");
+    }
+
+    /// **U4 (issue #904): known members add no term per series.** The
+    /// members of 1 and of 3,000 series of 10 labels each have the same
+    /// number of `(` and `[`, so their parse tree does not grow with the
+    /// series.
+    #[test]
+    fn known_members_add_no_term_per_series() {
+        let labels = |s: u128| {
+            let mut pairs = vec![
+                ("instance".to_string(), format!("i{s}")),
+                ("job".to_string(), "api".to_string()),
+            ];
+            for (k, (p, m)) in [
+                ("a", 3),
+                ("b", 5),
+                ("c", 7),
+                ("d", 11),
+                ("e", 13),
+                ("f", 17),
+                ("g", 19),
+                ("h", 23),
+            ]
+            .iter()
+            .enumerate()
+            {
+                pairs.push((format!("k{}", k + 1), format!("{p}{}", s % m)));
+            }
+            pulsus_model::LabelSet::from_verbatim(pairs)
+        };
+        let render = |n: u128| {
+            let sets: Vec<pulsus_model::LabelSet> = (0..n).map(labels).collect();
+            let fps: Vec<FpLiteral> = (0..n)
+                .map(|s| Fingerprint::from_raw(s + 1).sql_literal())
+                .collect();
+            let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
+                fps.iter().cloned().zip(sets.iter()).collect();
+            members_known(&pairs)
+        };
+        let terms = |text: &str| (text.matches('(').count(), text.matches('[').count());
+        let (one, many) = (render(1), render(3_000));
+        assert_eq!(terms(&one), (11, 2), "{one}");
+        assert_eq!(terms(&many), terms(&one), "3,000 series against 1");
     }
 
     /// **T13 (issue #810, D10): every read of a counted statement is gated.**
@@ -2284,7 +2325,7 @@ mod tests {
             n(&sql, " AND series_n * grid_n <= 8192") + n(&sql, "WHERE series_n * grid_n <= 8192");
         let reads = n(&sql, "fingerprint IN (")
             + n(&sql, "fingerprint GLOBAL IN (")
-            + n(&sql, "arrayJoin(CAST([")
+            + n(&sql, "arrayJoin(arrayZip(")
             - n(&hist_where, "fingerprint IN (");
         assert!(reads > 0, "{sql}");
         assert_eq!(gates, reads, "every read gated:\n{sql}");

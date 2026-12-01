@@ -245,6 +245,9 @@ pub struct GroupedPush {
 /// measured.
 pub const PUSHED_SERIES_STEPS_PER_STATEMENT: usize = 1_048_576;
 
+/// Issue #904: the server's `max_ast_elements` default; a split node listing more was never pushed.
+pub const SPLIT_LISTED_NODES: usize = 50_000;
+
 /// Issue #579: the aggregations shape A answers in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeAggOp {
