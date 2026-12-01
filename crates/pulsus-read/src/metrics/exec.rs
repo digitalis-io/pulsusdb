@@ -2827,8 +2827,8 @@ impl MetricsEngine {
                     "pushed_aggregate",
                     "declined: SplitListedMembers".to_string(),
                     Some(
-                        "issue #904: a split node whose listed members origin/main could not \
-                         parse takes today's route"
+                        "issue #904: the node lists too many members to push it split into \
+                         several statements; the node takes today's route"
                             .to_string(),
                     ),
                 );
