@@ -7062,9 +7062,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let count_q = "count by (k3) (increase(w904_total[5m]))";
     let mut sum_answers = None;
     let mut count_answer = None;
+    // The pushed statements' whole text: the query log keeps only the
+    // first 100,000 characters, before the members.
+    let mut full: Vec<String> = Vec::new();
     for q in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
         let (a, b, f) = pushed_against_in_process(&on, &off, q, &p).await;
         failures.extend(f);
+        full.extend(a.pushed().iter().map(|s| s.to_string()));
         if q == sum_q {
             sum_answers = Some((a, b));
         } else if q == count_q {
@@ -7086,21 +7090,24 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
 
     // (c) one statement per aggregate, each with the JSON members.
-    failures.extend(
-        pushed_against_in_process(
-            &on,
-            &off,
-            "sum(rate(w904_total[5m])) / sum(rate(w904_total[5m]))",
-            &p,
-        )
-        .await
-        .2,
-    );
+    let (ratio, _, f) = pushed_against_in_process(
+        &on,
+        &off,
+        "sum(rate(w904_total[5m])) / sum(rate(w904_total[5m]))",
+        &p,
+    )
+    .await;
+    failures.extend(f);
+    full.extend(ratio.pushed().iter().map(|s| s.to_string()));
     let sent = statements(&built.admin, &comment).await;
-    if sent.len() != 5 {
-        failures.push(format!("(c) {} statements, want 5", sent.len()));
+    if sent.len() != 5 || full.len() != 5 {
+        failures.push(format!(
+            "(c) {} statements, {} pushed, want 5",
+            sent.len(),
+            full.len()
+        ));
     }
-    if let Some((q, _)) = sent.iter().find(|(q, _)| !q.contains(json_members)) {
+    if let Some(q) = full.iter().find(|q| !q.contains(json_members)) {
         failures.push(format!(
             "(c) a statement without the JSON members: {}",
             q.lines().next().unwrap_or("")
@@ -7124,6 +7131,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     if sent.len() != 1
         || !sent[0].0.starts_with("WITH ifNull(")
         || sent[0].0.contains("JSONExtractKeysAndValues(m.3")
+        || !d.pushed().is_empty()
     {
         let heads: Vec<&str> = sent
             .iter()
