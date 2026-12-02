@@ -2550,6 +2550,41 @@ mod tests {
         assert_eq!(out.samples[0].value.to_bits(), STALE_NAN_BITS);
     }
 
+    /// A flagged point with no value field: what the collector's scrape
+    /// receiver sends when a series disappears. It is the stale marker, not
+    /// a refused point.
+    fn value_less_stale_dp() -> NumberDataPoint {
+        NumberDataPoint {
+            attributes: vec![],
+            start_time_unix_nano: 0,
+            time_unix_nano: 1_700_000_000_000_000_000,
+            exemplars: vec![],
+            flags: DataPointFlags::NoRecordedValueMask as u32,
+            value: None,
+        }
+    }
+
+    #[test]
+    fn a_value_less_gauge_point_flagged_no_recorded_value_is_a_stale_marker() {
+        let req = one_metric_request(None, gauge_metric("up", value_less_stale_dp()));
+        let out = parse(&req, 0).expect("within the expansion budget");
+        assert_eq!(out.rejected, 0);
+        assert_eq!(out.rejected_message, None);
+        assert_eq!(out.samples.len(), 1);
+        assert_eq!(out.samples[0].value.to_bits(), STALE_NAN_BITS);
+        assert_eq!(out.series.len(), 1);
+    }
+
+    #[test]
+    fn a_value_less_sum_point_flagged_no_recorded_value_is_a_stale_marker() {
+        let req = one_metric_request(None, sum_metric("requests_total", value_less_stale_dp()));
+        let out = parse(&req, 0).expect("within the expansion budget");
+        assert_eq!(out.rejected, 0);
+        assert_eq!(out.samples.len(), 1);
+        assert_eq!(&*out.samples[0].metric_name, "requests_total");
+        assert_eq!(out.samples[0].value.to_bits(), STALE_NAN_BITS);
+    }
+
     // -- label normalization / fingerprint identity --------------------
 
     /// Issue #461 replaced the logs convention on this path. A resource
@@ -4240,6 +4275,115 @@ mod tests {
         assert_eq!(h.count, 0, "stale marker carries no observations");
         assert_eq!(h.sum.to_bits(), STALE_NAN_BITS);
         assert!(h.positive_spans.is_empty());
+    }
+
+    /// Every other point kind in the shape the collector's scrape receiver
+    /// sends when a series disappears (flag set, zero counts, no sum where
+    /// the kind allows none). Each sample it produces is a stale marker.
+    #[test]
+    fn every_point_kind_in_the_collectors_stale_shape_is_stored_as_markers() {
+        const T: u64 = 1_700_000_000_000_000_000;
+        let stale = DataPointFlags::NoRecordedValueMask as u32;
+        // `(metric_name, le or quantile or "")` of every sample, sorted,
+        // after asserting each one is the stale marker.
+        let names = |out: &ParsedMetrics| -> Vec<(String, String)> {
+            assert_eq!(out.rejected, 0, "{:?}", out.rejected_message);
+            let mut names: Vec<(String, String)> = out
+                .samples
+                .iter()
+                .map(|s| {
+                    assert_eq!(
+                        s.value.to_bits(),
+                        STALE_NAN_BITS,
+                        "{} is not the stale marker",
+                        s.metric_name
+                    );
+                    let labels = &out
+                        .series
+                        .iter()
+                        .find(|r| r.fingerprint == s.fingerprint)
+                        .expect("every sample registers its series")
+                        .labels;
+                    let extra = labels
+                        .get("le")
+                        .or_else(|| labels.get("quantile"))
+                        .unwrap_or("");
+                    (s.metric_name.to_string(), extra.to_string())
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        let pairs = |expected: &[(&str, &str)]| -> Vec<(String, String)> {
+            expected
+                .iter()
+                .map(|(n, e)| (n.to_string(), e.to_string()))
+                .collect()
+        };
+
+        // Classic histogram: every bucket count 0, count and sum unset.
+        let hist = HistogramDataPoint {
+            flags: stale,
+            ..histogram_dp(T, 0, None, vec![0, 0, 0], vec![0.1, 1.0])
+        };
+        let req = one_metric_request(
+            None,
+            histogram_metric("h", AggregationTemporality::Cumulative, hist),
+        );
+        let out = parse(&req, 0).expect("within the expansion budget");
+        assert_eq!(
+            names(&out),
+            pairs(&[
+                ("h_bucket", "+Inf"),
+                ("h_bucket", "0.1"),
+                ("h_bucket", "1"),
+                ("h_count", ""),
+            ])
+        );
+
+        // Summary: sum and count 0, each quantile present with value 0.
+        let summary = SummaryDataPoint {
+            flags: stale,
+            ..summary_dp(T, 0, 0.0, vec![(0.5, 0.0), (0.99, 0.0)])
+        };
+        let metric = Metric {
+            name: "s".to_string(),
+            description: String::new(),
+            unit: String::new(),
+            metadata: vec![],
+            data: Some(metric::Data::Summary(Summary {
+                data_points: vec![summary],
+            })),
+        };
+        let out = parse(&one_metric_request(None, metric), 0).expect("within the expansion budget");
+        assert_eq!(
+            names(&out),
+            pairs(&[("s", "0.5"), ("s", "0.99"), ("s_count", ""), ("s_sum", ""),])
+        );
+
+        // Exponential histogram: count 0, sum unset, no buckets.
+        let exp = ExponentialHistogramDataPoint {
+            time_unix_nano: T,
+            count: 0,
+            sum: None,
+            flags: stale,
+            ..exp_histogram_dp()
+        };
+        let req = one_metric_request(None, exp_histogram_metric("e", exp));
+        let out = parse(&req, 0).expect("within the expansion budget");
+        assert_eq!(
+            names(&out),
+            pairs(&[("e_bucket", "+Inf"), ("e_bucket", "0"), ("e_count", "")])
+        );
+
+        let out = super::parse(&req, 0, hist_settings(ExpHistogramMode::Native))
+            .expect("within the expansion budget");
+        assert_eq!(out.rejected, 0, "{:?}", out.rejected_message);
+        assert!(out.samples.is_empty());
+        assert_eq!(out.hist_samples.len(), 1);
+        let h = &out.hist_samples[0].histogram;
+        assert_eq!(h.sum.to_bits(), STALE_NAN_BITS);
+        assert_eq!(h.count, 0);
     }
 
     // -- AnyValue recursion-depth guard (finding #54) --------------------
