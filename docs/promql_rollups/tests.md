@@ -91,14 +91,12 @@ The live part B cases build the first level by the first-level view's statement 
 | T4 | `lattice_has_no_tail` (`crates/pulsus-read/src/metrics/rollup.rs`) | unit | every step is read at `⌈t_last / L⌉ × L`, with no tail |
 | T5 | `an_instant_query_routes_only_for_a_long_range` (`crates/pulsus-read/src/metrics/exec.rs`) | unit | an instant query routes by its smallest selector range |
 | T6 | `a_pushed_level_node_is_one_statement_on_two_shards` (`crates/pulsus-read/tests/live_metrics_rollup_cluster.rs`) | cluster | one statement; the last hour, built on shard 1 only, sums shard 1's series |
-| T7 | `the_split_starts_above_the_cap` (`crates/pulsus-read/src/metrics/grouped.rs`) | unit | 1,048,576 series-steps is one statement, 1,049,600 two |
 | T8 | `a_level_with_no_rows_reads_as_rollup` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a level with no rows answers nothing, marked `rollup` |
 | T9 | `every_bucket_is_one_part_with_its_run_row` (`crates/pulsus-schema/tests/live_rollup_levels.rs`) | live | no part holds data rows without a run row, no bucket is in two parts, and every data row is inside a run row of its own part |
-| T10 | `a_node_the_cache_cannot_list_is_one_statement` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a node the cache cannot list counts its own series: one statement, or over the cap the count then the chunks, its level reads gated off |
+| T10 | `a_node_the_cache_cannot_list_is_one_statement` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a node the cache cannot list is one statement |
 | T12 | `a_long_list_reads_by_its_ids` (`crates/pulsus-read/src/metrics/rollup.rs`) | unit | a list over the statement cap is read by the ID statement, with the labels arm |
-| T13 | `every_read_of_a_counted_statement_is_gated` (`crates/pulsus-read/src/metrics/grouped_sql.rs`) | unit | every series read of a counted statement, both sides, carries the gate |
 | T14 | `nothing_after_the_last_step_is_read` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | the level arm ends at the last step; the bucket after it does not change the answer |
-| T15 | `a_listed_and_an_unlisted_side_are_gated_over_the_cap` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | over the cap, the listed side's reads are gated too |
+| T15 | `a_listed_and_an_unlisted_side_are_one_statement` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a listed and an unlisted side are one ungated statement |
 | T16 | `a_query_over_native_histograms_reads_raw` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a query whose routed selector meets native histograms is one statement and equal to routing off as bits |
 | T17 | `the_histogram_count_spans_the_query` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | every read of the query is read raw when any routed selector meets native histograms |
 | T18 | `a_pushed_node_over_histograms_reads_raw` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a pushed node's level reads are gated off by `hist_n`; two statements |
@@ -115,7 +113,6 @@ The live part B cases build the first level by the first-level view's statement 
 | T31 | `a_count_past_the_text_cap_drops_other_lists` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a statement that fits the text cap only without another selector's list counts its own series alone; the other selector's count finds the histograms and the first is read again raw: three statements, equal to routing off as bits |
 | T32 | `one_resolution_serves_count_and_read` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a series listed after the resolution pass is in neither the read nor the count, which name the same list |
 | T33 | `an_unlisted_selector_costs_only_its_own_guard` (`crates/pulsus-read/tests/live_metrics_rollup_cluster.rs`) | cluster | with one replica lagging, a listed selector's statement keeps the lag guard beside an unlisted one; over 30 h, past the cache window, neither has it (T34) |
-| T35 | `the_cap_is_a_parameter` (`crates/pulsus-read/src/metrics/grouped_sql.rs`) | unit | a label value and a matcher value reading as the old cap placeholder are rendered unchanged |
 | T36 | `a_cache_tail_keeps_the_lag_guard` (`crates/pulsus-server/tests/read_cache_cluster_live.rs`) | cluster | a 30 h repeat's tail is one statement that names its series by the cache's list and keeps the lag guard |
 | T37 | `a_kept_node_is_read_again_raw` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | a pushed node that cannot count an unlisted selector's histograms keeps its level answer, and is read again raw: three statements, equal to routing off as bits |
 | T38 | `a_kept_node_is_read_again_over_its_tail` (`crates/pulsus-read/tests/live_metrics_rollup.rs`) | live | T37 over a cache tail: three statements over the tail, read raw, equal to routing off over the tail |

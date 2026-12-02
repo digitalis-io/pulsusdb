@@ -262,7 +262,7 @@ pub fn grouped_fetch(
     )
 }
 
-/// Issue #579: one shape-A statement for one time chunk of one node: one
+/// Issue #579: one node's shape-A statement: one
 /// row per group per grid index, `SELECT gid, gi, agg`, where `gid` is the
 /// group's labels, and one sentinel row whose `gid` is
 /// [`HISTOGRAM_SENTINEL_KEY`] carrying the count of histogram samples in
@@ -663,8 +663,8 @@ fn avg_fold(values: &str, state: &str) -> String {
     )
 }
 
-/// Issue #579 part 4: a `Level` side's read for one time chunk. Issue #810
-/// (D1): the route's level alone, over the fetch window cut to the chunk.
+/// Issue #579 part 4: a `Level` side's read. Issue #810 (D1): the route's
+/// level alone, over the fetch window cut to the grid's end.
 #[derive(Debug, Clone, Copy)]
 pub struct LevelRead<'a> {
     pub table: &'a str,
@@ -1071,7 +1071,7 @@ fn side_histograms(side: &SideSql<'_>) -> String {
     )
 }
 
-/// Issue #579 part 4: shape A over a `Level` arm, one time chunk (S3a):
+/// Issue #579 part 4: shape A over a `Level` arm (S3a):
 /// one row per group per grid index and the histogram count.
 pub fn level_aggregate_fetch(
     side: &SideSql<'_>,
@@ -1296,7 +1296,7 @@ pub fn match_aggregate_fetch(
     aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
 }
 
-/// Issue #579 part 4: shape C, one time chunk (S3b): both sides' steps,
+/// Issue #579 part 4: shape C (S3b): both sides' steps,
 /// their series paired by label set, the operator, and the aggregate over
 /// the left member's rank. Arithmetic drops `__type__`/`__unit__` from the
 /// output labels; a comparison keeps them, filtering on its result or,
