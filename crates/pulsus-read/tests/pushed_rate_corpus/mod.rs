@@ -509,6 +509,13 @@ struct SeedLabelRow {
 /// row and one label row per series, the label index rows, then the
 /// samples.
 pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
+    seed_labels(client, fx, seen_ms).await;
+    seed_sample_rows(client, fx).await;
+}
+
+/// The series half of [`seed`]: one activity row and one label row per
+/// series, and the label index rows.
+pub async fn seed_labels(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
     let bucket = (seen_ms / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
     let activity: Vec<SeedActivityRow> = fx
         .iter()
@@ -562,6 +569,11 @@ pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
             .await
             .unwrap_or_else(|e| panic!("seed the label index: {e}"));
     }
+}
+
+/// The samples half of [`seed`]: the float samples into `metric_samples`
+/// and the histogram samples into `metric_hist_samples`.
+async fn seed_sample_rows(client: &ChClient, fx: &[SeedSeries]) {
     let samples: Vec<SeedSampleRow> = fx
         .iter()
         .flat_map(|s| {
@@ -609,6 +621,70 @@ pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
     }
 }
 
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct SeedLandingRow {
+    org_id: String,
+    received_ms: i64,
+    kind: u8,
+    metric_name: String,
+    fingerprint: u128,
+    unix_milli: i64,
+    value: f64,
+}
+
+/// Issue #912: `fx`'s float samples as kind-0 `metric_landing` rows, all
+/// received at `received_ms`, in blocks of at most 100,000 rows. The
+/// table's views write them on to `metric_samples`, as ingest does. Each
+/// block passes through a `Memory` table, `landing_seed`, because a row
+/// type must name every landing column that has no default.
+pub async fn seed_landing(client: &ChClient, fx: &[SeedSeries], received_ms: i64) {
+    seed_landing_kind(client, fx, received_ms, 0).await;
+}
+
+/// [`seed_landing`] with the rows' `kind` given.
+pub async fn seed_landing_kind(client: &ChClient, fx: &[SeedSeries], received_ms: i64, kind: u8) {
+    let rows: Vec<SeedLandingRow> = fx
+        .iter()
+        .flat_map(|s| {
+            s.samples.iter().map(move |(t, v)| SeedLandingRow {
+                org_id: String::new(),
+                received_ms,
+                kind,
+                metric_name: s.metric.clone(),
+                fingerprint: s.fp,
+                unix_milli: *t,
+                value: *v,
+            })
+        })
+        .collect();
+    let columns = "org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value";
+    execute_all(
+        client,
+        &[
+            "CREATE TABLE IF NOT EXISTS landing_seed (org_id String, received_ms Int64, \
+           kind UInt8, metric_name String, fingerprint UInt128, unix_milli Int64, \
+           value Float64) ENGINE = Memory"
+                .to_string(),
+        ],
+    )
+    .await;
+    for block in rows.chunks(100_000) {
+        execute_all(client, &["TRUNCATE TABLE landing_seed".to_string()]).await;
+        client
+            .insert_block("landing_seed", block)
+            .await
+            .expect("stage landing rows");
+        execute_all(
+            client,
+            &[format!(
+                "INSERT INTO metric_landing ({columns}) SELECT {columns} FROM landing_seed"
+            )],
+        )
+        .await;
+    }
+    execute_all(client, &["DROP TABLE landing_seed".to_string()]).await;
+}
+
 // ------------------------------------------------------------ the harness
 
 pub fn test_config(database: &str) -> ChConnConfig {
@@ -650,6 +726,7 @@ pub fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
         db: db.to_string(),
         samples_table: "metric_samples".to_string(),
+        landing_table: None,
         hist_samples_table: "metric_hist_samples".to_string(),
         series_table: "metric_series".to_string(),
         labels_table: "metric_labels".to_string(),
@@ -971,6 +1048,8 @@ pub async fn server_marker(admin: &ChClient) -> String {
 pub struct LoggedStatement {
     pub query: String,
     pub result_rows: u64,
+    /// The rows the server read for it (issue #912).
+    pub read_rows: u64,
     /// When the server started it, in microseconds since the epoch.
     pub start_us: u64,
     /// When the server finished it, in microseconds since the epoch.
@@ -986,6 +1065,7 @@ pub async fn statements_since(admin: &ChClient, db: &str, marker: &str) -> Vec<L
     use futures::StreamExt;
     let sql = format!(
         "SELECT query, toUInt64(result_rows) AS result_rows, \
+                toUInt64(read_rows) AS read_rows, \
                 toUInt64(toUnixTimestamp64Micro(query_start_time_microseconds)) AS start_us, \
                 toUInt64(toUnixTimestamp64Micro(event_time_microseconds)) AS end_us \
          FROM system.query_log \

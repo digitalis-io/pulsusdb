@@ -2734,7 +2734,9 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
     ),
     (
         "metric_landing",
-        Some("TTL toDateTime(least(intDiv(received_ms, 1000) + (3 * 3600), 4294967295))"),
+        Some(
+            "TTL toDateTime(least(intDiv(greatest(received_ms, unix_milli), 1000) + (3 * 3600), 4294967295))",
+        ),
         true,
         Some(3600),
     ),
@@ -2941,6 +2943,7 @@ fn every_day_partition_is_a_utc_day() {
         assert_eq!(
             by_form,
             vec![
+                "PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), unix_milli > received_ms + 600000)",
                 "PARTITION BY day",
                 "PARTITION BY month",
                 "PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')",
@@ -2956,6 +2959,45 @@ fn every_day_partition_is_a_utc_day() {
             ],
             "{:?}",
             base.cluster
+        );
+    }
+}
+
+/// **U9 (issue #912).** `metric_landing` keeps a row until its receipt or
+/// its sample time, whichever is later, is past the landing hours, and a
+/// row timestamped more than ten minutes after its receipt goes to a
+/// partition of its own, in both variants.
+#[test]
+fn metric_landing_expires_by_the_later_of_receipt_and_sample_time() {
+    for base in [single(), clustered()] {
+        let ctx = RenderCtx {
+            metrics_landing_retention_hours: 3,
+            ..base
+        };
+        let stmt = rendered_statements(&ctx)
+            .into_iter()
+            .find(|s| {
+                s.strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.metric_landing")
+                    .is_some_and(|rest| !rest.starts_with('_'))
+                    && !s.contains("ENGINE = Distributed(")
+            })
+            .expect("metric_landing's CREATE");
+        let lines: Vec<&str> = stmt.lines().collect();
+        assert!(
+            lines.contains(
+                &"PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), \
+                  unix_milli > received_ms + 600000)"
+            ),
+            "{:?}: {stmt}",
+            ctx.cluster
+        );
+        assert!(
+            lines.contains(
+                &"TTL toDateTime(least(intDiv(greatest(received_ms, unix_milli), 1000) \
+                  + (3 * 3600), 4294967295))"
+            ),
+            "{:?}: {stmt}",
+            ctx.cluster
         );
     }
 }

@@ -78,7 +78,15 @@ pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }
 # Issue #831: an ad hoc upload's id is a UUIDv7.
 uuid = { version = "1", features = ["v7"] }
 
+[features]
+# Issue #912: test seams (`MetricsEngine::with_clock_for_test`). Only this
+# crate's own test targets enable it, through the dev-dependency below; no
+# normal build carries it.
+test-seams = []
+
 [dev-dependencies]
+# Issue #912: every test target of this crate gets the test seams.
+pulsus-read = { path = ".", features = ["test-seams"] }
 # Issue #828: the pprof tests encode and decode the built profile.
 prost.workspace = true
 # Issue #831: the ad hoc fixtures are gzipped pprof files.

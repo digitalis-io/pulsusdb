@@ -1021,7 +1021,8 @@ async fn metric_landing_and_its_views_exist_after_init() {
     let create = create_table_query(&client, db, "metric_landing").await;
     for want in [
         "ENGINE = MergeTree",
-        "PARTITION BY toStartOfHour(fromUnixTimestamp64Milli(received_ms))",
+        "PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), \
+         unix_milli > (received_ms + 600000))",
         "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, metric_name, fingerprint, unix_milli)",
         "ttl_only_drop_parts = 1",
         "merge_with_ttl_timeout = 3600",
@@ -1250,6 +1251,74 @@ async fn an_existing_landing_table_is_adopted_by_a_rerun() {
     drop_database(&client, db).await;
 }
 
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct LandingKeptRow {
+    unix_milli: i64,
+    partition_id: String,
+}
+
+/// **L6 (issue #912).** `metric_landing` keeps a row until its receipt or
+/// its sample time, whichever is later, is past the retention: of two rows
+/// received three hours ago at one hour's retention, the one timestamped
+/// ten minutes ago is stored, in a partition of its own (second element
+/// `1`), and the one timestamped at its receipt is not.
+#[tokio::test]
+async fn a_landing_row_is_kept_until_its_sample_time_is_past_the_retention() {
+    skip_unless_live!();
+    let client = ChClient::new(test_config()).await.expect("connect");
+    let db = &pulsus_testkit::test_db("pulsus_schema_it_landing_sample_ttl");
+    drop_database(&client, db).await;
+    let mut ctx = test_ctx(db);
+    ctx.metrics_landing_retention_hours = 1;
+    run_init(&client, &ctx).await.expect("run_init at 1 hour");
+
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("now fits in i64");
+    let received = now - 3 * 3_600_000;
+    let recent = now - 600_000;
+    client
+        .execute(
+            &format!(
+                "INSERT INTO {db}.metric_landing (received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, value) VALUES ({received}, 0, 'm', 1, {received}, 1), \
+                 ({received}, 0, 'm', 2, {recent}, 2)"
+            ),
+            &QuerySettings::new(),
+            Idempotency::NonIdempotent,
+        )
+        .await
+        .expect("insert two landing rows");
+    let sql = format!(
+        "SELECT unix_milli, _partition_id AS partition_id FROM {db}.metric_landing \
+         ORDER BY unix_milli"
+    );
+    let mut stream = client
+        .query_stream::<LandingKeptRow>(&sql, &QuerySettings::new())
+        .await
+        .expect("read metric_landing");
+    let mut rows = Vec::new();
+    while let Some(row) = stream.next().await {
+        rows.push(row.expect("decode"));
+    }
+    drop(stream);
+    assert_eq!(
+        rows.iter().map(|r| r.unix_milli).collect::<Vec<_>>(),
+        vec![recent],
+        "only the row timestamped ten minutes ago is stored: {rows:?}"
+    );
+    assert!(
+        rows[0].partition_id.ends_with("-1"),
+        "the row timestamped past its receipt has its own partition: {rows:?}"
+    );
+
+    drop_database(&client, db).await;
+}
+
 /// The landing table's delete-TTL is the configured hours. The value is
 /// declared in the `CREATE`, so a change to it is a rebuild rather than an
 /// `ALTER` — which is what this does.
@@ -1265,7 +1334,9 @@ async fn run_init_installs_the_landing_ttl_at_the_configured_hours() {
 
     let create = create_table_query(&client, db, "metric_landing").await;
     assert!(
-        create.contains("least(intDiv(received_ms, 1000) + (1 * 3600), 4294967295)"),
+        create.contains(
+            "least(intDiv(greatest(received_ms, unix_milli), 1000) + (1 * 3600), 4294967295)"
+        ),
         "the installed TTL must be the configured 1 hour: {create}"
     );
 
@@ -1274,7 +1345,9 @@ async fn run_init_installs_the_landing_ttl_at_the_configured_hours() {
     run_init(&client, &ctx).await.expect("rebuild at 168 hours");
     let create = create_table_query(&client, db, "metric_landing").await;
     assert!(
-        create.contains("least(intDiv(received_ms, 1000) + (168 * 3600), 4294967295)"),
+        create.contains(
+            "least(intDiv(greatest(received_ms, unix_milli), 1000) + (168 * 3600), 4294967295)"
+        ),
         "the TTL must move with the configuration: {create}"
     );
     assert!(

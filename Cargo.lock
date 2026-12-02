@@ -1886,6 +1886,7 @@ dependencies = [
  "pulsus-profiles-wire",
  "pulsus-promql",
  "pulsus-re2",
+ "pulsus-read",
  "pulsus-schema",
  "pulsus-schema-testkit",
  "pulsus-testkit",

@@ -57,6 +57,7 @@ fn engine_config(db: &str) -> MetricsConfig {
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
         db: db.to_string(),
         samples_table: "metric_samples".to_string(),
+        landing_table: None,
         hist_samples_table: "metric_hist_samples".to_string(),
         series_table: "metric_series".to_string(),
         labels_table: "metric_labels".to_string(),

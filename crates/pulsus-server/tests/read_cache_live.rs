@@ -2176,3 +2176,163 @@ async fn e4_the_kept_points_end_at_the_answered_steps() {
         "E4: the bucket built since is answered"
     );
 }
+
+// -- issue #912 -------------------------------------------------------------
+
+/// [`try_http`] with the read timeout `timeout`.
+fn http_within(port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> Option<Resp> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Content-Length: 0\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).ok()?;
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&buf[..split]).to_string();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let chunked = head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked");
+    let raw = &buf[split + 4..];
+    let body = if chunked {
+        decode_chunked(raw)
+    } else {
+        raw.to_vec()
+    };
+    Some(Resp {
+        status,
+        headers: Vec::new(),
+        body: String::from_utf8_lossy(&body).to_string(),
+    })
+}
+
+/// `name`'s series count in a `status/tsdb` answer, `0` when absent.
+fn tsdb_count(body: &str, name: &str) -> u64 {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    v["data"]["seriesCountByMetricName"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["name"] == name)
+        .and_then(|e| e["value"].as_u64())
+        .unwrap_or(0)
+}
+
+/// L29 (issue #912): a hit's tail, a recent read of one metric name holding
+/// a small part of its tenant's series, reads `metric_landing`.
+///
+/// The fixture gives tenant `a` 20 series of `rc_total` among 40, which the
+/// landing read's rule refuses, so the case adds 400 series of
+/// `rc_filler_total`. A tenant enters the label cache when a read first
+/// asks for it: `status/tsdb` for `a` does that and answers from `a`'s own
+/// cache. The case waits, at most 60 s, until that answer shows the 400 and
+/// the 20 and a label-cache pass that started after it has committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l29_a_hit_reads_its_tail_from_landing() {
+    skip_unless_live!();
+    let a_port: u16 = 31_922;
+    let b_port: u16 = 31_923;
+    let r = rig(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l29_it")).await,
+        a_port,
+        b_port,
+        &[("PULSUS_CACHE_TTL", "2s")],
+    )
+    .await;
+    // 400 series over the fixture's 7 h, one sample a minute, 40 a push.
+    let filler: Vec<FloatSeries> = (0..400)
+        .map(|i| {
+            let points = (0..=(r.times.now0 - r.times.t0) / MINUTE)
+                .map(|k| (r.times.t0 + k * MINUTE, k as f64))
+                .collect();
+            (labels("rc_filler_total", &[("i", i.to_string())]), points)
+        })
+        .collect();
+    for chunk in filler.chunks(40) {
+        push(r.b.port, "a", &remote_write(chunk));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let left = || deadline.saturating_duration_since(Instant::now());
+    let mut counted_ms: Option<i64> = None;
+    let mut last = String::new();
+    loop {
+        assert!(
+            !left().is_zero(),
+            "L29: within 60 s, A's label cache for tenant a did not show 400 rc_filler_total \
+             and 20 rc_total under a committed pass; last answer: {last}"
+        );
+        match counted_ms {
+            None => {
+                if let Some(resp) = http_within(
+                    a_port,
+                    "/api/v1/status/tsdb",
+                    &[("X-Scope-OrgID", "a")],
+                    left(),
+                ) {
+                    if resp.status == 200
+                        && tsdb_count(&resp.body, "rc_filler_total") == 400
+                        && tsdb_count(&resp.body, "rc_total") == 20
+                    {
+                        counted_ms = Some(now_ms());
+                        continue;
+                    }
+                    last = resp.body;
+                }
+            }
+            Some(counted) => {
+                // The label cache's passes cover every tenant in use, `a`
+                // among them since the first `status/tsdb` read; the age
+                // gauge is the age of the last committed pass's start.
+                let asked = now_ms();
+                if let Some(resp) = http_within(a_port, "/metrics", &[], left()) {
+                    let age = resp
+                        .body
+                        .lines()
+                        .find(|l| l.split_whitespace().next() == Some("pulsus_label_cache_age_ms"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|v| v.parse::<f64>().ok());
+                    if let Some(age) = age
+                        && asked - age as i64 > counted
+                    {
+                        break;
+                    }
+                    last = format!("label cache age {age:?} at {asked}, counted at {counted}");
+                }
+            }
+        }
+        std::thread::sleep(left().min(Duration::from_millis(500)));
+    }
+
+    let l1 = r.times.l1("rate(rc_total[5m])");
+    let first = same(&r.a, &r.b, l1, "L29 L1");
+    assert_eq!(first.cache(), "miss", "L29 L1");
+    let hit = same(&r.a, &r.b, l1.shifted(MINUTE), "L29 L2");
+    assert_eq!(hit.cache(), "hit", "L29 L2");
+    // A statement's log row can be written after its answer: read the log
+    // until the hit's statements are there, for at most 30 s.
+    let id = query_id(&hit);
+    let logged = Instant::now() + Duration::from_secs(30);
+    let sent = loop {
+        let sent = statements_of(r.db.name(), &id).await;
+        if !sent.is_empty() || Instant::now() >= logged {
+            break sent;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(
+        sent.iter().any(|q| q.contains("FROM metric_landing")
+            && q.contains("kind = 0 AND intDiv(unix_milli, 300000)")),
+        "L29: the hit's tail did not read metric_landing: {sent:#?}"
+    );
+}

@@ -39,6 +39,9 @@
 //! docker compose -f ci/clickhouse-cluster/compose.yaml down -v
 //! ```
 
+#[path = "pushed_rate_corpus/mod.rs"]
+mod pushed_rate_corpus;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -219,6 +222,7 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
         db: db.to_string(),
         samples_table: "metric_samples_dist".to_string(),
+        landing_table: None,
         hist_samples_table: "metric_hist_samples_dist".to_string(),
         series_table: "metric_series_dist".to_string(),
         labels_table: "metric_labels_dist".to_string(),
@@ -619,6 +623,181 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
             "{query}: the pushed answer over the _dist tables differs from the unpushed one"
         );
     }
+
+    let bootstrap = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    drop_database(&bootstrap, &db).await;
+}
+
+/// A `metric_landing` row of kind 0 (a sample) or 2 (a series' labels),
+/// staged in a `Memory` table first: a row type must name every landing
+/// column that has no default.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct LandingStageRow {
+    received_ms: i64,
+    kind: u8,
+    metric_name: String,
+    fingerprint: u128,
+    unix_milli: i64,
+    value: f64,
+    labels: String,
+}
+
+/// Inserts `rows` into `shard`'s own `metric_landing`, 100,000 at a time.
+async fn seed_shard_landing(shard: &ChClient, which: &str, rows: &[LandingStageRow]) {
+    let columns = "received_ms, kind, metric_name, fingerprint, unix_milli, value, labels";
+    let run = |sql: String| async move {
+        shard
+            .execute(&sql, &QuerySettings::new(), Idempotency::NonIdempotent)
+            .await
+            .unwrap_or_else(|e| panic!("{which}: {sql}: {e}"));
+    };
+    run(
+        "CREATE TABLE landing_seed (received_ms Int64, kind UInt8, metric_name String, \
+         fingerprint UInt128, unix_milli Int64, value Float64, labels String) ENGINE = Memory"
+            .to_string(),
+    )
+    .await;
+    for block in rows.chunks(100_000) {
+        run("TRUNCATE TABLE landing_seed".to_string()).await;
+        shard
+            .insert_block("landing_seed", block)
+            .await
+            .unwrap_or_else(|e| panic!("{which}: stage landing rows: {e}"));
+        run(format!(
+            "INSERT INTO metric_landing ({columns}) SELECT {columns} FROM landing_seed"
+        ))
+        .await;
+    }
+    run("DROP TABLE landing_seed".to_string()).await;
+}
+
+/// **C1 (issue #912).** Over two shards, the CPU chart's range push reads
+/// `metric_landing_dist` on the landing route and answers what the read of
+/// `metric_samples_dist` answers. Each series' samples land as kind-0 rows
+/// on one shard, alternately, and every series' label row on both, as a
+/// push lands them; `node_cpu_seconds_total` is 128 of the tenant's 1,328
+/// series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_landing_read_over_the_dist_tables_answers_what_samples_does() {
+    use pushed_rate_corpus::{CPU_METRIC, SCRAPE_MS, SeedSeries, anchor, cpu_corpus};
+    skip_unless_live!();
+    let db = pulsus_testkit::test_db("pulsus_read_it_landing_cluster");
+    let client = init_clustered_db(&db).await;
+    let shard2 = ChClient::new(shard2_config(&db))
+        .await
+        .expect("connect to shard2");
+
+    let t = anchor();
+    let now = now_ms();
+    let bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    let mut fx = cpu_corpus(t);
+    fx.extend((0..1_200u128).map(|i| {
+        SeedSeries {
+            fp: (0x0912_00c1 << 64) | i,
+            metric: "cpu_filler_total".to_string(),
+            labels: vec![("i".to_string(), i.to_string())],
+            samples: (0..240)
+                .map(|k| (t - 3_600_000 + (k + 1) * SCRAPE_MS, k as f64))
+                .collect(),
+            hist: Vec::new(),
+        }
+    }));
+
+    let series: Vec<LandingStageRow> = fx
+        .iter()
+        .map(|s| {
+            let labels: BTreeMap<&str, &str> = s
+                .labels
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            LandingStageRow {
+                received_ms: now,
+                kind: 2,
+                metric_name: s.metric.clone(),
+                fingerprint: s.fp,
+                unix_milli: bucket,
+                value: 0.0,
+                labels: serde_json::to_string(&labels).expect("labels json"),
+            }
+        })
+        .collect();
+    let (mut on_shard1, mut on_shard2) = (series.clone(), series);
+    for (n, s) in fx.iter().enumerate() {
+        let rows = s.samples.iter().map(|(at, v)| LandingStageRow {
+            received_ms: now,
+            kind: 0,
+            metric_name: s.metric.clone(),
+            fingerprint: s.fp,
+            unix_milli: *at,
+            value: *v,
+            labels: String::new(),
+        });
+        if n % 2 == 0 {
+            on_shard1.extend(rows);
+        } else {
+            on_shard2.extend(rows);
+        }
+    }
+    seed_shard_landing(&client, "shard 1", &on_shard1).await;
+    seed_shard_landing(&shard2, "shard 2", &on_shard2).await;
+
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(shard1_config(&db)).await.expect("connect"),
+        cache_config(&db),
+    ));
+    cache.refresh().await.expect("refresh");
+    assert!(cache.is_warm());
+    let engine = |landing: bool| {
+        let cache = Arc::clone(&cache);
+        let db = db.clone();
+        async move {
+            let mut cfg = engine_config(&db, true);
+            if landing {
+                cfg.landing_table = Some("metric_landing_dist".to_string());
+            }
+            MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_clock_for_test(t)
+        }
+    };
+    let land = engine(true).await;
+    let samp = engine(false).await;
+
+    let query = format!("sum by (mode) (rate({CPU_METRIC}[5m]))");
+    let expr = parse(&query).expect("parse");
+    let params = MetricQueryParams {
+        start_ms: t - 600_000,
+        end_ms: t,
+        step_ms: SCRAPE_MS,
+    };
+    let (a, _, explain) = land
+        .query_explained(&no_tenant(), &expr, &params)
+        .await
+        .unwrap_or_else(|e| panic!("{query} (landing, clustered): {e:?}"));
+    assert!(
+        explain
+            .stages
+            .iter()
+            .any(|s| s.sql.contains("FROM metric_landing_dist")),
+        "{query}: the landing route did not read metric_landing_dist: {:?}",
+        explain.stages
+    );
+    let (b, _) = samp
+        .query(&no_tenant(), &expr, &params)
+        .await
+        .unwrap_or_else(|e| panic!("{query} (samples, clustered): {e:?}"));
+    let (a, b) = (answer_of(a), answer_of(b));
+    assert_eq!(a.len(), 8, "{query}: one series per mode");
+    assert_eq!(
+        a, b,
+        "{query}: the landing answer over the _dist tables differs from the samples answer"
+    );
 
     let bootstrap = ChClient::new(shard1_config("default"))
         .await
