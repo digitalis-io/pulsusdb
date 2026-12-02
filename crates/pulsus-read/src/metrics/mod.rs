@@ -56,8 +56,8 @@
 //!   changes no statement.
 //! - [`grouped`] *(issue #549)* — the grouped instant read's decision,
 //!   group assignment, threshold and fold: whether `min`/`max`/`count`/
-//!   `group` over a plain instant selector is answered by ONE statement
-//!   per fingerprint chunk instead of a sample fetch plus an in-process
+//!   `group` over a plain instant selector is answered by one statement
+//!   instead of a sample fetch plus an in-process
 //!   reduction.
 //! - [`grouped_sql`] *(issue #549)* — that statement's pure builders,
 //!   the same `data -> String` contract [`sample_sql`] holds.

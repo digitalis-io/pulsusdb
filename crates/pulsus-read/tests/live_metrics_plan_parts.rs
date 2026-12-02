@@ -433,7 +433,7 @@ impl Harness {
     }
 
     /// The grouped instant read (issue #549), written out the same way:
-    /// ONE statement per fingerprint chunk, reading BOTH sample tables in
+    /// one statement, reading BOTH sample tables in
     /// a union, returning one row per run of an unchanging answer.
     ///
     /// Written out here rather than rendered by `grouped_sql`, for the
