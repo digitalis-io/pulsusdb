@@ -138,6 +138,9 @@ const INJECTED_SETTINGS: &[&str] = &[
     "type_json_skip_duplicated_paths",
     "use_query_condition_cache",
     "wait_end_of_query",
+    // The profile views' retry case commits a target before its own view
+    // refuses, so the failed send has stored rows in another target.
+    "wait_for_part_commit_in_dependent_materialized_views",
 ];
 
 /// The two names in [`INJECTED_SETTINGS`] that are **HTTP interface
