@@ -355,7 +355,7 @@ impl LogWriter {
 
         // Every row of a push carries the same stamp, so the block lies in
         // one partition.
-        let received_ms = now_unix_millis();
+        let received_ms = (self.shared.runtime.log_receive_clock)();
         // The landing budget's anchor, taken before the claim and before any
         // admission work, because the claim deadline it must settle inside of
         // starts here too. A budget measured from the enqueue instead would
