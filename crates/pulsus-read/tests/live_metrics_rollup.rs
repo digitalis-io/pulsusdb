@@ -7046,15 +7046,15 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let e_q = "sum(rate(w904_total{k2!=\"b0\"}[5m]))";
     let (e_on, _, f) = pushed_against_in_process(&e_engine, &off, e_q, &pl).await;
     failures.extend(f.into_iter().map(|f| format!("(e) {f}")));
+    // The members from the explain's whole text: the query log keeps only
+    // the first 100,000 characters, before them.
     let sent = statements(&built.admin, &c_e).await;
-    if sent.len() != 1
-        || sent
-            .iter()
-            .any(|(q, _)| !q.contains("JSONExtractKeysAndValues(m.3"))
-    {
+    let e_pushed = e_on.pushed();
+    if sent.len() != 1 || e_pushed.len() != 1 || !e_pushed[0].contains(json_members) {
         failures.push(format!(
-            "(e) {} statements, want 1 with the JSON members",
-            sent.len()
+            "(e) {} statements, {} pushed, want 1 with the JSON members",
+            sent.len(),
+            e_pushed.len()
         ));
     }
     let notes: Vec<&String> = e_on
