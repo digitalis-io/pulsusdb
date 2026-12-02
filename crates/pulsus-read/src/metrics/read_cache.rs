@@ -768,6 +768,12 @@ impl ReadCache {
         now - edge <= LAG_READ_MAX_AGE_MS
     }
 
+    /// What the last poll recorded: `(level width, watermark)` per level,
+    /// `None` before a poll read any level.
+    pub fn level_watermarks(&self) -> Option<Vec<(i64, i64)>> {
+        self.poll_read().watermarks.as_ref().map(|(_, w)| w.clone())
+    }
+
     /// `W`: the least latest watermark over the levels of width at most
     /// `res_ms`, `None` when none was read.
     pub fn watermark(&self, res_ms: i64) -> Option<i64> {
@@ -1562,8 +1568,15 @@ pub fn lag_sql(cluster: &str, db: &str) -> String {
 }
 
 /// P2: every level's run-row watermark, per shard; `None` with no level.
-pub fn watermark_sql(db: &str, tables: &[String], clustered: bool) -> Option<String> {
-    if tables.is_empty() {
+/// Each arm is `(level, table, from)`: the level's position in the level
+/// list, its table, and the watermark its read starts from (issue #917
+/// stage 0), `None` to read it whole.
+pub fn watermark_sql(
+    db: &str,
+    arms: &[(usize, &str, Option<i64>)],
+    clustered: bool,
+) -> Option<String> {
+    if arms.is_empty() {
         return None;
     }
     let shard = if clustered {
@@ -1572,10 +1585,8 @@ pub fn watermark_sql(db: &str, tables: &[String], clustered: bool) -> Option<Str
         "toUInt32(1)"
     };
     Some(
-        tables
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
+        arms.iter()
+            .map(|&(i, t, _from)| {
                 format!(
                     "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
                      FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard"
@@ -1643,8 +1654,13 @@ async fn poll_attempt(
     };
     let mut watermarks = None;
     if let Some(lv) = levels.filter(|l| !l.levels.is_empty()) {
-        let tables: Vec<String> = lv.levels.iter().map(|l| l.table.clone()).collect();
-        if let Some(sql) = watermark_sql(db, &tables, cluster.is_some()) {
+        let arms: Vec<(usize, &str, Option<i64>)> = lv
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, l.table.as_str(), None))
+            .collect();
+        if let Some(sql) = watermark_sql(db, &arms, cluster.is_some()) {
             let at = now();
             let rows = fetch::<WatermarkRow>(client, &sql).await?;
             let shards = lv.shards.max(1);
@@ -3444,6 +3460,62 @@ mod tests {
             answer.result,
             grid_matrix(&p2, 1_000.0),
             "no kept point served"
+        );
+    }
+
+    /// **W1 (issue #917 stage 0): each level's arm reads from its own last
+    /// watermark.** With none, the text is the statement every poll sent
+    /// before; with one, the arm carries `t_end >= ` that value and keeps its
+    /// level's position.
+    #[test]
+    fn w1_each_level_arm_reads_from_its_own_watermark() {
+        let none = [
+            (0, "metric_samples_60s", None),
+            (1, "metric_samples_720s", None),
+        ];
+        assert_eq!(
+            watermark_sql("d", &none, false).as_deref(),
+            Some(
+                "SELECT toUInt32(0) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_60s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard \
+                 UNION ALL \
+                 SELECT toUInt32(1) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_720s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard"
+            ),
+            "no watermarks: today's text"
+        );
+        let both = [
+            (0, "metric_samples_60s_dist", Some(1_800_000)),
+            (1, "metric_samples_720s_dist", Some(1_440_000)),
+        ];
+        assert_eq!(
+            watermark_sql("d", &both, true).as_deref(),
+            Some(
+                "SELECT toUInt32(0) AS level, toUInt32(_shard_num) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_60s_dist WHERE kind = 1 AND org_id = '' AND fingerprint = 0 \
+                 AND t_end >= 1800000 GROUP BY level, shard \
+                 UNION ALL \
+                 SELECT toUInt32(1) AS level, toUInt32(_shard_num) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_720s_dist WHERE kind = 1 AND org_id = '' AND fingerprint = 0 \
+                 AND t_end >= 1440000 GROUP BY level, shard"
+            ),
+            "one watermark per level: each arm its own"
+        );
+        let mixed = [
+            (0, "metric_samples_60s", Some(1_800_000)),
+            (2, "metric_samples_7200s", None),
+        ];
+        assert_eq!(
+            watermark_sql("d", &mixed, false).as_deref(),
+            Some(
+                "SELECT toUInt32(0) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_60s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 \
+                 AND t_end >= 1800000 GROUP BY level, shard \
+                 UNION ALL \
+                 SELECT toUInt32(2) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms \
+                 FROM d.metric_samples_7200s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard"
+            ),
+            "a level with no watermark reads whole; positions kept"
         );
     }
 

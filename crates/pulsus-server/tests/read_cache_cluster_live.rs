@@ -887,3 +887,154 @@ async fn a_histogram_tail_keeps_the_lag_guard() {
         &rb.body[..rb.body.len().min(2000)]
     );
 }
+
+// -- issue #917 stage 0: the watermark poll reads from the last watermark ---
+
+/// What today's statement, every level read whole on `c`, gives: per level
+/// the least of its shards' newest run-row ends, `0` when a shard has none.
+async fn today_watermarks(
+    c: &ChClient,
+    db: &str,
+    lv: &pulsus_read::metrics::rollup::Levels,
+) -> Vec<(i64, i64)> {
+    let arms: Vec<(usize, &str, Option<i64>)> = lv
+        .levels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, l.table.as_str(), None))
+        .collect();
+    let sql =
+        pulsus_read::metrics::read_cache::watermark_sql(db, &arms, true).expect("a statement");
+    let rows: Vec<(usize, u32, i64)> = c
+        .query_strings(
+            &format!(
+                "SELECT concat(toString(level), ' ', toString(shard), ' ', toString(watermark_ms)) \
+                 AS s FROM ({sql})"
+            ),
+            &QuerySettings::new().set("log_comment", "917-w-today"),
+        )
+        .await
+        .expect("today's statement")
+        .iter()
+        .map(|r| {
+            let f: Vec<&str> = r.split(' ').collect();
+            (
+                f[0].parse().expect("level"),
+                f[1].parse().expect("shard"),
+                f[2].parse().expect("watermark"),
+            )
+        })
+        .collect();
+    lv.levels
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let wm = (1..=lv.shards.max(1))
+                .map(|s| {
+                    rows.iter()
+                        .find(|(r, sh, _)| *r == i && *sh == s)
+                        .map_or(0, |(_, _, w)| *w)
+                })
+                .min()
+                .unwrap_or(0);
+            (l.res_ms, wm)
+        })
+        .collect()
+}
+
+/// W4: two levels built on both shards and polled; then one level's table
+/// truncated on shard 2 and built there once, before its last watermark.
+/// The next poll records what today's statement reads, read in the same
+/// test; a poll that kept the bounded read alone would record `0` for that
+/// level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w4_a_level_rebuilt_on_one_shard_is_read_again_whole() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with the cluster fixture");
+        return;
+    }
+    let db = ClusterDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_cluster_w4")).await;
+    let name = db.name.clone();
+    let levels = [
+        ("metric_samples_60s", MINUTE),
+        ("metric_samples_720s", 720_000),
+    ];
+    let s1 = ChClient::new(shard1_config(&name)).await.expect("shard 1");
+    let s1b = ChClient::new(shard1b_config(&name))
+        .await
+        .expect("shard 1b");
+    let s2 = ChClient::new(shard2_config(&name)).await.expect("shard 2");
+    for node in [&s1, &s1b, &s2] {
+        for (t, _) in levels {
+            exec(node, &format!("SYSTEM STOP MERGES {name}.{t}")).await;
+        }
+    }
+    for node in [&s1, &s2] {
+        for r in [60, 720, 7200, 86400] {
+            exec(node, &format!("TRUNCATE TABLE {name}.metric_samples_{r}s")).await;
+        }
+    }
+    let day = 24 * HOUR;
+    let t0 = (now_ms() - 20 * HOUR).div_euclid(day) * day;
+    let run_row = |table: &str, width: i64, end: i64| {
+        format!(
+            "INSERT INTO {name}.{table} (kind, org_id, fingerprint, t_last, t_end) \
+             VALUES (1, '', 0, {}, {end})",
+            end - width
+        )
+    };
+    for (node, ahead) in [(&s1, 3), (&s2, 2)] {
+        for (t, w) in levels {
+            for k in 1..=ahead {
+                exec(node, &run_row(t, w, t0 + (10 + k) * w)).await;
+            }
+        }
+    }
+    for (t, _) in levels {
+        exec(&s1b, &format!("SYSTEM SYNC REPLICA {name}.{t}")).await;
+    }
+    let cache = pulsus_read::metrics::read_cache::ReadCache::new(
+        pulsus_read::metrics::read_cache::ReadCacheConfig {
+            budget_bytes: 1 << 20,
+            tenant_share_pct: 50,
+            clustered: true,
+        },
+    );
+    let slot = pulsus_read::metrics::rollup::LevelSlot::new();
+    pulsus_read::metrics::rollup::refresh_levels(&slot, &s1, &name, "_dist", Some(CLUSTER_NAME))
+        .await
+        .expect("the levels");
+    let lv = slot.get().expect("levels");
+    assert_eq!(lv.shards, 2, "W4: two shards");
+    let poll = || async {
+        pulsus_read::metrics::read_cache::poll_once(&cache, &s1, &name, Some(CLUSTER_NAME), &slot)
+            .await;
+        assert_eq!(cache.snapshot().poll_failures_total, 0, "W4: a poll failed");
+        cache.level_watermarks().expect("watermarks recorded")
+    };
+    let first = poll().await;
+    assert_eq!(
+        first,
+        today_watermarks(&s1, &name, &lv).await,
+        "W4: first poll"
+    );
+    for (_, w) in levels {
+        assert!(
+            first.contains(&(w, t0 + 12 * w)),
+            "W4: first poll, level {w}: {first:?}"
+        );
+    }
+    exec(&s2, &format!("TRUNCATE TABLE {name}.metric_samples_720s")).await;
+    exec(
+        &s2,
+        &run_row("metric_samples_720s", 720_000, t0 + 5 * 720_000),
+    )
+    .await;
+    let second = poll().await;
+    let today = today_watermarks(&s1, &name, &lv).await;
+    assert!(
+        today.contains(&(720_000, t0 + 5 * 720_000)),
+        "W4: today's statement reads the rebuilt level: {today:?}"
+    );
+    assert_eq!(second, today, "W4: the poll after the rebuild");
+}

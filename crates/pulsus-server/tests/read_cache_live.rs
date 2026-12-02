@@ -2176,3 +2176,261 @@ async fn e4_the_kept_points_end_at_the_answered_steps() {
         "E4: the bucket built since is answered"
     );
 }
+
+// -- issue #917 stage 0: the watermark poll reads from the last watermark ---
+
+/// The two levels W2 and W3 build, with their widths.
+const W_LEVELS: [(&str, i64); 2] = [
+    ("metric_samples_60s", MINUTE),
+    ("metric_samples_720s", 720_000),
+];
+
+/// One run row per insert, each a part of its own: merges are stopped on
+/// both levels first.
+async fn write_run_rows(c: &ChClient, db: &str, table: &str, width: i64, ends: &[i64]) {
+    for &end in ends {
+        exec(
+            c,
+            &format!(
+                "INSERT INTO {db}.{table} (kind, org_id, fingerprint, t_last, t_end) \
+                 VALUES (1, '', 0, {}, {end})",
+                end - width
+            ),
+        )
+        .await;
+    }
+}
+
+/// The levels stopped and emptied, and their merges stopped.
+async fn quiet_levels(db: &str) {
+    stop_levels(db).await;
+    let c = client(db).await;
+    for (t, _) in W_LEVELS {
+        exec(&c, &format!("SYSTEM STOP MERGES {db}.{t}")).await;
+    }
+}
+
+/// A poll's cache, its level list, and the client it reads with.
+struct PollRig {
+    cache: pulsus_read::metrics::read_cache::ReadCache,
+    levels: pulsus_read::metrics::rollup::LevelSlot,
+    c: ChClient,
+    db: String,
+}
+
+impl PollRig {
+    async fn new(db: &str) -> Self {
+        let cache = pulsus_read::metrics::read_cache::ReadCache::new(
+            pulsus_read::metrics::read_cache::ReadCacheConfig {
+                budget_bytes: 1 << 20,
+                tenant_share_pct: 50,
+                clustered: false,
+            },
+        );
+        let rig = PollRig {
+            cache,
+            levels: pulsus_read::metrics::rollup::LevelSlot::new(),
+            c: client(db).await,
+            db: db.to_string(),
+        };
+        rig.discover().await;
+        rig
+    }
+
+    async fn discover(&self) {
+        pulsus_read::metrics::rollup::refresh_levels(&self.levels, &self.c, &self.db, "", None)
+            .await
+            .expect("the levels");
+    }
+
+    /// One poll; the watermarks it recorded.
+    async fn poll(&self) -> Vec<(i64, i64)> {
+        let failures = self.cache.snapshot().poll_failures_total;
+        pulsus_read::metrics::read_cache::poll_once(
+            &self.cache,
+            &self.c,
+            &self.db,
+            None,
+            &self.levels,
+        )
+        .await;
+        assert_eq!(
+            self.cache.snapshot().poll_failures_total,
+            failures,
+            "the poll failed"
+        );
+        self.cache.level_watermarks().expect("watermarks recorded")
+    }
+
+    /// What today's statement, every level read whole, gives: per level the
+    /// least of its shards' newest run-row ends, `0` with none.
+    async fn today(&self) -> Vec<(i64, i64)> {
+        let lv = self.levels.get().expect("levels");
+        let arms: Vec<(usize, &str, Option<i64>)> = lv
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i, l.table.as_str(), None))
+            .collect();
+        let sql = pulsus_read::metrics::read_cache::watermark_sql(&self.db, &arms, false)
+            .expect("a statement");
+        let rows: Vec<(usize, i64)> = self
+            .c
+            .query_strings(
+                &format!(
+                    "SELECT concat(toString(level), ' ', toString(watermark_ms)) AS s FROM ({sql})"
+                ),
+                &QuerySettings::new().set("log_comment", "917-w-today"),
+            )
+            .await
+            .expect("today's statement")
+            .iter()
+            .map(|r| {
+                let (l, w) = r.split_once(' ').expect("two fields");
+                (l.parse().expect("level"), w.parse().expect("watermark"))
+            })
+            .collect();
+        lv.levels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let wm = rows.iter().find(|(r, _)| *r == i).map_or(0, |(_, w)| *w);
+                (l.res_ms, wm)
+            })
+            .collect()
+    }
+
+    /// The newest watermark statement the poll sent on this database:
+    /// `(text, parts selected, marks selected)`.
+    async fn last_statement(&self) -> (String, u64, u64) {
+        exec(&self.c, "SYSTEM FLUSH LOGS").await;
+        let row = self
+            .c
+            .query_strings(
+                &format!(
+                    "SELECT concat(toString(ProfileEvents['SelectedParts']), '\\t', \
+                     toString(ProfileEvents['SelectedMarks']), '\\t', query) AS s \
+                     FROM system.query_log WHERE type = 'QueryFinish' \
+                     AND current_database = '{}' AND log_comment = 'background:read-cache-poll' \
+                     AND query LIKE '%watermark_ms%' ORDER BY event_time_microseconds DESC LIMIT 1",
+                    self.db
+                ),
+                &QuerySettings::new().set("log_comment", "917-w-log"),
+            )
+            .await
+            .expect("query_log")
+            .pop()
+            .expect("a watermark statement");
+        let mut f = row.splitn(3, '\t');
+        let parts = f.next().expect("parts").parse().expect("parts");
+        let marks = f.next().expect("marks").parse().expect("marks");
+        (f.next().expect("text").to_string(), parts, marks)
+    }
+
+    /// The active parts of the two levels W2 builds.
+    async fn active_parts(&self) -> u64 {
+        let tables = W_LEVELS
+            .iter()
+            .map(|(t, _)| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        count(
+            &self.c,
+            &format!(
+                "SELECT toString(count()) AS s FROM system.parts \
+                 WHERE database = '{}' AND table IN ({tables}) AND active",
+                self.db
+            ),
+        )
+        .await
+    }
+}
+
+/// The recorded watermark of the level of width `res`.
+fn wm_of(wms: &[(i64, i64)], res: i64) -> i64 {
+    wms.iter()
+        .find(|(w, _)| *w == res)
+        .map_or_else(|| panic!("no level {res}: {wms:?}"), |(_, m)| *m)
+}
+
+/// W2: two levels built twice. The second poll records the newer
+/// watermarks, the same as today's statement, and reads only the parts that
+/// reach its last watermark, one mark each; read whole, it reads one mark of
+/// every active part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w2_the_poll_reads_each_level_from_its_last_watermark() {
+    skip_unless_live!();
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_w2_it")).await;
+    quiet_levels(db.name()).await;
+    let r = PollRig::new(db.name()).await;
+    let t0 = (now_ms() - 20 * HOUR).div_euclid(DAY_W) * DAY_W;
+    for (t, w) in W_LEVELS {
+        write_run_rows(&r.c, db.name(), t, w, &[t0 + w, t0 + 2 * w, t0 + 3 * w]).await;
+    }
+    let first = r.poll().await;
+    assert_eq!(first, r.today().await, "W2: first poll");
+    for (t, w) in W_LEVELS {
+        assert_eq!(wm_of(&first, w), t0 + 3 * w, "W2: first poll, {t}");
+        write_run_rows(&r.c, db.name(), t, w, &[t0 + 4 * w]).await;
+    }
+    let second = r.poll().await;
+    assert_eq!(second, r.today().await, "W2: second poll");
+    for (t, w) in W_LEVELS {
+        assert_eq!(wm_of(&second, w), t0 + 4 * w, "W2: second poll, {t}");
+    }
+    let (text, parts, marks) = r.last_statement().await;
+    let active = r.active_parts().await;
+    assert_eq!(active, 8, "W2: four parts a level");
+    assert!(
+        parts < active,
+        "W2: the second poll selected {parts} of {active} active parts: {text}"
+    );
+    assert!(
+        marks <= parts,
+        "W2: {marks} marks over {parts} parts: {text}"
+    );
+}
+
+/// A day, the partition width of a level table.
+const DAY_W: i64 = 24 * HOUR;
+
+/// W3: the database dropped and built again between polls, its levels now
+/// ending before the last watermarks. Each poll records today's
+/// watermarks, and the poll after the one that read the new identity reads
+/// every level whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w3_a_recreated_database_is_read_whole() {
+    skip_unless_live!();
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_w3_it")).await;
+    quiet_levels(db.name()).await;
+    let r = PollRig::new(db.name()).await;
+    let t0 = (now_ms() - 20 * HOUR).div_euclid(DAY_W) * DAY_W;
+    for (t, w) in W_LEVELS {
+        write_run_rows(&r.c, db.name(), t, w, &[t0 + 10 * w]).await;
+    }
+    let first = r.poll().await;
+    assert_eq!(first, r.today().await, "W3: first poll");
+    live_db::drop_db(db.name()).await;
+    live_db::build_schema(db.name()).await;
+    quiet_levels(db.name()).await;
+    r.discover().await;
+    for (t, w) in W_LEVELS {
+        write_run_rows(&r.c, db.name(), t, w, &[t0 + 2 * w]).await;
+    }
+    let second = r.poll().await;
+    assert_eq!(
+        second,
+        r.today().await,
+        "W3: the poll that read the new identity"
+    );
+    for (t, w) in W_LEVELS {
+        assert_eq!(wm_of(&second, w), t0 + 2 * w, "W3: second poll, {t}");
+    }
+    let third = r.poll().await;
+    assert_eq!(third, r.today().await, "W3: the poll after");
+    let (text, _, _) = r.last_statement().await;
+    assert!(
+        !text.contains("t_end >="),
+        "W3: the poll after the identity change reads whole: {text}"
+    );
+}
