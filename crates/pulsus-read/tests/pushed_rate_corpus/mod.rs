@@ -770,20 +770,19 @@ pub struct Harness {
 }
 
 /// Creates `db`, seeds `fx` at the anchor `t`, warms one label cache and
-/// builds two engines over it, the push on and off. `cap` lowers the
-/// pushed engine's series-steps cap.
-pub async fn harness(db: &str, t: i64, fx: &[SeedSeries], cap: Option<usize>) -> Harness {
+/// builds two engines over it, the push on and off.
+pub async fn harness(db: &str, t: i64, fx: &[SeedSeries]) -> Harness {
     let (bootstrap, client) = fresh_database(db).await;
     seed(&client, fx, t).await;
-    engines(bootstrap, client, db, t, cap).await
+    engines(bootstrap, client, db, t).await
 }
 
 /// Issue #579 part 3: [`harness`] over a corpus written by SQL statements,
 /// run in order in the fresh database.
-pub async fn harness_sql(db: &str, t: i64, statements: &[String], cap: Option<usize>) -> Harness {
+pub async fn harness_sql(db: &str, t: i64, statements: &[String]) -> Harness {
     let (bootstrap, client) = fresh_database(db).await;
     execute_all(&client, statements).await;
-    engines(bootstrap, client, db, t, cap).await
+    engines(bootstrap, client, db, t).await
 }
 
 /// Runs `statements` in order, failing the test on the first error.
@@ -810,27 +809,18 @@ pub async fn fresh_database(db: &str) -> (ChClient, ChClient) {
 }
 
 /// The label cache, refreshed once, and the two engines over it.
-async fn engines(
-    bootstrap: ChClient,
-    client: ChClient,
-    db: &str,
-    t: i64,
-    cap: Option<usize>,
-) -> Harness {
+async fn engines(bootstrap: ChClient, client: ChClient, db: &str, t: i64) -> Harness {
     let cache = Arc::new(LabelCache::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
     cache.refresh().await.expect("refresh");
     assert!(cache.is_warm());
-    let mut pushed = MetricsEngine::new(
+    let pushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
         engine_config(db, true),
     );
-    if let Some(cap) = cap {
-        pushed = pushed.with_pushed_series_steps_cap(cap);
-    }
     let unpushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),

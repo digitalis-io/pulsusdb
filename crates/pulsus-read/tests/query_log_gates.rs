@@ -8350,7 +8350,7 @@ async fn the_cpu_query_sends_groups_not_samples() {
     use pushed_rate_corpus::{ISSUE_QUERY, anchor, cpu_corpus, harness, statements_since};
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_cpu_query");
-    let h = harness(&db, t, &cpu_corpus(t), None).await;
+    let h = harness(&db, t, &cpu_corpus(t)).await;
     let p = h.day(60_000);
     let marker = pushed_rate_corpus::server_marker(&h.admin).await;
     let r = pushed_rate_corpus::Harness::run(&h.pushed, ISSUE_QUERY, &p).await;
@@ -8397,7 +8397,7 @@ async fn the_series_panel_sends_runs_not_samples() {
     use pushed_rate_corpus::{anchor, harness, statements_since};
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_series_panel");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t), None).await;
+    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
     let p = pulsus_read::MetricQueryParams {
         start_ms: t - 6 * multi_name_corpus::HOUR_MS,
         end_ms: t,
@@ -8428,34 +8428,22 @@ async fn the_series_panel_sends_runs_not_samples() {
 }
 
 /// Issue #579 part 2, T3: `sum(rate({__name__=~"node_.+"}[5m]))` sends one
-/// shape-A statement per time chunk and no raw fetch.
+/// shape-A statement and no raw fetch. Issue #904 part 3: one statement
+/// over the whole grid, however many series x steps (1,016 series x 1,441
+/// steps here).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multi_name_rate_is_one_statement_per_chunk() {
+async fn multi_name_rate_is_one_statement() {
     skip_unless_live!();
-    use pulsus_read::metrics::grouped::{Grid, PUSHED_SERIES_STEPS_PER_STATEMENT, time_chunks};
     use pushed_rate_corpus::{anchor, harness, statements_since};
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_multi_rate");
     let fx = multi_name_corpus::multi_name_corpus(t);
-    let series = fx.iter().filter(|s| s.metric.starts_with("node_")).count();
-    let h = harness(&db, t, &fx, None).await;
+    let h = harness(&db, t, &fx).await;
     let p = pulsus_read::MetricQueryParams {
         start_ms: t - 6 * multi_name_corpus::HOUR_MS,
         end_ms: t,
         step_ms: 15_000,
     };
-    let points = u32::try_from((p.end_ms - p.start_ms) / p.step_ms + 1).expect("points");
-    let chunks = time_chunks(
-        Grid {
-            start_ms: p.start_ms,
-            step_ms: p.step_ms,
-            points,
-            lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
-        },
-        series,
-        PUSHED_SERIES_STEPS_PER_STATEMENT,
-    )
-    .len();
     let marker = pushed_rate_corpus::server_marker(&h.admin).await;
     let q = "sum(rate({__name__=~\"node_.+\"}[5m]))";
     let r = pushed_rate_corpus::Harness::run(&h.pushed, q, &p).await;
@@ -8465,29 +8453,25 @@ async fn multi_name_rate_is_one_statement_per_chunk() {
         .iter()
         .map(|s| (s.result_rows, s.query.chars().take(160).collect()))
         .collect();
-    assert_eq!(
-        sent.len(),
-        chunks,
-        "{series} series x {points} steps is {chunks} statements: {summary:?}"
-    );
+    assert_eq!(sent.len(), 1, "one statement for the node: {summary:?}");
     assert!(
         sent.iter().all(|s| s.query.contains("AS range_ms")),
-        "every statement is shape A: {summary:?}"
+        "the statement is shape A: {summary:?}"
     );
     h.finish().await;
 }
 
 /// Issue #579 part 3, T2: at 100,000 series, above the label cache's cap,
-/// a shape-A node sends its statements one after another, each reading
-/// its series through the selector's ID statement: no ID literal, and
-/// every statement under 64 KiB.
+/// a shape-A node reads its series through the selector's ID statement: no
+/// ID literal, and its statement under 64 KiB. Issue #904 part 3: one
+/// statement over the whole grid, and no series count sent before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shape_a_sends_no_id_list() {
     skip_unless_live!();
     use pushed_rate_corpus::{anchor, harness_sql, scale_corpus_sql, statements_since};
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_qlog_p3_no_id_list");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false), None).await;
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false)).await;
     let p = h.ten_minutes(60_000);
     for q in [
         "sum(rate(cpu_seconds[5m]))",
@@ -8507,16 +8491,16 @@ async fn shape_a_sends_no_id_list() {
                 )
             })
             .collect();
-        let mut shape_a: Vec<_> = sent
-            .iter()
-            .filter(|s| s.query.contains("AS range_ms"))
-            .collect();
         assert_eq!(
-            shape_a.len(),
-            2,
-            "{q}: 100,000 series x 11 steps is two statements: {summary:?}"
+            sent.len(),
+            1,
+            "{q}: 100,000 series x 11 steps is one statement: {summary:?}"
         );
-        for s in &shape_a {
+        assert!(
+            sent[0].query.contains("AS range_ms"),
+            "{q}: the statement is shape A: {summary:?}"
+        );
+        for s in &sent {
             assert!(
                 !s.query.contains("toUInt128(")
                     && !s.query.contains("fingerprint IN ('")
@@ -8529,14 +8513,67 @@ async fn shape_a_sends_no_id_list() {
                 s.query.len()
             );
         }
-        shape_a.sort_by_key(|s| s.start_us);
-        for pair in shape_a.windows(2) {
-            assert!(
-                pair[1].start_us >= pair[0].end_us,
-                "{q}: two statements of one node ran at once: {} started before {} ended",
-                pair[1].start_us,
-                pair[0].end_us
-            );
+    }
+    h.finish().await;
+}
+
+/// Issue #904 part 3, T2: a listed node of 40,000 series x 31 steps
+/// (1,240,000 series-steps, over the 1,048,576 the node was once split by
+/// time at) is one statement, and answers as the in-process route does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_rate_node_is_one_statement_at_any_size() {
+    skip_unless_live!();
+    use pushed_rate_corpus::{anchor, harness_sql, scale_corpus_sql, statements_since};
+    let t = anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_qlog_p3_listed_one");
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 40_000, false)).await;
+    let p = pulsus_read::MetricQueryParams {
+        start_ms: t - 1_800_000,
+        end_ms: t,
+        step_ms: 60_000,
+    };
+    for q in [
+        "sum(rate(cpu_seconds[5m]))",
+        "count by (mode) (rate(cpu_seconds[5m]))",
+    ] {
+        // The pushed engine alone between the marker and the read of the
+        // log, so every statement counted is the pushed node's.
+        let marker = pushed_rate_corpus::server_marker(&h.admin).await;
+        let pushed = pushed_rate_corpus::Harness::run(&h.pushed, q, &p).await;
+        let sent = statements_since(&h.admin, &h.db, &marker).await;
+        let summary: Vec<(u64, String)> = sent
+            .iter()
+            .map(|s| (s.result_rows, s.query.chars().take(120).collect()))
+            .collect();
+        assert_eq!(
+            sent.len(),
+            1,
+            "{q}: 40,000 series x 31 steps is one statement: {summary:?}"
+        );
+        assert!(
+            sent[0].query.contains("AS range_ms"),
+            "{q}: the statement is shape A: {summary:?}"
+        );
+        let unpushed = pushed_rate_corpus::Harness::run(&h.unpushed, q, &p).await;
+        assert!(!pushed.answer.is_empty(), "{q}");
+        assert_eq!(
+            pushed.answer, unpushed.answer,
+            "{q}: the pushed answer differs from the in-process one"
+        );
+        if q.starts_with("count by (mode)") {
+            // 40,000 series over 8 modes, 5,000 each, every one with two
+            // samples or more in each 5 m window from t - 15 m to t - 2 m.
+            assert_eq!(pushed.answer.len(), 8, "{q}: {:?}", pushed.answer);
+            let five_thousand = format!("{:016x}", 5000f64.to_bits());
+            for line in &pushed.answer {
+                for ts in (t - 900_000..=t - 120_000).step_by(60_000) {
+                    let cell = format!("{ts}:{five_thousand}");
+                    assert!(
+                        line.split(' ').any(|w| w.split(',').any(|c| c == cell)),
+                        "{q}: no {cell} in {line}"
+                    );
+                }
+            }
         }
     }
     h.finish().await;
@@ -16314,7 +16351,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r1");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 1_200, true), None).await;
+        let h = harness_sql(&db, t, &scale_corpus_sql(t, 1_200, true)).await;
         let p = h.ten_minutes(60_000);
         let (answer, s) = sent(&h, &h.unpushed, "cpu_seconds", &p).await;
         record("R1", t, &answer);
@@ -16335,7 +16372,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r2");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true), None).await;
+        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
         let engine = engine_with_cache(&db, 5, false).await;
         let p = h.ten_minutes(60_000);
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &p).await;
@@ -16360,7 +16397,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r3");
-        let h = harness_sql(&db, t, &small_corpus_sql(t), None).await;
+        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
         let engine = engine_with_cache(&db, 50_000, true).await;
         let p = h.ten_minutes(60_000);
         let (answer, s) = sent(&h, &engine, "info(ra)", &p).await;
@@ -16385,7 +16422,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r4");
-        let h = harness_sql(&db, t, &small_corpus_sql(t), None).await;
+        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
         let p = h.ten_minutes(60_000);
         let (answer, s) = sent(&h, &h.unpushed, r#"{__name__=~"ra|rb"}"#, &p).await;
         record("R4", t, &answer);
@@ -16400,7 +16437,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r5");
-        let h = harness_sql(&db, t, &small_corpus_sql(t), None).await;
+        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
         let p = h.ten_minutes(60_000);
         let (answer, s) = sent(&h, &h.unpushed, r#"{job="x"}"#, &p).await;
         record("R5", t, &answer);
@@ -16416,7 +16453,7 @@ mod one_raw_statement {
         skip_unless_live!();
         let t = anchor();
         let db = pulsus_testkit::test_db("pulsus_read_it_qlog_835_r8");
-        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true), None).await;
+        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
         let p = h.ten_minutes(60_000);
         // The sum over a float and a histogram rate answers nothing; the
         // statements are what this checks.
@@ -16454,7 +16491,7 @@ mod one_raw_statement {
             ),
         ] {
             let db = pulsus_testkit::test_db(&format!("pulsus_read_it_qlog_835_r4c_{id}"));
-            let h = harness_sql(&db, t, &corpus, None).await;
+            let h = harness_sql(&db, t, &corpus).await;
             let p = h.ten_minutes(60_000);
             let (whole, s) = sent(&h, &h.unpushed, q, &p).await;
             assert_eq!(s.len(), 1, "R4c {id}: {:#?}", brief(&s));
@@ -16530,7 +16567,7 @@ mod one_raw_statement {
             "OPTIMIZE TABLE metric_labels FINAL".to_string(),
             "OPTIMIZE TABLE metric_series FINAL".to_string(),
         ];
-        let h = harness_sql(&db, t, &corpus, None).await;
+        let h = harness_sql(&db, t, &corpus).await;
         let p = h.ten_minutes(60_000);
         let memory = |marker: String| {
             let admin = &h.admin;

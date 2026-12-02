@@ -748,12 +748,11 @@ static P: Shared = Shared::new(
         "the_panel_sends_groups_not_level_rows",
         "a_vector_match_under_an_aggregate_answers_as_in_process",
         "unpushed_shapes_take_todays_route",
-        "a_split_level_node_reads_its_prefix",
         "a_filled_request_pushes_both_reads",
         "a_panel_at_a_level_is_one_statement",
         "an_in_process_routed_selector_is_one_statement",
         "a_node_the_cache_cannot_list_is_one_statement",
-        "a_listed_and_an_unlisted_side_are_gated_over_the_cap",
+        "a_listed_and_an_unlisted_side_are_one_statement",
     ],
 );
 static H: Shared = Shared::new(
@@ -3719,71 +3718,6 @@ async fn a_histogram_side_falls_back() {
     assert_eq!(a.cells(), b.cells(), "the fallback answers as in process");
 }
 
-/// **T6 (issue #579 part 4): a node split by time reads its whole prefix**
-/// in every chunk: at a cap of 8,192 series-steps the panel is 3
-/// statements and `sum` over one metric 2, and e12's reset 4 minutes 30 seconds
-/// before the panel's second chunk counts in both.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_split_level_node_reads_its_prefix() {
-    skip_unless_live!();
-    let (built, end) = P.lease("a_split_level_node_reads_its_prefix").await;
-    let db = &built.db().to_string();
-    // Unique to this run: the log keeps every earlier run's statements
-    // under the same database name.
-    let comment = format!("{db}_split_{}", now_ms());
-    let on = built
-        .pushed_engine(Some(&comment))
-        .await
-        .with_pushed_series_steps_cap(8_192);
-    let off = built.engine(true, None).await;
-    let p = range(end - 15 * HOUR, end, 2 * MIN);
-    let mut failures = Vec::new();
-    for (q, more) in [
-        (PANEL, "(+2 more statements like this one, split by time)"),
-        (
-            "sum(rate(p_rx_total[2m15s]))",
-            "(+1 more statements like this one, split by time)",
-        ),
-    ] {
-        let (a, _, f) = pushed_against_in_process(&on, &off, q, &p).await;
-        failures.extend(f);
-        let notes: Vec<String> = a
-            .explain
-            .stages
-            .iter()
-            .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined:"))
-            .map(|s| s.note.clone().unwrap_or_default())
-            .collect();
-        if notes != [more] {
-            failures.push(format!("{q}: notes {notes:?}, want {more}"));
-        }
-    }
-    // The panel's chunks start where e12 was placed for: 46 series, 8,192 /
-    // 46 = 178 steps a chunk, the second at end − 15 h + 356 min.
-    let mut starts: Vec<i64> = statements(&built.admin, &comment)
-        .await
-        .iter()
-        // The panel's statements: the join's pairing names the left
-        // member's rank (a known side's members carry no metric name).
-        .filter(|(q, _)| q.starts_with("WITH ") && q.contains("p.rank AS rank, l.gi AS gi"))
-        .filter_map(|(q, _)| {
-            q.strip_prefix("WITH ")?
-                .split_once(" AS grid_start")?
-                .0
-                .parse()
-                .ok()
-        })
-        .collect();
-    starts.sort_unstable();
-    built.finish().await;
-    assert!(failures.is_empty(), "T6:\n{}", failures.join("\n"));
-    assert_eq!(
-        starts.get(1).copied(),
-        Some(end - 15 * HOUR + 356 * MIN),
-        "the panel's second chunk starts at end − 15 h + 356 min: {starts:?}"
-    );
-}
-
 // ------------------------------------------ issue #18 part 2a, corpus P2
 
 /// Corpus P2 (issue #18 part 2a, plan section 11): corpus P with its `p2`
@@ -5689,21 +5623,9 @@ fn brief(sent: &[LoggedRead]) -> Vec<String> {
 }
 
 /// The text of `sql` with every gate condition of issue #810 replaced by
-/// `1`: the cap gate, the level reads' `hist_n = 0` and the raw arms'
-/// `hist_n > 0`.
+/// `1`: the level reads' `hist_n = 0` and the raw arms' `hist_n > 0`.
 fn ungated(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut rest = sql;
-    let gate = "series_n * grid_n <= ";
-    while let Some(at) = rest.find(gate) {
-        out.push_str(&rest[..at]);
-        out.push('1');
-        let tail = &rest[at + gate.len()..];
-        let digits = tail.chars().take_while(|c| c.is_ascii_digit()).count();
-        rest = &tail[digits..];
-    }
-    out.push_str(rest);
-    out.replace("hist_n = 0", "1").replace("hist_n > 0", "1")
+    sql.replace("hist_n = 0", "1").replace("hist_n > 0", "1")
 }
 
 /// The rows `sql` reads, sent on its own under the settings a routed
@@ -6178,9 +6100,7 @@ async fn a_level_with_no_rows_reads_as_rollup() {
     assert!(failures.is_empty(), "T8:\n{}", failures.join("\n"));
 }
 
-/// **T10 (issue #810, D10): a node the cache cannot list is one statement**,
-/// and over the cap the first statement returns only the count, its level
-/// reads gated off.
+/// **T10 (issue #810, D10): a node the cache cannot list is one statement.**
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_the_cache_cannot_list_is_one_statement() {
     skip_unless_live!();
@@ -6197,18 +6117,15 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
         cache_config(&db),
     ));
     let mut failures = Vec::new();
-    for (what, cap, want) in [("a", None, 1usize), ("b", Some(8_192usize), 3)] {
+    for (what, want) in [("a", 1usize)] {
         let comment = comment_for(&db, &format!("t10{what}"));
-        let mut e = MetricsEngine::new(
+        let e = MetricsEngine::new(
             built.client().await,
             Arc::clone(&cold),
             engine_config(&db, true),
         )
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(&comment);
-        if let Some(cap) = cap {
-            e = e.with_pushed_series_steps_cap(cap);
-        }
         let a = ask(&e, &t, q, &p).await;
         if vector_or_matrix(&a) != warm || warm.is_empty() {
             failures.push(format!("({what}) differs from the warm pushed engine"));
@@ -6220,23 +6137,6 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
                 sent.len(),
                 brief(&sent)
             ));
-            continue;
-        }
-        if what == "b" {
-            // The fetch window: the 2 m15 s range rounded to 3 m (60 s × 3)
-            // and the lookback, before the first step.
-            let l = level_rows_of(
-                &built.admin,
-                &db,
-                "metric_samples_60s",
-                "p_rx_total",
-                "",
-                (p.start_ms - 3 * MIN - LOOKBACK, p.end_ms),
-            )
-            .await;
-            let (_, _, f) =
-                gate_check(&built.admin, &db, &sent[0].query, "metric_samples_60s", l).await;
-            failures.extend(f.into_iter().map(|f| format!("(b) {f}")));
         }
     }
     built.finish().await;
@@ -6697,13 +6597,13 @@ async fn nothing_after_the_last_step_is_read() {
     assert!(failures.is_empty(), "T14:\n{}", failures.join("\n"));
 }
 
-/// **T15 (issue #810, D10): a listed and an unlisted side are gated over
-/// the cap.**
+/// **T15 (issue #810, D10): a listed and an unlisted side are one
+/// statement**, ungated (issue #904 part 3).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_listed_and_an_unlisted_side_are_gated_over_the_cap() {
+async fn a_listed_and_an_unlisted_side_are_one_statement() {
     skip_unless_live!();
     let (built, end) = P
-        .lease("a_listed_and_an_unlisted_side_are_gated_over_the_cap")
+        .lease("a_listed_and_an_unlisted_side_are_one_statement")
         .await;
     let db = built.db().to_string();
     let mut cfg = cache_config(&db);
@@ -6717,7 +6617,6 @@ async fn a_listed_and_an_unlisted_side_are_gated_over_the_cap() {
     let comment = comment_for(&db, "t15");
     let on = MetricsEngine::new(built.client().await, cache, engine_config(&db, true))
         .with_rollup_levels(Arc::clone(&built.slot))
-        .with_pushed_series_steps_cap(8_192)
         .with_query_log_comment(&comment);
     let q = "sum by (instance) (rate(p_rx_total[2m15s]) + rate(p_tx_total{instance=~\"i0|i1\"}[2m15s]))";
     let p = range(end - 15 * HOUR, end, 2 * MIN);
@@ -6726,21 +6625,12 @@ async fn a_listed_and_an_unlisted_side_are_gated_over_the_cap() {
     let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
     let sent = logged(&built.admin, &comment).await;
     let mut failures = Vec::new();
-    if sent.len() != 3 {
-        failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
-    } else {
-        let k = level_rows_of(
-            &built.admin,
-            &db,
-            "metric_samples_60s",
-            "p_tx_total",
-            " AND JSONExtractString(labels, 'instance') IN ('i0', 'i1')",
-            (p.start_ms - 3 * MIN - LOOKBACK, p.end_ms),
-        )
-        .await;
-        let (_, _, f) =
-            gate_check(&built.admin, &db, &sent[0].query, "metric_samples_60s", k).await;
-        failures.extend(f);
+    if sent.len() != 1 || sent[0].query.contains("series_n") {
+        failures.push(format!(
+            "{} statements, want one without series_n: {:#?}",
+            sent.len(),
+            brief(&sent)
+        ));
     }
     if vector_or_matrix(&a) != vector_or_matrix(&b) || vector_or_matrix(&b).is_empty() {
         failures.push("differs from the in-process engine".to_string());
@@ -7014,7 +6904,9 @@ fn w904_land(db: &str, end: i64) -> Vec<String> {
                            '\",\"k4\":\"d', toString(s % 11), '\",\"k5\":\"e', toString(s % 13), \
                            '\",\"k6\":\"f', toString(s % 17), '\",\"k7\":\"g', toString(s % 19), \
                            '\",\"k8\":\"h', toString(s % 23), '\"}}') AS labels, \
-                    bitOr(bitShiftLeft(toUInt128(cityHash64(metric, s)), 64), toUInt128(xxHash64(metric, s))) AS fp \
+                    bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+                          bitAnd(bitOr(bitShiftLeft(toUInt128(cityHash64(metric, s)), 64), toUInt128(xxHash64(metric, s))), \
+                                 bitShiftLeft(toUInt128(1), 96) - 1)) AS fp \
              FROM numbers(4000)"
         ),
         format!(
@@ -7039,10 +6931,13 @@ fn w904_land(db: &str, end: i64) -> Vec<String> {
 /// pass the server's 50,000-node limit. (a) three aggregates answer
 /// bit-equal to the in-process route; (b) `count by (k3)` has its literal
 /// answer; (c) each is one statement and the two-aggregate query two, all
-/// naming their members by the JSON form; (d) a split node this large
-/// takes today's route, one statement; (e) a split node under the limit is
-/// pushed as before, two statements; (f) at and just over the text cap,
-/// one statement each and no more rows read when pushed.
+/// naming their members by the JSON form; (d) over 1,048,576 series x
+/// steps a node this large takes today's route, one statement (part 1's
+/// rule, kept); (e) a node under the limit at that size is pushed in one
+/// statement, where two were sent before issue #904 part 3; (g) a node the
+/// label cache cannot list is one statement, uncounted; (f) at and just
+/// over the text cap, one statement each and no more rows read when
+/// pushed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     skip_unless_live!();
@@ -7114,17 +7009,19 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (d) split, listed and large: today's route, one statement.
+    // (d) to (g) over 346 steps: 4,000 series x 346 = 1,384,000 and
+    // 3,200 x 346 = 1,107,200 series-steps, both over 1,048,576.
+    let pl = range(end - 346 * MIN, end - MIN, MIN);
+    let off_pl = ask(&off, &t, sum_q, &pl).await;
+
+    // (d) listed, large and past the series-steps limit: today's route,
+    // one statement.
     let c_d = format!("{db}_w904d_{}", now_ms());
-    let split = built
-        .pushed_engine(Some(&c_d))
-        .await
-        .with_pushed_series_steps_cap(500_000);
-    let d = ask(&split, &t, sum_q, &p).await;
+    let d = ask(&built.pushed_engine(Some(&c_d)).await, &t, sum_q, &pl).await;
     if !d.declines().contains(&"declined: SplitListedMembers") {
         failures.push(format!("(d) declines {:?}", d.declines()));
     }
-    if vector_or_matrix(&d) != vector_or_matrix(&sum_off) {
+    if vector_or_matrix(&d) != vector_or_matrix(&off_pl) || vector_or_matrix(&off_pl).is_empty() {
         failures.push("(d) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_d).await;
@@ -7142,25 +7039,56 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (e) split, listed and small: pushed in two statements, as before.
+    // (e) listed, under the member limit, past the series-steps limit:
+    // pushed in one statement.
     let c_e = format!("{db}_w904e_{}", now_ms());
-    let small = built
-        .pushed_engine(Some(&c_e))
-        .await
-        .with_pushed_series_steps_cap(100_000);
-    failures.extend(
-        pushed_against_in_process(&small, &off, "sum(rate(w904_total{k3=\"c0\"}[5m]))", &p)
-            .await
-            .2,
-    );
+    let e_engine = built.pushed_engine(Some(&c_e)).await;
+    let e_q = "sum(rate(w904_total{k2!=\"b0\"}[5m]))";
+    let (e_on, _, f) = pushed_against_in_process(&e_engine, &off, e_q, &pl).await;
+    failures.extend(f.into_iter().map(|f| format!("(e) {f}")));
     let sent = statements(&built.admin, &c_e).await;
-    if sent.len() != 2
+    if sent.len() != 1
         || sent
             .iter()
             .any(|(q, _)| !q.contains("JSONExtractKeysAndValues(m.3"))
     {
         failures.push(format!(
-            "(e) {} statements, want 2 with the JSON members",
+            "(e) {} statements, want 1 with the JSON members",
+            sent.len()
+        ));
+    }
+    let notes: Vec<&String> = e_on
+        .explain
+        .stages
+        .iter()
+        .filter(|s| s.name == "pushed_aggregate")
+        .filter_map(|s| s.note.as_ref())
+        .collect();
+    if !notes.is_empty() {
+        failures.push(format!("(e) pushed_aggregate notes {notes:?}"));
+    }
+
+    // (g) the label cache never refreshed: one statement, no series count.
+    let c_g = format!("{db}_w904g_{}", now_ms());
+    let cold = Arc::new(LabelCache::new(
+        ChClient::new(test_config(db)).await.expect("connect"),
+        cache_config(db),
+    ));
+    let g_engine = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+        .with_rollup_levels(Arc::clone(&built.slot))
+        .with_query_log_comment(&c_g);
+    let g = ask(&g_engine, &t, sum_q, &pl).await;
+    if vector_or_matrix(&g) != vector_or_matrix(&off_pl) {
+        failures.push("(g) differs from the in-process answer".to_string());
+    }
+    let sent = statements(&built.admin, &c_g).await;
+    if sent.len() != 1 || sent[0].0.contains("series_n") {
+        let heads: Vec<&str> = sent
+            .iter()
+            .map(|(q, _)| q.lines().next().unwrap_or(""))
+            .collect();
+        failures.push(format!(
+            "(g) {} statements, want one without series_n: {heads:?}",
             sent.len()
         ));
     }
