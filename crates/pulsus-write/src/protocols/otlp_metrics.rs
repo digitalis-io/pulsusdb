@@ -1152,16 +1152,22 @@ fn emit_number_point(
             return Ok(());
         }
     };
-    let Some(raw_value) = resolve_number_value(dp.value.as_ref()) else {
-        reject_point(out, || {
-            format!(
-                "metric {}: data point has no recognized value field",
-                diag_snippet(&name, DIAG_SNIPPET_MAX_BYTES)
-            )
-        });
-        return Ok(());
+    let value = match resolve_number_value(dp.value.as_ref()) {
+        Some(raw) => stale_or(dp.flags, raw),
+        // The reference appends its zero and then overwrites it with the
+        // stale marker (`number_data_points.go:54-63 @ v3.13.0`): a flagged
+        // point is the end-of-series marker whatever its value fields hold.
+        None if is_stale(dp.flags) => f64::from_bits(STALE_NAN_BITS),
+        None => {
+            reject_point(out, || {
+                format!(
+                    "metric {}: data point has no recognized value field",
+                    diag_snippet(&name, DIAG_SNIPPET_MAX_BYTES)
+                )
+            });
+            return Ok(());
+        }
     };
-    let value = stale_or(dp.flags, raw_value);
     let ctx = DataPointContext::new(out, expanded_bytes, base, &dp.attributes, unix_milli)?;
     let fingerprint = emit_sample(
         out,
@@ -2201,7 +2207,8 @@ fn resolve_timestamp_ms(time_unix_nano: u64) -> Result<i64, String> {
 /// accepted, matches Prometheus's own `float64` sample model). `None`
 /// (neither oneof variant set) is an invalid data point per the OTLP spec's
 /// own doc comment ("considered invalid when one of the recognized value
-/// fields is not present") — the caller rejects it.
+/// fields is not present") — the caller rejects it, unless the point is
+/// flagged no-recorded-value, which makes it the stale marker.
 fn resolve_number_value(value: Option<&number_data_point::Value>) -> Option<f64> {
     match value {
         Some(number_data_point::Value::AsDouble(d)) => Some(*d),
