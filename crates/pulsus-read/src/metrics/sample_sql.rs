@@ -9,11 +9,13 @@
 //! `tests/query_log_gates.rs`… no, in the SQL-plan snapshot tests
 //! (`tests/metrics_sql_snapshots.rs`).
 //!
-//! **No metric name reaches a sample statement** (issue #623): the sample
-//! tables are keyed `(org_id, fingerprint, unix_milli)`, no name in it,
-//! so every read is an exact ID list (or the fallback's ID sub-query) and
-//! a time range. The one string literal here is [`names_predicate`]'s, for
-//! the explained read. Fingerprints enter as [`FpLiteral`]s and render as
+//! **No metric name reaches a `metric_samples` statement** (issue #623):
+//! the sample tables are keyed `(org_id, fingerprint, unix_milli)`, no name
+//! in it, so every read is an exact ID list (or the fallback's ID
+//! sub-query) and a time range. A read of `metric_landing`
+//! ([`FloatSource::Landing`]) carries the name, because that table is keyed
+//! by it. The other string literal here is [`names_predicate`]'s, for the
+//! explained read. Fingerprints enter as [`FpLiteral`]s and render as
 //! `'<decimal>'` set elements (issue #399; no escaping surface — they come from
 //! [`super::labels::Resolution::Fingerprints`] or a resolved
 //! `SqlFallback`, never from unescaped user text). No function in this
@@ -184,6 +186,47 @@ pub fn sample_fetch_multi(
     ))
 }
 
+/// `metric_landing`'s 5-minute block, the second column of its sorting key
+/// (`schema/schema.sql`).
+pub const LANDING_BLOCK: &str = "intDiv(unix_milli, 300000)";
+
+/// Where a float read takes its samples from (issue #912).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatSource<'a> {
+    /// `metric_samples` (or its wrapper).
+    Samples(&'a str),
+    /// `metric_landing`'s kind-0 rows (or its wrapper's), for one metric
+    /// name.
+    Landing {
+        table: &'a str,
+        metric_name: &'a str,
+    },
+}
+
+impl FloatSource<'_> {
+    /// The table the float part names.
+    pub fn table(&self) -> &str {
+        match self {
+            FloatSource::Samples(table) | FloatSource::Landing { table, .. } => table,
+        }
+    }
+
+    /// The conditions that go before `org_id = …`: empty for
+    /// [`FloatSource::Samples`]; for [`FloatSource::Landing`] the kind, the
+    /// 5-minute blocks `(lo, hi]` lies in, named as the key names them, and
+    /// the metric name.
+    pub fn scope(&self, lower_excl_ms: i64, upper_incl_ms: i64) -> String {
+        match self {
+            FloatSource::Samples(_) => String::new(),
+            FloatSource::Landing { metric_name, .. } => format!(
+                "kind = 0 AND {LANDING_BLOCK} BETWEEN intDiv({lower_excl_ms}, 300000) \
+                 AND intDiv({upper_incl_ms}, 300000) AND metric_name = {} AND ",
+                ch_string(metric_name)
+            ),
+        }
+    }
+}
+
 /// How a paired read names its series (#835 addendum): a literal list, or
 /// an ID statement inlined as a sub-query.
 #[derive(Debug, Clone, Copy)]
@@ -198,7 +241,7 @@ pub enum PairedSeries<'a> {
 /// [`hist_sample_fetch`]'s with every column `hs.`) and its own order.
 pub fn paired_fetch(
     tenant: &Tenant,
-    samples_table: &str,
+    floats: FloatSource<'_>,
     hist_table: &str,
     series: PairedSeries<'_>,
     lower_excl_ms: i64,
@@ -207,6 +250,8 @@ pub fn paired_fetch(
     use super::rollup::HIST_TUPLE;
     let org = tenant.sql_literal();
     let window = window_predicate(lower_excl_ms, upper_incl_ms);
+    let samples_table = floats.table();
+    let scope = floats.scope(lower_excl_ms, upper_incl_ms);
     let (float_series, hist_series) = match series {
         PairedSeries::List(fps) => (
             fingerprints_predicate(fps),
@@ -225,7 +270,7 @@ pub fn paired_fetch(
     format!(
         "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM {samples_table}\n\
-WHERE org_id = {org} AND {window}\n  AND {float_series}\n\
+WHERE {scope}org_id = {org} AND {window}\n  AND {float_series}\n\
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
 UNION ALL\n\
 (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
@@ -397,6 +442,58 @@ mod tests {
     /// as `&[fp(101), fp(205)]` after the identity widened (issue #498).
     fn fp(v: u128) -> FpLiteral {
         Fingerprint::from_raw(v).sql_literal()
+    }
+
+    /// **U1 (issue #912).** A landing read is today's paired statement
+    /// with the float part naming `metric_landing`, its kind, its blocks and
+    /// the name; the histogram part is unchanged.
+    #[test]
+    fn a_landing_read_names_its_kind_blocks_and_name() {
+        let got = paired_fetch(
+            &no_tenant(),
+            FloatSource::Landing {
+                table: "metric_landing",
+                metric_name: "m",
+            },
+            "metric_hist_samples",
+            PairedSeries::List(&[fp(101), fp(205)]),
+            1000,
+            2000,
+        );
+        let want = "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, \
+CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
+Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h
+FROM metric_landing
+WHERE kind = 0 AND intDiv(unix_milli, 300000) BETWEEN intDiv(1000, 300000) AND intDiv(2000, 300000) \
+AND metric_name = 'm' AND org_id = '' AND unix_milli > 1000 AND unix_milli <= 2000
+  AND fingerprint IN ('101', '205')
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))
+UNION ALL
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., \
+[CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, \
+hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, \
+hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), \
+'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), \
+Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]
+FROM metric_hist_samples AS hs
+WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 2000
+  AND hs.fingerprint IN ('101', '205')
+ORDER BY hs.fingerprint, hs.unix_milli)";
+        assert_eq!(got, want);
+    }
+
+    /// **U6 (issue #912).** The block the landing read names is the one
+    /// `metric_landing` is sorted by, so the key and the read change
+    /// together.
+    #[test]
+    fn the_landing_block_is_the_tables_own_key_column() {
+        let key = format!(
+            "ORDER BY (kind, {LANDING_BLOCK}, org_id, metric_name, fingerprint, unix_milli)"
+        );
+        assert!(
+            pulsus_schema::SCHEMA_SQL.contains(&key),
+            "schema/schema.sql does not sort metric_landing by {key}"
+        );
     }
 
     /// The four values where a bare decimal and the exact call form first

@@ -1247,7 +1247,7 @@ const METRICS_PUSH_PARAGRAPHS: &str = r##"**How a metrics push is written.** A m
 
 A synchronous push is answered as the last column says; one sent with `X-Pulsus-Async: 1` is answered `202` once admitted. On a cluster ClickHouse divides the samples insert into one block per shard its series select, and the descriptors insert is one block on one shard.
 
-**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. So the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of the samples insert, a synchronous push is answered `500` and one sent with `X-Pulsus-Async: 1` has already been answered `202` at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires."##;
+**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. So the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose readers each count a repeated row once (the first rollup level's build and the PromQL read of recent data, a float read of one metric name that `docs/schemas.md` §2.2 describes, drop exact repeats of a sample, and the label cache's registration feed keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of the samples insert, a synchronous push is answered `500` and one sent with `X-Pulsus-Async: 1` has already been answered `202` at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires."##;
 
 /// `docs/api.md`'s `Idempotency-Key` row, its third cell (issue #494 part 1b).
 const IDEMPOTENCY_KEY_CELL: &str = r##"issue #494, extended to the trace push by issue #586. Namespaces a push's identity in the writer process's suppression index (§1.0), while that index is on and still holds the key — until `PULSUS_INGEST_DEDUP_WINDOW` has passed: two requests with **different** keys are then two pushes whatever they carry, and the same key with the same content is one push. The same key carrying **different** content is then a client error — `400`, and nothing is stored. At another writer process, after the window, or with `PULSUS_INGEST_DEDUP=false`, the key decides nothing. Absent, a push is identified by its own content. Two tenants' identical log, metric, trace or profiles pushes, with or without one key, are two pushes. A metrics push's deduplication token in ClickHouse never reads the key, so a metrics push of the same parsed content stores its samples, series and exemplars once whatever its key (§1.0). Read on every ingest route, `/v1/traces` and the Zipkin receiver included"##;
@@ -1276,7 +1276,7 @@ const USER_DOC_EDITS: &[(&str, Option<&str>, &str)] = &[
     (
         "configuration.md",
         None,
-        r##" A metrics push's token is derived from its tenant and parsed content, so the window also covers a client's resend of the same push, to any PulsusDB process: no sample, series or exemplar is stored twice, and only `metric_landing` itself, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. A push's descriptors carry a token of their own, so `metric_metadata` may hold a descriptor more than once; `/api/v1/metadata` reports it once ([api.md §1.0](api.md))."##,
+        r##" A metrics push's token is derived from its tenant and parsed content, so the window also covers a client's resend of the same push, to any PulsusDB process: no sample, series or exemplar is stored twice, and only `metric_landing` itself, whose readers each count a repeated row once (the first rollup level's build and the PromQL read of recent data, a float read of one metric name that `docs/schemas.md` §2.2 describes, drop exact repeats of a sample, and the label cache's registration feed keeps one entry per series), may hold a resend received in a later hour until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. A push's descriptors carry a token of their own, so `metric_metadata` may hold a descriptor more than once; `/api/v1/metadata` reports it once ([api.md §1.0](api.md))."##,
     ),
     (
         "configuration.md",
@@ -2734,7 +2734,9 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
     ),
     (
         "metric_landing",
-        Some("TTL toDateTime(least(intDiv(received_ms, 1000) + (3 * 3600), 4294967295))"),
+        Some(
+            "TTL toDateTime(least(intDiv(greatest(received_ms, unix_milli), 1000) + (3 * 3600), 4294967295))",
+        ),
         true,
         Some(3600),
     ),
@@ -2941,6 +2943,7 @@ fn every_day_partition_is_a_utc_day() {
         assert_eq!(
             by_form,
             vec![
+                "PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), unix_milli > received_ms + 600000)",
                 "PARTITION BY day",
                 "PARTITION BY month",
                 "PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')",
@@ -2956,6 +2959,45 @@ fn every_day_partition_is_a_utc_day() {
             ],
             "{:?}",
             base.cluster
+        );
+    }
+}
+
+/// **U9 (issue #912).** `metric_landing` keeps a row until its receipt or
+/// its sample time, whichever is later, is past the landing hours, and a
+/// row timestamped more than ten minutes after its receipt goes to a
+/// partition of its own, in both variants.
+#[test]
+fn metric_landing_expires_by_the_later_of_receipt_and_sample_time() {
+    for base in [single(), clustered()] {
+        let ctx = RenderCtx {
+            metrics_landing_retention_hours: 3,
+            ..base
+        };
+        let stmt = rendered_statements(&ctx)
+            .into_iter()
+            .find(|s| {
+                s.strip_prefix("CREATE TABLE IF NOT EXISTS pulsus.metric_landing")
+                    .is_some_and(|rest| !rest.starts_with('_'))
+                    && !s.contains("ENGINE = Distributed(")
+            })
+            .expect("metric_landing's CREATE");
+        let lines: Vec<&str> = stmt.lines().collect();
+        assert!(
+            lines.contains(
+                &"PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), \
+                  unix_milli > received_ms + 600000)"
+            ),
+            "{:?}: {stmt}",
+            ctx.cluster
+        );
+        assert!(
+            lines.contains(
+                &"TTL toDateTime(least(intDiv(greatest(received_ms, unix_milli), 1000) \
+                  + (3 * 3600), 4294967295))"
+            ),
+            "{:?}: {stmt}",
+            ctx.cluster
         );
     }
 }
@@ -3870,22 +3912,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // which puts the replaced-parts settings first in every table's
     // `SETTINGS`, with issue #828, which adds `mapping_flags` and `period`,
     // with issue #830, which adds `profile_settings`, and with issue #831,
-    // which adds `profile_adhoc`, its view and its wrapper, and with the
-    // later-level plan's `ifNull(any(w0), 0)`.
+    // which adds `profile_adhoc`, its view and its wrapper, with the
+    // later-level plan's `ifNull(any(w0), 0)`, and with issue #912, which
+    // changes `metric_landing`'s partition and TTL.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "3d53ab5b4d37ad51276284b00074aa2daf12c3e8ae49ca7494df41ecacfd8eb4",
+            "b0a43585c297f2a00c253d6c85d63ced6801c62b641ff7bede5ea9a335269156",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "a04548ef48709949a80fc3cd9048290eeab78583883c87d450ddfd7a9d443094",
+            "619ffa441173e9596c04c6403edaab335572086aca01b9dfdeee5c4079099e16",
         ),
         (
             "clustered with a storage policy",
@@ -3895,7 +3938,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "4cf1fea0eee48ecc5452bae5edd40567059a8cc1905025931cb15b3e212bc2e4",
+            "31e32fbe95543592e71dceb95f98575de3fb2e27e7d3e7572c94308361426caa",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {

@@ -79,6 +79,10 @@ pub struct MetricsConfig {
     pub db: String,
     /// `metric_samples`.
     pub samples_table: String,
+    /// `metric_landing` (or its `_dist` wrapper), from which a recent read
+    /// of one metric name takes its float samples (issue #912); `None`
+    /// reads every float sample from `samples_table`.
+    pub landing_table: Option<String>,
     /// `metric_hist_samples` (M7-A5a) — the dual-read's complementary
     /// native-histogram table, `_dist`-aware exactly like `samples_table`
     /// (co-sharded Metrics family). Every metrics fetch reads BOTH tables
@@ -559,6 +563,9 @@ pub struct MetricsEngine {
     /// reports whatever the reads met.
     #[cfg(test)]
     injected_failure: Option<pulsus_clickhouse::ServerFailure>,
+    /// TEST SEAM (issue #912): the clock the landing read decides by.
+    #[cfg(feature = "test-seams")]
+    fixed_now: Option<i64>,
 }
 
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
@@ -627,6 +634,60 @@ impl MetricsEngine {
             after_resolution: None,
             #[cfg(test)]
             injected_failure: None,
+            #[cfg(feature = "test-seams")]
+            fixed_now: None,
+        }
+    }
+
+    /// TEST SEAM (issue #912): the landing read decides by `now_ms`
+    /// rather than the wall clock.
+    #[cfg(feature = "test-seams")]
+    pub fn with_clock_for_test(mut self, now_ms: i64) -> Self {
+        self.fixed_now = Some(now_ms);
+        self
+    }
+
+    /// The clock the landing read decides by.
+    fn now_ms(&self) -> i64 {
+        #[cfg(feature = "test-seams")]
+        if let Some(now) = self.fixed_now {
+            return now;
+        }
+        super::refresh::now_unix_ms()
+    }
+
+    /// Issue #912: where a raw float read of `name` over a window starting
+    /// after `lower_excl_ms` takes its samples: `metric_landing` when
+    /// [`reads_landing`] says so, else `metric_samples`. `selected` is the
+    /// read's series count when known.
+    fn float_source<'a>(
+        &'a self,
+        tenant: &Tenant,
+        name: Option<&'a str>,
+        selected: Option<usize>,
+        lower_excl_ms: i64,
+    ) -> sample_sql::FloatSource<'a> {
+        let samples = sample_sql::FloatSource::Samples(&self.config.samples_table);
+        let (Some(table), Some(metric_name)) = (self.config.landing_table.as_deref(), name) else {
+            return samples;
+        };
+        let now = self.now_ms();
+        // The window test first, so an older read takes no cache lock.
+        if metric_name.is_empty()
+            || lower_excl_ms < now.saturating_sub(super::refresh::FEED_MAX_AGE_MS)
+        {
+            return samples;
+        }
+        if reads_landing(
+            lower_excl_ms,
+            now,
+            selected,
+            self.resolver.series_of_name(tenant, metric_name),
+            self.resolver.series_of_tenant(tenant),
+        ) {
+            sample_sql::FloatSource::Landing { table, metric_name }
+        } else {
+            samples
         }
     }
 
@@ -2041,7 +2102,12 @@ impl MetricsEngine {
                 // list, today's chunks only past the text limit.
                 let sqls = listed_statements(
                     tenant,
-                    &self.config.samples_table,
+                    self.float_source(
+                        tenant,
+                        sel.metric_name.as_deref(),
+                        Some(total_fps),
+                        lower_excl,
+                    ),
                     &self.config.hist_samples_table,
                     fps,
                     lower_excl,
@@ -2119,7 +2185,7 @@ impl MetricsEngine {
                 // statement.
                 let fetch_sql = sample_sql::paired_fetch(
                     tenant,
-                    &self.config.samples_table,
+                    sample_sql::FloatSource::Samples(&self.config.samples_table),
                     &self.config.hist_samples_table,
                     sample_sql::PairedSeries::Ids(&sql),
                     lower_excl,
@@ -2162,7 +2228,12 @@ impl MetricsEngine {
     ) -> bool {
         let sql = grouped_statement(
             tenant,
-            &self.config.samples_table,
+            self.float_source(
+                tenant,
+                push.metric_name.as_deref(),
+                Some(push.fingerprints.len()),
+                lower_excl,
+            ),
             &self.config.hist_samples_table,
             &push,
             lower_excl,
@@ -2223,6 +2294,13 @@ impl MetricsEngine {
             fallback,
         } = stage;
         let mut explain = explain;
+        // Issue #912: decided once, from the count the stage arrived with.
+        let floats = self.float_source(
+            tenant,
+            push.metric_name.as_deref(),
+            series,
+            super::grouped_sql::range_window(push.grid, push.range_ms).0,
+        );
         let series = match series {
             Some(n) => n,
             None => {
@@ -2246,7 +2324,7 @@ impl MetricsEngine {
                         g0,
                         super::grouped_sql::range_aggregate_fetch(
                             tenant,
-                            &self.config.samples_table,
+                            floats,
                             &self.config.hist_samples_table,
                             &self.config.labels_table,
                             &ids_sql,
@@ -2493,7 +2571,7 @@ impl MetricsEngine {
         // #835 addendum: the float and histogram parts in one statement.
         let sql = sample_sql::paired_fetch(
             tenant,
-            &self.config.samples_table,
+            sample_sql::FloatSource::Samples(&self.config.samples_table),
             &self.config.hist_samples_table,
             sample_sql::PairedSeries::Ids(&ids),
             lower_excl,
@@ -3027,7 +3105,12 @@ impl MetricsEngine {
             .zip(specs)
             .map(|(side, spec)| super::grouped_sql::SideSql {
                 tenant,
-                samples_table: &self.config.samples_table,
+                floats: self.float_source(
+                    tenant,
+                    Some(spec.metric_name),
+                    side.series,
+                    side.window.0,
+                ),
                 labels_table: &self.config.labels_table,
                 series: side.sql_series(gated),
                 metric_name: spec.metric_name,
@@ -5405,7 +5488,7 @@ impl Drop for CancelOnDrop {
 /// statement per [`sample_sql::CHUNK_THRESHOLD`]-fingerprint chunk.
 fn listed_statements(
     tenant: &Tenant,
-    samples_table: &str,
+    floats: sample_sql::FloatSource<'_>,
     hist_samples_table: &str,
     mut fps: Vec<Fingerprint>,
     lower_excl_ms: i64,
@@ -5421,7 +5504,7 @@ fn listed_statements(
     let paired = |chunk: &[FpLiteral]| {
         sample_sql::paired_fetch(
             tenant,
-            samples_table,
+            floats,
             hist_samples_table,
             sample_sql::PairedSeries::List(chunk),
             lower_excl_ms,
@@ -5468,7 +5551,7 @@ fn multi_statements(
     crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
     let one = sample_sql::paired_fetch(
         tenant,
-        samples_table,
+        sample_sql::FloatSource::Samples(samples_table),
         hist_samples_table,
         sample_sql::PairedSeries::List(fps),
         lower_excl_ms,
@@ -5574,7 +5657,7 @@ fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRo
 /// sent. `gids` is parallel to `fingerprints`, both in member order.
 fn grouped_statement(
     tenant: &Tenant,
-    samples_table: &str,
+    floats: sample_sql::FloatSource<'_>,
     hist_samples_table: &str,
     push: &super::grouped::GroupedPush,
     lower_excl_ms: i64,
@@ -5585,7 +5668,7 @@ fn grouped_statement(
     }
     Some(super::grouped_sql::grouped_fetch(
         tenant,
-        samples_table,
+        floats,
         hist_samples_table,
         &sql_literals(&push.fingerprints),
         &push.gids,
@@ -6299,6 +6382,22 @@ fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
     }
 }
 
+/// Issue #912 (D1, D3): whether a raw float read of one metric name takes
+/// its samples from `metric_landing`. `selected` is the read's series count
+/// when known; `of_name` and `of_tenant` are the label cache's counts of the
+/// name's and the tenant's series.
+pub(crate) fn reads_landing(
+    lower_excl_ms: i64,
+    now_ms: i64,
+    selected: Option<usize>,
+    of_name: usize,
+    of_tenant: usize,
+) -> bool {
+    lower_excl_ms >= now_ms.saturating_sub(super::refresh::FEED_MAX_AGE_MS)
+        && of_name.saturating_mul(10) <= of_tenant
+        && selected.is_some_and(|k| k > 0 && k.saturating_mul(2) >= of_name)
+}
+
 fn value_to_query_result(value: QueryValue) -> QueryResult {
     match value {
         QueryValue::Vector(v) => {
@@ -6365,6 +6464,30 @@ mod tests {
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
     }
+
+    /// **U5 (issue #912).** The landing read's rule at its edges: the
+    /// window's start against `now − 50 min`, the selection against half
+    /// the name, and the name against a tenth of the tenant.
+    #[test]
+    fn reads_landing_holds_at_each_edge_of_its_rule() {
+        let now = 10_000_000;
+        let tenant = 1_280;
+        for (lower_excl, selected, of_name, want) in [
+            (7_000_001, Some(64), 128, true),
+            (7_000_000, Some(128), 128, true),
+            (6_999_999, Some(128), 128, false),
+            (9_940_000, Some(63), 128, false),
+            (9_940_000, None, 128, false),
+            (9_940_000, Some(0), 0, false),
+            (9_940_000, Some(129), 129, false),
+        ] {
+            assert_eq!(
+                reads_landing(lower_excl, now, selected, of_name, tenant),
+                want,
+                "lower_excl {lower_excl}, selected {selected:?}, of the name {of_name}"
+            );
+        }
+    }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;
 
@@ -6414,7 +6537,7 @@ mod tests {
         };
         let sql = grouped_statement(
             &no_tenant(),
-            "metric_samples",
+            sample_sql::FloatSource::Samples("metric_samples"),
             "metric_hist_samples",
             &push,
             -300_000,
@@ -6433,7 +6556,7 @@ mod tests {
         assert_eq!(
             grouped_statement(
                 &no_tenant(),
-                "metric_samples",
+                sample_sql::FloatSource::Samples("metric_samples"),
                 "metric_hist_samples",
                 &push,
                 -300_000,
@@ -6886,7 +7009,7 @@ mod tests {
         // regardless of input order.
         let sqls = listed_statements(
             &no_tenant(),
-            "metric_samples",
+            sample_sql::FloatSource::Samples("metric_samples"),
             "metric_hist_samples",
             vec![
                 Fingerprint::from_raw(3),
@@ -6910,7 +7033,7 @@ mod tests {
         let lits = sql_literals(&fps);
         let one = sample_sql::paired_fetch(
             &t,
-            "metric_samples",
+            sample_sql::FloatSource::Samples("metric_samples"),
             "metric_hist_samples",
             sample_sql::PairedSeries::List(&lits),
             0,
@@ -6920,7 +7043,7 @@ mod tests {
         let listed = |cap| {
             listed_statements(
                 &t,
-                "metric_samples",
+                sample_sql::FloatSource::Samples("metric_samples"),
                 "metric_hist_samples",
                 fps.clone(),
                 0,
@@ -6935,7 +7058,7 @@ mod tests {
                 .map(|c| {
                     sample_sql::paired_fetch(
                         &t,
-                        "metric_samples",
+                        sample_sql::FloatSource::Samples("metric_samples"),
                         "metric_hist_samples",
                         sample_sql::PairedSeries::List(c),
                         0,
@@ -6948,7 +7071,7 @@ mod tests {
         let ten = &lits[..10];
         let one = sample_sql::paired_fetch(
             &t,
-            "metric_samples",
+            sample_sql::FloatSource::Samples("metric_samples"),
             "metric_hist_samples",
             sample_sql::PairedSeries::List(ten),
             0,
@@ -6992,7 +7115,7 @@ mod tests {
         // Past the text limit only (#835 addendum).
         let sqls = listed_statements(
             &no_tenant(),
-            "metric_samples",
+            sample_sql::FloatSource::Samples("metric_samples"),
             "metric_hist_samples",
             fps,
             0,

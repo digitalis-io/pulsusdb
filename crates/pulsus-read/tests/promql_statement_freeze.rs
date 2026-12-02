@@ -149,6 +149,7 @@ fn freeze_config() -> MetricsConfig {
         skip_unavailable_shards: false,
         db: "d".to_string(),
         samples_table: SAMPLES.to_string(),
+        landing_table: None,
         hist_samples_table: HIST.to_string(),
         series_table: "metric_series".to_string(),
         labels_table: "metric_labels".to_string(),
@@ -312,7 +313,7 @@ fn render() -> String {
                         &mut out,
                         &grouped_sql::range_aggregate_fetch(
                             &no_tenant(),
-                            SAMPLES,
+                            pulsus_read::metrics::sample_sql::FloatSource::Samples(SAMPLES),
                             HIST,
                             "metric_labels",
                             &ids_sql,
@@ -333,7 +334,7 @@ fn render() -> String {
                         &mut out,
                         &grouped_sql::grouped_fetch(
                             &no_tenant(),
-                            SAMPLES,
+                            pulsus_read::metrics::sample_sql::FloatSource::Samples(SAMPLES),
                             HIST,
                             &fps(),
                             &GIDS,
@@ -498,7 +499,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
     let schemas = std::fs::read_to_string(root.join("docs/schemas.md")).expect("read schemas.md");
     let rendered = grouped_sql::grouped_fetch(
         &no_tenant(),
-        SAMPLES,
+        pulsus_read::metrics::sample_sql::FloatSource::Samples(SAMPLES),
         HIST,
         &fps(),
         &GIDS,
