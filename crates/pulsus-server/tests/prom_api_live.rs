@@ -2282,11 +2282,22 @@ fn anchor_495() -> i64 {
 /// `query_range` of `q` over `[t, t + 15 s]` at 15 s, as `(labels, values)`
 /// per series, sorted.
 fn range_495(port: u16, q: &str, t: i64) -> Vec<(serde_json::Value, Vec<String>)> {
+    range_between(port, q, t, t + 15_000)
+}
+
+/// `query_range` of `q` over `[start_ms, end_ms]` at 15 s, as
+/// `(labels, values)` per series, sorted.
+fn range_between(
+    port: u16,
+    q: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Vec<(serde_json::Value, Vec<String>)> {
     let path = format!(
         "/api/v1/query_range?query={}&start={}&end={}&step=15",
         urlencode_query(q),
-        t as f64 / 1000.0,
-        (t + 15_000) as f64 / 1000.0
+        start_ms as f64 / 1000.0,
+        end_ms as f64 / 1000.0
     );
     let (status, body) = http_get(port, &path).expect("query_range reachable");
     assert_eq!(status, 200, "{q}: {body}");
@@ -3433,4 +3444,106 @@ async fn remote_write_exemplar_names_and_values_are_answered_as_sent() {
     drop(guard);
     drop_db(&db).await;
     assert_eq!(last, want, "/api/v1/query_exemplars' body");
+}
+
+/// L1 (issue #909): a Gauge or Sum point flagged no-recorded-value with no
+/// value field, which a collector sends when a scraped series disappears,
+/// is stored as the stale marker, so the series stops at that point. The
+/// last Gauge of P2 is the restart shape: a histogram's `_count` series
+/// marked as a typeless Gauge under its full sample name.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_otlp_end_of_series_marker_stops_the_series() {
+    if !should_run() {
+        eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test");
+        return;
+    }
+    let db = &pulsus_testkit::test_db("pulsus_prom_api_909_l1_it");
+    drop_db(db).await;
+    let port: u16 = 31_534;
+    let guard = spawn_prom_server(port, db, &[]);
+    let t = anchor_495();
+    let ns = |ms: i64| (ms * 1_000_000).to_string();
+    let push = |otlp: String| {
+        let (status, body) =
+            http_post_bytes(port, "/v1/metrics", "application/json", otlp.as_bytes());
+        assert_eq!(status, 200, "the OTLP push: {body}");
+    };
+    let resource =
+        r#""resource":{"attributes":[{"key":"service.name","value":{"stringValue":"stale-end"}}]}"#;
+    let state =
+        |s: &str| format!(r#""attributes":[{{"key":"state","value":{{"stringValue":"{s}"}}}}]"#);
+
+    // P1 at t.
+    let at = ns(t);
+    push(format!(
+        r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[
+             {{"name":"stale_end_g","gauge":{{"dataPoints":[
+               {{"timeUnixNano":"{at}","asDouble":3,{r}}},
+               {{"timeUnixNano":"{at}","asDouble":4,{s}}}]}}}},
+             {{"name":"stale_end_requests","sum":{{"aggregationTemporality":2,"isMonotonic":true,
+               "dataPoints":[{{"timeUnixNano":"{at}","asDouble":10}}]}}}},
+             {{"name":"stale_end_h","histogram":{{"aggregationTemporality":2,"dataPoints":[
+               {{"timeUnixNano":"{at}","count":"2","sum":1.5,
+                 "bucketCounts":["1","1"],"explicitBounds":[1]}}]}}}}
+           ]}}]}}]}}"#,
+        r = state("R"),
+        s = state("S"),
+    ));
+
+    // P2 at t + 15 s: three markers with no value, and S's next value.
+    let at = ns(t + 15_000);
+    push(format!(
+        r#"{{"resourceMetrics":[{{{resource},"scopeMetrics":[{{"metrics":[
+             {{"name":"stale_end_g","gauge":{{"dataPoints":[
+               {{"timeUnixNano":"{at}","flags":1,{r}}},
+               {{"timeUnixNano":"{at}","asDouble":4,{s}}}]}}}},
+             {{"name":"stale_end_requests","sum":{{"aggregationTemporality":2,"isMonotonic":true,
+               "dataPoints":[{{"timeUnixNano":"{at}","flags":1}}]}}}},
+             {{"name":"stale_end_h_count","gauge":{{"dataPoints":[
+               {{"timeUnixNano":"{at}","flags":1}}]}}}}
+           ]}}]}}]}}"#,
+        r = state("R"),
+        s = state("S"),
+    ));
+
+    // S's point at t + 15 s is in P2's block, so P2 has landed once it
+    // is counted, whatever happened to the markers.
+    let wait = format!(
+        "/api/v1/query?query={}&time={}",
+        urlencode_query(r#"count_over_time(stale_end_g{state="S"}[1m])"#),
+        (t + 20_000) as f64 / 1000.0
+    );
+    wait_for_body(port, &wait, |json| {
+        json["data"]["result"][0]["value"][1].as_str() == Some("2")
+    });
+
+    let at = t + 30_000;
+    let values = |q: &str| -> Vec<String> {
+        instant_495(port, q, at)
+            .into_iter()
+            .map(|(_, v)| v)
+            .collect()
+    };
+    assert_eq!(
+        instant_495(port, "stale_end_g", at),
+        vec![(
+            serde_json::json!({"__name__": "stale_end_g", "job": "stale-end", "state": "S"}),
+            "4".to_string()
+        )],
+        "Q1"
+    );
+    assert_eq!(values("count(stale_end_g)"), vec!["1"], "Q2");
+    assert_eq!(values("min(stale_end_g)"), vec!["4"], "Q3");
+    assert_eq!(
+        values("stale_end_requests_total"),
+        Vec::<String>::new(),
+        "Q4"
+    );
+    assert_eq!(values("stale_end_h_count"), Vec::<String>::new(), "Q5");
+    assert_eq!(values("stale_end_h_sum"), vec!["1.5"], "Q6");
+    let range = range_between(port, r#"stale_end_g{state="R"}"#, t, t + 60_000);
+    assert_eq!(range.len(), 1, "Q7: {range:?}");
+    assert_eq!(range[0].1, vec!["3"], "Q7");
+    drop(guard);
+    drop_db(db).await;
 }
