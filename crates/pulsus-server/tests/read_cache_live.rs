@@ -2179,19 +2179,33 @@ async fn e4_the_kept_points_end_at_the_answered_steps() {
 
 // -- issue #912 -------------------------------------------------------------
 
-/// [`try_http`] with the read timeout `timeout`.
-fn http_within(port: u16, path: &str, headers: &[(&str, &str)], timeout: Duration) -> Option<Resp> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
+/// A GET that ends by `deadline`: the connect, the write and every read
+/// are each bounded by the time left, so the whole request is. `None` when
+/// it does not finish in time.
+fn http_by(port: u16, path: &str, headers: &[(&str, &str)], deadline: Instant) -> Option<Resp> {
+    let left = || {
+        let d = deadline.saturating_duration_since(Instant::now());
+        (!d.is_zero()).then_some(d)
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, left()?).ok()?;
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("Content-Length: 0\r\n\r\n");
+    stream.set_write_timeout(Some(left()?)).ok()?;
     stream.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok()?;
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        stream.set_read_timeout(Some(left()?)).ok()?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    }
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&buf[..split]).to_string();
     let status = head
@@ -2216,6 +2230,24 @@ fn http_within(port: u16, path: &str, headers: &[(&str, &str)], timeout: Duratio
     })
 }
 
+/// A `/metrics` sample's value, `0` when absent.
+fn sample_of(body: &str, name: &str) -> u64 {
+    body.lines()
+        .find(|l| l.split_whitespace().next() == Some(name))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<f64>().ok())
+        .map_or(0, |v| v as u64)
+}
+
+/// The label cache's hits and cold misses, from `/metrics` by `deadline`.
+fn cache_counters(port: u16, deadline: Instant) -> Option<(u64, u64)> {
+    let body = http_by(port, "/metrics", &[], deadline)?.body;
+    Some((
+        sample_of(&body, "pulsus_label_cache_hits_total"),
+        sample_of(&body, "pulsus_label_cache_misses_total{reason=\"cold\"}"),
+    ))
+}
+
 /// `name`'s series count in a `status/tsdb` answer, `0` when absent.
 fn tsdb_count(body: &str, name: &str) -> u64 {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -2236,7 +2268,10 @@ fn tsdb_count(body: &str, name: &str) -> u64 {
 /// `rc_filler_total`. A tenant enters the label cache when a read first
 /// asks for it: `status/tsdb` for `a` does that and answers from `a`'s own
 /// cache. The case waits, at most 60 s, until that answer shows the 400 and
-/// the 20 and a label-cache pass that started after it has committed.
+/// the 20, and until tenant `a`'s cache has committed: an instant
+/// `count(rc_filler_total)` for `a` answers 400 while the label cache counts
+/// one more hit and no more cold misses. A tenant's read is a hit only from
+/// a committed snapshot; before its first commit it is a cold miss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l29_a_hit_reads_its_tail_from_landing() {
     skip_unless_live!();
@@ -2263,55 +2298,65 @@ async fn l29_a_hit_reads_its_tail_from_landing() {
     }
 
     let deadline = Instant::now() + Duration::from_secs(60);
-    let left = || deadline.saturating_duration_since(Instant::now());
-    let mut counted_ms: Option<i64> = None;
     let mut last = String::new();
     loop {
         assert!(
-            !left().is_zero(),
-            "L29: within 60 s, A's label cache for tenant a did not show 400 rc_filler_total \
-             and 20 rc_total under a committed pass; last answer: {last}"
+            Instant::now() < deadline,
+            "L29: within 60 s, tenant a's label cache did not commit 400 rc_filler_total \
+             and 20 rc_total; last: {last}"
         );
-        match counted_ms {
-            None => {
-                if let Some(resp) = http_within(
-                    a_port,
-                    "/api/v1/status/tsdb",
-                    &[("X-Scope-OrgID", "a")],
-                    left(),
-                ) {
-                    if resp.status == 200
-                        && tsdb_count(&resp.body, "rc_filler_total") == 400
-                        && tsdb_count(&resp.body, "rc_total") == 20
-                    {
-                        counted_ms = Some(now_ms());
-                        continue;
-                    }
-                    last = resp.body;
-                }
+        let tsdb = http_by(
+            a_port,
+            "/api/v1/status/tsdb",
+            &[("X-Scope-OrgID", "a")],
+            deadline,
+        );
+        let counted = tsdb.as_ref().is_some_and(|t| {
+            t.status == 200
+                && tsdb_count(&t.body, "rc_filler_total") == 400
+                && tsdb_count(&t.body, "rc_total") == 20
+        });
+        if !counted {
+            last = tsdb.map_or_else(|| "no status/tsdb answer".to_string(), |t| t.body);
+        } else if let Some((hits0, cold0)) = cache_counters(a_port, deadline) {
+            let path = format!(
+                "/api/v1/query?query={}&time={}",
+                encode("count(rc_filler_total)"),
+                secs(now_ms())
+            );
+            let answer = http_by(a_port, &path, &[("X-Scope-OrgID", "a")], deadline);
+            let after = cache_counters(a_port, deadline);
+            let four_hundred = answer.as_ref().is_some_and(|q| {
+                q.status == 200
+                    && serde_json::from_str::<serde_json::Value>(&q.body)
+                        .ok()
+                        .and_then(|v| {
+                            v["data"]["result"][0]["value"][1]
+                                .as_str()
+                                .map(str::to_string)
+                        })
+                        .as_deref()
+                        == Some("400")
+            });
+            if let Some((hits1, cold1)) = after
+                && four_hundred
+                && hits1 > hits0
+                && cold1 == cold0
+            {
+                break;
             }
-            Some(counted) => {
-                // The label cache's passes cover every tenant in use, `a`
-                // among them since the first `status/tsdb` read; the age
-                // gauge is the age of the last committed pass's start.
-                let asked = now_ms();
-                if let Some(resp) = http_within(a_port, "/metrics", &[], left()) {
-                    let age = resp
-                        .body
-                        .lines()
-                        .find(|l| l.split_whitespace().next() == Some("pulsus_label_cache_age_ms"))
-                        .and_then(|l| l.split_whitespace().nth(1))
-                        .and_then(|v| v.parse::<f64>().ok());
-                    if let Some(age) = age
-                        && asked - age as i64 > counted
-                    {
-                        break;
-                    }
-                    last = format!("label cache age {age:?} at {asked}, counted at {counted}");
-                }
-            }
+            last = format!(
+                "count(rc_filler_total): {:?}; hits {hits0} -> {:?}, cold misses {cold0} -> {:?}",
+                answer.map(|q| q.body),
+                after.map(|a| a.0),
+                after.map(|a| a.1)
+            );
         }
-        std::thread::sleep(left().min(Duration::from_millis(500)));
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500)),
+        );
     }
 
     let l1 = r.times.l1("rate(rc_total[5m])");
