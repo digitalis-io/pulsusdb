@@ -37,9 +37,9 @@ const TABLES: [&str; 6] = [
 /// count.
 const FIXTURE_COUNTS: [u64; 6] = [15, 5, 3, 1, 2, 4];
 
-/// The most databases the retry case builds before a failure leaves rows in
-/// a target other than the one that refused.
-const RETRY_DATABASES: u32 = 3;
+/// The table the retry case adds below `profile_stacks`, refusing every row
+/// until the retry.
+const REFUSING: &str = "p813_refusing";
 
 /// The landing insert's row ceiling, as the writer pins it.
 const MAX_ROWS: u64 = 1_048_576;
@@ -359,71 +359,119 @@ async fn a_resent_block_stores_nothing_twice() {
 /// sent again under the same token: every table then holds the fixture's
 /// count, nothing doubled and nothing missing.
 ///
-/// Which other targets have committed their rows when the refusal stops the
-/// insert is the server's choice, and it differs between databases. So in
-/// each database every one of the five targets refuses once, in turn, the
-/// tables emptied and a new token taken each time, and every retry is
-/// checked. A new database follows only when none of the five failed sends
-/// left rows in a target other than the one that refused; at most
-/// [`RETRY_DATABASES`] databases.
+/// First every one of the five targets refuses once, in turn, the tables
+/// emptied and a new token taken each time. The five views are siblings, and
+/// whether any sibling has committed when one refuses is the server's
+/// choice: usually none has.
+///
+/// So the case where the failed send has already stored rows in a target
+/// other than the one that refused is built on purpose. A view this test
+/// adds below `profile_stacks` writes [`REFUSING`], which refuses every row.
+/// That failed send sets
+/// `wait_for_part_commit_in_dependent_materialized_views` to 1, under which
+/// a table with views of its own commits its rows before those views run.
+/// So `profile_stacks` holds the block when [`REFUSING`] refuses, every
+/// time. The retry goes out with the writer's settings and
+/// must store no stack twice and fill [`REFUSING`].
 #[tokio::test]
 async fn a_block_retried_after_a_view_failed_stores_each_row_once() {
     skip_unless_live!();
     let client = ChClient::new(test_config()).await.expect("connect");
     let db = &pulsus_testkit::test_db("pulsus_schema_it_profile_views_v2_retry");
     let block = fixture(db, now_ms());
-    let mut after_another = None;
-    for round in 1..=RETRY_DATABASES {
-        fresh(&client, db).await;
-        stop_target_merges(&client, db).await;
-        for refusing in &TABLES[1..] {
-            let token = format!("p813-v2-retry-{round}-{refusing}");
-            exec(
-                &client,
-                &format!("ALTER TABLE {db}.{refusing} ADD CONSTRAINT p813_refuse CHECK 0"),
-            )
-            .await;
-            let first = push(&client, &block, &token).await;
-            assert!(first.is_err(), "{token}: the first send fails: {first:?}");
-            let partial = counts(&client, db).await;
-            let refused = partial.iter().find(|(t, _)| t == refusing).map(|(_, n)| *n);
-            assert_eq!(
-                refused,
-                Some(0),
-                "{token}: {refusing} stores nothing: {partial:?}"
-            );
-            let stored_elsewhere = partial
-                .iter()
-                .any(|(t, n)| *t != "profile_landing" && t != refusing && *n > 0);
+    fresh(&client, db).await;
+    stop_target_merges(&client, db).await;
+    for refusing in &TABLES[1..] {
+        let token = format!("p813-v2-retry-{refusing}");
+        exec(
+            &client,
+            &format!("ALTER TABLE {db}.{refusing} ADD CONSTRAINT p813_refuse CHECK 0"),
+        )
+        .await;
+        let first = push(&client, &block, &token).await;
+        assert!(first.is_err(), "{token}: the first send fails: {first:?}");
+        let partial = counts(&client, db).await;
+        let refused = partial.iter().find(|(t, _)| t == refusing).map(|(_, n)| *n);
+        assert_eq!(
+            refused,
+            Some(0),
+            "{token}: {refusing} stores nothing: {partial:?}"
+        );
 
-            exec(
-                &client,
-                &format!("ALTER TABLE {db}.{refusing} DROP CONSTRAINT p813_refuse"),
-            )
-            .await;
-            push(&client, &block, &token)
-                .await
-                .unwrap_or_else(|e| panic!("{token}: the retry commits: {e}"));
-            assert_eq!(
-                counts(&client, db).await,
-                expected_counts(),
-                "{token}: row counts after the retry, from {partial:?}"
-            );
-            if stored_elsewhere {
-                after_another = Some(partial);
-            }
-            for table in TABLES {
-                exec(&client, &format!("TRUNCATE TABLE {db}.{table}")).await;
-            }
-        }
-        if after_another.is_some() {
-            break;
+        exec(
+            &client,
+            &format!("ALTER TABLE {db}.{refusing} DROP CONSTRAINT p813_refuse"),
+        )
+        .await;
+        push(&client, &block, &token)
+            .await
+            .unwrap_or_else(|e| panic!("{token}: the retry commits: {e}"));
+        assert_eq!(
+            counts(&client, db).await,
+            expected_counts(),
+            "{token}: row counts after the retry, from {partial:?}"
+        );
+        for table in TABLES {
+            exec(&client, &format!("TRUNCATE TABLE {db}.{table}")).await;
         }
     }
-    assert!(
-        after_another.is_some(),
-        "in {RETRY_DATABASES} databases no failed send left rows in a target other than the \
-         one that refused"
+
+    exec(
+        &client,
+        &format!(
+            "CREATE TABLE {db}.{REFUSING} (stack_id UInt64, CONSTRAINT p813_refuse CHECK 0) \
+             ENGINE = MergeTree ORDER BY stack_id"
+        ),
+    )
+    .await;
+    exec(
+        &client,
+        &format!(
+            "CREATE MATERIALIZED VIEW {db}.{REFUSING}_mv TO {db}.{REFUSING} \
+             AS SELECT stack_id FROM {db}.profile_stacks"
+        ),
+    )
+    .await;
+    let refusing_count = format!("SELECT count() AS n FROM {db}.{REFUSING}");
+    let token = "p813-v2-retry-below-stacks";
+    let first = client
+        .execute(
+            &block,
+            &QuerySettings::landing_insert(token, MAX_ROWS)
+                .set("wait_for_part_commit_in_dependent_materialized_views", 1),
+            Idempotency::NonIdempotent,
+        )
+        .await;
+    assert!(first.is_err(), "{token}: the first send fails: {first:?}");
+    let partial = counts(&client, db).await;
+    assert_eq!(
+        partial.iter().find(|(t, _)| *t == "profile_stacks"),
+        Some(&("profile_stacks", FIXTURE_COUNTS[2])),
+        "{token}: the failed send has stored the block's stacks: {partial:?}"
+    );
+    assert_eq!(
+        count(&client, &refusing_count).await,
+        0,
+        "{token}: {REFUSING} stores nothing"
+    );
+
+    exec(
+        &client,
+        &format!("ALTER TABLE {db}.{REFUSING} DROP CONSTRAINT p813_refuse"),
+    )
+    .await;
+    push(&client, &block, token)
+        .await
+        .unwrap_or_else(|e| panic!("{token}: the retry commits: {e}"));
+    assert_eq!(
+        counts(&client, db).await,
+        expected_counts(),
+        "{token}: row counts after the retry, from {partial:?}"
+    );
+    assert_eq!(
+        count(&client, &refusing_count).await,
+        FIXTURE_COUNTS[2],
+        "{token}: {REFUSING} holds the block's stacks after the retry"
     );
 
     exec(&client, &format!("DROP DATABASE IF EXISTS {db} SYNC")).await;
