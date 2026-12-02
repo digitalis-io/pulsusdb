@@ -1235,7 +1235,7 @@ mod tests {
         // `the_max_template_renders_this_statement`'s arguments.
         let grouped = crate::metrics::grouped_sql::grouped_fetch(
             &Tenant::from_header(None, false).expect("the empty tenant"),
-            crate::metrics::sample_sql::FloatSource::Samples("metric_samples_dist"),
+            "metric_samples_dist",
             "metric_hist_samples_dist",
             &[
                 Fingerprint::from_raw(101).sql_literal(),

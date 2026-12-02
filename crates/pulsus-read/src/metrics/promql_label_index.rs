@@ -441,15 +441,6 @@ impl LabelIndex {
         LabelSet::from_verbatim(pairs)
     }
 
-    /// The number of resident series of `metric_name` (issue #912); `0`
-    /// when the name is not resident.
-    pub(crate) fn series_of_name(&self, metric_name: &str) -> usize {
-        self.symbols
-            .lookup(metric_name)
-            .and_then(|sym| self.by_metric.get(&sym))
-            .map_or(0, Vec::len)
-    }
-
     /// Every metric name and its sorted series IDs, in map order.
     pub(crate) fn metrics(&self) -> impl Iterator<Item = (&str, &[SeriesId])> + '_ {
         self.by_metric
@@ -701,19 +692,6 @@ mod tests {
         ix.apply(Fingerprint::from_raw(fp), metric, bucket_ms, 0, || {
             ls.clone()
         });
-    }
-
-    /// **U7 (issue #912).** A name's series count is its own list's length.
-    #[test]
-    fn series_of_name_counts_the_names_series() {
-        let mut ix = LabelIndex::default();
-        for fp in 1..=3 {
-            put(&mut ix, fp, "a", H, &labels(&[("i", &fp.to_string())]));
-        }
-        put(&mut ix, 4, "b", H, &labels(&[("i", "4")]));
-        assert_eq!(ix.series_of_name("a"), 3);
-        assert_eq!(ix.series_of_name("b"), 1);
-        assert_eq!(ix.series_of_name("c"), 0);
     }
 
     fn materialise(ix: &LabelIndex, ids: &[SeriesId]) -> Vec<(Fingerprint, LabelSet)> {

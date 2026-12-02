@@ -380,9 +380,6 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
         max_replica_delay_secs: config.reader.promql_max_replica_delay.0.as_secs(),
         db: config.clickhouse.database.clone(),
         samples_table: format!("metric_samples{dist}"),
-        // Issue #912: a recent read of one metric name may take its float
-        // samples from the landing table, `_dist`-aware like the others.
-        landing_table: Some(format!("metric_landing{dist}")),
         series_table: format!("metric_series{dist}"),
         labels_table: format!("metric_labels{dist}"),
         label_index_table: format!("metric_label_index{dist}"),
@@ -842,7 +839,6 @@ mod tests {
         let config = Config::default();
         let cfg = metrics_config_from(&config);
         assert_eq!(cfg.samples_table, "metric_samples");
-        assert_eq!(cfg.landing_table.as_deref(), Some("metric_landing"));
         assert_eq!(cfg.series_table, "metric_series");
         assert_eq!(cfg.labels_table, "metric_labels");
         assert_eq!(cfg.label_index_table, "metric_label_index");
@@ -860,7 +856,6 @@ mod tests {
         };
         let cfg = metrics_config_from(&config);
         assert_eq!(cfg.samples_table, "metric_samples_dist");
-        assert_eq!(cfg.landing_table.as_deref(), Some("metric_landing_dist"));
         assert_eq!(cfg.series_table, "metric_series_dist");
         assert_eq!(cfg.labels_table, "metric_labels_dist");
         assert_eq!(cfg.label_index_table, "metric_label_index_dist");
