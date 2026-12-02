@@ -31,12 +31,10 @@ use futures::StreamExt;
 use pulsus_clickhouse::ChClient;
 use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
-    CPU_METRIC, DAY_MS, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
-    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SCALE_METRIC, SCRAPE_MS, SeedSeries, anchor,
-    cache_config, cpu_corpus, edge_corpus, engine_config, equal_time_corpus, fresh_database,
-    harness, harness_sql, histogram_corpora, now_ms, pushed_declines, pushed_statements,
-    sample_edge_corpus, scale_corpus_sql, seed, seed_activity, seed_samples, server_marker,
-    statements_since, test_config,
+    CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
+    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, anchor, cache_config, cpu_corpus, edge_corpus,
+    engine_config, equal_time_corpus, harness, harness_sql, histogram_corpora, pushed_declines,
+    pushed_statements, sample_edge_corpus, scale_corpus_sql, seed_samples, test_config,
 };
 
 fn should_run() -> bool {
@@ -77,7 +75,7 @@ async fn the_cpu_query_answers_identically() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t1");
-    let h = harness(&db, t, &cpu_corpus(t), None).await;
+    let h = harness(&db, t, &cpu_corpus(t)).await;
     for p in [h.day(60_000), h.day(15_000), h.instant()] {
         let r = h.agree(ISSUE_QUERY, &p).await;
         assert!(!r.answer.is_empty(), "the issue's query answers something");
@@ -103,7 +101,7 @@ async fn every_covered_shape_answers_identically() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t3");
-    let h = harness(&db, t, &cpu_corpus(t), None).await;
+    let h = harness(&db, t, &cpu_corpus(t)).await;
     let mut cases: Vec<(MetricQueryParams, String)> = Vec::new();
     for p in [h.day(60_000), h.day(15_000), h.instant()] {
         for func in ["rate", "irate", "increase"] {
@@ -135,7 +133,7 @@ async fn the_float_edges_answer_identically() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t3b");
-    let h = harness(&db, t, &edge_corpus(t), None).await;
+    let h = harness(&db, t, &edge_corpus(t)).await;
     let mut saw_infinite_sum = false;
     for p in [h.ten_minutes(15_000), h.instant()] {
         for func in ["increase", "rate"] {
@@ -177,7 +175,7 @@ async fn uncovered_queries_take_todays_route() {
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t4");
     let mut fx = cpu_corpus(t);
     fx.extend(histogram_corpora(t));
-    let h = harness(&db, t, &fx, None).await;
+    let h = harness(&db, t, &fx).await;
     let day = h.day(60_000);
     let cases: [(&str, &str, MetricQueryParams); 6] = [
         (
@@ -301,7 +299,7 @@ async fn histogram_samples_fall_back() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t6");
-    let h = harness(&db, t, &histogram_corpora(t), None).await;
+    let h = harness(&db, t, &histogram_corpora(t)).await;
     for metric in [MIXED_METRIC, HIST_ONLY_METRIC] {
         for p in [h.ten_minutes(15_000), h.instant()] {
             for agg in ["sum", "avg", "max"] {
@@ -323,39 +321,6 @@ async fn histogram_samples_fall_back() {
             }
         }
     }
-    h.finish().await;
-}
-
-/// T9: with the cap lowered to 262,144, the 15 s `sum` is split by time
-/// into three statements and answers identically.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_large_node_is_split_by_time() {
-    skip_unless_live!();
-    let t = anchor();
-    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t9");
-    let h = harness(&db, t, &cpu_corpus(t), Some(262_144)).await;
-    let q = format!("sum by (mode) (rate({CPU_METRIC}[5m]))");
-    let p = h.day(15_000);
-    let marker = server_marker(&h.admin).await;
-    let r = Harness::run(&h.pushed, &q, &p).await;
-    let sent = statements_since(&h.admin, &h.db, &marker).await;
-    let shape_a: Vec<_> = sent
-        .iter()
-        .filter(|s| s.query.contains("AS range_ms"))
-        .collect();
-    assert_eq!(
-        shape_a.len(),
-        3,
-        "128 series x 5,761 steps under a cap of 262,144 is three statements: {sent:?}"
-    );
-    assert_eq!(
-        sent.len(),
-        3,
-        "nothing else is sent for this query: {sent:?}"
-    );
-    let unpushed = Harness::run(&h.unpushed, &q, &p).await;
-    assert_eq!(r.answer, unpushed.answer, "{q}: the split answer differs");
-    assert_eq!(p.end_ms - p.start_ms, DAY_MS);
     h.finish().await;
 }
 
@@ -430,7 +395,7 @@ async fn multi_name_shapes_answer_identically() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_multi_name_t1");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t), None).await;
+    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
     let mut queries: Vec<&str> = multi_name_corpus::QUERIES.to_vec();
     queries.extend([
         "min({__name__=~\"node_nan_.+\"})",
@@ -475,7 +440,7 @@ async fn member_order_is_name_then_id() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_multi_name_t4");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t), None).await;
+    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
     for p in [six_hours(&h, 60_000), six_hours(&h, 15_000)] {
         for q in [
             "avg(irate({__name__=~\"node_m27.*\"}[5m]))",
@@ -496,7 +461,7 @@ async fn multi_name_histograms_fall_back() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_multi_name_t8");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t), None).await;
+    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
     let q = "sum(rate({__name__=~\"hmix_.+\"}[5m]))";
     for p in [h.ten_minutes(15_000), h.instant()] {
         let (a, b) = h.both(q, &p).await;
@@ -534,7 +499,7 @@ async fn multi_name_declines_keep_todays_route() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_multi_name_t9");
-    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t), None).await;
+    let h = harness(&db, t, &multi_name_corpus::multi_name_corpus(t)).await;
     // node_m10 … node_m19 hold one series each: ten groups, ten series.
     let q = "count by (__name__)({__name__=~\"node_m1[0-9]\"})";
     let p = six_hours(&h, 60_000);
@@ -628,7 +593,7 @@ async fn a_hundred_thousand_series_push() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t1");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false), None).await;
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false)).await;
     let p = h.ten_minutes(60_000);
     for (q, groups) in SCALE_QUERIES.iter().zip([1, 8]) {
         let r = h.agree(q, &p).await;
@@ -646,7 +611,7 @@ async fn push_off_above_the_cache_cap() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t3");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false), None).await;
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 100_000, false)).await;
     let p = h.ten_minutes(60_000);
     let q = SCALE_QUERIES[0];
     let r = Harness::run(&h.unpushed, q, &p).await;
@@ -667,7 +632,7 @@ async fn twenty_thousand_series_by_and_without() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t4");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 20_000, false), None).await;
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 20_000, false)).await;
     let p = h.ten_minutes(60_000);
     for q in [
         "sum by (mode) (rate(cpu_seconds[5m]))",
@@ -692,7 +657,7 @@ async fn histogram_fallback_above_the_cap() {
     skip_unless_live!();
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t5");
-    let h = harness_sql(&db, t, &scale_corpus_sql(t, 20_000, true), None).await;
+    let h = harness_sql(&db, t, &scale_corpus_sql(t, 20_000, true)).await;
     let p = h.ten_minutes(60_000);
     for q in SCALE_QUERIES {
         let r = h.agree(q, &p).await;
@@ -719,7 +684,7 @@ async fn the_sample_edges_answer_identically() {
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t10");
     let (fx, repeats) = sample_edge_corpus(t);
-    let h = harness(&db, t, &fx, None).await;
+    let h = harness(&db, t, &fx).await;
     seed_samples(&h.admin, &repeats).await;
     let half_hour = |step_ms| pulsus_read::MetricQueryParams {
         start_ms: t - 1_800_000,
@@ -810,7 +775,7 @@ async fn equal_time_samples_are_ordered_by_value_bits() {
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t11");
     let (first, second) = equal_time_corpus(t);
-    let h = harness(&db, t, &first, None).await;
+    let h = harness(&db, t, &first).await;
     seed_samples(&h.admin, &second).await;
     let p = h.ten_minutes(60_000);
     let q = format!("sum by (series) (rate({EQUAL_TIME_METRIC}[5m]))");
@@ -857,7 +822,7 @@ async fn equal_time_instant_min_max_agree() {
     let t = anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t11b");
     let (first, second) = equal_time_corpus(t);
-    let h = harness(&db, t, &first, None).await;
+    let h = harness(&db, t, &first).await;
     seed_samples(&h.admin, &second).await;
     // A 15 s step lands on every series' equal-millisecond pairs.
     let p = h.ten_minutes(15_000);
@@ -876,109 +841,6 @@ async fn equal_time_instant_min_max_agree() {
         }
     }
     h.finish().await;
-}
-
-#[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug)]
-struct CountRow {
-    n: u64,
-}
-
-/// T12: the time chunks count distinct series, not the ID statement's
-/// rows. 1,000 series whose activity is written in separate inserts that
-/// are never merged, on both days of a window crossing midnight UTC: four
-/// activity rows a series. With the label cache never refreshed, the
-/// series count comes from the database; under a cap of 30,500
-/// series-steps, 61 steps are 3 statements of 30 steps (4,000 rows would
-/// make 9 of 7).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn chunk_count_follows_distinct_series() {
-    skip_unless_live!();
-    use futures::StreamExt;
-    use pulsus_clickhouse::{Idempotency, QuerySettings};
-
-    let now = now_ms();
-    let mut midnight = now / DAY_MS * DAY_MS;
-    if now - midnight < 3_600_000 {
-        midnight -= DAY_MS;
-    }
-    let fx: Vec<SeedSeries> = (0..1_000u128)
-        .map(|i| SeedSeries {
-            fp: 0x5796_0000_0000_0000_0000_0000_0000_0000 | i,
-            metric: SCALE_METRIC.to_string(),
-            labels: vec![
-                ("cpu".to_string(), (i % 16).to_string()),
-                ("series".to_string(), i.to_string()),
-            ],
-            samples: (0..320i64)
-                .map(|k| {
-                    (
-                        midnight - 2_700_000 + k * SCRAPE_MS + (i as i64 % 900),
-                        (k * 3) as f64 + i as f64,
-                    )
-                })
-                .collect(),
-            hist: Vec::new(),
-        })
-        .collect();
-    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p3_t12");
-    let (bootstrap, client) = fresh_database(&db).await;
-    client
-        .execute(
-            "SYSTEM STOP MERGES metric_series",
-            &QuerySettings::new(),
-            Idempotency::Idempotent,
-        )
-        .await
-        .expect("stop merges");
-    let day_before = u16::try_from(midnight / DAY_MS - 1).expect("day");
-    let day_after = u16::try_from(midnight / DAY_MS).expect("day");
-    seed(&client, &fx, midnight - 600_000).await;
-    seed_activity(&client, &fx, &[day_after], (1 << 24) - 1).await;
-    seed_activity(&client, &fx, &[day_before, day_after], (1 << 23) | 1).await;
-    let mut stream = client
-        .query_stream::<CountRow>(
-            "SELECT count() AS n FROM metric_series",
-            &QuerySettings::new(),
-        )
-        .await
-        .expect("count activity rows");
-    let rows = stream.next().await.expect("one row").expect("decode").n;
-    drop(stream);
-    assert_eq!(rows, 4_000, "four activity rows a series");
-
-    let cold = std::sync::Arc::new(LabelCache::new(
-        ChClient::new(test_config(&db)).await.expect("connect"),
-        cache_config(&db),
-    ));
-    let pushed = MetricsEngine::new(
-        ChClient::new(test_config(&db)).await.expect("connect"),
-        cold,
-        engine_config(&db, true),
-    )
-    .with_pushed_series_steps_cap(30_500);
-    let p = MetricQueryParams {
-        start_ms: midnight - 1_800_000,
-        end_ms: midnight + 1_800_000,
-        step_ms: 60_000,
-    };
-    let q = format!("sum(rate({SCALE_METRIC}[5m]))");
-    let marker = server_marker(&client).await;
-    let r = Harness::run(&pushed, &q, &p).await;
-    assert!(!r.answer.is_empty(), "{q}");
-    let sent = statements_since(&client, &db, &marker).await;
-    let shape_a = sent
-        .iter()
-        .filter(|s| s.query.contains("AS range_ms"))
-        .count();
-    assert_eq!(
-        shape_a,
-        3,
-        "1,000 series x 61 steps under a cap of 30,500 is three statements: {:?}",
-        sent.iter()
-            .map(|s| s.query.chars().take(120).collect::<String>())
-            .collect::<Vec<_>>()
-    );
-    pushed_rate_corpus::drop_database(&bootstrap, &db).await;
 }
 
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.

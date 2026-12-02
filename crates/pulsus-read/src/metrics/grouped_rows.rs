@@ -59,13 +59,6 @@ pub struct RangeAggRow {
     pub agg: Option<f64>,
 }
 
-/// Issue #579 part 3: the distinct series a shape-A node's ID statement
-/// selects ([`super::grouped_sql::series_count`]).
-#[derive(Debug, Clone, Copy, Row, Serialize, Deserialize)]
-pub struct SeriesCountRow {
-    pub n: u64,
-}
-
 impl GroupedRunRow {
     pub fn into_run(self) -> super::grouped::Run {
         super::grouped::Run {

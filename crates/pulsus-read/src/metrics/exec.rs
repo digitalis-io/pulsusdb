@@ -527,12 +527,6 @@ pub struct MetricsEngine {
     fetch_probe: Option<std::sync::Arc<FetchProbe>>,
     /// TEST SEAM (issue #623): see [`StatementProbe`]. `None` in production.
     statement_probe: Option<std::sync::Arc<StatementProbe>>,
-    /// TEST SEAM (issue #579): the largest `series x steps` one pushed
-    /// shape-A statement computes —
-    /// [`super::grouped::PUSHED_SERIES_STEPS_PER_STATEMENT`] in
-    /// production, lowered by [`MetricsEngine::with_pushed_series_steps_cap`]
-    /// so a suite can split a node by time at a corpus it can afford.
-    pushed_series_steps_cap: usize,
     /// The staleness lookback, milliseconds (issue #499): the request's
     /// `lookback_delta`, or [`DEFAULT_LOOKBACK_MS`].
     lookback_ms: i64,
@@ -618,7 +612,6 @@ impl MetricsEngine {
             )),
             fetch_probe: None,
             statement_probe: None,
-            pushed_series_steps_cap: super::grouped::PUSHED_SERIES_STEPS_PER_STATEMENT,
             lookback_ms: DEFAULT_LOOKBACK_MS,
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
             rollup_levels: None,
@@ -795,14 +788,6 @@ impl MetricsEngine {
     #[doc(hidden)]
     pub fn with_statement_probe(mut self, probe: std::sync::Arc<StatementProbe>) -> Self {
         self.statement_probe = Some(probe);
-        self
-    }
-
-    /// TEST SEAM (issue #579) — see [`MetricsEngine::pushed_series_steps_cap`].
-    /// Never called by `pulsus-server`.
-    #[doc(hidden)]
-    pub fn with_pushed_series_steps_cap(mut self, cap: usize) -> Self {
-        self.pushed_series_steps_cap = cap;
         self
     }
 
@@ -1297,8 +1282,8 @@ impl MetricsEngine {
                     }
                     Some((self_pos, super::grouped::PushKind::Range(shape))) => {
                         // Issue #579 part 3: the statement reads the
-                        // selector's own ID statement; the resolution gives
-                        // only the series count the time chunks are cut by.
+                        // selector's own ID statement; the resolution says
+                        // only whether a listed node has no series.
                         let series: usize = groups.iter().map(|g| g.series.len()).sum();
                         let ids_sql = if by_index {
                             super::sql::nameless_ids_query(
@@ -1337,8 +1322,7 @@ impl MetricsEngine {
                             explain.as_deref_mut(),
                             &mut reads,
                             &mut pending,
-                        )
-                        .await?;
+                        );
                         fetch_plans.push(SelectorFetchPlan::Empty);
                         continue;
                     }
@@ -1544,7 +1528,6 @@ impl MetricsEngine {
                                         explain.as_deref_mut(),
                                         &mut reads,
                                         &mut pending,
-                                        budget,
                                         scope,
                                     )
                                     .await?
@@ -1626,8 +1609,8 @@ impl MetricsEngine {
                     // Issue #579 part 3: pushed whatever the resolution.
                     // The statement reads the selector's ID statement —
                     // matchers included, warm cache or not — and the
-                    // cache's list, when it has one, gives the series
-                    // count the time chunks are cut by.
+                    // cache's list, when it has one, says only whether a
+                    // listed node has no series.
                     let series = match &resolution {
                         LabelledResolution::Series(pairs) => Some(pairs.len()),
                         LabelledResolution::SqlFallback { .. } => None,
@@ -1665,8 +1648,7 @@ impl MetricsEngine {
                         explain.as_deref_mut(),
                         &mut reads,
                         &mut pending,
-                    )
-                    .await?;
+                    );
                     fetch_plans.push(SelectorFetchPlan::Empty);
                     continue;
                 }
@@ -1746,7 +1728,6 @@ impl MetricsEngine {
                         explain.as_deref_mut(),
                         &mut reads,
                         &mut pending,
-                        budget,
                         scope,
                     )
                     .await?
@@ -2197,23 +2178,21 @@ impl MetricsEngine {
         true
     }
 
-    /// Issue #579: a shape-A node — its statements split by time, its read
-    /// and its explain entry, and the pending push with today's fetch as
-    /// its F6 fallback.
+    /// Issue #579: a shape-A node — its statement, its read and its
+    /// explain entry, and the pending push with today's fetch as its F6
+    /// fallback.
     ///
-    /// Part 3: every statement reads the selector's ID statement, so none
-    /// grows with the series count. The time chunks are cut by the series
-    /// count: the cache's, when the resolution carried a list, or else the
-    /// distinct IDs the ID statement selects, counted by one statement sent
-    /// first.
-    async fn stage_range_push(
+    /// Issue #904 part 3: one statement over the whole grid, reading the
+    /// selector's ID statement, so it does not grow with the series count;
+    /// none when the cache lists no series.
+    fn stage_range_push(
         &self,
         tenant: &Tenant,
         stage: RangeStage,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
-    ) -> Result<(), ReadError> {
+    ) {
         let RangeStage {
             selector_id,
             self_pos,
@@ -2222,79 +2201,43 @@ impl MetricsEngine {
             series,
             fallback,
         } = stage;
-        let mut explain = explain;
-        let series = match series {
-            Some(n) => n,
-            None => {
-                let count_sql = super::grouped_sql::series_count(&ids_sql);
-                if let Some(e) = explain.as_mut() {
-                    e.push("pushed_series_count", count_sql.clone(), None);
-                }
-                let rows: Vec<super::grouped_rows::SeriesCountRow> =
-                    self.fetch_series_rows(count_sql).await?;
-                rows.first()
-                    .map_or(0, |r| usize::try_from(r.n).unwrap_or(usize::MAX))
-            }
-        };
-        let sqls: Vec<(u32, String)> = if series == 0 {
-            Vec::new()
-        } else {
-            super::grouped::time_chunks(push.grid, series, self.pushed_series_steps_cap)
-                .into_iter()
-                .map(|(g0, grid)| {
-                    (
-                        g0,
-                        super::grouped_sql::range_aggregate_fetch(
-                            tenant,
-                            &self.config.samples_table,
-                            &self.config.hist_samples_table,
-                            &self.config.labels_table,
-                            &ids_sql,
-                            push.metric_name.as_deref(),
-                            push.grouping.as_ref(),
-                            grid,
-                            push.range_ms,
-                            push.op,
-                            push.func,
-                        ),
-                    )
-                })
-                .collect()
-        };
-        if let Some(e) = explain {
-            if !sqls.is_empty() {
-                let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
-                reads.push(compile::SelectorRead {
-                    selector: selector_id,
-                    pred: compile::selector_pred(
-                        None,
-                        &sample_sql::window_predicate(lo, hi),
-                        &sample_sql::subquery_predicate(&ids_sql),
-                    ),
-                    shape: compile::PqlShape::Samples,
-                });
-            }
-            if let Some((_, first)) = sqls.first() {
-                let note = (sqls.len() > 1).then(|| {
-                    format!(
-                        "(+{} more statements like this one, split by time)",
-                        sqls.len() - 1
-                    )
-                });
-                e.push("pushed_aggregate", first.clone(), note);
-            }
+        let sql = (series != Some(0)).then(|| {
+            super::grouped_sql::range_aggregate_fetch(
+                tenant,
+                &self.config.samples_table,
+                &self.config.hist_samples_table,
+                &self.config.labels_table,
+                &ids_sql,
+                push.metric_name.as_deref(),
+                push.grouping.as_ref(),
+                push.grid,
+                push.range_ms,
+                push.op,
+                push.func,
+            )
+        });
+        if let (Some(e), Some(sql)) = (explain, sql.as_ref()) {
+            let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
+            reads.push(compile::SelectorRead {
+                selector: selector_id,
+                pred: compile::selector_pred(
+                    None,
+                    &sample_sql::window_predicate(lo, hi),
+                    &sample_sql::subquery_predicate(&ids_sql),
+                ),
+                shape: compile::PqlShape::Samples,
+            });
+            e.push("pushed_aggregate", sql.clone(), None);
         }
         pending.push(PendingPush::Range {
             self_pos,
             push,
-            sqls,
+            sql,
             fallbacks: vec![(selector_id, fallback)],
             drop_name: true,
-            fetched: None,
             level_sides: Vec::new(),
             again: Vec::new(),
         });
-        Ok(())
     }
 
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__`
@@ -2750,12 +2693,8 @@ impl MetricsEngine {
     }
 
     /// Issue #579 part 4: a shape-A node over a rollup level, or a shape-C
-    /// node, whose sides phase 1 recorded — its statements split by time,
-    /// its explain entries, and the pending push with every side's
-    /// fallback. Issue #810 (D10): where a side's series count is unknown,
-    /// the node's statement counts its series itself, gated on the cap,
-    /// and is sent now: under the cap its rows are the node's answer; over
-    /// it, the chunks are rendered with that count.
+    /// node, whose sides phase 1 recorded — its one statement, its explain
+    /// entry, and the pending push with every side's fallback.
     #[allow(clippy::too_many_arguments)]
     async fn stage_pushed_node(
         &self,
@@ -2766,13 +2705,11 @@ impl MetricsEngine {
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
-        budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<Option<Vec<PushSide>>, ReadError> {
         let mut explain = explain;
         let specs = shape.sides();
         let grid = shape.grid();
-        let cap = self.pushed_series_steps_cap;
         let statement_cap = self.statement_cap;
         // Issue #18 part 2c, F13: a statement the dispatcher would refuse
         // (`len >= cap` over its escaped text) declines the node; every
@@ -2836,50 +2773,29 @@ impl MetricsEngine {
         // The count with the others, and without them when there are any.
         let others = with.as_deref();
         let droppable = !other_parts.is_empty();
-        let chunked = |series: usize| -> Vec<(u32, String)> {
-            super::grouped::time_chunks(grid, series, cap)
-                .into_iter()
-                .map(|(g0, chunk)| {
-                    let render = |hist_where: Option<&str>| {
-                        let counts = super::grouped_sql::Counts {
-                            series_n: None,
-                            cap,
-                            hist_where,
-                        };
-                        self.render_chunk(tenant, &shape, &specs, &sides, chunk, &counts, false)
-                    };
-                    let sql = render(others);
-                    if droppable && too_large(&sql) {
-                        (g0, render(without.as_deref()))
-                    } else {
-                        (g0, sql)
-                    }
-                })
-                .collect()
-        };
         let listed_large =
             sides.iter().map(|s| s.known_nodes).sum::<usize>() > super::grouped::SPLIT_LISTED_NODES;
-        let mut fetched = None;
-        let sqls: Vec<(u32, String)> = if sides.iter().any(|s| s.series.is_none()) {
-            if listed_large {
-                decline_split(explain);
-                return Ok(Some(sides));
-            }
-            let series_n = sides
-                .iter()
-                .map(|s| match s.series {
-                    Some(n) => n.to_string(),
-                    None => format!("(SELECT uniqExact(fingerprint) FROM (\n{}\n))", s.ids_sql),
-                })
-                .collect::<Vec<_>>()
-                .join(" + ");
+        let listed: Option<usize> = sides.iter().map(|s| s.series).sum();
+        if listed_large
+            && listed.is_none_or(|n| {
+                n.max(1).saturating_mul(grid.points as usize)
+                    > super::grouped::LISTED_SPLIT_SERIES_STEPS
+            })
+        {
+            decline_split(explain);
+            return Ok(Some(sides));
+        }
+        let sql = if listed == Some(0) {
+            None
+        } else {
             let render = |hist_where: Option<&str>| {
-                let counts = super::grouped_sql::Counts {
-                    series_n: Some(&series_n),
-                    cap,
-                    hist_where,
-                };
-                self.render_chunk(tenant, &shape, &specs, &sides, grid, &counts, true)
+                self.render_node(
+                    tenant,
+                    &shape,
+                    &specs,
+                    &sides,
+                    &super::grouped_sql::Counts { hist_where },
+                )
             };
             let mut sql = render(others);
             if droppable && too_large(&sql) {
@@ -2892,62 +2808,9 @@ impl MetricsEngine {
             if let Some(e) = explain.as_mut() {
                 e.push("pushed_aggregate", sql.clone(), None);
             }
-            let rows: Vec<super::grouped_rows::RangeAggRow> = self
-                .fetch_rows_with(sql, &self.series_settings(), Some(budget))
-                .await?;
-            let n = rows
-                .iter()
-                .find(|r| super::grouped::is_series_sentinel(&r.gid))
-                .and_then(|r| r.agg)
-                .map_or(0, |n| n as usize);
-            if n.saturating_mul(grid.points as usize) <= cap {
-                fetched = Some(vec![(0u32, rows)]);
-                Vec::new()
-            } else {
-                let sqls = chunked(n);
-                if sqls.iter().any(|(_, sql)| too_large(sql)) {
-                    decline(explain);
-                    return Ok(Some(sides));
-                }
-                if let (Some(e), Some((_, first))) = (explain.as_mut(), sqls.first()) {
-                    e.push(
-                        "pushed_aggregate",
-                        first.clone(),
-                        Some(format!(
-                            "(+{} more statements like this one, split by time)",
-                            sqls.len() - 1
-                        )),
-                    );
-                }
-                sqls
-            }
-        } else {
-            let series: usize = sides.iter().filter_map(|s| s.series).sum();
-            let sqls = if series == 0 {
-                Vec::new()
-            } else {
-                chunked(series)
-            };
-            if listed_large && sqls.len() > 1 {
-                decline_split(explain);
-                return Ok(Some(sides));
-            }
-            if sqls.iter().any(|(_, sql)| too_large(sql)) {
-                decline(explain);
-                return Ok(Some(sides));
-            }
-            if let (Some(e), Some((_, first))) = (explain.as_mut(), sqls.first()) {
-                let note = (sqls.len() > 1).then(|| {
-                    format!(
-                        "(+{} more statements like this one, split by time)",
-                        sqls.len() - 1
-                    )
-                });
-                e.push("pushed_aggregate", first.clone(), note);
-            }
-            sqls
+            Some(sql)
         };
-        if explain.is_some() && (!sqls.is_empty() || fetched.is_some()) {
+        if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
                 if side.level.is_some() {
                     continue;
@@ -2993,35 +2856,31 @@ impl MetricsEngine {
         pending.push(PendingPush::Range {
             self_pos,
             push,
-            sqls,
+            sql,
             fallbacks: sides
                 .into_iter()
                 .map(|s| (s.selector, s.fallback))
                 .collect(),
             drop_name,
-            fetched,
             level_sides,
             again,
         });
         Ok(None)
     }
 
-    /// Issue #579 part 4: one time chunk's statement. Issue #810: each
-    /// `Level` side reads its route's level from the fetch window's start
-    /// to the chunk's end, cut at the window's end (D3) — the counter
-    /// starts at the window's first row in every chunk.
-    #[allow(clippy::too_many_arguments)]
-    fn render_chunk(
+    /// Issue #579 part 4: the node's statement. Issue #810: a `Level` side
+    /// reads its level from the fetch window's start to the grid's end, cut
+    /// at the window's end.
+    fn render_node(
         &self,
         tenant: &Tenant,
         shape: &NodeShape<'_>,
         specs: &[SideSpec<'_>],
         sides: &[PushSide],
-        grid: super::grouped::Grid,
         counts: &super::grouped_sql::Counts<'_>,
-        gated: bool,
     ) -> String {
-        let chunk_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
+        let grid = shape.grid();
+        let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
         let sql_sides: Vec<super::grouped_sql::SideSql<'_>> = sides
             .iter()
             .zip(specs)
@@ -3029,7 +2888,7 @@ impl MetricsEngine {
                 tenant,
                 samples_table: &self.config.samples_table,
                 labels_table: &self.config.labels_table,
-                series: side.sql_series(gated),
+                series: side.sql_series(),
                 metric_name: spec.metric_name,
                 func: spec.func,
                 range_ms: spec.range_ms,
@@ -3038,7 +2897,7 @@ impl MetricsEngine {
                 level: side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
                     table: &l.table,
                     res_ms: l.res_ms,
-                    served: (l.window.0, chunk_end.min(l.window.1)),
+                    served: (l.window.0, grid_end.min(l.window.1)),
                     // Issue #836: on a range grid, no step after the side's
                     // built point.
                     built: (shape.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
@@ -3380,42 +3239,26 @@ impl MetricsEngine {
             PendingPush::Range {
                 self_pos,
                 push,
-                sqls,
+                sql,
                 fallbacks,
                 drop_name,
-                fetched,
                 level_sides,
                 again,
             } => {
-                // Issue #810 (D10): a statement sent while staging is the
-                // node's answer.
-                if let Some(chunks) = fetched {
-                    return Ok(PushResult::Range {
-                        self_pos,
-                        push,
-                        chunks,
-                        fallbacks,
-                        drop_name,
-                        level_sides,
-                        again,
-                    });
-                }
-                // Issue #579 part 3 (D3): one chunk after another, so a
-                // node holds one statement's memory in the database, not
-                // the chunk count times it. Each statement nests the
-                // series tables, so it carries `series_read_settings`.
-                let settings = self.series_settings();
-                let mut chunks = Vec::with_capacity(sqls.len());
-                for (g0, sql) in sqls {
-                    let rows = self
-                        .fetch_rows_with::<super::grouped_rows::RangeAggRow>(
+                // Issue #904 part 3: the node's one statement, which nests
+                // the series tables, so it carries `series_read_settings`.
+                let chunks = match sql {
+                    Some(sql) => vec![(
+                        0u32,
+                        self.fetch_rows_with::<super::grouped_rows::RangeAggRow>(
                             sql,
-                            &settings,
+                            &self.series_settings(),
                             Some(budget),
                         )
-                        .await?;
-                    chunks.push((g0, rows));
-                }
+                        .await?,
+                    )],
+                    None => Vec::new(),
+                };
                 Ok(PushResult::Range {
                     self_pos,
                     push,
@@ -4856,19 +4699,11 @@ struct PushSide {
 }
 
 impl PushSide {
-    /// How the side's statements name its series; `gated` on a statement
-    /// that counts its own series (issue #810, D10).
-    fn sql_series(&self, gated: bool) -> super::grouped_sql::SideSeries<'_> {
+    /// How the side's statements name its series.
+    fn sql_series(&self) -> super::grouped_sql::SideSeries<'_> {
         match &self.known {
-            Some((list, members)) => super::grouped_sql::SideSeries::Known {
-                list,
-                members,
-                gated,
-            },
-            None => super::grouped_sql::SideSeries::Ids {
-                ids: &self.ids_sql,
-                gated,
-            },
+            Some((list, members)) => super::grouped_sql::SideSeries::Known { list, members },
+            None => super::grouped_sql::SideSeries::Ids { ids: &self.ids_sql },
         }
     }
 }
@@ -4968,20 +4803,17 @@ enum PendingPush {
         push: super::grouped::GroupedPush,
         sql: Option<String>,
     },
-    /// Shapes A and C: one statement per time chunk, each with its first
-    /// grid index, and today's fetch for each selector of the node, sent
-    /// only on F6.
+    /// Shapes A and C: the node's one statement, and today's fetch for
+    /// each selector of the node, sent only on F6.
     Range {
         self_pos: usize,
         push: super::grouped::RangePush,
-        sqls: Vec<(u32, String)>,
+        /// The node's one statement; none for a listed node with no series.
+        sql: Option<String>,
         fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
         /// The output's delayed name drop: `true` over a range function,
         /// shape C's `bool` (part 4, plan section 5.3).
         drop_name: bool,
-        /// Issue #810 (D10): the rows of the statement staging already sent,
-        /// which are the node's answer.
-        fetched: Option<Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>>,
         /// The node's `Level` sides.
         level_sides: Vec<SelectorId>,
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
@@ -5000,6 +4832,8 @@ enum PushResult {
     Range {
         self_pos: usize,
         push: super::grouped::RangePush,
+        /// The node's statement's rows as `(0, rows)`; empty when none was
+        /// sent.
         chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
         fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
         drop_name: bool,
