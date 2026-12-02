@@ -355,7 +355,7 @@ impl LogWriter {
 
         // Every row of a push carries the same stamp, so the block lies in
         // one partition.
-        let received_ms = now_unix_millis();
+        let received_ms = (self.shared.runtime.log_receive_clock)();
         // The landing budget's anchor, taken before the claim and before any
         // admission work, because the claim deadline it must settle inside of
         // starts here too. A budget measured from the enqueue instead would
@@ -778,7 +778,7 @@ impl LogSink for LogWriter {
 /// epoch is a broken-clock scenario, not one that happens on a deployed
 /// system; it degrades to `0` rather than panicking, the same way the
 /// receivers' own stamp does.
-fn now_unix_millis() -> i64 {
+pub(crate) fn now_unix_millis() -> i64 {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();

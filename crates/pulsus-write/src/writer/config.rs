@@ -80,6 +80,12 @@ pub struct WriterRuntime {
     /// can set seconds instead of waiting an hour.
     #[doc(hidden)]
     pub stream_resend_interval: Duration,
+    /// The clock the log writer stamps each push's `received_ms` with: the
+    /// system clock, in UTC epoch milliseconds. Read by `LogWriter` alone. A
+    /// field rather than the clock read in place, so a live case can give two
+    /// pushes the receive stamps it chose.
+    #[doc(hidden)]
+    pub log_receive_clock: fn() -> i64,
     pub spool_dir: PathBuf,
     /// `PULSUS_LOG_PATTERNS` (M7-C3, issue #171): the ingest-time log-pattern
     /// extraction kill-switch. `false` ⇒ zero extraction work and zero
@@ -184,6 +190,7 @@ impl WriterRuntime {
             retry_jitter_seed: None,
             lru_capacity: LRU_CAPACITY,
             stream_resend_interval: STREAM_RESEND_INTERVAL,
+            log_receive_clock: crate::writer::log::now_unix_millis,
             spool_dir: PathBuf::from(SPOOL_DIR),
             log_patterns: cfg.log_patterns,
             ingest_dedup: cfg.ingest_dedup,
