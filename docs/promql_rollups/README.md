@@ -51,7 +51,7 @@ Each part was its own plan, review, branch and pull request inside issue #18.
 | B (#744) | discovery, eligibility and the level choice; the one-statement level fetch and its coverage; the finer levels and raw after a level; the points of `reading.md` §1 and the raw overlay; `rollupLevels` in `runtimeinfo`; the explain stages and `exactness`; `docs/api.md` §3.6. In part A's first-level statement: the predecessor of D14, and `flags` with the last non-stale sample of D13 |
 | #800 | the stages replace `by_parent`; data rows' `built_at` is `0` |
 
-The window algebra of issue #18 part 3 (#740) stays as the raw functions' arithmetic (`summarize_counter`, `crates/pulsus-promql/src/eval/functions.rs:187`), and the raw fetch's value-bits order (`reinterpretAsUInt64`, `crates/pulsus-read/src/metrics/sample_sql.rs:117`), which D12 builds the first level in.
+The window algebra of issue #18 part 3 (#740) stays as the raw functions' arithmetic (`summarize_counter`, `crates/pulsus-promql/src/eval/functions.rs:187`), and the raw fetch's value-bits order (`reinterpretAsUInt64`, `crates/pulsus-read/src/metrics/sample_sql.rs:119`), which D12 builds the first level in.
 
 ## 3. Rejected alternatives
 

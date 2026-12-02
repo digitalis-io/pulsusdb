@@ -239,7 +239,7 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 | `metric_label_index` | the end of the UTC day of `last_seen` + `C` days | row by row | none |
 | `metric_label_values` | the end of the UTC day of `last_seen` + `C` days | row by row | none |
 | `metric_labels` | the end of the UTC day of `last_seen` + `C` days | row by row | none |
-| `metric_landing` | `received_ms` + `H` hours | whole part | hour of `received_ms` |
+| `metric_landing` | the later of `received_ms` and `unix_milli`, + `H` hours | whole part | hour of `received_ms`, and whether `unix_milli` is more than 10 minutes after `received_ms` |
 | `metric_metadata` | `updated_ns` + `C` days | row by row | none |
 | `metric_samples` | `unix_milli` + `R` days | whole part | UTC day of `unix_milli` |
 | `metric_samples_<N>s` | the end of the UTC day of `t_end − 1 ms` + `L` days | whole part | UTC day of `t_end − 1 ms` |
