@@ -512,15 +512,6 @@ fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
     }
 }
 
-/// Issue #579 part 3: the number of distinct series `ids_sql` selects —
-/// the series count a shape-A node is split by time over when the label
-/// cache has no list. Distinct, because the ID statement returns one row
-/// per activity row: a series active on two days, or not yet merged,
-/// appears more than once.
-pub fn series_count(ids_sql: &str) -> String {
-    format!("SELECT uniqExact(fingerprint) AS n FROM (\n{ids_sql}\n)")
-}
-
 /// Issue #579 part 3: the `gid` of the row that carries the count of
 /// histogram samples in a shape-A statement's window. No series' group
 /// key can take it: no label name is empty.
@@ -699,27 +690,16 @@ pub struct BuiltCut<'a> {
 /// fingerprints and members as literals.
 #[derive(Debug, Clone, Copy)]
 pub enum SideSeries<'a> {
-    /// Issue #810 (D10): `gated` when the statement counts its own series
-    /// and every read of the side is gated on the cap.
-    Ids { ids: &'a str, gated: bool },
-    Known {
-        list: &'a str,
-        members: &'a str,
-        gated: bool,
-    },
+    Ids { ids: &'a str },
+    Known { list: &'a str, members: &'a str },
 }
 
-/// Issue #810 (D9, D10): what a pushed statement counts beside its groups:
-/// its series, when a side is not listed, gated on `cap`, and `hist_n`, the
-/// histogram samples of its `Level` sides and of the other routed
-/// selectors the label cache lists (`{HIST_WHERE}`, addendum r6).
+/// Issue #810 (D9): what a pushed statement counts beside its groups:
+/// `hist_n`, the histogram samples of the node's `Level` sides and the
+/// other routed selectors the cache lists (`{HIST_WHERE}`, addendum r6).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts<'a> {
-    // `series_n`: the expression counting the statement's series; `cap`:
-    // what `series_n * grid_n` is gated on; `hist_where`: `hist_n`'s whole
-    // condition, its tenant included.
-    pub series_n: Option<&'a str>,
-    pub cap: usize,
+    // `hist_where`: `hist_n`'s whole condition, its tenant included.
     pub hist_where: Option<&'a str>,
 }
 
@@ -752,28 +732,14 @@ FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(St
 
 impl SideSeries<'_> {
     /// The statements' series filter: the literal list for a known side,
-    /// else `fingerprint [GLOBAL ]IN (ids)`; on a gated side, with the gate
-    /// on `cap` (issue #810, D10).
-    pub fn filter(&self, global: bool, cap: usize) -> String {
-        let read = match self {
-            SideSeries::Ids { ids, .. } => {
+    /// else `fingerprint [GLOBAL ]IN (ids)`.
+    pub fn filter(&self, global: bool) -> String {
+        match self {
+            SideSeries::Ids { ids } => {
                 let global = if global { "GLOBAL " } else { "" };
                 format!("fingerprint {global}IN (\n{ids}\n)")
             }
             SideSeries::Known { list, .. } => format!("fingerprint IN ({list})"),
-        };
-        format!("{read}{}", self.gate(cap))
-    }
-
-    /// ` AND series_n * grid_n <= {cap}` on a gated side, else nothing.
-    fn gate(&self, cap: usize) -> String {
-        let gated = match self {
-            SideSeries::Ids { gated, .. } | SideSeries::Known { gated, .. } => *gated,
-        };
-        if gated {
-            format!(" AND series_n * grid_n <= {cap}")
-        } else {
-            String::new()
         }
     }
 }
@@ -807,7 +773,6 @@ pub fn level_rows(
     series: &SideSeries<'_>,
     table: &str,
     (lo, hi): (i64, i64),
-    cap: usize,
     built: Option<BuiltCut<'_>>,
 ) -> String {
     // Issue #836: the scan also returns the level's run rows overlapping the
@@ -828,15 +793,14 @@ FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
   FROM {table}
   WHERE kind = 0 AND org_id = {} AND t_end > {lo} AND t_end <= {hi} AND {} AND hist_n = 0
-     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0{}
+     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
 )
 GROUP BY fingerprint
 )
 )
 WHERE fingerprint != 0",
             tenant.sql_literal(),
-            series.filter(true, cap),
-            series.gate(cap),
+            series.filter(true),
         );
     }
     format!(
@@ -848,18 +812,13 @@ FROM (
 )
 GROUP BY fingerprint",
         tenant.sql_literal(),
-        series.filter(true, cap),
+        series.filter(true),
     )
 }
 
 /// Issue #810: `COUNTER_GATHER`'s elements — the route's level's
 /// `LEVEL_ROWS` rows as `(t_end, width, t_last, last, inc)`.
-fn counter_elements(
-    tenant: &Tenant,
-    series: &SideSeries<'_>,
-    level: &LevelRead<'_>,
-    cap: usize,
-) -> String {
+fn counter_elements(tenant: &Tenant, series: &SideSeries<'_>, level: &LevelRead<'_>) -> String {
     let built = if level.built.is_some() { ", built" } else { "" };
     format!(
         "SELECT fingerprint, arrayMap(r -> (r.1, toInt64({}), r.2, r.3, r.4), rows0) AS es{built}
@@ -867,7 +826,7 @@ FROM (
 {}
 )",
         level.res_ms,
-        level_rows(tenant, series, level.table, level.served, cap, level.built)
+        level_rows(tenant, series, level.table, level.served, level.built)
     )
 }
 
@@ -881,13 +840,8 @@ FROM (
 /// for the first. Each point carries its element's position and a sub-order
 /// (the start point first), so points at one time keep the fold's order.
 /// Stale markers are dropped and the groups with no point removed last.
-pub fn counter_gather(
-    tenant: &Tenant,
-    series: &SideSeries<'_>,
-    level: &LevelRead<'_>,
-    cap: usize,
-) -> String {
-    let elements = counter_elements(tenant, series, level, cap);
+pub fn counter_gather(tenant: &Tenant, series: &SideSeries<'_>, level: &LevelRead<'_>) -> String {
+    let elements = counter_elements(tenant, series, level);
     // Issue #836: the side's built point, carried to its steps.
     let (b, out, any) = if level.built.is_some() {
         (" built,", ", built", ", any(built) AS built")
@@ -938,9 +892,8 @@ pub fn raw_gather_within(
     samples_table: &str,
     series: &SideSeries<'_>,
     within: &[(i64, i64)],
-    cap: usize,
 ) -> String {
-    let filter = series.filter(false, cap);
+    let filter = series.filter(false);
     let window = format!(
         "org_id = {} AND {}",
         tenant.sql_literal(),
@@ -959,22 +912,16 @@ pub fn raw_gather_within(
 /// `fingerprint, gi, v`, each step taken from the arm today's route reads
 /// it from: raw where its window reaches time no level covers (the raw
 /// steps), the level elsewhere.
-pub fn series_steps(side: &SideSql<'_>, grid: Grid, cap: usize) -> String {
+pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> String {
     let range = side.range_ms.to_string();
     // Issue #810 (D1): a level side reads its level's rows alone; a raw
     // side its raw samples over the grid's windows.
     let (gather, raw) = match &side.level {
-        Some(level) => (counter_gather(side.tenant, &side.series, level, cap), false),
+        Some(level) => (counter_gather(side.tenant, &side.series, level), false),
         None => {
             let (lo, hi) = range_window(grid, side.range_ms);
             (
-                raw_gather_within(
-                    side.tenant,
-                    side.samples_table,
-                    &side.series,
-                    &[(lo, hi)],
-                    cap,
-                ),
+                raw_gather_within(side.tenant, side.samples_table, &side.series, &[(lo, hi)]),
                 true,
             )
         }
@@ -1019,16 +966,11 @@ FROM (
 
 /// Issue #579 part 4: `MEMBERS` — each series' rank in `(name, ID)` order,
 /// the order the evaluator folds in, and its stored label pairs.
-pub fn members(side: &SideSql<'_>, cap: usize) -> String {
-    let gate = side.series.gate(cap);
+pub fn members(side: &SideSql<'_>) -> String {
     let ids = match side.series {
-        SideSeries::Ids { ids, .. } => ids,
-        // Issue #18 part 2c: the label cache's own members. Issue #810:
-        // gated after the `arrayJoin` subquery.
-        SideSeries::Known { members, .. } if gate.is_empty() => return members.to_string(),
-        SideSeries::Known { members, .. } => {
-            return format!("{members}\nWHERE series_n * grid_n <= {cap}");
-        }
+        SideSeries::Ids { ids } => ids,
+        // Issue #18 part 2c: the label cache's own members.
+        SideSeries::Known { members, .. } => return members.to_string(),
     };
     format!(
         "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv
@@ -1038,7 +980,7 @@ FROM (
   WHERE org_id = {} AND metric_name = {}
     AND fingerprint IN (
 {}
-    ){gate}
+    )
   GROUP BY fingerprint
 )",
         side.labels_table,
@@ -1066,19 +1008,14 @@ pub fn group_key_over(grouping: Option<&Grouping>, kv: &str) -> String {
     }
 }
 
-/// Issue #810 (D10): the key of the row carrying a pushed statement's own
-/// series count, `series_n`. No series' labels make it.
-pub const SERIES_SENTINEL_KEY: &str = "CAST([('', 'series')], 'Array(Tuple(String, String))')";
-
 /// Issue #810 (D9): the key of the row carrying `hist_n`, the statement's
 /// routed selectors' native-histogram samples.
 pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(String, String))')";
 
 /// The groups stage both part-4 statements share: `inner` gives `gid,
 /// rank, gi, v`; the sentinel row carries the histogram count of
-/// `sentinel_where`. Issue #810: with `counts.series_n`, the statement's
-/// series count and its gate; with `counts.hist_where`, `hist_n` and its
-/// row.
+/// `sentinel_where`. Issue #810: with `counts.hist_where`, `hist_n` and
+/// its row.
 fn aggregate_over(
     grid: Grid,
     op: RangeAggOp,
@@ -1096,12 +1033,6 @@ fn aggregate_over(
     let agg = range_agg_expression(op);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
     let mut rows = String::new();
-    if let Some(series_n) = counts.series_n {
-        with.push_str(&format!(",\n     ifNull(({series_n}), 0) AS series_n"));
-        rows.push_str(&format!(
-            "\nUNION ALL\nSELECT {SERIES_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(series_n) AS agg"
-        ));
-    }
     if let Some(hist_where) = counts.hist_where {
         with.push_str(&format!(
             ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
@@ -1132,11 +1063,11 @@ ORDER BY gid, gi"
 
 /// `unix_milli > lo AND unix_milli <= hi AND fingerprint IN (ids)`: one
 /// side's histogram samples in its fetch window.
-fn side_histograms(side: &SideSql<'_>, cap: usize) -> String {
+fn side_histograms(side: &SideSql<'_>) -> String {
     let (lo, hi) = side.window;
     format!(
         "unix_milli > {lo} AND unix_milli <= {hi} AND {}",
-        side.series.filter(false, cap)
+        side.series.filter(false)
     )
 }
 
@@ -1159,15 +1090,15 @@ pub fn level_aggregate_fetch(
 {}
     ) AS m USING (fingerprint)",
         group_key_over(grouping, "m.kv"),
-        series_steps(side, grid, counts.cap),
-        members(side, counts.cap)
+        series_steps(side, grid),
+        members(side)
     );
     let (lo, hi) = side.window;
     let sentinel = format!(
         "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
              AND {}",
         side.tenant.sql_literal(),
-        side.series.filter(false, counts.cap)
+        side.series.filter(false)
     );
     aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
 }
@@ -1348,19 +1279,19 @@ pub fn match_aggregate_fetch(
     )
     ARRAY JOIN if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out}) AS o",
         sig(many.metric_name),
-        series_steps(many, grid, counts.cap),
-        members(many, counts.cap),
+        series_steps(many, grid),
+        members(many),
         sig(one.metric_name),
-        series_steps(one, grid, counts.cap),
-        members(one, counts.cap),
+        series_steps(one, grid),
+        members(one),
     );
     // S3b's histogram condition, its sides in written order.
     let (lhs, rhs) = if right { (one, many) } else { (many, one) };
     let sentinel = format!(
         "org_id = {} AND (({}) OR ({}))",
         lhs.tenant.sql_literal(),
-        side_histograms(lhs, counts.cap),
-        side_histograms(rhs, counts.cap)
+        side_histograms(lhs),
+        side_histograms(rhs)
     );
     aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
 }
@@ -1432,17 +1363,17 @@ pub fn join_aggregate_fetch(
     INNER JOIN (
 {}
     ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi{filter}",
-        series_steps(lhs, grid, counts.cap),
+        series_steps(lhs, grid),
         group_key_over(grouping, outkv),
-        members(lhs, counts.cap),
-        members(rhs, counts.cap),
-        series_steps(rhs, grid, counts.cap),
+        members(lhs),
+        members(rhs),
+        series_steps(rhs, grid),
     );
     let sentinel = format!(
         "org_id = {} AND (({}) OR ({}))",
         lhs.tenant.sql_literal(),
-        side_histograms(lhs, counts.cap),
-        side_histograms(rhs, counts.cap)
+        side_histograms(lhs),
+        side_histograms(rhs)
     );
     aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
 }
@@ -2018,8 +1949,6 @@ mod tests {
     /// A level side's statement counts the query's histograms (`hist_n`).
     fn t11_counts() -> Counts<'static> {
         Counts {
-            series_n: None,
-            cap: 0,
             hist_where: Some(
                 "org_id = '' AND ((fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000))",
             ),
@@ -2058,15 +1987,7 @@ mod tests {
             ..t11_level()
         };
         assert_eq!(
-            counter_gather(
-                &tenant,
-                &SideSeries::Ids {
-                    ids: &ids,
-                    gated: false
-                },
-                &a,
-                0
-            ),
+            counter_gather(&tenant, &SideSeries::Ids { ids: &ids }, &a),
             join_section("counter_gather 720s"),
             "(a)"
         );
@@ -2074,10 +1995,7 @@ mod tests {
             tenant: &tenant,
             samples_table: "metric_samples",
             labels_table: "metric_labels",
-            series: SideSeries::Ids {
-                ids: &ids,
-                gated: false,
-            },
+            series: SideSeries::Ids { ids: &ids },
             metric_name: "p_rx_total",
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
@@ -2086,20 +2004,12 @@ mod tests {
             level: Some(t11_level()),
         };
         assert_eq!(
-            series_steps(&side, t11_grid(), 0),
+            series_steps(&side, t11_grid()),
             join_section("series_steps 60s"),
             "(b)"
         );
         assert_eq!(
-            counter_gather(
-                &tenant,
-                &SideSeries::Ids {
-                    ids: &ids,
-                    gated: false
-                },
-                &t11_level(),
-                0
-            ),
+            counter_gather(&tenant, &SideSeries::Ids { ids: &ids }, &t11_level()),
             join_section("counter_gather 60s"),
             "(c)"
         );
@@ -2136,7 +2046,6 @@ mod tests {
             series: SideSeries::Known {
                 list: "'101', '205'",
                 members: &members,
-                gated: false,
             },
             metric_name: "p_rx_total",
             func: PushedRangeFn::Rate,
@@ -2146,71 +2055,10 @@ mod tests {
             level: Some(level),
         };
         assert_eq!(
-            series_steps(&side, t11_grid(), 0),
+            series_steps(&side, t11_grid()),
             join_section("series_steps 720s known"),
             "steps"
         );
-    }
-
-    /// **T35 (issue #810, addendum r6): the cap is a parameter.** A label
-    /// value and a matcher value that read as the old placeholder are
-    /// rendered unchanged.
-    #[test]
-    fn the_cap_is_a_parameter() {
-        let tenant = no_tenant();
-        let ids =
-            "SELECT fingerprint FROM metric_labels WHERE metric_name = '__pulsus_series_cap__'";
-        let label = pulsus_model::LabelSet::from_verbatim([(
-            "instance".to_string(),
-            "__pulsus_series_cap__".to_string(),
-        )]);
-        let fp = Fingerprint::from_raw(1).sql_literal();
-        let members = members_known(&[(fp, &label)]);
-        let list = sample_sql::render_fingerprint_list(std::slice::from_ref(&fp));
-        let side = |series: SideSeries<'_>, name: &'static str| -> String {
-            let side = SideSql {
-                tenant: &tenant,
-                samples_table: "metric_samples",
-                labels_table: "metric_labels",
-                series,
-                metric_name: name,
-                func: PushedRangeFn::Rate,
-                range_ms: 300_000,
-                scale: None,
-                window: T11_WINDOW,
-                level: Some(t11_level()),
-            };
-            level_aggregate_fetch(
-                &side,
-                "metric_hist_samples",
-                None,
-                t11_grid(),
-                RangeAggOp::Sum,
-                &Counts {
-                    series_n: Some("1"),
-                    cap: 8_192,
-                    hist_where: None,
-                },
-            )
-        };
-        let by_ids = side(SideSeries::Ids { ids, gated: true }, "p_rx_total");
-        assert!(
-            by_ids.contains("metric_name = '__pulsus_series_cap__'"),
-            "{by_ids}"
-        );
-        let known = side(
-            SideSeries::Known {
-                list: &list,
-                members: &members,
-                gated: true,
-            },
-            "p_tx_total",
-        );
-        assert!(
-            known.contains(r#""instance":"__pulsus_series_cap__""#),
-            "{known}"
-        );
-        assert!(known.contains("series_n * grid_n <= 8192"), "{known}");
     }
 
     /// **U4 (issue #904): known members add no term per series.** The
@@ -2256,81 +2104,6 @@ mod tests {
         assert_eq!(terms(&many), terms(&one), "3,000 series against 1");
     }
 
-    /// **T13 (issue #810, D10): every read of a counted statement is gated.**
-    /// Shape C with an `Ids` side and a `Known` side of 3 literals, both
-    /// gated, its series counted: every series read of either side, the
-    /// level rows, the histogram count and the members alike, carries the
-    /// gate, so the gates equal the reads (`hist_n`'s own condition, which
-    /// is never gated, aside).
-    #[test]
-    fn every_read_of_a_counted_statement_is_gated() {
-        let tenant = no_tenant();
-        let ids = "SELECT fingerprint FROM metric_series";
-        let labels: Vec<pulsus_model::LabelSet> = (0..3)
-            .map(|i| {
-                pulsus_model::LabelSet::from_verbatim([("instance".to_string(), format!("i{i}"))])
-            })
-            .collect();
-        let fps: Vec<FpLiteral> = (1..=3u128)
-            .map(|i| Fingerprint::from_raw(i).sql_literal())
-            .collect();
-        let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> =
-            fps.iter().cloned().zip(labels.iter()).collect();
-        let members = members_known(&pairs);
-        let list = sample_sql::render_fingerprint_list(&fps);
-        let side = |series: SideSeries<'static>, name: &'static str| SideSql {
-            tenant: Box::leak(Box::new(no_tenant())),
-            samples_table: "metric_samples",
-            labels_table: "metric_labels",
-            series,
-            metric_name: name,
-            func: PushedRangeFn::Rate,
-            range_ms: 300_000,
-            scale: None,
-            window: T11_WINDOW,
-            level: Some(t11_level()),
-        };
-        let lhs = side(SideSeries::Ids { ids, gated: true }, "p_rx_total");
-        let rhs = side(
-            SideSeries::Known {
-                list: Box::leak(list.into_boxed_str()),
-                members: Box::leak(members.into_boxed_str()),
-                gated: true,
-            },
-            "p_tx_total",
-        );
-        let hist_where = format!(
-            "fingerprint IN ({ids}) AND unix_milli > {} AND unix_milli <= {}",
-            T11_WINDOW.0, T11_WINDOW.1
-        );
-        let series_n = format!("(SELECT uniqExact(fingerprint) FROM ({ids})) + 3");
-        let sql = join_aggregate_fetch(
-            &lhs,
-            &rhs,
-            "metric_hist_samples",
-            None,
-            t11_grid(),
-            RangeAggOp::Sum,
-            BinOp::Add,
-            false,
-            &Counts {
-                series_n: Some(&series_n),
-                cap: 8_192,
-                hist_where: Some(&hist_where),
-            },
-        );
-        let _ = &tenant;
-        let n = |text: &str, p: &str| text.matches(p).count();
-        let gates =
-            n(&sql, " AND series_n * grid_n <= 8192") + n(&sql, "WHERE series_n * grid_n <= 8192");
-        let reads = n(&sql, "fingerprint IN (")
-            + n(&sql, "fingerprint GLOBAL IN (")
-            + n(&sql, "arrayJoin(arrayZip(")
-            - n(&hist_where, "fingerprint IN (");
-        assert!(reads > 0, "{sql}");
-        assert_eq!(gates, reads, "every read gated:\n{sql}");
-    }
-
     /// T11: shape C under `+`, both sides at the level, and under `> bool`
     /// with an `irate` side read raw, render the plan's text byte for byte.
     #[test]
@@ -2348,7 +2121,7 @@ mod tests {
                 tenant,
                 samples_table: "metric_samples",
                 labels_table: "metric_labels",
-                series: SideSeries::Ids { ids, gated: false },
+                series: SideSeries::Ids { ids },
                 metric_name: name,
                 func,
                 range_ms: 300_000,
@@ -2458,18 +2231,11 @@ mod tests {
                 SideSeries::Known {
                     list: "'101', '205'",
                     members: &members,
-                    gated: false,
                 },
             )
         };
         let (rx, tx) = (known("p_rx_total"), known("p_tx_total"));
-        let tx_ids = side(
-            "p_tx_total",
-            SideSeries::Ids {
-                ids: &ids,
-                gated: false,
-            },
-        );
+        let tx_ids = side("p_tx_total", SideSeries::Ids { ids: &ids });
         let strs = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let matches = [
             (
@@ -2528,7 +2294,7 @@ mod tests {
                 tenant: Box::leak(Box::new(no_tenant())),
                 samples_table: "metric_samples",
                 labels_table: "metric_labels",
-                series: SideSeries::Ids { ids, gated: false },
+                series: SideSeries::Ids { ids },
                 metric_name: name,
                 func: PushedRangeFn::Rate,
                 range_ms: 300_000,
@@ -2621,15 +2387,15 @@ mod tests {
         ];
         for (key, (many, one, lhs, rhs), grouping, op, bin, bool_modifier, spec) in &cases {
             let matched = join_section(key)
-                .replace("{SERIES_STEPS(M)}", &series_steps(many, t11_grid(), 0))
-                .replace("{MEMBERS(M)}", &members(many, 0))
-                .replace("{SERIES_STEPS(O)}", &series_steps(one, t11_grid(), 0))
-                .replace("{MEMBERS(O)}", &members(one, 0));
+                .replace("{SERIES_STEPS(M)}", &series_steps(many, t11_grid()))
+                .replace("{MEMBERS(M)}", &members(many))
+                .replace("{SERIES_STEPS(O)}", &series_steps(one, t11_grid()))
+                .replace("{MEMBERS(O)}", &members(one));
             let sentinel = format!(
                 "org_id = {} AND (({}) OR ({}))",
                 tenant.sql_literal(),
-                side_histograms(lhs, 0),
-                side_histograms(rhs, 0)
+                side_histograms(lhs),
+                side_histograms(rhs)
             );
             let want = aggregate_over(
                 t11_grid(),

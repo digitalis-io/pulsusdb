@@ -8,8 +8,7 @@
 //!   selector, one run statement;
 //! - **shape A** (#579): `sum`/`avg`/`count`/`min`/`max` over
 //!   `rate`/`irate`/`increase` of a plain range selector, one statement
-//!   per node — split by time over [`PUSHED_SERIES_STEPS_PER_STATEMENT`] —
-//!   returning one row per group per step.
+//!   per node, returning one row per group per step.
 //!
 //! # Where the decision is taken
 //!
@@ -244,13 +243,12 @@ pub struct GroupedPush {
     pub instant: bool,
 }
 
-/// Issue #579: the largest `series x steps` one shape-A statement may
-/// compute. A node over it is split by time (plan section 3.4): memory in
-/// the database grows with series times steps, about 520 B each,
-/// measured.
-pub const PUSHED_SERIES_STEPS_PER_STATEMENT: usize = 1_048_576;
+/// Issue #904: past this many series × steps a node listing more than
+/// [`SPLIT_LISTED_NODES`] members takes today's route (part 1's rule; #579
+/// split nodes by time here until #904 part 3).
+pub const LISTED_SPLIT_SERIES_STEPS: usize = 1_048_576;
 
-/// Issue #904: the server's `max_ast_elements` default; a split node listing more was never pushed.
+/// Issue #904: the server's `max_ast_elements` default; see [`LISTED_SPLIT_SERIES_STEPS`].
 pub const SPLIT_LISTED_NODES: usize = 50_000;
 
 /// Issue #579: the aggregations shape A answers in the database.
@@ -838,12 +836,6 @@ pub fn is_histogram_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v.is_empty())
 }
 
-/// Issue #810 (D10): whether a row carries a pushed statement's own series
-/// count, [`super::grouped_sql::SERIES_SENTINEL_KEY`].
-pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
-    matches!(gid, [(k, v)] if k.is_empty() && v == "series")
-}
-
 /// Issue #810 (D9): whether a row carries `hist_n`,
 /// [`super::grouped_sql::HIST_N_SENTINEL_KEY`].
 pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
@@ -856,35 +848,8 @@ pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "match")
 }
 
-/// Issue #579: splits a shape-A node's grid by time so no statement
-/// computes more than `cap` series-steps. Each entry is the first grid
-/// index of the chunk and the chunk's own grid.
-pub fn time_chunks(grid: Grid, series: usize, cap: usize) -> Vec<(u32, Grid)> {
-    let series = series.max(1);
-    if series.saturating_mul(grid.points as usize) <= cap {
-        return vec![(0, grid)];
-    }
-    // At least one step a statement, whatever the series count.
-    let per = u32::try_from((cap / series).max(1)).unwrap_or(u32::MAX);
-    let mut out = Vec::new();
-    let mut g0 = 0u32;
-    while g0 < grid.points {
-        let points = per.min(grid.points - g0);
-        out.push((
-            g0,
-            Grid {
-                start_ms: grid.start_ms + i64::from(g0) * grid.step_ms,
-                points,
-                ..grid
-            },
-        ));
-        g0 += points;
-    }
-    out
-}
-
-/// Issue #579: a shape-A node's rows, one `Vec` per time chunk with that
-/// chunk's first grid index, read into the node's answer. Each row's `gid`
+/// Issue #579: a shape-A node's rows read into the node's answer. `chunks`
+/// is `(0, rows)` of the node's one statement, or empty. Each row's `gid`
 /// is its group's labels; the groups are output in label order,
 /// `aggregate_reduce`'s own.
 pub fn range_node(
@@ -910,7 +875,7 @@ pub fn range_node(
                 continue;
             }
             // Issue #810: the statement's own counts, read by the executor.
-            if is_series_sentinel(&row.gid) || is_hist_n_sentinel(&row.gid) {
+            if is_hist_n_sentinel(&row.gid) {
                 continue;
             }
             let Some(agg) = row.agg else {
@@ -2351,63 +2316,6 @@ mod tests {
         assert_eq!((push.op, push.func), (RangeAggOp::Sum, PushedRangeFn::Rate));
         assert_eq!(push.range_ms, 300_000);
         assert_eq!(push.grid, s.grid);
-    }
-
-    /// **T7 (issue #810, D8): the split starts above the cap.** A 15 s grid
-    /// of 1,024 points: 1,024 series is 1,048,576 series-steps, one
-    /// statement; 1,025 is 1,049,600, two.
-    #[test]
-    fn the_split_starts_above_the_cap() {
-        let grid = Grid {
-            start_ms: 1_000,
-            step_ms: 15_000,
-            points: 1_024,
-            lookback_ms: DEFAULT_LOOKBACK_MS,
-        };
-        assert_eq!(
-            time_chunks(grid, 1_024, PUSHED_SERIES_STEPS_PER_STATEMENT).len(),
-            1,
-            "at the cap"
-        );
-        assert_eq!(
-            time_chunks(grid, 1_025, PUSHED_SERIES_STEPS_PER_STATEMENT).len(),
-            2,
-            "over the cap"
-        );
-    }
-
-    /// Section 3.4: over the cap, the grid is split by time, never by
-    /// series. 128 series at 5,761 steps under a cap of 262,144 is 2,048
-    /// steps a chunk, three chunks.
-    #[test]
-    fn a_node_over_the_cap_is_split_by_time() {
-        let grid = Grid {
-            start_ms: 1_000,
-            step_ms: 15_000,
-            points: 5_761,
-            lookback_ms: DEFAULT_LOOKBACK_MS,
-        };
-        let chunks = time_chunks(grid, 128, 262_144);
-        let got: Vec<(u32, i64, u32)> = chunks
-            .iter()
-            .map(|(g0, g)| (*g0, g.start_ms, g.points))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                (0, 1_000, 2_048),
-                (2_048, 1_000 + 2_048 * 15_000, 2_048),
-                (4_096, 1_000 + 4_096 * 15_000, 1_665),
-            ]
-        );
-        assert!(chunks.iter().all(|(_, g)| g.step_ms == 15_000));
-        // Under the cap, one statement.
-        assert_eq!(
-            time_chunks(grid, 128, PUSHED_SERIES_STEPS_PER_STATEMENT),
-            vec![(0, grid)]
-        );
-        // A node wider than the cap still gets one step a statement.
-        assert_eq!(time_chunks(grid, 300_000, 262_144).len(), 5_761);
     }
 
     fn range_push(points: u32) -> RangePush {
