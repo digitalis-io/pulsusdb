@@ -380,8 +380,9 @@ pub(crate) fn metrics_config_from(config: &Config) -> MetricsConfig {
         max_replica_delay_secs: config.reader.promql_max_replica_delay.0.as_secs(),
         db: config.clickhouse.database.clone(),
         samples_table: format!("metric_samples{dist}"),
-        // Issue #912: set in the test commit's stub only.
-        landing_table: None,
+        // Issue #912: a recent read of one metric name may take its float
+        // samples from the landing table, `_dist`-aware like the others.
+        landing_table: Some(format!("metric_landing{dist}")),
         series_table: format!("metric_series{dist}"),
         labels_table: format!("metric_labels{dist}"),
         label_index_table: format!("metric_label_index{dist}"),

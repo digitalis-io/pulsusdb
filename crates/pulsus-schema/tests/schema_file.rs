@@ -3912,22 +3912,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // which puts the replaced-parts settings first in every table's
     // `SETTINGS`, with issue #828, which adds `mapping_flags` and `period`,
     // with issue #830, which adds `profile_settings`, and with issue #831,
-    // which adds `profile_adhoc`, its view and its wrapper, and with the
-    // later-level plan's `ifNull(any(w0), 0)`.
+    // which adds `profile_adhoc`, its view and its wrapper, with the
+    // later-level plan's `ifNull(any(w0), 0)`, and with issue #912, which
+    // changes `metric_landing`'s partition and TTL.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "3d53ab5b4d37ad51276284b00074aa2daf12c3e8ae49ca7494df41ecacfd8eb4",
+            "b0a43585c297f2a00c253d6c85d63ced6801c62b641ff7bede5ea9a335269156",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "a04548ef48709949a80fc3cd9048290eeab78583883c87d450ddfd7a9d443094",
+            "619ffa441173e9596c04c6403edaab335572086aca01b9dfdeee5c4079099e16",
         ),
         (
             "clustered with a storage policy",
@@ -3937,7 +3938,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "4cf1fea0eee48ecc5452bae5edd40567059a8cc1905025931cb15b3e212bc2e4",
+            "31e32fbe95543592e71dceb95f98575de3fb2e27e7d3e7572c94308361426caa",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {

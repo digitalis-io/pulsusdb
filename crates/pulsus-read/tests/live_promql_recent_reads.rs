@@ -305,6 +305,15 @@ struct Case {
     what: String,
 }
 
+/// A query, its metric, whether it is a range query, and its parameters at
+/// `A`, each with its name.
+type QueryAt = (
+    &'static str,
+    &'static str,
+    bool,
+    Vec<(&'static str, MetricQueryParams)>,
+);
+
 /// L1's queries: each at `R1`, `R2` or `I`, and at every event window.
 fn l1_cases(fx: &Fixture) -> Vec<Case> {
     let t = fx.t;
@@ -312,7 +321,7 @@ fn l1_cases(fx: &Fixture) -> Vec<Case> {
     let r2 = range(t - 750_000, t - 150_000);
     let i = instant(t - 150_000);
     // (query, metric, is a range query, its parameters at `A`)
-    let queries: [(&str, &str, bool, Vec<(&str, MetricQueryParams)>); 6] = [
+    let queries: [QueryAt; 6] = [
         (Q_RATE, CPU_METRIC, true, vec![("R1", r1), ("R2", r2)]),
         (Q_SUM_RATE, CPU_METRIC, true, vec![("R1", r1), ("R2", r2)]),
         (Q_MAX, CPU_METRIC, false, vec![("I", i)]),
@@ -619,6 +628,7 @@ async fn l5_the_landing_read_reads_only_the_blocks_it_names() {
     let t = s.fx.t;
     let (_, sent) = s.logged(true, t, Q_SUM_RATE, &range(t - 600_000, t)).await;
     let read: u64 = sent.iter().map(|q| q.read_rows).sum();
+    eprintln!("L5: {read} rows read in {} statement(s)", sent.len());
     assert!(
         read <= 65_536,
         "L5: {read} rows read for {Q_SUM_RATE}: {:#?}",

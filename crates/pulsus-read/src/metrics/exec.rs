@@ -647,6 +647,50 @@ impl MetricsEngine {
         self
     }
 
+    /// The clock the landing read decides by.
+    fn now_ms(&self) -> i64 {
+        #[cfg(feature = "test-seams")]
+        if let Some(now) = self.fixed_now {
+            return now;
+        }
+        super::refresh::now_unix_ms()
+    }
+
+    /// Issue #912: where a raw float read of `name` over a window starting
+    /// after `lower_excl_ms` takes its samples: `metric_landing` when
+    /// [`reads_landing`] says so, else `metric_samples`. `selected` is the
+    /// read's series count when known.
+    fn float_source<'a>(
+        &'a self,
+        tenant: &Tenant,
+        name: Option<&'a str>,
+        selected: Option<usize>,
+        lower_excl_ms: i64,
+    ) -> sample_sql::FloatSource<'a> {
+        let samples = sample_sql::FloatSource::Samples(&self.config.samples_table);
+        let (Some(table), Some(metric_name)) = (self.config.landing_table.as_deref(), name) else {
+            return samples;
+        };
+        let now = self.now_ms();
+        // The window test first, so an older read takes no cache lock.
+        if metric_name.is_empty()
+            || lower_excl_ms < now.saturating_sub(super::refresh::FEED_MAX_AGE_MS)
+        {
+            return samples;
+        }
+        if reads_landing(
+            lower_excl_ms,
+            now,
+            selected,
+            self.resolver.series_of_name(tenant, metric_name),
+            self.resolver.series_of_tenant(tenant),
+        ) {
+            sample_sql::FloatSource::Landing { table, metric_name }
+        } else {
+            samples
+        }
+    }
+
     /// TEST SEAM (issue #778): this engine reports `f` as its server
     /// failure.
     #[cfg(test)]
@@ -2058,7 +2102,12 @@ impl MetricsEngine {
                 // list, today's chunks only past the text limit.
                 let sqls = listed_statements(
                     tenant,
-                    sample_sql::FloatSource::Samples(&self.config.samples_table),
+                    self.float_source(
+                        tenant,
+                        sel.metric_name.as_deref(),
+                        Some(total_fps),
+                        lower_excl,
+                    ),
                     &self.config.hist_samples_table,
                     fps,
                     lower_excl,
@@ -2179,7 +2228,12 @@ impl MetricsEngine {
     ) -> bool {
         let sql = grouped_statement(
             tenant,
-            sample_sql::FloatSource::Samples(&self.config.samples_table),
+            self.float_source(
+                tenant,
+                push.metric_name.as_deref(),
+                Some(push.fingerprints.len()),
+                lower_excl,
+            ),
             &self.config.hist_samples_table,
             &push,
             lower_excl,
@@ -2240,6 +2294,13 @@ impl MetricsEngine {
             fallback,
         } = stage;
         let mut explain = explain;
+        // Issue #912: decided once, from the count the stage arrived with.
+        let floats = self.float_source(
+            tenant,
+            push.metric_name.as_deref(),
+            series,
+            super::grouped_sql::range_window(push.grid, push.range_ms).0,
+        );
         let series = match series {
             Some(n) => n,
             None => {
@@ -2263,7 +2324,7 @@ impl MetricsEngine {
                         g0,
                         super::grouped_sql::range_aggregate_fetch(
                             tenant,
-                            sample_sql::FloatSource::Samples(&self.config.samples_table),
+                            floats,
                             &self.config.hist_samples_table,
                             &self.config.labels_table,
                             &ids_sql,
@@ -3044,7 +3105,12 @@ impl MetricsEngine {
             .zip(specs)
             .map(|(side, spec)| super::grouped_sql::SideSql {
                 tenant,
-                floats: sample_sql::FloatSource::Samples(&self.config.samples_table),
+                floats: self.float_source(
+                    tenant,
+                    Some(spec.metric_name),
+                    side.series,
+                    side.window.0,
+                ),
                 labels_table: &self.config.labels_table,
                 series: side.sql_series(gated),
                 metric_name: spec.metric_name,
@@ -6321,13 +6387,15 @@ fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
 /// when known; `of_name` and `of_tenant` are the label cache's counts of the
 /// name's and the tenant's series.
 pub(crate) fn reads_landing(
-    _lower_excl_ms: i64,
-    _now_ms: i64,
-    _selected: Option<usize>,
-    _of_name: usize,
-    _of_tenant: usize,
+    lower_excl_ms: i64,
+    now_ms: i64,
+    selected: Option<usize>,
+    of_name: usize,
+    of_tenant: usize,
 ) -> bool {
-    false
+    lower_excl_ms >= now_ms.saturating_sub(super::refresh::FEED_MAX_AGE_MS)
+        && of_name.saturating_mul(10) <= of_tenant
+        && selected.is_some_and(|k| k > 0 && k.saturating_mul(2) >= of_name)
 }
 
 fn value_to_query_result(value: QueryValue) -> QueryResult {

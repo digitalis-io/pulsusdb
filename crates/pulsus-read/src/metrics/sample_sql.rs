@@ -188,7 +188,7 @@ pub fn sample_fetch_multi(
 
 /// `metric_landing`'s 5-minute block, the second column of its sorting key
 /// (`schema/schema.sql`).
-pub const LANDING_BLOCK: &str = "";
+pub const LANDING_BLOCK: &str = "intDiv(unix_milli, 300000)";
 
 /// Where a float read takes its samples from (issue #912).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,9 +212,18 @@ impl FloatSource<'_> {
     }
 
     /// The conditions that go before `org_id = …`: empty for
-    /// [`FloatSource::Samples`].
-    pub fn scope(&self, _lower_excl_ms: i64, _upper_incl_ms: i64) -> String {
-        String::new()
+    /// [`FloatSource::Samples`]; for [`FloatSource::Landing`] the kind, the
+    /// 5-minute blocks `(lo, hi]` lies in, named as the key names them, and
+    /// the metric name.
+    pub fn scope(&self, lower_excl_ms: i64, upper_incl_ms: i64) -> String {
+        match self {
+            FloatSource::Samples(_) => String::new(),
+            FloatSource::Landing { metric_name, .. } => format!(
+                "kind = 0 AND {LANDING_BLOCK} BETWEEN intDiv({lower_excl_ms}, 300000) \
+                 AND intDiv({upper_incl_ms}, 300000) AND metric_name = {} AND ",
+                ch_string(metric_name)
+            ),
+        }
     }
 }
 

@@ -443,8 +443,11 @@ impl LabelIndex {
 
     /// The number of resident series of `metric_name` (issue #912); `0`
     /// when the name is not resident.
-    pub(crate) fn series_of_name(&self, _metric_name: &str) -> usize {
-        0
+    pub(crate) fn series_of_name(&self, metric_name: &str) -> usize {
+        self.symbols
+            .lookup(metric_name)
+            .and_then(|sym| self.by_metric.get(&sym))
+            .map_or(0, Vec::len)
     }
 
     /// Every metric name and its sorted series IDs, in map order.

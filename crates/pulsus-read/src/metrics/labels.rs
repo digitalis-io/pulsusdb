@@ -1117,6 +1117,19 @@ impl LabelCache {
         (index.generation >= 1).then_some(index.sweep_time_ms)
     }
 
+    /// Issue #912: the number of `tenant`'s resident series of
+    /// `metric_name`.
+    pub(crate) fn series_of_name(&self, tenant: &Tenant, metric_name: &str) -> usize {
+        self.tenant_cache(tenant)
+            .read_index()
+            .series_of_name(metric_name)
+    }
+
+    /// Issue #912: the number of `tenant`'s resident series.
+    pub(crate) fn series_of_tenant(&self, tenant: &Tenant) -> usize {
+        self.tenant_cache(tenant).read_index().len()
+    }
+
     /// The empty tenant's cache: the single-tenant deployment's, and what
     /// readiness and the age gauge report.
     fn empty_tenant(&self) -> Arc<TenantCache> {
