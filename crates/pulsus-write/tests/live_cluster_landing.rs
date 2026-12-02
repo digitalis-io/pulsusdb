@@ -31,6 +31,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1954,16 +1955,12 @@ async fn a_resend_in_another_landing_hour_stores_no_derived_row_twice() {
     .await;
 }
 
-/// Spins until the clock reaches `ms`, so the next admission is stamped with
-/// it. Fails if the clock has already passed it.
-fn wait_for_ms(ms: i64) {
-    assert!(
-        now_ms() <= ms,
-        "the clock passed {ms} before it was awaited"
-    );
-    while now_ms() < ms {
-        std::hint::spin_loop();
-    }
+/// The receive stamp the batch case's writer gives the next push it admits.
+static RECEIVE_MS: AtomicI64 = AtomicI64::new(0);
+
+/// The batch case's receive clock: [`RECEIVE_MS`].
+fn chosen_receive_ms() -> i64 {
+    RECEIVE_MS.load(Ordering::SeqCst)
 }
 
 /// **2-L2 (issue #494 part 2).** Pushes `A` and `B`, admitted inside one
@@ -1986,16 +1983,17 @@ async fn a_batch_whose_member_throws_fails_every_member_on_one_shard() {
     let forwarder = RecordingForwarder::<LogLandingRow>::new(both);
     let mut rt = runtime(&root, 2);
     rt.landing_batch = Duration::from_millis(1_000);
+    rt.log_receive_clock = chosen_receive_ms;
     let writer = LogWriter::with_landing_inserter_and_runtime(
         forwarder.clone(),
         rt,
         WriterTables::landing_for(Some(SUFFIX)),
     );
 
-    // `A` is admitted at the start of a millisecond, so its stamp is that
-    // millisecond; `B` at the first later millisecond that selects the
-    // other shard, inside the window.
-    let a_ms = now_ms() + 1_000;
+    // The writer's clock gives `A` the stamp `a_ms`, a second before now so
+    // the system clock never gives it, and `B` the first later millisecond
+    // that selects the other shard.
+    let a_ms = now_ms() - 1_000;
     let shard_of = |ms: i64| {
         let nodes = &nodes;
         async move {
@@ -2015,7 +2013,7 @@ async fn a_batch_whose_member_throws_fails_every_member_on_one_shard() {
         b_ms < a_ms + 500,
         "a millisecond on the other shard inside the window"
     );
-    wait_for_ms(a_ms);
+    RECEIVE_MS.store(a_ms, Ordering::SeqCst);
     let a = writer
         .admit_flush(
             &no_tenant(),
@@ -2023,8 +2021,7 @@ async fn a_batch_whose_member_throws_fails_every_member_on_one_shard() {
             PushHeaders::default(),
         )
         .expect("the queue has room");
-    assert_eq!(now_ms(), a_ms, "A is stamped {a_ms}");
-    wait_for_ms(b_ms);
+    RECEIVE_MS.store(b_ms, Ordering::SeqCst);
     let b = writer
         .admit_flush(
             &no_tenant(),
@@ -2032,7 +2029,6 @@ async fn a_batch_whose_member_throws_fails_every_member_on_one_shard() {
             PushHeaders::default(),
         )
         .expect("the queue has room");
-    assert_eq!(now_ms(), b_ms, "B is stamped {b_ms}");
     let (a, b) = (a.await, b.await);
     writer.shutdown(Duration::from_secs(10)).await;
 

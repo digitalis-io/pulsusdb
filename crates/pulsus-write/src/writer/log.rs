@@ -778,7 +778,7 @@ impl LogSink for LogWriter {
 /// epoch is a broken-clock scenario, not one that happens on a deployed
 /// system; it degrades to `0` rather than panicking, the same way the
 /// receivers' own stamp does.
-fn now_unix_millis() -> i64 {
+pub(crate) fn now_unix_millis() -> i64 {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
