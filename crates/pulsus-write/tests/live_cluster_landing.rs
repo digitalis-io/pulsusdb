@@ -2089,8 +2089,10 @@ async fn a_batch_whose_member_throws_fails_every_member_on_one_shard() {
 /// defined beside `pulsus_test_cluster` in the fixture's `remote_servers.xml`.
 const DROP_CLUSTER: &str = "pulsus_test_cluster_drop";
 
-/// T9's P2 bound on a stretch with no push acknowledged.
-const T9_SILENCE_MS: u64 = 3_000;
+/// T9's P2 bound on the time a landing insert spends on the coordinator
+/// outside the replica's own insert: one 100 ms try at the unreachable
+/// replica fits well inside it.
+const T9_HELD_MS: u64 = 1_000;
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct PollLagRow {
@@ -2110,10 +2112,28 @@ struct FailedTriesRow {
 }
 
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct HeldInsertsRow {
+    inserts: u64,
+    unmatched: u64,
+    tried: u64,
+    held: u64,
+    worst_hold_ms: u64,
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct InsertTimesRow {
     n: u64,
     p50_ms: u64,
     max_ms: u64,
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct SlowestInsertRow {
+    started: String,
+    ms: u64,
+    fail_tries: u64,
+    replica_ms: u64,
+    keeper_tx: u64,
 }
 
 /// The one row `sql` answers.
@@ -2127,22 +2147,6 @@ async fn one_row<R: ChRow>(client: &ChClient, sql: &str) -> R {
         .await
         .expect("one row")
         .unwrap_or_else(|e| panic!("decode: {e}\nSQL:\n{sql}"))
-}
-
-/// The longest stretch with no push acknowledged, from the first push sent
-/// to the last acknowledgement; each entry is a push's (sent, answered)
-/// offset from the run's start.
-fn longest_silence(acks: &[(Duration, Duration)]) -> Duration {
-    let first_sent = acks.iter().map(|a| a.0).min().unwrap_or_default();
-    let mut answered: Vec<Duration> = acks.iter().map(|a| a.1).collect();
-    answered.sort();
-    let mut last = first_sent;
-    let mut longest = Duration::ZERO;
-    for t in answered {
-        longest = longest.max(t.saturating_sub(last));
-        last = last.max(t);
-    }
-    longest
 }
 
 /// Runs `sql` through `client.query_stream` and reads the stream to its
@@ -2165,10 +2169,16 @@ async fn timed_poll<R: ChRow>(client: &ChClient, sql: &str) -> (Duration, Result
 /// shard an address no host answers, one pool of four keeps answering for
 /// 20 s: 200 pushes at 10 a second through the writer, the read cache's
 /// two every-replica poll statements every 5 s and a `/ready` probe every
-/// second, all beside each other. No push fails, acknowledgements never stop
-/// for 3 s, no probe fails, and every connection try to the unreachable
-/// replica, by an insert or a poll statement, waits 100 ms. Every push is
-/// stored once on both replicas of the shard.
+/// second, all beside each other. No push fails, no landing insert spends
+/// 1 s on the coordinator outside the replica's own insert, no probe fails,
+/// and every connection try to the unreachable replica, by an insert or a
+/// poll statement, waits 100 ms. Every push is stored once on both replicas
+/// of the shard.
+///
+/// P2 subtracts the replica's own insert, not the gap between
+/// acknowledgements: every landing insert makes about a dozen Keeper
+/// transactions, so a Keeper or disk stall silences every push for its
+/// length whether or not a replica is down.
 #[tokio::test]
 async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
     skip_unless_live!();
@@ -2263,8 +2273,7 @@ async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
          SETTINGS skip_unavailable_shards = 1, {tail}"
     );
 
-    type PushOutcome = (Duration, Duration, Result<(), String>);
-    let run_start = std::time::Instant::now();
+    type PushOutcome = (Duration, Result<(), String>);
     let pushes = {
         let writer = writer.clone();
         tokio::spawn(async move {
@@ -2284,7 +2293,7 @@ async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
                         Ok(wait) => wait.await.map_err(|e| format!("{e:?}")),
                         Err(refusal) => Err(format!("refused at admission: {refusal:?}")),
                     };
-                    (sent.duration_since(run_start), sent.elapsed(), result)
+                    (sent.elapsed(), result)
                 }));
             }
             let mut out: Vec<PushOutcome> = Vec::with_capacity(200);
@@ -2347,7 +2356,7 @@ async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
 
     let mut failures = Vec::new();
     // P1.
-    for (i, (_, elapsed, result)) in pushes.iter().enumerate() {
+    for (i, (elapsed, result)) in pushes.iter().enumerate() {
         if let Err(e) = result {
             failures.push(format!("P1: push {i} failed after {elapsed:?}: {e}"));
         }
@@ -2356,14 +2365,49 @@ async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
         failures.push(format!("P1: {} pushes, 200 expected", pushes.len()));
     }
     // P2.
-    let acks: Vec<(Duration, Duration)> = pushes
-        .iter()
-        .filter(|(_, _, result)| result.is_ok())
-        .map(|(sent_at, elapsed, _)| (*sent_at, *sent_at + *elapsed))
-        .collect();
-    let silence = longest_silence(&acks);
-    if silence >= Duration::from_millis(T9_SILENCE_MS) {
-        failures.push(format!("P2: no push acknowledged for {silence:?}"));
+    let held: HeldInsertsRow = one_row(
+        &nodes.s1a,
+        &format!(
+            "SELECT toUInt64(count()) AS inserts, \
+                    toUInt64(countIf(c.n != 1)) AS unmatched, \
+                    toUInt64(countIf(p.fail_tries > 0)) AS tried, \
+                    toUInt64(countIf(c.n = 1 AND p.d_ms >= c.d_ms + {T9_HELD_MS})) AS held, \
+                    toUInt64(max(if(c.n = 1, toUInt64(p.d_ms - least(p.d_ms, c.d_ms)), p.d_ms))) AS worst_hold_ms \
+             FROM (SELECT query_id, query_duration_ms AS d_ms, \
+                          ProfileEvents['DistributedConnectionFailTry'] AS fail_tries \
+                   FROM system.query_log WHERE type = 'QueryFinish' AND {inserts}) AS p \
+             LEFT JOIN (SELECT initial_query_id, count() AS n, max(query_duration_ms) AS d_ms \
+                        FROM system.query_log \
+                        WHERE type = 'QueryFinish' AND NOT is_initial_query AND query_kind = 'Insert' \
+                          AND has(tables, '{db}.log_landing') \
+                          AND event_time_microseconds >= fromUnixTimestamp64Micro(toInt64({since})) \
+                        GROUP BY initial_query_id) AS c \
+               ON c.initial_query_id = p.query_id \
+             SETTINGS join_use_nulls = 0"
+        ),
+    )
+    .await;
+    if held.inserts != 200 {
+        failures.push(format!(
+            "P2: {} finished landing inserts, 200 expected",
+            held.inserts
+        ));
+    }
+    if held.unmatched != 0 {
+        failures.push(format!(
+            "P2: {} landing inserts have no single replica-side insert",
+            held.unmatched
+        ));
+    }
+    if held.tried == 0 {
+        failures.push("P2: no insert tried the unreachable replica".to_string());
+    }
+    if held.held != 0 {
+        failures.push(format!(
+            "P2: {} of {} landing inserts spent {T9_HELD_MS} ms or more on the coordinator \
+             outside the replica's insert, worst {} ms",
+            held.held, held.inserts, held.worst_hold_ms
+        ));
     }
     // P3.
     if ready.len() < 20 {
@@ -2467,6 +2511,31 @@ async fn pushes_keep_being_answered_while_a_replica_is_unreachable() {
         failures.push(format!(
             "server: {} landing inserts, median {} ms, slowest {} ms",
             times.n, times.p50_ms, times.max_ms
+        ));
+        let slowest: SlowestInsertRow = one_row(
+            &nodes.s1a,
+            &format!(
+                "SELECT toString(i.query_start_time_microseconds, 'UTC') AS started, \
+                        toUInt64(i.query_duration_ms) AS ms, \
+                        toUInt64(i.ProfileEvents['DistributedConnectionFailTry']) AS fail_tries, \
+                        toUInt64(r.query_duration_ms) AS replica_ms, \
+                        toUInt64(r.ProfileEvents['ZooKeeperTransactions']) AS keeper_tx \
+                 FROM (SELECT query_id, query_start_time_microseconds, query_duration_ms, ProfileEvents \
+                       FROM system.query_log WHERE type = 'QueryFinish' AND {inserts} \
+                       ORDER BY query_duration_ms DESC LIMIT 1) AS i \
+                 LEFT JOIN (SELECT initial_query_id, query_duration_ms, ProfileEvents \
+                            FROM system.query_log \
+                            WHERE type = 'QueryFinish' AND NOT is_initial_query \
+                              AND query_kind = 'Insert' \
+                              AND toUInt64(toUnixTimestamp64Micro(query_start_time_microseconds)) >= {since}) AS r \
+                   ON r.initial_query_id = i.query_id"
+            ),
+        )
+        .await;
+        failures.push(format!(
+            "slowest landing insert: started {} UTC, {} ms on the coordinator, {} failed connection tries; \
+             {} ms on the replica, {} Keeper transactions",
+            slowest.started, slowest.ms, slowest.fail_tries, slowest.replica_ms, slowest.keeper_tx
         ));
     }
 
