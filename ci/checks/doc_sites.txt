@@ -132,7 +132,10 @@ rewrite docs/schemas.md:691-692
 # Issue #778 adds #778, its own issue, where the `/metrics` list names the read cache's family.
 # Issue #904 part 2 adds #904, its own issue, where the pushed-node paragraph says
 # a `min` or `max` group no longer takes a `0` from a chunk of native histograms.
-rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904
+# Issue #909 adds #33, carried: the differential-testing bullet already cited
+# it, and its stale-marker clause lost "which OTLP cannot carry", so the rule
+# reads the line as added.
+rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33
 rewrite docs/116.md:64-64
 rewrite docs/116.md:75-75
 # Issue #803 adds #803, its own issue, where the client gains a read binding,

@@ -1394,6 +1394,10 @@ alert thresholds, and a caller cannot tell it apart from a real zero.
 
 Rejects that data point and answers `200` with an OTLP partial-success
 message naming it. Every other data point in the request is stored.
+A point with no value that carries the no-recorded-value flag is not this
+case: the reference replaces its zero with the stale marker
+(`number_data_points.go:61-63 @ v3.13.0`), and PulsusDB stores the same
+marker.
 
 ### Evidence
 

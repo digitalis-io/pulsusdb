@@ -502,6 +502,7 @@ docs/benchmarks/metrics-differential-ledger.md	metrics_to_prw.go:224-233	not_in_
 docs/benchmarks/metrics-differential-ledger.md	metrics_to_prw.go:235-239	not_in_this_repository
 docs/benchmarks/metrics-differential-ledger.md	metrics_to_prw.go:241-248	not_in_this_repository
 docs/benchmarks/metrics-differential-ledger.md	number_data_points.go:54-60	not_in_this_repository
+docs/benchmarks/metrics-differential-ledger.md	number_data_points.go:61-63	pinned_to_another_version
 docs/benchmarks/metrics-differential-ledger.md	storage/remote/codec.go:1011	not_in_this_repository
 docs/benchmarks/metrics-differential-ledger.md	storage/remote/codec.go:43-44	not_in_this_repository
 docs/benchmarks/metrics-differential-ledger.md	storage/remote/write_handler.go:113-125	pinned_to_another_version
@@ -1062,6 +1063,7 @@ docs/reference-defects-we-do-not-copy.md	metrics_to_prw.go:217	not_in_this_repos
 docs/reference-defects-we-do-not-copy.md	metrics_to_prw.go:218-233	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	metrics_to_prw.go:235-239	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	modules/livestore/instance_search.go:257-259	not_in_this_repository
+docs/reference-defects-we-do-not-copy.md	number_data_points.go:61-63	pinned_to_another_version
 docs/reference-defects-we-do-not-copy.md	parser.go:182	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	parser.go:188	not_in_this_repository
 docs/reference-defects-we-do-not-copy.md	parser.go:521	not_in_this_repository

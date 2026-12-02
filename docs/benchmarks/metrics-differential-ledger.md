@@ -91,7 +91,7 @@ equivalent for", and each was wrong.
 
 | Condition | Class | PulsusDB | Prometheus v3.13.0 |
 |---|---|---|---|
-| `value-less-number-point` | accept | reject the point, partial success | stores `0` — `number_data_points.go:54-60` declares `var val float64` and switches on Int/Double with **no default**, so an unset value appends zero. Measured: `noval_g{job="novalcase"}` = `0`. |
+| `value-less-number-point` | accept | reject the point, partial success. A value-less point flagged `NoRecordedValue` is not this condition: both sides store it as the stale marker (`number_data_points.go:61-63 @ v3.13.0`) | stores `0` — `number_data_points.go:54-60` declares `var val float64` and switches on Int/Double with **no default**, so an unset value appends zero. Measured: `noval_g{job="novalcase"}` = `0`. |
 | `inconsistent-classic-histogram` | accept | reject the point, partial success | stores an internally inconsistent histogram — `helper.go:270-312` accumulates without a cross-check and writes `+Inf` from `pt.Count()`. Measured with `bucketCounts=[4,6]`, `count=99`: `_bucket{le="1"}=4`, `_bucket{le="+Inf"}=99`, `_count=99`, `_sum=5`, the trailing `6` silently dropped because the loop is bounded by the explicit-bounds length. |
 | `u64-bucket-overflow` | accept | reject the point, partial success | wraps silently — same unchecked `cumulativeCount += …` accumulation. Measured with `bucketCounts=[18446744073709551615,1]`, `count=0`: `_bucket{le="1"}=18446744073709552000`, `_count=0`. |
 | `float-native-histogram-collision` | accept | the histogram wins, deterministically, in either order | first arrival wins: `200` and silently order-dependent within one request, `200` then `400` across two. See `otlp-float-native-histogram-collision`. |
