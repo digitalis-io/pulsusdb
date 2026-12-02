@@ -287,6 +287,9 @@ pub struct PollRead {
     pub lag: Option<(i64, u64)>,
     /// P2, with levels: (read at, [(level width, watermark)]).
     pub watermarks: Option<(i64, Vec<(i64, i64)>)>,
+    /// P2: `(level table, shard, newest run-row end)` for every level and
+    /// shard that returned one; the next poll reads from them.
+    pub shard_watermarks: Vec<(String, u32, i64)>,
     /// P3: (statement start, ids).
     pub identity: (i64, Vec<String>),
 }
@@ -308,6 +311,9 @@ struct PollState {
     lag_history: VecDeque<(i64, u64)>,
     /// `(read at, [(level width, watermark)])`.
     watermarks: Option<(i64, Vec<(i64, i64)>)>,
+    /// `(level table, shard, newest run-row end)` from the last read of the
+    /// levels; emptied when the database identity changes.
+    shard_watermarks: Vec<(String, u32, i64)>,
     identity: Option<Arc<[String]>>,
     /// The start of the last successful identity read.
     identity_ok_at: Option<i64>,
@@ -686,6 +692,7 @@ impl ReadCache {
         self.commit_poll(PollRead {
             lag: None,
             watermarks: None,
+            shard_watermarks: Vec::new(),
             identity: (started_ms, ids),
         });
     }
@@ -700,6 +707,7 @@ impl ReadCache {
         }
         if let Some(w) = read.watermarks {
             poll.watermarks = Some(w);
+            poll.shard_watermarks = read.shard_watermarks;
         }
         let (started, ids) = read.identity;
         let ids: Arc<[String]> = ids.into();
@@ -707,6 +715,8 @@ impl ReadCache {
         poll.identity = Some(ids);
         poll.identity_ok_at = Some(started);
         if changed {
+            // The next poll reads every level whole.
+            poll.shard_watermarks.clear();
             // `poll` is still held.
             self.clear_for_new_identity();
         }
@@ -766,6 +776,11 @@ impl ReadCache {
             edge = edge.max(*t);
         }
         now - edge <= LAG_READ_MAX_AGE_MS
+    }
+
+    /// `(level table, shard, newest run-row end)` from the last poll.
+    fn shard_watermarks(&self) -> Vec<(String, u32, i64)> {
+        self.poll_read().shard_watermarks.clone()
     }
 
     /// What the last poll recorded: `(level width, watermark)` per level,
@@ -1586,10 +1601,11 @@ pub fn watermark_sql(
     };
     Some(
         arms.iter()
-            .map(|&(i, t, _from)| {
+            .map(|&(i, t, from)| {
+                let from = from.map_or_else(String::new, |w| format!(" AND t_end >= {w}"));
                 format!(
                     "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
-                     FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard"
+                     FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0{from} GROUP BY level, shard"
                 )
             })
             .collect::<Vec<_>>()
@@ -1635,14 +1651,31 @@ async fn fetch<R: pulsus_clickhouse::ChRow>(
     Ok(out)
 }
 
+/// Where a level's read starts (issue #917 stage 0): the least of its
+/// shards' last watermarks, `None` (read whole) while any shard has none.
+fn level_from(last: &[(String, u32, i64)], table: &str, shards: u32) -> Option<i64> {
+    (1..=shards)
+        .map(|s| {
+            last.iter()
+                .find(|(t, sh, _)| t == table && *sh == s)
+                .map(|(_, _, w)| *w)
+        })
+        .collect::<Option<Vec<i64>>>()?
+        .into_iter()
+        .min()
+}
+
 /// One poll attempt on `client`'s binding: P1, P2, P3. Saves nothing; the
-/// first error ends it.
+/// first error ends it. P2 reads each level from `last`, the watermarks the
+/// last poll read; a level with a shard that returns no row from there is
+/// read whole again before the attempt ends.
 async fn poll_attempt(
     now: &(dyn Fn() -> i64 + Send + Sync),
     client: &ChClient,
     db: &str,
     cluster: Option<&str>,
     levels: Option<Arc<Levels>>,
+    last: &[(String, u32, i64)],
 ) -> Result<PollRead, ChError> {
     let lag = match cluster {
         Some(c) => {
@@ -1653,17 +1686,42 @@ async fn poll_attempt(
         None => None,
     };
     let mut watermarks = None;
+    let mut shard_watermarks = Vec::new();
     if let Some(lv) = levels.filter(|l| !l.levels.is_empty()) {
+        let shards = lv.shards.max(1);
         let arms: Vec<(usize, &str, Option<i64>)> = lv
             .levels
             .iter()
             .enumerate()
-            .map(|(i, l)| (i, l.table.as_str(), None))
+            .map(|(i, l)| (i, l.table.as_str(), level_from(last, &l.table, shards)))
             .collect();
         if let Some(sql) = watermark_sql(db, &arms, cluster.is_some()) {
             let at = now();
-            let rows = fetch::<WatermarkRow>(client, &sql).await?;
-            let shards = lv.shards.max(1);
+            let mut rows = fetch::<WatermarkRow>(client, &sql).await?;
+            // A bounded level with a shard that returned no row was
+            // truncated or rebuilt, or its newest run row left by TTL.
+            let again: Vec<(usize, &str, Option<i64>)> = arms
+                .iter()
+                .filter(|(i, _, from)| {
+                    from.is_some()
+                        && (1..=shards)
+                            .any(|s| !rows.iter().any(|r| r.level as usize == *i && r.shard == s))
+                })
+                .map(|&(i, t, _)| (i, t, None))
+                .collect();
+            if let Some(sql) = watermark_sql(db, &again, cluster.is_some()) {
+                let whole = fetch::<WatermarkRow>(client, &sql).await?;
+                rows.retain(|r| !again.iter().any(|(i, _, _)| r.level as usize == *i));
+                rows.extend(whole);
+            }
+            shard_watermarks = rows
+                .iter()
+                .filter_map(|r| {
+                    lv.levels
+                        .get(r.level as usize)
+                        .map(|l| (l.table.clone(), r.shard, r.watermark_ms))
+                })
+                .collect();
             let wms = lv
                 .levels
                 .iter()
@@ -1688,6 +1746,7 @@ async fn poll_attempt(
     Ok(PollRead {
         lag,
         watermarks,
+        shard_watermarks,
         identity: (
             started,
             rows.into_iter().next().map_or_else(Vec::new, |r| r.ids),
@@ -1706,11 +1765,13 @@ pub async fn poll_once(
 ) {
     let now = || cache.now_ms();
     let now = &now;
+    let last = cache.shard_watermarks();
+    let last = &last;
     let read = client
         .run_read_request(
             |avoid| async move {
                 client.rebind_avoiding(avoid);
-                let result = poll_attempt(now, client, db, cluster, levels.get()).await;
+                let result = poll_attempt(now, client, db, cluster, levels.get(), last).await;
                 Attempt {
                     result,
                     failure: client.server_failure(),
@@ -3285,6 +3346,7 @@ mod tests {
                 PollRead {
                     lag,
                     watermarks: wm,
+                    shard_watermarks: Vec::new(),
                     identity: (at, vec![ids.to_string()]),
                 }
             };
@@ -3440,6 +3502,7 @@ mod tests {
         cache.commit_poll(PollRead {
             lag: None,
             watermarks: None,
+            shard_watermarks: Vec::new(),
             identity: (now(), vec!["new".to_string()]),
         });
         let (thread, rx) = pending
