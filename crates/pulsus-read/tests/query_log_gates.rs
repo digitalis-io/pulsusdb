@@ -16296,7 +16296,7 @@ mod one_raw_statement {
         }
         let sql = pulsus_read::metrics::sample_sql::paired_fetch(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
-            pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             pulsus_read::metrics::sample_sql::PairedSeries::List(&lits),
             lo,

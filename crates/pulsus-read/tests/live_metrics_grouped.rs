@@ -212,7 +212,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
         db: db.to_string(),
         samples_table: "metric_samples".to_string(),
-        landing_table: None,
         hist_samples_table: "metric_hist_samples".to_string(),
         series_table: "metric_series".to_string(),
         labels_table: "metric_labels".to_string(),
@@ -1343,7 +1342,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
         ] {
             let sql = grouped_sql::grouped_fetch(
                 &no_tenant(),
-                pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+                "metric_samples",
                 "metric_hist_samples",
                 &fps,
                 &gids,
@@ -1387,7 +1386,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
         let gids = vec![0u32; fps.len()];
         let pushed_sql = grouped_sql::grouped_fetch(
             &no_tenant(),
-            pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             &fps,
             &gids,
@@ -1843,7 +1842,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         .collect();
     let sql = grouped_sql::grouped_fetch(
         &no_tenant(),
-        pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+        "metric_samples",
         "metric_hist_samples",
         &first_chunk,
         &vec![0u32; 400],
@@ -1887,7 +1886,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         .collect();
     let heavy_sql = grouped_sql::grouped_fetch(
         &no_tenant(),
-        pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+        "metric_samples",
         "metric_hist_samples",
         &heavy_chunk,
         &vec![0u32; 400],
@@ -2105,7 +2104,7 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
     };
     let statement = grouped_sql::grouped_fetch(
         &no_tenant(),
-        pulsus_read::metrics::sample_sql::FloatSource::Samples("metric_samples"),
+        "metric_samples",
         "metric_hist_samples",
         &[
             Fingerprint::from_raw(A).sql_literal(),

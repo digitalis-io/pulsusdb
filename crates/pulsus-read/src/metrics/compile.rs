@@ -1484,7 +1484,6 @@ mod tests {
             skip_unavailable_shards: false,
             db: "d".to_string(),
             samples_table: "metric_samples".to_string(),
-            landing_table: None,
             hist_samples_table: "metric_hist_samples".to_string(),
             series_table: "metric_series".to_string(),
             labels_table: "metric_labels".to_string(),

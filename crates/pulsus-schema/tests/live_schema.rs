@@ -1021,8 +1021,7 @@ async fn metric_landing_and_its_views_exist_after_init() {
     let create = create_table_query(&client, db, "metric_landing").await;
     for want in [
         "ENGINE = MergeTree",
-        "PARTITION BY (toStartOfHour(fromUnixTimestamp64Milli(received_ms)), \
-         unix_milli > (received_ms + 600000))",
+        "PARTITION BY toStartOfHour(fromUnixTimestamp64Milli(received_ms))",
         "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, metric_name, fingerprint, unix_milli)",
         "ttl_only_drop_parts = 1",
         "merge_with_ttl_timeout = 3600",
@@ -1251,156 +1250,6 @@ async fn an_existing_landing_table_is_adopted_by_a_rerun() {
     drop_database(&client, db).await;
 }
 
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct LandingKeptRow {
-    unix_milli: i64,
-    partition_id: String,
-}
-
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
-struct LandingPartRow {
-    partition_id: String,
-    rows: u64,
-    ttl_max: u32,
-}
-
-/// The rows of `db`'s `metric_landing` with their partition, by time.
-async fn landing_rows(client: &ChClient, db: &str) -> Vec<LandingKeptRow> {
-    let sql = format!(
-        "SELECT unix_milli, _partition_id AS partition_id FROM {db}.metric_landing \
-         ORDER BY unix_milli"
-    );
-    let mut stream = client
-        .query_stream::<LandingKeptRow>(&sql, &QuerySettings::new())
-        .await
-        .expect("read metric_landing");
-    let mut rows = Vec::new();
-    while let Some(row) = stream.next().await {
-        rows.push(row.expect("decode"));
-    }
-    rows
-}
-
-async fn landing_exec(client: &ChClient, sql: &str) {
-    client
-        .execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-}
-
-/// **L6 (issue #912).** `metric_landing` keeps a row until its receipt or
-/// its sample time, whichever is later, is past the retention, and a row
-/// timestamped more than ten minutes after its receipt has a partition of
-/// its own (second element `1`). Two rows received three hours ago at one
-/// hour's retention: one timestamped at its receipt, one ten minutes ago.
-///
-/// An insert stores a row that is already due; the server's background TTL
-/// merge removes it later, at a time of its own. So the case stops TTL
-/// merges, checks where each row is stored and the part's TTL, then starts
-/// them and merges with `OPTIMIZE … FINAL`, which applies the TTL: the row
-/// due two hours ago is gone and the other is kept.
-#[tokio::test]
-async fn a_landing_row_is_kept_until_its_sample_time_is_past_the_retention() {
-    skip_unless_live!();
-    let client = ChClient::new(test_config()).await.expect("connect");
-    let db = &pulsus_testkit::test_db("pulsus_schema_it_landing_sample_ttl");
-    drop_database(&client, db).await;
-    let mut ctx = test_ctx(db);
-    ctx.metrics_landing_retention_hours = 1;
-    run_init(&client, &ctx).await.expect("run_init at 1 hour");
-    landing_exec(
-        &client,
-        &format!("SYSTEM STOP TTL MERGES {db}.metric_landing"),
-    )
-    .await;
-
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_millis(),
-    )
-    .expect("now fits in i64");
-    let received = now - 3 * 3_600_000;
-    let recent = now - 600_000;
-    landing_exec(
-        &client,
-        &format!(
-            "INSERT INTO {db}.metric_landing (received_ms, kind, metric_name, fingerprint, \
-             unix_milli, value) VALUES ({received}, 0, 'm', 1, {received}, 1), \
-             ({received}, 0, 'm', 2, {recent}, 2)"
-        ),
-    )
-    .await;
-
-    // Both rows are stored, each in its own partition of the receipt hour.
-    let rows = landing_rows(&client, db).await;
-    assert_eq!(
-        rows.iter().map(|r| r.unix_milli).collect::<Vec<_>>(),
-        vec![received, recent],
-        "both rows are stored at insert: {rows:?}"
-    );
-    let hour = rows[0]
-        .partition_id
-        .strip_suffix("-0")
-        .unwrap_or_else(|| panic!("the row at its receipt is in partition `<hour>-0`: {rows:?}"));
-    assert_eq!(
-        rows[1].partition_id,
-        format!("{hour}-1"),
-        "the row timestamped past its receipt is in partition `<hour>-1`: {rows:?}"
-    );
-
-    // Each part is due at the later of its rows' receipt and sample time,
-    // plus the hour.
-    let sql = format!(
-        "SELECT partition_id, rows, toUInt32(delete_ttl_info_max) AS ttl_max FROM system.parts \
-         WHERE database = '{db}' AND table = 'metric_landing' AND active ORDER BY partition_id"
-    );
-    let mut stream = client
-        .query_stream::<LandingPartRow>(&sql, &QuerySettings::new())
-        .await
-        .expect("read system.parts");
-    let mut parts = Vec::new();
-    while let Some(row) = stream.next().await {
-        parts.push(row.expect("decode"));
-    }
-    drop(stream);
-    let due = |ms: i64| u32::try_from(ms / 1000 + 3_600).expect("a due time in range");
-    assert_eq!(
-        parts
-            .iter()
-            .map(|p| (p.partition_id.clone(), p.rows, p.ttl_max))
-            .collect::<Vec<_>>(),
-        vec![
-            (format!("{hour}-0"), 1, due(received)),
-            (format!("{hour}-1"), 1, due(recent)),
-        ],
-        "one part a partition, each due at its row's later time plus the hour"
-    );
-
-    // Applying the TTL drops the row due two hours ago and keeps the other.
-    landing_exec(
-        &client,
-        &format!("SYSTEM START TTL MERGES {db}.metric_landing"),
-    )
-    .await;
-    landing_exec(
-        &client,
-        &format!("OPTIMIZE TABLE {db}.metric_landing FINAL"),
-    )
-    .await;
-    let rows = landing_rows(&client, db).await;
-    assert_eq!(
-        rows.iter()
-            .map(|r| (r.unix_milli, r.partition_id.clone()))
-            .collect::<Vec<_>>(),
-        vec![(recent, format!("{hour}-1"))],
-        "after the TTL is applied only the row timestamped ten minutes ago is kept"
-    );
-
-    drop_database(&client, db).await;
-}
-
 /// The landing table's delete-TTL is the configured hours. The value is
 /// declared in the `CREATE`, so a change to it is a rebuild rather than an
 /// `ALTER` — which is what this does.
@@ -1416,9 +1265,7 @@ async fn run_init_installs_the_landing_ttl_at_the_configured_hours() {
 
     let create = create_table_query(&client, db, "metric_landing").await;
     assert!(
-        create.contains(
-            "least(intDiv(greatest(received_ms, unix_milli), 1000) + (1 * 3600), 4294967295)"
-        ),
+        create.contains("least(intDiv(received_ms, 1000) + (1 * 3600), 4294967295)"),
         "the installed TTL must be the configured 1 hour: {create}"
     );
 
@@ -1427,9 +1274,7 @@ async fn run_init_installs_the_landing_ttl_at_the_configured_hours() {
     run_init(&client, &ctx).await.expect("rebuild at 168 hours");
     let create = create_table_query(&client, db, "metric_landing").await;
     assert!(
-        create.contains(
-            "least(intDiv(greatest(received_ms, unix_milli), 1000) + (168 * 3600), 4294967295)"
-        ),
+        create.contains("least(intDiv(received_ms, 1000) + (168 * 3600), 4294967295)"),
         "the TTL must move with the configuration: {create}"
     );
     assert!(

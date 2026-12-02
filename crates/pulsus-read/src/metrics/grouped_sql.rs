@@ -89,7 +89,7 @@ use crate::logql::escape::ch_string;
 
 use super::TenantSql;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
-use super::sample_sql::{self, FloatSource};
+use super::sample_sql;
 
 /// The `reinterpretAsUInt64` bit pattern of Prometheus's stale marker
 /// (`pulsus_model::STALE_NAN_BITS`, `0x7FF0_0000_0000_0002`), as the
@@ -128,7 +128,7 @@ const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_fetch(
     tenant: &Tenant,
-    floats: FloatSource<'_>,
+    samples_table: &str,
     hist_samples_table: &str,
     fps: &[FpLiteral],
     gids: &[u32],
@@ -142,8 +142,6 @@ pub fn grouped_fetch(
         tenant.sql_literal(),
         sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
     );
-    let samples_table = floats.table();
-    let scope = floats.scope(lower_excl_ms, upper_incl_ms);
     let fp_array = sample_sql::render_fingerprint_array(fps);
     let gid_list = gids
         .iter()
@@ -242,7 +240,7 @@ pub fn grouped_fetch(
          CAST(0, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {samples_table}\n\
-         \x20           WHERE {scope}{window} AND fingerprint IN fps\n\
+         \x20           WHERE {window} AND fingerprint IN fps\n\
          \x20           UNION ALL\n\
          \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
          CAST(1, 'UInt8') AS is_hist,\n\
@@ -305,7 +303,7 @@ pub fn grouped_fetch(
 #[allow(clippy::too_many_arguments)]
 pub fn range_aggregate_fetch(
     tenant: &Tenant,
-    floats: FloatSource<'_>,
+    samples_table: &str,
     hist_samples_table: &str,
     labels_table: &str,
     ids_sql: &str,
@@ -322,8 +320,6 @@ pub fn range_aggregate_fetch(
         tenant.sql_literal(),
         sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
     );
-    let samples_table = floats.table();
-    let scope = floats.scope(lower_excl_ms, upper_incl_ms);
     let Grid {
         start_ms,
         step_ms,
@@ -355,7 +351,7 @@ pub fn range_aggregate_fetch(
     let gather = format!(
         "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
                       FROM {samples_table}
-                      WHERE {scope}{window} AND fingerprint IN (
+                      WHERE {window} AND fingerprint IN (
 {ids_sql}
 )
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
@@ -786,8 +782,7 @@ impl SideSeries<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct SideSql<'a> {
     pub tenant: &'a Tenant,
-    /// Where the raw side's float samples are read (issue #912).
-    pub floats: FloatSource<'a>,
+    pub samples_table: &'a str,
     pub labels_table: &'a str,
     /// Issue #18 part 2c: how the statements name the side's series.
     pub series: SideSeries<'a>,
@@ -940,7 +935,7 @@ WHERE notEmpty(raw)"
 /// `arm` 1: part 3's gather over a list of intervals.
 pub fn raw_gather_within(
     tenant: &Tenant,
-    floats: FloatSource<'_>,
+    samples_table: &str,
     series: &SideSeries<'_>,
     within: &[(i64, i64)],
     cap: usize,
@@ -951,19 +946,10 @@ pub fn raw_gather_within(
         tenant.sql_literal(),
         sample_sql::intervals_predicate("unix_milli", "unix_milli", "<=", within)
     );
-    let samples_table = floats.table();
-    // The least `lo` and the greatest `hi` of the intervals.
-    let scope = match (
-        within.iter().map(|w| w.0).min(),
-        within.iter().map(|w| w.1).max(),
-    ) {
-        (Some(lo), Some(hi)) => floats.scope(lo, hi),
-        _ => String::new(),
-    };
     format!(
         "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
                       FROM {samples_table}
-                      WHERE {scope}{window} AND {filter}
+                      WHERE {window} AND {filter}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
                       GROUP BY fingerprint"
     )
@@ -982,7 +968,13 @@ pub fn series_steps(side: &SideSql<'_>, grid: Grid, cap: usize) -> String {
         None => {
             let (lo, hi) = range_window(grid, side.range_ms);
             (
-                raw_gather_within(side.tenant, side.floats, &side.series, &[(lo, hi)], cap),
+                raw_gather_within(
+                    side.tenant,
+                    side.samples_table,
+                    &side.series,
+                    &[(lo, hi)],
+                    cap,
+                ),
                 true,
             )
         }
@@ -1477,7 +1469,7 @@ mod tests {
     fn sql(op: GroupedOp) -> String {
         grouped_fetch(
             &no_tenant(),
-            FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             &[
                 Fingerprint::from_raw(101).sql_literal(),
@@ -1614,7 +1606,7 @@ mod tests {
     fn only_the_gids_array_carries_the_grouping() {
         let a = grouped_fetch(
             &no_tenant(),
-            FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             &[
                 Fingerprint::from_raw(1).sql_literal(),
@@ -1628,7 +1620,7 @@ mod tests {
         );
         let b = grouped_fetch(
             &no_tenant(),
-            FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             &[
                 Fingerprint::from_raw(1).sql_literal(),
@@ -1750,7 +1742,7 @@ mod tests {
     fn by_ids_sql(op: RangeAggOp, func: PushedRangeFn, grouping: Option<&Grouping>) -> String {
         range_aggregate_fetch(
             &no_tenant(),
-            FloatSource::Samples("metric_samples"),
+            "metric_samples",
             "metric_hist_samples",
             "metric_labels",
             PLAN_IDS,
@@ -1951,7 +1943,7 @@ mod tests {
                     assert!(s.ends_with(&tail), "{what}");
                     let nameless = range_aggregate_fetch(
                         &no_tenant(),
-                        FloatSource::Samples("metric_samples"),
+                        "metric_samples",
                         "metric_hist_samples",
                         "metric_labels",
                         PLAN_IDS,
@@ -2034,119 +2026,6 @@ mod tests {
         }
     }
 
-    /// Issue #912: the scope a landing read of `m` over `(1000, 2000]`
-    /// carries before `org_id`.
-    const LANDING_SCOPE: &str = "kind = 0 AND intDiv(unix_milli, 300000) BETWEEN \
-intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id = ''";
-
-    const LANDING_M: FloatSource<'static> = FloatSource::Landing {
-        table: "metric_landing",
-        metric_name: "m",
-    };
-
-    /// A grid whose `range_window` at a 500 ms range is `(1000, 2000]`.
-    fn landing_grid() -> Grid {
-        Grid {
-            start_ms: 1_500,
-            step_ms: 500,
-            points: 2,
-            lookback_ms: 300_000,
-        }
-    }
-
-    /// **U2 (issue #912).** The shape-A statement's gather reads
-    /// `metric_landing` with the scope; the histogram count is unchanged.
-    #[test]
-    fn the_range_aggregate_gather_reads_landing_with_its_scope() {
-        let got = range_aggregate_fetch(
-            &no_tenant(),
-            LANDING_M,
-            "metric_hist_samples",
-            "metric_labels",
-            PLAN_IDS,
-            Some("m"),
-            None,
-            landing_grid(),
-            500,
-            RangeAggOp::Sum,
-            PushedRangeFn::Rate,
-        );
-        assert!(
-            got.contains(&format!(
-                "FROM metric_landing\n                      WHERE {LANDING_SCOPE} AND unix_milli > 1000"
-            )),
-            "{got}"
-        );
-        assert!(
-            got.contains(
-                "count() FROM metric_hist_samples\n             WHERE org_id = '' AND unix_milli > 1000"
-            ),
-            "{got}"
-        );
-        assert!(!got.contains("metric_samples"), "{got}");
-    }
-
-    /// **U3 (issue #912).** The grouped instant read's float branch carries
-    /// the scope; its histogram branch does not.
-    #[test]
-    fn the_grouped_read_scopes_its_float_branch_only() {
-        let got = grouped_fetch(
-            &no_tenant(),
-            LANDING_M,
-            "metric_hist_samples",
-            &[Fingerprint::from_raw(101).sql_literal()],
-            &[0],
-            landing_grid(),
-            1000,
-            2000,
-            GroupedOp::Max,
-        );
-        assert!(
-            got.contains(&format!(
-                "FROM metric_landing\n            WHERE {LANDING_SCOPE} AND unix_milli > 1000"
-            )),
-            "{got}"
-        );
-        assert!(
-            got.contains(
-                "FROM metric_hist_samples\n            WHERE org_id = '' AND unix_milli > 1000"
-            ),
-            "{got}"
-        );
-        assert_eq!(got.matches("kind = 0").count(), 1, "{got}");
-    }
-
-    /// **U4 (issue #912).** A raw side's gather carries the scope with its
-    /// own `range_window` bounds.
-    #[test]
-    fn a_raw_sides_gather_reads_landing_over_its_range_window() {
-        let tenant = no_tenant();
-        let side = SideSql {
-            tenant: &tenant,
-            floats: LANDING_M,
-            labels_table: "metric_labels",
-            series: SideSeries::Ids {
-                ids: PLAN_IDS,
-                gated: false,
-            },
-            metric_name: "m",
-            func: PushedRangeFn::Rate,
-            range_ms: 500,
-            scale: None,
-            window: (1000, 2000),
-            level: None,
-        };
-        let got = series_steps(&side, landing_grid(), 0);
-        assert!(
-            got.contains(&format!(
-                "FROM metric_landing\n                      WHERE {LANDING_SCOPE} AND unix_milli > 1000 \
-                 AND unix_milli <= 2000"
-            )),
-            "{got}"
-        );
-        assert!(!got.contains("metric_samples"), "{got}");
-    }
-
     fn t11_grid() -> Grid {
         Grid {
             start_ms: T11_START,
@@ -2193,7 +2072,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         );
         let side = SideSql {
             tenant: &tenant,
-            floats: FloatSource::Samples("metric_samples"),
+            samples_table: "metric_samples",
             labels_table: "metric_labels",
             series: SideSeries::Ids {
                 ids: &ids,
@@ -2252,7 +2131,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         };
         let side = SideSql {
             tenant: &tenant,
-            floats: FloatSource::Samples("metric_samples"),
+            samples_table: "metric_samples",
             labels_table: "metric_labels",
             series: SideSeries::Known {
                 list: "'101', '205'",
@@ -2291,7 +2170,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         let side = |series: SideSeries<'_>, name: &'static str| -> String {
             let side = SideSql {
                 tenant: &tenant,
-                floats: FloatSource::Samples("metric_samples"),
+                samples_table: "metric_samples",
                 labels_table: "metric_labels",
                 series,
                 metric_name: name,
@@ -2401,7 +2280,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         let list = sample_sql::render_fingerprint_list(&fps);
         let side = |series: SideSeries<'static>, name: &'static str| SideSql {
             tenant: Box::leak(Box::new(no_tenant())),
-            floats: FloatSource::Samples("metric_samples"),
+            samples_table: "metric_samples",
             labels_table: "metric_labels",
             series,
             metric_name: name,
@@ -2467,7 +2346,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         ) -> SideSql<'a> {
             SideSql {
                 tenant,
-                floats: FloatSource::Samples("metric_samples"),
+                samples_table: "metric_samples",
                 labels_table: "metric_labels",
                 series: SideSeries::Ids { ids, gated: false },
                 metric_name: name,
@@ -2562,7 +2441,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         fn side<'a>(name: &'static str, series: SideSeries<'a>) -> SideSql<'a> {
             SideSql {
                 tenant: Box::leak(Box::new(no_tenant())),
-                floats: FloatSource::Samples("metric_samples"),
+                samples_table: "metric_samples",
                 labels_table: "metric_labels",
                 series,
                 metric_name: name,
@@ -2647,7 +2526,7 @@ intDiv(1000, 300000) AND intDiv(2000, 300000) AND metric_name = 'm' AND org_id =
         let side =
             |name: &'static str, ids: &'static str, level: Option<LevelRead<'static>>| SideSql {
                 tenant: Box::leak(Box::new(no_tenant())),
-                floats: FloatSource::Samples("metric_samples"),
+                samples_table: "metric_samples",
                 labels_table: "metric_labels",
                 series: SideSeries::Ids { ids, gated: false },
                 metric_name: name,
