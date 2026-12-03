@@ -1746,7 +1746,8 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         .collect();
     assert_eq!(fps.len(), 5_000);
     let half = 1u128 << 127;
-    let l = chrono::Utc::now().timestamp_millis() / MIN * MIN - 10 * MIN;
+    let started = chrono::Utc::now().timestamp_millis();
+    let l = started / MIN * MIN - 10 * MIN;
     let (g, r, e) = (l - 30 * MIN, l - 90 * MIN, l + 5 * MIN);
     let value = |t: &str| {
         format!(
@@ -1827,7 +1828,7 @@ async fn each_shard_finds_its_returning_series_last_samples() {
         for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
             node.execute(
                 &first_level_insert(&f.ctx, lo, lo + MIN),
-                &QuerySettings::new().set("log_comment", format!("{db} lo={lo} {name}")),
+                &QuerySettings::new().set("log_comment", format!("{db} {started} lo={lo} {name}")),
                 Idempotency::NonIdempotent,
             )
             .await
@@ -1837,7 +1838,7 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     }
     let mut over = Vec::new();
     for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
-        let (read, ms) = read_rows_on(node, &format!("{db} lo={l} {name}")).await;
+        let (read, ms) = read_rows_on(node, &format!("{db} {started} lo={l} {name}")).await;
         println!("#931 test 3, two shards: {name}'s return run read {read} rows in {ms} ms");
         if read >= 1_000_000 {
             over.push(format!("{name}: {read} rows"));

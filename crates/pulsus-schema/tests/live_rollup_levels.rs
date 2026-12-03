@@ -2451,10 +2451,11 @@ async fn read_stats(client: &ChClient, comment: &str) -> ReadStats {
 /// whose `lo` is `l` read, after checking it wrote its run row.
 async fn mass_return_runs(client: &ChClient, ctx: &RenderCtx, m: &MassReturn, w: i64) -> ReadStats {
     let db = &ctx.db;
+    let started = now_ms(client).await;
     let mut lo = m.r;
     let mut ran_return = false;
     while lo + w <= m.e {
-        let comment = format!("{db} lo={lo}");
+        let comment = format!("{db} {started} lo={lo}");
         client
             .execute(
                 &first_level_insert(ctx, lo, lo + w),
@@ -2478,7 +2479,7 @@ async fn mass_return_runs(client: &ChClient, ctx: &RenderCtx, m: &MassReturn, w:
     )
     .await;
     assert_eq!(run_row, 1, "the return run wrote its run row");
-    read_stats(client, &format!("{db} lo={}", m.l)).await
+    read_stats(client, &format!("{db} {started} lo={}", m.l)).await
 }
 
 /// Check A (issue #931): every data row of `(r, e]` equals the rows the
@@ -2731,7 +2732,7 @@ async fn a_routed_read_skips_last_sample_rows() {
     let (lo, hi) = (m.e - 8 * HOUR, m.e);
     let mut answers = Vec::new();
     for (name, t) in [("level", &level), ("control", &ctl)] {
-        let comment = format!("{db} routed {name}");
+        let comment = format!("{db} {} routed {name}", now_ms(&client).await);
         let sql = format!(
             "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
                     reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, sum, count, inc \
