@@ -221,8 +221,9 @@ TTL toDateTime(least(((intDiv(last_seen, 86400000) + 1) * 86400) + ({{metrics_ca
 -- `labels` is outside the key and not an aggregate. It is a function of
 -- `fingerprint`, so a merge never chooses between two different values;
 -- 26.8 refuses such a column unless the table allows it.
---@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, allow_dimensions_outside_sorting_key = 1, index_granularity = 8192, min_columns_to_activate_adaptive_write_buffer = 1, non_replicated_deduplication_window = {{metrics_dedup_window}}{{storage_policy_local}};
---@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, allow_dimensions_outside_sorting_key = 1, index_granularity = 8192, min_columns_to_activate_adaptive_write_buffer = 1, replicated_deduplication_window = {{metrics_dedup_window}}, replicated_deduplication_window_seconds = {{dedup_window_seconds}}{{storage_policy_local}};
+-- 256-row granules: a lookup reads its metric's key range in every part that holds the metric, and each granule it touches is read whole (issue #913).
+--@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, allow_dimensions_outside_sorting_key = 1, index_granularity = 256, min_columns_to_activate_adaptive_write_buffer = 1, non_replicated_deduplication_window = {{metrics_dedup_window}}{{storage_policy_local}};
+--@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, allow_dimensions_outside_sorting_key = 1, index_granularity = 256, min_columns_to_activate_adaptive_write_buffer = 1, replicated_deduplication_window = {{metrics_dedup_window}}, replicated_deduplication_window_seconds = {{dedup_window_seconds}}{{storage_policy_local}};
 
 CREATE TABLE IF NOT EXISTS {{db}}.metric_label_index{{on_cluster}}
 (
