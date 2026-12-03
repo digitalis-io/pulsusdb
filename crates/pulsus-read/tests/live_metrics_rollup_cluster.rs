@@ -1588,3 +1588,352 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
     .await;
     assert!(failures.is_empty(), "T33:\n{}", failures.join("\n"));
 }
+
+// ------------------------------------------------------------- issue #931
+
+/// 5,000 series IDs sampled from a production `metric_series`, one decimal
+/// `UInt128` per line.
+const PRODUCTION_FINGERPRINTS: &str =
+    include_str!("../../pulsus-schema/tests/data/promql_production_fingerprints.txt");
+
+/// The fixture's returning series: lines `0..RETURNING`, 92 %.
+const RETURNING: usize = 4_600;
+const DAY: i64 = 86_400_000;
+
+/// One data row of the 60 s level, floats as bits.
+#[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+struct Bucket {
+    fingerprint: u128,
+    t_end: i64,
+    t_last: i64,
+    last_bits: u64,
+    min_bits: u64,
+    max_bits: u64,
+    sum_bits: u64,
+    count: u32,
+    inc_bits: u64,
+    flags: u8,
+    built_at: i64,
+}
+
+/// The 60 s rows of `(lo, hi]` from `samples` `(series, time, value
+/// bits)`, which hold no NaN and no stale marker: per bucket `t_last` and
+/// `last` the newest sample, `min`, `max`, `sum` and `count` over its
+/// samples, and `inc` the sum of `v − p`, or `v` on a drop, `p` the
+/// series' previous sample when no more than a day before.
+fn expected_buckets(samples: &[(u128, i64, u64)], lo: i64, hi: i64) -> Vec<Bucket> {
+    let distinct: std::collections::BTreeSet<(u128, i64, u64)> = samples.iter().copied().collect();
+    let mut out: std::collections::BTreeMap<(u128, i64), Bucket> = Default::default();
+    let mut prev: Option<(u128, i64, f64)> = None;
+    for (fp, t, bits) in distinct {
+        let v = f64::from_bits(bits);
+        let p = prev.filter(|(pf, pt, _)| *pf == fp && t - pt <= DAY);
+        prev = Some((fp, t, v));
+        if t <= lo || t > hi {
+            continue;
+        }
+        let d = match p {
+            Some((_, _, p)) if v >= p => v - p,
+            Some(_) => v,
+            None => 0.0,
+        };
+        let t_end = ((t - 1).div_euclid(MIN) + 1) * MIN;
+        let b = out.entry((fp, t_end)).or_insert(Bucket {
+            fingerprint: fp,
+            t_end,
+            t_last: t,
+            last_bits: bits,
+            min_bits: bits,
+            max_bits: bits,
+            sum_bits: 0f64.to_bits(),
+            count: 0,
+            inc_bits: 0f64.to_bits(),
+            flags: 0,
+            built_at: 0,
+        });
+        b.t_last = t;
+        b.last_bits = bits;
+        if v < f64::from_bits(b.min_bits) {
+            b.min_bits = bits;
+        }
+        if v > f64::from_bits(b.max_bits) {
+            b.max_bits = bits;
+        }
+        b.sum_bits = (f64::from_bits(b.sum_bits) + v).to_bits();
+        b.count += 1;
+        b.inc_bits = (f64::from_bits(b.inc_bits) + d).to_bits();
+    }
+    out.into_values().collect()
+}
+
+/// What the statement under `comment` read on `node`.
+async fn read_rows_on(node: &ChClient, comment: &str) -> (u64, u64) {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct R {
+        read_rows: u64,
+        ms: u64,
+    }
+    settle_query_log(&[node], &format!("log_comment = '{comment}'"), 1).await;
+    let sql = format!(
+        "SELECT read_rows, query_duration_ms AS ms FROM system.query_log \
+         WHERE type = 'QueryFinish' AND log_comment = '{comment}' LIMIT 1"
+    );
+    let mut stream = node
+        .query_stream::<R>(&sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    let row = stream
+        .next()
+        .await
+        .unwrap_or_else(|| panic!("no QueryFinish row for {comment}"))
+        .expect("decode");
+    (row.read_rows, row.ms)
+}
+
+/// `(fingerprint, t_last, last bits, t_end)` of every last-sample row in
+/// `node`'s own copy of the 60 s level.
+async fn last_samples_on(node: &ChClient, db: &str) -> Vec<(u128, i64, u64, i64)> {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct R {
+        fingerprint: u128,
+        t_last: i64,
+        bits: u64,
+        t_end: i64,
+    }
+    let sql = format!(
+        "SELECT fingerprint, t_last, reinterpretAsUInt64(last) AS bits, t_end \
+         FROM {db}.metric_samples_60s WHERE kind = 2 ORDER BY fingerprint, t_last, t_end"
+    );
+    let mut stream = node
+        .query_stream::<R>(&sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        let r = row.expect("decode");
+        out.push((r.fingerprint, r.t_last, r.bits, r.t_end));
+    }
+    out
+}
+
+/// **Issue #931, test 3: each shard finds its returning series' last
+/// samples.** The single-node suite's mass-return fixture on two shards:
+/// 5,000 production series IDs at 30 s, lines 0–4,599 absent for the 30
+/// minutes before the return run's `lo` `L`, a day of 60 s history in
+/// each shard builder's own level for its slice, 95 one-minute runs on
+/// both builders. Shard 1's builder stops fetching `metric_landing` before
+/// the samples after `L` land, on shard 1's second replica alone, so its
+/// builder sees them only by reading every replica. Each shard's return
+/// run reads fewer than 1,000,000 rows; every 60 s row of the runs, read
+/// through the distributed table, equals the samples' answer; each shard's
+/// last-sample rows are exactly the returning series of its slice, and
+/// shard 1's second replica holds the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_shard_finds_its_returning_series_last_samples() {
+    if skipping() {
+        return;
+    }
+    let f = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_931"),
+        &[],
+        false,
+    )
+    .await;
+    let db = f.db.clone();
+    let fps: Vec<u128> = PRODUCTION_FINGERPRINTS
+        .lines()
+        .map(|l| l.trim().parse().expect("a decimal UInt128"))
+        .collect();
+    assert_eq!(fps.len(), 5_000);
+    let half = 1u128 << 127;
+    let l = chrono::Utc::now().timestamp_millis() / MIN * MIN - 10 * MIN;
+    let (g, r, e) = (l - 30 * MIN, l - 90 * MIN, l + 5 * MIN);
+    let value = |t: &str| {
+        format!(
+            "toFloat64(2 * intDiv({t} - {}, 30000) + i % 997)",
+            r - DAY - 600_000
+        )
+    };
+    let offset = "((toInt64(i) * 6007) % 30000 + 1)";
+
+    let tuples: Vec<String> = fps
+        .iter()
+        .enumerate()
+        .map(|(i, fp)| format!("({i}, {fp})"))
+        .collect();
+    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+        exec(
+            node,
+            &format!("CREATE TABLE {db}.fps (i UInt32, fp UInt128) ENGINE = MergeTree ORDER BY i"),
+        )
+        .await;
+        for chunk in tuples.chunks(1_000) {
+            exec(
+                node,
+                &format!("INSERT INTO {db}.fps (i, fp) VALUES {}", chunk.join(", ")),
+            )
+            .await;
+        }
+    }
+    let land = |cond: &str| {
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', t + 5000, 0, '', fp, t, {} \
+             FROM (SELECT i, fp, toInt64({}) + toInt64(j) * 30000 + {offset} AS t \
+                   FROM {db}.fps ARRAY JOIN range({}) AS j) \
+             WHERE t <= {e} AND NOT (i < {RETURNING} AND t > {g} AND t <= {l}) AND {cond}",
+            value("t"),
+            r - 240_000,
+            (e - r + 240_000) / 30_000 + 1
+        )
+    };
+    exec(&f.shard1, &land(&format!("t <= {l}"))).await;
+    exec(
+        &f.shard1b,
+        &format!("SYSTEM SYNC REPLICA {db}.metric_landing"),
+    )
+    .await;
+    exec(
+        &f.shard1,
+        &format!("SYSTEM STOP FETCHES {db}.metric_landing"),
+    )
+    .await;
+    exec(&f.shard1b, &land(&format!("t > {l}"))).await;
+
+    for (node, slice) in [
+        (&f.shard1, format!("fp < {half}")),
+        (&f.shard2, format!("fp >= {half}")),
+    ] {
+        for day in (r - DAY).div_euclid(DAY)..=(r - 1).div_euclid(DAY) {
+            exec(
+                node,
+                &format!(
+                    "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, min, max, sum, count, inc, flags, built_at) \
+                     SELECT 0, '', fp, te, te - 30000 + o, v1, v0, v1, v0 + v1, 2, 4., 0, 0 \
+                     FROM (SELECT fp, toInt64({}) + toInt64(k) * 60000 AS te, {offset} AS o, {} AS v0, {} AS v1 \
+                           FROM {db}.fps ARRAY JOIN range(1, 1441) AS k WHERE {slice}) \
+                     WHERE intDiv(te - 1, {DAY}) = {day}",
+                    r - DAY,
+                    value("(te - 60000 + o)"),
+                    value("(te - 30000 + o)"),
+                ),
+            )
+            .await;
+        }
+    }
+
+    let mut lo = r;
+    while lo < e {
+        for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
+            node.execute(
+                &first_level_insert(&f.ctx, lo, lo + MIN),
+                &QuerySettings::new().set("log_comment", format!("{db} lo={lo} {name}")),
+                Idempotency::NonIdempotent,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("the run from {lo} on {name}: {err}"));
+        }
+        lo += MIN;
+    }
+    let mut over = Vec::new();
+    for (name, node) in [("s1", &f.shard1), ("s2", &f.shard2)] {
+        let (read, ms) = read_rows_on(node, &format!("{db} lo={l} {name}")).await;
+        println!("#931 test 3, two shards: {name}'s return run read {read} rows in {ms} ms");
+        if read >= 1_000_000 {
+            over.push(format!("{name}: {read} rows"));
+        }
+    }
+    assert!(over.is_empty(), "a return run read too much: {over:?}");
+
+    exec(
+        &f.shard1b,
+        &format!("SYSTEM SYNC REPLICA {db}.metric_samples_60s"),
+    )
+    .await;
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct S {
+        fingerprint: u128,
+        unix_milli: i64,
+        bits: u64,
+    }
+    let sql = format!(
+        "SELECT DISTINCT fingerprint, unix_milli, reinterpretAsUInt64(value) AS bits \
+         FROM clusterAllReplicas('{CLUSTER_NAME}', {db}.metric_landing) WHERE kind = 0"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<S>(&sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|err| panic!("{err}\n{sql}"));
+    let mut samples = Vec::new();
+    while let Some(row) = stream.next().await {
+        let s = row.expect("decode");
+        samples.push((s.fingerprint, s.unix_milli, s.bits));
+    }
+    let want = expected_buckets(&samples, r, e);
+    let sql = format!(
+        "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
+                reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, \
+                reinterpretAsUInt64(sum) AS sum_bits, count, reinterpretAsUInt64(inc) AS inc_bits, flags, built_at \
+         FROM {db}.metric_samples_60s_dist WHERE kind = 0 AND t_end > {r} AND t_end <= {e} \
+         ORDER BY fingerprint, t_end"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<Bucket>(&sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|err| panic!("{err}\n{sql}"));
+    let mut got = Vec::new();
+    while let Some(row) = stream.next().await {
+        got.push(row.expect("decode"));
+    }
+    assert_eq!(
+        got.iter().filter(|b| b.t_end == l + MIN).count(),
+        5_000,
+        "check A: the bucket after the return has every series"
+    );
+    let differ: Vec<(&Bucket, &Bucket)> = got.iter().zip(&want).filter(|(a, b)| a != b).collect();
+    assert!(
+        got.len() == want.len() && differ.is_empty(),
+        "check A: {} rows against {}; {} differ, first {:?}",
+        got.len(),
+        want.len(),
+        differ.len(),
+        differ.first()
+    );
+
+    let returning: Vec<u128> = fps[..RETURNING].to_vec();
+    for (name, node, in_slice) in [("s1", &f.shard1, true), ("s2", &f.shard2, false)] {
+        let mut want: Vec<u128> = returning
+            .iter()
+            .copied()
+            .filter(|fp| (*fp < half) == in_slice)
+            .collect();
+        want.sort_unstable();
+        let got: Vec<u128> = last_samples_on(node, &db)
+            .await
+            .iter()
+            .map(|x| x.0)
+            .collect();
+        assert_eq!(
+            got, want,
+            "{name}: one last-sample row per returning series of its slice"
+        );
+    }
+    assert_eq!(
+        last_samples_on(&f.shard1b, &db).await,
+        last_samples_on(&f.shard1, &db).await,
+        "shard 1's second replica holds the same last-sample rows"
+    );
+
+    exec(
+        &f.shard1,
+        &format!("SYSTEM START FETCHES {db}.metric_landing"),
+    )
+    .await;
+    exec(
+        &f.bootstrap,
+        &format!("DROP DATABASE IF EXISTS {db} ON CLUSTER '{CLUSTER_NAME}' SYNC"),
+    )
+    .await;
+}
