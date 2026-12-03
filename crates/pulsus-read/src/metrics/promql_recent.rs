@@ -416,15 +416,33 @@ impl MetricsEngine {
         // 6 (Q3) and 7: every selector's samples in one gather, the bound
         // read under the same lock.
         let limit = route.max_request_bytes();
+        let listings: Vec<
+            Option<(
+                u32,
+                Box<dyn Fn(&mut dyn FnMut(Fingerprint)) + Send + Sync + '_>,
+            )>,
+        > = selected
+            .iter()
+            .map(|s| {
+                s.coverage.as_ref().map(|(p, listed)| {
+                    let each: Box<dyn Fn(&mut dyn FnMut(Fingerprint)) + Send + Sync + '_> =
+                        Box::new(move |f: &mut dyn FnMut(Fingerprint)| {
+                            listed.iter().for_each(|&fp| f(fp))
+                        });
+                    (*p, each)
+                })
+            })
+            .collect();
         let reads: Vec<Read<'_>> = selected
             .iter()
-            .map(|s| Read {
+            .zip(&listings)
+            .map(|(s, l)| Read {
                 ids: &s.ids,
                 lo: s.lo,
                 hi: s.hi,
-                coverage: s.coverage.as_ref().map(|(name_prefix, listed)| Coverage {
+                coverage: l.as_ref().map(|(name_prefix, listed)| Coverage {
                     name_prefix: *name_prefix,
-                    listed,
+                    listed: listed.as_ref(),
                 }),
             })
             .collect();

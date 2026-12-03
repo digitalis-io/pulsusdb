@@ -80,10 +80,19 @@ pub struct Read<'a> {
 }
 
 /// See [`Read::coverage`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Coverage<'a> {
     pub name_prefix: u32,
-    pub listed: &'a [Fingerprint],
+    /// Calls its argument with each listed series.
+    pub listed: &'a (dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync),
+}
+
+impl std::fmt::Debug for Coverage<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Coverage")
+            .field("name_prefix", &self.name_prefix)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How a [`PromqlStore::gather`] ended.
@@ -472,15 +481,16 @@ impl PromqlStore {
             for (i, read) in reads.iter().enumerate() {
                 if let Some(c) = read.coverage {
                     counts.held[i] = t.by_prefix.get(&c.name_prefix).copied().unwrap_or(0) as usize;
-                    counts.held_listed[i] = c
-                        .listed
-                        .iter()
-                        .filter(|fp| {
-                            t.series
-                                .get(fp)
-                                .is_some_and(|s| s.name_prefix == c.name_prefix)
-                        })
-                        .count();
+                    let mut n = 0;
+                    (c.listed)(&mut |fp| {
+                        if t.series
+                            .get(&fp)
+                            .is_some_and(|s| s.name_prefix == c.name_prefix)
+                        {
+                            n += 1;
+                        }
+                    });
+                    counts.held_listed[i] = n;
                 }
                 for id in read.ids {
                     let Some(s) = t.series.get(id) else {
@@ -1385,7 +1395,9 @@ mod tests {
                     hi: now,
                     coverage: Some(Coverage {
                         name_prefix: 7,
-                        listed: &listed,
+                        listed: &|f: &mut dyn FnMut(Fingerprint)| {
+                            listed.iter().for_each(|&fp| f(fp))
+                        },
                     }),
                 }],
                 |c| {

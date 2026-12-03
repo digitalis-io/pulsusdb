@@ -142,8 +142,8 @@ pub use exec::{
 pub use exemplars::{ExemplarSeries, StoredExemplar};
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,
-    LabelledResolution, MetricSeriesGroup, MultiMetricResolution, MultiMetricScanProbe, Resolution,
-    SeriesResolver, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot,
+    LabelSnapshot, LabelledResolution, MetricSeriesGroup, MultiMetricResolution,
+    MultiMetricScanProbe, Resolution, SeriesResolver, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot,
 };
 pub use matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};
 pub use promql_label_index::LabelIndex;

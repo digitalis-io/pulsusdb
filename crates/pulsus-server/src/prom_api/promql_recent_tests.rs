@@ -1269,9 +1269,9 @@ async fn s19_a_pass_over_a_lagging_feed_declines() {
     h.finish().await;
 }
 
-/// A pass that finishes between the route resolving its selectors and
-/// reading the store cannot vouch for the list the route resolved: the
-/// route resolves and checks against one snapshot, and declines.
+/// A pass that runs while the route reads cannot vouch for the list the
+/// route resolved: the route resolves and checks against one snapshot,
+/// and declines. The pass itself must succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     skip_unless_live!();
@@ -1283,18 +1283,21 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     let q = "count(rate(m[30s]))";
     h.served(q, t, LOOKBACK_15S).await;
     h.push(&series[2..3]).await;
-    // After resolution, a full pass runs; the hook waits up to 3 s for it.
+    // After resolution, a full pass starts; the hook gives it 200 ms and
+    // keeps its handle.
     let cache = Arc::clone(h.cache.as_ref().expect("settled"));
+    let pass: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let rt = tokio::runtime::Handle::current();
-    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let cache = Arc::clone(&cache);
-        let (tx, rx) = std::sync::mpsc::channel();
-        rt.spawn(async move {
-            let _ = cache.refresh().await;
-            let _ = tx.send(());
-        });
-        let _ = rx.recv_timeout(Duration::from_secs(3));
-    });
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let pass = Arc::clone(&pass);
+        Arc::new(move || {
+            let cache = Arc::clone(&cache);
+            let handle = rt.spawn(async move { cache.refresh().await });
+            *pass.lock().expect("pass") = Some(handle);
+            std::thread::sleep(Duration::from_millis(200));
+        })
+    };
     let (rc, oc) = (h.comment("r"), h.comment("o"));
     let before = outcomes(&h.route);
     let r = H2::ask(
@@ -1308,6 +1311,12 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     )
     .await;
     let after = outcomes(&h.route);
+    let handle = pass.lock().expect("pass").take().expect("the hook ran");
+    tokio::time::timeout(Duration::from_secs(30), handle)
+        .await
+        .expect("the pass ended")
+        .expect("the pass ran")
+        .expect("the pass succeeded");
     let o = H2::ask(
         &h.engine(false, LOOKBACK_15S, &oc, None).await,
         &h.tenant,
@@ -1318,5 +1327,7 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     .await;
     assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
     assert_eq!(moved(&before, &after), [("resolution", 1)]);
+    // The pass lists the new series; the next request is served.
+    h.served(q, t, LOOKBACK_15S).await;
     h.finish().await;
 }
