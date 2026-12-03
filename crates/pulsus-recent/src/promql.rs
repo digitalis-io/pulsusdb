@@ -709,7 +709,10 @@ fn forget_prefix(
     fp: Fingerprint,
 ) {
     if let std::collections::hash_map::Entry::Occupied(mut e) = by_prefix.entry(prefix) {
+        // A removal can leave a tombstone, which lowers the set's capacity.
+        let cap = e.get().capacity();
         e.get_mut().remove(&fp);
+        *sets_bytes = *sets_bytes + set_charge(e.get().capacity()) - set_charge(cap);
         if e.get().is_empty() {
             *sets_bytes -= set_charge(e.get().capacity());
             e.remove();

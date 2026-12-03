@@ -4,7 +4,7 @@
 
 **Built.** Part A (#742), part B (#744) and the follow-up that chooses the resolution by the query's time range (issue #18) are on `main`; every statement about code below is true of `main` with that follow-up. Tiering (#743 part A) and a level's own retention and move age (#743 part B) are on main.
 
-The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `docs/api.md:1249`).
+The user's account of the same rule is `docs/api.md` §3.6 (`Rollup levels`, `docs/api.md:1250`).
 
 ## 1. What a rollup answer is
 
@@ -168,7 +168,7 @@ Measured before issue #810: the routed reads then included the finer levels and 
 
 ### 4.2 From a running server
 
-`GET /api/v1/status/runtimeinfo` carries `rollupLevels`: the discovered levels in duration form, smallest first (`rollup_levels`, `crates/pulsus-server/src/prom_api/encode.rs:1045`; `status_runtimeinfo`, `crates/pulsus-server/src/prom_api/handlers.rs:888`). `["1m","12m","2h","1d"]` for the default; `[]` when none are built and before the first discovery.
+`GET /api/v1/status/runtimeinfo` carries `rollupLevels`: the discovered levels in duration form, smallest first (`rollup_levels`, `crates/pulsus-server/src/prom_api/encode.rs:1045`; `status_runtimeinfo`, `crates/pulsus-server/src/prom_api/handlers.rs:911`). `["1m","12m","2h","1d"]` for the default; `[]` when none are built and before the first discovery.
 
 | candidate | verdict |
 |---|---|
@@ -183,7 +183,7 @@ With `X-Pulsus-Explain: 1`, a routed selector has:
 
 | stage | note |
 |---|---|
-| `rollup_route` | `<table>, use <RollupUse>, step <s>, range <r>`, and ` (asked <written>)` after the range when it was rounded (`push_rollup_route`, `crates/pulsus-read/src/metrics/exec.rs:4692`) |
+| `rollup_route` | `<table>, use <RollupUse>, step <s>, range <r>`, and ` (asked <written>)` after the range when it was rounded (`push_rollup_route`, `crates/pulsus-read/src/metrics/exec.rs:4741`) |
 | `rollup_piece` | the selector's one statement and `<table>.<column> served (lo, hi]`, or `native histograms: read raw (rlo, rhi]` |
 
 `exactness` is `"rollup"` when the query's steps take the value of the bucket that holds them (R2), when a selector's range was rounded (R2a), or when a selector is read at a level, whatever rows it returned; a query read raw for native histograms is `"raw-exact"`, as with routing off (`exactness: if e.rollup`, `crates/pulsus-server/src/prom_api/encode.rs:396`).

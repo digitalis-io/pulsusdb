@@ -893,8 +893,8 @@ async fn s24_a_server_with_another_secret_is_refused() {
         ) >= 1,
         "C refused A's status calls"
     );
-    let peer_port = r.ports.peer[2];
-    let resp = http(peer_port, "POST", "/peer/v1/promql/samples", &[], b"");
+    let c_listener = r.ports.peer[2];
+    let resp = http(c_listener, "POST", "/peer/v1/promql/samples", &[], b"");
     assert_eq!(resp.status, 401, "{}", resp.body);
 }
 

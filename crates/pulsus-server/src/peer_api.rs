@@ -36,14 +36,24 @@ pub(crate) struct PeerState {
     pub hold: Option<Arc<tokio::sync::Notify>>,
 }
 
-/// The listener's routes. Every call must carry the shared secret.
+/// The listener: one handler for its two calls, so none of them is a
+/// route of the API's router. Every call must carry the shared secret.
 pub(crate) fn router(state: PeerState) -> axum::Router {
     axum::Router::new()
-        .route(SUMMARY_PATH, axum::routing::get(summary))
-        .route(SAMPLES_PATH, axum::routing::post(samples))
-        .fallback(|| async { StatusCode::NOT_FOUND })
+        .fallback(dispatch)
         .layer(axum::middleware::from_fn_with_state(state.clone(), secret))
         .with_state(state)
+}
+
+/// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`; anything else
+/// is `404`.
+async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    match (method, path.as_str()) {
+        (axum::http::Method::GET, SUMMARY_PATH) => summary(&state),
+        (axum::http::Method::POST, SAMPLES_PATH) => samples(state, req.into_body()).await,
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 /// Binds `addr` and serves [`router`] on it, over TLS when `tls` is set.
@@ -95,7 +105,7 @@ fn gzipped(body: Vec<u8>) -> Response {
         .into_response()
 }
 
-async fn summary(State(state): State<PeerState>) -> Response {
+fn summary(state: &PeerState) -> Response {
     gzipped(wire::gzip(&state.peers.summary_body()))
 }
 
@@ -121,7 +131,7 @@ fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-async fn samples(State(state): State<PeerState>, body: Body) -> Response {
+async fn samples(state: PeerState, body: Body) -> Response {
     let Ok(permit) = Arc::clone(&state.slots).try_acquire_owned() else {
         state.peers.served(ServedResult::Busy);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
