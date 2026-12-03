@@ -18,6 +18,8 @@ mod answers_corpus;
 mod grouped_corpus;
 #[path = "../../../pulsus-read/tests/multi_name_corpus/mod.rs"]
 mod multi_name_corpus;
+#[path = "../../tests/support/promql_recent_dbs.rs"]
+mod promql_recent_dbs;
 #[path = "../../../pulsus-read/tests/pushed_rate_corpus/mod.rs"]
 mod pushed_rate_corpus;
 
@@ -409,8 +411,8 @@ enum Expect {
     DeclinedAsO,
 }
 
-async fn h2(name: &str, slots: usize) -> H2 {
-    let db = pulsus_testkit::test_db(name);
+async fn h2(db: &pulsus_testkit::TestDb, slots: usize) -> H2 {
+    let db = db.name().to_string();
     let (bootstrap, admin) = fresh_database(&db).await;
     let store = Arc::new(PromqlStore::new(StoreConfig {
         budget_bytes: 256 << 20,
@@ -777,7 +779,7 @@ fn modifier_queries(t: i64) -> Vec<String> {
 async fn s0a_the_answer_set_is_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s0a", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0A, 4).await;
     h.push(&distinct(from_answers(answers_corpus::fixture(t))))
         .await;
     h.settle().await;
@@ -840,7 +842,7 @@ async fn s0b_the_rate_sets_are_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
     let from = t - 900_000;
-    let mut h = h2("pulsus_recent_it_s0b", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0B, 4).await;
     let (edges, repeats) = pushed_rate_corpus::sample_edge_corpus(t);
     let mut fx = pushed_rate_corpus::cpu_corpus(t);
     fx.extend(pushed_rate_corpus::edge_corpus(t));
@@ -872,7 +874,7 @@ async fn s0c_the_multi_name_set_declines() {
     skip_unless_live!();
     let t = anchor();
     let from = t - 900_000;
-    let mut h = h2("pulsus_recent_it_s0c", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0C, 4).await;
     let fx: Vec<Push> = distinct(from_seed(multi_name_corpus::multi_name_corpus(t)))
         .into_iter()
         .map(|p| p.after(from))
@@ -896,7 +898,7 @@ async fn s0c_the_multi_name_set_declines() {
 async fn s0d_the_grouped_set_is_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s0d", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0D, 4).await;
     h.push(&distinct(from_grouped(grouped_corpus::wide_corpus(t))))
         .await;
     h.settle().await;
@@ -911,7 +913,7 @@ async fn s0d_the_grouped_set_is_served_from_memory() {
 async fn s0e_the_thirty_shapes_are_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s0e", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0E, 4).await;
     h.push(&c_s0(t)).await;
     h.settle().await;
     for q in E {
@@ -940,7 +942,7 @@ fn series_in(body: &Body) -> usize {
 async fn s0f_a_cutting_limit_cuts_the_same_series() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s0f", 4).await;
+    let mut h = h2(&promql_recent_dbs::S0F, 4).await;
     h.push(&c_s0(t)).await;
     h.settle().await;
     for (q, n) in [
@@ -970,7 +972,7 @@ async fn s0f_a_cutting_limit_cuts_the_same_series() {
 async fn s9b_an_uncertain_insert_in_the_window_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s9b", 4).await;
+    let mut h = h2(&promql_recent_dbs::S9B, 4).await;
     let fx: Vec<Push> = (0..10)
         .map(|i| Push {
             metric: "m".to_string(),
@@ -1064,7 +1066,7 @@ const S1_QUERY: &str = "sum by (job) (rate(m[30s]))";
 async fn s13c_a_request_with_no_slot_free_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s13c", 4).await;
+    let mut h = h2(&promql_recent_dbs::S13C, 4).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let h = Arc::new(h);
@@ -1126,7 +1128,7 @@ async fn s13c_a_request_with_no_slot_free_declines() {
 async fn s13e_a_dropped_request_releases_its_slot() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2("pulsus_recent_it_s13e", 4).await;
+    let mut h = h2(&promql_recent_dbs::S13E, 4).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let h = Arc::new(h);

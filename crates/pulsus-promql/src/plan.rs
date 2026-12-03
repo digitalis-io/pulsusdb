@@ -1469,7 +1469,7 @@ fn assign_rollup_use(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
 
 /// Every direct child expression of `expr`, a subquery source's inner
 /// expression included.
-fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
+pub(crate) fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
     let source = |s: &RangeSource, f: &mut dyn FnMut(&PlanExpr)| {
         if let RangeSource::Subquery(sq) = s {
             f(&sq.inner);
@@ -1565,27 +1565,6 @@ pub fn reads_eval_time(root: &PlanExpr) -> bool {
     }
     let mut found = false;
     for_each_child(root, &mut |child| found = found || reads_eval_time(child));
-    found
-}
-
-/// Issue #917: whether the expression holds a subquery or an `info()`
-/// call anywhere in its tree. Such a query is not answered from the recent
-/// store: a subquery reads its own grid, and `info()` reads a family the
-/// store does not resolve.
-pub fn has_subquery_or_info(root: &PlanExpr) -> bool {
-    let here = match root {
-        PlanExpr::Info { .. } => true,
-        PlanExpr::RangeVector { source: s }
-        | PlanExpr::RangeFn { source: s, .. }
-        | PlanExpr::OverTime { source: s, .. }
-        | PlanExpr::AbsentOverTime { source: s }
-        | PlanExpr::OverTimeParam { source: s, .. } => matches!(s, RangeSource::Subquery(_)),
-        _ => false,
-    };
-    let mut found = here;
-    for_each_child(root, &mut |child| {
-        found = found || has_subquery_or_info(child)
-    });
     found
 }
 
@@ -5680,24 +5659,6 @@ mod tests {
         );
     }
 
-    /// **S15u (issue #917): `has_subquery_or_info` finds a subquery or an
-    /// `info()` call anywhere in the tree.**
-    #[test]
-    fn has_subquery_or_info_finds_either_anywhere() {
-        let found = |q: &str| {
-            has_subquery_or_info(
-                &plan(&parse(q).unwrap(), params_experimental())
-                    .unwrap()
-                    .root,
-            )
-        };
-        assert!(!found("rate(m[5m])"));
-        assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
-        assert!(found("sum_over_time(vector(1)[1h:1s])"));
-        assert!(found("info(m)"));
-        assert!(found("sum(m) + on() group_left info(m)"));
-    }
-
     /// **U14 (issue #18): `reads_eval_time` finds the step time.** `time()`,
     /// a date function without an argument and `timestamp` anywhere in the
     /// tree read it; a date function of a vector reads its values.
@@ -7173,5 +7134,23 @@ mod tests {
                 "{refused:?} must be refused"
             );
         }
+    }
+
+    /// **S15u (issue #917): `has_subquery_or_info` finds a subquery or an
+    /// `info()` call anywhere in the tree.**
+    #[test]
+    fn has_subquery_or_info_finds_either_anywhere() {
+        let found = |q: &str| {
+            crate::has_subquery_or_info(
+                &plan(&parse(q).unwrap(), params_experimental())
+                    .unwrap()
+                    .root,
+            )
+        };
+        assert!(!found("rate(m[5m])"));
+        assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
+        assert!(found("sum_over_time(vector(1)[1h:1s])"));
+        assert!(found("info(m)"));
+        assert!(found("sum(m) + on() group_left info(m)"));
     }
 }
