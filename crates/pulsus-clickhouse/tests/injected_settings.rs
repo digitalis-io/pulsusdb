@@ -52,6 +52,8 @@ const INJECTED_SETTINGS: &[&str] = &[
     "distributed_group_by_no_merge",
     "distributed_product_mode",
     "do_not_merge_across_partitions_select_final",
+    // Issue #913: a metrics lookup matching nothing stays one empty row.
+    "empty_result_for_aggregation_by_empty_set",
     "enable_parallel_replicas",
     // Issue #587: the trace fetch's own settings root carries `final = 1`
     // as a SETTING rather than as SQL text, which is what makes a retried

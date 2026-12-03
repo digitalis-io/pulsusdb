@@ -147,7 +147,9 @@ pub fn label_index_feed_query(tenant: &Tenant, landing_table: &str, from_ms: i64
 /// `window`. Inlined verbatim by issue #31's fallback as `fingerprint IN (
 /// <this> )` against the sample tables, and bounded by the `info()`
 /// cardinality probe. No `ORDER BY`: the caller needs a *set*, and `IN
-/// (...)` ignores the repeats unmerged activity rows give.
+/// (...)` ignores the repeats unmerged activity rows give. Issue #913: its
+/// lookup is one scalar set, so a statement that nests it several times
+/// matches labels once.
 pub fn historical_series_subquery(
     tenant: &Tenant,
     series_table: &str,
@@ -156,11 +158,8 @@ pub fn historical_series_subquery(
     window: DataWindow,
     matchers: &[LabelMatcher],
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
-            .ids_from_where(lookup_tables(series_table, labels_table))
-    )
+    series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
+        .ids(lookup_tables(series_table, labels_table))
 }
 
 /// Issue #82 (retroactive re-review, Finding 1): bounds an `info()`
@@ -337,10 +336,7 @@ pub(super) fn nameless_ids_query(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        discovery_read(tenant, &nameless_filter(matchers), window).ids_from_where(t)
-    )
+    discovery_read(tenant, &nameless_filter(matchers), window).ids(t)
 }
 
 /// Issue #579 part 3: the IDs of the series a selector with no concrete
@@ -354,11 +350,8 @@ pub fn name_matcher_ids_query(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        series_read(tenant, window, &[], name_matchers, matchers)
-            .ids_from_where(lookup_tables(series_table, labels_table))
-    )
+    series_read(tenant, window, &[], name_matchers, matchers)
+        .ids(lookup_tables(series_table, labels_table))
 }
 
 /// The filter of a selector with no metric name and no `__name__` matcher.
@@ -1827,7 +1820,8 @@ mod tests {
 
     /// **K2 (issue #623): the four statements, byte for byte.** The
     /// design's selector `up{job="api", status=~"5.."}` over its window:
-    /// statement 1 (series IDs), statement 2 (series with labels) through
+    /// statement 1 (series IDs, its lookup one scalar set, issue #913),
+    /// statement 2 (series with labels) through
     /// both builders that render it for one name, statement 3 (names) with
     /// matchers and without, statement 4 (labels for IDs the window already
     /// bounds), and the two `IN`-scoped forms of statement 2. No statement
@@ -1843,12 +1837,14 @@ mod tests {
              \x20 AND 0 * match('', '(?-s)^(?:5..)$') = 0\n\
              \x20 AND bitAnd(hours, {MASK}) != 0\n\
              \x20 AND fingerprint IN (\n\
-             \x20   SELECT fingerprint\n\
-             \x20   FROM metric_labels\n\
-             \x20   WHERE org_id = ''\n\
-             \x20     AND metric_name = 'up'\n\
-             \x20     AND JSONExtractString(labels, 'job') = 'api'\n\
-             \x20     AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')\n\
+             \x20   SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n\
+             \x20     SELECT fingerprint\n\
+             \x20     FROM metric_labels\n\
+             \x20     WHERE org_id = ''\n\
+             \x20       AND metric_name = 'up'\n\
+             \x20       AND JSONExtractString(labels, 'job') = 'api'\n\
+             \x20       AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')\n\
+             \x20   ))) AS fingerprint\n\
              \x20 )"
         );
         assert_eq!(
@@ -2117,12 +2113,107 @@ WHERE org_id = 'tenant-q'
   AND 0 * match('', '(?-s)^(?:5..)$') = 0
   AND bitAnd(hours, multiIf(day = '2026-10-07' AND day = '2026-10-07', 2097152, day = '2026-10-07', 14680064, day = '2026-10-07', 4194303, 16777215)) != 0
   AND fingerprint IN (
-    SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'job' AND value = 'api'
-    INTERSECT
-    SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = 'tenant-q' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'job' AND value = 'api'
+      INTERSECT
+      SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = 'tenant-q' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))
+    ))) AS fingerprint
   )",
             "statement 1"
         );
+    }
+
+    /// U3 (issue #913): statement 1 from each builder holds its lookup in
+    /// one scalar set — `groupUniqArray(fingerprint) FROM (` once, with
+    /// every read of the lookup or the label index after it — on the
+    /// lookup route and the index route, with a negative matcher and
+    /// without.
+    #[test]
+    fn every_statement_one_matches_labels_inside_one_scalar() {
+        let indexed = SeriesTables {
+            series: "metric_series",
+            labels: "metric_labels",
+            label_index: Some("metric_label_index"),
+            label_values: Some("metric_label_values"),
+        };
+        let no_index = SeriesTables {
+            label_index: None,
+            label_values: None,
+            ..indexed
+        };
+        let negative = [
+            eq("job", "api"),
+            LabelMatcher {
+                key: "env".to_string(),
+                op: MatchOp::Neq,
+                value: "dev".to_string(),
+            },
+        ];
+        let name_re = [re("__name__", "a.*")];
+        let statements = [
+            (
+                "named, job=\"api\"",
+                historical_series_subquery(
+                    &no_tenant(),
+                    "metric_series",
+                    "metric_labels",
+                    "up",
+                    evening(),
+                    &[eq("job", "api")],
+                ),
+            ),
+            (
+                "named, no matcher",
+                historical_series_subquery(
+                    &no_tenant(),
+                    "metric_series",
+                    "metric_labels",
+                    "up",
+                    evening(),
+                    &[],
+                ),
+            ),
+            (
+                "__name__=~\"a.*\"",
+                name_matcher_ids_query(
+                    &no_tenant(),
+                    "metric_series",
+                    "metric_labels",
+                    &name_re,
+                    &[],
+                    evening(),
+                ),
+            ),
+            (
+                "nameless, no label index",
+                nameless_ids_query(&no_tenant(), no_index, &[eq("job", "api")], evening()),
+            ),
+            (
+                "nameless, no label index, a negative matcher",
+                nameless_ids_query(&no_tenant(), no_index, &negative, evening()),
+            ),
+            (
+                "nameless, the label index",
+                nameless_ids_query(&no_tenant(), indexed, &[eq("job", "api")], evening()),
+            ),
+            (
+                "nameless, the label index, a negative matcher",
+                nameless_ids_query(&no_tenant(), indexed, &negative, evening()),
+            ),
+        ];
+        for (what, sql) in statements {
+            const SCALAR: &str = "groupUniqArray(fingerprint) FROM (";
+            assert_eq!(sql.matches(SCALAR).count(), 1, "{what}: one scalar\n{sql}");
+            let at = sql.find(SCALAR).expect("counted above");
+            let mut reads = 0;
+            for table in ["FROM metric_labels", "FROM metric_label_index"] {
+                for (i, _) in sql.match_indices(table) {
+                    assert!(i > at, "{what}: {table} outside the scalar\n{sql}");
+                    reads += 1;
+                }
+            }
+            assert!(reads > 0, "{what}: no label read\n{sql}");
+        }
     }
 
     /// The exemplar statements' tables, single node or clustered.

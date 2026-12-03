@@ -1,0 +1,642 @@
+//! Issue #913 part 1: a statement matches its labels once.
+//!
+//! A PromQL statement names its series through statement 1, whose lookup —
+//! the stored labels that pass the matchers — is one scalar set that
+//! ClickHouse computes once per statement however many times the statement
+//! nests statement 1. These tests read each request's statements back out of
+//! `system.query_log` and check that the lookup is read once (L1), that a
+//! lookup matching nothing answers empty (L3), and that every query shape
+//! answers its closed form on the cache route and the SQL route (L2).
+//!
+//! The fixture goes in through `metric_landing`, so the views write every
+//! table as in production, under the writers' own series IDs. Every expected
+//! answer is the closed form of the fixture's sample rule, never either
+//! route's output.
+//!
+//! Gated behind `PULSUS_TEST_CLICKHOUSE=1`:
+//!
+//! ```text
+//! PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=<port> \
+//!   PULSUS_TEST_CH_DATABASE_PREFIX=<yours> \
+//!   cargo test -p pulsus-read --test live_promql_series_once
+//! ```
+
+#[path = "query_log_wait/mod.rs"]
+mod query_log_wait;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings, Row};
+use pulsus_model::{ACTIVITY_BUCKET_MS, CounterResetHint, LabelSet, NativeHistogram};
+use pulsus_promql::parser::parse;
+use pulsus_read::{
+    LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine, QueryResult,
+};
+use pulsus_schema::RenderCtx;
+use pulsus_schema_testkit::run_init;
+use pulsus_write::{HistogramPoint, MetricLandingRow, MetricPoint, SeriesRef};
+use query_log_wait::settle_query_log;
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 86_400_000;
+const SCRAPE: i64 = 15_000;
+
+fn should_run() -> bool {
+    pulsus_testkit::live_clickhouse_enabled()
+}
+
+macro_rules! skip_unless_live {
+    () => {
+        if !should_run() {
+            eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1");
+            return;
+        }
+    };
+}
+
+fn test_config(database: &str) -> ChConnConfig {
+    ChConnConfig {
+        server: std::env::var("PULSUS_TEST_CH_HOST").unwrap_or_else(|_| "localhost".to_string()),
+        http_port: std::env::var("PULSUS_TEST_CH_HTTP_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(19123),
+        database: database.to_string(),
+        proto: ChProto::Http,
+        pool_size: 8,
+        query_timeout: Duration::from_secs(120),
+        ..ChConnConfig::default()
+    }
+}
+
+/// Six hours, wide enough for every query here; the wide metric's
+/// registered-only series lie three days back, outside it.
+fn cache_config(db: &str) -> LabelCacheConfig {
+    LabelCacheConfig {
+        landing_table: "metric_landing".to_string(),
+        feed_overlap_ms: 300_000,
+        read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+        db: db.to_string(),
+        series_table: "metric_series".to_string(),
+        labels_table: "metric_labels".to_string(),
+        window_ms: 6 * HOUR,
+        cache_max_series: 200_000,
+        ttl: Duration::from_secs(3_600),
+        staleness_multiplier: 3,
+    }
+}
+
+fn engine_config(db: &str) -> MetricsConfig {
+    MetricsConfig {
+        max_replica_delay_secs: 5,
+        skip_unavailable_shards: false,
+        read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+        db: db.to_string(),
+        samples_table: "metric_samples".to_string(),
+        hist_samples_table: "metric_hist_samples".to_string(),
+        series_table: "metric_series".to_string(),
+        labels_table: "metric_labels".to_string(),
+        label_index_table: "metric_label_index".to_string(),
+        label_values_table: "metric_label_values".to_string(),
+        exemplars_table: "metric_exemplars".to_string(),
+        metadata_table: "metric_metadata".to_string(),
+        experimental_functions: false,
+        max_metric_fanout: 1_000,
+        max_cache_scan: 200_000,
+        cache_max_series: 200_000,
+        max_info_series: 100_000,
+        max_samples: 50_000_000,
+        distributed: false,
+        grouped_push: true,
+    }
+}
+
+fn no_tenant() -> pulsus_model::Tenant {
+    pulsus_model::Tenant::from_header(None, false).expect("no header is the empty tenant")
+}
+
+async fn exec(client: &ChClient, sql: &str) {
+    client
+        .execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct NowRow {
+    t: i64,
+}
+
+/// The server's clock, in milliseconds.
+async fn server_now_ms(client: &ChClient) -> i64 {
+    let sql = "SELECT toInt64(toUnixTimestamp64Milli(now64(3))) AS t";
+    let mut stream = client
+        .query_stream::<NowRow>(sql, &QuerySettings::new())
+        .await
+        .expect("read the server clock");
+    stream.next().await.expect("one row").expect("decode").t
+}
+
+// ------------------------------------------------------------ the fixture
+
+/// One fixture series: its name, labels, tenant, and value rule.
+struct Spec {
+    name: &'static str,
+    labels: Vec<(String, String)>,
+    org: &'static str,
+    /// The value of sample `n`; `None` for a histogram series.
+    value: Option<f64>,
+    /// Sampled over `(T − 3 h, T]`, or registered only, three days back.
+    sampled: bool,
+}
+
+fn pairs(p: &[(&str, String)]) -> Vec<(String, String)> {
+    p.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+}
+
+/// The design's section 6 series.
+fn specs() -> Vec<Spec> {
+    let mut out = Vec::new();
+    for s in 0..12u64 {
+        let labels = pairs(&[
+            ("job", "api".to_string()),
+            ("k", format!("v{}", s % 3)),
+            ("i", s.to_string()),
+        ]);
+        out.push(Spec {
+            name: "f913_total",
+            labels: labels.clone(),
+            org: "",
+            value: Some((s + 1) as f64),
+            sampled: true,
+        });
+        out.push(Spec {
+            name: "f913_total",
+            labels,
+            org: "t2",
+            value: Some(100.0),
+            sampled: true,
+        });
+    }
+    for s in 0..6u64 {
+        out.push(Spec {
+            name: "f913b_total",
+            labels: pairs(&[
+                ("job", "api".to_string()),
+                ("k", format!("v{}", s % 3)),
+                ("i", s.to_string()),
+            ]),
+            org: "",
+            value: Some(2.0),
+            sampled: true,
+        });
+    }
+    for s in 0..2u64 {
+        out.push(Spec {
+            name: "f913_hist",
+            labels: pairs(&[("job", "api".to_string()), ("i", s.to_string())]),
+            org: "",
+            value: None,
+            sampled: true,
+        });
+    }
+    for s in 0..60_004u64 {
+        out.push(Spec {
+            name: "f913_wide_total",
+            labels: pairs(&[
+                ("job", "api".to_string()),
+                ("k", format!("v{}", s % 2)),
+                ("i", s.to_string()),
+            ]),
+            org: "",
+            value: Some((s + 1) as f64),
+            sampled: s < 4,
+        });
+    }
+    out
+}
+
+/// The design's section 6 fixture in a fresh database `db`; returns the
+/// bootstrap client, a client over `db`, and `T`.
+async fn fixture(db: &str) -> (ChClient, ChClient, i64) {
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+    run_init(&bootstrap, &RenderCtx::for_tests(db, 7))
+        .await
+        .expect("run_init");
+    let client = ChClient::new(test_config(db)).await.expect("connect");
+    let now = server_now_ms(&client).await;
+    let t = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
+    // Samples at `T − 3 h + 15 s · (n + 1)`, `n` from 0, up to `T`.
+    let times: Vec<i64> = (0..3 * HOUR / SCRAPE)
+        .map(|n| t - 3 * HOUR + SCRAPE * (n + 1))
+        .collect();
+    let mut buckets: Vec<i64> = times
+        .iter()
+        .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
+        .collect();
+    buckets.dedup();
+    let old_bucket = (t - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+
+    let mut rows: Vec<MetricLandingRow> = Vec::new();
+    for spec in specs() {
+        let org: Arc<str> = Arc::from(spec.org);
+        let (labels, _) = LabelSet::from_normalized(spec.labels.iter().cloned());
+        let fingerprint = pulsus_model::series_fingerprint(spec.name, &labels);
+        let name: Arc<str> = Arc::from(spec.name);
+        let series = SeriesRef {
+            metric_name: name.clone(),
+            fingerprint,
+            labels,
+        };
+        let value_type = u8::from(spec.value.is_none());
+        if !spec.sampled {
+            rows.push(MetricLandingRow::series(
+                &org, now, &series, old_bucket, value_type,
+            ));
+            continue;
+        }
+        for &b in &buckets {
+            rows.push(MetricLandingRow::series(&org, now, &series, b, value_type));
+        }
+        for (n, &at) in times.iter().enumerate() {
+            rows.push(match spec.value {
+                Some(per) => MetricLandingRow::float_sample(
+                    &org,
+                    now,
+                    &MetricPoint {
+                        metric_name: name.clone(),
+                        fingerprint,
+                        unix_milli: at,
+                        value: per * n as f64,
+                    },
+                ),
+                None => {
+                    let i: u64 = spec.labels[1].1.parse().expect("i");
+                    MetricLandingRow::hist_sample(
+                        &org,
+                        now,
+                        &HistogramPoint {
+                            metric_name: name.clone(),
+                            fingerprint,
+                            unix_milli: at,
+                            histogram: NativeHistogram {
+                                counter_reset_hint: CounterResetHint::Unknown,
+                                schema: 0,
+                                zero_threshold: 0.0,
+                                zero_count: 0,
+                                count: 10 + i,
+                                sum: 0.0,
+                                positive_spans: vec![],
+                                negative_spans: vec![],
+                                positive_buckets: vec![],
+                                negative_buckets: vec![],
+                                custom_values: vec![],
+                            },
+                        },
+                    )
+                }
+            });
+        }
+    }
+    for (k, block) in rows.chunks(50_000).enumerate() {
+        client
+            .insert_block_with(
+                "metric_landing",
+                block,
+                &QuerySettings::landing_insert(&format!("{db}_{k}"), 1_048_576),
+            )
+            .await
+            .expect("the landing insert commits");
+    }
+    (bootstrap, client, t)
+}
+
+/// An engine over a label cache never swept (every selector takes the SQL
+/// route), or over one swept once.
+async fn engine(db: &str, warm: bool, comment: Option<&str>) -> MetricsEngine {
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(test_config(db)).await.expect("connect"),
+        cache_config(db),
+    ));
+    if warm {
+        cache.refresh().await.expect("refresh");
+        assert!(cache.is_warm());
+    }
+    let mut e = MetricsEngine::new(
+        ChClient::new(test_config(db)).await.expect("connect"),
+        cache,
+        engine_config(db),
+    );
+    if let Some(c) = comment {
+        e = e.with_query_log_comment(c);
+    }
+    e
+}
+
+fn range(t: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms: t - HOUR,
+        end_ms: t,
+        step_ms: MINUTE,
+    }
+}
+
+fn instant(t: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    }
+}
+
+async fn ask(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> QueryResult {
+    let expr = parse(query).expect("parse");
+    let (r, _, _) = engine
+        .query_explained(&no_tenant(), &expr, p)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    r
+}
+
+/// Labels sorted, as a key.
+fn key(labels: &[(String, String)]) -> Vec<(String, String)> {
+    let mut l = labels.to_vec();
+    l.sort();
+    l
+}
+
+/// Labels, sorted.
+type Labels = Vec<(String, String)>;
+/// One expected series: its labels and its value at every step.
+type Want<'a> = (&'a [(&'a str, &'a str)], f64);
+
+/// Every series of `r` with its points, `(0, v)` for an instant vector.
+fn series_of(r: &QueryResult) -> Vec<(Labels, Vec<(i64, f64)>)> {
+    let mut out: Vec<_> = match r {
+        QueryResult::Vector(v) => v
+            .iter()
+            .map(|s| (key(&s.labels), vec![(0, s.value)]))
+            .collect(),
+        QueryResult::Matrix(m) => m
+            .iter()
+            .map(|s| (key(&s.labels), s.points.clone()))
+            .collect(),
+        QueryResult::Scalar(f) => vec![(Vec::new(), vec![(0, *f)])],
+        other => panic!("unexpected result shape: {other:?}"),
+    };
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// `r` answers exactly `want` — each series by its labels, at every step of
+/// `p`, each value within 1e-12 relative.
+fn assert_answer(what: &str, r: &QueryResult, p: &MetricQueryParams, want: &[Want<'_>]) {
+    let got = series_of(r);
+    let mut want: Vec<(Labels, f64)> = want
+        .iter()
+        .map(|(l, v)| {
+            (
+                key(&l
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<Vec<_>>()),
+                *v,
+            )
+        })
+        .collect();
+    want.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        got.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+        want.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+        "{what}: the series"
+    );
+    let steps = if p.step_ms == 0 {
+        1
+    } else {
+        ((p.end_ms - p.start_ms) / p.step_ms + 1) as usize
+    };
+    for ((labels, points), (_, v)) in got.iter().zip(&want) {
+        assert_eq!(points.len(), steps, "{what} {labels:?}: every step");
+        for (at, x) in points {
+            assert!(
+                (x - v).abs() <= 1e-12 * v.abs(),
+                "{what} {labels:?} at {at}: {x} where {v}"
+            );
+        }
+    }
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct Logged {
+    query: String,
+    read_rows: u64,
+}
+
+/// The finished statements sent under `comment`, oldest first.
+async fn logged(admin: &ChClient, comment: &str) -> Vec<Logged> {
+    settle_query_log(&[admin], &format!("log_comment = '{comment}'"), 1).await;
+    let sql = format!(
+        "SELECT query, toUInt64(read_rows) AS read_rows FROM system.query_log \
+         WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}' \
+         ORDER BY query_start_time_microseconds"
+    );
+    let mut stream = admin
+        .query_stream::<Logged>(&sql, &QuerySettings::new())
+        .await
+        .expect("read the query log");
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        out.push(row.expect("decode"));
+    }
+    out
+}
+
+fn comment(db: &str, what: &str) -> String {
+    format!("{db}_{what}_{}", std::process::id())
+}
+
+/// **L1.** Statement 1's lookup is read once per statement, however many
+/// times the statement nests it. `R` is what one read of the wide metric's
+/// `k="v0"` lookup costs; shape A today nests statement 1 three times, the
+/// paired read twice.
+#[tokio::test]
+async fn a_statement_reads_its_labels_once() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l1");
+    let (bootstrap, client, t) = fixture(db).await;
+
+    let r_comment = comment(db, "r");
+    client
+        .execute(
+            "SELECT count() FROM metric_labels WHERE org_id = '' \
+             AND metric_name = 'f913_wide_total' AND JSONExtractString(labels, 'k') = 'v0'",
+            &QuerySettings::new().set("log_comment", r_comment.as_str()),
+            Idempotency::Idempotent,
+        )
+        .await
+        .expect("the lookup alone");
+    let r = logged(&bootstrap, &r_comment).await;
+    assert_eq!(r.len(), 1, "{r:#?}");
+    let r = r[0].read_rows;
+    assert!(r > 0);
+
+    let p = range(t);
+    for (what, query, heads, want) in [
+        (
+            "a",
+            r#"sum by (k) (rate(f913_wide_total{k="v0"}[5m]))"#,
+            &["WITH"][..],
+            &[(&[("k", "v0")][..], 4.0 / 15.0)][..],
+        ),
+        (
+            "b",
+            r#"rate(f913_wide_total{k="v0"}[5m])"#,
+            &["(SELECT toUInt8(3) AS arm", "SELECT fingerprint, any(name)"][..],
+            &[
+                (&[("i", "0"), ("job", "api"), ("k", "v0")][..], 1.0 / 15.0),
+                (&[("i", "2"), ("job", "api"), ("k", "v0")][..], 3.0 / 15.0),
+            ][..],
+        ),
+    ] {
+        let c = comment(db, what);
+        let cold = engine(db, false, Some(&c)).await;
+        assert_answer(what, &ask(&cold, query, &p).await, &p, want);
+        let lookups: Vec<Logged> = logged(&bootstrap, &c)
+            .await
+            .into_iter()
+            .filter(|s| s.query.contains("JSONExtractString(labels, 'k')"))
+            .collect();
+        assert_eq!(
+            lookups.len(),
+            heads.len(),
+            "{what}: the statements that match labels: {lookups:#?}"
+        );
+        for head in heads {
+            assert!(
+                lookups.iter().any(|s| s.query.starts_with(head)),
+                "{what}: a statement starting {head:?}: {lookups:#?}"
+            );
+        }
+        for s in &lookups {
+            assert!(
+                s.read_rows < 2 * r,
+                "{what}: {} rows read where one lookup reads {r}: the lookup ran more \
+                 than once\n{}",
+                s.read_rows,
+                s.query
+            );
+        }
+    }
+
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+}
+
+/// **L3.** A lookup that matches nothing is an empty set, and every read
+/// of it answers no series.
+#[tokio::test]
+async fn a_lookup_matching_nothing_answers_empty() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l3");
+    let (bootstrap, _client, t) = fixture(db).await;
+    let cold = engine(db, false, None).await;
+    for query in [
+        r#"rate(f913_total{k="none"}[5m])"#,
+        r#"sum(rate(f913_total{k="none"}[5m]))"#,
+    ] {
+        for p in [instant(t), range(t)] {
+            let r = ask(&cold, query, &p).await;
+            assert!(
+                series_of(&r).is_empty(),
+                "{query} at step {}: no series, got {r:?}",
+                p.step_ms
+            );
+        }
+    }
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+}
+
+/// **L2.** Every shape answers its closed form, on the cache route and the
+/// SQL route, instant and range. A lookup shared across selectors it does
+/// not belong to breaks (c), (d) and (j); an empty set breaks all.
+#[tokio::test]
+async fn every_shape_answers_its_closed_form_on_both_routes() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l2");
+    let (bootstrap, _client, t) = fixture(db).await;
+    let v = |k: &'static str| -> &'static [(&'static str, &'static str)] {
+        match k {
+            "v0" => &[("k", "v0")],
+            "v1" => &[("k", "v1")],
+            _ => &[("k", "v2")],
+        }
+    };
+    let none: &[(&str, &str)] = &[];
+    let api = |i: &'static str, k: &'static str| -> Vec<(&'static str, &'static str)> {
+        vec![("i", i), ("job", "api"), ("k", k)]
+    };
+    let b: Vec<Vec<(&str, &str)>> = ["2", "5", "8", "11"].iter().map(|i| api(i, "v2")).collect();
+    let e: Vec<Vec<(&str, &str)>> = ["0", "3", "6", "9"].iter().map(|i| api(i, "v0")).collect();
+    let cases: Vec<(&str, &str, Vec<Want<'_>>)> = vec![
+        (
+            "a",
+            r#"sum by (k) (rate(f913_total{k=~"v0|v1"}[5m]))"#,
+            vec![(v("v0"), 22.0 / 15.0), (v("v1"), 26.0 / 15.0)],
+        ),
+        (
+            "b",
+            r#"rate(f913_total{k="v2"}[5m])"#,
+            b.iter()
+                .zip([3.0, 6.0, 9.0, 12.0])
+                .map(|(l, n)| (l.as_slice(), n / 15.0))
+                .collect(),
+        ),
+        (
+            "c",
+            r#"sum(rate(f913_total{k=~"v0|v1"}[5m])) / sum(rate(f913b_total[5m]))"#,
+            vec![(none, 4.0)],
+        ),
+        (
+            "d",
+            r#"sum by (k) (rate(f913_total[5m])) / on(k) group_left sum by (k) (rate(f913b_total[5m]))"#,
+            vec![(v("v0"), 5.5), (v("v1"), 6.5), (v("v2"), 7.5)],
+        ),
+        (
+            "e",
+            r#"rate(f913_total{k="v0"}[5m]) / rate(f913_total[5m])"#,
+            e.iter().map(|l| (l.as_slice(), 1.0)).collect(),
+        ),
+        (
+            "f",
+            r#"max_over_time(sum(rate(f913_total{k=~"v0|v1"}[5m]))[30m:1m])"#,
+            vec![(none, 48.0 / 15.0)],
+        ),
+        ("g", r#"count(f913_total{k=~"v0|v1"})"#, vec![(none, 8.0)]),
+        ("h", "sum(histogram_count(f913_hist))", vec![(none, 21.0)]),
+        (
+            "i",
+            r#"sum(rate(f913_wide_total{k="v0"}[5m]))"#,
+            vec![(none, 4.0 / 15.0)],
+        ),
+        (
+            "j",
+            r#"sum(rate(f913_total{k="v0"}[5m])) / sum(rate(f913_total{k="v1"}[5m]))"#,
+            vec![(none, 22.0 / 26.0)],
+        ),
+    ];
+    for warm in [true, false] {
+        let engine = engine(db, warm, None).await;
+        for (what, query, want) in &cases {
+            for p in [instant(t), range(t)] {
+                let label = format!("{what} (warm {warm}, step {})", p.step_ms);
+                assert_answer(&label, &ask(&engine, query, &p).await, &p, want);
+            }
+        }
+    }
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+}

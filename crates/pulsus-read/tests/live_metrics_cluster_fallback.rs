@@ -15,6 +15,9 @@
 //! docker compose -f ci/clickhouse-cluster/compose.yaml down -v
 //! ```
 
+#[path = "query_log_wait/mod.rs"]
+mod query_log_wait;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +36,7 @@ use pulsus_read::{
 };
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
+use query_log_wait::settle_query_log;
 
 const CLUSTER_NAME: &str = "pulsus_test_cluster";
 
@@ -97,6 +101,16 @@ fn shard2_config(database: &str) -> ChConnConfig {
         "PULSUS_TEST_CH_SHARD2_HOST",
         "172.28.0.12",
         "PULSUS_TEST_CH_SHARD2_HTTP_PORT",
+        8123,
+        database,
+    )
+}
+
+fn shard1b_config(database: &str) -> ChConnConfig {
+    shard_config(
+        "PULSUS_TEST_CH_SHARD1B_HOST",
+        "172.28.0.13",
+        "PULSUS_TEST_CH_SHARD1B_HTTP_PORT",
         8123,
         database,
     )
@@ -634,8 +648,9 @@ async fn c1_local(shard: &ChClient, db: &str, table: &str) -> (u64, u64) {
 /// `job="api"` everywhere. Over the `_dist` tables with
 /// `distributed_product_mode = 'local'`, statements 1 to 3 for
 /// `status!="500"` answer exactly 21-45, each once, with `{"job":"api"}`,
-/// and the one name once. At default settings the nested activity read is
-/// denied (288).
+/// and the one name once. At default settings statement 2's nested
+/// activity read is denied (288). Statement 1 alone is not: its lookup is a
+/// scalar set (issue #913), and a scalar is not a distributed `IN`.
 #[tokio::test]
 async fn label_reads_are_shard_local_and_answer_each_series_once() {
     skip_unless_live!();
@@ -765,8 +780,8 @@ async fn label_reads_are_shard_local_and_answer_each_series_once() {
         vec![metric_name.to_string()],
         "discovery_distinct_names_query: the one name, once\n{names_unnamed}"
     );
-    match c1_rows(&shard1, &subquery, false, &QuerySettings::new()).await {
-        Err(ChError::Server { code, .. }) => assert_eq!(code, 288, "{subquery}"),
+    match c1_rows(&shard1, &resolution, true, &QuerySettings::new()).await {
+        Err(ChError::Server { code, .. }) => assert_eq!(code, 288, "{resolution}"),
         other => panic!(
             "the nested activity read at default settings must be denied (288), got {other:?}"
         ),
@@ -1576,6 +1591,277 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
         Resolution::Fingerprints(vec![pulsus_model::Fingerprint::from_raw(b)]),
         "the next pass read B"
     );
+
+    drop_user(&shard1_bootstrap, &user).await;
+    drop_database(&shard1_bootstrap, db).await;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #913: statement 1's lookup is one scalar set, computed once on the
+// server that received the statement and sent to each shard as a set.
+// ---------------------------------------------------------------------------
+
+/// The C1 fixture: `c913_total`, 8 series `{k="v<s%2>", i="<s>"}` under the
+/// writers' own IDs, landed through the routing wrapper, sampled every 15 s
+/// over the 2 h up to the returned anchor with value `(s+1)·n` at sample `n`,
+/// each registered once per hour it is sampled in. Asserts both shards hold
+/// a `k="v0"` series.
+async fn c913_fixture(db: &str) -> i64 {
+    use pulsus_write::{MetricLandingRow, MetricPoint, MetricWriterTables, SeriesRef};
+
+    let received_ms = now_ms();
+    let t = received_ms.div_euclid(60_000) * 60_000 - 120_000;
+    let org: Arc<str> = Arc::from("");
+    let name: Arc<str> = Arc::from("c913_total");
+    let times: Vec<i64> = (0..480).map(|n| t - 7_200_000 + 15_000 * (n + 1)).collect();
+    let mut buckets: Vec<i64> = times
+        .iter()
+        .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
+        .collect();
+    buckets.dedup();
+    let mut rows = Vec::new();
+    let mut v0 = Vec::new();
+    for s in 0..8u64 {
+        let (labels, _) = pulsus_model::LabelSet::from_normalized([
+            ("i".to_string(), s.to_string()),
+            ("k".to_string(), format!("v{}", s % 2)),
+        ]);
+        let fingerprint = pulsus_model::series_fingerprint(&name, &labels);
+        if s % 2 == 0 {
+            v0.push(format!("{fingerprint:?}"));
+        }
+        let series = SeriesRef {
+            metric_name: name.clone(),
+            fingerprint,
+            labels,
+        };
+        for &b in &buckets {
+            rows.push(MetricLandingRow::series(&org, received_ms, &series, b, 0));
+        }
+        for (n, &at) in times.iter().enumerate() {
+            rows.push(MetricLandingRow::float_sample(
+                &org,
+                received_ms,
+                &MetricPoint {
+                    metric_name: name.clone(),
+                    fingerprint,
+                    unix_milli: at,
+                    value: (s + 1) as f64 * n as f64,
+                },
+            ));
+        }
+    }
+    let table = MetricWriterTables::landing_for(Some("_dist")).landing;
+    ChClient::new(shard1_config(db))
+        .await
+        .expect("connect")
+        .insert_block_with(
+            &table,
+            &rows,
+            &QuerySettings::landing_insert(&format!("{db}_c913"), 1_048_576),
+        )
+        .await
+        .expect("the landing insert commits");
+    let bootstrap = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect");
+    for table in [
+        "metric_samples",
+        "metric_series",
+        "metric_labels",
+        "metric_label_index",
+    ] {
+        bootstrap
+            .execute(
+                &format!("SYSTEM SYNC REPLICA ON CLUSTER '{CLUSTER_NAME}' {db}.{table}"),
+                &QuerySettings::new(),
+                Idempotency::Idempotent,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("sync {table}: {e}"));
+    }
+    // `Fingerprint`'s `Debug` is `Fingerprint(<decimal>)`.
+    let ids = v0
+        .iter()
+        .map(|d| {
+            d.strip_prefix("Fingerprint(")
+                .and_then(|x| x.strip_suffix(')'))
+                .expect("Fingerprint(<decimal>)")
+                .to_string()
+        })
+        .map(|d| format!("toUInt128('{d}')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for cfg in [shard1_config(db), shard2_config(db)] {
+        let shard = ChClient::new(cfg).await.expect("connect a shard");
+        let n = single_count(
+            &shard,
+            &format!(
+                "SELECT toUInt64(count()) AS n FROM metric_series \
+                 WHERE metric_name = 'c913_total' AND fingerprint IN ({ids})"
+            ),
+        )
+        .await;
+        assert!(n > 0, "every shard holds a k=\"v0\" series");
+    }
+    t
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct ShardQuery {
+    initial_query_id: String,
+    shard: String,
+    tables: Vec<String>,
+    query: String,
+}
+
+/// **C1 (issue #913).** The label matchers run once per statement: no shard
+/// query that reads `metric_series` matches labels, and per statement at most
+/// one shard query per remote shard does, reading `metric_labels` alone.
+#[tokio::test]
+async fn the_label_matchers_run_once_per_shard() {
+    skip_unless_live!();
+
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c913");
+    let shard1_bootstrap = init_clustered_db(db).await;
+    let t = c913_fixture(db).await;
+
+    let comment = format!("{db}_c1_{}", now_ms());
+    let cold = Arc::new(LabelCache::new(
+        ChClient::new(shard1_config(db)).await.expect("connect"),
+        cache_config_dist(db),
+    ));
+    let engine = MetricsEngine::new(
+        ChClient::new(shard1_config(db)).await.expect("connect"),
+        cold,
+        engine_config_dist(db),
+    )
+    .with_query_log_comment(comment.as_str());
+    let params = MetricQueryParams {
+        start_ms: t - 3_600_000,
+        end_ms: t,
+        step_ms: 60_000,
+    };
+    let expr = parse(r#"sum(rate(c913_total{k="v0"}[5m]))"#).expect("parse");
+    let (result, _) = engine
+        .query(&no_tenant(), &expr, &params)
+        .await
+        .expect("the query answers");
+    let want = 16.0 / 15.0;
+    match &result {
+        QueryResult::Matrix(m) => {
+            assert_eq!(m.len(), 1, "one series: {m:?}");
+            assert_eq!(m[0].points.len(), 61, "every step: {m:?}");
+            for (at, v) in &m[0].points {
+                assert!(
+                    (v - want).abs() <= 1e-12 * want,
+                    "at {at}: {v} where {want}"
+                );
+            }
+        }
+        other => panic!("expected a matrix, got {other:?}"),
+    }
+
+    let nodes = [
+        ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+        ChClient::new(shard1b_config("default"))
+            .await
+            .expect("connect"),
+        ChClient::new(shard2_config("default"))
+            .await
+            .expect("connect"),
+    ];
+    settle_query_log(
+        &nodes.iter().collect::<Vec<_>>(),
+        &format!("log_comment = '{comment}'"),
+        1,
+    )
+    .await;
+    let sql = format!(
+        "SELECT initial_query_id, getMacro('shard') AS shard, tables, query \
+         FROM clusterAllReplicas('{CLUSTER_NAME}', system.query_log) \
+         WHERE type = 'QueryFinish' AND NOT is_initial_query AND log_comment = '{comment}'"
+    );
+    let mut stream = nodes[0]
+        .query_stream::<ShardQuery>(&sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    let mut shard_queries = Vec::new();
+    while let Some(row) = stream.next().await {
+        shard_queries.push(row.expect("decode"));
+    }
+    let series = format!("{db}.metric_series");
+    let labels = format!("{db}.metric_labels");
+    assert!(
+        shard_queries.iter().any(|q| q.tables.contains(&series)),
+        "the statements read remote shards: {shard_queries:#?}"
+    );
+    let mut per_statement_shard = std::collections::BTreeMap::new();
+    for q in &shard_queries {
+        if !q.query.contains("JSONExtractString(") {
+            continue;
+        }
+        assert!(
+            !q.tables.contains(&series),
+            "a shard query reading metric_series matches labels: {q:#?}"
+        );
+        assert_eq!(
+            q.tables,
+            vec![labels.clone()],
+            "a shard query that matches labels reads metric_labels alone: {q:#?}"
+        );
+        *per_statement_shard
+            .entry((q.initial_query_id.clone(), q.shard.clone()))
+            .or_insert(0u32) += 1;
+    }
+    for (k, n) in &per_statement_shard {
+        assert!(*n <= 1, "{k:?}: the labels matched {n} times on one shard");
+    }
+
+    drop_database(&shard1_bootstrap, db).await;
+}
+
+/// **C2 (issue #913, D8).** A lookup that matches nothing is an empty set
+/// even under a profile that would make an aggregation over an empty set
+/// answer no row, which a scalar subquery refuses.
+#[tokio::test]
+async fn a_profile_cannot_turn_an_empty_lookup_into_an_error() {
+    skip_unless_live!();
+
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c913_empty");
+    let shard1_bootstrap = init_clustered_db(db).await;
+    let t = c913_fixture(db).await;
+    let user = profile_user(
+        &shard1_bootstrap,
+        db,
+        "emptyset",
+        "empty_result_for_aggregation_by_empty_set = 1",
+    )
+    .await;
+    let engine = MetricsEngine::new(
+        client_as(db, &user).await,
+        Arc::new(LabelCache::new(
+            client_as(db, &user).await,
+            cache_config_dist(db),
+        )),
+        engine_config_dist(db),
+    );
+    let params = MetricQueryParams {
+        start_ms: t - 3_600_000,
+        end_ms: t,
+        step_ms: 60_000,
+    };
+    let expr = parse(r#"sum(rate(c913_total{k="none"}[5m]))"#).expect("parse");
+    let (result, _) = engine
+        .query(&no_tenant(), &expr, &params)
+        .await
+        .expect("an empty lookup answers under the profile");
+    match &result {
+        QueryResult::Matrix(m) => assert!(m.is_empty(), "no series: {m:?}"),
+        other => panic!("expected a matrix, got {other:?}"),
+    }
 
     drop_user(&shard1_bootstrap, &user).await;
     drop_database(&shard1_bootstrap, db).await;

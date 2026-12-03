@@ -164,14 +164,18 @@ WHERE org_id = ''
   AND 0 * match('', '(?-s)^(?:5..)$') = 0
   AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0
   AND fingerprint IN (
-    SELECT fingerprint
-    FROM metric_labels
-    WHERE org_id = ''
-      AND metric_name = 'up'
-      AND JSONExtractString(labels, 'job') = 'api'
-      AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint
+      FROM metric_labels
+      WHERE org_id = ''
+        AND metric_name = 'up'
+        AND JSONExtractString(labels, 'job') = 'api'
+        AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
+    ))) AS fingerprint
   )
 ```
+
+The lookup is one scalar set: a statement that nests statement 1 several times computes it once, on the server that received it, and sends the set to every shard; the activity read runs on each shard (issue #913).
 
 Statement 2, series with their labels — discovery and the fan-out's discovery (scoped to the cache's names and IDs):
 
@@ -185,7 +189,20 @@ FROM (
     AND JSONExtractString(labels, 'job') = 'api'
     AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
     AND fingerprint IN (
-      <statement 1's FROM … WHERE …>
+      SELECT fingerprint
+      FROM metric_series
+      WHERE org_id = ''
+        AND day BETWEEN '2026-09-07' AND '2026-09-07'
+        AND 0 * match('', '(?-s)^(?:5..)$') = 0
+        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0
+        AND fingerprint IN (
+          SELECT fingerprint
+          FROM metric_labels
+          WHERE org_id = ''
+            AND metric_name = 'up'
+            AND JSONExtractString(labels, 'job') = 'api'
+            AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
+        )
     )
 )
 GROUP BY fingerprint
@@ -310,11 +327,13 @@ WHERE day BETWEEN {first day} AND {last day}
   AND 0 * match('', '(?-s)^(?:5..)$') = 0
   AND bitAnd(hours, {the window's hours of each day}) != 0
   AND fingerprint IN (
-    SELECT fingerprint
-    FROM metric_labels
-    WHERE metric_name = 'http_requests_total'
-      AND JSONExtractString(labels, 'job') = 'api'
-      AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint
+      FROM metric_labels
+      WHERE metric_name = 'http_requests_total'
+        AND JSONExtractString(labels, 'job') = 'api'
+        AND match(JSONExtractString(labels, 'status'), '(?-s)^(?:5..)$')
+    ))) AS fingerprint
   )
   )
 ```
@@ -323,7 +342,7 @@ WHERE day BETWEEN {first day} AND {last day}
 
 **Two details in that regex predicate.** ClickHouse's `match()` compiles with RE2's `dot_nl` option set, so `.` matches a newline there and does not in RE2 — and therefore not in the reference, which compiles matchers with Go's `regexp`. Every pattern this path renders is prefixed with RE2's own `(?-s)` flag group to restore the reference reading; a `(?s)` the user wrote still overrides it. And because ClickHouse compiles a pattern only when it evaluates `match()` on a row, a selector naming a metric with **no rows in the window** would never reach RE2 at all and an invalid pattern would answer an empty `200` instead of the reference's `400`. The activity read therefore carries one `0 * match('', <pattern>) = 0` line per regex matcher: ClickHouse folds the constant during query analysis and rejects an uncompilable pattern before reading a part (issue #315). The patterns themselves run on the lookup rows, inside the activity read's `IN` set, so no activity row evaluates one. A matcher set with no regex renders no probe at all.
 
-**Clustered honesty:** on a clustered deployment this fallback fetch reads `_dist` names throughout — `metric_samples_dist`, and the nested subqueries' `metric_series_dist` and `metric_labels_dist` — and additionally injects `distributed_product_mode = 'local'`, rewriting those nested subqueries to each shard's **local** tables (the same rewrite already applied to the traces metrics semi-join). It is exact because one kind-2 landing row writes a series' activity row and its lookup row on the node that received the push, beside that push's samples. Every series read that filters on labels or returns them carries the same setting, the label-cache sweep included. Without it, ClickHouse's default `distributed_product_mode = 'deny'` rejects the nested `_dist`-inside-`_dist` shape as a double-distributed `IN` (`DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED`).
+**Clustered honesty:** on a clustered deployment this fallback fetch reads `_dist` names throughout — `metric_samples_dist`, and the nested subqueries' `metric_series_dist` and `metric_labels_dist` — and additionally injects `distributed_product_mode = 'local'`, rewriting those nested subqueries to each shard's **local** tables — except the lookup inside statement 1, which runs once from the receiving server over `metric_labels_dist` (or the label index) and is sent to each shard as a set (issue #913) — (the same rewrite already applied to the traces metrics semi-join). It is exact because one kind-2 landing row writes a series' activity row and its lookup row on the node that received the push, beside that push's samples. Every series read that filters on labels or returns them carries the same setting, the label-cache sweep included. Without it, ClickHouse's default `distributed_product_mode = 'deny'` rejects the nested `_dist`-inside-`_dist` shape as a double-distributed `IN` (`DISTRIBUTED_IN_JOIN_SUBQUERY_DENIED`).
 
 **`max by (status) (http_requests_total)`, one hour, 15 s step — the grouped instant read (issue #549).** `min`, `max`, `count` and `group` over a **plain** instant selector — no range, no `offset`, no `@`, no subquery context, one concrete metric name with no other `__name__` matcher or none at all (issue #579) — do not take the fetch above. They compile into one statement, which returns the answer already reduced:
 

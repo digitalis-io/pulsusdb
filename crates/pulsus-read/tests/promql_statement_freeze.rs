@@ -84,6 +84,16 @@
 //! offset or length. 44,444 bytes became 42,758, and the digest moved from
 //! `538e6d01…` to `0c7040d9…`.
 //!
+//! # Issue #913 moved it, and which statements moved
+//!
+//! Statement 1 holds its lookup in one scalar set, `SELECT
+//! arrayJoin((SELECT groupUniqArray(fingerprint) FROM (…))) AS
+//! fingerprint`, its lookup lines two spaces deeper. The shape-A entry
+//! nests statement 1 three times and is the one statement that moved;
+//! every other line that moved is a marker's offset or length. 42,758
+//! bytes became 43,049, and the digest moved from `0c7040d9…` to
+//! `38731f06…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -175,11 +185,12 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// the line and byte counts re-taken by issue #623, whose sample statements
 /// carry no metric name, again by issue #579 and its parts 2 and 3, by
 /// issue #635 part 4, whose statements each carry the tenant, and by issue
-/// #18 part 3, whose float reads carry the value-bits key, and by issue
-/// #399, whose fingerprint lists render as literals.
+/// #18 part 3, whose float reads carry the value-bits key, by issue
+/// #399, whose fingerprint lists render as literals, and by issue #913,
+/// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 801;
-const BYTES: usize = 42_758;
+const LINES: usize = 807;
+const BYTES: usize = 43_049;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.

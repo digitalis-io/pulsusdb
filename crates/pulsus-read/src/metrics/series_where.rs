@@ -46,7 +46,7 @@
 //!
 //! # Boundary inventory
 //!
-//! Twenty-one declarations carry a visibility modifier, pinned by the in-file
+//! Twenty-two declarations carry a visibility modifier, pinned by the in-file
 //! census test `the_boundary_inventory_is_pinned` because a
 //! hand-maintained inventory here was wrong once (review round 3 found
 //! it listing three of the six). That pin reads `pub`-prefixed lines and
@@ -62,6 +62,8 @@
 //!   #623).
 //! * [`SeriesWhere::ids_from_where`] — statement 1's `FROM … WHERE …`,
 //!   whole.
+//! * [`SeriesWhere::ids`] — statement 1 whole, its lookup a scalar set
+//!   computed once per statement (issue #913).
 //! * [`SeriesWhere::with_labels`] — statement 2, whole. The probe is in
 //!   the activity read of both, so it cannot be dropped from a regex.
 //! * [`SeriesWhere::label_keys`] — `/labels` over the label index, whole
@@ -336,6 +338,26 @@ impl SeriesWhere {
         self.activity_read(t, "")
     }
 
+    /// Issue #913: statement 1 whole, its lookup computed once per
+    /// statement. The lookup — the set lines of the activity read — is the
+    /// argument of one scalar subquery, so a statement that nests this
+    /// text several times matches labels once, on the server that received
+    /// it; the activity read around it runs wherever the statement reads.
+    pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {
+        let (mut lines, set) = self.activity_parts(t, "");
+        lines.insert(0, "SELECT fingerprint".to_string());
+        if let Some(set) = set {
+            lines.push("  AND fingerprint IN (".to_string());
+            lines.push(
+                "    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (".to_string(),
+            );
+            lines.extend(set.into_iter().map(|line| format!("  {line}")));
+            lines.push("    ))) AS fingerprint".to_string());
+            lines.push("  )".to_string());
+        }
+        lines.join("\n")
+    }
+
     /// Statement 2 whole: each series the lookup predicates select whose
     /// ID the activity read finds in the window, with its own name and
     /// labels, once.
@@ -422,14 +444,32 @@ impl SeriesWhere {
     /// takes the index route and `t` names both index tables, from the
     /// lookup's predicates otherwise, when there are any.
     fn activity_read(&self, t: SeriesTables<'_>, indent: &str) -> String {
+        let (mut lines, set) = self.activity_parts(t, indent);
+        if let Some(set) = set {
+            lines.push(format!("{indent}  AND fingerprint IN ("));
+            lines.extend(set);
+            lines.push(format!("{indent}  )"));
+        }
+        lines.join("\n")
+    }
+
+    /// The activity read in two parts, every line indented by `indent`:
+    /// the window's lines, and the set lines — the lines inside its
+    /// `AND fingerprint IN (…)`, one per line of text — or `None` when no
+    /// scope and no matcher selects IDs.
+    fn activity_parts(
+        &self,
+        t: SeriesTables<'_>,
+        indent: &str,
+    ) -> (Vec<String>, Option<Vec<String>>) {
         let mut lines = vec![format!("{indent}FROM {}", t.series)];
         let mut keyword = "WHERE";
         for cond in &self.activity {
             lines.push(format!("{indent}{keyword} {cond}"));
             keyword = "  AND";
         }
+        let mut set = Vec::new();
         if let Some((roles, index_table, values_table)) = self.index_route(t) {
-            lines.push(format!("{indent}  AND fingerprint IN ("));
             let row = |m: &LabelMatcher, e: bool| {
                 format!(
                     "SELECT fingerprint FROM {index_table} WHERE {} AND {}",
@@ -448,36 +488,40 @@ impl SeriesWhere {
                 .map(|(m, e)| row(m, *e))
                 .collect();
             if negative.is_empty() {
-                lines.push(format!(
+                set.push(format!(
                     "{indent}    {}",
                     positive.join(&format!("\n{indent}    INTERSECT\n{indent}    "))
                 ));
             } else {
-                lines.push(format!("{indent}    SELECT fingerprint"));
-                lines.push(format!("{indent}    FROM ("));
-                lines.push(format!(
+                set.push(format!("{indent}    SELECT fingerprint"));
+                set.push(format!("{indent}    FROM ("));
+                set.push(format!(
                     "{indent}      {}",
                     positive.join(&format!("\n{indent}      INTERSECT\n{indent}      "))
                 ));
-                lines.push(format!("{indent}    )"));
+                set.push(format!("{indent}    )"));
                 let mut keyword = "WHERE";
-                for set in negative {
-                    lines.push(format!("{indent}    {keyword} fingerprint NOT IN ({set})"));
+                for neg in negative {
+                    set.push(format!("{indent}    {keyword} fingerprint NOT IN ({neg})"));
                     keyword = "  AND";
                 }
             }
-            lines.push(format!("{indent}  )"));
         } else if !self.lookup.is_empty() {
-            lines.push(format!("{indent}  AND fingerprint IN ("));
-            lines.push(format!("{indent}    SELECT fingerprint"));
-            lines.push(format!("{indent}    FROM {}", t.labels));
-            lines.push(format!("{indent}    WHERE {}", self.tenant));
+            set.push(format!("{indent}    SELECT fingerprint"));
+            set.push(format!("{indent}    FROM {}", t.labels));
+            set.push(format!("{indent}    WHERE {}", self.tenant));
             for pred in &self.lookup {
-                lines.push(format!("{indent}      AND {pred}"));
+                set.push(format!("{indent}      AND {pred}"));
             }
-            lines.push(format!("{indent}  )"));
+        } else {
+            return (lines, None);
         }
-        lines.join("\n")
+        let set = set
+            .iter()
+            .flat_map(|text| text.split('\n'))
+            .map(str::to_string)
+            .collect();
+        (lines, Some(set))
     }
 }
 
@@ -921,6 +965,7 @@ mod tests {
                 "pub(super) struct SeriesWhere {",
                 "pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {",
                 "pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
+                "pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
@@ -969,6 +1014,7 @@ mod tests {
                 "SeriesWhere",
                 "SeriesWhere::activity",
                 "SeriesWhere::ids_from_where",
+                "SeriesWhere::ids",
                 "SeriesWhere::with_labels",
                 "SeriesWhere::label_keys",
                 "SeriesWhere::label_values",
@@ -1206,7 +1252,8 @@ mod tests {
 
     /// U2: statement 1 on the index route, positive matchers only (S1),
     /// and with a negative one (S2) — the design's §4 texts after the
-    /// projection line.
+    /// projection line; and both through [`SeriesWhere::ids`], whose set
+    /// is one scalar (issue #913).
     #[test]
     fn u2_statement_one_reads_ids_from_the_index() {
         let s1 = read(
@@ -1257,6 +1304,48 @@ mod tests {
                  \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'zone' AND value = 'z07'\n\
                  \x20   )\n\
                  \x20   WHERE fingerprint NOT IN (SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'env' AND value = 'dev')\n\
+                 \x20 )"
+            )
+        );
+        // Issue #913: the same two reads as statement 1 whole, the set
+        // lines inside one scalar.
+        assert_eq!(
+            s1.ids(indexed()),
+            format!(
+                "SELECT fingerprint\n\
+                 FROM metric_series\n\
+                 WHERE org_id = ''\n\
+                 \x20 {OCT6}\n\
+                 \x20 AND 0 * match('', '(?-s)^(?:5..)$') = 0\n\
+                 \x20 AND {MASK}\n\
+                 \x20 AND fingerprint IN (\n\
+                 \x20   SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n\
+                 \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value = 'api'\n\
+                 \x20     INTERSECT\n\
+                 \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = '' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))\n\
+                 \x20   ))) AS fingerprint\n\
+                 \x20 )"
+            )
+        );
+        assert_eq!(
+            s2.ids(indexed()),
+            format!(
+                "SELECT fingerprint\n\
+                 FROM metric_series\n\
+                 WHERE org_id = ''\n\
+                 \x20 {OCT6}\n\
+                 \x20 AND 0 * match('', '(?-s)^(?:api.*)$') = 0\n\
+                 \x20 AND {MASK}\n\
+                 \x20 AND fingerprint IN (\n\
+                 \x20   SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n\
+                 \x20     SELECT fingerprint\n\
+                 \x20     FROM (\n\
+                 \x20       SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value IN (SELECT value FROM metric_label_values WHERE org_id = '' AND key = 'job' AND match(value, '(?-s)^(?:api.*)$'))\n\
+                 \x20       INTERSECT\n\
+                 \x20       SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'zone' AND value = 'z07'\n\
+                 \x20     )\n\
+                 \x20     WHERE fingerprint NOT IN (SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'env' AND value = 'dev')\n\
+                 \x20   ))) AS fingerprint\n\
                  \x20 )"
             )
         );

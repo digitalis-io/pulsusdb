@@ -720,6 +720,7 @@ static D5_8: Shared = Shared::new(
         "a_week_reads_two_hour_rows",
         "a_raw_only_query_keeps_its_grid",
         "a_pushed_aggregate_beside_a_routed_selector",
+        "a_cold_cache_routed_read_answers_as_the_warm_one",
     ],
 );
 static D60_8: Shared = Shared::new(
@@ -2359,6 +2360,65 @@ async fn a_pushed_aggregate_beside_a_routed_selector() {
         "the engine without levels routes nothing"
     );
     assert_eq!(a.cells(), b.cells(), "bit-equal to no levels");
+    built.finish().await;
+}
+
+/// **R1 (issue #913).** A routed week over a cold label cache — statement 1
+/// nested in the level and raw statements — answers as the warm cache's
+/// route, and every cold statement that reads the activity table holds its
+/// lookup in one scalar set.
+#[tokio::test]
+async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
+    skip_unless_live!();
+    let (built, day0) = D5_8
+        .lease("a_cold_cache_routed_read_answers_as_the_warm_one")
+        .await;
+    let db = built.db();
+    let end = day0 + 8 * DAY;
+    let p = range(end - 7 * DAY + 1, end, 5 * MIN);
+    let warm = built.pushed_engine(None).await;
+    let comment = format!("{db}_r1_{}", now_ms());
+    let cold = MetricsEngine::new(
+        built.client().await,
+        Arc::new(LabelCache::new(built.client().await, cache_config(db))),
+        engine_config(db, true),
+    )
+    .with_rollup_levels(Arc::clone(&built.slot))
+    .with_query_log_comment(comment.as_str());
+    for query in [
+        r#"sum(rate(c_normal{s=~"1.*"}[1h]))"#,
+        r#"rate(c_normal{s=~"1.*"}[1h])"#,
+    ] {
+        let a = ask(&warm, &no_tenant(), query, &p).await;
+        let b = ask(&cold, &no_tenant(), query, &p).await;
+        let (a, b) = (a.points(), b.points());
+        assert!(!a.is_empty(), "{query}: an empty answer proves nothing");
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "{query}: the cells"
+        );
+        for (k, x) in &a {
+            let y = b[k];
+            assert!(
+                x == &y || (x - y).abs() <= 1e-12 * x.abs(),
+                "{query} {k:?}: warm {x}, cold {y}"
+            );
+        }
+    }
+    let sent = statements(&built.admin, &comment).await;
+    let reads: Vec<&String> = sent
+        .iter()
+        .map(|(q, _)| q)
+        .filter(|q| q.contains("FROM metric_series"))
+        .collect();
+    assert!(!reads.is_empty(), "the cold route read by SQL: {sent:#?}");
+    for q in reads {
+        assert!(
+            q.contains("groupUniqArray(fingerprint) FROM ("),
+            "the lookup is one scalar set:\n{q}"
+        );
+    }
     built.finish().await;
 }
 
