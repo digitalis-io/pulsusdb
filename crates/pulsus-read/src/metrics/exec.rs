@@ -4149,6 +4149,12 @@ impl MetricsEngine {
 /// transforms coalesce blocks beyond the input setting, and at the
 /// smallest setting the grouped statement was measured returning two-row
 /// blocks where a simple probe gives one-row blocks.
+///
+/// **Issue #913 pins `empty_result_for_aggregation_by_empty_set` at its
+/// default, 0.** Statement 1's lookup is a scalar `groupUniqArray`; a
+/// lookup matching nothing must stay one row holding `[]`, so every read
+/// of it reads nothing. At 1 the aggregate answers no row and the
+/// statement fails (`INCORRECT_RESULT_OF_SCALAR_SUBQUERY`).
 fn metrics_read_settings(
     read_max_memory_bytes: u64,
     skip_unavailable_shards: bool,
@@ -4160,7 +4166,8 @@ fn metrics_read_settings(
             .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
             .set("max_memory_usage", read_max_memory_bytes)
             .set("max_bytes_before_external_group_by", 0u64)
-            .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE),
+            .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
+            .set("empty_result_for_aggregation_by_empty_set", 0u64),
         max_replica_delay_secs,
     )
 }

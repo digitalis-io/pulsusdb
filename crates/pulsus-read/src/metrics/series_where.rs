@@ -339,10 +339,23 @@ impl SeriesWhere {
     }
 
     /// Issue #913: statement 1 whole, its lookup computed once per
-    /// statement.
+    /// statement. The lookup — the set lines of the activity read — is the
+    /// argument of one scalar subquery, so a statement that nests this
+    /// text several times matches labels once, on the server that received
+    /// it; the activity read around it runs wherever the statement reads.
     pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {
-        let _ = t;
-        String::new()
+        let (mut lines, set) = self.activity_parts(t, "");
+        lines.insert(0, "SELECT fingerprint".to_string());
+        if let Some(set) = set {
+            lines.push("  AND fingerprint IN (".to_string());
+            lines.push(
+                "    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (".to_string(),
+            );
+            lines.extend(set.into_iter().map(|line| format!("  {line}")));
+            lines.push("    ))) AS fingerprint".to_string());
+            lines.push("  )".to_string());
+        }
+        lines.join("\n")
     }
 
     /// Statement 2 whole: each series the lookup predicates select whose
@@ -431,14 +444,32 @@ impl SeriesWhere {
     /// takes the index route and `t` names both index tables, from the
     /// lookup's predicates otherwise, when there are any.
     fn activity_read(&self, t: SeriesTables<'_>, indent: &str) -> String {
+        let (mut lines, set) = self.activity_parts(t, indent);
+        if let Some(set) = set {
+            lines.push(format!("{indent}  AND fingerprint IN ("));
+            lines.extend(set);
+            lines.push(format!("{indent}  )"));
+        }
+        lines.join("\n")
+    }
+
+    /// The activity read in two parts, every line indented by `indent`:
+    /// the window's lines, and the set lines — the lines inside its
+    /// `AND fingerprint IN (…)`, one per line of text — or `None` when no
+    /// scope and no matcher selects IDs.
+    fn activity_parts(
+        &self,
+        t: SeriesTables<'_>,
+        indent: &str,
+    ) -> (Vec<String>, Option<Vec<String>>) {
         let mut lines = vec![format!("{indent}FROM {}", t.series)];
         let mut keyword = "WHERE";
         for cond in &self.activity {
             lines.push(format!("{indent}{keyword} {cond}"));
             keyword = "  AND";
         }
+        let mut set = Vec::new();
         if let Some((roles, index_table, values_table)) = self.index_route(t) {
-            lines.push(format!("{indent}  AND fingerprint IN ("));
             let row = |m: &LabelMatcher, e: bool| {
                 format!(
                     "SELECT fingerprint FROM {index_table} WHERE {} AND {}",
@@ -457,36 +488,40 @@ impl SeriesWhere {
                 .map(|(m, e)| row(m, *e))
                 .collect();
             if negative.is_empty() {
-                lines.push(format!(
+                set.push(format!(
                     "{indent}    {}",
                     positive.join(&format!("\n{indent}    INTERSECT\n{indent}    "))
                 ));
             } else {
-                lines.push(format!("{indent}    SELECT fingerprint"));
-                lines.push(format!("{indent}    FROM ("));
-                lines.push(format!(
+                set.push(format!("{indent}    SELECT fingerprint"));
+                set.push(format!("{indent}    FROM ("));
+                set.push(format!(
                     "{indent}      {}",
                     positive.join(&format!("\n{indent}      INTERSECT\n{indent}      "))
                 ));
-                lines.push(format!("{indent}    )"));
+                set.push(format!("{indent}    )"));
                 let mut keyword = "WHERE";
-                for set in negative {
-                    lines.push(format!("{indent}    {keyword} fingerprint NOT IN ({set})"));
+                for neg in negative {
+                    set.push(format!("{indent}    {keyword} fingerprint NOT IN ({neg})"));
                     keyword = "  AND";
                 }
             }
-            lines.push(format!("{indent}  )"));
         } else if !self.lookup.is_empty() {
-            lines.push(format!("{indent}  AND fingerprint IN ("));
-            lines.push(format!("{indent}    SELECT fingerprint"));
-            lines.push(format!("{indent}    FROM {}", t.labels));
-            lines.push(format!("{indent}    WHERE {}", self.tenant));
+            set.push(format!("{indent}    SELECT fingerprint"));
+            set.push(format!("{indent}    FROM {}", t.labels));
+            set.push(format!("{indent}    WHERE {}", self.tenant));
             for pred in &self.lookup {
-                lines.push(format!("{indent}      AND {pred}"));
+                set.push(format!("{indent}      AND {pred}"));
             }
-            lines.push(format!("{indent}  )"));
+        } else {
+            return (lines, None);
         }
-        lines.join("\n")
+        let set = set
+            .iter()
+            .flat_map(|text| text.split('\n'))
+            .map(str::to_string)
+            .collect();
+        (lines, Some(set))
     }
 }
 

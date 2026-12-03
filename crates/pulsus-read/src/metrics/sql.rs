@@ -147,7 +147,9 @@ pub fn label_index_feed_query(tenant: &Tenant, landing_table: &str, from_ms: i64
 /// `window`. Inlined verbatim by issue #31's fallback as `fingerprint IN (
 /// <this> )` against the sample tables, and bounded by the `info()`
 /// cardinality probe. No `ORDER BY`: the caller needs a *set*, and `IN
-/// (...)` ignores the repeats unmerged activity rows give.
+/// (...)` ignores the repeats unmerged activity rows give. Issue #913: its
+/// lookup is one scalar set, so a statement that nests it several times
+/// matches labels once.
 pub fn historical_series_subquery(
     tenant: &Tenant,
     series_table: &str,
@@ -156,11 +158,8 @@ pub fn historical_series_subquery(
     window: DataWindow,
     matchers: &[LabelMatcher],
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
-            .ids_from_where(lookup_tables(series_table, labels_table))
-    )
+    series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
+        .ids(lookup_tables(series_table, labels_table))
 }
 
 /// Issue #82 (retroactive re-review, Finding 1): bounds an `info()`
@@ -337,10 +336,7 @@ pub(super) fn nameless_ids_query(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        discovery_read(tenant, &nameless_filter(matchers), window).ids_from_where(t)
-    )
+    discovery_read(tenant, &nameless_filter(matchers), window).ids(t)
 }
 
 /// Issue #579 part 3: the IDs of the series a selector with no concrete
@@ -354,11 +350,8 @@ pub fn name_matcher_ids_query(
     matchers: &[LabelMatcher],
     window: DataWindow,
 ) -> String {
-    format!(
-        "SELECT fingerprint\n{}",
-        series_read(tenant, window, &[], name_matchers, matchers)
-            .ids_from_where(lookup_tables(series_table, labels_table))
-    )
+    series_read(tenant, window, &[], name_matchers, matchers)
+        .ids(lookup_tables(series_table, labels_table))
 }
 
 /// The filter of a selector with no metric name and no `__name__` matcher.
@@ -2120,9 +2113,11 @@ WHERE org_id = 'tenant-q'
   AND 0 * match('', '(?-s)^(?:5..)$') = 0
   AND bitAnd(hours, multiIf(day = '2026-10-07' AND day = '2026-10-07', 2097152, day = '2026-10-07', 14680064, day = '2026-10-07', 4194303, 16777215)) != 0
   AND fingerprint IN (
-    SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'job' AND value = 'api'
-    INTERSECT
-    SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = 'tenant-q' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'job' AND value = 'api'
+      INTERSECT
+      SELECT fingerprint FROM metric_label_index WHERE org_id = 'tenant-q' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = 'tenant-q' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))
+    ))) AS fingerprint
   )",
             "statement 1"
         );
