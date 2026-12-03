@@ -1238,35 +1238,6 @@ impl LabelCache {
         })
     }
 
-    /// Issue #917: [`Self::resolve_labelled`], and every series of
-    /// `metric_name` the same snapshot lists, matched or not. A series
-    /// outside that list is one the snapshot cannot say anything about.
-    pub fn resolve_labelled_listed(
-        &self,
-        tenant: &Tenant,
-        metric_name: &str,
-        matchers: &[LabelMatcher],
-        window: DataWindow,
-    ) -> (LabelledResolution, Vec<Fingerprint>) {
-        let slot = self.tenant_cache(tenant);
-        let snapshot = slot.read_index();
-        let resolved = resolve_labelled_over(
-            &snapshot,
-            &slot.regex_cache,
-            &self.metrics,
-            &self.config,
-            tenant,
-            metric_name,
-            matchers,
-            window,
-        );
-        let listed = match resolved {
-            LabelledResolution::Series(_) => snapshot.metric_fingerprints(metric_name),
-            LabelledResolution::SqlFallback { .. } => Vec::new(),
-        };
-        (resolved, listed)
-    }
-
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__` selector
     /// over the name-keyed snapshot — see [`resolve_multi_metric_over`]
     /// and [`MultiMetricResolution`] for the contract (no SQL fallback;
@@ -1385,9 +1356,7 @@ impl LabelSnapshot<'_> {
     /// Calls `f` with every series of `metric_name` this snapshot lists,
     /// matched or not.
     pub fn for_each_listed(&self, metric_name: &str, f: &mut dyn FnMut(Fingerprint)) {
-        for fp in self.index.metric_fingerprints(metric_name) {
-            f(fp);
-        }
+        self.index.for_each_metric_fingerprint(metric_name, f);
     }
 }
 

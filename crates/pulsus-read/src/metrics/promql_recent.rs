@@ -181,9 +181,9 @@ struct Selected {
     labels: HashMap<Fingerprint, LabelSet>,
     lo: i64,
     hi: i64,
-    /// The metric's name prefix and every series of it the snapshot that
-    /// resolved `ids` lists; `None` when the selector reads no series.
-    coverage: Option<(u32, Vec<Fingerprint>)>,
+    /// The metric's name prefix, for the coverage check; `None` when the
+    /// selector reads no series.
+    coverage: Option<u32>,
 }
 
 fn now_ms() -> i64 {
@@ -361,215 +361,218 @@ impl MetricsEngine {
         {
             return decline(Outcome::Rollup);
         }
-        // 4 (Q1): every selector names one metric and the label cache lists
-        // its series. The snapshot that resolves a selector also lists every
-        // series of its metric, for the coverage check under the store's
-        // lock.
-        let mut selected = Vec::with_capacity(plan.selectors.len());
-        for sel in &plan.selectors {
-            let Some(name) = sel.metric_name.as_deref() else {
-                return decline(Outcome::Resolution);
-            };
-            let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
-            let (pairs, coverage) =
-                match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                    Ok(true) => match self.resolver.resolve_labelled_listed(
-                        tenant,
-                        name,
-                        &sel.matchers,
-                        DataWindow {
-                            start_ms: lo,
-                            end_ms: hi,
-                        },
-                    ) {
-                        (LabelledResolution::Series(pairs), listed) => (
-                            pairs,
-                            Some((pulsus_model::series_name_prefix(name), listed)),
-                        ),
-                        (LabelledResolution::SqlFallback { .. }, _) => {
-                            return decline(Outcome::Resolution);
-                        }
-                    },
-                    // The selector reads no series.
-                    Ok(false) => (Vec::new(), None),
-                    Err(_) => return decline(Outcome::Resolution),
-                };
-            let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
-            ids.sort_unstable();
-            selected.push(Selected {
-                id: sel.id,
-                name: name.to_string(),
-                ids,
-                labels: pairs.into_iter().collect(),
-                lo,
-                hi,
-                coverage,
-            });
-        }
-        if let Some(hook) = &self.recent_resolution_hook {
-            hook();
-        }
-        // 5 (Q6): a slot, without waiting.
-        let Ok(slot) = Arc::clone(route.slots()).try_acquire_owned() else {
-            return decline(Outcome::Busy);
-        };
-        // 6 (Q3) and 7: every selector's samples in one gather, the bound
-        // read under the same lock.
+        // 4 to 7 read one label-cache snapshot, held until the gather ends:
+        // the selectors resolve from it, and the store's coverage check walks
+        // its lists in place, under the store's lock. Lock order: the label
+        // index, then the store; a pass takes only the first, a commit only
+        // the second.
         let limit = route.max_request_bytes();
-        let listings: Vec<
-            Option<(
-                u32,
-                Box<dyn Fn(&mut dyn FnMut(Fingerprint)) + Send + Sync + '_>,
-            )>,
-        > = selected
-            .iter()
-            .map(|s| {
-                s.coverage.as_ref().map(|(p, listed)| {
-                    let each: Box<dyn Fn(&mut dyn FnMut(Fingerprint)) + Send + Sync + '_> =
-                        Box::new(move |f: &mut dyn FnMut(Fingerprint)| {
-                            listed.iter().for_each(|&fp| f(fp))
-                        });
-                    (*p, each)
-                })
-            })
-            .collect();
-        let reads: Vec<Read<'_>> = selected
-            .iter()
-            .zip(&listings)
-            .map(|(s, l)| Read {
-                ids: &s.ids,
-                lo: s.lo,
-                hi: s.hi,
-                coverage: l.as_ref().map(|(name_prefix, listed)| Coverage {
-                    name_prefix: *name_prefix,
-                    listed: listed.as_ref(),
-                }),
-            })
-            .collect();
-        // The labels and names the merged series will carry, counted as
-        // after the merge; known before anything is copied.
-        let label_bytes: u64 = selected
-            .iter()
-            .map(|sel| {
-                sel.labels
-                    .values()
-                    .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
-                    .sum::<u64>()
-            })
-            .sum();
-        // Slots the merged vectors will take: `group_merged_rows` grows its
-        // vector by doubling from four, and holds at most one series per
-        // resolved id.
-        let slot_bytes: u64 = selected
-            .iter()
-            .map(|sel| match sel.labels.len() {
-                0 => 0,
-                n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
-            })
-            .sum();
-        let mut uncovered = false;
         let mut observed = RequestBytes { route, bytes: None };
-        let mut predicted: Option<u64> = None;
-        let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
-            std::cell::RefCell::new(selected.iter().map(|_| (Vec::new(), Vec::new())).collect());
-        let gathered_bytes = std::cell::Cell::new(0u64);
-        let mut last: Option<(usize, Fingerprint)> = None;
-        let gathered = route.store.gather(
-            tenant.as_str(),
-            now_ms(),
-            &reads,
-            // 7: the bytes predicted from the counts; over the limit, nothing
-            // is copied. Otherwise each read's vectors are sized once.
-            |c: &GatherCounts| {
-                // Every series the store holds of a selector's metric is
-                // one its snapshot lists: matched, or shown not to match.
-                // Any other would be missing from a memory answer.
-                if c.held != c.held_listed {
-                    uncovered = true;
-                    return false;
-                }
-                let nf: usize = c.floats.iter().sum();
-                let nh: usize = c.hists.iter().sum();
-                let gather_pred = (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>())
-                    as u64
-                    + c.hist_heap_bytes;
-                let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
-                    + c.hist_heap_bytes
-                    + label_bytes
-                    + slot_bytes;
-                let p = gather_pred.max(merged_pred);
-                predicted = Some(p);
-                if p > limit {
-                    return false;
-                }
-                let mut rows = rows.borrow_mut();
-                for (i, (floats, hists)) in rows.iter_mut().enumerate() {
-                    floats.reserve_exact(c.floats[i]);
-                    hists.reserve_exact(c.hists[i]);
-                }
-                gathered_bytes.set(
-                    rows.iter()
-                        .map(|(f, h)| {
-                            (f.capacity() * size_of::<SampleRow>()
-                                + h.capacity() * size_of::<HistSampleRow>())
-                                as u64
-                        })
-                        .sum(),
-                );
-                true
-            },
-            |i, fp, t, v| {
-                // After each id: past the limit, stop.
-                if last != Some((i, fp)) {
-                    if gathered_bytes.get() > limit {
-                        return ControlFlow::Break(());
-                    }
-                    last = Some((i, fp));
-                }
-                let mut rows = rows.borrow_mut();
-                let (floats, hists) = &mut rows[i];
-                match v {
-                    Value::Float(bits) => {
-                        let cap = floats.capacity();
-                        floats.push(SampleRow {
-                            fingerprint: fp,
-                            unix_milli: t,
-                            value: f64::from_bits(bits),
-                        });
-                        gathered_bytes.set(
-                            gathered_bytes.get()
-                                + ((floats.capacity() - cap) * size_of::<SampleRow>()) as u64,
-                        );
-                    }
-                    Value::Hist(c) => {
-                        let cap = hists.capacity();
-                        let row = hist_row(fp, t, c);
-                        gathered_bytes.set(gathered_bytes.get() + hist_row_heap(&row));
-                        hists.push(row);
-                        gathered_bytes.set(
-                            gathered_bytes.get()
-                                + ((hists.capacity() - cap) * size_of::<HistSampleRow>()) as u64,
-                        );
-                    }
-                }
-                ControlFlow::Continue(())
-            },
-        );
-        if let Some(p) = predicted {
-            observed.saw(p.max(gathered_bytes.get()));
-        }
-        let rows = rows.into_inner();
-        drop(reads);
-        match gathered {
-            Gathered::Incomplete => return decline(Outcome::Incomplete),
-            Gathered::Declined if uncovered => return decline(Outcome::Resolution),
-            Gathered::Declined => return decline(Outcome::OverLimitGather),
-            Gathered::Stopped => return decline(Outcome::OverLimitGather),
-            Gathered::Done if gathered_bytes.get() > limit => {
-                return decline(Outcome::OverLimitGather);
+        let section = self.resolver.with_snapshot(tenant, |snap| {
+            // 4 (Q1): every selector names one metric and the label cache lists
+            // its series. The snapshot that resolves a selector also lists every
+            // series of its metric, for the coverage check under the store's
+            // lock.
+            let mut selected = Vec::with_capacity(plan.selectors.len());
+            for sel in &plan.selectors {
+                let Some(name) = sel.metric_name.as_deref() else {
+                    return Err(Outcome::Resolution);
+                };
+                let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
+                let (pairs, coverage) =
+                    match super::labels::concrete_name_matches(&sel.name_matchers, name) {
+                        Ok(true) => match snap.resolve_labelled(
+                            name,
+                            &sel.matchers,
+                            DataWindow {
+                                start_ms: lo,
+                                end_ms: hi,
+                            },
+                        ) {
+                            LabelledResolution::Series(pairs) => {
+                                (pairs, Some(pulsus_model::series_name_prefix(name)))
+                            }
+                            LabelledResolution::SqlFallback { .. } => {
+                                return Err(Outcome::Resolution);
+                            }
+                        },
+                        // The selector reads no series.
+                        Ok(false) => (Vec::new(), None),
+                        Err(_) => return Err(Outcome::Resolution),
+                    };
+                let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
+                ids.sort_unstable();
+                selected.push(Selected {
+                    id: sel.id,
+                    name: name.to_string(),
+                    ids,
+                    labels: pairs.into_iter().collect(),
+                    lo,
+                    hi,
+                    coverage,
+                });
             }
-            Gathered::Done => {}
-        }
+            if let Some(hook) = &self.recent_resolution_hook {
+                hook();
+            }
+            // 5 (Q6): a slot, without waiting.
+            let Ok(slot) = Arc::clone(route.slots()).try_acquire_owned() else {
+                return Err(Outcome::Busy);
+            };
+            // 6 (Q3) and 7: every selector's samples in one gather, the bound
+            // read under the same lock.
+            // Each selector's walk over its metric's listed series, read from
+            // the snapshot that resolved it, in place.
+            let walks: Vec<_> = selected
+                .iter()
+                .map(|s| move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed(&s.name, f))
+                .collect();
+            let reads: Vec<Read<'_>> = selected
+                .iter()
+                .zip(&walks)
+                .map(|(s, walk)| Read {
+                    ids: &s.ids,
+                    lo: s.lo,
+                    hi: s.hi,
+                    coverage: s.coverage.map(|name_prefix| Coverage {
+                        name_prefix,
+                        listed: walk,
+                    }),
+                })
+                .collect();
+            // The labels and names the merged series will carry, counted as
+            // after the merge; known before anything is copied.
+            let label_bytes: u64 = selected
+                .iter()
+                .map(|sel| {
+                    sel.labels
+                        .values()
+                        .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            // Slots the merged vectors will take: `group_merged_rows` grows its
+            // vector by doubling from four, and holds at most one series per
+            // resolved id.
+            let slot_bytes: u64 = selected
+                .iter()
+                .map(|sel| match sel.labels.len() {
+                    0 => 0,
+                    n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
+                })
+                .sum();
+            let mut uncovered = false;
+            let mut predicted: Option<u64> = None;
+            let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
+                std::cell::RefCell::new(
+                    selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
+                );
+            let gathered_bytes = std::cell::Cell::new(0u64);
+            let mut last: Option<(usize, Fingerprint)> = None;
+            let gathered = route.store.gather(
+                tenant.as_str(),
+                now_ms(),
+                &reads,
+                // 7: the bytes predicted from the counts; over the limit, nothing
+                // is copied. Otherwise each read's vectors are sized once.
+                |c: &GatherCounts| {
+                    // Every series the store holds of a selector's metric is
+                    // one its snapshot lists: matched, or shown not to match.
+                    // Any other would be missing from a memory answer.
+                    if c.held != c.held_listed {
+                        uncovered = true;
+                        return false;
+                    }
+                    let nf: usize = c.floats.iter().sum();
+                    let nh: usize = c.hists.iter().sum();
+                    let gather_pred =
+                        (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>()) as u64
+                            + c.hist_heap_bytes;
+                    let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
+                        + c.hist_heap_bytes
+                        + label_bytes
+                        + slot_bytes;
+                    let p = gather_pred.max(merged_pred);
+                    predicted = Some(p);
+                    if p > limit {
+                        return false;
+                    }
+                    let mut rows = rows.borrow_mut();
+                    for (i, (floats, hists)) in rows.iter_mut().enumerate() {
+                        floats.reserve_exact(c.floats[i]);
+                        hists.reserve_exact(c.hists[i]);
+                    }
+                    gathered_bytes.set(
+                        rows.iter()
+                            .map(|(f, h)| {
+                                (f.capacity() * size_of::<SampleRow>()
+                                    + h.capacity() * size_of::<HistSampleRow>())
+                                    as u64
+                            })
+                            .sum(),
+                    );
+                    true
+                },
+                |i, fp, t, v| {
+                    // After each id: past the limit, stop.
+                    if last != Some((i, fp)) {
+                        if gathered_bytes.get() > limit {
+                            return ControlFlow::Break(());
+                        }
+                        last = Some((i, fp));
+                    }
+                    let mut rows = rows.borrow_mut();
+                    let (floats, hists) = &mut rows[i];
+                    match v {
+                        Value::Float(bits) => {
+                            let cap = floats.capacity();
+                            floats.push(SampleRow {
+                                fingerprint: fp,
+                                unix_milli: t,
+                                value: f64::from_bits(bits),
+                            });
+                            gathered_bytes.set(
+                                gathered_bytes.get()
+                                    + ((floats.capacity() - cap) * size_of::<SampleRow>()) as u64,
+                            );
+                        }
+                        Value::Hist(c) => {
+                            let cap = hists.capacity();
+                            let row = hist_row(fp, t, c);
+                            gathered_bytes.set(gathered_bytes.get() + hist_row_heap(&row));
+                            hists.push(row);
+                            gathered_bytes.set(
+                                gathered_bytes.get()
+                                    + ((hists.capacity() - cap) * size_of::<HistSampleRow>())
+                                        as u64,
+                            );
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            );
+            if let Some(p) = predicted {
+                observed.saw(p.max(gathered_bytes.get()));
+            }
+            let rows = rows.into_inner();
+            drop(reads);
+            drop(walks);
+            match gathered {
+                Gathered::Incomplete => return Err(Outcome::Incomplete),
+                Gathered::Declined if uncovered => return Err(Outcome::Resolution),
+                Gathered::Declined => return Err(Outcome::OverLimitGather),
+                Gathered::Stopped => return Err(Outcome::OverLimitGather),
+                Gathered::Done if gathered_bytes.get() > limit => {
+                    return Err(Outcome::OverLimitGather);
+                }
+                Gathered::Done => {}
+            }
+            Ok((selected, rows, slot))
+        });
+        let (selected, rows, slot) = match section {
+            Ok(section) => section,
+            Err(outcome) => return decline(outcome),
+        };
         // 8: merged per selector by the read path's own rule; the gather
         // buffers are consumed.
         let mut data = SeriesData::new();

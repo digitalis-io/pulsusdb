@@ -448,14 +448,23 @@ impl LabelIndex {
             .map(|(&sym, ids)| (self.symbols.get(sym), ids.as_slice()))
     }
 
-    /// Every series of `metric_name` the index lists, matched or not.
-    pub(crate) fn metric_fingerprints(&self, metric_name: &str) -> Vec<Fingerprint> {
-        self.symbols
+    /// Calls `f` with every series of `metric_name` the index lists,
+    /// matched or not; allocates nothing.
+    pub(crate) fn for_each_metric_fingerprint(
+        &self,
+        metric_name: &str,
+        f: &mut dyn FnMut(Fingerprint),
+    ) {
+        let Some(ids) = self
+            .symbols
             .lookup(metric_name)
             .and_then(|sym| self.by_metric.get(&sym))
-            .map_or_else(Vec::new, |ids| {
-                ids.iter().map(|&id| self.fingerprint(id)).collect()
-            })
+        else {
+            return;
+        };
+        for &id in ids {
+            f(self.fingerprint(id));
+        }
     }
 
     /// The series of `metric_name` that every matcher selects, in ID order.

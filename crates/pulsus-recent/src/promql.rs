@@ -83,9 +83,11 @@ pub struct Read<'a> {
 #[derive(Clone, Copy)]
 pub struct Coverage<'a> {
     pub name_prefix: u32,
-    /// Calls its argument with each listed series.
-    pub listed: &'a (dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync),
+    pub listed: &'a Walk<'a>,
 }
+
+/// A walk over listed series: calls its argument with each.
+pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
 impl std::fmt::Debug for Coverage<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
