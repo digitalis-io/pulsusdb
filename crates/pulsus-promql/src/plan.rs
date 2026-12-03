@@ -1568,6 +1568,15 @@ pub fn reads_eval_time(root: &PlanExpr) -> bool {
     found
 }
 
+/// Issue #917: whether the expression holds a subquery or an `info()`
+/// call anywhere in its tree. Such a query is not answered from the recent
+/// store: a subquery reads its own grid, and `info()` reads a family the
+/// store does not resolve.
+pub fn has_subquery_or_info(root: &PlanExpr) -> bool {
+    let _ = root;
+    false
+}
+
 /// Issue #32 code-review round-1 fix: a `match[]` discovery selector
 /// (`/series`, `/labels`, `/label/{name}/values`) is looser than a
 /// [`SelectorSpec`] — Prometheus's own `match[]` contract permits a
@@ -5657,6 +5666,20 @@ mod tests {
             err.to_string().contains("expected type string"),
             "got {err}"
         );
+    }
+
+    /// **S15u (issue #917): `has_subquery_or_info` finds a subquery or an
+    /// `info()` call anywhere in the tree.**
+    #[test]
+    fn has_subquery_or_info_finds_either_anywhere() {
+        let found = |q: &str| {
+            has_subquery_or_info(&plan(&parse(q).unwrap(), params_experimental()).unwrap().root)
+        };
+        assert!(!found("rate(m[5m])"));
+        assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
+        assert!(found("sum_over_time(vector(1)[1h:1s])"));
+        assert!(found("info(m)"));
+        assert!(found("sum(m) + on() group_left info(m)"));
     }
 
     /// **U14 (issue #18): `reads_eval_time` finds the step time.** `time()`,

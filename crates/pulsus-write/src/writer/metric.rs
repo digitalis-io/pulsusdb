@@ -230,6 +230,25 @@ impl MetricWriter {
         Self::with_landing_inserter_and_tables(inserter, cfg, bucket_ms, tables)
     }
 
+    /// Issue #917: [`Self::new_with_tables`], and every float and
+    /// native-histogram sample a landing insert commits is held in `store`.
+    pub fn new_with_recent(
+        client: Arc<ChClient>,
+        cfg: &WriterConfig,
+        bucket_ms: i64,
+        tables: MetricWriterTables,
+        store: Arc<pulsus_recent::promql::PromqlStore>,
+    ) -> Self {
+        let inserter: Arc<ChBlockInserter> = Arc::new(ChBlockInserter::new(client));
+        Self::with_landing_inserter_runtime_and_recent(
+            inserter,
+            WriterRuntime::from_config(cfg),
+            bucket_ms,
+            tables,
+            Some(store),
+        )
+    }
+
     /// Test/mock constructor: any [`BlockInserter`] — e.g. a scriptable mock
     /// that can fail or hang on demand — against the default table name.
     pub fn with_landing_inserter(
@@ -274,6 +293,22 @@ impl MetricWriter {
         bucket_ms: i64,
         tables: MetricWriterTables,
     ) -> Self {
+        Self::with_landing_inserter_runtime_and_recent(landing, runtime, bucket_ms, tables, None)
+    }
+
+    /// [`Self::with_landing_inserter_and_runtime`], and (issue #917) with
+    /// `recent` the commit hook holds every committed float and
+    /// native-histogram sample there, and an insert whose outcome is unknown
+    /// raises its tenants' bounds.
+    #[doc(hidden)]
+    pub fn with_landing_inserter_runtime_and_recent(
+        landing: Arc<dyn BlockInserter<MetricLandingRow>>,
+        runtime: WriterRuntime,
+        bucket_ms: i64,
+        tables: MetricWriterTables,
+        recent: Option<Arc<pulsus_recent::promql::PromqlStore>>,
+    ) -> Self {
+        let _ = recent;
         // Config-validated by `pulsus_config::validate` — a non-positive
         // bucket would make `floor_to_activity_bucket`'s own
         // `debug_assert!` fire, or divide by zero in a release build.
@@ -1191,6 +1226,63 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// A landing inserter whose every insert ends with an unknown outcome.
+    struct UncertainInserter;
+
+    impl BlockInserter<MetricLandingRow> for UncertainInserter {
+        fn insert<'a>(
+            &'a self,
+            _table: &'a str,
+            _rows: &'a [MetricLandingRow],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ChError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(ChError::InsertUncertain("in flight".to_string())) })
+        }
+    }
+
+    /// **S9a (issue #917): an insert with an unknown outcome raises its
+    /// tenant's bound in the recent store past its newest sample, holds
+    /// nothing, and leaves every other tenant's bound alone.** The store
+    /// started at -100 s, so its own floor is -40 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_uncertain_insert_raises_its_tenants_bound_in_the_recent_store() {
+        use pulsus_recent::promql::{PromqlStore, StoreConfig};
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 30,
+            started_ms: -100_000,
+        }));
+        let root = std::env::temp_dir().join(format!("pulsus-recent-s9a-{}", std::process::id()));
+        let mut runtime = WriterRuntime::from_config(&pulsus_config::WriterConfig::default());
+        runtime.spool_dir = root.clone();
+        runtime.metrics_landing_retries = 0;
+        let writer = MetricWriter::with_landing_inserter_runtime_and_recent(
+            Arc::new(UncertainInserter),
+            runtime,
+            BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Some(Arc::clone(&store)),
+        );
+        let header = axum::http::HeaderValue::from_static("t");
+        let tenant = Tenant::from_header(Some(&header), false).expect("tenant t");
+        let batch = ParsedMetrics {
+            samples: vec![sample(7, 1_000), sample(7, 2_000)],
+            series: vec![series_ref(7)],
+            ..Default::default()
+        };
+        let wait = writer
+            .admit_flush(&tenant, batch, PushHeaders::default())
+            .expect("the push is admitted");
+        let settled = tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the insert settles");
+        assert!(settled.is_err(), "the insert's outcome is unknown");
+        assert_eq!(store.complete_since("t", 10_000), 2_001);
+        assert_eq!(store.complete_since("u", 10_000), -40_000);
+        assert_eq!(store.series(), 0, "nothing is held");
+        writer.shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Waits for `done` in real time, naming what never happened. The worker

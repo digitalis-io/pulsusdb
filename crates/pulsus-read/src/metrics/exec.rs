@@ -549,11 +549,31 @@ pub struct MetricsEngine {
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
     after_resolution: Option<AfterResolution>,
+    /// Issue #917: the memory route for instant queries; `None` sends every
+    /// query to ClickHouse.
+    recent: Option<std::sync::Arc<super::promql_recent::RecentRoute>>,
+    /// TEST SEAM (issue #917): called around the memory route's evaluation.
+    /// `None` in production.
+    recent_eval_hook: Option<RecentEvalHook>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
     injected_failure: Option<pulsus_clickhouse::ServerFailure>,
 }
+
+/// TEST SEAM (issue #917): where the memory route's evaluation is when
+/// [`MetricsEngine::with_recent_eval_hook`]'s hook is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalPhase {
+    /// On the blocking pool, holding the slot, before evaluating.
+    Before,
+    /// After evaluating; `cancelled` when the evaluation stopped because
+    /// the request was dropped.
+    After { cancelled: bool },
+}
+
+/// TEST SEAM (issue #917): see [`MetricsEngine::with_recent_eval_hook`].
+pub type RecentEvalHook = std::sync::Arc<dyn Fn(EvalPhase) + Send + Sync>;
 
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
 pub type AfterResolution = std::sync::Arc<
@@ -618,9 +638,26 @@ impl MetricsEngine {
             statement_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
             request: None,
             after_resolution: None,
+            recent: None,
+            recent_eval_hook: None,
             #[cfg(test)]
             injected_failure: None,
         }
+    }
+
+    /// Issue #917: instant queries this engine runs try the memory route
+    /// first.
+    pub fn with_recent(mut self, route: std::sync::Arc<super::promql_recent::RecentRoute>) -> Self {
+        self.recent = Some(route);
+        self
+    }
+
+    /// TEST SEAM (issue #917): `hook` runs on the blocking pool around the
+    /// memory route's evaluation. Never called by `pulsus-server`.
+    #[doc(hidden)]
+    pub fn with_recent_eval_hook(mut self, hook: RecentEvalHook) -> Self {
+        self.recent_eval_hook = Some(hook);
+        self
     }
 
     /// TEST SEAM (issue #778): this engine reports `f` as its server

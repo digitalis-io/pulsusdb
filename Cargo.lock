@@ -1886,6 +1886,7 @@ dependencies = [
  "pulsus-profiles-wire",
  "pulsus-promql",
  "pulsus-re2",
+ "pulsus-recent",
  "pulsus-schema",
  "pulsus-schema-testkit",
  "pulsus-testkit",
@@ -1903,6 +1904,13 @@ dependencies = [
  "tracing",
  "uuid",
  "xxhash-rust",
+]
+
+[[package]]
+name = "pulsus-recent"
+version = "0.0.0"
+dependencies = [
+ "pulsus-model",
 ]
 
 [[package]]
@@ -1961,6 +1969,7 @@ dependencies = [
  "pulsus-profiles-wire",
  "pulsus-promql",
  "pulsus-read",
+ "pulsus-recent",
  "pulsus-schema",
  "pulsus-schema-testkit",
  "pulsus-setup",
@@ -2029,6 +2038,7 @@ dependencies = [
  "pulsus-config",
  "pulsus-model",
  "pulsus-profiles-wire",
+ "pulsus-recent",
  "pulsus-schema",
  "pulsus-schema-testkit",
  "pulsus-testkit",

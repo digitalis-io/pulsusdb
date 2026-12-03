@@ -47,6 +47,9 @@ pulsus-model = { path = "../pulsus-model" }
 pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }
 pulsus-promql = { path = "../pulsus-promql" }
 pulsus-read = { path = "../pulsus-read" }
+# Issue #917: the recent store this process builds when `PULSUS_PEERS` is
+# set, filled by the metric writer and read by the instant memory route.
+pulsus-recent = { path = "../pulsus-recent" }
 # `traces_api/search.rs` (issue #57) parses TraceQL (`pulsus_traceql::parse`)
 # and hands the AST to `pulsus-read`'s search planner — mirrors
 # `pulsus-logql`'s role on the log query surface.

@@ -34,6 +34,8 @@ mod engine;
 mod error;
 mod handlers;
 mod params;
+#[cfg(test)]
+mod promql_recent_tests;
 
 use axum::Router;
 use axum::routing::get;

@@ -94,6 +94,7 @@ pub mod grouped_sql;
 pub mod labels;
 pub mod matcher;
 mod promql_label_index;
+pub mod promql_recent;
 mod re2_authority;
 pub mod read_cache;
 pub mod refresh;
@@ -135,9 +136,10 @@ pub(crate) use series_where::profile_series_where;
 pub(crate) use series_where::profile_service_terms;
 
 pub use exec::{
-    FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine, StatementProbe,
-    TsdbStatus,
+    EvalPhase, FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine,
+    RecentEvalHook, StatementProbe, TsdbStatus,
 };
+pub use promql_recent::{Outcome, RecentRoute};
 pub use exemplars::{ExemplarSeries, StoredExemplar};
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,

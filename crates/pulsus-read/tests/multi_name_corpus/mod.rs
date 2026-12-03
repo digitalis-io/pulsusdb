@@ -23,7 +23,7 @@
 
 use pulsus_model::{LabelSet, STALE_NAN_BITS, raw_cityhash64, series_fingerprint};
 
-use crate::pushed_rate_corpus::{SCRAPE_MS, SeedSeries};
+use super::pushed_rate_corpus::{SCRAPE_MS, SeedSeries};
 
 /// Scrapes in the corpus: the last 7 h 5 min.
 pub const SCRAPES: i64 = 1_700;
