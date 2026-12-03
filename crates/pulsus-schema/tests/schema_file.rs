@@ -3925,22 +3925,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // `SETTINGS`, with issue #828, which adds `mapping_flags` and `period`,
     // with issue #830, which adds `profile_settings`, and with issue #831,
     // which adds `profile_adhoc`, its view and its wrapper, with the
-    // later-level plan's `ifNull(any(w0), 0)`, and with issue #913 part 2,
-    // which gives `metric_labels` 256-row granules.
+    // later-level plan's `ifNull(any(w0), 0)`, with issue #913 part 2,
+    // which gives `metric_labels` 256-row granules, and with issue #931,
+    // which gives the first rollup level its last-sample rows.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "bb4c866083a3ed5af2a8e81e2632a8a49395574a26a597bcafd689ef279cc2e7",
+            "a9789f2f51b874a529d3952747e4a6f26a9902b4d167d9b000c0ecbe5f273ad8",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "e9013fbf7bb5cf800d531cec0590d0fae440e80525e7009a8a19cc9c576f2f5f",
+            "bcaa94617a7fbbf0da0d3a98e951874f01ec057363595b582f865ca6b6d801be",
         ),
         (
             "clustered with a storage policy",
@@ -3950,7 +3951,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "83c32eae9903a8837ef96814e33c14fdce6748af9263c2cf07de6940e1f3aaba",
+            "40677c85bce10f5859ab82d5ebd46102888bf3dcf61e1d469b118031635a044f",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {
