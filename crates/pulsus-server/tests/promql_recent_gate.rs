@@ -6,18 +6,24 @@
 //! `pulsusdb` processes over it: **A** (`PULSUS_PEERS` naming itself, every
 //! other setting its default) and **Z** (no `PULSUS_PEERS`). An *off* phase
 //! loads Z, an *on* phase loads A. Minutes 0-5 warm up; 5-15 (I1) load
-//! only; 15-20 (I2) load with G1-G8 asked back to back at the loaded
-//! server. After minute 20 an *on* phase stops the load, waits for both
-//! label caches to list every series, and asks each G query 20 times of A
-//! then Z at one fixed time.
+//! only; 15-20 (I2) load with the same 600 G1-G8 requests sent at the same
+//! moments in every phase, each on its own thread. After minute 20, once
+//! every I2 request has returned, an *on* phase stops the load, waits for
+//! both label caches to list every series, and asks each G query 20 times
+//! of A then Z at one fixed time.
+//!
+//! The load average is sampled every 10 s for the whole run; a run where it
+//! reaches 4, or whose two *off* phases' push p99 differ by more than 10 %,
+//! is void. ClickHouse's CPU is read from its container's `cpu.stat`.
 //!
 //! Every figure is written as TSV under `PULSUS_RECENT_GATE_OUT`, the pass
-//! conditions last, in `verdict.tsv`; the test fails when one fails.
+//! conditions last, in `verdict.tsv`; the test fails when one fails, and
+//! says `VOID` when the run is void.
 //!
 //! ```text
 //! PULSUS_TEST_CLICKHOUSE=1 PULSUS_RECENT_GATE_LABELS=<labels.tsv> \
-//!   PULSUS_RECENT_GATE_OUT=<dir> cargo test --release -p pulsus-server \
-//!   --test promql_recent_gate -- --ignored --nocapture
+//!   PULSUS_RECENT_GATE_OUT=<dir> PULSUS_RECENT_GATE_CH_CPU_STAT=<cpu.stat> \
+//!   cargo test --release -p pulsus-server --test promql_recent_gate -- --ignored --nocapture
 //! ```
 
 #[path = "support/live_db.rs"]
@@ -355,10 +361,37 @@ fn chunks(series: &[Series]) -> Vec<Vec<pulsus_write::protocols::remote_write::T
 
 // -- one phase ------------------------------------------------------------
 
+/// I2's requests: G1-G8 at second `4 j + k / 2` of the interval.
+const I2_ROUNDS: u64 = 75;
+const I2_REQUESTS: usize = 600;
+const LOAD_LIMIT: f64 = 4.0;
+const MIB32: &str = "33554432";
+
+/// The ClickHouse container's CPU seconds so far, from its cgroup.
+fn ch_cpu_seconds() -> f64 {
+    let path = std::env::var("PULSUS_RECENT_GATE_CH_CPU_STAT")
+        .expect("PULSUS_RECENT_GATE_CH_CPU_STAT: the ClickHouse container's cpu.stat");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let usec: f64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("usage_usec");
+    usec / 1e6
+}
+
+fn load_average() -> f64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|t| t.split_whitespace().next()?.parse().ok())
+        .expect("/proc/loadavg")
+}
+
 /// What one boundary of a phase read off the loaded server.
 #[derive(Debug, Clone, Default)]
 struct Snapshot {
     cpu_s: f64,
+    ch_cpu_s: f64,
     rows: f64,
     registrations: f64,
     offered: u64,
@@ -366,12 +399,17 @@ struct Snapshot {
     recent_bytes: f64,
     recent_series: f64,
     evictions: f64,
+    /// `pulsus_recent_commit_seconds`: observations at most 5 ms, and all.
+    commit_le_5ms: f64,
+    commit_count: f64,
+    request_bytes_count: f64,
 }
 
 fn snapshot(s: &Server, offered: u64) -> Snapshot {
     let m = s.metrics();
     Snapshot {
         cpu_s: s.cpu_seconds(),
+        ch_cpu_s: ch_cpu_seconds(),
         rows: metric_in(&m, "pulsus_ingest_rows_total{table=\"metric_landing\"}"),
         registrations: metric_in(&m, "pulsus_ingest_registrations_total{signal=\"metrics\"}"),
         offered,
@@ -379,6 +417,9 @@ fn snapshot(s: &Server, offered: u64) -> Snapshot {
         recent_bytes: metric_in(&m, "pulsus_recent_bytes"),
         recent_series: metric_in(&m, "pulsus_recent_series"),
         evictions: metric_in(&m, "pulsus_recent_evictions_total"),
+        commit_le_5ms: metric_in(&m, "pulsus_recent_commit_seconds_bucket{le=\"0.005\"}"),
+        commit_count: metric_in(&m, "pulsus_recent_commit_seconds_count"),
+        request_bytes_count: metric_in(&m, "pulsus_recent_request_bytes_count"),
     }
 }
 
@@ -390,6 +431,17 @@ struct PushRec {
     status: u16,
 }
 
+/// One scheduled I2 request.
+#[derive(Clone)]
+struct I2Rec {
+    j: u64,
+    k: usize,
+    sent_ms: u64,
+    status: u16,
+    ms: f64,
+    error: String,
+}
+
 struct Phase {
     n: usize,
     on: bool,
@@ -397,7 +449,7 @@ struct Phase {
     /// At ticks 15, 45 and 60.
     snaps: Vec<Snapshot>,
     last_stamp: i64,
-    i2_queries: Vec<(String, u16, f64)>,
+    i2: Vec<I2Rec>,
     pairs: Vec<Pair>,
 }
 
@@ -408,6 +460,8 @@ struct Pair {
     same: bool,
     served_moved: f64,
     other_moved: f64,
+    bytes_observations: f64,
+    bytes_within_32mib: f64,
     a_id: String,
     z_id: String,
     a_ms: f64,
@@ -437,6 +491,54 @@ fn other_outcomes(body: &str) -> f64 {
         .sum()
 }
 
+/// The 600 I2 requests at `port`, on the schedule, from `start`; returns
+/// once every one has returned.
+fn run_i2(port: u16, start: Instant) -> Vec<I2Rec> {
+    let recs = Arc::new(Mutex::new(Vec::with_capacity(I2_REQUESTS)));
+    let mut handles = Vec::with_capacity(I2_REQUESTS);
+    for j in 0..I2_ROUNDS {
+        for (ki, q) in G.iter().enumerate() {
+            let k = ki + 1;
+            let at = Duration::from_millis(4_000 * j + 500 * k as u64);
+            if let Some(left) = (start + at).checked_duration_since(Instant::now()) {
+                std::thread::sleep(left);
+            }
+            let recs = Arc::clone(&recs);
+            handles.push(std::thread::spawn(move || {
+                let sent = Instant::now();
+                let sent_ms = sent.duration_since(start).as_millis() as u64;
+                let r = try_http(
+                    port,
+                    "GET",
+                    &format!("/api/v1/query?query={}", encode(q)),
+                    &[],
+                    b"",
+                );
+                let ms = sent.elapsed().as_secs_f64() * 1000.0;
+                let (status, error) = match r {
+                    Some(r) if r.status == 200 => (200, String::new()),
+                    Some(r) => (r.status, r.body.chars().take(200).collect()),
+                    None => (0, "no response".to_string()),
+                };
+                recs.lock().expect("i2").push(I2Rec {
+                    j,
+                    k,
+                    sent_ms,
+                    status,
+                    ms,
+                    error,
+                });
+            }));
+        }
+    }
+    for h in handles {
+        h.join().expect("an I2 request thread");
+    }
+    let mut out = std::mem::take(&mut *recs.lock().expect("i2"));
+    out.sort_by_key(|r| (r.j, r.k));
+    out
+}
+
 async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
     let a_port: u16 = 31_960;
     let z_port: u16 = 31_961;
@@ -454,48 +556,26 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
         if on { "on" } else { "off" }
     );
 
-    let bodies = chunks(series);
-    let pushes = Arc::new(Mutex::new(Vec::new()));
-    let snaps = Arc::new(Mutex::new(Vec::new()));
+    let mut bodies = chunks(series);
+    let mut pushes = Vec::new();
+    let mut snaps = Vec::new();
     let loaded: &Server = if on { &a } else { &z };
     let started = Instant::now();
-    let stop_queries = Arc::new(AtomicBool::new(false));
-    let i2 = Arc::new(Mutex::new(Vec::new()));
     let mut last_stamp = 0;
+    let mut i2 = Vec::new();
     std::thread::scope(|scope| {
-        let mut queries = None;
+        let mut i2_thread = None;
         let mut offered: u64 = 0;
-        let mut bodies = bodies;
         for tick in 0..=END {
             let due = started + TICK * tick as u32;
             if let Some(left) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(left);
             }
             if [I1_FROM, I2_FROM, END].contains(&tick) {
-                snaps.lock().expect("snaps").push(snapshot(loaded, offered));
+                snaps.push(snapshot(loaded, offered));
             }
             if tick == I2_FROM {
-                let stop = Arc::clone(&stop_queries);
-                let i2 = Arc::clone(&i2);
-                queries = Some(scope.spawn(move || {
-                    while !stop.load(Ordering::Relaxed) {
-                        for q in G {
-                            let started = Instant::now();
-                            let r = http(
-                                loaded_to,
-                                "GET",
-                                &format!("/api/v1/query?query={}", encode(q)),
-                                &[],
-                                b"",
-                            );
-                            i2.lock().expect("i2").push((
-                                q.to_string(),
-                                r.status,
-                                started.elapsed().as_secs_f64() * 1000.0,
-                            ));
-                        }
-                    }
-                }));
+                i2_thread = Some(scope.spawn(move || run_i2(loaded_to, due)));
             }
             if tick == END {
                 break;
@@ -533,7 +613,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                 );
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 offered += chunk.len() as u64;
-                pushes.lock().expect("pushes").push(PushRec {
+                pushes.push(PushRec {
                     tick,
                     at_ms,
                     ms,
@@ -541,19 +621,19 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                 });
             }
         }
-        stop_queries.store(true, Ordering::Relaxed);
-        if let Some(q) = queries {
-            q.join().expect("the query thread");
+        // P starts only after every I2 request has returned.
+        if let Some(t) = i2_thread {
+            i2 = t.join().expect("the I2 schedule");
         }
     });
-    let pushes = std::mem::take(&mut *pushes.lock().expect("pushes"));
-    let snaps = std::mem::take(&mut *snaps.lock().expect("snaps"));
-    let i2_queries = std::mem::take(&mut *i2.lock().expect("i2"));
 
     let mut pairs = Vec::new();
     if on {
         settle(&a, &z, series.len() as f64);
         let t = last_stamp;
+        let served = "pulsus_recent_requests_total{outcome=\"served\"}";
+        let count = "pulsus_recent_request_bytes_count";
+        let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{MIB32}\"}}");
         for (qi, q) in G.iter().enumerate() {
             for _ in 0..PAIRS {
                 let before = a.metrics();
@@ -565,14 +645,10 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                     a_ok: ra.status == 200,
                     z_ok: rz.status == 200,
                     same: ra.body == rz.body,
-                    served_moved: metric_in(
-                        &after,
-                        "pulsus_recent_requests_total{outcome=\"served\"}",
-                    ) - metric_in(
-                        &before,
-                        "pulsus_recent_requests_total{outcome=\"served\"}",
-                    ),
+                    served_moved: metric_in(&after, served) - metric_in(&before, served),
                     other_moved: other_outcomes(&after) - other_outcomes(&before),
+                    bytes_observations: metric_in(&after, count) - metric_in(&before, count),
+                    bytes_within_32mib: metric_in(&after, &within) - metric_in(&before, &within),
                     a_id: query_id(&ra),
                     z_id: query_id(&rz),
                     a_ms,
@@ -595,7 +671,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
         pushes,
         snaps,
         last_stamp,
-        i2_queries,
+        i2,
         pairs,
     };
     write_phase(&phase, &db, out).await;
@@ -684,29 +760,38 @@ async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
     }
     std::fs::write(out.join(format!("{tag}-pushes.tsv")), s).expect("write");
     let mut s = String::from(
-        "tick\tcpu_s\tingest_rows\tregistrations\toffered\trss_bytes\trecent_bytes\trecent_series\tevictions\n",
+        "tick\tcpu_s\tch_cpu_s\tingest_rows\tregistrations\toffered\trss_bytes\trecent_bytes\trecent_series\tevictions\tcommit_le_5ms\tcommit_count\trequest_bytes_count\n",
     );
     for (tick, x) in [I1_FROM, I2_FROM, END].iter().zip(&p.snaps) {
         writeln!(
             s,
-            "{tick}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{tick}\t{:.2}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             x.cpu_s,
+            x.ch_cpu_s,
             x.rows,
             x.registrations,
             x.offered,
             x.rss,
             x.recent_bytes,
             x.recent_series,
-            x.evictions
+            x.evictions,
+            x.commit_le_5ms,
+            x.commit_count,
+            x.request_bytes_count
         )
         .expect("fmt");
     }
     std::fs::write(out.join(format!("{tag}-snapshots.tsv")), s).expect("write");
-    let mut s = String::from("query\tstatus\tms\n");
-    for (q, st, ms) in &p.i2_queries {
-        writeln!(s, "{q}\t{st}\t{ms:.3}").expect("fmt");
+    let mut s = String::from("round\tg\tsent_ms\tstatus\tms\terror\n");
+    for r in &p.i2 {
+        writeln!(
+            s,
+            "{}\tG{}\t{}\t{}\t{:.3}\t{}",
+            r.j, r.k, r.sent_ms, r.status, r.ms, r.error
+        )
+        .expect("fmt");
     }
-    std::fs::write(out.join(format!("{tag}-i2-queries.tsv")), s).expect("write");
+    std::fs::write(out.join(format!("{tag}-i2-requests.tsv")), s).expect("write");
     if p.pairs.is_empty() {
         return;
     }
@@ -717,14 +802,14 @@ async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
         .collect();
     let log = query_log(db.name(), &ids).await;
     let mut s = String::from(
-        "g\ttime_ms\ta_ok\tz_ok\tsame_body\ta_served_moved\ta_other_moved\ta_statements\tz_statements\tz_read_rows\tz_read_bytes\tz_cpu_us\ta_ms\tz_ms\n",
+        "g\ttime_ms\ta_ok\tz_ok\tsame_body\ta_served_moved\ta_other_moved\ta_bytes_observations\ta_bytes_within_32mib\ta_statements\tz_statements\tz_read_rows\tz_read_bytes\tz_cpu_us\ta_ms\tz_ms\n",
     );
     for x in &p.pairs {
         let a = log.get(&x.a_id).copied().unwrap_or_default();
         let z = log.get(&x.z_id).copied().unwrap_or_default();
         writeln!(
             s,
-            "G{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}",
+            "G{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.3}",
             x.q + 1,
             p.last_stamp,
             x.a_ok,
@@ -732,6 +817,8 @@ async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
             x.same,
             x.served_moved,
             x.other_moved,
+            x.bytes_observations,
+            x.bytes_within_32mib,
             a.0,
             z.0,
             z.1,
@@ -766,26 +853,67 @@ async fn the_recent_store_gate() {
     let out =
         PathBuf::from(std::env::var("PULSUS_RECENT_GATE_OUT").expect("PULSUS_RECENT_GATE_OUT"));
     std::fs::create_dir_all(&out).expect("the output directory");
+    let _ = ch_cpu_seconds();
     let series = load_labels(&labels);
     eprintln!("[gate] {} series", series.len());
+
+    // The load average, every 10 s, for the whole run.
+    let sampling = Arc::new(AtomicBool::new(true));
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let sampler = {
+        let (sampling, samples) = (Arc::clone(&sampling), Arc::clone(&samples));
+        std::thread::spawn(move || {
+            while sampling.load(Ordering::Relaxed) {
+                samples
+                    .lock()
+                    .expect("samples")
+                    .push((now_ms(), load_average()));
+                for _ in 0..100 {
+                    if !sampling.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+    };
     let mut phases = Vec::new();
     for (n, on) in [(1, false), (2, true), (3, true), (4, false)] {
         phases.push(run_phase(n, on, &series, &out).await);
     }
+    sampling.store(false, Ordering::Relaxed);
+    sampler.join().expect("the load sampler");
+    let samples = std::mem::take(&mut *samples.lock().expect("samples"));
+    let mut s = String::from("at_ms\tload1\n");
+    for (at, l) in &samples {
+        writeln!(s, "{at}\t{l:.2}").expect("fmt");
+    }
+    std::fs::write(out.join("loadavg.tsv"), s).expect("write");
 
-    // The interval figures, per phase.
-    let mut summary = String::from(
-        "phase\tmode\tinterval\tpushes\trefused\toffered\taccepted\tpush_p99_ms\tcpu_s_per_min\n",
-    );
-    // (on, interval) -> values
-    let mut p99s: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
-    let mut cpus: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
     let mut verdict = String::from("condition\tfigure\tpass\n");
     let mut pass = true;
+    let mut void = false;
     let mut judge = |verdict: &mut String, what: String, figure: String, ok: bool| {
         writeln!(verdict, "{what}\t{figure}\t{ok}").expect("fmt");
         pass &= ok;
     };
+
+    // Validity, first.
+    let max_load = samples.iter().map(|(_, l)| *l).fold(0.0, f64::max);
+    let load_ok = max_load < LOAD_LIMIT;
+    writeln!(
+        verdict,
+        "VALIDITY: load average below {LOAD_LIMIT} throughout\tmax {max_load:.2} over {} samples\t{load_ok}",
+        samples.len()
+    )
+    .expect("fmt");
+    void |= !load_ok;
+
+    let mut summary = String::from(
+        "phase\tmode\tinterval\tpushes\trefused\toffered\taccepted\tpush_p99_ms\tserver_cpu_s_per_min\tch_cpu_s_per_min\ttotal_cpu_s_per_min\tcommit_p99_le_5ms_share\ti2_ok\n",
+    );
+    let mut p99s: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
+    let mut totals: BTreeMap<(bool, &str), Vec<f64>> = BTreeMap::new();
     for p in &phases {
         let mode = if p.on { "on" } else { "off" };
         for (name, from, to, s0, s1, minutes) in [
@@ -798,16 +926,29 @@ async fn the_recent_store_gate() {
             let offered = b.offered - a.offered;
             let accepted = (b.rows - a.rows) - (b.registrations - a.registrations);
             let pp = p99(recs.iter().map(|r| r.ms).collect());
-            let cpu = (b.cpu_s - a.cpu_s) / minutes;
+            let server = (b.cpu_s - a.cpu_s) / minutes;
+            let ch = (b.ch_cpu_s - a.ch_cpu_s) / minutes;
+            let commits = b.commit_count - a.commit_count;
+            let share = if commits > 0.0 {
+                (b.commit_le_5ms - a.commit_le_5ms) / commits
+            } else {
+                f64::NAN
+            };
+            let i2_ok = if name == "I2" {
+                p.i2.iter().filter(|r| r.status == 200).count().to_string()
+            } else {
+                "-".to_string()
+            };
             writeln!(
                 summary,
-                "{}\t{mode}\t{name}\t{}\t{refused}\t{offered}\t{accepted}\t{pp:.3}\t{cpu:.3}",
+                "{}\t{mode}\t{name}\t{}\t{refused}\t{offered}\t{accepted}\t{pp:.3}\t{server:.3}\t{ch:.3}\t{:.3}\t{share:.4}\t{i2_ok}",
                 p.n,
-                recs.len()
+                recs.len(),
+                server + ch
             )
             .expect("fmt");
             p99s.entry((p.on, name)).or_default().push(pp);
-            cpus.entry((p.on, name)).or_default().push(cpu);
+            totals.entry((p.on, name)).or_default().push(server + ch);
             judge(
                 &mut verdict,
                 format!("phase {} {name}: accepted rows = offered rows", p.n),
@@ -820,9 +961,42 @@ async fn the_recent_store_gate() {
                 format!("{refused} refused"),
                 refused == 0,
             );
+            if p.on && name == "I1" {
+                judge(
+                    &mut verdict,
+                    format!("phase {} I1: commit p99 <= 5 ms", p.n),
+                    format!("{share:.4} of {commits} commits at most 5 ms"),
+                    share >= 0.99,
+                );
+            }
+            if name == "I2" {
+                let ok = p.i2.len() == I2_REQUESTS && p.i2.iter().all(|r| r.status == 200);
+                judge(
+                    &mut verdict,
+                    format!("phase {} I2: all {I2_REQUESTS} scheduled requests 200", p.n),
+                    format!(
+                        "{} returned, {} with 200",
+                        p.i2.len(),
+                        p.i2.iter().filter(|r| r.status == 200).count()
+                    ),
+                    ok,
+                );
+            }
         }
     }
     let mean = |v: &Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+    for name in ["I1", "I2"] {
+        let off = &p99s[&(false, name)];
+        let spread = off[0].max(off[1]) / off[0].min(off[1]);
+        let ok = spread <= 1.10;
+        writeln!(
+            verdict,
+            "VALIDITY: {name} off phases' push p99 within 10 %\t{:.3} ms vs {:.3} ms ({spread:.3})\t{ok}",
+            off[0], off[1]
+        )
+        .expect("fmt");
+        void |= !ok;
+    }
     for name in ["I1", "I2"] {
         let (on_p, off_p) = (mean(&p99s[&(true, name)]), mean(&p99s[&(false, name)]));
         judge(
@@ -831,22 +1005,21 @@ async fn the_recent_store_gate() {
             format!("{on_p:.3} ms vs {off_p:.3} ms ({:.3})", on_p / off_p),
             on_p <= 1.10 * off_p,
         );
-        let (on_c, off_c) = (mean(&cpus[&(true, name)]), mean(&cpus[&(false, name)]));
+        let (on_c, off_c) = (mean(&totals[&(true, name)]), mean(&totals[&(false, name)]));
+        let (limit, factor) = if name == "I1" {
+            (1.10 * off_c, "1.10 x ")
+        } else {
+            (off_c, "")
+        };
         judge(
             &mut verdict,
-            format!("{name}: CPU s per minute, mean on <= 1.10 x mean off"),
+            format!(
+                "{name}: total CPU (server + ClickHouse) s per minute, mean on <= {factor}mean off"
+            ),
             format!("{on_c:.3} vs {off_c:.3} ({:.3})", on_c / off_c),
-            on_c <= 1.10 * off_c,
+            on_c <= limit,
         );
-        writeln!(
-            summary,
-            "-\tdelta\t{name}\t-\t-\t-\t-\t{:.3}\t{:.3}",
-            on_p - off_p,
-            on_c - off_c
-        )
-        .expect("fmt");
     }
-    // Minute 15 of each on phase, and RSS.
     let rss = |on: bool| {
         let v: Vec<f64> = phases
             .iter()
@@ -884,14 +1057,11 @@ async fn the_recent_store_gate() {
     let mut per_g = String::from(
         "g\tz_median_rows\tz_median_bytes\tz_median_cpu_ms\tz_median_wall_ms\ta_median_wall_ms\n",
     );
-    let mut p_ok = true;
-    let mut p_figure = String::new();
+    let (mut served_ok, mut bytes_ok) = (true, true);
+    let (mut served_bad, mut bytes_bad) = (Vec::new(), Vec::new());
     for qi in 0..G.len() {
-        let mut rows = Vec::new();
-        let mut bytes = Vec::new();
-        let mut cpu = Vec::new();
-        let mut zw = Vec::new();
-        let mut aw = Vec::new();
+        let (mut rows, mut bytes, mut cpu, mut zw, mut aw) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for p in phases.iter().filter(|p| p.on) {
             let text = std::fs::read_to_string(out.join(format!("phase{}-on-pairs.tsv", p.n)))
                 .expect("pairs");
@@ -900,22 +1070,26 @@ async fn the_recent_store_gate() {
                 if f[0] != format!("G{}", qi + 1) {
                     continue;
                 }
-                let ok = f[2] == "true"
+                let served = f[2] == "true"
                     && f[3] == "true"
                     && f[4] == "true"
                     && f[5] == "1"
                     && f[6] == "0"
-                    && f[7] == "0"
-                    && f[8].parse::<u64>().expect("z statements") >= 1;
-                if !ok {
-                    p_ok = false;
-                    writeln!(p_figure, "phase {} {line}", p.n).expect("fmt");
+                    && f[9] == "0"
+                    && f[10].parse::<u64>().expect("z statements") >= 1;
+                if !served {
+                    served_ok = false;
+                    served_bad.push(format!("phase {} {}", p.n, f[0]));
                 }
-                rows.push(f[9].parse::<f64>().expect("rows"));
-                bytes.push(f[10].parse::<f64>().expect("bytes"));
-                cpu.push(f[11].parse::<f64>().expect("cpu") / 1000.0);
-                aw.push(f[12].parse::<f64>().expect("a ms"));
-                zw.push(f[13].parse::<f64>().expect("z ms"));
+                if !(f[7] == "1" && f[8] == "1") {
+                    bytes_ok = false;
+                    bytes_bad.push(format!("phase {} {}", p.n, f[0]));
+                }
+                rows.push(f[11].parse::<f64>().expect("rows"));
+                bytes.push(f[12].parse::<f64>().expect("bytes"));
+                cpu.push(f[13].parse::<f64>().expect("cpu") / 1000.0);
+                aw.push(f[14].parse::<f64>().expect("a ms"));
+                zw.push(f[15].parse::<f64>().expect("z ms"));
             }
         }
         writeln!(
@@ -930,20 +1104,41 @@ async fn the_recent_store_gate() {
         )
         .expect("fmt");
     }
+    let tally = |bad: &Vec<String>| {
+        if bad.is_empty() {
+            "all 320 pairs".to_string()
+        } else {
+            let mut counts: BTreeMap<&String, usize> = BTreeMap::new();
+            for b in bad {
+                *counts.entry(b).or_default() += 1;
+            }
+            counts
+                .iter()
+                .map(|(k, v)| format!("{k} x{v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
     judge(
         &mut verdict,
         "P: every A request served with 0 statements, every Z request >= 1 statement, bodies equal"
             .to_string(),
-        if p_ok {
-            "all pairs".to_string()
-        } else {
-            p_figure.replace('\n', " | ")
-        },
-        p_ok,
+        tally(&served_bad),
+        served_ok,
+    );
+    judge(
+        &mut verdict,
+        "P: every A request one request-bytes observation, at most 32 MiB".to_string(),
+        tally(&bytes_bad),
+        bytes_ok,
     );
     std::fs::write(out.join("summary.tsv"), &summary).expect("write");
     std::fs::write(out.join("per-query.tsv"), &per_g).expect("write");
     std::fs::write(out.join("verdict.tsv"), &verdict).expect("write");
     eprintln!("{summary}\n{per_g}\n{verdict}");
+    assert!(
+        !void,
+        "VOID: the run failed a validity condition:\n{verdict}"
+    );
     assert!(pass, "a gate condition failed:\n{verdict}");
 }
