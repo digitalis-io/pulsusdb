@@ -1884,7 +1884,14 @@ async fn stale_markers_and_nan_at_the_levels() {
     skip_unless_live!();
     let client = ChClient::new(test_config()).await.expect("connect");
     let db = DB_STALE.name();
-    let ctx = part_a(db, 7);
+    // Issue #931: `c3`'s runs end about 60 to 84 hours ago. A run the view
+    // builds starts no more than `H` hours back, and a last-sample row is
+    // kept `⌈H ÷ 24⌉ + 1` days after its day, so 72 landing hours keep the
+    // row these older runs need.
+    let ctx = RenderCtx {
+        metrics_landing_retention_hours: 72,
+        ..part_a(db, 7)
+    };
     fresh(&client, &ctx).await;
     let now = now_ms(&client).await;
     let d = (now / DAY) * DAY - DAY;
@@ -1928,6 +1935,14 @@ async fn stale_markers_and_nan_at_the_levels() {
     )
     .await;
     exec(&client, &first_level_insert(&ctx, d - 2 * DAY, l)).await;
+    // Issue #931: `c3`'s previous sample reaches the second run only as
+    // the first run's last-sample row. Merging here applies its expiry
+    // now, as a background merge may at any time.
+    exec(
+        &client,
+        &format!("OPTIMIZE TABLE {db}.metric_samples_60s FINAL"),
+    )
+    .await;
     exec(&client, &first_level_insert(&ctx, l, d)).await;
     for r in [720u32, 7200, 86400] {
         until_idle(&client, db, r, 400).await;
