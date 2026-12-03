@@ -265,11 +265,11 @@ The rollup levels hold per-series summaries of each bucket of a fixed size, one 
 
 | | |
 |---|---|
-| table | `metric_samples_<N>s` for a level of `N` seconds: `MergeTree`, `ORDER BY (org_id, fingerprint, t_end)`, `PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')`, `index_granularity = 1024`, `COMMENT 'rollup_res_ms=<N>000 rollup_from_ms=<F> counter_buckets=<C>'`, `<F>` the level's range followed by `000`, `<C>` the counter bucket count, which the server reads back to choose levels; clustered, a `metric_samples_<N>s_dist` wrapper on `cityHash64(fingerprint)` |
+| table | `metric_samples_<N>s` for a level of `N` seconds: `MergeTree`, `ORDER BY (org_id, fingerprint, t_end)`, `PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)`, `index_granularity = 1024`, on the first level `auto_statistics_types = ''`, so a read loads no column statistics of the last-sample parts it prunes when the statistics cache is cold, `COMMENT 'rollup_res_ms=<N>000 rollup_from_ms=<F> counter_buckets=<C>'`, `<F>` the level's range followed by `000`, `<C>` the counter bucket count, which the server reads back to choose levels; clustered, a `metric_samples_<N>s_dist` wrapper on `cityHash64(fingerprint)` |
 | bucket | `(t_end − N s, t_end]`, so a bucket never crosses a UTC day |
 | stage | `metric_samples_<N>s_stage` on every level whose next level is shorter than a day: `MergeTree` (never replicated, no wrapper), the level's columns but `built_at`, plus `staged_at DateTime('UTC') DEFAULT now()`, `PARTITION BY toStartOfHour(staged_at)`, `ORDER BY (kind, intDiv(t_end - 1, <next level's ms>), org_id, fingerprint, t_end)`, due `H + 2 × ⌈next ÷ 3600 s⌉ + 1` hours after staging; filled by `metric_samples_<N>s_stage_mv` from each insert into the level. The next level's run takes its window from the level's run rows, and reads each row from the stage where the stage's run rows cover it, else from the level. A level whose next level is a day has none |
-| expiry | the end of the UTC day of `t_end − 1 ms` + the level's `PULSUS_ROLLUP_RETENTION_DAYS` item, `PULSUS_RETENTION_DAYS` when that is unset, dropped by whole part (`ttl_only_drop_parts = 1`) ([configuration.md §7](configuration.md)) |
-| view | `metric_samples_<N>s_mv`, `REFRESH <timer> APPEND TO metric_samples_<N>s`; each run writes its data rows and its run rows in one statement, one part per partition, with `max_threads = 2` |
+| expiry | the end of the UTC day of `t_end − 1 ms` + the level's `PULSUS_ROLLUP_RETENTION_DAYS` item, `PULSUS_RETENTION_DAYS` when that is unset; a last-sample row, the end of its UTC day + `least(⌈H ÷ 24⌉ + 1, the level's retention)` days; dropped by whole part (`ttl_only_drop_parts = 1`) ([configuration.md §7](configuration.md)) |
+| view | `metric_samples_<N>s_mv`, `REFRESH <timer> APPEND TO metric_samples_<N>s`; each run writes its data rows and its run rows in one statement, one part per partition, with `max_threads = 2`; a first-level run writes up to two parts a day: its data and run rows, and its last-sample rows |
 
 **A data row** (`kind = 0`) summarizes one series in one bucket:
 
@@ -278,9 +278,11 @@ The rollup levels hold per-series summaries of each bucket of a fixed size, one 
 | `t_end` | the bucket's end |
 | `t_last`, `last` | the time and value of the bucket's last sample that is not a stale marker; `t_last = 0` when the bucket holds only stale markers |
 | `min`, `max`, `sum`, `count` | over the bucket's non-NaN values |
-| `inc` | the counter increase inside the bucket: over its samples that are not stale markers, `v − q` when `v ≥ q`, else `v`, and `0` when either is NaN; `q` is the series' previous sample that is not a stale marker, from the run's samples or, when the run holds none before it, from the level's own newest row before the run; a `q` more than 24 hours (86,400,000 ms) before `v` is not used and the step counts `0` |
+| `inc` | the counter increase inside the bucket: over its samples that are not stale markers, `v − q` when `v ≥ q`, else `v`, and `0` when either is NaN; `q` is the series' previous sample that is not a stale marker, from the run's samples or, when the run holds none before it, from the level's newest last-sample row before the run; a `q` more than 24 hours (86,400,000 ms) before `v` is not used and the step counts `0` |
 | `flags` | bit 1 (`1`): the bucket's last sample is a stale marker; bit 2 (`2`): the bucket holds a NaN that is not a stale marker |
 | `built_at` | `0` |
+
+**Last-sample rows** (`kind = 2`, first level only): one per series whose newest non-stale sample a run reads is at least 120 s before the run's end; `t_last` and `last` are that sample, `t_end` is the run's end. They sit in their own partition. The next runs take a returning series' previous sample from these.
 
 A coarser level's row is composed from the rows of the level below in its bucket: `count`, `sum` and `inc` summed, `min` and `max` over the rows with `count > 0`, `last` and `t_last` from the row with the largest `t_last`, flag 1 from the row with the largest `t_end`, flag 2 set when any row has it.
 
