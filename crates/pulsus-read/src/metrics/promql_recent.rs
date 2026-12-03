@@ -570,3 +570,61 @@ impl MetricsEngine {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The merged series' charge holds the vector's own slots: 46,000
+    /// one-sample series with seven labels each hold more than the 32 MiB
+    /// default, so the route declines them.
+    #[test]
+    fn the_merge_charge_holds_the_vectors_slots() {
+        let limit: u64 = 32 << 20;
+        let name = "workload_load";
+        let mut rows = Vec::new();
+        let mut labels = HashMap::new();
+        for i in 0..46_000 {
+            let pod = format!("worker-{i}");
+            let set = LabelSet::from_verbatim(
+                [
+                    ("pod", pod.as_str()),
+                    ("namespace", "production"),
+                    ("cluster", "payments"),
+                    ("job", "exporter"),
+                    ("region", "west"),
+                    ("app", "worker"),
+                    ("tier", "ingest"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect::<Vec<_>>(),
+            );
+            let fp = pulsus_model::series_fingerprint(name, &set);
+            rows.push(SampleRow {
+                fingerprint: fp,
+                unix_milli: 600_000,
+                value: 3.0,
+            });
+            labels.insert(fp, set);
+        }
+        rows.sort_by_key(|r| r.fingerprint);
+        let series =
+            super::super::exec::group_merged_rows(rows, vec![], &labels, name).expect("merge");
+        let slots = (series.capacity() * size_of::<FetchedSeries>()) as u64;
+        let inner: u64 = series
+            .iter()
+            .map(|s| {
+                (s.samples.capacity() * size_of::<Sample>()) as u64
+                    + label_bytes(&s.labels)
+                    + name_bytes(&s.metric_name)
+            })
+            .sum();
+        assert_eq!(merged_bytes(&series), inner + slots);
+        assert!(
+            merged_bytes(&series) > limit,
+            "{} within {limit}",
+            merged_bytes(&series)
+        );
+    }
+}

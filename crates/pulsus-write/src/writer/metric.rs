@@ -1356,6 +1356,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Plan §8: one `pulsus_recent_commit_seconds` observation per landing
+    /// commit, however many members the committed batch holds.
+    #[test]
+    fn one_landing_commit_of_two_members_is_one_store_commit() {
+        use pulsus_recent::promql::{PromqlStore, StoreConfig};
+        let store = PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 20,
+            started_ms: 0,
+        });
+        let tenant: Arc<str> = Arc::from("t");
+        let a = [MetricLandingRow::float_sample(
+            &tenant,
+            100_000,
+            &sample(1, 100_000),
+        )];
+        let b = [MetricLandingRow::float_sample(
+            &tenant,
+            100_000,
+            &sample(2, 100_000),
+        )];
+        recent_rows(&[&a, &b], |rows| store.commit(rows));
+        assert_eq!(store.commit_seconds().snapshot().count, 1);
+        assert_eq!(store.series(), 2);
+    }
+
     /// Waits for `done` in real time, naming what never happened. The worker
     /// runs on a task of its own, so a case cannot yield to it.
     async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {

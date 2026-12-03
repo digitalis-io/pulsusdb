@@ -1172,3 +1172,59 @@ async fn s13e_a_dropped_request_releases_its_slot() {
     let h = Arc::try_unwrap(h).ok().expect("one owner");
     h.finish().await;
 }
+
+/// A series committed since the label cache's last pass is not in the
+/// cache's list, so a memory answer would leave it out: the request
+/// declines (`resolution`) until the next pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s17_a_series_newer_than_the_cache_pass_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S17, 4).await;
+    let series = f50(t);
+    h.push(&series[1..2]).await;
+    h.settle().await;
+    let q = "count(rate(m[30s]))";
+    h.served(q, t, LOOKBACK_15S).await;
+    h.push(&series[2..3]).await;
+    h.declined(q, t, LOOKBACK_15S, Outcome::Resolution, None)
+        .await;
+    h.settle().await;
+    h.served(q, t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+/// The merged series' vector counts against the request limit: 513
+/// one-sample series at a 256 KiB limit hold about 340 KB once merged,
+/// so the request declines before copying.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s18_the_merged_vector_counts_against_the_limit() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S18, 4).await;
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, false));
+    let samples: Vec<Push> = (0..513)
+        .map(|i| Push {
+            metric: "probe_load".into(),
+            labels: lbl(&[
+                ("pod", format!("app-{i}").as_str()),
+                ("namespace", "production"),
+                ("job", "node"),
+                ("region", "west"),
+            ]),
+            floats: vec![(t, 3.0_f64.to_bits())],
+            ..Default::default()
+        })
+        .collect();
+    h.push(&samples).await;
+    h.settle().await;
+    h.declined(
+        "count(probe_load)",
+        t,
+        LOOKBACK_15S,
+        Outcome::OverLimitGather,
+        None,
+    )
+    .await;
+    h.finish().await;
+}

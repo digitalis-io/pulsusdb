@@ -93,6 +93,9 @@ pub struct GatherCounts {
     pub floats: Vec<usize>,
     pub hists: Vec<usize>,
     pub hist_heap_bytes: u64,
+    /// Wall-clock milliseconds when the tenant last gained a series the
+    /// store did not hold; `i64::MIN` when it holds none.
+    pub newest_series_ms: i64,
 }
 
 /// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
@@ -433,6 +436,7 @@ impl PromqlStore {
             floats: vec![0; reads.len()],
             hists: vec![0; reads.len()],
             hist_heap_bytes: 0,
+            newest_series_ms: i64::MIN,
         };
         if let Some(t) = t {
             for (i, read) in reads.iter().enumerate() {
@@ -1233,6 +1237,16 @@ mod tests {
         assert_eq!(s.series(), 1);
         let cap_after = s.inner.read().expect("lock").tenants["t"].series.capacity();
         assert!(cap_after < cap_before, "{cap_after} not below {cap_before}");
+        // The capacity a map holding one entry has once shrunk: removing
+        // entries alone can lower the reported capacity, but not to this.
+        let mut one: HashMap<Fingerprint, SeriesBuf> = HashMap::new();
+        one.insert(fp(5_000), SeriesBuf::default());
+        one.shrink_to_fit();
+        assert_eq!(
+            cap_after,
+            one.capacity(),
+            "shrunk to fit the one series left"
+        );
         assert!(s.bytes() < bytes_before);
         assert_eq!(s.bytes(), recount(&s));
     }
@@ -1245,5 +1259,49 @@ mod tests {
         s.commit(&[float("t", 1, base, 1.0)]);
         s.commit(&[float("t", 1, base + 1, 1.0), float("t", 2, base, 1.0)]);
         assert_eq!(s.commit_seconds().snapshot().count, 2);
+    }
+
+    /// The counts carry when the tenant last gained a series the store did
+    /// not hold: a new series moves it, another sample of a held one does
+    /// not.
+    #[test]
+    fn the_counts_say_when_the_tenant_last_gained_a_series() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let wall = |s: &PromqlStore| {
+            let mut seen = i64::MIN;
+            let ids = [fp(1)];
+            s.gather(
+                "t",
+                base + MIN,
+                &[Read {
+                    ids: &ids,
+                    lo: base - 1,
+                    hi: base + MIN,
+                }],
+                |c| {
+                    seen = c.newest_series_ms;
+                    true
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            seen
+        };
+        let before = now_wall_ms();
+        s.commit(&[float("t", 1, base, 1.0)]);
+        let first = wall(&s);
+        assert!(first >= before, "{first} before {before}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        s.commit(&[float("t", 1, base + 1_000, 2.0)]);
+        assert_eq!(wall(&s), first, "a held series is not new");
+        s.commit(&[float("t", 2, base + 1_000, 2.0)]);
+        assert!(wall(&s) > first, "a new series moves it");
+    }
+
+    fn now_wall_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as i64
     }
 }
