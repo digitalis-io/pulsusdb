@@ -1,0 +1,23 @@
+delivery 1, overwrite (snapshot 1): published; billing period 2026-11 = USD 300; calendar November = USD 300
+  nulls of PricingCurrency by resource: [('n1',1),('n2',0),('n3',1)]
+delivery 1 again, a whole new attempt: nothing new; billing period 2026-11 = USD 300; calendar November = USD 300
+  the record (owner_since, published_at, weights_hash) before and after the unchanged delivery: ['2026-12-03 20:37:58.281', '2026-12-03 20:37:58.442', '867'] ['2026-12-03 20:37:58.281', '2026-12-03 20:37:58.442', '867']
+an attempt of snapshot 2 stopped after its parse: stopped after the parse; billing period 2026-11 = USD 300; calendar November = USD 300
+delivery 2, a new attempt (snapshot 2): published; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 230
+delivery 3, append in December: published; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+delivery 3 again, a whole new attempt: nothing new; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+snapshot 1 again: published; billing period 2026-11 = USD 300; calendar November = USD 270
+snapshot 2 again: published; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+November closed: the same group, mechanism append: nothing new; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+the group with one more file of USD 5, mechanism append: published; billing period 2026-11 = EUR 10, USD 255; calendar November = EUR 10, USD 205
+a timer-style copy of November: published; billing period 2026-11 = EUR 10, USD 255; calendar November = EUR 10, USD 205
+a second timer-style copy: published; billing period 2026-11 = EUR 10, USD 255; calendar November = EUR 10, USD 205
+snapshot 2 overwritten after the append: published; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+snapshot 2 again: nothing new; billing period 2026-11 = EUR 10, USD 250; calendar November = EUR 10, USD 200
+tenant t4, one file for accounts A and B, B's PublisherName empty: published; violations by scope [('A','{}'),('B','{\'PublisherName\':\'1\'}')]
+tenant t3, two files, the second with a bad amount: refused: Code: 395. DB::Exception: BilledCost is not a number: while executing 'FUNCTION; t3's rows 0
+tenant t2, overwrite: published; t2's November 70
+tenant t2, an overwrite whose file has no rows for the scope: published; t2's rows 0
+the same emptying overwrite again: nothing new; t2's rows 0
+delivery history rows of t1 (state, rows): [('publishing',3),('applied',3),('publishing',4),('applied',4),('publishing',1),('applied',1),('publishing',3),('applied',3),('publishing',4),('applied',4),('publishing',1),('applied',1),('publishing',5),('applied',5),('publishing',5),('applied',5),('publishing',4),('applied',4)]
+published parts' expiry: [('(\'t1\',\'P\',\'A\',\'2026-11-01 00:00:00\')','2036-11-01 00:00:00'),('(\'t4\',\'P\',\'B\',\'2026-11-01 00:00:00\')','2036-11-01 00:00:00'),('(\'t4\',\'P\',\'A\',\'2026-11-01 00:00:00\')','2036-11-01 00:00:00'),('(\'t1\',\'P\',\'A\',\'2026-12-01 00:00:00\')','2036-12-01 00:00:00')]

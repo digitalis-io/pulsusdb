@@ -1,0 +1,2 @@
+several rounds=31 pulsusdb_cpu_us p25=438 median=544 p75=752 statement_bytes=9228
+union rounds=31 pulsusdb_cpu_us p25=385 median=420 p75=669 statement_bytes=9420

@@ -1,0 +1,4 @@
+d19-single-b-restart-alone-1 ping_ms=2403 first_query_ms=2558
+d19-single-b-restart-alone-2 ping_ms=1733 first_query_ms=1820
+d19-single-b-restart-alone-3 ping_ms=3747 first_query_ms=3919
+MemoryResident	939839488
