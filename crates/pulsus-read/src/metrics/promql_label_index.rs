@@ -448,6 +448,16 @@ impl LabelIndex {
             .map(|(&sym, ids)| (self.symbols.get(sym), ids.as_slice()))
     }
 
+    /// Every series of `metric_name` the index lists, matched or not.
+    pub(crate) fn metric_fingerprints(&self, metric_name: &str) -> Vec<Fingerprint> {
+        self.symbols
+            .lookup(metric_name)
+            .and_then(|sym| self.by_metric.get(&sym))
+            .map_or_else(Vec::new, |ids| {
+                ids.iter().map(|&id| self.fingerprint(id)).collect()
+            })
+    }
+
     /// The series of `metric_name` that every matcher selects, in ID order.
     /// `Err` names the first regex that cannot be evaluated in process,
     /// met at the first candidate that needs it.

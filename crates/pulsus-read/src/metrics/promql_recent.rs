@@ -20,7 +20,7 @@ use pulsus_promql::{
     Annotations, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue, RangeSeries,
     Sample, SelectorId, SeriesData,
 };
-use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
+use pulsus_recent::promql::{Coverage, GatherCounts, Gathered, PromqlStore, Read, Value};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine};
 use super::labels::LabelledResolution;
@@ -181,6 +181,9 @@ struct Selected {
     labels: HashMap<Fingerprint, LabelSet>,
     lo: i64,
     hi: i64,
+    /// The metric's name prefix and every series of it the snapshot that
+    /// resolved `ids` lists; `None` when the selector reads no series.
+    coverage: Option<(u32, Vec<Fingerprint>)>,
 }
 
 fn now_ms() -> i64 {
@@ -359,32 +362,38 @@ impl MetricsEngine {
             return decline(Outcome::Rollup);
         }
         // 4 (Q1): every selector names one metric and the label cache lists
-        // its series.
+        // its series. The snapshot that resolves a selector also lists every
+        // series of its metric, for the coverage check under the store's
+        // lock.
         let mut selected = Vec::with_capacity(plan.selectors.len());
         for sel in &plan.selectors {
             let Some(name) = sel.metric_name.as_deref() else {
                 return decline(Outcome::Resolution);
             };
             let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
-            let pairs = match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                Ok(true) => match self.resolver.resolve_labelled(
-                    tenant,
-                    name,
-                    &sel.matchers,
-                    DataWindow {
-                        start_ms: lo,
-                        end_ms: hi,
+            let (pairs, coverage) =
+                match super::labels::concrete_name_matches(&sel.name_matchers, name) {
+                    Ok(true) => match self.resolver.resolve_labelled_listed(
+                        tenant,
+                        name,
+                        &sel.matchers,
+                        DataWindow {
+                            start_ms: lo,
+                            end_ms: hi,
+                        },
+                    ) {
+                        (LabelledResolution::Series(pairs), listed) => (
+                            pairs,
+                            Some((pulsus_model::series_name_prefix(name), listed)),
+                        ),
+                        (LabelledResolution::SqlFallback { .. }, _) => {
+                            return decline(Outcome::Resolution);
+                        }
                     },
-                ) {
-                    LabelledResolution::Series(pairs) => pairs,
-                    LabelledResolution::SqlFallback { .. } => {
-                        return decline(Outcome::Resolution);
-                    }
-                },
-                // The selector reads no series.
-                Ok(false) => Vec::new(),
-                Err(_) => return decline(Outcome::Resolution),
-            };
+                    // The selector reads no series.
+                    Ok(false) => (Vec::new(), None),
+                    Err(_) => return decline(Outcome::Resolution),
+                };
             let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
             ids.sort_unstable();
             selected.push(Selected {
@@ -394,6 +403,7 @@ impl MetricsEngine {
                 labels: pairs.into_iter().collect(),
                 lo,
                 hi,
+                coverage,
             });
         }
         if let Some(hook) = &self.recent_resolution_hook {
@@ -412,7 +422,10 @@ impl MetricsEngine {
                 ids: &s.ids,
                 lo: s.lo,
                 hi: s.hi,
-                coverage: None,
+                coverage: s.coverage.as_ref().map(|(name_prefix, listed)| Coverage {
+                    name_prefix: *name_prefix,
+                    listed,
+                }),
             })
             .collect();
         // The labels and names the merged series will carry, counted as
@@ -436,11 +449,7 @@ impl MetricsEngine {
                 n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
             })
             .sum();
-        // The label cache lists no series registered after its last pass
-        // started; a series the store gained since then would be missing
-        // from a memory answer.
-        let cache_pass_ms = self.resolver.sweep_time_ms(tenant).unwrap_or(i64::MIN);
-        let mut newer_series = false;
+        let mut uncovered = false;
         let mut observed = RequestBytes { route, bytes: None };
         let mut predicted: Option<u64> = None;
         let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
@@ -454,8 +463,11 @@ impl MetricsEngine {
             // 7: the bytes predicted from the counts; over the limit, nothing
             // is copied. Otherwise each read's vectors are sized once.
             |c: &GatherCounts| {
-                if c.newest_series_ms >= cache_pass_ms {
-                    newer_series = true;
+                // Every series the store holds of a selector's metric is
+                // one its snapshot lists: matched, or shown not to match.
+                // Any other would be missing from a memory answer.
+                if c.held != c.held_listed {
+                    uncovered = true;
                     return false;
                 }
                 let nf: usize = c.floats.iter().sum();
@@ -532,7 +544,7 @@ impl MetricsEngine {
         drop(reads);
         match gathered {
             Gathered::Incomplete => return decline(Outcome::Incomplete),
-            Gathered::Declined if newer_series => return decline(Outcome::Resolution),
+            Gathered::Declined if uncovered => return decline(Outcome::Resolution),
             Gathered::Declined => return decline(Outcome::OverLimitGather),
             Gathered::Stopped => return decline(Outcome::OverLimitGather),
             Gathered::Done if gathered_bytes.get() > limit => {

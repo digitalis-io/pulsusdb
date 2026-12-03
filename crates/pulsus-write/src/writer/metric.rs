@@ -198,7 +198,7 @@ fn recent_rows(
                 tenant: &r.org_id,
                 received_ms: r.received_ms,
                 fingerprint: r.fingerprint,
-                name_prefix: 0,
+                name_prefix: pulsus_model::series_name_prefix(&r.metric_name),
                 unix_milli: r.unix_milli,
                 value,
             })

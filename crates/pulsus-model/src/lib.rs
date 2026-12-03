@@ -18,7 +18,8 @@ pub use canonical::{
 };
 pub use fingerprint::{
     SERIES_NAME_PREFIX_BITS, build_metric_buffer, build_series_buffer, build_stream_buffer,
-    compose128, metric_fingerprint, raw_cityhash64, series_fingerprint, stream_fingerprint,
+    compose128, metric_fingerprint, raw_cityhash64, series_fingerprint, series_name_prefix,
+    stream_fingerprint,
 };
 pub use float_histogram::{
     Bucket as FloatBucket, CombineOp, CombineOutcome, CounterResetHint, FloatHistogram,

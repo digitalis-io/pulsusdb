@@ -112,9 +112,6 @@ pub struct GatherCounts {
     /// series the store holds of that metric is in the snapshot.
     pub held: Vec<usize>,
     pub held_listed: Vec<usize>,
-    /// Wall-clock milliseconds when the tenant last gained a series the
-    /// store did not hold; `i64::MIN` when it holds none.
-    pub newest_series_ms: i64,
 }
 
 /// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
@@ -145,10 +142,8 @@ struct Inner {
 struct TenantStore {
     series: HashMap<Fingerprint, SeriesBuf>,
     complete_since_ms: i64,
-    /// Wall-clock milliseconds when a commit last added a series the store
-    /// did not hold: the label cache lists no series registered after its
-    /// last pass started, so a read compares the two.
-    newest_series_ms: i64,
+    /// Per metric name prefix, the series held under it.
+    by_prefix: HashMap<u32, u32>,
     /// This tenant's overhead plus every series' charge.
     bytes: u64,
 }
@@ -160,6 +155,8 @@ struct SeriesBuf {
     /// `(unix_milli, columns)`, ascending by stamp.
     hists: VecDeque<(i64, Box<HistogramColumns>)>,
     charge: u64,
+    /// The series' metric name prefix, its key in `by_prefix`.
+    name_prefix: u32,
 }
 
 impl PromqlStore {
@@ -222,8 +219,11 @@ impl PromqlStore {
                 let buf = match tenant.series.entry(row.fingerprint) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        tenant.newest_series_ms = tenant.newest_series_ms.max(wall_ms());
-                        e.insert(SeriesBuf::default())
+                        *tenant.by_prefix.entry(row.name_prefix).or_insert(0) += 1;
+                        e.insert(SeriesBuf {
+                            name_prefix: row.name_prefix,
+                            ..SeriesBuf::default()
+                        })
                     }
                 };
                 let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
@@ -467,11 +467,21 @@ impl PromqlStore {
             hist_heap_bytes: 0,
             held: vec![0; reads.len()],
             held_listed: vec![0; reads.len()],
-            newest_series_ms: i64::MIN,
         };
         if let Some(t) = t {
-            counts.newest_series_ms = t.newest_series_ms;
             for (i, read) in reads.iter().enumerate() {
+                if let Some(c) = read.coverage {
+                    counts.held[i] = t.by_prefix.get(&c.name_prefix).copied().unwrap_or(0) as usize;
+                    counts.held_listed[i] = c
+                        .listed
+                        .iter()
+                        .filter(|fp| {
+                            t.series
+                                .get(fp)
+                                .is_some_and(|s| s.name_prefix == c.name_prefix)
+                        })
+                        .count();
+                }
                 for id in read.ids {
                     let Some(s) = t.series.get(id) else {
                         continue;
@@ -542,13 +552,6 @@ impl PromqlStore {
     }
 }
 
-/// Wall-clock milliseconds, as the label cache stamps its passes.
-fn wall_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
-}
-
 /// `x + delta`, `delta` signed; the count never goes below zero by
 /// construction (it holds every charge a delta takes back).
 fn add(x: u64, delta: i64) -> u64 {
@@ -566,7 +569,7 @@ fn tenant_mut<'a>(
             TenantStore {
                 series: HashMap::new(),
                 complete_since_ms: i64::MIN,
-                newest_series_ms: i64::MIN,
+                by_prefix: HashMap::new(),
                 bytes: 0,
             },
         );
@@ -583,6 +586,7 @@ fn map_charge(tenants: &HashMap<Arc<str>, TenantStore>) -> u64 {
 /// control bytes, its struct, its name.
 fn tenant_charge(name: &str, t: &TenantStore) -> u64 {
     t.series.capacity() as u64 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
+        + t.by_prefix.capacity() as u64 * (size_of::<(u32, u32)>() as u64 + 1)
         + size_of::<TenantStore>() as u64
         + name.len() as u64
         + 64
@@ -642,8 +646,9 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
         s.hists.pop_front();
     }
     if s.floats.is_empty() && s.hists.is_empty() {
-        let charge = s.charge as i64;
+        let (charge, prefix) = (s.charge as i64, s.name_prefix);
         tenant.series.remove(fp);
+        forget_prefix(&mut tenant.by_prefix, prefix);
         return -charge;
     }
     if s.floats.len() < s.floats.capacity() / 4 {
@@ -655,6 +660,26 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
     recharge(s)
 }
 
+/// One series of `prefix` is gone.
+fn forget_prefix(by_prefix: &mut HashMap<u32, u32>, prefix: u32) {
+    if let std::collections::hash_map::Entry::Occupied(mut e) = by_prefix.entry(prefix) {
+        *e.get_mut() -= 1;
+        if *e.get() == 0 {
+            e.remove();
+        }
+    }
+}
+
+/// Shrinks a tenant's maps left under a quarter of their capacity.
+fn shrink_maps(t: &mut TenantStore) {
+    if t.series.len() < t.series.capacity() / 4 {
+        t.series.shrink_to_fit();
+    }
+    if t.by_prefix.len() < t.by_prefix.capacity() / 4 {
+        t.by_prefix.shrink_to_fit();
+    }
+}
+
 /// The sweep's last step, under its last hold: shrinks series maps left
 /// under a quarter of their capacity, drops tenants with no series whose
 /// bound is no later than `cutoff`, shrinks the tenant map likewise.
@@ -662,9 +687,11 @@ fn finish_expiry(inner: &mut Inner, cutoff: i64) {
     let map_before = map_charge(&inner.tenants);
     let mut delta: i64 = 0;
     for (name, t) in inner.tenants.iter_mut() {
-        if t.series.len() < t.series.capacity() / 4 {
+        if t.series.len() < t.series.capacity() / 4
+            || t.by_prefix.len() < t.by_prefix.capacity() / 4
+        {
             let before = tenant_charge(name, t);
-            t.series.shrink_to_fit();
+            shrink_maps(t);
             let d = tenant_charge(name, t) as i64 - before as i64;
             t.bytes = add(t.bytes, d);
             delta += d;
@@ -696,6 +723,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
     let mut delta: i64 = 0;
     let mut lost = false;
     let mut emptied: u64 = 0;
+    let by_prefix = &mut tenant.by_prefix;
     tenant.series.retain(|_, s| {
         let (f0, h0) = (s.floats.len(), s.hists.len());
         while s.floats.front().is_some_and(|e| e.0 < before) {
@@ -708,6 +736,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
         lost |= f_lost || h_lost;
         if s.floats.is_empty() && s.hists.is_empty() {
             emptied += s.charge;
+            forget_prefix(by_prefix, s.name_prefix);
             return false;
         }
         if (fit && f_lost) || s.floats.len() < s.floats.capacity() / 4 {
@@ -719,9 +748,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
         delta += recharge(s);
         true
     });
-    if tenant.series.len() < tenant.series.capacity() / 4 {
-        tenant.series.shrink_to_fit();
-    }
+    shrink_maps(tenant);
     let overhead_after = tenant_charge(name, tenant);
     tenant.bytes = add(
         tenant.bytes,
@@ -816,6 +843,7 @@ mod tests {
         for (name, t) in &g.tenants {
             total += t.series.capacity() as u64
                 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
+                + t.by_prefix.capacity() as u64 * 9
                 + size_of::<TenantStore>() as u64
                 + name.len() as u64
                 + 64;
@@ -1314,51 +1342,6 @@ mod tests {
         s.commit(&[float("t", 1, base, 1.0)]);
         s.commit(&[float("t", 1, base + 1, 1.0), float("t", 2, base, 1.0)]);
         assert_eq!(s.commit_seconds().snapshot().count, 2);
-    }
-
-    /// The counts carry when the tenant last gained a series the store did
-    /// not hold: a new series moves it, another sample of a held one does
-    /// not.
-    #[test]
-    fn the_counts_say_when_the_tenant_last_gained_a_series() {
-        let s = store(1 << 30);
-        let base = 100 * MIN;
-        let wall = |s: &PromqlStore| {
-            let mut seen = i64::MIN;
-            let ids = [fp(1)];
-            s.gather(
-                "t",
-                base + MIN,
-                &[Read {
-                    ids: &ids,
-                    lo: base - 1,
-                    hi: base + MIN,
-                    coverage: None,
-                }],
-                |c| {
-                    seen = c.newest_series_ms;
-                    true
-                },
-                |_, _, _, _| ControlFlow::Continue(()),
-            );
-            seen
-        };
-        let before = now_wall_ms();
-        s.commit(&[float("t", 1, base, 1.0)]);
-        let first = wall(&s);
-        assert!(first >= before, "{first} before {before}");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        s.commit(&[float("t", 1, base + 1_000, 2.0)]);
-        assert_eq!(wall(&s), first, "a held series is not new");
-        s.commit(&[float("t", 2, base + 1_000, 2.0)]);
-        assert!(wall(&s) > first, "a new series moves it");
-    }
-
-    fn now_wall_ms() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_millis() as i64
     }
 
     fn pfp(prefix: u32, k: u128) -> Fingerprint {
