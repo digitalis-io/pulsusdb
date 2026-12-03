@@ -1887,10 +1887,10 @@ async fn stale_markers_and_nan_at_the_levels() {
     skip_unless_live!();
     let client = ChClient::new(test_config()).await.expect("connect");
     let db = DB_STALE.name();
-    // Issue #931: `c3`'s runs end about 60 to 84 hours ago. A run the view
-    // builds starts no more than `H` hours back, and a last-sample row is
-    // kept `⌈H ÷ 24⌉ + 1` days after its day, so 72 landing hours keep the
-    // row these older runs need.
+    // Issue #931: `c3`'s first run ends 60 to under 84 hours ago, its second
+    // 24 to under 48. A view run starts at most `H` hours back and a
+    // last-sample row lives `⌈H ÷ 24⌉ + 1` days past its day, so 72 landing
+    // hours keep the row the second run needs.
     let ctx = RenderCtx {
         metrics_landing_retention_hours: 72,
         ..part_a(db, 7)
