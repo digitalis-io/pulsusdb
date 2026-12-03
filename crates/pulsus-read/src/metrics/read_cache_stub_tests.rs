@@ -65,6 +65,7 @@ fn poll_rig() -> (ReadCache, LevelSlot) {
     cache.commit_poll(PollRead {
         lag: Some((T - 5_000, 3)),
         watermarks: Some((T - 5_000, vec![(60_000, 777)])),
+        shard_watermarks: Vec::new(),
         identity: (T - 5_000, vec!["db".to_string()]),
     });
     (cache, levels)
@@ -214,6 +215,7 @@ async fn w1_case(fail: bool) -> (Header, u64, usize) {
     cache.commit_poll(PollRead {
         lag: None,
         watermarks: None,
+        shard_watermarks: Vec::new(),
         identity: (T, vec!["db".to_string()]),
     });
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
@@ -294,6 +296,7 @@ mod t19 {
         c.commit_poll(PollRead {
             lag: None,
             watermarks: Some((T, vec![(60_000, T - 600_000)])),
+            shard_watermarks: Vec::new(),
             identity: (T, vec!["db".to_string()]),
         });
     }
