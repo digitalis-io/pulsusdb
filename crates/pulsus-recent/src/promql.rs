@@ -161,6 +161,17 @@ impl PromqlStore {
         if rows.is_empty() {
             return;
         }
+        let started = std::time::Instant::now();
+        self.commit_locked(rows);
+        self.commit_ns
+            .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+    }
+
+    /// [`PromqlStore::commit`] once timed: each row's series is first
+    /// trimmed of what is older than the row's receipt less the window, so
+    /// a live series is kept short by its own samples and the sweep finds
+    /// little.
+    fn commit_locked(&self, rows: &[Committed<'_>]) {
         let mut guard = self.inner.write().expect("recent store lock");
         let inner = &mut *guard;
         let map_before = map_charge(&inner.tenants);
@@ -183,6 +194,13 @@ impl PromqlStore {
                     continue;
                 }
                 let buf = tenant.series.entry(row.fingerprint).or_default();
+                let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
+                while buf.floats.front().is_some_and(|e| e.0 < cutoff) {
+                    buf.floats.pop_front();
+                }
+                while buf.hists.front().is_some_and(|e| e.0 < cutoff) {
+                    buf.hists.pop_front();
+                }
                 match row.value {
                     Value::Float(bits) => {
                         let item = (row.unix_milli, bits);
@@ -243,37 +261,72 @@ impl PromqlStore {
         inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
     }
 
-    /// Drops every sample stamped before `now_ms - WINDOW_MS`, every series
-    /// left empty, and every tenant that holds no series and whose bound is
-    /// no later than that, so dropping it never lowers its bound. A
-    /// container left at under a quarter of its capacity is shrunk.
+    /// The sweep for series that stopped receiving samples: drops every
+    /// sample stamped before `now_ms - WINDOW_MS`, walking the series
+    /// [`EXPIRE_CHUNK`] at a time and taking the write lock once per chunk,
+    /// so no commit waits for a pass over the whole store. A deque left
+    /// under a quarter of its capacity is shrunk and an empty one dropped.
+    /// After the last chunk: a series map left under a quarter is shrunk, a
+    /// tenant with no series whose bound is no later than the cutoff is
+    /// dropped (so dropping it never lowers its bound), and the tenant map
+    /// is shrunk likewise. Correct between chunks: a gather holds the read
+    /// lock across its bound check and its read, and every sample a chunk
+    /// removes is older than `now_ms - WINDOW_MS`, below any bound a later
+    /// gather computes.
     pub fn expire(&self, now_ms: i64) {
         let cutoff = now_ms.saturating_sub(WINDOW_MS);
-        let mut guard = self.inner.write().expect("recent store lock");
-        let inner = &mut *guard;
-        let map_before = map_charge(&inner.tenants);
-        let mut freed: u64 = 0;
-        for (name, tenant) in inner.tenants.iter_mut() {
-            let before = tenant.bytes;
-            drop_before(name, tenant, cutoff, false);
-            freed += before - tenant.bytes;
+        // The keys, read under the shared lock: commits wait for this copy
+        // only, and gathers not at all.
+        let keys: Vec<(Arc<str>, Fingerprint)> = {
+            let guard = self.inner.read().expect("recent store lock");
+            guard
+                .tenants
+                .iter()
+                .flat_map(|(name, t)| t.series.keys().map(move |fp| (Arc::clone(name), *fp)))
+                .collect()
+        };
+        let mut chunks = keys.chunks(EXPIRE_CHUNK).peekable();
+        if chunks.peek().is_none() {
+            let mut guard = self.inner.write().expect("recent store lock");
+            self.note_expire_hold();
+            finish_expiry(&mut guard, cutoff);
+            return;
         }
-        inner.bytes -= freed;
-        let mut dropped: u64 = 0;
-        inner.tenants.retain(|_, t| {
-            let keep = !t.series.is_empty() || t.complete_since_ms > cutoff;
-            if !keep {
-                dropped += t.bytes;
+        while let Some(chunk) = chunks.next() {
+            let mut guard = self.inner.write().expect("recent store lock");
+            self.note_expire_hold();
+            let inner = &mut *guard;
+            let mut delta: i64 = 0;
+            for run in chunk.chunk_by(|a, b| a.0 == b.0) {
+                let name = &run[0].0;
+                let Some(tenant) = inner.tenants.get_mut(name) else {
+                    continue;
+                };
+                // A removal can leave a tombstone, which lowers the map's
+                // capacity, so its slots are re-charged around the run.
+                let overhead_before = tenant_charge(name, tenant);
+                let mut tenant_delta: i64 = 0;
+                for (_, fp) in run {
+                    tenant_delta += sweep_series(tenant, fp, cutoff);
+                }
+                tenant_delta += tenant_charge(name, tenant) as i64 - overhead_before as i64;
+                tenant.bytes = add(tenant.bytes, tenant_delta);
+                delta += tenant_delta;
             }
-            keep
-        });
-        inner.bytes -= dropped;
-        if inner.tenants.len() < inner.tenants.capacity() / 4 {
-            inner.tenants.shrink_to_fit();
+            inner.bytes = add(inner.bytes, delta);
+            if chunks.peek().is_none() {
+                finish_expiry(inner, cutoff);
+            }
         }
-        let map_after = map_charge(&inner.tenants);
-        inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
     }
+
+    #[cfg(test)]
+    fn note_expire_hold(&self) {
+        self.expire_holds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn note_expire_hold(&self) {}
 
     /// Until the store is within its budget: the tenants considered are the
     /// one holding more than half of the budget if there is one, else all;
@@ -368,13 +421,44 @@ impl PromqlStore {
         A: FnOnce(&GatherCounts) -> bool,
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
-        let _ = admit;
         let guard = self.inner.read().expect("recent store lock");
         let bound = self.complete_since_locked(&guard, tenant, now_ms);
         if reads.iter().any(|r| r.lo < bound) {
             return Gathered::Incomplete;
         }
-        let Some(t) = guard.tenants.get(tenant) else {
+        let t = guard.tenants.get(tenant);
+        // Counted under the same lock as the copy below, so the copy visits
+        // exactly what was counted.
+        let mut counts = GatherCounts {
+            floats: vec![0; reads.len()],
+            hists: vec![0; reads.len()],
+            hist_heap_bytes: 0,
+        };
+        if let Some(t) = t {
+            for (i, read) in reads.iter().enumerate() {
+                for id in read.ids {
+                    let Some(s) = t.series.get(id) else {
+                        continue;
+                    };
+                    let (a, b) = (
+                        s.floats.partition_point(|e| e.0 <= read.lo),
+                        s.floats.partition_point(|e| e.0 <= read.hi),
+                    );
+                    counts.floats[i] += b - a;
+                    let (a, b) = (
+                        s.hists.partition_point(|e| e.0 <= read.lo),
+                        s.hists.partition_point(|e| e.0 <= read.hi),
+                    );
+                    counts.hists[i] += b - a;
+                    counts.hist_heap_bytes +=
+                        s.hists.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
+                }
+            }
+        }
+        if !admit(&counts) {
+            return Gathered::Declined;
+        }
+        let Some(t) = t else {
             return Gathered::Done;
         };
         for (i, read) in reads.iter().enumerate() {
@@ -469,6 +553,18 @@ fn series_charge(s: &SeriesBuf) -> u64 {
         + hists
 }
 
+/// The heap bytes of a histogram's vectors once copied (a copy's capacity
+/// is its length).
+fn hist_heap(h: &HistogramColumns) -> u64 {
+    (h.pos_span_offsets.len() * size_of::<i32>()
+        + h.pos_span_lengths.len() * size_of::<u32>()
+        + h.pos_bucket_deltas.len() * size_of::<i64>()
+        + h.neg_span_offsets.len() * size_of::<i32>()
+        + h.neg_span_lengths.len() * size_of::<u32>()
+        + h.neg_bucket_deltas.len() * size_of::<i64>()
+        + h.custom_values.len() * size_of::<f64>()) as u64
+}
+
 fn hist_charge(h: &HistogramColumns) -> u64 {
     (size_of::<HistogramColumns>()
         + h.pos_span_offsets.capacity() * size_of::<i32>()
@@ -486,6 +582,64 @@ fn recharge(s: &mut SeriesBuf) -> i64 {
     let delta = now as i64 - s.charge as i64;
     s.charge = now;
     delta
+}
+
+/// One series of the sweep: pops what is older than `cutoff`, shrinks a
+/// deque left under a quarter of its capacity, removes the series when
+/// empty. The change in the tenant's bytes.
+fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 {
+    let Some(s) = tenant.series.get_mut(fp) else {
+        return 0;
+    };
+    while s.floats.front().is_some_and(|e| e.0 < cutoff) {
+        s.floats.pop_front();
+    }
+    while s.hists.front().is_some_and(|e| e.0 < cutoff) {
+        s.hists.pop_front();
+    }
+    if s.floats.is_empty() && s.hists.is_empty() {
+        let charge = s.charge as i64;
+        tenant.series.remove(fp);
+        return -charge;
+    }
+    if s.floats.len() < s.floats.capacity() / 4 {
+        s.floats.shrink_to_fit();
+    }
+    if s.hists.len() < s.hists.capacity() / 4 {
+        s.hists.shrink_to_fit();
+    }
+    recharge(s)
+}
+
+/// The sweep's last step, under its last hold: shrinks series maps left
+/// under a quarter of their capacity, drops tenants with no series whose
+/// bound is no later than `cutoff`, shrinks the tenant map likewise.
+fn finish_expiry(inner: &mut Inner, cutoff: i64) {
+    let map_before = map_charge(&inner.tenants);
+    let mut delta: i64 = 0;
+    for (name, t) in inner.tenants.iter_mut() {
+        if t.series.len() < t.series.capacity() / 4 {
+            let before = tenant_charge(name, t);
+            t.series.shrink_to_fit();
+            let d = tenant_charge(name, t) as i64 - before as i64;
+            t.bytes = add(t.bytes, d);
+            delta += d;
+        }
+    }
+    let mut dropped: u64 = 0;
+    inner.tenants.retain(|_, t| {
+        let keep = !t.series.is_empty() || t.complete_since_ms > cutoff;
+        if !keep {
+            dropped += t.bytes;
+        }
+        keep
+    });
+    inner.bytes = add(inner.bytes, delta) - dropped;
+    if inner.tenants.len() < inner.tenants.capacity() / 4 {
+        inner.tenants.shrink_to_fit();
+    }
+    let map_after = map_charge(&inner.tenants);
+    inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
 }
 
 /// Drops `tenant`'s samples stamped before `before`, its series left

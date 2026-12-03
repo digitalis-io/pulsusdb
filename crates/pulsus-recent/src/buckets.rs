@@ -50,7 +50,9 @@ impl Buckets {
 
     /// Counts `value` in the first bucket whose bound is at least it.
     pub fn observe(&self, value: u64) {
-        let _ = value;
+        let i = self.bounds.partition_point(|b| *b < value);
+        self.counts[i].fetch_add(1, Ordering::Relaxed);
+        self.sum.fetch_add(value, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> BucketsSnapshot {

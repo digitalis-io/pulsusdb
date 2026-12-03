@@ -194,7 +194,7 @@ A trace request is also bounded **before** any of that, by a fixed ceiling on th
 | `PULSUS_READ_CACHE_BYTES` | `256MiB` | memory for the read cache of `/api/v1/query_range` answers ([api.md §3.2](api.md)), counted over every allocation an answer keeps; past it the least recently used answer is evicted. `0` turns the cache off. Reader and `all` roles; each process keeps its own. A sample sent more than 60 s after its own timestamp can be missing from the points an answer kept before it arrived, or before the label cache next listed its series, until they are evaluated again, at most an hour after they were first kept (api.md §3.2) |
 | `PULSUS_READ_CACHE_TENANT_SHARE` | `50` | an eviction priority, in percent of `PULSUS_READ_CACHE_BYTES`, `1` to `100`: when room is needed, a tenant whose kept answers hold more than this loses its own least recently used answer first; an answer larger than this share is not kept. It is not a cap: a tenant may hold more while the cache has room |
 | `PULSUS_RECENT_METRICS_BYTES` | `256MiB` | `all` role with `PULSUS_PEERS` set: memory for the metric samples this server committed in the last 15 minutes; an instant `/api/v1/query` whose samples all lie there is answered from it with no ClickHouse statement ([api.md §3.1](api.md)). Past the budget the oldest minute is dropped (a tenant holding more than half loses its own first), and queries reaching into it go to ClickHouse. `0` turns it off |
-| `PULSUS_RECENT_MAX_REQUEST_BYTES` | `16MiB` | the most one memory-answered request may hold: the samples it gathered, the series built from them and the result, checked after gathering, after building the series and after evaluating; past it the request is answered by ClickHouse. One request can pass it by what one evaluation step allocates |
+| `PULSUS_RECENT_MAX_REQUEST_BYTES` | `32MiB` | the most one memory-answered request may hold: the samples it gathers, the series built from them and the result, predicted from the sample counts before any is copied, then checked after gathering, after building the series and after evaluating; past it the request is answered by ClickHouse. One request can pass it by what one evaluation step allocates |
 | `PULSUS_RECENT_MAX_CONCURRENT` | `4` | memory-answered requests at once on this server; a request arriving when all are taken is answered by ClickHouse |
 | `PULSUS_PROFILES_MAX_QUERY_LENGTH` | `24h` | the longest window a profiles query may cover (issue #821, `docs/api.md` §5), measured after the start is raised to the lookback floor; longer is `400 invalid_argument`, `the query time range exceeds the limit`. Must be > 0 |
 | `PULSUS_PROFILES_MAX_QUERY_LOOKBACK` | `7d` | how far back a profiles query may reach: a window's start is raised to now minus this, and a window that ends before it answers empty with no statement sent. Must be > 0 |
@@ -521,7 +521,7 @@ reader:
   read_cache_bytes: 256MiB
   read_cache_tenant_share: 50
   recent_metrics_bytes: 256MiB
-  recent_max_request_bytes: 16MiB
+  recent_max_request_bytes: 32MiB
   recent_max_concurrent: 4
   profiles_max_query_length: 24h
   profiles_max_query_lookback: 7d

@@ -760,7 +760,7 @@ impl Default for ReaderConfig {
             read_cache_bytes: ByteSize(256 * 1024 * 1024),
             read_cache_tenant_share: 50,
             recent_metrics_bytes: ByteSize(256 * 1024 * 1024),
-            recent_max_request_bytes: ByteSize(16 * 1024 * 1024),
+            recent_max_request_bytes: ByteSize(32 * 1024 * 1024),
             recent_max_concurrent: 4,
             profiles_max_query_length: HumanDuration(Duration::from_secs(24 * 3_600)),
             profiles_max_query_lookback: HumanDuration(Duration::from_secs(7 * 86_400)),

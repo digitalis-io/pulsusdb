@@ -20,7 +20,7 @@ use pulsus_promql::{
     Annotations, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue, RangeSeries,
     Sample, SelectorId, SeriesData,
 };
-use pulsus_recent::promql::{Gathered, PromqlStore, Read, Value};
+use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine};
 use super::labels::LabelledResolution;
@@ -278,6 +278,37 @@ fn result_bytes(value: &QueryValue) -> u64 {
     }
 }
 
+/// The labels and name one resolved series carries once merged: the pair
+/// slots and their text.
+fn resolved_label_bytes(ls: &LabelSet) -> u64 {
+    ls.iter()
+        .filter(|(k, _)| *k != "__name__")
+        .map(|(k, v)| (size_of::<(String, String)>() + k.len() + v.len()) as u64)
+        .sum()
+}
+
+/// One `pulsus_recent_request_bytes` observation per request that reached
+/// the gather's prediction: the largest bytes it predicted or counted,
+/// recorded however the request ends.
+struct RequestBytes<'a> {
+    route: &'a RecentRoute,
+    bytes: Option<u64>,
+}
+
+impl RequestBytes<'_> {
+    fn saw(&mut self, bytes: u64) {
+        self.bytes = Some(self.bytes.map_or(bytes, |b| b.max(bytes)));
+    }
+}
+
+impl Drop for RequestBytes<'_> {
+    fn drop(&mut self) {
+        if let Some(b) = self.bytes {
+            self.route.request_bytes.observe(b);
+        }
+    }
+}
+
 impl MetricsEngine {
     /// §6: an instant query answered from this server's memory, or
     /// declined. `Ok(Some(..))` is the answer, and no statement was sent;
@@ -377,23 +408,67 @@ impl MetricsEngine {
                 hi: s.hi,
             })
             .collect();
-        let mut rows: Vec<(Vec<SampleRow>, Vec<HistSampleRow>)> =
-            selected.iter().map(|_| (Vec::new(), Vec::new())).collect();
-        let mut gathered_bytes: u64 = 0;
+        // The labels and names the merged series will carry, counted as
+        // after the merge; known before anything is copied.
+        let label_bytes: u64 = selected
+            .iter()
+            .map(|sel| {
+                sel.labels
+                    .values()
+                    .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
+                    .sum::<u64>()
+            })
+            .sum();
+        let mut observed = RequestBytes { route, bytes: None };
+        let mut predicted: Option<u64> = None;
+        let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
+            std::cell::RefCell::new(selected.iter().map(|_| (Vec::new(), Vec::new())).collect());
+        let gathered_bytes = std::cell::Cell::new(0u64);
         let mut last: Option<(usize, Fingerprint)> = None;
         let gathered = route.store.gather(
             tenant.as_str(),
             now_ms(),
             &reads,
-            |_| true,
+            // 7: the bytes predicted from the counts; over the limit, nothing
+            // is copied. Otherwise each read's vectors are sized once.
+            |c: &GatherCounts| {
+                let nf: usize = c.floats.iter().sum();
+                let nh: usize = c.hists.iter().sum();
+                let gather_pred = (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>())
+                    as u64
+                    + c.hist_heap_bytes;
+                let merged_pred =
+                    ((nf + nh) * size_of::<Sample>()) as u64 + c.hist_heap_bytes + label_bytes;
+                let p = gather_pred.max(merged_pred);
+                predicted = Some(p);
+                if p > limit {
+                    return false;
+                }
+                let mut rows = rows.borrow_mut();
+                for (i, (floats, hists)) in rows.iter_mut().enumerate() {
+                    floats.reserve_exact(c.floats[i]);
+                    hists.reserve_exact(c.hists[i]);
+                }
+                gathered_bytes.set(
+                    rows.iter()
+                        .map(|(f, h)| {
+                            (f.capacity() * size_of::<SampleRow>()
+                                + h.capacity() * size_of::<HistSampleRow>())
+                                as u64
+                        })
+                        .sum(),
+                );
+                true
+            },
             |i, fp, t, v| {
                 // After each id: past the limit, stop.
                 if last != Some((i, fp)) {
-                    if gathered_bytes > limit {
+                    if gathered_bytes.get() > limit {
                         return ControlFlow::Break(());
                     }
                     last = Some((i, fp));
                 }
+                let mut rows = rows.borrow_mut();
                 let (floats, hists) = &mut rows[i];
                 match v {
                     Value::Float(bits) => {
@@ -403,27 +478,37 @@ impl MetricsEngine {
                             unix_milli: t,
                             value: f64::from_bits(bits),
                         });
-                        gathered_bytes +=
-                            ((floats.capacity() - cap) * size_of::<SampleRow>()) as u64;
+                        gathered_bytes.set(
+                            gathered_bytes.get()
+                                + ((floats.capacity() - cap) * size_of::<SampleRow>()) as u64,
+                        );
                     }
                     Value::Hist(c) => {
                         let cap = hists.capacity();
                         let row = hist_row(fp, t, c);
-                        gathered_bytes += hist_row_heap(&row);
+                        gathered_bytes.set(gathered_bytes.get() + hist_row_heap(&row));
                         hists.push(row);
-                        gathered_bytes +=
-                            ((hists.capacity() - cap) * size_of::<HistSampleRow>()) as u64;
+                        gathered_bytes.set(
+                            gathered_bytes.get()
+                                + ((hists.capacity() - cap) * size_of::<HistSampleRow>()) as u64,
+                        );
                     }
                 }
                 ControlFlow::Continue(())
             },
         );
+        if let Some(p) = predicted {
+            observed.saw(p.max(gathered_bytes.get()));
+        }
+        let rows = rows.into_inner();
         drop(reads);
         match gathered {
             Gathered::Incomplete => return decline(Outcome::Incomplete),
             Gathered::Declined => return decline(Outcome::OverLimitGather),
             Gathered::Stopped => return decline(Outcome::OverLimitGather),
-            Gathered::Done if gathered_bytes > limit => return decline(Outcome::OverLimitGather),
+            Gathered::Done if gathered_bytes.get() > limit => {
+                return decline(Outcome::OverLimitGather);
+            }
             Gathered::Done => {}
         }
         // 8: merged per selector by the read path's own rule; the gather
@@ -439,6 +524,7 @@ impl MetricsEngine {
             merged += merged_bytes(&series);
             data.insert(sel.id, series);
         }
+        observed.saw(merged);
         if merged > limit {
             return decline(Outcome::OverLimitMerge);
         }
@@ -472,7 +558,9 @@ impl MetricsEngine {
             Err(_) => return decline(Outcome::Error),
         };
         // 10: the merged series and the result.
-        if merged + result_bytes(&value) > limit {
+        let evaluated_bytes = merged + result_bytes(&value);
+        observed.saw(evaluated_bytes);
+        if evaluated_bytes > limit {
             return decline(Outcome::OverLimitEval);
         }
         route.count(Outcome::Served);
