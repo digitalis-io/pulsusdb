@@ -270,6 +270,36 @@ fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
     metrics::gauge!("pulsus_recent_bytes").set(route.store.bytes() as f64);
     metrics::gauge!("pulsus_recent_series").set(route.store.series() as f64);
     metrics::counter!("pulsus_recent_evictions_total").absolute(route.store.evictions_total());
+    if let Some(peers) = route.peers() {
+        record_peer_metrics(peers);
+    }
+}
+
+/// Issue #917: the peer calls this server made and answered, every label
+/// set from the first scrape, when `PULSUS_PEERS` names other servers.
+fn record_peer_metrics(peers: &pulsus_recent::peer::Peers) {
+    use pulsus_recent::peer::{Call, CallResult, ServedResult};
+    for peer in peers.others() {
+        for call in Call::ALL {
+            for result in CallResult::ALL {
+                metrics::counter!(
+                    "pulsus_peer_calls_total",
+                    "peer" => peer.to_string(),
+                    "call" => call.label(),
+                    "result" => result.label()
+                )
+                .absolute(peers.calls_total(peer, call, result));
+            }
+        }
+    }
+    metrics::counter!("pulsus_peer_bytes_total", "direction" => "sent")
+        .absolute(peers.bytes_sent());
+    metrics::counter!("pulsus_peer_bytes_total", "direction" => "received")
+        .absolute(peers.bytes_received());
+    for result in ServedResult::ALL {
+        metrics::counter!("pulsus_peer_served_total", "result" => result.label())
+            .absolute(peers.served_total(result));
+    }
 }
 
 /// Issue #917: the store's commit time (`pulsus_recent_commit_seconds`) and
@@ -288,6 +318,20 @@ fn render_recent_histograms(route: &pulsus_read::RecentRoute, out: &mut String) 
         &route.request_bytes().snapshot(),
         1.0,
     );
+    if let Some(peers) = route.peers() {
+        render_buckets(
+            out,
+            "pulsus_peer_call_seconds",
+            &peers.call_seconds().snapshot(),
+            1e-9,
+        );
+        render_buckets(
+            out,
+            "pulsus_peer_serve_cpu_seconds",
+            &peers.serve_cpu().snapshot(),
+            1e-9,
+        );
+    }
 }
 
 /// One histogram in the exposition format, cumulative, every bucket from

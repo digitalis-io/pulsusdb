@@ -86,27 +86,286 @@ pub trait AnswerSink {
     fn hist(&mut self, read: usize, id: Fingerprint, t: i64, h: HistogramColumns);
 }
 
+/// The low 96 bits of an id; its read's prefix holds the top 32.
+const LOW_MASK: u128 = (1u128 << 96) - 1;
+
+/// The id's value, through the one route the type leaves open: `Hash`
+/// hands it to a hasher as one `u128`.
+fn raw(id: Fingerprint) -> u128 {
+    use std::hash::{Hash, Hasher};
+    struct Capture(u128);
+    impl Hasher for Capture {
+        fn write(&mut self, _: &[u8]) {
+            unreachable!("a fingerprint hashes as one u128");
+        }
+        fn write_u128(&mut self, v: u128) {
+            self.0 = v;
+        }
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+    let mut c = Capture(0);
+    id.hash(&mut c);
+    c.0
+}
+
+fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn put_zigzag(out: &mut Vec<u8>, v: i64) {
+    put_varint(out, ((v << 1) ^ (v >> 63)) as u64);
+}
+
+fn put_id(out: &mut Vec<u8>, id: Fingerprint) {
+    out.extend_from_slice(&(raw(id) & LOW_MASK).to_le_bytes()[..12]);
+}
+
+fn put_hist(out: &mut Vec<u8>, h: &HistogramColumns) {
+    out.push(h.schema as u8);
+    out.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+    put_varint(out, h.zero_count);
+    put_varint(out, h.count);
+    out.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+    put_varint(out, h.pos_span_offsets.len() as u64);
+    h.pos_span_offsets
+        .iter()
+        .for_each(|v| put_zigzag(out, i64::from(*v)));
+    put_varint(out, h.pos_span_lengths.len() as u64);
+    h.pos_span_lengths
+        .iter()
+        .for_each(|v| put_varint(out, u64::from(*v)));
+    put_varint(out, h.pos_bucket_deltas.len() as u64);
+    h.pos_bucket_deltas.iter().for_each(|v| put_zigzag(out, *v));
+    put_varint(out, h.neg_span_offsets.len() as u64);
+    h.neg_span_offsets
+        .iter()
+        .for_each(|v| put_zigzag(out, i64::from(*v)));
+    put_varint(out, h.neg_span_lengths.len() as u64);
+    h.neg_span_lengths
+        .iter()
+        .for_each(|v| put_varint(out, u64::from(*v)));
+    put_varint(out, h.neg_bucket_deltas.len() as u64);
+    h.neg_bucket_deltas.iter().for_each(|v| put_zigzag(out, *v));
+    put_varint(out, h.custom_values.len() as u64);
+    h.custom_values
+        .iter()
+        .for_each(|v| out.extend_from_slice(&v.to_bits().to_le_bytes()));
+    out.push(h.counter_reset_hint);
+}
+
+/// A cursor over a body; every read past its end is an error.
+struct Cursor<'a> {
+    raw: &'a [u8],
+    at: usize,
+}
+
+const CUT: WireError = WireError("the body ends early");
+
+impl<'a> Cursor<'a> {
+    fn bytes(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        let end = self.at.checked_add(n).ok_or(CUT)?;
+        let b = self.raw.get(self.at..end).ok_or(CUT)?;
+        self.at = end;
+        Ok(b)
+    }
+
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Ok(self.bytes(1)?[0])
+    }
+
+    fn u64_le(&mut self) -> Result<u64, WireError> {
+        Ok(u64::from_le_bytes(
+            self.bytes(8)?.try_into().expect("8 bytes"),
+        ))
+    }
+
+    fn varint(&mut self) -> Result<u64, WireError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            v |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(WireError("a varint is too long"))
+    }
+
+    fn zigzag(&mut self) -> Result<i64, WireError> {
+        let v = self.varint()?;
+        Ok(((v >> 1) as i64) ^ -((v & 1) as i64))
+    }
+
+    /// A count of items each at least `min` bytes, checked against what is
+    /// left so a bad count cannot reserve beyond the body.
+    fn count(&mut self, min: usize) -> Result<usize, WireError> {
+        let n = usize::try_from(self.varint()?).map_err(|_| CUT)?;
+        if n.saturating_mul(min) > self.raw.len() - self.at {
+            return Err(CUT);
+        }
+        Ok(n)
+    }
+
+    fn id(&mut self, prefix: u32) -> Result<Fingerprint, WireError> {
+        let mut b = [0u8; 16];
+        b[..12].copy_from_slice(self.bytes(12)?);
+        Ok(Fingerprint::from_raw(
+            (u128::from(prefix) << 96) | u128::from_le_bytes(b),
+        ))
+    }
+
+    fn i32_zigzag(&mut self) -> Result<i32, WireError> {
+        i32::try_from(self.zigzag()?).map_err(|_| WireError("a span offset is out of range"))
+    }
+
+    fn u32_varint(&mut self) -> Result<u32, WireError> {
+        u32::try_from(self.varint()?).map_err(|_| WireError("a span length is out of range"))
+    }
+
+    fn hist(&mut self) -> Result<HistogramColumns, WireError> {
+        let schema = self.u8()? as i8;
+        let zero_threshold = f64::from_bits(self.u64_le()?);
+        let zero_count = self.varint()?;
+        let count = self.varint()?;
+        let sum = f64::from_bits(self.u64_le()?);
+        let n = self.count(1)?;
+        let pos_span_offsets = (0..n)
+            .map(|_| self.i32_zigzag())
+            .collect::<Result<_, _>>()?;
+        let n = self.count(1)?;
+        let pos_span_lengths = (0..n)
+            .map(|_| self.u32_varint())
+            .collect::<Result<_, _>>()?;
+        let n = self.count(1)?;
+        let pos_bucket_deltas = (0..n).map(|_| self.zigzag()).collect::<Result<_, _>>()?;
+        let n = self.count(1)?;
+        let neg_span_offsets = (0..n)
+            .map(|_| self.i32_zigzag())
+            .collect::<Result<_, _>>()?;
+        let n = self.count(1)?;
+        let neg_span_lengths = (0..n)
+            .map(|_| self.u32_varint())
+            .collect::<Result<_, _>>()?;
+        let n = self.count(1)?;
+        let neg_bucket_deltas = (0..n).map(|_| self.zigzag()).collect::<Result<_, _>>()?;
+        let n = self.count(8)?;
+        let custom_values = (0..n)
+            .map(|_| self.u64_le().map(f64::from_bits))
+            .collect::<Result<_, _>>()?;
+        let counter_reset_hint = self.u8()?;
+        Ok(HistogramColumns {
+            schema,
+            zero_threshold,
+            zero_count,
+            count,
+            sum,
+            pos_span_offsets,
+            pos_span_lengths,
+            pos_bucket_deltas,
+            neg_span_offsets,
+            neg_span_lengths,
+            neg_bucket_deltas,
+            custom_values,
+            counter_reset_hint,
+        })
+    }
+
+    fn end(&self) -> Result<(), WireError> {
+        if self.at == self.raw.len() {
+            Ok(())
+        } else {
+            Err(WireError("bytes past the end"))
+        }
+    }
+}
+
 /// The request for `reads`, unzipped.
 pub fn encode_request(tenant: &str, allowance: u64, reads: &[Read<'_>]) -> Vec<u8> {
-    let _ = (tenant, allowance, reads);
-    Vec::new()
+    let ids: usize = reads.iter().map(|r| r.ids.len()).sum();
+    let mut out = Vec::with_capacity(32 + tenant.len() + reads.len() * 24 + ids * 12);
+    put_varint(&mut out, tenant.len() as u64);
+    out.extend_from_slice(tenant.as_bytes());
+    out.extend_from_slice(&allowance.to_le_bytes());
+    put_varint(&mut out, reads.len() as u64);
+    for r in reads {
+        out.extend_from_slice(&r.name_prefix.to_le_bytes());
+        put_zigzag(&mut out, r.lo);
+        put_zigzag(&mut out, r.hi);
+        put_varint(&mut out, r.ids.len() as u64);
+        for id in r.ids {
+            put_id(&mut out, *id);
+        }
+    }
+    out
 }
 
 /// [`encode_request`]'s inverse.
 pub fn decode_request(raw: &[u8]) -> Result<Request, WireError> {
-    let _ = raw;
-    Err(WireError("not built"))
+    let mut c = Cursor { raw, at: 0 };
+    let n = c.count(1)?;
+    let tenant = std::str::from_utf8(c.bytes(n)?)
+        .map_err(|_| WireError("the tenant is not UTF-8"))?
+        .to_string();
+    let allowance = c.u64_le()?;
+    let n = c.count(7)?;
+    let mut reads = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name_prefix = u32::from_le_bytes(c.bytes(4)?.try_into().expect("4 bytes"));
+        let lo = c.zigzag()?;
+        let hi = c.zigzag()?;
+        let k = c.count(12)?;
+        let ids = (0..k)
+            .map(|_| c.id(name_prefix))
+            .collect::<Result<_, _>>()?;
+        reads.push(WireRead {
+            name_prefix,
+            lo,
+            hi,
+            ids,
+        });
+    }
+    c.end()?;
+    Ok(Request {
+        tenant,
+        allowance,
+        reads,
+    })
 }
+
+const COMPLETE: u8 = 0;
+const INCOMPLETE: u8 = 1;
 
 /// The incomplete answer, unzipped.
 pub fn incomplete_answer() -> Vec<u8> {
-    Vec::new()
+    vec![INCOMPLETE]
 }
 
-/// A complete answer, fed by a gather's three callbacks in their order.
-#[derive(Debug, Default)]
+/// A complete answer, fed by a gather's three callbacks in their order;
+/// one series' samples are held until its id changes, since its counts
+/// come first.
+#[derive(Debug)]
 pub struct AnswerEncoder {
     out: Vec<u8>,
+    series: Option<(usize, Fingerprint)>,
+    floats: (u64, Vec<u8>, i64),
+    hists: (u64, Vec<u8>, i64),
+}
+
+impl Default for AnswerEncoder {
+    fn default() -> Self {
+        AnswerEncoder {
+            out: vec![COMPLETE],
+            series: None,
+            floats: (0, Vec::new(), 0),
+            hists: (0, Vec::new(), 0),
+        }
+    }
 }
 
 impl AnswerEncoder {
@@ -116,23 +375,69 @@ impl AnswerEncoder {
 
     /// The first section, from the gather's counts.
     pub fn counts(&mut self, c: &GatherCounts) {
-        let _ = c;
+        for i in 0..c.floats.len() {
+            put_varint(&mut self.out, c.floats[i] as u64);
+            put_varint(&mut self.out, c.hists[i] as u64);
+            put_varint(&mut self.out, c.series[i] as u64);
+            put_varint(&mut self.out, c.unrequested[i] as u64);
+        }
     }
 
     /// One unrequested id of `read`.
     pub fn unrequested(&mut self, read: usize, id: Fingerprint) -> ControlFlow<()> {
-        let _ = (read, id);
+        let _ = read;
+        put_id(&mut self.out, id);
         ControlFlow::Continue(())
     }
 
     /// One sample of `read`'s series `id`.
-    pub fn sample(&mut self, read: usize, id: Fingerprint, t: i64, v: Value<'_>) -> ControlFlow<()> {
-        let _ = (read, id, t, v);
+    pub fn sample(
+        &mut self,
+        read: usize,
+        id: Fingerprint,
+        t: i64,
+        v: Value<'_>,
+    ) -> ControlFlow<()> {
+        if self.series != Some((read, id)) {
+            self.flush();
+            self.series = Some((read, id));
+        }
+        match v {
+            Value::Float(bits) => {
+                let (n, buf, prev) = &mut self.floats;
+                put_zigzag(buf, t.wrapping_sub(*prev));
+                buf.extend_from_slice(&bits.to_le_bytes());
+                *prev = t;
+                *n += 1;
+            }
+            Value::Hist(h) => {
+                let (n, buf, prev) = &mut self.hists;
+                put_zigzag(buf, t.wrapping_sub(*prev));
+                put_hist(buf, h);
+                *prev = t;
+                *n += 1;
+            }
+        }
         ControlFlow::Continue(())
     }
 
+    /// Writes the held series' record.
+    fn flush(&mut self) {
+        let Some((_, id)) = self.series.take() else {
+            return;
+        };
+        put_id(&mut self.out, id);
+        for (n, buf, prev) in [&mut self.floats, &mut self.hists] {
+            put_varint(&mut self.out, *n);
+            self.out.append(buf);
+            *n = 0;
+            *prev = 0;
+        }
+    }
+
     /// The answer, unzipped.
-    pub fn finish(self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
+        self.flush();
         self.out
     }
 }
@@ -144,19 +449,91 @@ pub fn decode_answer(
     prefixes: &[u32],
     sink: &mut dyn AnswerSink,
 ) -> Result<AnswerStatus, WireError> {
-    let _ = (raw, prefixes, sink);
-    Err(WireError("not built"))
+    let mut c = Cursor { raw, at: 0 };
+    match c.u8()? {
+        INCOMPLETE => {
+            c.end()?;
+            return Ok(AnswerStatus::Incomplete);
+        }
+        COMPLETE => {}
+        _ => return Err(WireError("an unknown status")),
+    }
+    let mut counts = Vec::with_capacity(prefixes.len());
+    for _ in prefixes {
+        let as_usize = |v: u64| usize::try_from(v).map_err(|_| CUT);
+        counts.push(ReadCounts {
+            floats: as_usize(c.varint()?)?,
+            hists: as_usize(c.varint()?)?,
+            series: as_usize(c.varint()?)?,
+            unrequested: as_usize(c.varint()?)?,
+        });
+    }
+    // Every float takes at least 9 bytes, every histogram 28, every id 12:
+    // counts past what is left are refused before the caller reserves.
+    let left = raw.len() - c.at;
+    let least = counts.iter().fold(0usize, |acc, k| {
+        acc.saturating_add(k.floats.saturating_mul(9))
+            .saturating_add(k.hists.saturating_mul(28))
+            .saturating_add(k.series.saturating_mul(14))
+            .saturating_add(k.unrequested.saturating_mul(12))
+    });
+    if least > left {
+        return Err(CUT);
+    }
+    sink.counts(&counts);
+    for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
+        for _ in 0..k.unrequested {
+            sink.unrequested(i, c.id(*prefix)?);
+        }
+    }
+    for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
+        let (mut floats, mut hists) = (0usize, 0usize);
+        for _ in 0..k.series {
+            let id = c.id(*prefix)?;
+            let mut t = 0i64;
+            for _ in 0..c.count(9)? {
+                t = t.wrapping_add(c.zigzag()?);
+                sink.float(i, id, t, c.u64_le()?);
+                floats += 1;
+            }
+            let mut t = 0i64;
+            for _ in 0..c.count(28)? {
+                t = t.wrapping_add(c.zigzag()?);
+                sink.hist(i, id, t, c.hist()?);
+                hists += 1;
+            }
+        }
+        if (floats, hists) != (k.floats, k.hists) {
+            return Err(WireError("the rows differ from the counts"));
+        }
+    }
+    c.end()?;
+    Ok(AnswerStatus::Complete)
 }
 
-/// `raw` gzipped at level 7.
+/// `raw` gzipped at level 7, as the server's responses are.
 pub fn gzip(raw: &[u8]) -> Vec<u8> {
-    raw.to_vec()
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2 + 64),
+        flate2::Compression::new(7),
+    );
+    enc.write_all(raw).expect("writing to memory");
+    enc.finish().expect("writing to memory")
 }
 
 /// `body` gunzipped; more than `limit` bytes out is an error.
 pub fn gunzip(body: &[u8], limit: u64) -> Result<Vec<u8>, WireError> {
-    let _ = limit;
-    Ok(body.to_vec())
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(body)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| WireError("not gzip"))?;
+    if out.len() as u64 > limit {
+        return Err(WireError("past the limit once unzipped"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -301,7 +678,12 @@ mod tests {
         let nan = 0x7FF8_0000_0000_0001u64;
         let _ = enc.sample(1, fp(q, 5), -10, Value::Float(nan));
         let _ = enc.sample(1, fp(q, 5), 20, Value::Float((-0.0f64).to_bits()));
-        let _ = enc.sample(2, fp(r, 1 << 95), 1_700_000_000_001, Value::Float(3.5f64.to_bits()));
+        let _ = enc.sample(
+            2,
+            fp(r, 1 << 95),
+            1_700_000_000_001,
+            Value::Float(3.5f64.to_bits()),
+        );
         let _ = enc.sample(2, fp(r, 1 << 95), 1_700_000_000_001, Value::Hist(&h));
         let raw = enc.finish();
         let mut got = Got::default();
@@ -335,7 +717,14 @@ mod tests {
             decode_answer(&raw, &prefixes, &mut Got::default()),
             Ok(AnswerStatus::Incomplete)
         );
-        assert!(decode_answer(&raw[..raw.len().saturating_sub(1)], &prefixes, &mut Got::default()).is_err());
+        assert!(
+            decode_answer(
+                &raw[..raw.len().saturating_sub(1)],
+                &prefixes,
+                &mut Got::default()
+            )
+            .is_err()
+        );
 
         let body = b"a body that crosses the network".repeat(20);
         assert_eq!(gunzip(&gzip(&body), 1 << 20), Ok(body.clone()));

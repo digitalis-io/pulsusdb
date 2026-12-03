@@ -2,10 +2,18 @@
 //! `PULSUS_PEERS`, on `PULSUS_PEER_LISTEN`: its status, and the samples
 //! its recent store holds for a PromQL instant query.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
-use pulsus_recent::peer::Peers;
-use pulsus_recent::promql::PromqlStore;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use http_body_util::{BodyExt, Limited};
+use pulsus_recent::peer::{Peers, SAMPLES_PATH, SECRET_HEADER, SUMMARY_PATH, ServedResult};
+use pulsus_recent::promql::{Gathered, PromqlStore};
+use pulsus_recent::wire;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -28,10 +36,14 @@ pub(crate) struct PeerState {
     pub hold: Option<Arc<tokio::sync::Notify>>,
 }
 
-/// The listener's routes.
+/// The listener's routes. Every call must carry the shared secret.
 pub(crate) fn router(state: PeerState) -> axum::Router {
-    let _ = state;
     axum::Router::new()
+        .route(SUMMARY_PATH, axum::routing::get(summary))
+        .route(SAMPLES_PATH, axum::routing::post(samples))
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::middleware::from_fn_with_state(state.clone(), secret))
+        .with_state(state)
 }
 
 /// Binds `addr` and serves [`router`] on it, over TLS when `tls` is set.
@@ -46,9 +58,139 @@ pub(crate) async fn bind_and_serve(
             addr: addr.to_string(),
             source,
         })?;
-    let _ = tls;
     let app = router(state);
     Ok(tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let served = match tls {
+            Some(tls) => axum::serve(crate::tls::TlsListener::new(listener, tls), app).await,
+            None => axum::serve(listener, app).await,
+        };
+        if let Err(err) = served {
+            tracing::error!(error = %err, "the peer listener exited with an error");
+        }
     }))
+}
+
+/// A call without the shared secret is refused.
+async fn secret(State(state): State<PeerState>, req: Request, next: Next) -> Response {
+    let presented = req
+        .headers()
+        .get(SECRET_HEADER)
+        .is_some_and(|v| state.peers.secret_matches(v.as_bytes()));
+    if !presented {
+        state.peers.served(ServedResult::Unauthorized);
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+fn gzipped(body: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_ENCODING, "gzip"),
+            (header::CONTENT_TYPE, "application/octet-stream"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+async fn summary(State(state): State<PeerState>) -> Response {
+    gzipped(wire::gzip(&state.peers.summary_body()))
+}
+
+/// The thread's CPU time so far, in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the call's duration.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    if rc != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+async fn samples(State(state): State<PeerState>, body: Body) -> Response {
+    let Ok(permit) = Arc::clone(&state.slots).try_acquire_owned() else {
+        state.peers.served(ServedResult::Busy);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match Limited::new(body, state.limit as usize).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            state.peers.served(ServedResult::OverLimit);
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    if let Some(hold) = &state.hold {
+        hold.notified().await;
+    }
+    let st = state.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let cpu = thread_cpu_ns();
+        let built = answer(&st, &body);
+        st.peers
+            .serve_cpu()
+            .observe(thread_cpu_ns().saturating_sub(cpu));
+        built
+    })
+    .await;
+    let (result, response) = match built {
+        Ok(Ok((result, body))) => (result, gzipped(body)),
+        Ok(Err((result, status))) => (result, status.into_response()),
+        Err(_) => (
+            ServedResult::Error,
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ),
+    };
+    state.peers.served(result);
+    response
+}
+
+type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
+
+/// One samples answer, gzipped: decoded, gathered under the store's lock
+/// and encoded as the gather visits.
+fn answer(state: &PeerState, body: &[u8]) -> Built {
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let raw = wire::gunzip(body, state.limit).map_err(|_| bad)?;
+    let req = wire::decode_request(&raw).map_err(|_| bad)?;
+    let reads = req.reads();
+    let cap = req.allowance.min(state.limit);
+    let enc = RefCell::new(wire::AnswerEncoder::new());
+    let gathered = state.store.gather(
+        &req.tenant,
+        wall_ms(),
+        &reads,
+        |c| {
+            if pulsus_read::gather_bytes(c) > cap {
+                return false;
+            }
+            enc.borrow_mut().counts(c);
+            true
+        },
+        |i, id| enc.borrow_mut().unrequested(i, id),
+        |i, id, t, v| enc.borrow_mut().sample(i, id, t, v),
+    );
+    match gathered {
+        Gathered::Done => Ok((ServedResult::Ok, wire::gzip(&enc.into_inner().finish()))),
+        Gathered::Incomplete => Ok((
+            ServedResult::Incomplete,
+            wire::gzip(&wire::incomplete_answer()),
+        )),
+        Gathered::Declined => Err((ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE)),
+        Gathered::Stopped => Err((ServedResult::Error, StatusCode::INTERNAL_SERVER_ERROR)),
+    }
 }

@@ -140,6 +140,9 @@ struct TenantStore {
     complete_since_ms: i64,
     /// Per metric name prefix, the series held under it.
     by_prefix: HashMap<u32, HashSet<Fingerprint>>,
+    /// The sets' own slots: `Σ set.capacity() × (size_of::<Fingerprint>()
+    /// + 1)`, kept current as each set changes.
+    prefix_sets_bytes: u64,
     /// This tenant's overhead plus every series' charge.
     bytes: u64,
 }
@@ -217,11 +220,11 @@ impl PromqlStore {
                 let buf = match tenant.series.entry(row.fingerprint) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        tenant
-                            .by_prefix
-                            .entry(row.name_prefix)
-                            .or_default()
-                            .insert(row.fingerprint);
+                        let set = tenant.by_prefix.entry(row.name_prefix).or_default();
+                        let cap = set.capacity();
+                        set.insert(row.fingerprint);
+                        tenant.prefix_sets_bytes =
+                            tenant.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
                         e.insert(SeriesBuf {
                             name_prefix: row.name_prefix,
                             ..SeriesBuf::default()
@@ -362,6 +365,14 @@ impl PromqlStore {
     #[cfg(not(test))]
     fn note_expire_hold(&self) {}
 
+    #[cfg(test)]
+    fn note_set_walk(&self) {
+        self.set_walks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn note_set_walk(&self) {}
+
     /// Until the store is within its budget: the tenants considered are the
     /// one holding more than half of the budget if there is one, else all;
     /// the oldest minute any of them holds is dropped from each of them, and
@@ -459,7 +470,6 @@ impl PromqlStore {
         U: FnMut(usize, Fingerprint) -> ControlFlow<()>,
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
-        let _ = &mut unrequested;
         let guard = self.inner.read().expect("recent store lock");
         let bound = self.complete_since_locked(&guard, tenant, now_ms);
         if reads.iter().any(|r| r.lo < bound) {
@@ -475,15 +485,18 @@ impl PromqlStore {
         };
         if let Some(t) = t {
             for (i, read) in reads.iter().enumerate() {
+                let mut held = 0;
                 for id in read.ids {
                     let Some(s) = t.series.get(id) else {
                         continue;
                     };
+                    held += 1;
                     let (a, b) = (
                         s.floats.partition_point(|e| e.0 <= read.lo),
                         s.floats.partition_point(|e| e.0 <= read.hi),
                     );
                     counts.floats[i] += b - a;
+                    let in_window = b > a;
                     let (a, b) = (
                         s.hists.partition_point(|e| e.0 <= read.lo),
                         s.hists.partition_point(|e| e.0 <= read.hi),
@@ -491,7 +504,14 @@ impl PromqlStore {
                     counts.hists[i] += b - a;
                     counts.hist_heap_bytes +=
                         s.hists.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
+                    if in_window || b > a {
+                        counts.series[i] += 1;
+                    }
                 }
+                counts.unrequested[i] = t
+                    .by_prefix
+                    .get(&read.name_prefix)
+                    .map_or(0, |set| set.len().saturating_sub(held));
             }
         }
         if !admit(&counts) {
@@ -500,6 +520,22 @@ impl PromqlStore {
         let Some(t) = t else {
             return Gathered::Done;
         };
+        // 4: the held ids each read did not ask for; a read with none does
+        // not walk its prefix's set.
+        for (i, read) in reads.iter().enumerate() {
+            if counts.unrequested[i] == 0 {
+                continue;
+            }
+            let Some(set) = t.by_prefix.get(&read.name_prefix) else {
+                continue;
+            };
+            self.note_set_walk();
+            for id in set {
+                if read.ids.binary_search(id).is_err() && unrequested(i, *id).is_break() {
+                    return Gathered::Stopped;
+                }
+            }
+        }
         for (i, read) in reads.iter().enumerate() {
             for id in read.ids {
                 let Some(s) = t.series.get(id) else {
@@ -563,6 +599,7 @@ fn tenant_mut<'a>(
                 series: HashMap::new(),
                 complete_since_ms: i64::MIN,
                 by_prefix: HashMap::new(),
+                prefix_sets_bytes: 0,
                 bytes: 0,
             },
         );
@@ -575,11 +612,12 @@ fn map_charge(tenants: &HashMap<Arc<str>, TenantStore>) -> u64 {
     tenants.capacity() as u64 * (size_of::<(Arc<str>, TenantStore)>() as u64 + 1)
 }
 
-/// A tenant's own allocations beside its series: its map's slots and
-/// control bytes, its struct, its name.
+/// A tenant's own allocations beside its series: its maps' slots and
+/// control bytes, the prefix sets' slots, its struct, its name.
 fn tenant_charge(name: &str, t: &TenantStore) -> u64 {
     t.series.capacity() as u64 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
-        + t.by_prefix.capacity() as u64 * (size_of::<(u32, u32)>() as u64 + 1)
+        + t.by_prefix.capacity() as u64 * (size_of::<(u32, HashSet<Fingerprint>)>() as u64 + 1)
+        + t.prefix_sets_bytes
         + size_of::<TenantStore>() as u64
         + name.len() as u64
         + 64
@@ -641,7 +679,12 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
     if s.floats.is_empty() && s.hists.is_empty() {
         let (charge, prefix) = (s.charge as i64, s.name_prefix);
         tenant.series.remove(fp);
-        forget_prefix(&mut tenant.by_prefix, prefix, *fp);
+        forget_prefix(
+            &mut tenant.by_prefix,
+            &mut tenant.prefix_sets_bytes,
+            prefix,
+            *fp,
+        );
         return -charge;
     }
     if s.floats.len() < s.floats.capacity() / 4 {
@@ -653,20 +696,40 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
     recharge(s)
 }
 
-/// The series `fp` of `prefix` is gone.
-fn forget_prefix(by_prefix: &mut HashMap<u32, HashSet<Fingerprint>>, prefix: u32, fp: Fingerprint) {
+/// One prefix set's slots, by capacity.
+fn set_charge(capacity: usize) -> u64 {
+    capacity as u64 * (size_of::<Fingerprint>() as u64 + 1)
+}
+
+/// The series `fp` of `prefix` is gone; an emptied set is dropped.
+fn forget_prefix(
+    by_prefix: &mut HashMap<u32, HashSet<Fingerprint>>,
+    sets_bytes: &mut u64,
+    prefix: u32,
+    fp: Fingerprint,
+) {
     if let std::collections::hash_map::Entry::Occupied(mut e) = by_prefix.entry(prefix) {
         e.get_mut().remove(&fp);
         if e.get().is_empty() {
+            *sets_bytes -= set_charge(e.get().capacity());
             e.remove();
         }
     }
 }
 
-/// Shrinks a tenant's maps left under a quarter of their capacity.
+/// Shrinks a tenant's maps, and its prefix sets, left under a quarter of
+/// their capacity.
 fn shrink_maps(t: &mut TenantStore) {
     if t.series.len() < t.series.capacity() / 4 {
         t.series.shrink_to_fit();
+    }
+    for set in t.by_prefix.values_mut() {
+        if set.len() < set.capacity() / 4 {
+            let cap = set.capacity();
+            set.shrink_to_fit();
+            t.prefix_sets_bytes =
+                t.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
+        }
     }
     if t.by_prefix.len() < t.by_prefix.capacity() / 4 {
         t.by_prefix.shrink_to_fit();
@@ -682,6 +745,9 @@ fn finish_expiry(inner: &mut Inner, cutoff: i64) {
     for (name, t) in inner.tenants.iter_mut() {
         if t.series.len() < t.series.capacity() / 4
             || t.by_prefix.len() < t.by_prefix.capacity() / 4
+            || t.by_prefix
+                .values()
+                .any(|set| set.len() < set.capacity() / 4)
         {
             let before = tenant_charge(name, t);
             shrink_maps(t);
@@ -717,6 +783,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
     let mut lost = false;
     let mut emptied: u64 = 0;
     let by_prefix = &mut tenant.by_prefix;
+    let sets_bytes = &mut tenant.prefix_sets_bytes;
     tenant.series.retain(|fp, s| {
         let (f0, h0) = (s.floats.len(), s.hists.len());
         while s.floats.front().is_some_and(|e| e.0 < before) {
@@ -729,7 +796,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
         lost |= f_lost || h_lost;
         if s.floats.is_empty() && s.hists.is_empty() {
             emptied += s.charge;
-            forget_prefix(by_prefix, s.name_prefix, *fp);
+            forget_prefix(by_prefix, sets_bytes, s.name_prefix, *fp);
             return false;
         }
         if (fit && f_lost) || s.floats.len() < s.floats.capacity() / 4 {

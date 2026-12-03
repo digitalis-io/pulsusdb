@@ -2,11 +2,16 @@
 //! them: whether each is ready to be asked, and the calls that ask them.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+pub use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
 use tokio::task::JoinHandle;
 
 use crate::buckets::Buckets;
@@ -40,14 +45,24 @@ pub const CALL_SECONDS_BOUNDS_NS: [u64; 8] = [
 /// `pulsus_peer_serve_cpu_seconds`' bounds, in nanoseconds: 0.0001,
 /// 0.0005, 0.001, 0.005, 0.01, 0.05 and 0.1 s.
 pub const SERVE_CPU_BOUNDS_NS: [u64; 7] = [
-    100_000, 500_000, 1_000_000, 5_000_000, 10_000_000, 50_000_000, 100_000_000,
+    100_000,
+    500_000,
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    50_000_000,
+    100_000_000,
 ];
 
 /// The client TLS settings for the peer calls: `roots`, or the public
 /// roots built into the binary when `None`.
 pub fn client_tls(roots: Option<rustls::RootCertStore>) -> Arc<rustls::ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let roots = roots.unwrap_or_else(rustls::RootCertStore::empty);
+    let roots = roots.unwrap_or_else(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots
+    });
     Arc::new(
         rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -182,109 +197,305 @@ impl ServedResult {
     }
 }
 
+/// The TCP keep-alive and the idle time of a pooled connection, as the
+/// ClickHouse client's.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The most a status body may hold.
+const SUMMARY_MAX_BYTES: u64 = 64 * 1024;
+
+type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// One other server: where it is, and what its last status said.
+struct Other {
+    name: String,
+    base: String,
+    /// Wall-clock milliseconds of its last status with this build and list.
+    last_ok_ms: AtomicI64,
+    compatible: AtomicBool,
+}
+
+/// The counters a call's future updates after the call returns.
+struct Counters {
+    /// Per other peer, per [`Call`], per [`CallResult`].
+    calls: Vec<[[AtomicU64; 7]; 2]>,
+    bytes_sent: AtomicU64,
+    bytes_received: AtomicU64,
+    call_seconds: Buckets,
+    served: [AtomicU64; 6],
+    serve_cpu: Buckets,
+}
+
 /// The other servers, the client that calls them, and the counters of
 /// both directions.
 pub struct Peers {
-    cfg: PeerConfig,
-    call_seconds: Buckets,
-    serve_cpu: Buckets,
+    others: Vec<Other>,
+    client: HttpClient,
+    secret: String,
+    summary: Vec<u8>,
+    counters: Arc<Counters>,
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// The status body: the build and the sorted peer list.
+fn summary_of(build: &str, peers: &[(String, String)]) -> String {
+    let mut list: Vec<String> = peers.iter().map(|(n, a)| format!("{n}={a}")).collect();
+    list.sort();
+    serde_json::json!({ "build": build, "peers": list.join(",") }).to_string()
 }
 
 impl Peers {
     pub fn new(cfg: PeerConfig) -> Arc<Self> {
-        Arc::new(Peers {
-            cfg,
+        let scheme = if cfg.tls.is_some() { "https" } else { "http" };
+        let others: Vec<Other> = cfg
+            .peers
+            .iter()
+            .filter(|(name, _)| *name != cfg.me)
+            .map(|(name, addr)| Other {
+                name: name.clone(),
+                base: format!("{scheme}://{addr}"),
+                last_ok_ms: AtomicI64::new(i64::MIN),
+                compatible: AtomicBool::new(false),
+            })
+            .collect();
+        let mut connector = HttpConnector::new();
+        connector.set_keepalive(Some(TCP_KEEPALIVE));
+        connector.enforce_http(false);
+        let tls = cfg.tls.clone().unwrap_or_else(|| client_tls(None));
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config((*tls).clone())
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(connector);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build(https);
+        let counters = Arc::new(Counters {
+            calls: others
+                .iter()
+                .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))))
+                .collect(),
+            bytes_sent: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
             call_seconds: Buckets::new(&CALL_SECONDS_BOUNDS_NS),
+            served: std::array::from_fn(|_| AtomicU64::new(0)),
             serve_cpu: Buckets::new(&SERVE_CPU_BOUNDS_NS),
+        });
+        Arc::new(Peers {
+            summary: summary_of(&cfg.build, &cfg.peers).into_bytes(),
+            others,
+            client,
+            secret: cfg.secret,
+            counters,
         })
     }
 
     /// Reads every other peer's status every [`PULL_EVERY`].
     pub fn spawn_pull(self: &Arc<Self>) -> JoinHandle<()> {
-        tokio::spawn(async {})
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PULL_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                futures::future::join_all((0..me.others.len()).map(|i| me.pull_one(i))).await;
+            }
+        })
+    }
+
+    /// One status call to other peer `i`, recorded.
+    async fn pull_one(&self, i: usize) {
+        let other = &self.others[i];
+        let call = async {
+            let req = http::Request::get(format!("{}{SUMMARY_PATH}", other.base))
+                .header(SECRET_HEADER, &self.secret)
+                .body(Full::new(Bytes::new()))
+                .map_err(|_| CallResult::Error)?;
+            let resp = self
+                .client
+                .request(req)
+                .await
+                .map_err(|_| CallResult::Error)?;
+            match resp.status().as_u16() {
+                200 => {}
+                401 => return Err(CallResult::Unauthorized),
+                503 => return Err(CallResult::Busy),
+                _ => return Err(CallResult::Error),
+            }
+            let body = Limited::new(resp.into_body(), SUMMARY_MAX_BYTES as usize)
+                .collect()
+                .await
+                .map_err(|_| CallResult::Error)?
+                .to_bytes();
+            self.counters
+                .bytes_received
+                .fetch_add(body.len() as u64, Ordering::Relaxed);
+            crate::wire::gunzip(&body, SUMMARY_MAX_BYTES).map_err(|_| CallResult::Error)
+        };
+        let result = match tokio::time::timeout(SUMMARY_TIMEOUT, call).await {
+            Err(_) => CallResult::Timeout,
+            Ok(Err(r)) => r,
+            Ok(Ok(body)) => {
+                if body == self.summary {
+                    other.last_ok_ms.store(wall_ms(), Ordering::Relaxed);
+                    other.compatible.store(true, Ordering::Relaxed);
+                    CallResult::Ok
+                } else if serde_json::from_slice::<serde_json::Value>(&body).is_ok() {
+                    other.compatible.store(false, Ordering::Relaxed);
+                    CallResult::Ok
+                } else {
+                    CallResult::Error
+                }
+            }
+        };
+        self.count(i, Call::Summary, result);
+    }
+
+    fn count(&self, peer: usize, call: Call, result: CallResult) {
+        self.counters.calls[peer][call as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Every other peer reported this build and peer list within the last
     /// [`READY_AGE_MS`].
     pub fn ready(&self, now_ms: i64) -> bool {
-        let _ = now_ms;
-        false
+        self.others.iter().all(|o| {
+            o.compatible.load(Ordering::Relaxed)
+                && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
+        })
     }
 
     /// The other peers' names, in list order; a samples call's index is
     /// its place here.
     pub fn others(&self) -> Vec<&str> {
-        self.cfg
-            .peers
-            .iter()
-            .filter(|(name, _)| *name != self.cfg.me)
-            .map(|(name, _)| name.as_str())
-            .collect()
+        self.others.iter().map(|o| o.name.as_str()).collect()
     }
 
     /// The status body this server answers.
     pub fn summary_body(&self) -> Vec<u8> {
-        Vec::new()
+        self.summary.clone()
     }
 
-    /// `presented` is the shared secret.
+    /// `presented` is the shared secret, compared in constant time.
     pub fn secret_matches(&self, presented: &[u8]) -> bool {
-        let _ = presented;
-        false
+        let secret = self.secret.as_bytes();
+        presented.len() == secret.len()
+            && presented
+                .iter()
+                .zip(secret)
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
     }
 
     /// One samples call per other peer, all sent at once, each answer read
     /// to at most `limit` bytes and gunzipped. Each future yields its
-    /// peer's index in [`Peers::others`].
+    /// peer's index in [`Peers::others`]. Nothing is recorded: the caller
+    /// records each call's result with [`Peers::record`].
     pub fn samples(
         &self,
         body: Bytes,
         limit: u64,
     ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)>> {
-        let _ = (body, limit);
-        FuturesUnordered::new()
+        self.others
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let client = self.client.clone();
+                let counters = Arc::clone(&self.counters);
+                let uri = format!("{}{SAMPLES_PATH}", o.base);
+                let secret = self.secret.clone();
+                let body = body.clone();
+                let call: BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)> =
+                    Box::pin(async move {
+                        let started = Instant::now();
+                        let answer = async {
+                            let sent = body.len() as u64;
+                            let req = http::Request::post(uri)
+                                .header(SECRET_HEADER, secret)
+                                .header(http::header::CONTENT_ENCODING, "gzip")
+                                .body(Full::new(body))
+                                .map_err(|_| PeerFailure::Transport)?;
+                            counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                            let resp = client
+                                .request(req)
+                                .await
+                                .map_err(|_| PeerFailure::Transport)?;
+                            match resp.status().as_u16() {
+                                200 => {}
+                                401 => return Err(PeerFailure::Unauthorized),
+                                503 => return Err(PeerFailure::Busy),
+                                413 => return Err(PeerFailure::OverLimit),
+                                s => return Err(PeerFailure::Status(s)),
+                            }
+                            let zipped = Limited::new(resp.into_body(), limit as usize)
+                                .collect()
+                                .await
+                                .map_err(|_| PeerFailure::Transport)?
+                                .to_bytes();
+                            counters
+                                .bytes_received
+                                .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+                            let raw = crate::wire::gunzip(&zipped, limit)
+                                .map_err(|_| PeerFailure::Decode)?;
+                            counters.call_seconds.observe(
+                                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                            Ok(Bytes::from(raw))
+                        };
+                        (i, answer.await)
+                    });
+                call
+            })
+            .collect()
     }
 
     /// Counts one samples call to `peer` with `result`.
     pub fn record(&self, peer: usize, result: CallResult) {
-        let _ = (peer, result);
+        self.count(peer, Call::Samples, result);
     }
 
     /// `pulsus_peer_calls_total{peer, call, result}`.
     pub fn calls_total(&self, peer: &str, call: Call, result: CallResult) -> u64 {
-        let _ = (peer, call, result);
-        0
+        self.others
+            .iter()
+            .position(|o| o.name == peer)
+            .map_or(0, |i| {
+                self.counters.calls[i][call as usize][result as usize].load(Ordering::Relaxed)
+            })
     }
 
     /// `pulsus_peer_bytes_total{direction="sent"}`.
     pub fn bytes_sent(&self) -> u64 {
-        0
+        self.counters.bytes_sent.load(Ordering::Relaxed)
     }
 
     /// `pulsus_peer_bytes_total{direction="received"}`.
     pub fn bytes_received(&self) -> u64 {
-        0
+        self.counters.bytes_received.load(Ordering::Relaxed)
     }
 
     /// `pulsus_peer_call_seconds`, in nanoseconds.
     pub fn call_seconds(&self) -> &Buckets {
-        &self.call_seconds
+        &self.counters.call_seconds
     }
 
     /// Counts one answer this server built with `result`.
     pub fn served(&self, result: ServedResult) {
-        let _ = result;
+        self.counters.served[result as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// `pulsus_peer_served_total{result}`.
     pub fn served_total(&self, result: ServedResult) -> u64 {
-        let _ = result;
-        0
+        self.counters.served[result as usize].load(Ordering::Relaxed)
     }
 
     /// `pulsus_peer_serve_cpu_seconds`, in nanoseconds.
     pub fn serve_cpu(&self) -> &Buckets {
-        &self.serve_cpu
+        &self.counters.serve_cpu
     }
 }
 
@@ -338,7 +549,15 @@ impl ManualClock {
 
     /// Moves the clock by `d` and wakes each sleeper whose time has come.
     pub fn advance(&self, d: Duration) {
-        let _ = d;
+        let mut s = self.state.lock().expect("clock");
+        s.now += d;
+        let now = s.now;
+        let (due, waiting): (Vec<_>, Vec<_>) = s.sleepers.drain(..).partition(|(t, _)| *t <= now);
+        s.sleepers = waiting;
+        drop(s);
+        for (_, tx) in due {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -348,7 +567,15 @@ impl PeerClock for ManualClock {
     }
 
     fn sleep_until(&self, t: Instant) -> BoxFuture<'static, ()> {
-        let _ = t;
-        Box::pin(std::future::pending())
+        let mut s = self.state.lock().expect("clock");
+        s.deadlines.push(t);
+        if t <= s.now {
+            return Box::pin(std::future::ready(()));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        s.sleepers.push((t, tx));
+        Box::pin(async move {
+            let _ = rx.await;
+        })
     }
 }

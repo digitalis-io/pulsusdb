@@ -741,8 +741,14 @@ async fn sm_rows_from_several_servers_merge_as_clickhouse_reads_them() {
             (5..=8).map(|k| (at(k), (k - 4) as f64)).collect(),
         )]),
     );
-    push(a, &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 1.0)])]));
-    push(c, &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 2.0)])]));
+    push(
+        a,
+        &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 1.0)])]),
+    );
+    push(
+        c,
+        &remote_write(&[(labels("s", &[("i", "0")]), vec![(t - 10_000, 2.0)])]),
+    );
     push(
         a,
         &remote_write(&[(
@@ -757,7 +763,10 @@ async fn sm_rows_from_several_servers_merge_as_clickhouse_reads_them() {
             vec![(at(8), f64::from_bits(0x7FF0_0000_0000_0002))],
         )]),
     );
-    push(a, &remote_write(&[(labels("hf", &[("i", "0")]), vec![(t - 10_000, 3.0)])]));
+    push(
+        a,
+        &remote_write(&[(labels("hf", &[("i", "0")]), vec![(t - 10_000, 3.0)])]),
+    );
     push_histogram(b, labels("hf", &[("i", "0")]), t - 10_000, 2);
     settle(&[r.a(), &r.z], 7);
 
@@ -876,7 +885,11 @@ async fn s24_a_server_with_another_secret_is_refused() {
     assert!(
         r.a().metric(
             "pulsus_peer_calls_total",
-            &[("peer", "c"), ("call", "summary"), ("result", "unauthorized")],
+            &[
+                ("peer", "c"),
+                ("call", "summary"),
+                ("result", "unauthorized")
+            ],
         ) >= 1,
         "C refused A's status calls"
     );
@@ -910,7 +923,11 @@ async fn s25_a_server_with_another_peer_list_is_not_asked() {
     let r = rig(
         db,
         ports,
-        [Vec::new(), Vec::new(), vec![("PULSUS_PEERS".to_string(), list)]],
+        [
+            Vec::new(),
+            Vec::new(),
+            vec![("PULSUS_PEERS".to_string(), list)],
+        ],
     );
     let t = now_ms();
     load_thirds(&r, t);

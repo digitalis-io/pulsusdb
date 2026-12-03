@@ -450,8 +450,7 @@ impl LabelIndex {
 
     /// The metric name symbol of series `id`.
     pub(crate) fn metric_symbol(&self, id: SeriesId) -> u32 {
-        let _ = id;
-        0
+        self.metric.get(id as usize)
     }
 
     /// The symbol of `name`, if any series holds it.

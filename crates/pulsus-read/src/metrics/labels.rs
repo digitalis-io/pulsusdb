@@ -1364,8 +1364,25 @@ impl LabelSnapshot<'_> {
         matchers: &[LabelMatcher],
         ids: &[Fingerprint],
     ) -> bool {
-        let _ = (metric_name, matchers, ids);
-        false
+        if ids.is_empty() {
+            return true;
+        }
+        let Some(metric) = self.index.symbol_of(metric_name) else {
+            return false;
+        };
+        let mut listed: Vec<super::promql_label_index::SeriesId> = Vec::with_capacity(ids.len());
+        for fp in ids {
+            match self.index.find(*fp) {
+                Some(id) if self.index.metric_symbol(id) == metric => listed.push(id),
+                _ => return false,
+            }
+        }
+        listed.sort_unstable();
+        listed.dedup();
+        matches!(
+            self.index.select_from(&listed, matchers, self.regex_cache),
+            Ok(selected) if selected.is_empty()
+        )
     }
 }
 
@@ -3047,7 +3064,10 @@ mod tests {
             op: MatchOp::Eq,
             value: "0".to_string(),
         }];
-        assert!(snap.excluded("m", &ms, &[m(1), m(2)]), "listed, not selected");
+        assert!(
+            snap.excluded("m", &ms, &[m(1), m(2)]),
+            "listed, not selected"
+        );
         assert!(!snap.excluded("m", &ms, &[m(0)]), "selected");
         assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
         assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");

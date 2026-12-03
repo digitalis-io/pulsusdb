@@ -1518,7 +1518,12 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    let mut route = RecentRoute::new(Arc::clone(&h.store), 4, PEER_LIMIT, Some(Arc::clone(&peers)));
+    let mut route = RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        PEER_LIMIT,
+        Some(Arc::clone(&peers)),
+    );
     if let Some(clock) = opts.clock {
         route = route.with_clock(clock);
     }
@@ -1745,10 +1750,9 @@ async fn s0p_f_a_cutting_limit_cuts_the_same_series_across_servers() {
         ("topk(3, m)", 2),
         ("m[30s]", 5),
     ] {
-        let body = h
-            .h
-            .served_limit(q, t, LOOKBACK_15S, Some(n), Expect::Served)
-            .await;
+        let body =
+            h.h.served_limit(q, t, LOOKBACK_15S, Some(n), Expect::Served)
+                .await;
         assert_eq!(series_in(&body), n, "{q}: the series kept");
     }
     h.finish().await;
@@ -1798,7 +1802,8 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
             .collect();
         h.push_to(1, &bx).await;
         let m = f50(t);
-        let (even, odd): (Vec<_>, Vec<_>) = m.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        let (even, odd): (Vec<_>, Vec<_>) =
+            m.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
         let even: Vec<Push> = even.into_iter().map(|(_, p)| p).collect();
         let odd: Vec<Push> = odd.into_iter().map(|(_, p)| p).collect();
         h.push_to(0, &even).await;
@@ -1828,33 +1833,56 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
     let r = rt.block_on(async {
         let task = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
         drive_until("the send", || {
-            events.lock().expect("events").iter().any(|(e, _)| *e == PeerEvent::Sent)
+            events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Sent)
         })
         .await;
         drive_until("B's answer", || b_ok(&h) > b_before).await;
         let sent = events.lock().expect("events")[0].1;
-        assert_eq!(clock.deadlines(), vec![sent + PEER_DEADLINE], "one deadline, at 200 ms");
+        assert_eq!(
+            clock.deadlines(),
+            vec![sent + PEER_DEADLINE],
+            "one deadline, at 200 ms"
+        );
         clock.advance(Duration::from_millis(199));
         for _ in 0..200 {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            !events.lock().expect("events").iter().any(|(e, _)| *e == PeerEvent::Abandoned),
+            !events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Abandoned),
             "abandoned before 200 ms"
         );
         assert!(!task.is_finished(), "the request ended before 200 ms");
         clock.advance(Duration::from_millis(1));
         drive_until("the request", || task.is_finished()).await;
         assert!(
-            events.lock().expect("events").iter().any(|(e, _)| *e == PeerEvent::Abandoned),
+            events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Abandoned),
             "abandoned at 200 ms"
         );
         task.await.expect("the request")
     });
     let after = outcomes(&h.h.route);
     let o = bg.block_on(async {
-        H2::ask(&h.h.engine(false, LOOKBACK_15S, &oc, None).await, &h.h.tenant, q, t, None).await
+        H2::ask(
+            &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+            &h.h.tenant,
+            q,
+            t,
+            None,
+        )
+        .await
     });
     assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
     assert_eq!(moved(&before, &after), [("peers", 1)]);
@@ -1898,7 +1926,9 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         .map(|i| Push {
             metric: "w".to_string(),
             labels: lbl(&[("i", &i.to_string())]),
-            floats: (0..120).map(|k| (t - 5_000 * k, (k as f64).to_bits())).collect(),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
             ..Default::default()
         })
         .collect();
@@ -1913,15 +1943,24 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
     let (lo, hi) = (t - 600_000, t);
     let cb = h.counts_of(&h.b.store, "w", &ids, lo, hi);
     let cc = h.counts_of(&h.c.store, "w", &ids, lo, hi);
-    assert_eq!((cb.floats.clone(), cc.floats.clone()), (vec![600], vec![600]));
+    assert_eq!(
+        (cb.floats.clone(), cc.floats.clone()),
+        (vec![600], vec![600])
+    );
     let (b_bytes, c_bytes) = (gather_bytes(&cb), gather_bytes(&cc));
     let limit = (b_bytes + c_bytes) * 9 / 10;
     let label_bytes = 10 * (std::mem::size_of::<(String, String)>() as u64 + 2 + 1);
     let merged_pred = 1_200 * std::mem::size_of::<pulsus_promql::Sample>() as u64
         + label_bytes
         + 16 * std::mem::size_of::<pulsus_promql::FetchedSeries>() as u64;
-    assert!(b_bytes.max(c_bytes) <= limit, "one answer fits: {b_bytes}, {c_bytes} of {limit}");
-    assert!(merged_pred <= limit, "the merged prediction fits: {merged_pred} of {limit}");
+    assert!(
+        b_bytes.max(c_bytes) <= limit,
+        "one answer fits: {b_bytes}, {c_bytes} of {limit}"
+    );
+    assert!(
+        merged_pred <= limit,
+        "the merged prediction fits: {merged_pred} of {limit}"
+    );
     h.h.route = Arc::new(RecentRoute::new(
         Arc::clone(&h.h.store),
         4,
@@ -2013,7 +2052,9 @@ async fn s21_a_peer_series_the_cache_does_not_list_declines() {
     let cv = |i: u32| Push {
         metric: "cv".to_string(),
         labels: lbl(&[("i", &i.to_string())]),
-        floats: (0..=8).map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits())).collect(),
+        floats: (0..=8)
+            .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+            .collect(),
         ..Default::default()
     };
     h.push_spread(&[cv(0), cv(1)]).await;
@@ -2044,7 +2085,9 @@ async fn s22_unrequested_ids_the_matchers_exclude_are_served() {
             nm.push(Push {
                 metric: "nm".to_string(),
                 labels: lbl(&[("mode", mode), ("cpu", &cpu.to_string())]),
-                floats: (0..=8).map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits())).collect(),
+                floats: (0..=8)
+                    .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+                    .collect(),
                 ..Default::default()
             });
         }
@@ -2090,7 +2133,9 @@ async fn s23_a_series_listed_between_the_snapshots_declines() {
     let m = |i: u32| Push {
         metric: "m".to_string(),
         labels: lbl(&[("i", &i.to_string())]),
-        floats: (0..=8).map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits())).collect(),
+        floats: (0..=8)
+            .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+            .collect(),
         ..Default::default()
     };
     h.push_spread(&(0..10).map(m).collect::<Vec<_>>()).await;

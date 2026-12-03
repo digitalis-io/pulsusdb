@@ -77,10 +77,53 @@ fn positive_duration(field: &str, d: HumanDuration) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// `host:port`, the host non-empty and the port 1 to 65535.
+fn is_host_port(addr: &str) -> bool {
+    addr.rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p >= 1))
+}
+
+/// The shortest `peer_secret` accepted.
+const PEER_SECRET_MIN_BYTES: usize = 16;
+
 /// Issue #917: `peers` is a list of `name=host:port` entries, each name
 /// `[a-z0-9-]{1,63}` and named once, each port 1 to 65535; `peer_self` is
-/// set exactly when `peers` is, and names one of them.
+/// set exactly when `peers` is, and names one of them. A list naming a
+/// server besides `peer_self` needs `peer_secret`, at least 16 bytes;
+/// `peer_listen`, when set, is `host:port`.
 fn validate_peers(cfg: &Config) -> Result<(), ConfigError> {
+    if let Some(listen) = &cfg.peer_listen
+        && !is_host_port(listen)
+    {
+        return Err(value_err(
+            "peer_listen",
+            &format!("{listen:?} has no host and port 1-65535"),
+            "host:port",
+        ));
+    }
+    validate_peer_list(cfg)?;
+    if cfg.peers.len() > 1 {
+        let len = cfg.peer_secret.as_ref().map_or(0, |s| s.expose().len());
+        if len < PEER_SECRET_MIN_BYTES {
+            return Err(value_err(
+                "peer_secret",
+                &format!(
+                    "is {} when peers names another server",
+                    if len == 0 {
+                        "unset".to_string()
+                    } else {
+                        format!("{len} bytes")
+                    }
+                ),
+                "at least 16 bytes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [`validate_peers`]' list and self.
+fn validate_peer_list(cfg: &Config) -> Result<(), ConfigError> {
     const FORM: &str = "name=host:port, the name 1 to 63 of a-z, 0-9 and '-'";
     let mut names: Vec<&str> = Vec::with_capacity(cfg.peers.len());
     for entry in &cfg.peers {
@@ -102,10 +145,7 @@ fn validate_peers(cfg: &Config) -> Result<(), ConfigError> {
                 FORM,
             ));
         }
-        let port_ok = addr.rsplit_once(':').is_some_and(|(host, port)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p >= 1)
-        });
-        if !port_ok {
+        if !is_host_port(addr) {
             return Err(value_err(
                 "peers",
                 &format!("entry {entry:?} has no host and port 1-65535"),
@@ -1230,6 +1270,13 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
     if cfg.reader.recent_max_request_bytes.0 == 0 {
         return Err(value_err(
             "reader.recent_max_request_bytes",
+            "must be at least 1",
+            ">= 1",
+        ));
+    }
+    if cfg.reader.peer_max_concurrent == 0 {
+        return Err(value_err(
+            "reader.peer_max_concurrent",
             "must be at least 1",
             ">= 1",
         ));

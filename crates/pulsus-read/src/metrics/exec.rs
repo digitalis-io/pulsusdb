@@ -715,7 +715,7 @@ impl MetricsEngine {
     /// Issue #917: how the memory route ended for this engine's instant
     /// request; `None` when it did not count one.
     pub fn recent_outcome(&self) -> Option<super::promql_recent::Outcome> {
-        None
+        self.recent_outcome.get().copied()
     }
 
     /// TEST SEAM (issue #917): `hook` runs on the blocking pool around the

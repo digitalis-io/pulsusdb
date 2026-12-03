@@ -18,6 +18,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use pulsus_clickhouse::{Attempt, ChClient, ChError, ChPool, run_read_request, spawn_reprobe_loop};
 use pulsus_config::{Config, LogLevel, Mode};
 use pulsus_read::LabelCache;
+use pulsus_recent::peer::{PeerConfig, Peers, client_tls};
 use pulsus_recent::promql::{EXPIRY_EVERY, PromqlStore, StoreConfig};
 use pulsus_schema::{NameCatalogue, REQUIRED_SERVER_NAMES, SchemaError};
 use pulsus_write::{LogWriter, MetricWriter, ProfileWriter, TraceWriter};
@@ -89,6 +90,13 @@ pub async fn run(config: Config) -> ExitCode {
         eprintln!("pulsusdb: {err}");
         return ExitCode::FAILURE;
     }
+    // Issue #917: the peer CA file likewise.
+    if let Some(path) = &config.peer_tls_ca_file
+        && let Err(err) = pulsus_clickhouse::ca_root_store(path)
+    {
+        eprintln!("pulsusdb: PULSUS_PEER_TLS_CA_FILE: {err}");
+        return ExitCode::FAILURE;
+    }
     let metrics = install_metrics_recorder();
     let config = Arc::new(config);
     let pool_slot: Arc<RwLock<Option<Arc<ChPool>>>> = Arc::new(RwLock::new(None));
@@ -144,17 +152,26 @@ pub async fn run(config: Config) -> ExitCode {
     // set and a budget above 0, built before the writer so it holds every
     // sample the writer commits; its expiry loop starts with it.
     let recent_store = recent_store_for(&config);
+    // With other servers listed, the peers this route asks; their status
+    // pull and this server's listener start once TLS is loaded.
+    let peers = recent_store
+        .as_ref()
+        .filter(|_| config.peers.len() > 1)
+        .map(|_| Peers::new(peer_config(&config)));
     let recent_route = recent_store.as_ref().map(|store| {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
             config.reader.recent_max_concurrent,
             config.reader.recent_max_request_bytes.0,
-            None,
+            peers.clone(),
         ))
     });
-    let recent_expiry = recent_store
+    let mut recent_tasks: Vec<JoinHandle<()>> = recent_store
         .as_ref()
-        .map(|store| spawn_recent_expiry(Arc::clone(store)));
+        .map(|store| spawn_recent_expiry(Arc::clone(store)))
+        .into_iter()
+        .collect();
+    let peer_store = recent_store.clone();
     let reconnect_handle = spawn_reconnect_loop(
         Arc::clone(&pool_slot),
         Arc::clone(&retention_slot),
@@ -223,7 +240,7 @@ pub async fn run(config: Config) -> ExitCode {
                 rollup_levels_rx,
             )
             .await;
-            stop_recent_expiry(recent_expiry).await;
+            stop_recent_tasks(recent_tasks).await;
             return ExitCode::FAILURE;
         }
     };
@@ -245,12 +262,44 @@ pub async fn run(config: Config) -> ExitCode {
                     rollup_levels_rx,
                 )
                 .await;
-                stop_recent_expiry(recent_expiry).await;
+                stop_recent_tasks(recent_tasks).await;
                 return ExitCode::FAILURE;
             }
         },
         None => None,
     };
+
+    // Issue #917: the status pull and the listener the other servers call,
+    // on `PULSUS_PEER_LISTEN` with the API's TLS. A port that cannot be
+    // bound stops startup, as the API's does.
+    if let (Some(peers), Some(store)) = (&peers, &peer_store) {
+        recent_tasks.push(peers.spawn_pull());
+        let listen = peer_listen(&config);
+        let state = crate::peer_api::PeerState {
+            store: Arc::clone(store),
+            peers: Arc::clone(peers),
+            slots: Arc::new(tokio::sync::Semaphore::new(
+                config.reader.peer_max_concurrent,
+            )),
+            limit: config.reader.recent_max_request_bytes.0,
+            hold: None,
+        };
+        match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
+            Ok(handle) => recent_tasks.push(handle),
+            Err(err) => {
+                eprintln!("pulsusdb: {err}");
+                shutdown_background_tasks(
+                    reconnect_handle,
+                    label_cache_refresh_rx,
+                    reprobe_rx,
+                    rollup_levels_rx,
+                )
+                .await;
+                stop_recent_tasks(recent_tasks).await;
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -264,7 +313,7 @@ pub async fn run(config: Config) -> ExitCode {
                 rollup_levels_rx,
             )
             .await;
-            stop_recent_expiry(recent_expiry).await;
+            stop_recent_tasks(recent_tasks).await;
             return ExitCode::FAILURE;
         }
     };
@@ -342,7 +391,7 @@ pub async fn run(config: Config) -> ExitCode {
     )
     .await;
 
-    stop_recent_expiry(recent_expiry).await;
+    stop_recent_tasks(recent_tasks).await;
 
     ExitCode::SUCCESS
 }
@@ -425,13 +474,59 @@ fn spawn_recent_expiry(store: Arc<PromqlStore>) -> JoinHandle<()> {
     })
 }
 
-/// Stops the recent store's expiry loop, as the label cache's refresh loop
-/// is stopped: aborted, then joined.
-async fn stop_recent_expiry(handle: Option<JoinHandle<()>>) {
-    if let Some(handle) = handle {
+/// Stops the recent store's expiry loop, and with other servers listed
+/// the status pull and the peer listener, as the label cache's refresh
+/// loop is stopped: aborted, then joined.
+async fn stop_recent_tasks(handles: Vec<JoinHandle<()>>) {
+    for handle in handles {
         handle.abort();
         let _ = handle.await;
     }
+}
+
+/// Issue #917: this server's view of `PULSUS_PEERS`. The calls use TLS
+/// exactly when the API does, trusting `PULSUS_PEER_TLS_CA_FILE` or the
+/// public roots.
+fn peer_config(config: &Config) -> PeerConfig {
+    let tls = tls_paths(config).map(|_| {
+        client_tls(
+            config
+                .peer_tls_ca_file
+                .as_deref()
+                .and_then(|path| pulsus_clickhouse::ca_root_store(path).ok()),
+        )
+    });
+    PeerConfig {
+        me: config.peer_self.clone().unwrap_or_default(),
+        peers: config
+            .peers
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .map(|(n, a)| (n.to_string(), a.to_string()))
+            .collect(),
+        secret: config
+            .peer_secret
+            .as_ref()
+            .map(|s| s.expose().to_string())
+            .unwrap_or_default(),
+        tls,
+        build: concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")").to_string(),
+    }
+}
+
+/// Issue #917: `PULSUS_PEER_LISTEN`, or this server's own `PULSUS_PEERS`
+/// entry.
+fn peer_listen(config: &Config) -> String {
+    config.peer_listen.clone().unwrap_or_else(|| {
+        let me = config.peer_self.as_deref().unwrap_or_default();
+        config
+            .peers
+            .iter()
+            .filter_map(|e| e.split_once('='))
+            .find(|(n, _)| *n == me)
+            .map(|(_, a)| a.to_string())
+            .unwrap_or_default()
+    })
 }
 
 /// Initial backoff before retrying a failed `ChPool::connect`.
