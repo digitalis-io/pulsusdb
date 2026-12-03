@@ -220,6 +220,16 @@ const ROWS: &[Row] = &[
         check: |c| c.read_spread == pulsus_config::ReadSpread::Zone,
     },
     Row {
+        var: "PULSUS_PEERS",
+        value: "a=row-host:1,b=row-host:2",
+        check: |c| c.peers == ["a=row-host:1", "b=row-host:2"],
+    },
+    Row {
+        var: "PULSUS_PEER_SELF",
+        value: "b",
+        check: |c| c.peer_self.as_deref() == Some("b"),
+    },
+    Row {
         var: "PULSUS_BATCH_BYTES",
         value: "4MiB",
         check: |c| c.writer.batch_bytes == ByteSize(4 * 1024 * 1024),
@@ -573,6 +583,21 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.read_cache_tenant_share == 30,
     },
     Row {
+        var: "PULSUS_RECENT_METRICS_BYTES",
+        value: "64MiB",
+        check: |c| c.reader.recent_metrics_bytes == ByteSize(64 * 1024 * 1024),
+    },
+    Row {
+        var: "PULSUS_RECENT_MAX_REQUEST_BYTES",
+        value: "1MiB",
+        check: |c| c.reader.recent_max_request_bytes == ByteSize(1024 * 1024),
+    },
+    Row {
+        var: "PULSUS_RECENT_MAX_CONCURRENT",
+        value: "9",
+        check: |c| c.reader.recent_max_concurrent == 9,
+    },
+    Row {
         var: "PULSUS_RULER_ENABLED",
         value: "true",
         check: |c| c.ruler.enabled,
@@ -764,6 +789,8 @@ const NO_LITERAL_DEFAULT: &[(&str, &str)] = &[
     ("PULSUS_AUTH_USER", "unset"),
     ("PULSUS_AVAILABILITY_ZONE", "unset"),
     ("PULSUS_CLUSTER", "unset"),
+    ("PULSUS_PEERS", "unset"),
+    ("PULSUS_PEER_SELF", "unset"),
     ("PULSUS_STORAGE_POLICY", "unset"),
     ("PULSUS_TLS_CERT", "unset"),
     ("PULSUS_TLS_KEY", "unset"),

@@ -448,6 +448,25 @@ impl LabelIndex {
             .map(|(&sym, ids)| (self.symbols.get(sym), ids.as_slice()))
     }
 
+    /// Calls `f` with every series of `metric_name` the index lists,
+    /// matched or not; allocates nothing.
+    pub(crate) fn for_each_metric_fingerprint(
+        &self,
+        metric_name: &str,
+        f: &mut dyn FnMut(Fingerprint),
+    ) {
+        let Some(ids) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|sym| self.by_metric.get(&sym))
+        else {
+            return;
+        };
+        for &id in ids {
+            f(self.fingerprint(id));
+        }
+    }
+
     /// The series of `metric_name` that every matcher selects, in ID order.
     /// `Err` names the first regex that cannot be evaluated in process,
     /// met at the first candidate that needs it.

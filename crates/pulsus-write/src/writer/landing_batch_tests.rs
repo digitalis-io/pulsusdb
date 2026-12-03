@@ -345,6 +345,7 @@ impl<R: TestRow> Rig<R> {
             queued_bytes: Arc::new(AtomicU64::new(0)),
             spool: Arc::new(SpoolWriter::new(spool_dir, metrics).with_gate(gate.clone())),
             on_commit: Some(hook),
+            on_uncertain: None,
             on_failure,
             retries: opts.retries,
             max_rows: opts.max_rows,

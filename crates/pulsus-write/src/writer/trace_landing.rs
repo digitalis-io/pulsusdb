@@ -208,6 +208,7 @@ impl TraceLandingPath {
             // at a failure: there is no cache of anything already written
             // anywhere on this path.
             on_commit: None,
+            on_uncertain: None,
             on_failure: None,
             retries: runtime.trace_landing_retries,
             max_rows: runtime.trace_landing_max_rows,

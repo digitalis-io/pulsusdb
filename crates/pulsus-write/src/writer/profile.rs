@@ -230,6 +230,7 @@ impl ProfileWriter {
             queued_bytes: queued_bytes.clone(),
             spool,
             on_commit: Some(on_commit),
+            on_uncertain: None,
             on_failure: Some(on_failure),
             retries: runtime.profile_landing_retries,
             max_rows: runtime.profile_landing_max_rows,

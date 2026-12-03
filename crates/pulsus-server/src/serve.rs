@@ -18,6 +18,7 @@ use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use pulsus_clickhouse::{Attempt, ChClient, ChError, ChPool, run_read_request, spawn_reprobe_loop};
 use pulsus_config::{Config, LogLevel, Mode};
 use pulsus_read::LabelCache;
+use pulsus_recent::promql::{EXPIRY_EVERY, PromqlStore, StoreConfig};
 use pulsus_schema::{NameCatalogue, REQUIRED_SERVER_NAMES, SchemaError};
 use pulsus_write::{LogWriter, MetricWriter, ProfileWriter, TraceWriter};
 use thiserror::Error;
@@ -139,6 +140,21 @@ pub async fn run(config: Config) -> ExitCode {
     // Issue #497: the retention the database states, set by the reconnect
     // loop before `pool_slot` publishes.
     let retention_slot: Arc<OnceLock<u32>> = Arc::new(OnceLock::new());
+    // Issue #917: the recent store, on the `all` role with `PULSUS_PEERS`
+    // set and a budget above 0, built before the writer so it holds every
+    // sample the writer commits; its expiry loop starts with it.
+    let recent_store = recent_store_for(&config);
+    let recent_route = recent_store.as_ref().map(|store| {
+        Arc::new(pulsus_read::RecentRoute::new(
+            Arc::clone(store),
+            config.reader.recent_max_concurrent,
+            config.reader.recent_max_request_bytes.0,
+            config.peers.len() > 1,
+        ))
+    });
+    let recent_expiry = recent_store
+        .as_ref()
+        .map(|store| spawn_recent_expiry(Arc::clone(store)));
     let reconnect_handle = spawn_reconnect_loop(
         Arc::clone(&pool_slot),
         Arc::clone(&retention_slot),
@@ -147,6 +163,7 @@ pub async fn run(config: Config) -> ExitCode {
             metric: Arc::clone(&metric_writer_slot),
             trace: Arc::clone(&trace_writer_slot),
             profile: Arc::clone(&profile_writer_slot),
+            recent: recent_store,
         },
         Arc::clone(&label_cache_slot),
         Arc::clone(&config),
@@ -192,6 +209,7 @@ pub async fn run(config: Config) -> ExitCode {
             config.reader.tail_max_connections,
         )),
         request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+        recent: recent_route,
     };
 
     let router = match app::build_router(state, &config) {
@@ -205,6 +223,7 @@ pub async fn run(config: Config) -> ExitCode {
                 rollup_levels_rx,
             )
             .await;
+            stop_recent_expiry(recent_expiry).await;
             return ExitCode::FAILURE;
         }
     };
@@ -226,6 +245,7 @@ pub async fn run(config: Config) -> ExitCode {
                     rollup_levels_rx,
                 )
                 .await;
+                stop_recent_expiry(recent_expiry).await;
                 return ExitCode::FAILURE;
             }
         },
@@ -244,6 +264,7 @@ pub async fn run(config: Config) -> ExitCode {
                 rollup_levels_rx,
             )
             .await;
+            stop_recent_expiry(recent_expiry).await;
             return ExitCode::FAILURE;
         }
     };
@@ -321,6 +342,8 @@ pub async fn run(config: Config) -> ExitCode {
     )
     .await;
 
+    stop_recent_expiry(recent_expiry).await;
+
     ExitCode::SUCCESS
 }
 
@@ -365,6 +388,49 @@ async fn shutdown_background_tasks(
     if let Ok(levels_handle) = rollup_levels_rx.await {
         levels_handle.abort();
         let _ = levels_handle.await;
+    }
+}
+
+/// Issue #917: the recent store this process keeps — on the `all` role,
+/// with `PULSUS_PEERS` set and `PULSUS_RECENT_METRICS_BYTES` above 0 — or
+/// `None`. A writer-only process has no reader to use one, and a
+/// reader-only one commits nothing it could vouch for.
+fn recent_store_for(config: &Config) -> Option<Arc<PromqlStore>> {
+    (config.mode == Mode::All
+        && !config.peers.is_empty()
+        && config.reader.recent_metrics_bytes.0 > 0)
+        .then(|| {
+            Arc::new(PromqlStore::new(StoreConfig {
+                budget_bytes: config.reader.recent_metrics_bytes.0,
+                started_ms: wall_ms(),
+            }))
+        })
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Issue #917: drops what has left the recent store's window, every
+/// [`EXPIRY_EVERY`].
+fn spawn_recent_expiry(store: Arc<PromqlStore>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(EXPIRY_EVERY);
+        loop {
+            tick.tick().await;
+            store.expire(wall_ms());
+        }
+    })
+}
+
+/// Stops the recent store's expiry loop, as the label cache's refresh loop
+/// is stopped: aborted, then joined.
+async fn stop_recent_expiry(handle: Option<JoinHandle<()>>) {
+    if let Some(handle) = handle {
+        handle.abort();
+        let _ = handle.await;
     }
 }
 
@@ -454,6 +520,9 @@ struct WriterSlots {
     metric: Arc<OnceLock<Arc<MetricWriter>>>,
     trace: Arc<OnceLock<Arc<TraceWriter>>>,
     profile: Arc<OnceLock<Arc<ProfileWriter>>>,
+    /// Issue #917: the recent store the metric writer fills, when this
+    /// process keeps one.
+    recent: Option<Arc<PromqlStore>>,
 }
 
 /// The one-shot channels the reconnect loop hands its spawned background
@@ -558,12 +627,21 @@ fn spawn_reconnect_loop(
                         // client, same lifecycle gate — shares one
                         // ClickHouse connection pool with `LogWriter`
                         // rather than opening a second one.
-                        let metric_writer = Arc::new(MetricWriter::new_with_tables(
-                            client.clone(),
-                            &config.writer,
-                            pulsus_model::ACTIVITY_BUCKET_MS,
-                            metric_writer_tables_from(&config),
-                        ));
+                        let metric_writer = Arc::new(match &writer_slots.recent {
+                            Some(store) => MetricWriter::new_with_recent(
+                                client.clone(),
+                                &config.writer,
+                                pulsus_model::ACTIVITY_BUCKET_MS,
+                                metric_writer_tables_from(&config),
+                                Arc::clone(store),
+                            ),
+                            None => MetricWriter::new_with_tables(
+                                client.clone(),
+                                &config.writer,
+                                pulsus_model::ACTIVITY_BUCKET_MS,
+                                metric_writer_tables_from(&config),
+                            ),
+                        });
                         let _ = writer_slots.metric.set(metric_writer);
 
                         // `TraceWriter` (issue #54): same shared client,
@@ -984,6 +1062,7 @@ mod tests {
             metric: Arc::new(OnceLock::new()),
             trace: Arc::new(OnceLock::new()),
             profile: Arc::new(OnceLock::new()),
+            recent: None,
         };
         let (refresh_tx, _refresh_rx) = oneshot::channel();
         let (reprobe_tx, _reprobe_rx) = oneshot::channel();
@@ -995,6 +1074,7 @@ mod tests {
                 metric: Arc::clone(&slots.metric),
                 trace: Arc::clone(&slots.trace),
                 profile: Arc::clone(&slots.profile),
+                recent: None,
             },
             Arc::new(OnceLock::new()),
             Arc::clone(&cfg),
@@ -1035,6 +1115,7 @@ mod tests {
                 metric: Arc::new(OnceLock::new()),
                 trace: Arc::new(OnceLock::new()),
                 profile: Arc::new(OnceLock::new()),
+                recent: None,
             },
             Arc::new(OnceLock::new()),
             Arc::new(cfg),
@@ -1231,6 +1312,7 @@ mod tests {
                 config.reader.tail_max_connections,
             )),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         };
         app::build_router(state, config).expect("router builds")
     }

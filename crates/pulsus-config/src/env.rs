@@ -55,6 +55,8 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_AVAILABILITY_ZONE",
     "PULSUS_AZ_DETECT",
     "PULSUS_READ_SPREAD",
+    "PULSUS_PEERS",
+    "PULSUS_PEER_SELF",
     "PULSUS_BATCH_BYTES",
     "PULSUS_BATCH_MS",
     "PULSUS_INSERT_MODE",
@@ -124,6 +126,9 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_TAIL_CATCHUP_SLICE",
     "PULSUS_READ_CACHE_BYTES",
     "PULSUS_READ_CACHE_TENANT_SHARE",
+    "PULSUS_RECENT_METRICS_BYTES",
+    "PULSUS_RECENT_MAX_REQUEST_BYTES",
+    "PULSUS_RECENT_MAX_CONCURRENT",
     "PULSUS_RULER_ENABLED",
     "PULSUS_RULER_POLL_INTERVAL",
     "PULSUS_RULER_MAX_RESULT_BYTES",
@@ -369,6 +374,14 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_READ_SPREAD") {
         cfg.read_spread = parse_enum("PULSUS_READ_SPREAD", &v)?;
     }
+    // Issue #917: comma-separated `name=host:port` entries; validated by
+    // `validate::validate`.
+    if let Some(v) = read("PULSUS_PEERS") {
+        cfg.peers = v.split(',').map(|e| e.trim().to_string()).collect();
+    }
+    if let Some(v) = read("PULSUS_PEER_SELF") {
+        cfg.peer_self = Some(v);
+    }
     if let Some(v) = read("PULSUS_BATCH_BYTES") {
         cfg.writer.batch_bytes = parse_size("PULSUS_BATCH_BYTES", &v)?;
     }
@@ -578,6 +591,15 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     }
     if let Some(v) = read("PULSUS_READ_CACHE_TENANT_SHARE") {
         cfg.reader.read_cache_tenant_share = parse_int("PULSUS_READ_CACHE_TENANT_SHARE", &v)?;
+    }
+    if let Some(v) = read("PULSUS_RECENT_METRICS_BYTES") {
+        cfg.reader.recent_metrics_bytes = parse_size("PULSUS_RECENT_METRICS_BYTES", &v)?;
+    }
+    if let Some(v) = read("PULSUS_RECENT_MAX_REQUEST_BYTES") {
+        cfg.reader.recent_max_request_bytes = parse_size("PULSUS_RECENT_MAX_REQUEST_BYTES", &v)?;
+    }
+    if let Some(v) = read("PULSUS_RECENT_MAX_CONCURRENT") {
+        cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &v)?;
     }
     if let Some(v) = read("PULSUS_RULER_ENABLED") {
         cfg.ruler.enabled = parse_bool("PULSUS_RULER_ENABLED", &v)?;

@@ -64,9 +64,14 @@ async fn engine_for(
         Some(ms) => engine.with_lookback_ms(ms),
         None => engine,
     };
-    Ok(match options.request {
+    let engine = match options.request {
         Some(request) => engine.with_request(request),
         None => engine,
+    };
+    // Issue #917: an instant request that may be answered from memory.
+    Ok(match &state.recent {
+        Some(route) if options.recent => engine.with_recent(Arc::clone(route)),
+        _ => engine,
     })
 }
 
@@ -79,6 +84,8 @@ async fn engine_for(
 pub(super) struct EngineOptions {
     pub(super) lookback_ms: Option<i64>,
     pub(super) request: Option<pulsus_read::MetricQueryParams>,
+    /// Issue #917: the request may be answered from this server's memory.
+    pub(super) recent: bool,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -87,6 +94,7 @@ impl From<Option<i64>> for EngineOptions {
         EngineOptions {
             lookback_ms,
             request: None,
+            recent: false,
         }
     }
 }

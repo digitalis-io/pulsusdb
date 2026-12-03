@@ -77,6 +77,71 @@ fn positive_duration(field: &str, d: HumanDuration) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Issue #917: `peers` is a list of `name=host:port` entries, each name
+/// `[a-z0-9-]{1,63}` and named once, each port 1 to 65535; `peer_self` is
+/// set exactly when `peers` is, and names one of them.
+fn validate_peers(cfg: &Config) -> Result<(), ConfigError> {
+    const FORM: &str = "name=host:port, the name 1 to 63 of a-z, 0-9 and '-'";
+    let mut names: Vec<&str> = Vec::with_capacity(cfg.peers.len());
+    for entry in &cfg.peers {
+        let Some((name, addr)) = entry.split_once('=') else {
+            return Err(value_err(
+                "peers",
+                &format!("entry {entry:?} has no '='"),
+                FORM,
+            ));
+        };
+        let name_ok = (1..=63).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !name_ok {
+            return Err(value_err(
+                "peers",
+                &format!("name {name:?} is not allowed"),
+                FORM,
+            ));
+        }
+        let port_ok = addr.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p >= 1)
+        });
+        if !port_ok {
+            return Err(value_err(
+                "peers",
+                &format!("entry {entry:?} has no host and port 1-65535"),
+                FORM,
+            ));
+        }
+        if names.contains(&name) {
+            return Err(value_err(
+                "peers",
+                &format!("name {name:?} appears twice"),
+                FORM,
+            ));
+        }
+        names.push(name);
+    }
+    match (&cfg.peer_self, names.is_empty()) {
+        (None, true) => Ok(()),
+        (None, false) => Err(value_err(
+            "peer_self",
+            "must be set when peers is",
+            "one of the names in peers",
+        )),
+        (Some(_), true) => Err(value_err(
+            "peer_self",
+            "is set without peers",
+            "unset, or peers set",
+        )),
+        (Some(me), false) if names.contains(&me.as_str()) => Ok(()),
+        (Some(me), false) => Err(value_err(
+            "peer_self",
+            &format!("{me:?} is not a name in peers"),
+            "one of the names in peers",
+        )),
+    }
+}
+
 /// Issue #18 part 2c: `d` is whole seconds from `lo` to `hi` inclusive.
 fn whole_seconds_in(field: &str, d: HumanDuration, lo: u64, hi: u64) -> Result<(), ConfigError> {
     let d = d.0;
@@ -1158,6 +1223,22 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
             1,
             100,
             "percent",
+        ));
+    }
+    // Issue #917: the peer list and the recent store.
+    validate_peers(cfg)?;
+    if cfg.reader.recent_max_request_bytes.0 == 0 {
+        return Err(value_err(
+            "reader.recent_max_request_bytes",
+            "must be at least 1",
+            ">= 1",
+        ));
+    }
+    if cfg.reader.recent_max_concurrent == 0 {
+        return Err(value_err(
+            "reader.recent_max_concurrent",
+            "must be at least 1",
+            ">= 1",
         ));
     }
     positive_duration("log_rollup_resolution", cfg.log_rollup_resolution)?;

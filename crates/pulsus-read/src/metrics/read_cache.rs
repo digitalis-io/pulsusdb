@@ -986,7 +986,7 @@ pub fn charge(key: &CacheKey, entry: &Entry) -> u64 {
     bytes as u64
 }
 
-fn histogram_bytes(h: &FloatHistogram) -> usize {
+pub(crate) fn histogram_bytes(h: &FloatHistogram) -> usize {
     use std::mem::size_of;
     size_of::<FloatHistogram>()
         + h.positive_spans.capacity() * size_of::<pulsus_model::Span>()

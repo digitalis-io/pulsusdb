@@ -17,6 +17,8 @@ prost.workspace = true
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-config = { path = "../pulsus-config" }
 pulsus-model = { path = "../pulsus-model" }
+# Issue #917: the recent store the metrics commit hook fills.
+pulsus-recent = { path = "../pulsus-recent" }
 pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }
 # Issue #819: the JFR reader's symbol rules.
 regex.workspace = true

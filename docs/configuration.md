@@ -86,6 +86,8 @@ Retention is not set here: `schema/schema.sh` takes it (§7), and the binary rea
 | `PULSUS_AVAILABILITY_ZONE` | unset | this node's own availability zone; when set, the connection pool sends writes to `CLICKHOUSE_SERVERS` endpoints whose zone matches first, and read requests too when `PULSUS_READ_SPREAD` is `zone` (see below). An explicit value always wins over `PULSUS_AZ_DETECT` |
 | `PULSUS_AZ_DETECT` | `off` | when `PULSUS_AVAILABILITY_ZONE` is unset, auto-detect this node's zone from cloud instance metadata at startup: `off` \| `aws` \| `gcp` \| `azure` \| `auto` (tries each). Detection is fail-soft (any failure/timeout ⇒ unzoned) |
 | `PULSUS_READ_SPREAD` | `all` | which `CLICKHOUSE_SERVERS` endpoint a read request is sent to: `all` \| `zone`. `all`: any healthy endpoint, whatever its zone, taking turns, so one process's requests use every server. `zone`: an endpoint in this node's zone first, as for writes, and another zone only when none of those is healthy. Every statement of one request goes to that one endpoint. Writes, schema statements and the readiness probe follow `PULSUS_AVAILABILITY_ZONE` under either value. With one endpoint, or no zone known, the two values behave the same |
+| `PULSUS_PEERS` | unset | the servers whose memory a PromQL query may use, as `name=host:port` entries separated by commas, the same list on every server; unset turns off the recent store and the memory route (`PULSUS_RECENT_METRICS_BYTES`). In this version a list naming any server besides `PULSUS_PEER_SELF` answers every query from ClickHouse. Every server that takes metric writes must be in the list: a server not in it is never asked, and a query could miss what it ingested |
+| `PULSUS_PEER_SELF` | unset | this server's name in `PULSUS_PEERS`; required when `PULSUS_PEERS` is set, and the server refuses to start if the name is not in the list |
 
 **A replica that does not answer.** On a cluster, every landing insert and the three reads of every replica (the read cache's replica lag and database identity, and the replica lag on `/admin/api/v1/database` and `/metrics`) give a connection to another ClickHouse server 100 ms to open, where ClickHouse's default is 1 s per try. An insert passes over a replica whose address drops packets after 100 ms and writes another; each read leaves it out after 0.3 s. A connection ClickHouse already had open to that replica still waits 5 s the first time it is used after the replica went away; no setting changes that. Replicas of one cluster more than 100 ms apart are not supported (issue #888).
 
@@ -191,6 +193,9 @@ A trace request is also bounded **before** any of that, by a fixed ceiling on th
 | `PULSUS_TAIL_CATCHUP_SLICE` | `60s` | maximum time window one tail query may read lines from or sort; backlog catch-up proceeds one slice per query, re-polling immediately until caught up (must be > 0). One query reads timestamps only and may span more: when a stream's labels become readable late, it finds where that stream's lines between `start` and the cursor begin (docs/api.md §2.4) |
 | `PULSUS_READ_CACHE_BYTES` | `256MiB` | memory for the read cache of `/api/v1/query_range` answers ([api.md §3.2](api.md)), counted over every allocation an answer keeps; past it the least recently used answer is evicted. `0` turns the cache off. Reader and `all` roles; each process keeps its own. A sample sent more than 60 s after its own timestamp can be missing from the points an answer kept before it arrived, or before the label cache next listed its series, until they are evaluated again, at most an hour after they were first kept (api.md §3.2) |
 | `PULSUS_READ_CACHE_TENANT_SHARE` | `50` | an eviction priority, in percent of `PULSUS_READ_CACHE_BYTES`, `1` to `100`: when room is needed, a tenant whose kept answers hold more than this loses its own least recently used answer first; an answer larger than this share is not kept. It is not a cap: a tenant may hold more while the cache has room |
+| `PULSUS_RECENT_METRICS_BYTES` | `256MiB` | `all` role with `PULSUS_PEERS` set: memory for the metric samples this server committed in the last 15 minutes; an instant `/api/v1/query` whose samples all lie there is answered from it with no ClickHouse statement ([api.md §3.1](api.md)). Past the budget the oldest minute is dropped (a tenant holding more than half loses its own first), and queries reaching into it go to ClickHouse. A tenant whose samples were all dropped keeps a record of a few hundred bytes, the bound that sends those queries to ClickHouse, for 15 minutes after the dropped minute; these records count toward the budget, so with many such tenants the store can hold more than the budget with no samples. `0` turns it off |
+| `PULSUS_RECENT_MAX_REQUEST_BYTES` | `32MiB` | the most one memory-answered request may hold: the samples it gathers, the series built from them (the list holding them included) and the result, predicted from the sample counts and the label cache's series before any is copied, then checked after gathering, after building the series and after evaluating; past it the request is answered by ClickHouse. One request can pass it by what one evaluation step allocates |
+| `PULSUS_RECENT_MAX_CONCURRENT` | `4` | memory-answered requests at once on this server; a request arriving when all are taken is answered by ClickHouse |
 | `PULSUS_PROFILES_MAX_QUERY_LENGTH` | `24h` | the longest window a profiles query may cover (issue #821, `docs/api.md` §5), measured after the start is raised to the lookback floor; longer is `400 invalid_argument`, `the query time range exceeds the limit`. Must be > 0 |
 | `PULSUS_PROFILES_MAX_QUERY_LOOKBACK` | `7d` | how far back a profiles query may reach: a window's start is raised to now minus this, and a window that ends before it answers empty with no statement sent. Must be > 0 |
 | `PULSUS_PROFILES_SCAN_BUDGET_ROWS` | `50000000` | per-statement row cap on every profiles read (`max_rows_to_read`, throw); exceeding returns `429 resource_exhausted`, `query_too_broad: PULSUS_PROFILES_SCAN_BUDGET_ROWS`. Must be >= 1 (`0` is ClickHouse's *unlimited*) |
@@ -428,6 +433,8 @@ availability_zone: null          # this node's AZ; pool prefers clickhouse.serve
 az_detect: off                   # off | aws | gcp | azure | auto — detect zone from cloud instance
                                  # metadata at startup when availability_zone is unset (fail-soft)
 read_spread: all                 # all | zone — each read request goes to any server, or to this node's zone first (§4)
+peers: []                       # name=host:port entries (§4)
+peer_self: null
 exp_histogram_mode: classic      # classic | native | dual
 otlp_translation_strategy: UnderscoreEscapingWithSuffixes   # UnderscoreEscapingWithSuffixes | UnderscoreEscapingWithoutSuffixes
                                  # | NoUTF8EscapingWithSuffixes | NoTranslation
@@ -513,6 +520,9 @@ reader:
   tail_catchup_slice: 60s
   read_cache_bytes: 256MiB
   read_cache_tenant_share: 50
+  recent_metrics_bytes: 256MiB
+  recent_max_request_bytes: 32MiB
+  recent_max_concurrent: 4
   profiles_max_query_length: 24h
   profiles_max_query_lookback: 7d
   profiles_scan_budget_rows: 50000000

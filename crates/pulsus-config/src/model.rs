@@ -118,6 +118,13 @@ pub struct Config {
     /// endpoint a read request is sent to — `all` (default), any healthy
     /// endpoint, taking turns; `zone`, this node's zone first, as writes.
     pub read_spread: ReadSpread,
+    /// `PULSUS_PEERS` (issue #917): the servers whose memory a PromQL query
+    /// may use, each `name=host:port`, the same list on every server. Empty:
+    /// no recent store and no memory route.
+    pub peers: Vec<String>,
+    /// `PULSUS_PEER_SELF` (issue #917): this server's name in `peers`.
+    /// Required when `peers` is set; set without it is an error.
+    pub peer_self: Option<String>,
     /// `PULSUS_METRICS_EXP_HISTOGRAM_MODE` (M7-A4, issue #120): how OTLP
     /// exponential-histogram data points are stored. `classic` (default,
     /// current behavior unchanged) flattens to `_bucket`/`_sum`/`_count`
@@ -173,6 +180,8 @@ impl Default for Config {
             availability_zone: None,
             az_detect: AzDetect::default(),
             read_spread: ReadSpread::default(),
+            peers: Vec::new(),
+            peer_self: None,
             exp_histogram_mode: ExpHistogramMode::default(),
             otlp_translation_strategy: OtlpTranslationStrategy::default(),
             otlp_promote_scope_metadata: false,
@@ -680,6 +689,15 @@ pub struct ReaderConfig {
     /// Issue #778: the percent of `read_cache_bytes` past which a tenant's answers
     /// are evicted first; an answer larger than it is not kept. `1..=100` (validated).
     pub read_cache_tenant_share: u8,
+    /// Issue #917: memory for the metric samples this server committed in
+    /// the last 15 minutes; `0` turns the store off.
+    pub recent_metrics_bytes: ByteSize,
+    /// Issue #917: the most one memory-answered request may hold — the
+    /// samples it gathered, the series built from them and the result.
+    /// >= 1.
+    pub recent_max_request_bytes: ByteSize,
+    /// Issue #917: memory-answered requests at once. >= 1.
+    pub recent_max_concurrent: usize,
     /// Issue #821: the longest window a profiles query may cover. > 0.
     pub profiles_max_query_length: HumanDuration,
     /// Issue #821: how far back a profiles query may reach; a window ending
@@ -741,6 +759,9 @@ impl Default for ReaderConfig {
             tail_catchup_slice: HumanDuration(Duration::from_secs(60)),
             read_cache_bytes: ByteSize(256 * 1024 * 1024),
             read_cache_tenant_share: 50,
+            recent_metrics_bytes: ByteSize(256 * 1024 * 1024),
+            recent_max_request_bytes: ByteSize(32 * 1024 * 1024),
+            recent_max_concurrent: 4,
             profiles_max_query_length: HumanDuration(Duration::from_secs(24 * 3_600)),
             profiles_max_query_lookback: HumanDuration(Duration::from_secs(7 * 86_400)),
             profiles_scan_budget_rows: 50_000_000,

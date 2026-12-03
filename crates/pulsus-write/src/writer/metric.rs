@@ -156,6 +156,59 @@ fn promotion_keys(rows: &[MetricLandingRow]) -> impl Iterator<Item = SeriesKey> 
         })
 }
 
+/// Issue #917: the float (kind 0) and native-histogram (kind 1) rows of
+/// one landing commit's `parts` as the recent store takes them, handed to
+/// `f` once for the whole commit (plan §8: one store commit per landing
+/// commit). Each histogram's columns are built once, here.
+fn recent_rows(
+    parts: &[&[MetricLandingRow]],
+    mut f: impl FnMut(&[pulsus_recent::promql::Committed<'_>]),
+) {
+    use pulsus_recent::promql::{Committed, Value};
+    let rows = || parts.iter().flat_map(|rows| rows.iter());
+    let hists: Vec<pulsus_model::HistogramColumns> = rows()
+        .filter(|r| r.kind == MetricLandingRow::KIND_HIST)
+        .map(|r| pulsus_model::HistogramColumns {
+            schema: r.hist_schema,
+            zero_threshold: r.hist_zero_threshold,
+            zero_count: r.hist_zero_count,
+            count: r.hist_count,
+            sum: r.hist_sum,
+            pos_span_offsets: r.hist_pos_span_offsets.clone(),
+            pos_span_lengths: r.hist_pos_span_lengths.clone(),
+            pos_bucket_deltas: r.hist_pos_bucket_deltas.clone(),
+            neg_span_offsets: r.hist_neg_span_offsets.clone(),
+            neg_span_lengths: r.hist_neg_span_lengths.clone(),
+            neg_bucket_deltas: r.hist_neg_bucket_deltas.clone(),
+            custom_values: r.hist_custom_values.clone(),
+            counter_reset_hint: r.hist_counter_reset_hint,
+        })
+        .collect();
+    let mut next_hist = hists.iter();
+    let committed: Vec<Committed<'_>> = rows()
+        .filter_map(|r| {
+            let value = match r.kind {
+                MetricLandingRow::KIND_FLOAT => Value::Float(r.value.to_bits()),
+                MetricLandingRow::KIND_HIST => {
+                    Value::Hist(next_hist.next().expect("one column set per histogram row"))
+                }
+                _ => return None,
+            };
+            Some(Committed {
+                tenant: &r.org_id,
+                received_ms: r.received_ms,
+                fingerprint: r.fingerprint,
+                name_prefix: pulsus_model::series_name_prefix(&r.metric_name),
+                unix_milli: r.unix_milli,
+                value,
+            })
+        })
+        .collect();
+    if !committed.is_empty() {
+        f(&committed);
+    }
+}
+
 struct Shared {
     /// The landing queue's sender. Bounded by **bytes, not by length**:
     /// [`landing_charge`] runs through `reserve_queued_bytes` before a block is
@@ -230,6 +283,25 @@ impl MetricWriter {
         Self::with_landing_inserter_and_tables(inserter, cfg, bucket_ms, tables)
     }
 
+    /// Issue #917: [`Self::new_with_tables`], and every float and
+    /// native-histogram sample a landing insert commits is held in `store`.
+    pub fn new_with_recent(
+        client: Arc<ChClient>,
+        cfg: &WriterConfig,
+        bucket_ms: i64,
+        tables: MetricWriterTables,
+        store: Arc<pulsus_recent::promql::PromqlStore>,
+    ) -> Self {
+        let inserter: Arc<ChBlockInserter> = Arc::new(ChBlockInserter::new(client));
+        Self::with_landing_inserter_runtime_and_recent(
+            inserter,
+            WriterRuntime::from_config(cfg),
+            bucket_ms,
+            tables,
+            Some(store),
+        )
+    }
+
     /// Test/mock constructor: any [`BlockInserter`] — e.g. a scriptable mock
     /// that can fail or hang on demand — against the default table name.
     pub fn with_landing_inserter(
@@ -274,6 +346,21 @@ impl MetricWriter {
         bucket_ms: i64,
         tables: MetricWriterTables,
     ) -> Self {
+        Self::with_landing_inserter_runtime_and_recent(landing, runtime, bucket_ms, tables, None)
+    }
+
+    /// [`Self::with_landing_inserter_and_runtime`], and (issue #917) with
+    /// `recent` the commit hook holds every committed float and
+    /// native-histogram sample there, and an insert whose outcome is unknown
+    /// raises its tenants' bounds.
+    #[doc(hidden)]
+    pub fn with_landing_inserter_runtime_and_recent(
+        landing: Arc<dyn BlockInserter<MetricLandingRow>>,
+        runtime: WriterRuntime,
+        bucket_ms: i64,
+        tables: MetricWriterTables,
+        recent: Option<Arc<pulsus_recent::promql::PromqlStore>>,
+    ) -> Self {
         // Config-validated by `pulsus_config::validate` — a non-positive
         // bucket would make `floor_to_activity_bucket`'s own
         // `debug_assert!` fire, or divide by zero in a release build.
@@ -305,8 +392,13 @@ impl MetricWriter {
         // allowance back earlier would cost.
         let lru_for_hook = series_lru.clone();
         let descriptors_for_hook = descriptors.clone();
+        let recent_for_hook = recent.clone();
         let on_commit: crate::writer::landing::CommitHook<MetricLandingRow> =
             Arc::new(move |parts: &[&[MetricLandingRow]]| {
+                // Issue #917: what ClickHouse now holds, held here too.
+                if let Some(store) = &recent_for_hook {
+                    recent_rows(parts, |rows| store.commit(rows));
+                }
                 {
                     let mut lru = lru_for_hook.lock().expect("series lru mutex poisoned");
                     for rows in parts {
@@ -349,6 +441,18 @@ impl MetricWriter {
             drop((series, sent));
         });
 
+        // Issue #917: an insert whose outcome is unknown may or may not be in
+        // ClickHouse, so the store stops vouching for its tenants' samples up
+        // to its newest.
+        let on_uncertain: Option<crate::writer::landing::CommitHook<MetricLandingRow>> = recent
+            .map(|store| {
+                let hook: crate::writer::landing::CommitHook<MetricLandingRow> =
+                    Arc::new(move |parts: &[&[MetricLandingRow]]| {
+                        recent_rows(parts, |rows| store.uncertain(rows));
+                    });
+                hook
+            });
+
         let ctx = Arc::new(LandingContext {
             table: tables.landing,
             inserter: landing,
@@ -357,6 +461,7 @@ impl MetricWriter {
             queued_bytes: queued_bytes.clone(),
             spool,
             on_commit: Some(on_commit),
+            on_uncertain,
             on_failure: Some(on_failure),
             retries: runtime.metrics_landing_retries,
             max_rows: runtime.metrics_landing_max_rows,
@@ -1191,6 +1296,88 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    /// A landing inserter whose every insert ends with an unknown outcome.
+    struct UncertainInserter;
+
+    impl BlockInserter<MetricLandingRow> for UncertainInserter {
+        fn insert<'a>(
+            &'a self,
+            _table: &'a str,
+            _rows: &'a [MetricLandingRow],
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ChError>> + Send + 'a>>
+        {
+            Box::pin(async { Err(ChError::InsertUncertain("in flight".to_string())) })
+        }
+    }
+
+    /// **S9a (issue #917): an insert with an unknown outcome raises its
+    /// tenant's bound in the recent store past its newest sample, holds
+    /// nothing, and leaves every other tenant's bound alone.** The store
+    /// started at -100 s, so its own floor is -40 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_uncertain_insert_raises_its_tenants_bound_in_the_recent_store() {
+        use pulsus_recent::promql::{PromqlStore, StoreConfig};
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 30,
+            started_ms: -100_000,
+        }));
+        let root = std::env::temp_dir().join(format!("pulsus-recent-s9a-{}", std::process::id()));
+        let mut runtime = WriterRuntime::from_config(&pulsus_config::WriterConfig::default());
+        runtime.spool_dir = root.clone();
+        runtime.metrics_landing_retries = 0;
+        let writer = MetricWriter::with_landing_inserter_runtime_and_recent(
+            Arc::new(UncertainInserter),
+            runtime,
+            BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Some(Arc::clone(&store)),
+        );
+        let header = axum::http::HeaderValue::from_static("t");
+        let tenant = Tenant::from_header(Some(&header), false).expect("tenant t");
+        let batch = ParsedMetrics {
+            samples: vec![sample(7, 1_000), sample(7, 2_000)],
+            series: vec![series_ref(7)],
+            ..Default::default()
+        };
+        let wait = writer
+            .admit_flush(&tenant, batch, PushHeaders::default())
+            .expect("the push is admitted");
+        let settled = tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the insert settles");
+        assert!(settled.is_err(), "the insert's outcome is unknown");
+        assert_eq!(store.complete_since("t", 10_000), 2_001);
+        assert_eq!(store.complete_since("u", 10_000), -40_000);
+        assert_eq!(store.series(), 0, "nothing is held");
+        writer.shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Plan §8: one `pulsus_recent_commit_seconds` observation per landing
+    /// commit, however many members the committed batch holds.
+    #[test]
+    fn one_landing_commit_of_two_members_is_one_store_commit() {
+        use pulsus_recent::promql::{PromqlStore, StoreConfig};
+        let store = PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 20,
+            started_ms: 0,
+        });
+        let tenant: Arc<str> = Arc::from("t");
+        let a = [MetricLandingRow::float_sample(
+            &tenant,
+            100_000,
+            &sample(1, 100_000),
+        )];
+        let b = [MetricLandingRow::float_sample(
+            &tenant,
+            100_000,
+            &sample(2, 100_000),
+        )];
+        recent_rows(&[&a, &b], |rows| store.commit(rows));
+        assert_eq!(store.commit_seconds().snapshot().count, 1);
+        assert_eq!(store.series(), 2);
     }
 
     /// Waits for `done` in real time, naming what never happened. The worker

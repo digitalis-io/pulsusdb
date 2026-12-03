@@ -102,3 +102,9 @@ mod tests {
         let _ = router();
     }
 }
+
+// Issue #917: the memory route's in-process suite. Declared last: a body-less
+// `#[cfg(test)] mod` ahead of `router()` would read, to the route inventory's
+// scan, as a test block running to the next brace.
+#[cfg(test)]
+mod promql_recent_tests;

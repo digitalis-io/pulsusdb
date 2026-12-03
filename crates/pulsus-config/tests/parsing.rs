@@ -514,3 +514,75 @@ fn the_replica_delay_key_takes_whole_seconds_in_range() {
         );
     }
 }
+
+/// **C1 (issue #917):** the peer list and the recent store's settings parse
+/// from the environment and are refused, naming their key, when they do not
+/// make one list with this server in it; the defaults are the documented
+/// ones.
+#[test]
+fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
+    use pulsus_config::ConfigError;
+    let _guard = support::lock_env();
+    let load = |vars: &[(&str, &str)]| {
+        support::clear_all();
+        for (k, v) in vars {
+            support::set(k, v);
+        }
+        let got = parse(None, None).and_then(|c| pulsus_config::validate(&c).map(|()| c));
+        support::clear_all();
+        got
+    };
+    let field_of = |vars: &[(&str, &str)]| match load(vars) {
+        Err(ConfigError::Value { field, .. }) => field,
+        Err(ConfigError::Env { var, .. }) => var,
+        other => panic!("{vars:?}: expected an error, got {other:?}"),
+    };
+
+    let c = load(&[("PULSUS_PEERS", "a=h:1,b=h:2"), ("PULSUS_PEER_SELF", "b")])
+        .expect("two peers, this one b");
+    assert_eq!(c.peers, ["a=h:1", "b=h:2"]);
+    assert_eq!(c.peer_self.as_deref(), Some("b"));
+
+    let peers = ("PULSUS_PEERS", "a=h:1,b=h:2");
+    assert_eq!(
+        field_of(&[peers, ("PULSUS_PEER_SELF", "c")]),
+        "peer_self",
+        "a self not in the list"
+    );
+    assert_eq!(field_of(&[peers]), "peer_self", "a list without a self");
+    assert_eq!(
+        field_of(&[("PULSUS_PEER_SELF", "a")]),
+        "peer_self",
+        "a self without a list"
+    );
+    assert_eq!(
+        field_of(&[("PULSUS_PEERS", "a=h:1,a=h:2"), ("PULSUS_PEER_SELF", "a")]),
+        "peers",
+        "a name twice"
+    );
+    assert_eq!(
+        field_of(&[("PULSUS_PEERS", "a=h"), ("PULSUS_PEER_SELF", "a")]),
+        "peers",
+        "an entry with no port"
+    );
+    assert_eq!(
+        field_of(&[("PULSUS_RECENT_MAX_CONCURRENT", "0")]),
+        "reader.recent_max_concurrent"
+    );
+    assert_eq!(
+        field_of(&[("PULSUS_RECENT_MAX_REQUEST_BYTES", "0")]),
+        "reader.recent_max_request_bytes"
+    );
+
+    let d = load(&[]).expect("the defaults");
+    assert!(d.peers.is_empty());
+    assert_eq!(d.peer_self, None);
+    assert_eq!(d.reader.recent_metrics_bytes, ByteSize(256 * 1024 * 1024));
+    assert_eq!(
+        d.reader.recent_max_request_bytes,
+        ByteSize(32 * 1024 * 1024)
+    );
+    assert_eq!(d.reader.recent_max_concurrent, 4);
+    let off = load(&[("PULSUS_RECENT_METRICS_BYTES", "0")]).expect("0 turns the store off");
+    assert_eq!(off.reader.recent_metrics_bytes, ByteSize(0));
+}

@@ -146,6 +146,11 @@ use pulsus_read::{
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 
+#[path = "answers_corpus/mod.rs"]
+mod answers_corpus;
+
+use answers_corpus::*;
+
 fn should_run() -> bool {
     pulsus_testkit::live_clickhouse_enabled()
 }
@@ -261,20 +266,6 @@ fn engine_config(db: &str) -> MetricsConfig {
 
 // ---------------------------------------------------------------- fixture
 
-/// One fixture series: its identity and its samples, as literals.
-#[derive(Debug, Clone)]
-struct FixtureSeries {
-    fp: u64,
-    metric: &'static str,
-    labels: Vec<(String, String)>,
-    /// `(unix_milli, value bits)` — bits so a NaN payload is a literal.
-    samples: Vec<(i64, u64)>,
-    /// Timestamps carrying the one fixed native-histogram sample shape.
-    /// Present only to force the dual-read merge path; its CONTENT never
-    /// reaches an asserted answer (min/max ignore histogram members).
-    hist_samples: Vec<i64>,
-}
-
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct SeedHistRow {
     org_id: String,
@@ -316,26 +307,6 @@ fn expected_histogram() -> FloatHistogram {
     }
 }
 
-fn hist_columns() -> pulsus_model::HistogramColumns {
-    pulsus_model::HistogramColumns {
-        schema: 0,
-        zero_threshold: 0.0,
-        zero_count: 0,
-        count: 4,
-        sum: 5.0,
-        pos_span_offsets: vec![0],
-        pos_span_lengths: vec![3],
-        pos_bucket_deltas: vec![1, 1, -1],
-        neg_span_offsets: vec![],
-        neg_span_lengths: vec![],
-        neg_bucket_deltas: vec![],
-        custom_values: vec![],
-        counter_reset_hint: 0,
-    }
-}
-
-const NAN_BITS: u64 = 0x7FF8_0000_0000_0001;
-
 /// The chunked fixture only spans more than one fingerprint chunk while
 /// the threshold stays below its 501 series. Asserted at COMPILE time, so
 /// raising the threshold fails the build rather than silently removing
@@ -345,267 +316,12 @@ const _: () = assert!(
     "the chunked fixture no longer spans two chunks: raise its series count above CHUNK_THRESHOLD"
 );
 
-/// The scrape-gap fixture, in one place so the test can state the
-/// arithmetic instead of a magic number.
-const SCRAPE_MS: i64 = 15_000;
-const HOUR_MS: i64 = 3_600_000;
-/// Grid point indices 0..=240 -- 241 points at a 15 s step over one hour.
-const GRID_POINTS: i64 = 240;
-/// The removed run: 40 samples = 10 minutes, longer than the 5-minute lookback.
-const GAP_FIRST_MISSING: i64 = 100;
-const GAP_LAST_MISSING: i64 = 139;
 /// A series is absent at grid point `j` once its last surviving sample is
 /// older than `j`'s lookback: `15000*(a-1) <= 15000*j - 300000`, so
 /// `j >= a + 19`. It reappears at `b + 1`. With `a = 100`, `b = 139` that
 /// is grid points 119..=139 -- exactly 21 of the 241.
 const GAP_FIRST_ABSENT: i64 = GAP_FIRST_MISSING + 19;
 const GAP_LAST_ABSENT: i64 = GAP_LAST_MISSING;
-
-fn lbl(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-    pairs
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-fn fixture(t: i64) -> Vec<FixtureSeries> {
-    let m = "http_requests_total";
-    let mut v = vec![
-        FixtureSeries {
-            fp: 1,
-            metric: m,
-            labels: lbl(&[("status", "200"), ("instance", "a")]),
-            samples: vec![
-                (t - 60_000, 1.0f64.to_bits()),
-                (t - 30_000, 2.0f64.to_bits()),
-                (t, 3.0f64.to_bits()),
-            ],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 2,
-            metric: m,
-            labels: lbl(&[("status", "200"), ("instance", "b")]),
-            samples: vec![
-                (t - 60_000, 10.0f64.to_bits()),
-                (t - 30_000, 20.0f64.to_bits()),
-                (t, 30.5f64.to_bits()),
-            ],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 3,
-            metric: m,
-            labels: lbl(&[("status", "500"), ("instance", "a")]),
-            samples: vec![
-                (t - 60_000, 0.1f64.to_bits()),
-                (t - 30_000, 0.2f64.to_bits()),
-                (t, 0.3f64.to_bits()),
-            ],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 4,
-            metric: m,
-            labels: lbl(&[("status", "500"), ("instance", "b")]),
-            samples: vec![
-                (t - 60_000, (-0.0f64).to_bits()),
-                (t - 30_000, 0.0f64.to_bits()),
-                (t, (-0.0f64).to_bits()),
-            ],
-            hist_samples: Vec::new(),
-        },
-        // silent for longer than the 5-minute lookback
-        FixtureSeries {
-            fp: 5,
-            metric: m,
-            labels: lbl(&[("status", "404"), ("instance", "a")]),
-            samples: vec![(t - 600_000, 7.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        // NaN group: one NaN, two numbers
-        FixtureSeries {
-            fp: 10,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "one")]),
-            samples: vec![(t, NAN_BITS)],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 11,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "one")]),
-            samples: vec![(t, 3.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 12,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "one")]),
-            samples: vec![(t, 1.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        // all-NaN group
-        FixtureSeries {
-            fp: 13,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "two")]),
-            samples: vec![(t, NAN_BITS)],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 14,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "two")]),
-            samples: vec![(t, NAN_BITS)],
-            hist_samples: Vec::new(),
-        },
-        // stale marker as the most recent sample
-        FixtureSeries {
-            fp: 15,
-            metric: "gauge_nan",
-            labels: lbl(&[("g", "three")]),
-            samples: vec![(t - 30_000, 5.0f64.to_bits()), (t, STALE_NAN_BITS)],
-            hist_samples: Vec::new(),
-        },
-        // window bounds
-        FixtureSeries {
-            fp: 20,
-            metric: "edge_probe",
-            labels: lbl(&[("edge", "upper")]),
-            samples: vec![(t - 1, 11.0f64.to_bits()), (t, 22.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 21,
-            metric: "edge_probe",
-            labels: lbl(&[("edge", "lower_at")]),
-            samples: vec![(t - 300_000, 33.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        FixtureSeries {
-            fp: 22,
-            metric: "edge_probe",
-            labels: lbl(&[("edge", "lower_inside")]),
-            samples: vec![(t - 300_000 + 1, 44.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-        // second metric, for the multi-metric fan-out
-        FixtureSeries {
-            fp: 30,
-            metric: "http_request_errors_total",
-            labels: lbl(&[("status", "500"), ("instance", "a")]),
-            samples: vec![(t, 9.0f64.to_bits())],
-            hist_samples: Vec::new(),
-        },
-    ];
-    // The fan-out's own dual-read member: a histogram sample and a later
-    // float sample on one series of the second metric, so the fan-out's
-    // histogram fetch is non-empty and the whole fan-out takes the merge
-    // path (the `MultiSampleRow` copy of the float-half accessor).
-    v.push(FixtureSeries {
-        fp: 31,
-        metric: "http_request_errors_total",
-        labels: lbl(&[("status", "500"), ("instance", "c")]),
-        samples: vec![(t, 2.0f64.to_bits())],
-        hist_samples: vec![t - 30_000],
-    });
-    // The anchor probe: three samples one SECOND apart around the anchor
-    // the modifier test names, so an `@`/`offset` that resolves even one
-    // second early or late selects a different sample. The rest of the
-    // fixture is 30 s apart and cannot see an error smaller than that.
-    v.push(FixtureSeries {
-        fp: 70,
-        metric: "anchor_probe",
-        labels: lbl(&[("a", "x")]),
-        // Written as `30_000 -/+ 1_000` rather than `31_000`/`29_000`:
-        // the fixed-port guard
-        // (`crates/pulsus-server/tests/live_port_uniqueness.rs`) reads any
-        // bare 31000-31999 literal in a live suite as a listener-port
-        // declaration, and `31_000` would be one.
-        samples: vec![
-            (t - 30_000 - 1_000, 101.0f64.to_bits()),
-            (t - 30_000, 102.0f64.to_bits()),
-            (t - 30_000 + 1_000, 103.0f64.to_bits()),
-        ],
-        hist_samples: Vec::new(),
-    });
-    // The scrape-gap metric: four status groups of two series each,
-    // scraped every 15 s for an hour (241 samples), with one series of
-    // `status="404"` missing a 40-sample (10-minute) run. Over a 241-point
-    // range query at the same 15 s step, that series is absent for exactly
-    // 21 grid points -- see `GAP_FIRST_ABSENT`/`GAP_LAST_ABSENT`.
-    for (n, status) in ["200", "404", "500", "503"].iter().enumerate() {
-        for replica in ["a", "b"] {
-            let fp = 60 + (n as u64) * 2 + u64::from(replica == "b");
-            let gapped = *status == "404" && replica == "b";
-            let samples = (0..=GRID_POINTS)
-                .filter(|i| !(gapped && (GAP_FIRST_MISSING..=GAP_LAST_MISSING).contains(i)))
-                .map(|i| (t - HOUR_MS + i * SCRAPE_MS, (i as f64).to_bits()))
-                .collect();
-            v.push(FixtureSeries {
-                fp,
-                metric: "scrape_gap",
-                labels: lbl(&[("status", status), ("replica", replica)]),
-                samples,
-                hist_samples: Vec::new(),
-            });
-        }
-    }
-    // Two series of one metric sharing a label set: the read path must
-    // deliver them as two series (grouped by fingerprint), which the
-    // evaluator then refuses to put in one vector.
-    v.push(FixtureSeries {
-        fp: 50,
-        metric: "dup_labels",
-        labels: lbl(&[("k", "v")]),
-        samples: vec![(t, 1.0f64.to_bits())],
-        hist_samples: Vec::new(),
-    });
-    v.push(FixtureSeries {
-        fp: 51,
-        metric: "dup_labels",
-        labels: lbl(&[("k", "v")]),
-        samples: vec![(t, 2.0f64.to_bits())],
-        hist_samples: Vec::new(),
-    });
-    // The dual-read probe: one native-histogram series under the same
-    // metric name as two float series, so the metric's histogram fetch
-    // returns a row and every series of that metric goes through the
-    // merge path instead of the float-only fast path.
-    v.push(FixtureSeries {
-        fp: 40,
-        metric: "dual_probe",
-        labels: lbl(&[("d", "x")]),
-        samples: Vec::new(),
-        hist_samples: vec![t],
-    });
-    v.push(FixtureSeries {
-        fp: 41,
-        metric: "dual_probe",
-        labels: lbl(&[("d", "y")]),
-        samples: vec![(t - 30_000, 5.0f64.to_bits()), (t, 5.0f64.to_bits())],
-        hist_samples: Vec::new(),
-    });
-    v.push(FixtureSeries {
-        fp: 42,
-        metric: "dual_probe",
-        labels: lbl(&[("d", "z")]),
-        samples: vec![(t - 30_000, 7.0f64.to_bits()), (t, 7.0f64.to_bits())],
-        hist_samples: Vec::new(),
-    });
-    // 501 series -> two fingerprint chunks (CHUNK_THRESHOLD = 500)
-    for i in 0..501u64 {
-        v.push(FixtureSeries {
-            fp: 1000 + i,
-            metric: "chunked_total",
-            labels: lbl(&[("shard", &format!("s{i}"))]),
-            samples: vec![(t, (i as f64).to_bits())],
-            hist_samples: Vec::new(),
-        });
-    }
-    v
-}
 
 async fn seed(client: &ChClient, fx: &[FixtureSeries], bucket: i64) {
     let series: Vec<SeedSeriesRow> = fx
@@ -1019,58 +735,6 @@ fn vec_answer(items: &[(&[(&str, &str)], f64)]) -> Answer {
             })
             .collect(),
     )
-}
-
-/// The queries the differential covers -- one per cell of the
-/// (resolution shape x fetch window x row stream) grid, never a second
-/// aggregation form over a fetch already represented. Measured: eight
-/// function classes over one selector emit a byte-identical statement, so
-/// a second reducer adds evaluator coverage, not read-path coverage.
-///
-///   resolution:  warm concrete name | chunked | multi-metric fan-out
-///                (the cold sub-query shape has its own test, because it
-///                needs a second engine)
-///   window:      instant | range selector | offset | anchor | range+offset
-///                | range+anchor
-///   row stream:  float only | float + histogram (dual read)
-///
-/// Built against the fixture anchor `t` so `offset` and `@` carry real
-/// timestamps.
-fn differential_queries(t: i64) -> Vec<String> {
-    let at_s = (t - 30_000) / 1000;
-    [
-        // warm concrete name, instant, float only -- the bare stream
-        "http_requests_total",
-        // the same fetch reduced, so the aggregation output shape is compared
-        "max by (status) (http_requests_total)",
-        // NaN payloads and the stale marker in the stream
-        "count by (g) (gauge_nan)",
-        // the window-boundary series
-        "edge_probe",
-        // chunked resolution, 501 fingerprints over two chunks
-        "chunked_total",
-        // the same chunked fetch as one number, so a lost chunk shows as a count
-        "count(chunked_total)",
-        // multi-metric fan-out, whose dual-read member forces the merge path
-        r#"{__name__=~"http_requests_total|http_request_errors_total",status="500"}"#,
-        // range-selector window
-        "sum by (status) (rate(http_requests_total[1m]))",
-        // dual-read row stream
-        "max(dual_probe)",
-        // offset window
-        "sum(http_requests_total offset 1m)",
-        // range + offset
-        "sum by (status) (rate(http_requests_total[1m] offset 30s))",
-    ]
-    .iter()
-    .map(|q| (*q).to_string())
-    .chain([
-        // anchor window
-        format!("max by (status) (http_requests_total @ {at_s})"),
-        // range + anchor
-        format!("sum by (status) (rate(http_requests_total[1m] @ {at_s}))"),
-    ])
-    .collect()
 }
 
 /// The fixture's size, asserted rather than stated in prose, so the

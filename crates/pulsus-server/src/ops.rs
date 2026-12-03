@@ -126,10 +126,16 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(cache) = state.read_cache.get() {
         record_read_cache_metrics(cache);
     }
+    if let Some(route) = &state.recent {
+        record_recent_metrics(route);
+    }
     record_replica_metrics(&state.rollup_levels);
     record_ingest_metrics(&state);
     let mut body = state.metrics.render();
     state.request_metrics.render_into(&mut body);
+    if let Some(route) = &state.recent {
+        render_recent_histograms(route, &mut body);
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
@@ -252,6 +258,57 @@ fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache
     metrics::counter!("pulsus_read_cache_evictions_total").absolute(snap.evictions_total);
     metrics::counter!("pulsus_read_cache_clears_total").absolute(snap.clears_total);
     metrics::counter!("pulsus_read_cache_poll_failures_total").absolute(snap.poll_failures_total);
+}
+
+/// Issue #917: the memory route's outcomes, every one from the first
+/// scrape, and the recent store's size and evictions.
+fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
+    for outcome in pulsus_read::Outcome::ALL {
+        metrics::counter!("pulsus_recent_requests_total", "outcome" => outcome.label())
+            .absolute(route.outcome_total(outcome));
+    }
+    metrics::gauge!("pulsus_recent_bytes").set(route.store.bytes() as f64);
+    metrics::gauge!("pulsus_recent_series").set(route.store.series() as f64);
+    metrics::counter!("pulsus_recent_evictions_total").absolute(route.store.evictions_total());
+}
+
+/// Issue #917: the store's commit time (`pulsus_recent_commit_seconds`) and
+/// the memory route's bytes per request (`pulsus_recent_request_bytes`),
+/// rendered from their own buckets as the request histograms are.
+fn render_recent_histograms(route: &pulsus_read::RecentRoute, out: &mut String) {
+    render_buckets(
+        out,
+        "pulsus_recent_commit_seconds",
+        &route.store.commit_seconds().snapshot(),
+        1e-9,
+    );
+    render_buckets(
+        out,
+        "pulsus_recent_request_bytes",
+        &route.request_bytes().snapshot(),
+        1.0,
+    );
+}
+
+/// One histogram in the exposition format, cumulative, every bucket from
+/// the first scrape; `scale` turns the stored unit into the exported one.
+fn render_buckets(
+    out: &mut String,
+    name: &str,
+    snap: &pulsus_recent::buckets::BucketsSnapshot,
+    scale: f64,
+) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "# TYPE {name} histogram");
+    let mut cumulative = 0u64;
+    for (bound, n) in snap.bounds.iter().zip(&snap.counts) {
+        cumulative += n;
+        let le = *bound as f64 * scale;
+        let _ = writeln!(out, "{name}_bucket{{le=\"{le}\"}} {cumulative}");
+    }
+    let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {}", snap.count);
+    let _ = writeln!(out, "{name}_sum {}", snap.sum as f64 * scale);
+    let _ = writeln!(out, "{name}_count {}", snap.count);
 }
 
 /// Issue #101: bridges the read path's [`pulsus_read::EvalGateSnapshot`]
@@ -529,6 +586,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         }
     }
 
@@ -606,6 +664,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         };
         let res = config_handler(State(state)).await.into_response();
         assert_eq!(res.status(), StatusCode::OK);

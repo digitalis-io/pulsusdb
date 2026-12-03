@@ -2,3 +2,11 @@
 # Issue #778 part 1: the read cache; two `pulsusdb` processes, cache on
 # and cache off, over one database, answers compared byte for byte.
 read_cache_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run read_cache_live -p pulsus-server --test read_cache_live
+# Issue #917 part 1: instant queries answered from this server's memory —
+# two `pulsusdb` processes, the memory route on and off, bodies compared
+# byte for byte; and the same through the engine in process, over the
+# shared answer, rate, multi-name and grouped test sets.
+promql_recent_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_live -p pulsus-server --test promql_recent_live
+promql_recent_engine_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_engine_live -p pulsus-server --bin pulsusdb promql_recent_tests
+# The memory route's allocation on one series of an 18,000-series metric.
+promql_recent_coverage_alloc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_coverage_alloc -p pulsus-read --test promql_recent_coverage_alloc

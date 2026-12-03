@@ -81,6 +81,10 @@ pub(crate) struct AppState {
     /// Issue #838: this process's request counts and durations per route,
     /// rendered onto `/metrics`.
     pub(crate) request_metrics: &'static crate::request_metrics::RequestMetrics,
+    /// Issue #917: the memory route for instant queries, when this process
+    /// keeps a recent store (`serve::recent_store_for`); `None` sends every
+    /// query to ClickHouse.
+    pub(crate) recent: Option<Arc<pulsus_read::RecentRoute>>,
 }
 
 /// The live-tail runtime (issue #74): `shutdown` is the process-wide
@@ -268,6 +272,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         }
     }
 

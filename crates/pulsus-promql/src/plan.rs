@@ -1469,7 +1469,7 @@ fn assign_rollup_use(root: &PlanExpr, selectors: &mut [SelectorSpec]) {
 
 /// Every direct child expression of `expr`, a subquery source's inner
 /// expression included.
-fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
+pub(crate) fn for_each_child(expr: &PlanExpr, f: &mut dyn FnMut(&PlanExpr)) {
     let source = |s: &RangeSource, f: &mut dyn FnMut(&PlanExpr)| {
         if let RangeSource::Subquery(sq) = s {
             f(&sq.inner);
@@ -7134,5 +7134,23 @@ mod tests {
                 "{refused:?} must be refused"
             );
         }
+    }
+
+    /// **S15u (issue #917): `has_subquery_or_info` finds a subquery or an
+    /// `info()` call anywhere in the tree.**
+    #[test]
+    fn has_subquery_or_info_finds_either_anywhere() {
+        let found = |q: &str| {
+            crate::has_subquery_or_info(
+                &plan(&parse(q).unwrap(), params_experimental())
+                    .unwrap()
+                    .root,
+            )
+        };
+        assert!(!found("rate(m[5m])"));
+        assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
+        assert!(found("sum_over_time(vector(1)[1h:1s])"));
+        assert!(found("info(m)"));
+        assert!(found("sum(m) + on() group_left info(m)"));
     }
 }

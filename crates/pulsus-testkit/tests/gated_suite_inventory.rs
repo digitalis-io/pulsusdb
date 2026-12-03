@@ -229,6 +229,13 @@ fn at_least_the_migrated_population_still_mentions_the_testkit() {
 /// been wired up, or has been deleted, fails.
 const DELIBERATELY_UNWIRED: &[(&str, &str)] = &[
     (
+        "promql_recent_gate",
+        "issue #917's gate before merge, one ignored test run by hand: it loads 211,541 \
+         series exported from the dev cluster for four phases of 20 minutes each and \
+         compares ingest latency and CPU with the recent store on and off. A CI runner has \
+         neither the exported labels nor the time; its result is posted with the change.",
+    ),
+    (
         "live_tls",
         "needs a TLS-enabled ClickHouse; no job starts one. The hermetic half of TLS is \
          covered by pulsus-server/tests/tls_live.rs, which does have a step.",

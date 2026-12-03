@@ -1,0 +1,11 @@
+[package]
+name = "pulsus-recent"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# `Fingerprint` and `HistogramColumns`: the series id and the stored
+# histogram columns, so a held sample is exactly what ClickHouse holds.
+pulsus-model = { path = "../pulsus-model" }

@@ -285,6 +285,7 @@ impl LogWriter {
             queued_bytes: queued_bytes.clone(),
             spool,
             on_commit: Some(on_commit),
+            on_uncertain: None,
             on_failure: Some(on_failure),
             retries: runtime.log_landing_retries,
             max_rows: runtime.log_landing_max_rows,

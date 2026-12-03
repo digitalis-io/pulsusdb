@@ -13,6 +13,8 @@ pulsus-config = { path = "../pulsus-config" }
 # shared bucket-floor identity, issue #26 precedent) plus `LabelSet`/
 # `Fingerprint`/`LabelMatcher`/`MatchOp` for the issue #30 label cache.
 pulsus-model = { path = "../pulsus-model" }
+# Issue #917: the recent store the instant memory route reads.
+pulsus-recent = { path = "../pulsus-recent" }
 # The pure planner/evaluator (issue #31): `pulsus-read::metrics::exec`
 # orchestrates `pulsus_promql::plan` -> resolve/fetch -> `pulsus_promql
 # ::evaluate`, the only crate in the workspace that calls into both this

@@ -1224,6 +1224,20 @@ impl LabelCache {
         )
     }
 
+    /// Issue #917: runs `f` over `tenant`'s index under one read guard, so
+    /// every resolution and listing `f` makes reads one snapshot.
+    pub fn with_snapshot<R>(&self, tenant: &Tenant, f: impl FnOnce(&LabelSnapshot<'_>) -> R) -> R {
+        let slot = self.tenant_cache(tenant);
+        let index = slot.read_index();
+        f(&LabelSnapshot {
+            index: &index,
+            regex_cache: &slot.regex_cache,
+            metrics: &self.metrics,
+            config: &self.config,
+            tenant,
+        })
+    }
+
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__` selector
     /// over the name-keyed snapshot — see [`resolve_multi_metric_over`]
     /// and [`MultiMetricResolution`] for the contract (no SQL fallback;
@@ -1309,6 +1323,43 @@ impl LabelCache {
     }
 }
 
+/// Issue #917: one tenant's label index, read under one guard (see
+/// [`LabelCache::with_snapshot`]).
+pub struct LabelSnapshot<'a> {
+    index: &'a LabelIndex,
+    regex_cache: &'a RegexCache,
+    metrics: &'a CacheMetrics,
+    config: &'a LabelCacheConfig,
+    tenant: &'a Tenant,
+}
+
+impl LabelSnapshot<'_> {
+    /// [`LabelCache::resolve_labelled`] over this snapshot.
+    pub fn resolve_labelled(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+    ) -> LabelledResolution {
+        resolve_labelled_over(
+            self.index,
+            self.regex_cache,
+            self.metrics,
+            self.config,
+            self.tenant,
+            metric_name,
+            matchers,
+            window,
+        )
+    }
+
+    /// Calls `f` with every series of `metric_name` this snapshot lists,
+    /// matched or not.
+    pub fn for_each_listed(&self, metric_name: &str, f: &mut dyn FnMut(Fingerprint)) {
+        self.index.for_each_metric_fingerprint(metric_name, f);
+    }
+}
+
 /// Issue #880: one tenant's cache driven through the pass's own batch path
 /// ([`super::refresh::apply_batch`]) and commit with no `ChClient`, for the
 /// peak-memory suite (`tests/promql_label_index_memory.rs`).
@@ -1368,26 +1419,31 @@ pub struct MultiMetricScanProbe {
     fanout_cap: u64,
 }
 
+/// The in-memory probes' config: the production defaults.
+fn probe_config() -> LabelCacheConfig {
+    LabelCacheConfig {
+        db: "pulsus".to_string(),
+        series_table: "metric_series".to_string(),
+        labels_table: "metric_labels".to_string(),
+        window_ms: 24 * 3_600_000,
+        cache_max_series: 50_000,
+        ttl: Duration::from_secs(60),
+        staleness_multiplier: DEFAULT_STALENESS_MULTIPLIER,
+        // Never dispatches (the probes are in-memory only); the value is
+        // the production default for shape parity.
+        read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+        landing_table: "metric_landing".to_string(),
+        feed_overlap_ms: 300_000,
+    }
+}
+
 impl MultiMetricScanProbe {
     #[doc(hidden)]
     pub fn new_reject_all_for_test() -> Self {
         MultiMetricScanProbe {
             regex_cache: RegexCache::new(REGEX_CACHE_CAPACITY),
             metrics: CacheMetrics::default(),
-            config: LabelCacheConfig {
-                db: "pulsus".to_string(),
-                series_table: "metric_series".to_string(),
-                labels_table: "metric_labels".to_string(),
-                window_ms: 24 * 3_600_000,
-                cache_max_series: 50_000,
-                ttl: Duration::from_secs(60),
-                staleness_multiplier: DEFAULT_STALENESS_MULTIPLIER,
-                // Never dispatches (this probe is in-memory only); the
-                // value is the production default for shape parity.
-                read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-                landing_table: "metric_landing".to_string(),
-                feed_overlap_ms: 300_000,
-            },
+            config: probe_config(),
             // Never matches any `m######` fixture name — every examined
             // name `continue`s, so the fingerprint loop never runs and no
             // `groups`/`matched` allocation happens on the success path.

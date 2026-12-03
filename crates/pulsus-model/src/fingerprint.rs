@@ -159,6 +159,12 @@ pub const SERIES_NAME_PREFIX_BITS: u32 = 32;
 /// The bits of a series ID below the name prefix: the identity.
 const SERIES_BODY_BITS: u32 = 128 - SERIES_NAME_PREFIX_BITS;
 
+/// The name prefix every series ID of `metric_name` starts with: the top
+/// [`SERIES_NAME_PREFIX_BITS`] of `cityHash64(metric_name)`.
+pub fn series_name_prefix(metric_name: &str) -> u32 {
+    (raw_cityhash64(metric_name.as_bytes()) >> (64 - SERIES_NAME_PREFIX_BITS)) as u32
+}
+
 /// The series ID's buffer: `metric_name ++ 0xFF ++` [`build_metric_buffer`].
 /// `0xFF` never occurs in UTF-8, so the buffer encodes the name and the
 /// labels without ambiguity.
@@ -178,8 +184,7 @@ pub fn build_series_buffer(metric_name: &str, labels: &LabelSet) -> Vec<u8> {
 /// Reproducible in ClickHouse: the prefix is
 /// `bitShiftRight(cityHash64(metric_name), 64 - SERIES_NAME_PREFIX_BITS)`.
 pub fn series_fingerprint(metric_name: &str, labels: &LabelSet) -> Fingerprint {
-    let prefix =
-        u128::from(raw_cityhash64(metric_name.as_bytes()) >> (64 - SERIES_NAME_PREFIX_BITS));
+    let prefix = u128::from(series_name_prefix(metric_name));
     let body =
         hash128(&build_series_buffer(metric_name, labels)) & ((1u128 << SERIES_BODY_BITS) - 1);
     Fingerprint::from_raw((prefix << SERIES_BODY_BITS) | body)

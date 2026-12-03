@@ -265,7 +265,7 @@ fn element_keys() -> Vec<(&'static str, BTreeSet<String>)> {
         .collect();
     assert_eq!(
         lists,
-        ["clickhouse.servers", "traceql_indexed_attributes"],
+        ["clickhouse.servers", "peers", "traceql_indexed_attributes"],
         "the model's list fields"
     );
     let server = pulsus_config::ChServerEntry {
