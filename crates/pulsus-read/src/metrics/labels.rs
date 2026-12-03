@@ -1398,21 +1398,6 @@ impl LabelPassProbe {
     pub fn series_count_for_test(&self) -> usize {
         self.slot.read_index().len()
     }
-
-    /// Issue #917: [`LabelCache::with_snapshot`] over this cache, as the
-    /// empty tenant, with the production defaults.
-    #[doc(hidden)]
-    pub fn with_snapshot_for_test<R>(&self, f: impl FnOnce(&LabelSnapshot<'_>) -> R) -> R {
-        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let index = self.slot.read_index();
-        f(&LabelSnapshot {
-            index: &index,
-            regex_cache: &self.slot.regex_cache,
-            metrics: &CacheMetrics::default(),
-            config: &probe_config(),
-            tenant: &tenant,
-        })
-    }
 }
 
 /// Issue #89: an opaque probe over [`resolve_multi_metric_over`], reusing
