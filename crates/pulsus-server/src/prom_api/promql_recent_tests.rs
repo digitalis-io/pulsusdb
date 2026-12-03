@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
 use pulsus_read::{
-    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PeerEvent,
-    RecentEvalHook, RecentRoute, gather_bytes,
+    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PeerEvent, RecentEvalHook,
+    RecentRoute, gather_bytes,
 };
 use pulsus_recent::peer::{
     Call, CallResult, ManualClock, PeerClock, PeerConfig, Peers, ServedResult, client_tls,
@@ -730,10 +730,16 @@ impl H2 {
             .map(|c| format!("'{c}'"))
             .collect::<Vec<_>>()
             .join(",");
+        // A statement is one `(query_id, query_start_time_microseconds)`,
+        // counted by its end in any terminal state; one started with no end
+        // is reported after the log settles.
         let sql = format!(
-            "SELECT concat(log_comment, ' ', toString(count())) AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND is_initial_query AND log_comment IN ({list}) \
-             GROUP BY log_comment"
+            "SELECT concat(log_comment, ' ', toString(countIf(ended AND initial)), ' ', \
+             toString(countIf(started AND NOT ended))) AS s FROM (SELECT log_comment, \
+             max(type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')) \
+             AS ended, max(type = 'QueryStart') AS started, max(is_initial_query) AS initial \
+             FROM system.query_log WHERE log_comment IN ({list}) \
+             GROUP BY log_comment, query_id, query_start_time_microseconds) GROUP BY log_comment"
         );
         let mut previous: Option<HashMap<String, u64>> = None;
         for _ in 0..30 {
@@ -750,14 +756,23 @@ impl H2 {
                 .query_strings(&sql, &QuerySettings::new())
                 .await
                 .expect("the query log");
-            let now: HashMap<String, u64> = rows
+            let parsed: Vec<(String, u64, u64)> = rows
                 .iter()
                 .map(|r| {
-                    let (c, n) = r.rsplit_once(' ').expect("comment count");
-                    (c.to_string(), n.parse().expect("a count"))
+                    let mut f = r.rsplitn(3, ' ');
+                    let open: u64 = f
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("an open count");
+                    let n: u64 = f.next().and_then(|v| v.parse().ok()).expect("a count");
+                    (f.next().expect("a comment").to_string(), n, open)
                 })
                 .collect();
+            let now: HashMap<String, u64> =
+                parsed.iter().map(|(c, n, _)| (c.clone(), *n)).collect();
             if previous.as_ref() == Some(&now) {
+                let open: Vec<&(String, u64, u64)> = parsed.iter().filter(|p| p.2 > 0).collect();
+                assert!(open.is_empty(), "statements started with no end: {open:?}");
                 return now;
             }
             previous = Some(now);

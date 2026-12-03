@@ -19,6 +19,10 @@
 # number, reads a fixed instant and is left out of the replay; the number
 # left out is counted.
 #
+# RECORD_PCAP=<file> reads a capture file instead of the live interface,
+# for a synthetic capture in a local test; only then may it run without
+# root. RECORD_WINDOW_S is the validity window (default 1500, 25 minutes).
+#
 # Output, only in <out-dir>, which is created owned by root with mode 0700:
 #   workload.tsv   server, offset_ms, query, lookback_delta, limit, stats,
 #                  timeout, time, tenant, explain (each field percent-encoded
@@ -37,12 +41,17 @@ server="${1:?usage: promql_recent_record.sh <server-index> <api-port> <out-dir>}
 port="${2:?usage: promql_recent_record.sh <server-index> <api-port> <out-dir>}"
 out="${3:?usage: promql_recent_record.sh <server-index> <api-port> <out-dir>}"
 minutes="${RECORD_MINUTES:-30}"
-window_min=25
+window_s="${RECORD_WINDOW_S:-1500}"
+pcap="${RECORD_PCAP:-}"
 
-[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
 umask 077
 mkdir -p "$out"
-chown root:root "$out"
+if [ -z "$pcap" ]; then
+  [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
+  chown root:root "$out"
+else
+  pcap="$(cd "$(dirname "$pcap")" && pwd)/$(basename "$pcap")"
+fi
 chmod 0700 "$out"
 cd "$out"
 
@@ -52,22 +61,19 @@ metrics() {
 
 metrics >metrics.0.txt
 (
-  sleep $((window_min * 60))
+  sleep "$window_s"
   metrics >metrics.25.txt
 ) &
 metrics_pid=$!
 
-# The capture writes to its standard output only; the parser reads it as a
-# stream. Nothing of it reaches the disk.
-{ timeout "$((minutes * 60))" /usr/sbin/tcpdump -i lo -s 0 -U -w - -n \
-  "tcp dst port ${port}" 2>/dev/null || true; } |
-  python3 -I - "$server" "$window_min" <<'PY'
+# The parser is given as an argument: its standard input is the capture.
+parser=$(cat <<'PY'
 import struct
 import sys
 import urllib.parse
 
 server = sys.argv[1]
-window_ms = int(sys.argv[2]) * 60_000
+window_ms = int(sys.argv[2]) * 1000
 KEEP = ("query", "lookback_delta", "limit", "stats", "timeout", "time")
 
 def enc(v):
@@ -242,10 +248,21 @@ with open("parse.txt", "w") as f:
     for k, v in counts.items():
         f.write(f"{k}\t{v}\n")
 PY
+)
+
+# The capture writes to its standard output only; the parser reads it as a
+# stream. Nothing of it reaches the disk.
+if [ -n "$pcap" ]; then
+  python3 -I -c "$parser" "$server" "$window_s" <"$pcap"
+else
+  { timeout "$((minutes * 60))" /usr/sbin/tcpdump -i lo -s 0 -U -w - -n \
+    "tcp dst port ${port}" 2>/dev/null || true; } |
+    python3 -I -c "$parser" "$server" "$window_s"
+fi
 
 wait "$metrics_pid" || true
 
-python3 -I - "$window_min" <<'PY'
+python3 -I - "$window_s" <<'PY'
 import re
 import sys
 
@@ -264,7 +281,7 @@ valid = delta > 0 and share >= 0.95
 with open("record.txt", "w") as f:
     for k, v in parsed.items():
         f.write(f"{k}\t{v}\n")
-    f.write(f"metrics_delta_{sys.argv[1]}min\t{delta:.0f}\n")
+    f.write(f"metrics_delta_{sys.argv[1]}s\t{delta:.0f}\n")
     f.write(f"parsed_share\t{share:.4f}\n")
     f.write(f"valid\t{'yes' if valid else 'no'}\n")
 print(open("record.txt").read(), end="")

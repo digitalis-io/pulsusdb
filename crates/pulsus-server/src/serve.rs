@@ -90,13 +90,19 @@ pub async fn run(config: Config) -> ExitCode {
         eprintln!("pulsusdb: {err}");
         return ExitCode::FAILURE;
     }
-    // Issue #917: the peer CA file likewise.
-    if let Some(path) = &config.peer_tls_ca_file
-        && let Err(err) = pulsus_clickhouse::ca_root_store(path)
+    // Issue #917: the peer CA file likewise, read once, here.
+    let peer_roots = match config
+        .peer_tls_ca_file
+        .as_deref()
+        .map(pulsus_clickhouse::ca_root_store)
+        .transpose()
     {
-        eprintln!("pulsusdb: PULSUS_PEER_TLS_CA_FILE: {err}");
-        return ExitCode::FAILURE;
-    }
+        Ok(roots) => roots,
+        Err(err) => {
+            eprintln!("pulsusdb: PULSUS_PEER_TLS_CA_FILE: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let metrics = install_metrics_recorder();
     let config = Arc::new(config);
     let pool_slot: Arc<RwLock<Option<Arc<ChPool>>>> = Arc::new(RwLock::new(None));
@@ -157,7 +163,7 @@ pub async fn run(config: Config) -> ExitCode {
     let peers = recent_store
         .as_ref()
         .filter(|_| config.peers.len() > 1)
-        .map(|_| Peers::new(peer_config(&config)));
+        .map(|_| Peers::new(peer_config(&config, peer_roots)));
     let recent_route = recent_store.as_ref().map(|store| {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
@@ -485,17 +491,10 @@ async fn stop_recent_tasks(handles: Vec<JoinHandle<()>>) {
 }
 
 /// Issue #917: this server's view of `PULSUS_PEERS`. The calls use TLS
-/// exactly when the API does, trusting `PULSUS_PEER_TLS_CA_FILE` or the
-/// public roots.
-fn peer_config(config: &Config) -> PeerConfig {
-    let tls = tls_paths(config).map(|_| {
-        client_tls(
-            config
-                .peer_tls_ca_file
-                .as_deref()
-                .and_then(|path| pulsus_clickhouse::ca_root_store(path).ok()),
-        )
-    });
+/// exactly when the API does, trusting `roots` (`PULSUS_PEER_TLS_CA_FILE`,
+/// read at startup) or, with no file set, the public roots.
+fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerConfig {
+    let tls = tls_paths(config).map(|_| client_tls(roots));
     PeerConfig {
         me: config.peer_self.clone().unwrap_or_default(),
         peers: config

@@ -175,7 +175,13 @@ type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
 /// and encoded as the gather visits.
 fn answer(state: &PeerState, body: &[u8]) -> Built {
     let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
-    let raw = wire::gunzip(body, state.limit).map_err(|_| bad)?;
+    let raw = wire::gunzip(body, state.limit).map_err(|e| {
+        if e == wire::PAST_LIMIT {
+            (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE)
+        } else {
+            bad
+        }
+    })?;
     let req = wire::decode_request(&raw).map_err(|_| bad)?;
     let reads = req.reads();
     let cap = req.allowance.min(state.limit);

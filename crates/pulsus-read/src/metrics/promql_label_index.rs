@@ -453,6 +453,40 @@ impl LabelIndex {
         self.metric.get(id as usize)
     }
 
+    /// Whether `matchers` select series `id`, as [`Self::select_from`]
+    /// decides it over a list holding only `id`, with no list built.
+    /// `Err` names a regex that cannot be evaluated in process.
+    pub(crate) fn matches_one(
+        &self,
+        id: SeriesId,
+        matchers: &[LabelMatcher],
+        regex_cache: &RegexCache,
+    ) -> Result<bool, FallbackReason> {
+        for m in matchers {
+            let stored = self.value_of(id, self.symbols.lookup(&m.key));
+            let ok = match m.op {
+                MatchOp::Eq | MatchOp::Neq => {
+                    let equal = match stored {
+                        Some(s) => Some(s) == self.symbols.lookup(&m.value),
+                        None => m.value.is_empty(),
+                    };
+                    equal == (m.op == MatchOp::Eq)
+                }
+                MatchOp::Re | MatchOp::Nre => {
+                    let Some(re) = regex_cache.compiled(&m.value) else {
+                        return Err(FallbackReason::RegexUnsupported { key: m.key.clone() });
+                    };
+                    let text = stored.map_or("", |s| self.symbols.get(s));
+                    re.is_match(text) == (m.op == MatchOp::Re)
+                }
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The symbol of `name`, if any series holds it.
     pub(crate) fn symbol_of(&self, name: &str) -> Option<u32> {
         self.symbols.lookup(name)

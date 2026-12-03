@@ -75,12 +75,16 @@ pub enum AnswerStatus {
     Complete,
     /// The peer does not vouch for a read's window.
     Incomplete,
+    /// The sink refused the counts; nothing was copied.
+    Declined,
 }
 
 /// What [`decode_answer`] hands its caller, in the answer's order: the
-/// counts of every read first, so the caller reserves exactly.
+/// counts of every read first, so the caller admits the answer and
+/// reserves exactly before any row; `false` from `counts` ends the decode
+/// with [`AnswerStatus::Declined`].
 pub trait AnswerSink {
-    fn counts(&mut self, counts: &[ReadCounts]);
+    fn counts(&mut self, counts: &[ReadCounts]) -> bool;
     fn unrequested(&mut self, read: usize, id: Fingerprint);
     fn float(&mut self, read: usize, id: Fingerprint, t: i64, bits: u64);
     fn hist(&mut self, read: usize, id: Fingerprint, t: i64, h: HistogramColumns);
@@ -480,7 +484,9 @@ pub fn decode_answer(
     if least > left {
         return Err(CUT);
     }
-    sink.counts(&counts);
+    if !sink.counts(&counts) {
+        return Ok(AnswerStatus::Declined);
+    }
     for (i, (k, prefix)) in counts.iter().zip(prefixes).enumerate() {
         for _ in 0..k.unrequested {
             sink.unrequested(i, c.id(*prefix)?);
@@ -595,8 +601,9 @@ mod tests {
     }
 
     impl AnswerSink for Got {
-        fn counts(&mut self, counts: &[ReadCounts]) {
+        fn counts(&mut self, counts: &[ReadCounts]) -> bool {
             self.counts = counts.to_vec();
+            true
         }
         fn unrequested(&mut self, read: usize, id: Fingerprint) {
             self.unrequested.push((read, id));

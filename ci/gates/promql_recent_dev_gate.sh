@@ -9,7 +9,9 @@
 #   ci/gates/promql_recent_dev_gate.sh rollback   # §14.6 steps 1, 2 and 4
 #
 # Inputs (environment):
-#   GATE_HOSTS         three ssh targets, in PULSUS_PEERS order, space separated
+#   GATE_HOSTS         three ssh targets, in PULSUS_PEERS order, space separated;
+#                      `local:<n>` runs that server's commands here, as this
+#                      user, for a local test
 #   GATE_REVISION      the revision every server's /buildinfo must report
 #   GATE_OUT           a local directory for the report and the raw records
 #   GATE_PEER_IPS      the three servers' private addresses, same order
@@ -17,21 +19,33 @@
 #   GATE_API_PORT      the API's port (default 3100)
 #   GATE_UNIT          the server's unit (default pulsusdb)
 #   GATE_CONFIG_DIR    the directory of the server's environment files
-#   GATE_PULSUS_ENV    the server's environment file there, read for the
-#                      API's credentials (never printed)
+#   GATE_PULSUS_ENV    the server's environment file there; the API's pair is
+#                      read from it on the server and never leaves it
 #   GATE_WORKLOAD_DIR  the root-only directory the recording wrote to
 #   GATE_CH_ENV        a file on each server to source for ClickHouse's
-#                      CLICKHOUSE_USER and CLICKHOUSE_PASSWORD (never printed)
-#   GATE_CH_PORT       ClickHouse's HTTP port on each server (default 8123)
+#                      CLICKHOUSE_USER and CLICKHOUSE_PASSWORD
+#   GATE_CH_PORT       ClickHouse's HTTP port on each server (default 8123);
+#                      `-` for a server with no ClickHouse of its own
+# Each per-server setting also takes a plural form (`GATE_API_PORTS`, ...)
+# with one value per server. For a local test: GATE_SYSTEMCTL (default
+# `systemctl`), GATE_SYSTEMD_RUN (default `systemd-run`), GATE_UNIT_DIR
+# (default /etc/systemd/system), GATE_WARMUP_S (900), GATE_M_S (1500),
+# GATE_CH_PID_PATTERN (the ClickHouse server's command line) and
+# GATE_MEMORY_MAX (the unit's MemoryMax in bytes).
 #
-# Every remote command runs as root through `sudo -n`. ClickHouse is only
-# read: one statement at a time, `readonly=2`, at most 3 GiB each.
+# Every remote command runs as root through `sudo -n`. Credentials reach
+# curl on its standard input (`-K -`) and the replay reads the server's own
+# environment file: none is on a command line or in a log. ClickHouse is
+# only read: one statement at a time, `readonly=2`, at most 3 GiB each.
+#
+# `run` exits 0 only when the verdict is a pass; a fail, a withheld pass or
+# a void run exits 1.
 set -euo pipefail
 
 cmd="${1:?usage: promql_recent_dev_gate.sh prepare|run|rollback}"
 : "${GATE_HOSTS:?}" "${GATE_OUT:?}"
 mkdir -p "$GATE_OUT"
-exec python3 -I - "$cmd" <<'PY'
+exec python3 -I -c "$(cat <<'PY'
 """The dev gate of issue #917 stage 1 part 2 (plan §14)."""
 import base64
 import concurrent.futures
@@ -46,17 +60,34 @@ import time
 E = os.environ
 HOSTS = E["GATE_HOSTS"].split()
 OUT = E["GATE_OUT"]
-API = int(E.get("GATE_API_PORT", "3100"))
-UNIT = E.get("GATE_UNIT", "pulsusdb")
-CH_PORT = int(E.get("GATE_CH_PORT", "8123"))
-CFG = E.get("GATE_CONFIG_DIR", "")
-PULSUS_ENV = E.get("GATE_PULSUS_ENV", "")
-WORK = E.get("GATE_WORKLOAD_DIR", "")
+
+
+def per_host(name, default):
+    """A setting for each host: `NAMES` (space separated, one per host) or
+    `NAME` for all."""
+    many = E.get(name + "S")
+    if many:
+        vals = many.split()
+        assert len(vals) == len(HOSTS), f"{name}S names {len(HOSTS)} values"
+        return vals
+    return [E.get(name, default)] * len(HOSTS)
+
+
+API = [int(v) for v in per_host("GATE_API_PORT", "3100")]
+UNIT = per_host("GATE_UNIT", "pulsusdb")
+CFG = per_host("GATE_CONFIG_DIR", "")
+PULSUS_ENV = per_host("GATE_PULSUS_ENV", "")
+WORK = per_host("GATE_WORKLOAD_DIR", "")
+CH_PORT = per_host("GATE_CH_PORT", "8123")      # "-": no ClickHouse on that host
 CH_ENV = E.get("GATE_CH_ENV", "")
-MEM_MAX = 2_415_919_104
-WARMUP_S, M_S, RESEND_S = 15 * 60, 25 * 60, 120
+SYSTEMCTL = E.get("GATE_SYSTEMCTL", "systemctl")
+SYSTEMD_RUN = E.get("GATE_SYSTEMD_RUN", "systemd-run")
+UNIT_DIR = E.get("GATE_UNIT_DIR", "/etc/systemd/system")
+MEM_MAX = int(E.get("GATE_MEMORY_MAX", "2415919104"))
+WARMUP_S = int(E.get("GATE_WARMUP_S", "900"))
+M_S = int(E.get("GATE_M_S", "1500"))
+CH_PID_PATTERN = E.get("GATE_CH_PID_PATTERN", "^(/usr/bin/)?clickhouse-server( |$)")
 TERMINAL = ("QueryFinish", "ExceptionBeforeStart", "ExceptionWhileProcessing")
-assert len(HOSTS) == 3, "GATE_HOSTS names three servers"
 
 
 def log(*a):
@@ -64,11 +95,14 @@ def log(*a):
 
 
 def ssh(host, script, stdin=None, check=True):
-    """Runs `script` with bash as root on `host`; its standard output."""
-    r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", host, "sudo", "-n", "bash", "-c", shlex.quote(script)],
-        input=stdin, capture_output=True, text=True,
-    )
+    """Runs `script` with bash as root on `host` (`local:<n>` runs it here,
+    as this user, for a local test); its standard output."""
+    if host.startswith("local:"):
+        argv = ["bash", "-c", script]
+    else:
+        argv = ["ssh", "-o", "BatchMode=yes", host, "sudo", "-n", "bash", "-c", shlex.quote(script)]
+    r = subprocess.run(argv, input=stdin, capture_output=True, text=True,
+                       stdin=None if stdin is not None else subprocess.DEVNULL)
     if check and r.returncode != 0:
         raise SystemExit(f"{host}: exit {r.returncode}: {r.stderr.strip()[-400:]}")
     return r.stdout
@@ -76,7 +110,7 @@ def ssh(host, script, stdin=None, check=True):
 
 def each(fn, *args):
     with concurrent.futures.ThreadPoolExecutor(3) as ex:
-        return list(ex.map(lambda h: fn(h, *args), HOSTS))
+        return list(ex.map(lambda i: fn(i, *args), range(len(HOSTS))))
 
 
 def save(name, obj):
@@ -84,24 +118,26 @@ def save(name, obj):
         json.dump(obj, f, indent=1, sort_keys=True)
 
 
-def creds():
-    # The API's pair, read from the server's own environment file on the
-    # host and handed to curl through a file descriptor: never printed.
-    return (f'set -a; . {shlex.quote(os.path.join(CFG, PULSUS_ENV))}; set +a; '
-            'AUTH=(); if [ -n "${PULSUS_AUTH_USER:-}" ]; then '
-            'AUTH=(--config <(printf \'user = "%s:%s"\\n\' "$PULSUS_AUTH_USER" "$PULSUS_AUTH_PASSWORD")); fi; ')
+def auth_config(i):
+    """Shell that prints a curl config holding the API's pair, read from the
+    server's own environment file, to curl's standard input (`-K -`). The
+    pair never reaches a command line, a process's arguments or a log."""
+    env = shlex.quote(os.path.join(CFG[i], PULSUS_ENV[i]))
+    return (f"( set -a; . {env}; set +a; if [ -n \"${{PULSUS_AUTH_USER:-}}\" ]; then "
+            "printf 'user = \"%s:%s\"\\n' \"$PULSUS_AUTH_USER\" \"$PULSUS_AUTH_PASSWORD\"; fi )")
 
 
-def api(host, path):
-    return ssh(host, creds() + f'curl -sS --fail-with-body --max-time 10 "${{AUTH[@]}}" http://127.0.0.1:{API}{path}')
+def api(i, path):
+    return ssh(HOSTS[i], f"{auth_config(i)} | curl -sS --fail-with-body --max-time 10 -K - "
+                         f"http://127.0.0.1:{API[i]}{path}")
 
 
 # -- switching (§14.1) ------------------------------------------------------
 
 def peers_env(i):
     ips = E["GATE_PEER_IPS"].split()
-    port = E["GATE_PEER_PORT"]
-    lst = ",".join(f"p{j}={ip}:{port}" for j, ip in enumerate(ips))
+    ports = per_host("GATE_PEER_PORT", "")
+    lst = ",".join(f"p{j}={ip}:{ports[j]}" for j, ip in enumerate(ips))
     return lst, f"p{i}"
 
 
@@ -109,60 +145,64 @@ def prepare():
     secret = os.urandom(16).hex()
     for i, h in enumerate(HOSTS):
         lst, me = peers_env(i)
-        env = os.path.join(CFG, "peers.env")
+        env = os.path.join(CFG[i], "peers.env")
         ssh(h, f"""set -e
 umask 077
-mkdir -p /etc/systemd/system/{UNIT}.service.d
-printf '[Service]\\nEnvironmentFile=-{env}\\n' > /etc/systemd/system/{UNIT}.service.d/917-gate.conf
+mkdir -p {UNIT_DIR}/{UNIT[i]}.service.d
+printf '[Service]\\nEnvironmentFile=-{env}\\n' > {UNIT_DIR}/{UNIT[i]}.service.d/917-gate.conf
 cat > {env}.off
 chmod 0600 {env}.off
-systemctl daemon-reload""", stdin=f"PULSUS_PEERS={lst}\nPULSUS_PEER_SELF={me}\nPULSUS_PEER_SECRET={secret}\n")
+{SYSTEMCTL} daemon-reload""", stdin=f"PULSUS_PEERS={lst}\nPULSUS_PEER_SELF={me}\nPULSUS_PEER_SECRET={secret}\n")
     log("prepared: peers.env.off on every server, the drop-in loaded")
 
 
 def switch(state):
-    env = os.path.join(CFG, "peers.env")
-    for h in HOSTS:
+    for i, h in enumerate(HOSTS):
+        env = os.path.join(CFG[i], "peers.env")
         if state == "on":
             ssh(h, f"[ -f {env} ] || mv {env}.off {env}")
         else:
             ssh(h, f"[ -f {env}.off ] || mv {env} {env}.off")
-    for h in HOSTS:
-        ssh(h, f"systemctl restart {UNIT}")
-        ssh(h, f"for i in $(seq 1 120); do curl -sf -o /dev/null http://127.0.0.1:{API}/ready && exit 0; sleep 1; done; exit 1")
+    for i, h in enumerate(HOSTS):
+        ssh(h, f"{SYSTEMCTL} restart {UNIT[i]}")
+        ssh(h, f"for i in $(seq 1 120); do curl -sf -o /dev/null http://127.0.0.1:{API[i]}/ready && exit 0; "
+               "sleep 1; done; exit 1")
     log("switched", state)
 
 
 def rollback():
-    env = os.path.join(CFG, "peers.env")
-    for h in HOSTS:
-        ssh(h, "systemctl stop 'gate917-*' 2>/dev/null || true", check=False)
+    for i, h in enumerate(HOSTS):
+        ssh(h, f"{SYSTEMCTL} stop 'gate917-*' 2>/dev/null || true", check=False)
     switch("off")
-    for h in HOSTS:
-        ssh(h, f"rm -f /etc/systemd/system/{UNIT}.service.d/917-gate.conf {env} {env}.off; systemctl daemon-reload")
+    for i, h in enumerate(HOSTS):
+        env = os.path.join(CFG[i], "peers.env")
+        ssh(h, f"rm -f {UNIT_DIR}/{UNIT[i]}.service.d/917-gate.conf {env} {env}.off; {SYSTEMCTL} daemon-reload")
     log("rolled back; step 3 (reinstalling the previous release) is by hand if the build is at fault")
 
 
 # -- process figures ----------------------------------------------------------
 
-PROC = r"""
-for name in pulsusdb clickhouse-server; do
-  pid=$(pgrep -o -x "$name" || pgrep -o -f "/$name" || true)
-  [ -n "$pid" ] || { echo "$name none"; continue; }
+def proc_script(i):
+    return f"""
+p=$({SYSTEMCTL} show -p MainPID --value {UNIT[i]})
+c=$(pgrep -o -f {shlex.quote(CH_PID_PATTERN)} || true)
+for pair in "pulsusdb $p" "clickhouse-server $c"; do
+  set -- $pair; name=$1; pid=${{2:-}}
+  if [ -z "$pid" ] || [ "$pid" = 0 ] || [ ! -r /proc/$pid/io ]; then echo "$name none"; continue; fi
   read -r -a st < /proc/$pid/stat
-  rb=$(awk '/^read_bytes/ {print $2}' /proc/$pid/io)
-  rss=$(awk '/^VmRSS/ {print $2}' /proc/$pid/status)
-  hwm=$(awk '/^VmHWM/ {print $2}' /proc/$pid/status)
-  echo "$name $pid ${st[13]} ${st[14]} ${st[21]} $rb $rss $hwm"
+  rb=$(awk '/^read_bytes/ {{print $2}}' /proc/$pid/io)
+  rss=$(awk '/^VmRSS/ {{print $2}}' /proc/$pid/status)
+  hwm=$(awk '/^VmHWM/ {{print $2}}' /proc/$pid/status)
+  echo "$name $pid ${{st[13]}} ${{st[14]}} ${{st[21]}} $rb $rss $hwm"
 done
 echo tck $(getconf CLK_TCK)
 """
 
 
-def proc(host):
+def proc(i):
     out = {}
     tck = 100
-    for line in ssh(host, PROC).splitlines():
+    for line in ssh(HOSTS[i], proc_script(i)).splitlines():
         f = line.split()
         if f[0] == "tck":
             tck = int(f[1])
@@ -189,9 +229,46 @@ def metric_sum(text, name, labels=()):
 
 HELPER = r'''
 import concurrent.futures, hashlib, json, os, sys, threading, time, urllib.parse, urllib.request, urllib.error
-mode, work, out, port, auth = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 KEEP = ("query", "lookback_delta", "limit", "stats", "timeout", "time")
+# The notice a `stats` parameter adds (crates/pulsus-server/src/prom_api/encode.rs).
+STATS_NOTICE = 'parameter "stats" is not supported; no query statistics are returned'
+def norm(body):
+    """The body as compared: keys sorted, the stats notice removed, and
+    `warnings` dropped when that notice was its only entry."""
+    try:
+        d = json.loads(body)
+    except Exception:
+        return hashlib.sha256(body).hexdigest()
+    if isinstance(d, dict) and "warnings" in d:
+        w = [x for x in d["warnings"] if x != STATS_NOTICE]
+        if w: d["warnings"] = w
+        else: d.pop("warnings")
+    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+def run_pair(send, r, T, wait_until):
+    """One pair at `T` and up to two re-sends at the same `T`, 60 s apart.
+    The pair closes when the memory request answered served and matches the
+    stats request; anything else stays open for the next re-send."""
+    tries = []
+    for k in range(3):
+        if k: wait_until(T + 60 + 60 * k)
+        a = send(r, [("time", str(T))]); b = send(r, [("time", str(T)), ("stats", "all")])
+        same = a["status"] == 200 and b["status"] == 200 and norm(a["body"]) == norm(b["body"])
+        tries.append({"recent": a["recent"], "qid": a["query_id"], "stats_qid": b["query_id"],
+                      "status": a["status"], "stats_status": b["status"], "same": same})
+        if same and a["recent"] == "served": break
+    return tries
+# -- main
+mode, work, out, port, envfile, m_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
 def dec(v): return urllib.parse.unquote(v)
+auth = ""
+if envfile and os.path.exists(envfile):
+    kv = {}
+    for line in open(envfile):
+        k, sep, v = line.strip().partition("=")
+        if sep: kv[k.strip()] = v.strip().strip('"').strip("'")
+    if kv.get("PULSUS_AUTH_USER"):
+        import base64
+        auth = base64.b64encode(f'{kv["PULSUS_AUTH_USER"]}:{kv.get("PULSUS_AUTH_PASSWORD", "")}'.encode()).decode()
 rows = []
 for line in open(os.path.join(work, "workload.tsv")):
     f = line.rstrip("\n").split("\t")
@@ -201,8 +278,8 @@ def send(r, extra=()):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/query", data=urllib.parse.urlencode(params).encode(),
         headers={"Content-Type": "application/x-www-form-urlencoded"})
     if auth: req.add_header("Authorization", "Basic " + auth)
-    if r["tenant"]: req.add_header("X-Scope-OrgID", r["tenant"])
-    if r["explain"]: req.add_header("X-Pulsus-Explain", r["explain"])
+    if r.get("tenant"): req.add_header("X-Scope-OrgID", r["tenant"])
+    if r.get("explain"): req.add_header("X-Pulsus-Explain", r["explain"])
     t0 = time.time()
     try:
         resp = urllib.request.urlopen(req, timeout=180)
@@ -216,15 +293,6 @@ def send(r, extra=()):
 def series(body):
     try: return len(json.loads(body)["data"]["result"])
     except Exception: return -1
-def norm(body):
-    try:
-        d = json.loads(body)
-    except Exception:
-        return hashlib.sha256(body).hexdigest()
-    w = [x for x in d.get("warnings", []) if "stats" not in x.lower()]
-    if w: d["warnings"] = w
-    else: d.pop("warnings", None)
-    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
 res, lock = [], threading.Lock()
 if mode == "replay":
     start = time.time()
@@ -235,9 +303,11 @@ if mode == "replay":
         with lock:
             res.append({"index": i, "send_ms": sent, "status": x["status"], "wall_ms": x["wall_ms"],
                         "query_id": x["query_id"], "recent": x["recent"], "series": series(x["body"])})
-    todo = [(i, r) for i, r in enumerate(rows) if r["offset"] < 25 * 60_000]
+    todo = [(i, r) for i, r in enumerate(rows) if r["offset"] < m_s * 1000]
     with concurrent.futures.ThreadPoolExecutor(64) as ex:
         list(ex.map(lambda a: one(*a), todo))
+    with open(out, "w") as f:
+        json.dump(res, f)
 else:
     # P: every distinct request, three pairs each, at most four at once.
     cands, seen, members = [], {}, {}
@@ -249,33 +319,27 @@ else:
     def pair(c, rep):
         ci, r = c
         T = (int(time.time()) - 60) // 15 * 15
-        tries = []
-        for wait in (0, 60, 120):
-            if wait: time.sleep(max(0, T + 60 + wait - time.time()))
-            a = send(r, [("time", str(T))]); b = send(r, [("time", str(T)), ("stats", "all")])
-            same = a["status"] == 200 and b["status"] == 200 and norm(a["body"]) == norm(b["body"])
-            tries.append({"recent": a["recent"], "qid": a["query_id"], "stats_qid": b["query_id"], "status": a["status"],
-                          "stats_status": b["status"], "digest": norm(a["body"]), "same": same})
-            if same: break
+        tries = run_pair(send, r, T, lambda t: time.sleep(max(0, t - time.time())))
         with lock:
             res.append({"candidate": ci, "rep": rep, "T": T, "tries": tries})
     with concurrent.futures.ThreadPoolExecutor(4) as ex:
         list(ex.map(lambda a: pair(*a), [(c, k) for c in cands for k in range(3)]))
-with open(out, "w") as f:
-    json.dump(res if mode == "replay" else {"pairs": res, "members": members}, f)
+    with open(out, "w") as f:
+        json.dump({"pairs": res, "members": members}, f)
 '''
 
 
-def run_helper(host, mode, tag):
-    path = os.path.join(WORK, f"gate-{tag}.json")
-    helper = os.path.join(WORK, "gate_helper.py")
+def run_helper(i, mode, tag):
+    h = HOSTS[i]
+    path = os.path.join(WORK[i], f"gate-{tag}-{mode}.json")
+    helper = os.path.join(WORK[i], "gate_helper.py")
+    env = os.path.join(CFG[i], PULSUS_ENV[i]) if PULSUS_ENV[i] else ""
     b64 = base64.b64encode(HELPER.encode()).decode()
-    ssh(host, f"""set -e
+    ssh(h, f"""set -e
 umask 077
 echo {b64} | base64 -d > {helper}
-{creds()}A=""; [ -n "${{PULSUS_AUTH_USER:-}}" ] && A=$(printf '%s:%s' "$PULSUS_AUTH_USER" "$PULSUS_AUTH_PASSWORD" | base64 -w0)
-systemd-run --unit=gate917-{mode}-{tag} --wait --collect -q python3 -I {helper} {mode} {WORK} {path} {API} "$A" """)
-    return json.loads(ssh(host, f"cat {path}"))
+{SYSTEMD_RUN} --unit=gate917-{mode}-{tag}-{i} --wait --collect -q python3 -I {helper} {mode} {WORK[i]} {path} {API[i]} {shlex.quote(env)} {M_S}""")
+    return json.loads(ssh(h, f"cat {path}"))
 
 
 # -- one phase (§14.3) --------------------------------------------------------
@@ -283,7 +347,7 @@ systemd-run --unit=gate917-{mode}-{tag} --wait --collect -q python3 -I {helper} 
 def phase(name, state):
     switch(state)
     t0 = time.time()
-    starts = each(lambda h: {k: v["start"] for k, v in proc(h).items() if k != "tck"})
+    starts = each(lambda i: {k: v["start"] for k, v in proc(i).items() if k != "tck"})
     log(name, "warm-up")
     time.sleep(max(0, t0 + WARMUP_S - time.time()))
     rec = {"name": name, "state": state, "starts": starts}
@@ -298,9 +362,9 @@ def phase(name, state):
             for i, h in enumerate(HOSTS):
                 samples["load"][i].append(ssh(h, "cut -d' ' -f1 /proc/loadavg", check=False).strip())
                 if n % 6 == 0:
-                    p = proc(h).get("pulsusdb", {})
+                    p = proc(i).get("pulsusdb", {})
                     samples["rss"][i].append(p.get("rss_kb", 0) * 1024)
-                    samples["recent_bytes"][i].append(metric_sum(api(h, "/metrics"), "pulsus_recent_bytes"))
+                    samples["recent_bytes"][i].append(metric_sum(api(i, "/metrics"), "pulsus_recent_bytes"))
             n += 1
             time.sleep(10)
 
@@ -326,7 +390,8 @@ def phase(name, state):
         for p in srv["pairs"]:
             for t in p["tries"]:
                 ids.update(x for x in (t["qid"], t["stats_qid"]) if x)
-    rec["query_log"] = [query_log(h, sorted(ids), t0) for h in HOSTS]  # one server at a time
+    # One server at a time.
+    rec["query_log"] = [query_log(i, sorted(ids), t0) for i in range(len(HOSTS))]
     save(f"phase-{name}.json", rec)
     return rec
 
@@ -340,17 +405,22 @@ WHERE event_time >= toDateTime({since}) AND log_comment IN (SELECT id FROM ids)
 FORMAT JSONEachRow"""
 
 
-def query_log(host, ids, since):
-    q = QL.format(since=int(since) - 60)
+def query_log(i, ids, since):
+    """Every row of server `i`'s query log tagged with one of `ids`: one
+    read-only statement, the ids sent as an external table in a multipart
+    POST, the credential handed to curl on its standard input."""
+    if CH_PORT[i] == "-":
+        return []
+    import urllib.parse
+    url = (f"http://127.0.0.1:{CH_PORT[i]}/?readonly=2&max_memory_usage=3221225472"
+           f"&ids_structure=id+String&ids_format=TSV&query="
+           + urllib.parse.quote(QL.format(since=int(since) - 60)))
     body = "\n".join(ids) + "\n"
-    out = ssh(host, f"""set -e
-set -a; . {shlex.quote(CH_ENV)}; set +a
-f=$(mktemp -p {WORK}); trap 'rm -f "$f"' EXIT; cat > "$f"
-curl -sS --fail-with-body --max-time 600 \\
-  --config <(printf 'user = "%s:%s"\\n' "$CLICKHOUSE_USER" "$CLICKHOUSE_PASSWORD") \\
-  -F "ids=@$f" \\
-  --data-urlencode {shlex.quote('query=' + q)} -G \\
-  'http://127.0.0.1:{CH_PORT}/?readonly=2&max_memory_usage=3221225472&ids_structure=id+String&ids_format=TSV'
+    ch_env = (f"set -a; . {shlex.quote(CH_ENV)}; set +a; " if CH_ENV else "")
+    out = ssh(HOSTS[i], f"""set -e
+f=$(mktemp -p {shlex.quote(WORK[i])}); trap 'rm -f "$f"' EXIT; cat > "$f"
+( {ch_env}printf 'user = "%s:%s"\\n' "${{CLICKHOUSE_USER:-default}}" "${{CLICKHOUSE_PASSWORD:-}}" ) |
+  curl -sS --fail-with-body --max-time 600 -K - -X POST -F "ids=@$f" {shlex.quote(url)}
 """, stdin=body)
     return [json.loads(l) for l in out.splitlines() if l.strip()]
 
@@ -386,6 +456,12 @@ def statements(rec):
     return per, open_starts
 
 
+def closing_try(pr):
+    """The try that closes a pair: the first whose memory request answered
+    served and matched; `None` while the pair is open."""
+    return next((t for t in pr["tries"] if t["recent"] == "served" and t["same"]), None)
+
+
 def judge(phases):
     report = {"conditions": {}, "reported": {}, "void": []}
     off = [p for p in phases if p["state"] == "off"]
@@ -406,72 +482,87 @@ def judge(phases):
             if bad:
                 report["void"].append(f"{p['name']}: {bad} replayed requests failed in an off phase")
 
+    def n_of(p, qid):
+        return st[p["name"]][0].get(qid, {}).get("n", 0)
+
     def counts(p):
-        return {(i, x["index"]): (st[p["name"]][0].get(x["query_id"], {}).get("n", 0), x["series"])
+        return {(i, x["index"]): (n_of(p, x["query_id"]), x["series"])
                 for i, srv in enumerate(p["replay"]) for x in srv}
 
     off_counts = [counts(p) for p in off]
-    # J1
+    # J1: every served response sent nothing, and names its query id; every
+    # other on-phase request sent what the same request sent in an off phase.
     j1, exceptions = [], []
     for p in on:
         per = st[p["name"]][0]
-        served_ids = [x["query_id"] for srv in p["replay"] for x in srv if x["recent"] == "served"]
+        served = [x["query_id"] for srv in p["replay"] for x in srv if x["recent"] == "served"]
         for srv in p["pairs"]:
             for pr in srv["pairs"]:
-                served_ids += [t["qid"] for t in pr["tries"] if t["recent"] == "served"]
-        for q in served_ids:
-            if per.get(q, {}).get("n", 0) or per.get(q, {}).get("exceptions", 0):
+                served += [t["qid"] for t in pr["tries"] if t["recent"] == "served"]
+        for q in served:
+            if not q:
+                j1.append(f"{p['name']}: a served response with no query id")
+            elif per.get(q, {}).get("n", 0) or per.get(q, {}).get("exceptions", 0):
                 j1.append(f"{p['name']}: served {q} logged statements")
-        for (i, idx), (n, nser) in counts(p).items():
-            x = next(x for x in p["replay"][i] if x["index"] == idx)
-            if x["recent"] == "served":
-                continue
-            offs = [oc.get((i, idx)) for oc in off_counts]
-            if any(o is not None and o[0] == n for o in offs):
-                continue
-            changed = len({o for o in offs if o is not None}) > 1
-            entry = f"{p['name']} server {i} request {idx}: {n} statements, off phases {offs}"
-            (exceptions if changed else j1).append(entry)
+        for i, srv in enumerate(p["replay"]):
+            for x in srv:
+                if x["recent"] == "served":
+                    continue
+                if not x["query_id"]:
+                    j1.append(f"{p['name']} server {i} request {x['index']}: no query id")
+                    continue
+                n = n_of(p, x["query_id"])
+                offs = [oc.get((i, x["index"])) for oc in off_counts]
+                if any(o is not None and o[0] == n for o in offs):
+                    continue
+                changed = len({o for o in offs if o is not None}) > 1
+                entry = f"{p['name']} server {i} request {x['index']}: {n} statements, off phases {offs}"
+                (exceptions if changed else j1).append(entry)
     report["conditions"]["J1"] = not j1
     report["reported"]["J1_failures"] = j1[:200]
     report["reported"]["J1_exceptions_changed_off_answer"] = exceptions
-    # J2
-    j2, missing = [], []
-    for p in on:
-        per = st[p["name"]][0]
-        for i, h in enumerate(HOSTS):
+    # J2: a candidate is eligible on a server when one of its M requests in
+    # either on phase answered served; in each on phase every eligible
+    # candidate has 3 pairs closed by a served match that sent nothing,
+    # whose stats request sent a statement.
+    j2, open_pairs = [], 0
+    for i, h in enumerate(HOSTS):
+        eligible = set()
+        for p in on:
             served_rows = {x["index"] for x in p["replay"][i] if x["recent"] == "served"}
-            pairs = p["pairs"][i]["pairs"]
-            # Eligible: a candidate one of whose M requests answered served.
-            eligible = {int(c) for c, rows in p["pairs"][i]["members"].items()
-                        if served_rows.intersection(rows)}
-            if not eligible:
-                j2.append(f"{p['name']} {h}: no eligible candidate")
-            for c in eligible:
+            eligible |= {int(c) for c, rows in p["pairs"][i]["members"].items() if served_rows.intersection(rows)}
+        if not eligible:
+            j2.append(f"{h}: no eligible candidate")
+        for p in on:
+            for c in sorted(eligible):
                 good = 0
-                for pr in (x for x in pairs if x["candidate"] == c):
-                    last = pr["tries"][-1]
-                    first = pr["tries"][0]
-                    if not last["same"] or last["recent"] != "served":
-                        if first["recent"] == "served":
-                            j2.append(f"{p['name']} {h} candidate {c}: a pair differs after its last re-send")
+                for pr in (x for x in p["pairs"][i]["pairs"] if x["candidate"] == c):
+                    t = closing_try(pr)
+                    if t is None:
+                        if pr["tries"][0]["recent"] == "served":
+                            open_pairs += 1
+                            j2.append(f"{p['name']} {h} candidate {c}: a pair still differs after its last re-send")
                         continue
-                    if (first["recent"] == "served" and per.get(first["qid"], {}).get("n", 0) == 0
-                            and per.get(first["stats_qid"], {}).get("n", 0) >= 1):
+                    if not t["qid"] or not t["stats_qid"]:
+                        j2.append(f"{p['name']} {h} candidate {c}: a closing try with no query id")
+                        continue
+                    if n_of(p, t["qid"]) == 0 and n_of(p, t["stats_qid"]) >= 1:
                         good += 1
+                    else:
+                        j2.append(f"{p['name']} {h} candidate {c}: the closing try's statements are "
+                                  f"{n_of(p, t['qid'])} and {n_of(p, t['stats_qid'])}")
                 if good < 3:
-                    missing.append(f"{p['name']} {h} candidate {c}: {good} qualifying pairs")
+                    j2.append(f"{p['name']} {h} candidate {c}: {good} qualifying pairs")
     report["conditions"]["J2"] = not j2
     report["reported"]["J2_failures"] = j2[:200]
-    report["reported"]["J2_missing_coverage"] = missing
-    if missing:
-        withheld.append(f"{len(missing)} eligible candidates short of 3 qualifying pairs")
+    off_diff = sum(1 for p in off for srv in p["pairs"] for pr in srv["pairs"] if not pr["tries"][-1]["same"])
+    report["reported"]["off_phase_pair_differences"] = off_diff
 
     def ch(p, key):
         ids = {x["query_id"] for srv in p["replay"] for x in srv if x["query_id"]}
         return sum(v[key] for k, v in st[p["name"]][0].items() if k in ids)
 
-    def spread_ok(key, lower_is_better=True):
+    def spread_ok(key):
         o = [ch(p, key) for p in off]
         n = [ch(p, key) for p in on]
         spread = abs(o[0] - o[1])
@@ -484,6 +575,7 @@ def judge(phases):
         report["reported"][f"replay_{k}"] = {p["name"]: ch(p, k) for p in phases}
     # J5
     j5 = []
+    mean = lambda xs: sum(xs) / len(xs) if xs else 0.0
     for i, h in enumerate(HOSTS):
         for p in on:
             hwm = p["e_proc"][i]["pulsusdb"]["hwm_kb"] * 1024
@@ -492,7 +584,6 @@ def judge(phases):
                 j5.append(f"{p['name']} {h}: VmHWM {hwm}")
             if ev:
                 j5.append(f"{p['name']} {h}: {ev} evictions")
-        mean = lambda xs: sum(xs) / len(xs) if xs else 0.0
         rss_on = mean([x for p in on for x in p["samples"]["rss"][i]])
         rss_off = mean([x for p in off for x in p["samples"]["rss"][i]])
         rb_on = mean([x for p in on for x in p["samples"]["recent_bytes"][i]])
@@ -523,34 +614,50 @@ def judge(phases):
     # J8
     def pcpu(p):
         return sum((p["m_end"][i]["pulsusdb"]["cpu_ticks"] - p["m_start"][i]["pulsusdb"]["cpu_ticks"])
-                   / p["m_start"][i]["tck"] for i in range(3))
+                   / p["m_start"][i]["tck"] for i in range(len(HOSTS)))
     o = [pcpu(p) for p in off]
     n = [pcpu(p) for p in on]
     spread = abs(o[0] - o[1])
     report["conditions"]["J8"] = sum(n) / 2 - sum(o) / 2 <= spread + 0.10 * sum(o) / 2
     report["reported"]["pulsusdb_cpu_s"] = {"off": o, "on": n, "spread": spread}
-    report["reported"]["peer_bytes"] = {p["name"]: metric_sum("\n".join(p["e_metrics"]), "pulsus_peer_bytes_total") for p in phases}
-    report["reported"]["served_share"] = {p["name"]: sum(1 for srv in p["replay"] for x in srv if x["recent"] == "served")
-                                          / max(1, sum(len(srv) for srv in p["replay"])) for p in phases}
+    # Peer bytes over window M only.
+    report["reported"]["peer_bytes_window_m"] = {
+        p["name"]: sum(metric_sum(p["m_end_metrics"][i], "pulsus_peer_bytes_total")
+                       - metric_sum(p["m_start_metrics"][i], "pulsus_peer_bytes_total")
+                       for i in range(len(HOSTS))) for p in phases}
+    report["reported"]["served_share"] = {
+        p["name"]: sum(1 for srv in p["replay"] for x in srv if x["recent"] == "served")
+        / max(1, sum(len(srv) for srv in p["replay"])) for p in phases}
     report["withheld"] = withheld
     passed = all(report["conditions"].values()) and not withheld and not report["void"]
     report["verdict"] = "void" if report["void"] else ("pass" if passed else "fail")
     return report
 
 
+def finish(report):
+    """The exit status of a verdict: 0 only for a pass."""
+    return 0 if report["verdict"] == "pass" else 1
+
+
 def run():
     rev = E["GATE_REVISION"]
-    for h in HOSTS:
-        got = json.loads(api(h, "/buildinfo")).get("revision")
+    for i, h in enumerate(HOSTS):
+        got = json.loads(api(i, "/buildinfo")).get("revision")
         if got != rev:
             raise SystemExit(f"{h}: /buildinfo revision {got}, not {rev}")
-    sums = each(lambda h: ssh(h, f"sha256sum {os.path.join(WORK, 'workload.tsv')}").split()[0])
+    sums = each(lambda i: ssh(HOSTS[i], f"sha256sum {os.path.join(WORK[i], 'workload.tsv')}").split()[0])
     save("workload-sha256.json", dict(zip(HOSTS, sums)))
+    left_out = each(lambda i: ssh(HOSTS[i], f"cat {os.path.join(WORK[i], 'record.txt')}", check=False))
     phases = [phase(n, s) for n, s in (("off1", "off"), ("on1", "on"), ("on2", "on"), ("off2", "off"))]
     report = judge(phases)
+    report["reported"]["recording"] = dict(zip(HOSTS, left_out))
     save("report.json", report)
     log("verdict:", report["verdict"], json.dumps(report["conditions"]))
+    if report["withheld"]:
+        log("withheld:", json.dumps(report["withheld"]))
+    sys.exit(finish(report))
 
 
 {"prepare": prepare, "run": run, "rollback": rollback}[sys.argv[1]]()
 PY
+)" "$cmd"

@@ -209,15 +209,20 @@ impl RecentRoute {
 /// send.
 pub const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// The bytes a gather of `c` copies: its rows, their histograms' heap and
-/// its unrequested ids.
+/// The bytes a peer's answer to `c` makes its caller hold: the rows, their
+/// histograms' heap and the unrequested ids.
 pub fn gather_bytes(c: &GatherCounts) -> u64 {
+    let nu: usize = c.unrequested.iter().sum();
+    rows_bytes(c) + (nu * size_of::<Fingerprint>()) as u64
+}
+
+/// The bytes this server's own gather of `c` copies: its rows and their
+/// histograms' heap. Its unrequested ids are checked where they lie and
+/// copied nowhere.
+fn rows_bytes(c: &GatherCounts) -> u64 {
     let nf: usize = c.floats.iter().sum();
     let nh: usize = c.hists.iter().sum();
-    let nu: usize = c.unrequested.iter().sum();
-    (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>() + nu * size_of::<Fingerprint>())
-        as u64
-        + c.hist_heap_bytes
+    (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>()) as u64 + c.hist_heap_bytes
 }
 
 // -- the instant route (§6) -------------------------------------------------
@@ -275,15 +280,30 @@ impl Rows {
 }
 
 /// One peer's answer, decoded into [`Rows`]: read `i` is selector
-/// `of_read[i]`.
+/// `of_read[i]`. Admitted by its counts before any row is copied.
 struct PeerSink<'a> {
     rows: &'a mut Rows,
     of_read: &'a [usize],
     unrequested: Vec<Vec<Fingerprint>>,
+    limit: u64,
 }
 
 impl AnswerSink for PeerSink<'_> {
-    fn counts(&mut self, counts: &[ReadCounts]) {
+    fn counts(&mut self, counts: &[ReadCounts]) -> bool {
+        // What the caller will hold once this answer is copied: the rows
+        // and ids it holds, and this answer's rows and ids. Its histograms'
+        // heap is counted once they are decoded.
+        let adds: usize = counts
+            .iter()
+            .map(|c| {
+                c.floats * size_of::<SampleRow>()
+                    + c.hists * size_of::<HistSampleRow>()
+                    + c.unrequested * size_of::<Fingerprint>()
+            })
+            .sum();
+        if self.rows.counted() + adds as u64 > self.limit {
+            return false;
+        }
         self.unrequested = counts
             .iter()
             .map(|c| Vec::with_capacity(c.unrequested))
@@ -299,6 +319,7 @@ impl AnswerSink for PeerSink<'_> {
             self.rows.peer_floats += c.floats;
             self.rows.peer_hists += c.hists;
         }
+        true
     }
 
     fn unrequested(&mut self, read: usize, id: Fingerprint) {
@@ -670,6 +691,7 @@ impl MetricsEngine {
                             rows: &mut rows,
                             of_read: &of_read,
                             unrequested: Vec::new(),
+                            limit,
                         };
                         match wire::decode_answer(&raw, &prefixes, &mut sink) {
                             Ok(AnswerStatus::Complete) => {
@@ -680,6 +702,10 @@ impl MetricsEngine {
                             Ok(AnswerStatus::Incomplete) => {
                                 peers.record(peer, CallResult::Incomplete);
                                 return decline(Outcome::Incomplete);
+                            }
+                            Ok(AnswerStatus::Declined) => {
+                                peers.record(peer, CallResult::Ok);
+                                return decline(Outcome::OverLimitGather);
                             }
                             Err(_) => {
                                 peers.record(peer, CallResult::Error);
@@ -711,23 +737,29 @@ impl MetricsEngine {
         if let Some(hook) = &self.recent_check_hook {
             hook();
         }
-        // 9 and 10, guard 2: this server's samples, then every source's
-        // unrequested ids checked against this snapshot.
+        // 9 and 10, guard 2: this server's samples, its own unrequested ids
+        // checked where they lie, then every peer's unrequested ids, all
+        // against this snapshot.
         let section = self.resolver.with_snapshot(tenant, |snap| {
             if !reads.is_empty() {
-                let mut local: Vec<Vec<Fingerprint>> = vec![Vec::new(); reads.len()];
-                let cell = std::cell::RefCell::new((&mut rows, &mut local));
+                let metrics: Vec<Option<u32>> = of_read
+                    .iter()
+                    .map(|&i| snap.metric_symbol(&selected[i].name))
+                    .collect();
+                let cell = std::cell::RefCell::new(&mut rows);
                 let mut predicted: Option<u64> = None;
                 let mut last: Option<(usize, Fingerprint)> = None;
+                let mut uncovered = false;
                 let gathered = route.store.gather(
                     tenant.as_str(),
                     now,
                     &reads,
                     // 9: the bytes predicted from the counts; over the limit,
                     // nothing is copied. Otherwise the vectors are sized once.
+                    // The unrequested ids are never copied, so not charged.
                     |c: &GatherCounts| {
                         let mut guard = cell.borrow_mut();
-                        let (rows, local) = &mut *guard;
+                        let rows: &mut Rows = &mut guard;
                         let nf: usize = c.floats.iter().sum();
                         let nh: usize = c.hists.iter().sum();
                         let merged_pred = ((rows.peer_floats + rows.peer_hists + nf + nh)
@@ -736,7 +768,7 @@ impl MetricsEngine {
                             + c.hist_heap_bytes
                             + label_bytes
                             + slot_bytes;
-                        let p = (rows.counted() + gather_bytes(c)).max(merged_pred);
+                        let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
                         predicted = Some(p);
                         if p > limit {
                             return false;
@@ -748,17 +780,24 @@ impl MetricsEngine {
                             if c.floats[i] + c.hists[i] > 0 {
                                 rows.sources[sel] += 1;
                             }
-                            local[i].reserve_exact(c.unrequested[i]);
                         }
                         true
                     },
+                    // 10, this server: each id it holds under a selector's
+                    // name prefix and was not asked for is listed under the
+                    // metric and not selected, checked as it is met.
                     |i, id| {
-                        cell.borrow_mut().1[i].push(id);
-                        ControlFlow::Continue(())
+                        let sel = &selected[of_read[i]];
+                        if snap.excluded_one(metrics[i], sel.matchers, id) {
+                            ControlFlow::Continue(())
+                        } else {
+                            uncovered = true;
+                            ControlFlow::Break(())
+                        }
                     },
                     |i, fp, t, v| {
                         let mut guard = cell.borrow_mut();
-                        let (rows, _) = &mut *guard;
+                        let rows: &mut Rows = &mut guard;
                         // After each id: past the limit, stop.
                         if last != Some((i, fp)) {
                             if rows.counted() > limit {
@@ -782,24 +821,24 @@ impl MetricsEngine {
                         ControlFlow::Continue(())
                     },
                 );
+                let counted = rows.counted();
+                route.note_held(counted);
                 if let Some(p) = predicted {
-                    observed.saw(p.max(rows.counted()));
+                    observed.saw(p.max(counted));
                 }
                 match gathered {
                     Gathered::Incomplete => return Err(Outcome::Incomplete),
+                    Gathered::Stopped if uncovered => return Err(Outcome::Resolution),
                     Gathered::Declined | Gathered::Stopped => {
                         return Err(Outcome::OverLimitGather);
                     }
-                    Gathered::Done if rows.counted() > limit => {
+                    Gathered::Done if counted > limit => {
                         return Err(Outcome::OverLimitGather);
                     }
                     Gathered::Done => {}
                 }
-                rows.unrequested.push(local);
             }
-            // 10: every id a source holds under a selector's name prefix and
-            // was not asked for is one this snapshot lists under the metric
-            // and the selector's matchers do not select.
+            // 10, every peer: the same check over the ids each sent.
             for source in &rows.unrequested {
                 for (i, ids) in source.iter().enumerate() {
                     let sel = &selected[of_read[i]];

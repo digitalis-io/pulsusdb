@@ -578,17 +578,35 @@ async fn exec(c: &ChClient, sql: &str) {
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
-/// The statements one request sent, by its `X-Pulsus-Query-Id`.
+/// The statements one request sent, by its `X-Pulsus-Query-Id`: each
+/// `(query_id, query_start_time_microseconds)` by its end in any terminal
+/// state. A statement started with no end fails the count.
 async fn statements_of(db: &str, id: &str) -> Vec<String> {
     let c = client(db).await;
     exec(&c, "SYSTEM FLUSH LOGS").await;
+    let settings = QuerySettings::new().set("log_comment", "t917-log");
+    let open = c
+        .query_strings(
+            &format!(
+                "SELECT toString(count()) AS s FROM (SELECT query_id, \
+                 query_start_time_microseconds FROM system.query_log \
+                 WHERE log_comment = '{id}' GROUP BY query_id, query_start_time_microseconds \
+                 HAVING countIf(type = 'QueryStart') > 0 AND countIf(type IN ('QueryFinish', \
+                 'ExceptionBeforeStart', 'ExceptionWhileProcessing')) = 0)"
+            ),
+            &settings,
+        )
+        .await
+        .expect("query_log");
+    assert_eq!(open, ["0"], "{id}: statements started with no end");
     c.query_strings(
         &format!(
             "SELECT query AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{id}' \
+             WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') \
+             AND is_initial_query AND log_comment = '{id}' \
              ORDER BY query_start_time_microseconds"
         ),
-        &QuerySettings::new().set("log_comment", "t917-log"),
+        &settings,
     )
     .await
     .expect("query_log")
@@ -949,5 +967,9 @@ async fn statements_of_counts_a_failed_statement() {
         )
         .await;
     assert!(failed.is_err(), "the statement fails");
-    assert_eq!(statements_of(&db, &id).await.len(), 1, "one failed statement");
+    assert_eq!(
+        statements_of(&db, &id).await.len(),
+        1,
+        "one failed statement"
+    );
 }

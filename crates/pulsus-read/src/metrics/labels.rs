@@ -1367,22 +1367,33 @@ impl LabelSnapshot<'_> {
         if ids.is_empty() {
             return true;
         }
-        let Some(metric) = self.index.symbol_of(metric_name) else {
-            return false;
-        };
-        let mut listed: Vec<super::promql_label_index::SeriesId> = Vec::with_capacity(ids.len());
-        for fp in ids {
-            match self.index.find(*fp) {
-                Some(id) if self.index.metric_symbol(id) == metric => listed.push(id),
-                _ => return false,
-            }
+        let metric = self.metric_symbol(metric_name);
+        ids.iter()
+            .all(|fp| self.excluded_one(metric, matchers, *fp))
+    }
+
+    /// The symbol [`LabelSnapshot::excluded_one`] takes for `metric_name`;
+    /// `None` when no listed series has that name.
+    pub fn metric_symbol(&self, metric_name: &str) -> Option<u32> {
+        self.index.symbol_of(metric_name)
+    }
+
+    /// [`LabelSnapshot::excluded`] for one id, allocating nothing:
+    /// `metric` is [`LabelSnapshot::metric_symbol`] of the selector's
+    /// metric.
+    pub fn excluded_one(
+        &self,
+        metric: Option<u32>,
+        matchers: &[LabelMatcher],
+        fp: Fingerprint,
+    ) -> bool {
+        match (metric, self.index.find(fp)) {
+            (Some(metric), Some(id)) if self.index.metric_symbol(id) == metric => matches!(
+                self.index.matches_one(id, matchers, self.regex_cache),
+                Ok(false)
+            ),
+            _ => false,
         }
-        listed.sort_unstable();
-        listed.dedup();
-        matches!(
-            self.index.select_from(&listed, matchers, self.regex_cache),
-            Ok(selected) if selected.is_empty()
-        )
     }
 }
 

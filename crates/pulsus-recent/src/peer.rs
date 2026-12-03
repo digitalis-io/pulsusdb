@@ -419,11 +419,12 @@ impl Peers {
                                 .header(http::header::CONTENT_ENCODING, "gzip")
                                 .body(Full::new(body))
                                 .map_err(|_| PeerFailure::Transport)?;
-                            counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
                             let resp = client
                                 .request(req)
                                 .await
                                 .map_err(|_| PeerFailure::Transport)?;
+                            // Sent: the peer answered, so it read the body.
+                            counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
                             match resp.status().as_u16() {
                                 200 => {}
                                 401 => return Err(PeerFailure::Unauthorized),
