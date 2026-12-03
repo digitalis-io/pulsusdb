@@ -42,7 +42,7 @@ last_billing_period or billing_period("YYYY-MM")`.
 UTC (D17): `this_month` is the month holding `T`, `last_month` the one before, and likewise the billing
 forms. The window starts at the month's first instant `S` and ends at `E = min(T, the next month's first
 instant)`; the query is evaluated once, at `E`. `period()` is `E − S` in seconds, resolved where
-`range()` is (`crates/pulsus-promql/src/plan.rs:1842`). `/api/v1/query_range` with `during` is a `400`.
+`range()` is (`DurationExpr::Range`, `crates/pulsus-promql/src/plan.rs:1842`). `/api/v1/query_range` with `during` is a `400`.
 
 
 ## 3. Planning
@@ -113,8 +113,8 @@ apart, §6), all joined by `UNION ALL` into one statement. Each part returns:
 | `open` | `Array(Tuple(String, UInt32))` | (provider, `YYYYMM`) of each billing period read whose end is after `{W}` |
 
 `crates/pulsus-read/src/costql/exec.rs` turns each leaf's rows into a `PushedNode`
-(`crates/pulsus-promql/src/value.rs:349`) installed at the leaf's position, read by the evaluator at
-`crates/pulsus-promql/src/eval/mod.rs:3916` for an aggregation and by the new `CostInput` arm for a series
+(`crates/pulsus-promql/src/value.rs:349`) installed at the leaf's position, read by the evaluator's `pushed`
+(`crates/pulsus-promql/src/eval/mod.rs:3916`) for an aggregation and by the new `CostInput` arm for a series
 leaf. The amount is multiplied by the overlap before the division: both are `Decimal(…, 0)`, and dividing
 them first would truncate the share. `open` becomes the D16 info annotation.
 

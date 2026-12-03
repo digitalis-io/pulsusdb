@@ -65,7 +65,7 @@ from `[A2]`'s `ResourceId`, `chosen_origin`, `chosen_rule`, `map_labels`.
 The map builder runs in every delivery attempt after admission ([`tid-ingest.md`](tid-ingest.md) §2), over
 the distinct `ResourceId` and `ResourceName` of the attempt's stage rows, and in every hourly timer run
 over the billed resources of open billing periods that have no automatic row. It reads telemetry through
-the collector's `MetricsEngine` (`crates/pulsus-read/src/metrics/exec.rs:797`), with instant queries at the
+the collector's `MetricsEngine` (`crates/pulsus-read/src/metrics/exec.rs:505`), with instant queries at the
 latest charge period end it covers, `w` the window back to the earliest charge period start, at most 32
 days. The first rule that matches a resource wins.
 
@@ -83,7 +83,7 @@ days. The first rule that matches a resource wins.
 | P2 | `last_over_time(node_uname_info[{w}])` |
 
 A match writes `[A3]`: the rule, the labels, and as `presence_fingerprints` the
-`series_fingerprint(presence_metric, labels)` (`crates/pulsus-model/src/fingerprint.rs:180`) of every
+`series_fingerprint(presence_metric, labels)` (`crates/pulsus-model/src/fingerprint.rs:181`) of every
 series that matched. A row is written only when the rule, labels or fingerprints differ from the
 resource's current row.
 
