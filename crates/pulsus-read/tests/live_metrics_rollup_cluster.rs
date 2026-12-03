@@ -1801,8 +1801,8 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     exec(&f.shard1b, &land(&format!("t > {l}"))).await;
 
     for (node, slice) in [
-        (&f.shard1, format!("fp < {half}")),
-        (&f.shard2, format!("fp >= {half}")),
+        (&f.shard1, format!("fp < toUInt128('{half}')")),
+        (&f.shard2, format!("fp >= toUInt128('{half}')")),
     ] {
         for day in (r - DAY).div_euclid(DAY)..=(r - 1).div_euclid(DAY) {
             exec(

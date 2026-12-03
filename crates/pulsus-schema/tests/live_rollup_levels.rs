@@ -2726,15 +2726,6 @@ async fn a_routed_read_skips_last_sample_rows() {
         ),
     )
     .await;
-    assert_eq!(
-        placed,
-        vec![Placement {
-            apart: RETURNING as u64,
-            mixed: 0,
-            stray: 0
-        }],
-        "the last-sample rows, and only they, sit in their own partition"
-    );
 
     let fp = m.fps[0];
     let (lo, hi) = (m.e - 8 * HOUR, m.e);
@@ -2745,7 +2736,7 @@ async fn a_routed_read_skips_last_sample_rows() {
             "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
                     reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, sum, count, inc \
              FROM {t} \
-             WHERE kind = 0 AND org_id = '' AND t_end > {lo} AND t_end <= {hi} AND fingerprint IN ({fp}) \
+             WHERE kind = 0 AND org_id = '' AND t_end > {lo} AND t_end <= {hi} AND fingerprint IN (toUInt128('{fp}')) \
                 OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} \
              ORDER BY kind, fingerprint, t_end, reinterpretAsUInt64(last)"
         );
@@ -2768,10 +2759,23 @@ async fn a_routed_read_skips_last_sample_rows() {
         );
         answers.push((got, stats));
     }
-    assert!(!answers[0].0.is_empty(), "the routed read answers rows");
+    let series_rows = answers[0].0.iter().filter(|r| r.fingerprint == fp).count();
+    assert!(
+        series_rows > 400,
+        "the routed read answers the series' eight hours: {series_rows} rows"
+    );
     assert_eq!(
         answers[0].0, answers[1].0,
         "the same rows from the level and the control"
+    );
+    assert_eq!(
+        placed,
+        vec![Placement {
+            apart: RETURNING as u64,
+            mixed: 0,
+            stray: 0
+        }],
+        "the last-sample rows, and only they, sit in their own partition"
     );
     let reads = |s: &ReadStats| (s.read_rows, s.parts, s.marks);
     assert_eq!(
