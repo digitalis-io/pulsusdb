@@ -1,0 +1,13 @@
+[package]
+name = "pclient"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+clickhouse = { path = "../../../../vendor/clickhouse" }
+tokio = { version = "1", features = ["rt", "macros"] }
+futures-util = "0.3"
+
+[patch.crates-io]
+clickhouse-types = { path = "../../../../vendor/clickhouse-types" }

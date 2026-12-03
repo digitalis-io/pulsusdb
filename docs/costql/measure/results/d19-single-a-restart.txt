@@ -1,0 +1,4 @@
+d19-single-a-restart-1 ping_ms=2905 first_query_ms=9141
+d19-single-a-restart-2 ping_ms=2437 first_query_ms=8355
+d19-single-a-restart-3 ping_ms=2256 first_query_ms=8872
+MemoryResident	1121624064

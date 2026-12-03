@@ -1,0 +1,10 @@
+d19-cluster-a-deliver-1 create_ms=127 insert_ms=34 replace_ms=88 drop_ms=41 total_ms=291 other_node_has_it_after_ms=1472
+d19-cluster-a-deliver-2 create_ms=1017 insert_ms=79 replace_ms=87 drop_ms=17 total_ms=1201 other_node_has_it_after_ms=463
+d19-cluster-a-deliver-3 create_ms=30 insert_ms=59 replace_ms=192 drop_ms=16 total_ms=299 other_node_has_it_after_ms=541
+d19-cluster-a-deliver-4 create_ms=39 insert_ms=68 replace_ms=83 drop_ms=16 total_ms=208 other_node_has_it_after_ms=538
+d19-cluster-a-deliver-5 create_ms=25 insert_ms=35 replace_ms=1143 drop_ms=17 total_ms=1221 other_node_has_it_after_ms=485
+d19-cluster-a-deliver-6 create_ms=77 insert_ms=42 replace_ms=101 drop_ms=16 total_ms=237 other_node_has_it_after_ms=493
+d19-cluster-a-deliver-7 create_ms=34 insert_ms=33 replace_ms=79 drop_ms=22 total_ms=170 other_node_has_it_after_ms=1308
+d19-cluster-a-deliver-8 create_ms=68 insert_ms=101 replace_ms=191 drop_ms=31 total_ms=393 other_node_has_it_after_ms=1034
+d19-cluster-a-deliver-9 create_ms=42 insert_ms=37 replace_ms=96 drop_ms=23 total_ms=200 other_node_has_it_after_ms=1924
+d19-cluster-a-deliver-10 create_ms=139 insert_ms=170 replace_ms=127 drop_ms=54 total_ms=491 other_node_has_it_after_ms=1454

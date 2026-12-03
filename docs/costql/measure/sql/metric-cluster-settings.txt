@@ -1,0 +1,1 @@
+{'database':'ctidp','default_format':'RowBinaryWithNamesAndTypes','distributed_product_mode':'local','join_algorithm':'hash','log_comment':'34ee5e28359652dabaf2f5c885c24f94','max_execution_time':'120','max_memory_usage':'8589934592','max_parallel_replicas':'1','max_query_size':'8388608','network_compression_method':'lz4'}

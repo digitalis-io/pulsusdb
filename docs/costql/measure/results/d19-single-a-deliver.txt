@@ -1,0 +1,10 @@
+d19-single-a-deliver-1 create_ms=46 insert_ms=123 replace_ms=76 drop_ms=31 total_ms=278
+d19-single-a-deliver-2 create_ms=35 insert_ms=44 replace_ms=39 drop_ms=24 total_ms=143
+d19-single-a-deliver-3 create_ms=48 insert_ms=79 replace_ms=57 drop_ms=28 total_ms=213
+d19-single-a-deliver-4 create_ms=41 insert_ms=63 replace_ms=59 drop_ms=42 total_ms=207
+d19-single-a-deliver-5 create_ms=93 insert_ms=199 replace_ms=111 drop_ms=42 total_ms=447
+d19-single-a-deliver-6 create_ms=45 insert_ms=72 replace_ms=40 drop_ms=19 total_ms=177
+d19-single-a-deliver-7 create_ms=31 insert_ms=111 replace_ms=63 drop_ms=21 total_ms=227
+d19-single-a-deliver-8 create_ms=47 insert_ms=58 replace_ms=51 drop_ms=23 total_ms=181
+d19-single-a-deliver-9 create_ms=92 insert_ms=85 replace_ms=62 drop_ms=27 total_ms=268
+d19-single-a-deliver-10 create_ms=31 insert_ms=40 replace_ms=40 drop_ms=23 total_ms=136

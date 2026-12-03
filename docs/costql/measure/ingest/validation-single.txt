@@ -1,0 +1,6 @@
+1.4 with an empty PricingCurrency: accepted; (PricingCurrency, PublisherName) stored (NULL,\'\'); violations tv	P	A	2026-11-01 00:00:00	{'PricingCurrency':'1'}
+1.4 with PricingCurrency USD: accepted; (PricingCurrency, PublisherName) stored (\'USD\',\'\'); violations tv	P	A	2026-11-01 00:00:00	{}
+1.2 with an empty PricingCurrency: accepted; (PricingCurrency, PublisherName) stored (NULL,\'Prövider Ltd. \'); violations tv	P	A	2026-11-01 00:00:00	{}
+1.2 with an empty PublisherName: accepted; (PricingCurrency, PublisherName) stored (NULL,\'\'); violations tv	P	A	2026-11-01 00:00:00	{'PublisherName':'1'}
+1.2 without a PublisherName column: accepted; (PricingCurrency, PublisherName) stored (NULL,\'\'); violations tv	P	A	2026-11-01 00:00:00	{'PublisherName':'missing'}
+1.2 with a bad date: refused: Code: 395. DB::Exception: ChargePeriodStart is missing or is not a date and time: while executing 'FUNCTION throwIf(isNull(parseDateTimeBestEffortOrNull(nullIf(

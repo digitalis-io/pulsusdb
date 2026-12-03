@@ -1,0 +1,32 @@
+race 0: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 1: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 2: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 3: {'push:a': 'lost', 'push:b': 'won'} record owner push:b
+race 4: {'push:a': 'lost', 'push:b': 'won'} record owner push:b
+race 5: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 6: {'push:b': 'won', 'push:a': 'lost'} record owner push:b
+race 7: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 8: {'push:b': 'won', 'push:a': 'lost'} record owner push:b
+race 9: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 10: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 11: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 12: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 13: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 14: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 15: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+race 16: {'push:b': 'won', 'push:a': 'lost'} record owner push:b
+race 17: {'push:a': 'won', 'push:b': 'lost'} record owner push:a
+race 18: {'push:b': 'won', 'push:a': 'lost'} record owner push:b
+race 19: {'push:b': 'lost', 'push:a': 'won'} record owner push:a
+same source race 0: {'process 1': 'lost', 'process 2': 'won'}
+same source race 1: {'process 1': 'won', 'process 2': 'lost'}
+same source race 2: {'process 1': 'won', 'process 2': 'lost'}
+same source race 3: {'process 1': 'won', 'process 2': 'lost'}
+same source race 4: {'process 1': 'won', 'process 2': 'lost'}
+same source race 5: {'process 2': 'lost', 'process 1': 'won'}
+same source race 6: {'process 1': 'lost', 'process 2': 'won'}
+same source race 7: {'process 2': 'lost', 'process 1': 'won'}
+same source race 8: {'process 1': 'won', 'process 2': 'lost'}
+same source race 9: {'process 1': 'won', 'process 2': 'lost'}
+two successive takes by one source, the first lease live: won, busy: lease held
+races with exactly one winner: 30 of 30
