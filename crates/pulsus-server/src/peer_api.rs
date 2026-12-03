@@ -204,3 +204,52 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
         Gathered::Stopped => Err((ServedResult::Error, StatusCode::INTERNAL_SERVER_ERROR)),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pulsus_recent::peer::PeerConfig;
+    use pulsus_recent::promql::StoreConfig;
+    use tower::ServiceExt;
+
+    const SECRET: &str = "peer-secret-01234567";
+
+    fn state(limit: u64) -> PeerState {
+        PeerState {
+            store: Arc::new(PromqlStore::new(StoreConfig {
+                budget_bytes: 1 << 20,
+                started_ms: 0,
+            })),
+            peers: Peers::new(PeerConfig {
+                me: "b".to_string(),
+                peers: vec![
+                    ("a".to_string(), "127.0.0.1:1".to_string()),
+                    ("b".to_string(), "127.0.0.1:2".to_string()),
+                ],
+                secret: SECRET.to_string(),
+                tls: None,
+                build: "test".to_string(),
+            }),
+            slots: Arc::new(Semaphore::new(1)),
+            limit,
+            hold: None,
+        }
+    }
+
+    /// A request body within the limit zipped and past it unzipped is
+    /// refused as over the limit (`413`), counted `over_limit`.
+    #[tokio::test]
+    async fn a_body_past_the_limit_unzipped_is_413() {
+        let st = state(4_096);
+        let body = wire::gzip(&vec![0u8; 1 << 20]);
+        assert!((body.len() as u64) < st.limit, "the zipped body fits");
+        let req = axum::http::Request::post(SAMPLES_PATH)
+            .header(SECRET_HEADER, SECRET)
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Body::from(body))
+            .expect("a request");
+        let resp = router(st.clone()).oneshot(req).await.expect("a response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(st.peers.served_total(ServedResult::OverLimit), 1);
+    }
+}

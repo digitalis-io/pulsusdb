@@ -5,8 +5,11 @@
 //! bytes or more, and fails it.
 //!
 //! The whole production path: a database with the metric's 18,000 series,
-//! the label cache filled by a pass, one sample of `worker-1` in the
-//! store, and the query through `MetricsEngine::query` with the route on.
+//! the label cache filled by a pass, one sample of every one of them in the
+//! store (a server listing only itself, holding the whole metric), and the
+//! query through `MetricsEngine::query` with the route on. The 17,999
+//! series the selector does not select are checked where they lie and
+//! charged nothing: the request is served, with no statement.
 //! The runtime is single-threaded, so resolution, the coverage check, the
 //! gather and the merge all run on the thread the allocator counts.
 //!
@@ -141,14 +144,22 @@ async fn one_series_of_an_18000_series_metric_is_answered_within_the_limit() {
         budget_bytes: 1 << 30,
         started_ms: now - 3_600_000,
     }));
-    store.commit(&[Committed {
-        tenant: "",
-        received_ms: now,
-        fingerprint: series_fingerprint(NAME, &labels(1)),
-        name_prefix: series_name_prefix(NAME),
-        unix_milli: now - 1_000,
-        value: Value::Float(1.0f64.to_bits()),
-    }]);
+    let ids: Vec<_> = (0..SERIES)
+        .map(|i| series_fingerprint(NAME, &labels(i)))
+        .collect();
+    let held: Vec<Committed<'_>> = ids
+        .iter()
+        .map(|&fingerprint| Committed {
+            tenant: "",
+            received_ms: now,
+            fingerprint,
+            name_prefix: series_name_prefix(NAME),
+            unix_milli: now - 1_000,
+            value: Value::Float(1.0f64.to_bits()),
+        })
+        .collect();
+    store.commit(&held);
+    assert_eq!(store.series(), SERIES as u64, "the store holds every series");
     let route = Arc::new(RecentRoute::new(Arc::clone(&store), 4, LIMIT, None));
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),

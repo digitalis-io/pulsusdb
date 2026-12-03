@@ -933,3 +933,21 @@ async fn s25_a_server_with_another_peer_list_is_not_asked() {
     load_thirds(&r, t);
     declined(&r, S1_QUERY, t, "peers", Some(1)).await;
 }
+
+/// A statement that ended in an exception is one of the request's
+/// statements.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn statements_of_counts_a_failed_statement() {
+    skip_unless_live!();
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_stmt_it")).await;
+    let id = format!("t917-failed-{}", now_ms());
+    let c = client(&db).await;
+    let failed = c
+        .query_strings(
+            "SELECT toString(throwIf(number = 0)) AS s FROM numbers(1)",
+            &QuerySettings::new().set("log_comment", id.as_str()),
+        )
+        .await;
+    assert!(failed.is_err(), "the statement fails");
+    assert_eq!(statements_of(&db, &id).await.len(), 1, "one failed statement");
+}

@@ -123,6 +123,9 @@ pub struct RecentRoute {
     /// `pulsus_recent_request_bytes`: per request that reached the gather,
     /// the largest of its predicted and counted bytes.
     request_bytes: pulsus_recent::buckets::Buckets,
+    /// TEST SEAM: the most bytes of rows a request held at once before
+    /// evaluation.
+    held_peak: AtomicU64,
 }
 
 impl RecentRoute {
@@ -142,12 +145,24 @@ impl RecentRoute {
             request_bytes: pulsus_recent::buckets::Buckets::new(
                 &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
             ),
+            held_peak: AtomicU64::new(0),
         }
     }
 
     /// `pulsus_recent_request_bytes`.
     pub fn request_bytes(&self) -> &pulsus_recent::buckets::Buckets {
         &self.request_bytes
+    }
+
+    /// TEST SEAM: the most bytes of rows any request held at once before
+    /// evaluation.
+    #[doc(hidden)]
+    pub fn held_peak(&self) -> u64 {
+        self.held_peak.load(Ordering::Relaxed)
+    }
+
+    fn note_held(&self, bytes: u64) {
+        self.held_peak.fetch_max(bytes, Ordering::Relaxed);
     }
 
     /// The slots free now.
@@ -673,6 +688,7 @@ impl MetricsEngine {
                         }
                         // After each answer, what the caller holds.
                         let counted = rows.counted();
+                        route.note_held(counted);
                         observed.saw(counted);
                         if counted > limit {
                             return decline(Outcome::OverLimitGather);

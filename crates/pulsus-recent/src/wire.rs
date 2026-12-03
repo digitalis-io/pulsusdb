@@ -522,16 +522,27 @@ pub fn gzip(raw: &[u8]) -> Vec<u8> {
     enc.finish().expect("writing to memory")
 }
 
-/// `body` gunzipped; more than `limit` bytes out is an error.
+/// [`gunzip`]'s refusal of a body past its limit once unzipped.
+pub const PAST_LIMIT: WireError = WireError("past the limit once unzipped");
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the bytes the last [`gunzip`] on this thread unzipped.
+    static UNZIPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `body` gunzipped; more than `limit` bytes out is [`PAST_LIMIT`].
 pub fn gunzip(body: &[u8], limit: u64) -> Result<Vec<u8>, WireError> {
     use std::io::Read as _;
     let mut out = Vec::new();
-    flate2::read::GzDecoder::new(body)
+    let read = flate2::read::GzDecoder::new(body)
         .take(limit.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|_| WireError("not gzip"))?;
+        .read_to_end(&mut out);
+    #[cfg(test)]
+    UNZIPPED.with(|u| u.set(out.len() as u64));
+    read.map_err(|_| WireError("not gzip"))?;
     if out.len() as u64 > limit {
-        return Err(WireError("past the limit once unzipped"));
+        return Err(PAST_LIMIT);
     }
     Ok(out)
 }
@@ -730,5 +741,19 @@ mod tests {
         assert_eq!(gunzip(&gzip(&body), 1 << 20), Ok(body.clone()));
         assert!(gzip(&body).len() < body.len(), "the body is compressed");
         assert!(gunzip(&gzip(&body), 10).is_err(), "past the limit");
+    }
+
+    /// **U9 (limit)**: a body past the limit is refused while it is
+    /// unzipped, never expanded whole first.
+    #[test]
+    fn a_body_past_the_limit_is_refused_while_it_is_unzipped() {
+        let bomb = gzip(&vec![0u8; 8 << 20]);
+        assert!(bomb.len() < 64 * 1024, "{} bytes zipped", bomb.len());
+        assert_eq!(gunzip(&bomb, 1_024), Err(PAST_LIMIT));
+        let unzipped = UNZIPPED.with(std::cell::Cell::get);
+        assert!(
+            unzipped <= 1_025,
+            "{unzipped} bytes unzipped before the refusal, past the 1,024-byte limit"
+        );
     }
 }

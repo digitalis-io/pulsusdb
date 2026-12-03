@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
 use pulsus_read::{
-    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PEER_DEADLINE, PeerEvent,
+    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PeerEvent,
     RecentEvalHook, RecentRoute, gather_bytes,
 };
 use pulsus_recent::peer::{
@@ -1844,8 +1844,8 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
         let sent = events.lock().expect("events")[0].1;
         assert_eq!(
             clock.deadlines(),
-            vec![sent + PEER_DEADLINE],
-            "one deadline, at 200 ms"
+            vec![sent + Duration::from_millis(200)],
+            "one deadline, at exactly 200 ms"
         );
         clock.advance(Duration::from_millis(199));
         for _ in 0..200 {
@@ -1996,6 +1996,41 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         "both peers answered ok"
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0, "the check hook ran");
+    assert!(
+        h.h.route.held_peak() <= limit,
+        "the caller held {} bytes of peer rows against a {limit}-byte limit",
+        h.h.route.held_peak()
+    );
+    h.finish().await;
+}
+
+/// **S13g**: a peer refuses an answer past the caller's allowance, though
+/// within its own limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13g_a_peer_refuses_past_the_callers_allowance() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S13G, Opts::default()).await;
+    h.push_to(1, &f50(t)).await;
+    h.h.settle().await;
+    let ids = h.ids_of("m");
+    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "m", &ids, t - 30_000, t));
+    assert!(b_bytes > 0, "B holds samples of m");
+    assert!(b_bytes < PEER_LIMIT, "within B's own limit");
+    h.h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.h.store),
+        4,
+        b_bytes / 2,
+        Some(Arc::clone(&h.peers)),
+    ));
+    let before = h.b.peers.served_total(ServedResult::OverLimit);
+    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
+        .await;
+    assert_eq!(
+        h.b.peers.served_total(ServedResult::OverLimit),
+        before + 1,
+        "B refused by the caller's allowance"
+    );
     h.finish().await;
 }
 
@@ -2306,4 +2341,25 @@ async fn s27_each_tenant_reads_its_own_samples_from_a_peer() {
         assert_eq!(v["data"]["result"][0]["value"][1], want, "{tenant:?}");
     }
     h.finish().await;
+}
+
+/// The statement count reads every terminal state: a statement that ended
+/// in an exception is one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_statement_count_includes_a_failed_statement() {
+    skip_unless_live!();
+    let h = h2(&promql_recent_dbs::STMT, 4).await;
+    let c = h.comment("failed");
+    let failed = h
+        .admin
+        .query_strings(
+            "SELECT toString(throwIf(number = 0)) AS s FROM numbers(1)",
+            &QuerySettings::new().set("log_comment", c.as_str()),
+        )
+        .await;
+    assert!(failed.is_err(), "the statement fails");
+    let counts = h.statement_counts(std::slice::from_ref(&c)).await;
+    assert_eq!(counts.get(&c).copied(), Some(1), "one failed statement");
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
 }
