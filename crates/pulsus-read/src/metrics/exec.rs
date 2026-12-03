@@ -555,6 +555,10 @@ pub struct MetricsEngine {
     /// TEST SEAM (issue #917): called around the memory route's evaluation.
     /// `None` in production.
     pub(super) recent_eval_hook: Option<RecentEvalHook>,
+    /// TEST SEAM (issue #917): called by the memory route once its
+    /// selectors are resolved, before it reads the store. `None` in
+    /// production.
+    pub(super) recent_resolution_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
@@ -640,6 +644,7 @@ impl MetricsEngine {
             after_resolution: None,
             recent: None,
             recent_eval_hook: None,
+            recent_resolution_hook: None,
             #[cfg(test)]
             injected_failure: None,
         }
@@ -649,6 +654,18 @@ impl MetricsEngine {
     /// first.
     pub fn with_recent(mut self, route: std::sync::Arc<super::promql_recent::RecentRoute>) -> Self {
         self.recent = Some(route);
+        self
+    }
+
+    /// TEST SEAM (issue #917): `hook` runs once the memory route has
+    /// resolved its selectors and before it reads the store. Never called by
+    /// `pulsus-server`.
+    #[doc(hidden)]
+    pub fn with_recent_resolution_hook(
+        mut self,
+        hook: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        self.recent_resolution_hook = Some(hook);
         self
     }
 

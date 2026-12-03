@@ -995,6 +995,7 @@ async fn s9b_an_uncertain_insert_in_the_window_declines() {
         tenant: "",
         received_ms: now_ms(),
         fingerprint: pulsus_model::Fingerprint::from_raw(1),
+        name_prefix: 0,
         unix_milli: t - 5_000,
         value: Value::Float(1.0f64.to_bits()),
     }]);
@@ -1226,5 +1227,96 @@ async fn s18_the_merged_vector_counts_against_the_limit() {
         None,
     )
     .await;
+    h.finish().await;
+}
+
+/// A label cache pass that read its feed one commit behind lists the old
+/// series only. A memory answer from that list would leave out the series
+/// the store holds; the request declines (`resolution`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s19_a_pass_over_a_lagging_feed_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S19, 4).await;
+    let series = f50(t);
+    h.push(&series[1..2]).await;
+    let q = "count(rate(m[30s]))";
+    // The feed the cache reads: a copy of the landing table taken now,
+    // so it misses the next commit.
+    h.admin
+        .execute(
+            "CREATE TABLE lagging_feed ENGINE = Memory AS SELECT received_ms, kind, \
+             fingerprint, org_id, metric_name, unix_milli, labels FROM metric_landing",
+            &QuerySettings::new(),
+            Idempotency::Idempotent,
+        )
+        .await
+        .expect("the lagging feed");
+    let mut cfg = cache_config(&h.db);
+    cfg.landing_table = "lagging_feed".into();
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(test_config(&h.db)).await.expect("connect"),
+        cfg,
+    ));
+    cache.refresh().await.expect("refresh");
+    h.cache = Some(Arc::clone(&cache));
+    h.served(q, t, LOOKBACK_15S).await;
+    h.push(&series[2..3]).await;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    cache.refresh().await.expect("a pass over the lagging feed");
+    h.declined(q, t, LOOKBACK_15S, Outcome::Resolution, None)
+        .await;
+    h.finish().await;
+}
+
+/// A pass that finishes between the route resolving its selectors and
+/// reading the store cannot vouch for the list the route resolved: the
+/// route resolves and checks against one snapshot, and declines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S20, 4).await;
+    let series = f50(t);
+    h.push(&series[1..2]).await;
+    h.settle().await;
+    let q = "count(rate(m[30s]))";
+    h.served(q, t, LOOKBACK_15S).await;
+    h.push(&series[2..3]).await;
+    // After resolution, a full pass runs; the hook waits up to 3 s for it.
+    let cache = Arc::clone(h.cache.as_ref().expect("settled"));
+    let rt = tokio::runtime::Handle::current();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let cache = Arc::clone(&cache);
+        let (tx, rx) = std::sync::mpsc::channel();
+        rt.spawn(async move {
+            let _ = cache.refresh().await;
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    });
+    let (rc, oc) = (h.comment("r"), h.comment("o"));
+    let before = outcomes(&h.route);
+    let r = H2::ask(
+        &h.engine(true, LOOKBACK_15S, &rc, None)
+            .await
+            .with_recent_resolution_hook(hook),
+        &h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    let after = outcomes(&h.route);
+    let o = H2::ask(
+        &h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    assert_eq!(moved(&before, &after), [("resolution", 1)]);
     h.finish().await;
 }

@@ -198,6 +198,7 @@ fn recent_rows(
                 tenant: &r.org_id,
                 received_ms: r.received_ms,
                 fingerprint: r.fingerprint,
+                name_prefix: 0,
                 unix_milli: r.unix_milli,
                 value,
             })

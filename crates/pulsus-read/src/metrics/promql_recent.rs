@@ -396,6 +396,9 @@ impl MetricsEngine {
                 hi,
             });
         }
+        if let Some(hook) = &self.recent_resolution_hook {
+            hook();
+        }
         // 5 (Q6): a slot, without waiting.
         let Ok(slot) = Arc::clone(route.slots()).try_acquire_owned() else {
             return decline(Outcome::Busy);
@@ -409,6 +412,7 @@ impl MetricsEngine {
                 ids: &s.ids,
                 lo: s.lo,
                 hi: s.hi,
+                coverage: None,
             })
             .collect();
         // The labels and names the merged series will carry, counted as

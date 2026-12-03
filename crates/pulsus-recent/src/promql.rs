@@ -59,6 +59,10 @@ pub struct Committed<'a> {
     pub tenant: &'a str,
     pub received_ms: i64,
     pub fingerprint: Fingerprint,
+    /// The top 32 bits of `fingerprint`, its metric name's hash
+    /// (`pulsus_model::series_name_prefix`), which the writer knows from
+    /// the row's name.
+    pub name_prefix: u32,
     pub unix_milli: i64,
     pub value: Value<'a>,
 }
@@ -70,6 +74,16 @@ pub struct Read<'a> {
     pub ids: &'a [Fingerprint],
     pub lo: i64,
     pub hi: i64,
+    /// The selector's metric, for the coverage check: its name prefix and
+    /// every series of it the label cache's snapshot lists, ascending.
+    pub coverage: Option<Coverage<'a>>,
+}
+
+/// See [`Read::coverage`].
+#[derive(Debug, Clone, Copy)]
+pub struct Coverage<'a> {
+    pub name_prefix: u32,
+    pub listed: &'a [Fingerprint],
 }
 
 /// How a [`PromqlStore::gather`] ended.
@@ -93,6 +107,11 @@ pub struct GatherCounts {
     pub floats: Vec<usize>,
     pub hists: Vec<usize>,
     pub hist_heap_bytes: u64,
+    /// Per read with a coverage: the series the store holds under its name
+    /// prefix, and how many of those its snapshot lists. Equal means every
+    /// series the store holds of that metric is in the snapshot.
+    pub held: Vec<usize>,
+    pub held_listed: Vec<usize>,
     /// Wall-clock milliseconds when the tenant last gained a series the
     /// store did not hold; `i64::MIN` when it holds none.
     pub newest_series_ms: i64,
@@ -446,6 +465,8 @@ impl PromqlStore {
             floats: vec![0; reads.len()],
             hists: vec![0; reads.len()],
             hist_heap_bytes: 0,
+            held: vec![0; reads.len()],
+            held_listed: vec![0; reads.len()],
             newest_series_ms: i64::MIN,
         };
         if let Some(t) = t {
@@ -724,6 +745,7 @@ mod tests {
             tenant,
             received_ms: t,
             fingerprint: fp(id),
+            name_prefix: 0,
             unix_milli: t,
             value: Value::Float(v.to_bits()),
         }
@@ -829,6 +851,7 @@ mod tests {
             tenant: "t",
             received_ms: base,
             fingerprint: fp(1),
+            name_prefix: 0,
             unix_milli: base + 20_000,
             value: Value::Hist(&h),
         }]);
@@ -843,6 +866,7 @@ mod tests {
                 ids: &ids,
                 lo: base,
                 hi: base + 30_000,
+                coverage: None,
             }],
         );
         assert_eq!(
@@ -866,11 +890,13 @@ mod tests {
                     ids: &only_two,
                     lo: base + 10_000,
                     hi: base + 20_000,
+                    coverage: None,
                 },
                 Read {
                     ids: &only_two,
                     lo: base + 9_999,
                     hi: base + 10_000,
+                    coverage: None,
                 },
             ],
         );
@@ -903,6 +929,7 @@ mod tests {
                     ids: &ids,
                     lo: now - WINDOW_MS,
                     hi: now,
+                    coverage: None
                 }]
             ),
             vec![(0, fp(1), base + MIN, f(2.0))]
@@ -920,6 +947,7 @@ mod tests {
             tenant: "t",
             received_ms: received,
             fingerprint: fp(1),
+            name_prefix: 0,
             unix_milli: received + 60_000,
             value: Value::Float(1.0f64.to_bits()),
         }]);
@@ -930,6 +958,7 @@ mod tests {
             tenant: "t",
             received_ms: received,
             fingerprint: fp(2),
+            name_prefix: 0,
             unix_milli: received + 60_001,
             value: Value::Float(1.0f64.to_bits()),
         }]);
@@ -991,6 +1020,7 @@ mod tests {
                 ids: &ids,
                 lo: base + MIN,
                 hi: now,
+                coverage: None,
             }],
         );
         assert_eq!(
@@ -1043,6 +1073,7 @@ mod tests {
                     ids: &y_ids,
                     lo: base - 1,
                     hi: now,
+                    coverage: None
                 }]
             )
             .len(),
@@ -1069,6 +1100,7 @@ mod tests {
                         tenant,
                         received_ms: base + k * 10_000,
                         fingerprint: fp(id + 100),
+                        name_prefix: 0,
                         unix_milli: base + k * 10_000 - 7,
                         value: Value::Hist(&h),
                     });
@@ -1106,6 +1138,7 @@ mod tests {
                 ids: &ids,
                 lo: now - 15_000,
                 hi: now,
+                coverage: None,
             }],
             |_| true,
             |_, _, _, _| {
@@ -1174,6 +1207,7 @@ mod tests {
             tenant: "t",
             received_ms: base,
             fingerprint: fp(2),
+            name_prefix: 0,
             unix_milli: base + 12_000,
             value: Value::Hist(&h),
         });
@@ -1186,11 +1220,13 @@ mod tests {
                 ids: &a,
                 lo: base,
                 hi: base + 20_000,
+                coverage: None,
             },
             Read {
                 ids: &b,
                 lo: base + 10_000,
                 hi: base + 45_000,
+                coverage: None,
             },
         ];
         let mut called = 0;
@@ -1297,6 +1333,7 @@ mod tests {
                     ids: &ids,
                     lo: base - 1,
                     hi: base + MIN,
+                    coverage: None,
                 }],
                 |c| {
                     seen = c.newest_series_ms;
@@ -1322,5 +1359,63 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
             .as_millis() as i64
+    }
+
+    fn pfp(prefix: u32, k: u128) -> Fingerprint {
+        Fingerprint::from_raw((u128::from(prefix) << 96) | k)
+    }
+
+    fn named(id: Fingerprint, prefix: u32, t: i64) -> Committed<'static> {
+        Committed {
+            tenant: "t",
+            received_ms: t,
+            fingerprint: id,
+            name_prefix: prefix,
+            unix_milli: t,
+            value: Value::Float(1.0f64.to_bits()),
+        }
+    }
+
+    /// The coverage counts: the series held under a read's name prefix,
+    /// and how many of them the snapshot's list holds; a series swept out
+    /// leaves the count.
+    #[test]
+    fn the_counts_say_which_held_series_the_snapshot_lists() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        s.commit(&[
+            named(pfp(7, 1), 7, base),
+            named(pfp(7, 2), 7, base),
+            named(pfp(7, 3), 7, base + 10 * MIN),
+            named(pfp(9, 1), 9, base),
+        ]);
+        let ids = [pfp(7, 1)];
+        let listed = [pfp(7, 1), pfp(7, 3), pfp(7, 5)];
+        let counts = |s: &PromqlStore, now: i64| {
+            let mut out = GatherCounts::default();
+            s.gather(
+                "t",
+                now,
+                &[Read {
+                    ids: &ids,
+                    lo: now - MIN,
+                    hi: now,
+                    coverage: Some(Coverage {
+                        name_prefix: 7,
+                        listed: &listed,
+                    }),
+                }],
+                |c| {
+                    out = c.clone();
+                    true
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            (out.held, out.held_listed)
+        };
+        assert_eq!(counts(&s, base + MIN), (vec![3], vec![2]));
+        s.expire(base + WINDOW_MS + 1);
+        assert_eq!(counts(&s, base + WINDOW_MS + 1), (vec![1], vec![1]));
+        assert_eq!(s.bytes(), recount(&s));
     }
 }
