@@ -648,8 +648,9 @@ async fn c1_local(shard: &ChClient, db: &str, table: &str) -> (u64, u64) {
 /// `job="api"` everywhere. Over the `_dist` tables with
 /// `distributed_product_mode = 'local'`, statements 1 to 3 for
 /// `status!="500"` answer exactly 21-45, each once, with `{"job":"api"}`,
-/// and the one name once. At default settings the nested activity read is
-/// denied (288).
+/// and the one name once. At default settings statement 2's nested
+/// activity read is denied (288). Statement 1 alone is not: its lookup is a
+/// scalar set (issue #913), and a scalar is not a distributed `IN`.
 #[tokio::test]
 async fn label_reads_are_shard_local_and_answer_each_series_once() {
     skip_unless_live!();
@@ -779,8 +780,8 @@ async fn label_reads_are_shard_local_and_answer_each_series_once() {
         vec![metric_name.to_string()],
         "discovery_distinct_names_query: the one name, once\n{names_unnamed}"
     );
-    match c1_rows(&shard1, &subquery, false, &QuerySettings::new()).await {
-        Err(ChError::Server { code, .. }) => assert_eq!(code, 288, "{subquery}"),
+    match c1_rows(&shard1, &resolution, true, &QuerySettings::new()).await {
+        Err(ChError::Server { code, .. }) => assert_eq!(code, 288, "{resolution}"),
         other => panic!(
             "the nested activity read at default settings must be denied (288), got {other:?}"
         ),
