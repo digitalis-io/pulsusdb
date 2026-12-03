@@ -139,7 +139,6 @@ pub use exec::{
     EvalPhase, FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine,
     RecentEvalHook, StatementProbe, TsdbStatus,
 };
-pub use promql_recent::{Outcome, RecentRoute};
 pub use exemplars::{ExemplarSeries, StoredExemplar};
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,
@@ -148,6 +147,7 @@ pub use labels::{
 };
 pub use matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};
 pub use promql_label_index::LabelIndex;
+pub use promql_recent::{Outcome, RecentRoute};
 #[doc(hidden)]
 pub use re2_authority::pattern_requires_re2_authority_for_test;
 pub use refresh::spawn_refresh_loop;

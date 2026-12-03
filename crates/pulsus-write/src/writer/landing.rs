@@ -329,6 +329,10 @@ pub(crate) struct LandingContext<R> {
     /// rather than on the block, so what a queued block holds does not grow
     /// with the push.
     pub(crate) on_commit: Option<CommitHook<R>>,
+    /// Issue #917: called by [`settle_batch`] with the batch's rows, one
+    /// slice per member, when its ending is an unknown outcome, before
+    /// [`LandingContext::on_failure`].
+    pub(crate) on_uncertain: Option<CommitHook<R>>,
     /// Called once per batch by [`settle_batch`], before any member's claim
     /// is reported.
     pub(crate) on_failure: Option<FailureHook>,
@@ -877,6 +881,12 @@ pub(crate) async fn settle_batch<R>(
     use futures::StreamExt;
 
     let (kind, outcome, msg) = fate.settle();
+    if kind == SpoolKind::Uncertain
+        && let Some(hook) = &ctx.on_uncertain
+    {
+        let parts: Vec<&[R]> = members.iter().map(|m| m.rows.as_slice()).collect();
+        hook(&parts);
+    }
     if let Some(hook) = &ctx.on_failure {
         hook();
     }
@@ -980,6 +990,7 @@ mod tests {
             queued_bytes: Arc::new(AtomicU64::new(0)),
             spool: Arc::new(SpoolWriter::new(spool_dir.clone(), metrics)),
             on_commit: None,
+            on_uncertain: None,
             on_failure: None,
             retries: 0,
             max_rows: 1_000,

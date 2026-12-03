@@ -15,6 +15,7 @@
 //! answered [`Gathered::Incomplete`] and goes to ClickHouse.
 
 use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -122,36 +123,246 @@ impl PromqlStore {
         }
     }
 
-    /// Holds `rows`, which the landing table has committed.
+    /// Holds `rows`, which the landing table has committed. A row stamped
+    /// more than [`FUTURE_MS`] after it was received is not held; its
+    /// tenant's bound moves one millisecond past it. Past the budget, whole
+    /// minutes are dropped, oldest first.
     pub fn commit(&self, rows: &[Committed<'_>]) {
-        let _ = rows;
+        if rows.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().expect("recent store lock");
+        let inner = &mut *guard;
+        let map_before = map_charge(&inner.tenants);
+        for run in rows.chunk_by(|a, b| a.tenant == b.tenant) {
+            let name = run[0].tenant;
+            let fresh = !inner.tenants.contains_key(name);
+            let tenant = tenant_mut(&mut inner.tenants, name);
+            if fresh {
+                let charge = tenant_charge(name, tenant);
+                tenant.bytes = charge;
+                inner.bytes += charge;
+            }
+            let overhead_before = tenant_charge(name, tenant);
+            let mut series_delta: i64 = 0;
+            for row in run {
+                if row.unix_milli > row.received_ms.saturating_add(FUTURE_MS) {
+                    tenant.complete_since_ms = tenant
+                        .complete_since_ms
+                        .max(row.unix_milli.saturating_add(1));
+                    continue;
+                }
+                let buf = tenant.series.entry(row.fingerprint).or_default();
+                match row.value {
+                    Value::Float(bits) => {
+                        let item = (row.unix_milli, bits);
+                        if buf.floats.back().is_none_or(|last| *last <= item) {
+                            buf.floats.push_back(item);
+                        } else {
+                            let at = buf.floats.partition_point(|e| *e <= item);
+                            buf.floats.insert(at, item);
+                        }
+                    }
+                    Value::Hist(h) => {
+                        let t = row.unix_milli;
+                        let item = (t, Box::new(h.clone()));
+                        if buf.hists.back().is_none_or(|last| last.0 <= t) {
+                            buf.hists.push_back(item);
+                        } else {
+                            let at = buf.hists.partition_point(|e| e.0 <= t);
+                            buf.hists.insert(at, item);
+                        }
+                    }
+                }
+                series_delta += recharge(buf);
+            }
+            let overhead_after = tenant_charge(name, tenant);
+            let delta = series_delta + overhead_after as i64 - overhead_before as i64;
+            tenant.bytes = add(tenant.bytes, delta);
+            inner.bytes = add(inner.bytes, delta);
+        }
+        let map_after = map_charge(&inner.tenants);
+        inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
+        if inner.bytes > self.cfg.budget_bytes {
+            self.evict_for_budget(inner);
+        }
     }
 
     /// Raises each tenant's bound past the newest of its `rows`, whose
     /// insert ended with an unknown outcome. Holds nothing.
     pub fn uncertain(&self, rows: &[Committed<'_>]) {
-        let _ = rows;
+        if rows.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.write().expect("recent store lock");
+        let inner = &mut *guard;
+        let map_before = map_charge(&inner.tenants);
+        for run in rows.chunk_by(|a, b| a.tenant == b.tenant) {
+            let name = run[0].tenant;
+            let newest = run.iter().map(|r| r.unix_milli).max().unwrap_or(i64::MIN);
+            let fresh = !inner.tenants.contains_key(name);
+            let tenant = tenant_mut(&mut inner.tenants, name);
+            if fresh {
+                let charge = tenant_charge(name, tenant);
+                tenant.bytes = charge;
+                inner.bytes += charge;
+            }
+            tenant.complete_since_ms = tenant.complete_since_ms.max(newest.saturating_add(1));
+        }
+        let map_after = map_charge(&inner.tenants);
+        inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
     }
 
-    /// Drops every sample stamped before `now_ms - WINDOW_MS`.
+    /// Drops every sample stamped before `now_ms - WINDOW_MS`, every series
+    /// left empty, and every tenant that holds no series and whose bound is
+    /// no later than that, so dropping it never lowers its bound. A
+    /// container left at under a quarter of its capacity is shrunk.
     pub fn expire(&self, now_ms: i64) {
-        let _ = now_ms;
+        let cutoff = now_ms.saturating_sub(WINDOW_MS);
+        let mut guard = self.inner.write().expect("recent store lock");
+        let inner = &mut *guard;
+        let map_before = map_charge(&inner.tenants);
+        let mut freed: u64 = 0;
+        for (name, tenant) in inner.tenants.iter_mut() {
+            let before = tenant.bytes;
+            drop_before(name, tenant, cutoff, false);
+            freed += before - tenant.bytes;
+        }
+        inner.bytes -= freed;
+        let mut dropped: u64 = 0;
+        inner.tenants.retain(|_, t| {
+            let keep = !t.series.is_empty() || t.complete_since_ms > cutoff;
+            if !keep {
+                dropped += t.bytes;
+            }
+            keep
+        });
+        inner.bytes -= dropped;
+        if inner.tenants.len() < inner.tenants.capacity() / 4 {
+            inner.tenants.shrink_to_fit();
+        }
+        let map_after = map_charge(&inner.tenants);
+        inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
     }
 
-    /// The earliest stamp the store vouches for, for `tenant` at `now_ms`.
+    /// Until the store is within its budget: the tenants considered are the
+    /// one holding more than half of the budget if there is one, else all;
+    /// the oldest minute any of them holds is dropped from each of them, and
+    /// each that lost a sample has its bound raised to that minute's end.
+    fn evict_for_budget(&self, inner: &mut Inner) {
+        let budget = self.cfg.budget_bytes;
+        while inner.bytes > budget {
+            let big: Option<Arc<str>> = inner
+                .tenants
+                .iter()
+                .find(|(_, t)| t.bytes > budget / 2)
+                .map(|(name, _)| Arc::clone(name));
+            let oldest = |t: &TenantStore| {
+                t.series
+                    .values()
+                    .filter_map(|s| {
+                        let f = s.floats.front().map(|e| e.0);
+                        let h = s.hists.front().map(|e| e.0);
+                        match (f, h) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }
+                    })
+                    .min()
+            };
+            let mut targets: Vec<Arc<str>> = match &big {
+                Some(name) if inner.tenants.get(name).and_then(oldest).is_some() => {
+                    vec![Arc::clone(name)]
+                }
+                _ => inner.tenants.keys().cloned().collect(),
+            };
+            let Some(first) = targets
+                .iter()
+                .filter_map(|name| inner.tenants.get(name).and_then(oldest))
+                .min()
+            else {
+                // Nothing left to drop: what remains is the maps' own slots.
+                return;
+            };
+            let minute_end = first.div_euclid(60_000) * 60_000 + 60_000;
+            let mut freed: u64 = 0;
+            for name in targets.drain(..) {
+                let Some(tenant) = inner.tenants.get_mut(&name) else {
+                    continue;
+                };
+                let before = tenant.bytes;
+                if drop_before(&name, tenant, minute_end, true) {
+                    tenant.complete_since_ms = tenant.complete_since_ms.max(minute_end);
+                }
+                freed += before - tenant.bytes;
+            }
+            inner.bytes -= freed;
+            self.evictions_total.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The earliest stamp the store vouches for, for `tenant` at `now_ms`:
+    /// the latest of its start plus [`FUTURE_MS`], `now_ms - WINDOW_MS` and
+    /// the tenant's own bound.
     pub fn complete_since(&self, tenant: &str, now_ms: i64) -> i64 {
-        let _ = (tenant, now_ms);
-        i64::MIN
+        let guard = self.inner.read().expect("recent store lock");
+        self.complete_since_locked(&guard, tenant, now_ms)
+    }
+
+    fn complete_since_locked(&self, inner: &Inner, tenant: &str, now_ms: i64) -> i64 {
+        let own = inner
+            .tenants
+            .get(tenant)
+            .map_or(i64::MIN, |t| t.complete_since_ms);
+        self.cfg
+            .started_ms
+            .saturating_add(FUTURE_MS)
+            .max(now_ms.saturating_sub(WINDOW_MS))
+            .max(own)
     }
 
     /// Visits, under one shared lock, every sample of every read: per read
     /// and per id in order, its floats with `lo < t <= hi` in `(t, bits)`
-    /// order, then its histograms in that window in `t` order.
-    pub fn gather<F>(&self, tenant: &str, now_ms: i64, reads: &[Read<'_>], f: F) -> Gathered
+    /// order, then its histograms in that window in `t` order. When any
+    /// read's `lo` is below the tenant's bound, read under the same lock,
+    /// nothing is visited. `f` returning `Break` ends the call.
+    pub fn gather<F>(&self, tenant: &str, now_ms: i64, reads: &[Read<'_>], mut f: F) -> Gathered
     where
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
-        let _ = (tenant, now_ms, reads, f);
+        let guard = self.inner.read().expect("recent store lock");
+        let bound = self.complete_since_locked(&guard, tenant, now_ms);
+        if reads.iter().any(|r| r.lo < bound) {
+            return Gathered::Incomplete;
+        }
+        let Some(t) = guard.tenants.get(tenant) else {
+            return Gathered::Done;
+        };
+        for (i, read) in reads.iter().enumerate() {
+            for id in read.ids {
+                let Some(s) = t.series.get(id) else {
+                    continue;
+                };
+                let from = s.floats.partition_point(|e| e.0 <= read.lo);
+                for &(ts, bits) in s.floats.range(from..) {
+                    if ts > read.hi {
+                        break;
+                    }
+                    if f(i, *id, ts, Value::Float(bits)).is_break() {
+                        return Gathered::Stopped;
+                    }
+                }
+                let from = s.hists.partition_point(|e| e.0 <= read.lo);
+                for (ts, h) in s.hists.range(from..) {
+                    if *ts > read.hi {
+                        break;
+                    }
+                    if f(i, *id, *ts, Value::Hist(h)).is_break() {
+                        return Gathered::Stopped;
+                    }
+                }
+            }
+        }
         Gathered::Done
     }
 
@@ -162,13 +373,124 @@ impl PromqlStore {
 
     /// The series held, over every tenant.
     pub fn series(&self) -> u64 {
-        0
+        let guard = self.inner.read().expect("recent store lock");
+        guard.tenants.values().map(|t| t.series.len() as u64).sum()
     }
 
     /// Times a minute was dropped for the budget.
     pub fn evictions_total(&self) -> u64 {
         self.evictions_total.load(Ordering::Relaxed)
     }
+}
+
+/// `x + delta`, `delta` signed; the count never goes below zero by
+/// construction (it holds every charge a delta takes back).
+fn add(x: u64, delta: i64) -> u64 {
+    (x as i64 + delta) as u64
+}
+
+/// The tenant `name`, made empty with no bound when it is not there.
+fn tenant_mut<'a>(
+    tenants: &'a mut HashMap<Arc<str>, TenantStore>,
+    name: &str,
+) -> &'a mut TenantStore {
+    if !tenants.contains_key(name) {
+        tenants.insert(
+            Arc::from(name),
+            TenantStore {
+                series: HashMap::new(),
+                complete_since_ms: i64::MIN,
+                bytes: 0,
+            },
+        );
+    }
+    tenants.get_mut(name).expect("just inserted")
+}
+
+/// The tenant map's own slots, occupied or not.
+fn map_charge(tenants: &HashMap<Arc<str>, TenantStore>) -> u64 {
+    tenants.capacity() as u64 * (size_of::<(Arc<str>, TenantStore)>() as u64 + 1)
+}
+
+/// A tenant's own allocations beside its series: its map's slots and
+/// control bytes, its struct, its name.
+fn tenant_charge(name: &str, t: &TenantStore) -> u64 {
+    t.series.capacity() as u64 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
+        + size_of::<TenantStore>() as u64
+        + name.len() as u64
+        + 64
+}
+
+/// A series' allocations: both deques by capacity, and each histogram's
+/// box and vectors.
+fn series_charge(s: &SeriesBuf) -> u64 {
+    let hists: u64 = s.hists.iter().map(|(_, h)| hist_charge(h)).sum();
+    s.floats.capacity() as u64 * size_of::<(i64, u64)>() as u64
+        + s.hists.capacity() as u64 * size_of::<(i64, Box<HistogramColumns>)>() as u64
+        + hists
+}
+
+fn hist_charge(h: &HistogramColumns) -> u64 {
+    (size_of::<HistogramColumns>()
+        + h.pos_span_offsets.capacity() * size_of::<i32>()
+        + h.pos_span_lengths.capacity() * size_of::<u32>()
+        + h.pos_bucket_deltas.capacity() * size_of::<i64>()
+        + h.neg_span_offsets.capacity() * size_of::<i32>()
+        + h.neg_span_lengths.capacity() * size_of::<u32>()
+        + h.neg_bucket_deltas.capacity() * size_of::<i64>()
+        + h.custom_values.capacity() * size_of::<f64>()) as u64
+}
+
+/// Re-charges `s`, returning the change.
+fn recharge(s: &mut SeriesBuf) -> i64 {
+    let now = series_charge(s);
+    let delta = now as i64 - s.charge as i64;
+    s.charge = now;
+    delta
+}
+
+/// Drops `tenant`'s samples stamped before `before`, its series left
+/// empty, and shrinks what is left at under a quarter of its capacity —
+/// or, with `fit`, every deque that lost a sample, so an eviction always
+/// frees what it dropped. Keeps `tenant.bytes` current. Whether a sample
+/// was dropped.
+fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> bool {
+    let overhead_before = tenant_charge(name, tenant);
+    let mut delta: i64 = 0;
+    let mut lost = false;
+    let mut emptied: u64 = 0;
+    tenant.series.retain(|_, s| {
+        let (f0, h0) = (s.floats.len(), s.hists.len());
+        while s.floats.front().is_some_and(|e| e.0 < before) {
+            s.floats.pop_front();
+        }
+        while s.hists.front().is_some_and(|e| e.0 < before) {
+            s.hists.pop_front();
+        }
+        let (f_lost, h_lost) = (s.floats.len() < f0, s.hists.len() < h0);
+        lost |= f_lost || h_lost;
+        if s.floats.is_empty() && s.hists.is_empty() {
+            emptied += s.charge;
+            return false;
+        }
+        if (fit && f_lost) || s.floats.len() < s.floats.capacity() / 4 {
+            s.floats.shrink_to_fit();
+        }
+        if (fit && h_lost) || s.hists.len() < s.hists.capacity() / 4 {
+            s.hists.shrink_to_fit();
+        }
+        delta += recharge(s);
+        true
+    });
+    if tenant.series.len() < tenant.series.capacity() / 4 {
+        tenant.series.shrink_to_fit();
+    }
+    let overhead_after = tenant_charge(name, tenant);
+    tenant.bytes = add(
+        tenant.bytes,
+        delta - emptied as i64 + overhead_after as i64 - overhead_before as i64,
+    );
+    lost
 }
 
 #[cfg(test)]
@@ -248,7 +570,8 @@ mod tests {
         let mut total =
             g.tenants.capacity() as u64 * (size_of::<(Arc<str>, TenantStore)>() as u64 + 1);
         for (name, t) in &g.tenants {
-            total += t.series.capacity() as u64 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
+            total += t.series.capacity() as u64
+                * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
                 + size_of::<TenantStore>() as u64
                 + name.len() as u64
                 + 64;
@@ -444,12 +767,16 @@ mod tests {
             now,
             &[Read {
                 ids: &ids,
-                lo: base + MIN - 1,
+                lo: base + MIN,
                 hi: now,
             }],
         );
-        assert_eq!(left.len(), 60, "minutes 2, 3 and 4 remain");
-        assert_eq!(left[0].2, base + MIN);
+        assert_eq!(
+            left.len(),
+            59,
+            "minutes 2, 3 and 4 remain; the read opens after the first"
+        );
+        assert_eq!(left[0].2, base + MIN + 3_000);
         assert_eq!(s.bytes(), recount(&s));
 
         // Tenants: x holds most of the store, y a little.
@@ -461,15 +788,26 @@ mod tests {
         probe.commit(&x_three);
         probe.commit(&y_rows);
         let budget = probe.bytes();
+        // What the store would hold with x's fourth minute and no budget:
+        // x is past half the budget and holds at least 70 % of it all.
+        let over = store(1 << 30);
+        over.commit(&x_three);
+        over.commit(&y_rows);
+        over.commit(&minute("x", 1, base + 3 * MIN));
+        {
+            let g = over.inner.read().expect("lock");
+            let x = g.tenants.get("x").expect("x").bytes;
+            assert!(x > budget / 2, "x past half the budget: {x} of {budget}");
+            assert!(
+                x * 10 >= g.bytes * 7,
+                "x holds at least 70 %: {x} of {}",
+                g.bytes
+            );
+        }
         let s = store(budget);
         s.commit(&x_three);
         s.commit(&y_rows);
         s.commit(&minute("x", 1, base + 3 * MIN));
-        {
-            let g = s.inner.read().expect("lock");
-            let x = g.tenants.get("x").expect("x").bytes;
-            assert!(x * 10 >= budget * 7, "x holds at least 70 %: {x} of {budget}");
-        }
         assert_eq!(s.evictions_total(), 1);
         assert_eq!(s.complete_since("x", now), base + MIN, "x lost its minute");
         assert!(s.complete_since("y", now) < base, "y lost nothing");
@@ -497,7 +835,7 @@ mod tests {
     #[test]
     fn the_running_count_is_a_recount() {
         let base = 100 * MIN;
-        let s = store(40_000);
+        let s = store(4_000);
         let h = hist(3);
         for k in 0..30i64 {
             let mut rows = Vec::new();

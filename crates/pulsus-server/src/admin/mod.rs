@@ -126,6 +126,7 @@ mod tests {
             started_at: SystemTime::now(),
             tail: Arc::new(TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         }
     }
 

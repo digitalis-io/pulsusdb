@@ -156,6 +156,60 @@ fn promotion_keys(rows: &[MetricLandingRow]) -> impl Iterator<Item = SeriesKey> 
         })
 }
 
+/// Issue #917: the float (kind 0) and native-histogram (kind 1) rows of
+/// `parts` as the recent store takes them, handed to `f` once per part.
+/// Each histogram's columns are built once, here.
+fn recent_rows(
+    parts: &[&[MetricLandingRow]],
+    mut f: impl FnMut(&[pulsus_recent::promql::Committed<'_>]),
+) {
+    use pulsus_recent::promql::{Committed, Value};
+    for rows in parts {
+        let hists: Vec<pulsus_model::HistogramColumns> = rows
+            .iter()
+            .filter(|r| r.kind == MetricLandingRow::KIND_HIST)
+            .map(|r| pulsus_model::HistogramColumns {
+                schema: r.hist_schema,
+                zero_threshold: r.hist_zero_threshold,
+                zero_count: r.hist_zero_count,
+                count: r.hist_count,
+                sum: r.hist_sum,
+                pos_span_offsets: r.hist_pos_span_offsets.clone(),
+                pos_span_lengths: r.hist_pos_span_lengths.clone(),
+                pos_bucket_deltas: r.hist_pos_bucket_deltas.clone(),
+                neg_span_offsets: r.hist_neg_span_offsets.clone(),
+                neg_span_lengths: r.hist_neg_span_lengths.clone(),
+                neg_bucket_deltas: r.hist_neg_bucket_deltas.clone(),
+                custom_values: r.hist_custom_values.clone(),
+                counter_reset_hint: r.hist_counter_reset_hint,
+            })
+            .collect();
+        let mut next_hist = hists.iter();
+        let committed: Vec<Committed<'_>> = rows
+            .iter()
+            .filter_map(|r| {
+                let value = match r.kind {
+                    MetricLandingRow::KIND_FLOAT => Value::Float(r.value.to_bits()),
+                    MetricLandingRow::KIND_HIST => {
+                        Value::Hist(next_hist.next().expect("one column set per histogram row"))
+                    }
+                    _ => return None,
+                };
+                Some(Committed {
+                    tenant: &r.org_id,
+                    received_ms: r.received_ms,
+                    fingerprint: r.fingerprint,
+                    unix_milli: r.unix_milli,
+                    value,
+                })
+            })
+            .collect();
+        if !committed.is_empty() {
+            f(&committed);
+        }
+    }
+}
+
 struct Shared {
     /// The landing queue's sender. Bounded by **bytes, not by length**:
     /// [`landing_charge`] runs through `reserve_queued_bytes` before a block is
@@ -308,7 +362,6 @@ impl MetricWriter {
         tables: MetricWriterTables,
         recent: Option<Arc<pulsus_recent::promql::PromqlStore>>,
     ) -> Self {
-        let _ = recent;
         // Config-validated by `pulsus_config::validate` — a non-positive
         // bucket would make `floor_to_activity_bucket`'s own
         // `debug_assert!` fire, or divide by zero in a release build.
@@ -340,8 +393,13 @@ impl MetricWriter {
         // allowance back earlier would cost.
         let lru_for_hook = series_lru.clone();
         let descriptors_for_hook = descriptors.clone();
+        let recent_for_hook = recent.clone();
         let on_commit: crate::writer::landing::CommitHook<MetricLandingRow> =
             Arc::new(move |parts: &[&[MetricLandingRow]]| {
+                // Issue #917: what ClickHouse now holds, held here too.
+                if let Some(store) = &recent_for_hook {
+                    recent_rows(parts, |rows| store.commit(rows));
+                }
                 {
                     let mut lru = lru_for_hook.lock().expect("series lru mutex poisoned");
                     for rows in parts {
@@ -384,6 +442,18 @@ impl MetricWriter {
             drop((series, sent));
         });
 
+        // Issue #917: an insert whose outcome is unknown may or may not be in
+        // ClickHouse, so the store stops vouching for its tenants' samples up
+        // to its newest.
+        let on_uncertain: Option<crate::writer::landing::CommitHook<MetricLandingRow>> = recent
+            .map(|store| {
+                let hook: crate::writer::landing::CommitHook<MetricLandingRow> =
+                    Arc::new(move |parts: &[&[MetricLandingRow]]| {
+                        recent_rows(parts, |rows| store.uncertain(rows));
+                    });
+                hook
+            });
+
         let ctx = Arc::new(LandingContext {
             table: tables.landing,
             inserter: landing,
@@ -392,6 +462,7 @@ impl MetricWriter {
             queued_bytes: queued_bytes.clone(),
             spool,
             on_commit: Some(on_commit),
+            on_uncertain,
             on_failure: Some(on_failure),
             retries: runtime.metrics_landing_retries,
             max_rows: runtime.metrics_landing_max_rows,

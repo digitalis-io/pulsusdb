@@ -195,6 +195,8 @@ async fn query_impl(
     if let Some(cache) = state.read_cache.get() {
         cache.record_bypass(read_cache::BypassReason::Instant);
     }
+    // Issue #917: explain and `stats` are answered by ClickHouse.
+    let recent = !opts.explain && !opts.stats_requested;
     let work = run_query(
         &state,
         lookback_ms,
@@ -204,6 +206,7 @@ async fn query_impl(
         &query_params,
         opts,
         at_ms,
+        recent,
     );
     // `run_under_request_deadline` owns the strictly-shorter rule; the
     // handler cannot read a `Duration` out of a `RequestedTimeout`, so it
@@ -346,7 +349,21 @@ async fn run_query(
     query_params: &MetricQueryParams,
     opts: ResponseOptions,
     at_ms: i64,
+    recent: bool,
 ) -> Result<Response, ApiError> {
+    // Issue #917: an instant request on a server with a memory route that
+    // may not use it is counted here; one that may is counted by the route.
+    if !recent
+        && query_params.step_ms == 0
+        && let Some(route) = &state.recent
+    {
+        route.count(pulsus_read::Outcome::Request);
+    }
+    let engine_options = EngineOptions {
+        lookback_ms,
+        request: None,
+        recent,
+    };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
     // everything else — every non-sort query, and every range query
@@ -360,7 +377,7 @@ async fn run_query(
     };
     let explain = opts.explain;
     let (result, annotations, plan_explain) =
-        with_engine(state, lookback_ms, |engine| async move {
+        with_engine(state, engine_options, |engine| async move {
             if explain {
                 let (result, annotations, plan_explain) =
                     engine.query_explained(tenant, expr, query_params).await?;
@@ -424,7 +441,18 @@ async fn run_range_query(
             if let Some(c) = other {
                 c.record_bypass(read_cache::BypassReason::Explain);
             }
-            let res = run_query(state, lookback_ms, tenant, expr, query, p, opts, at_ms).await?;
+            let res = run_query(
+                state,
+                lookback_ms,
+                tenant,
+                expr,
+                query,
+                p,
+                opts,
+                at_ms,
+                false,
+            )
+            .await?;
             return Ok(with_read_cache_headers(
                 res,
                 read_cache::Header::Bypass,
@@ -438,6 +466,7 @@ async fn run_range_query(
     let engine_options = EngineOptions {
         lookback_ms,
         request: Some(*p),
+        recent: false,
     };
     let answer = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
@@ -939,6 +968,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         }
     }
 

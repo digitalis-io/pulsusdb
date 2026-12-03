@@ -312,6 +312,7 @@ mod tests {
                 config.reader.tail_max_connections,
             )),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         };
         app::build_router(state, &config).expect("the router builds")
     }

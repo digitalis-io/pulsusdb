@@ -126,6 +126,9 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(cache) = state.read_cache.get() {
         record_read_cache_metrics(cache);
     }
+    if let Some(route) = &state.recent {
+        record_recent_metrics(route);
+    }
     record_replica_metrics(&state.rollup_levels);
     record_ingest_metrics(&state);
     let mut body = state.metrics.render();
@@ -252,6 +255,18 @@ fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache
     metrics::counter!("pulsus_read_cache_evictions_total").absolute(snap.evictions_total);
     metrics::counter!("pulsus_read_cache_clears_total").absolute(snap.clears_total);
     metrics::counter!("pulsus_read_cache_poll_failures_total").absolute(snap.poll_failures_total);
+}
+
+/// Issue #917: the memory route's outcomes, every one from the first
+/// scrape, and the recent store's size and evictions.
+fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
+    for outcome in pulsus_read::Outcome::ALL {
+        metrics::counter!("pulsus_recent_requests_total", "outcome" => outcome.label())
+            .absolute(route.outcome_total(outcome));
+    }
+    metrics::gauge!("pulsus_recent_bytes").set(route.store.bytes() as f64);
+    metrics::gauge!("pulsus_recent_series").set(route.store.series() as f64);
+    metrics::counter!("pulsus_recent_evictions_total").absolute(route.store.evictions_total());
 }
 
 /// Issue #101: bridges the read path's [`pulsus_read::EvalGateSnapshot`]
@@ -529,6 +544,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         }
     }
 
@@ -606,6 +622,7 @@ mod tests {
             started_at: std::time::SystemTime::now(),
             tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
             request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+            recent: None,
         };
         let res = config_handler(State(state)).await.into_response();
         assert_eq!(res.status(), StatusCode::OK);

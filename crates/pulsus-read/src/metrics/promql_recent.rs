@@ -8,10 +8,26 @@
 //! the read path's per-millisecond rule, and the evaluation runs in process.
 //! No statement is sent. Anything else declines, and today's path answers.
 
+use std::collections::HashMap;
+use std::mem::size_of;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pulsus_recent::promql::PromqlStore;
+use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
+use pulsus_promql::parser::Expr;
+use pulsus_promql::{
+    Annotations, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue, RangeSeries,
+    Sample, SelectorId, SeriesData,
+};
+use pulsus_recent::promql::{Gathered, PromqlStore, Read, Value};
+
+use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine};
+use super::labels::LabelledResolution;
+use super::matcher::DataWindow;
+use super::sample_rows::{HistSampleRow, SampleRow};
+use crate::logql::error::ReadError;
+use crate::logql::exec::QueryResult;
 
 /// What one instant request on a server with a route came to: the
 /// `outcome` label of `pulsus_recent_requests_total`.
@@ -140,5 +156,313 @@ impl RecentRoute {
 
     pub(crate) fn slots(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.slots
+    }
+}
+
+// -- the instant route (§6) -------------------------------------------------
+
+/// One selector the route reads: its id, name, series ids (ascending),
+/// their labels, and its window `(lo, hi]`.
+struct Selected {
+    id: SelectorId,
+    name: String,
+    ids: Vec<Fingerprint>,
+    labels: HashMap<Fingerprint, LabelSet>,
+    lo: i64,
+    hi: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn label_bytes(labels: &Labels) -> u64 {
+    (labels.0.capacity() * size_of::<(String, String)>()
+        + labels
+            .0
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()) as u64
+}
+
+fn name_bytes(name: &Option<String>) -> u64 {
+    name.as_ref().map_or(0, |n| n.capacity() as u64)
+}
+
+fn hist_opt_bytes(h: &Option<Box<pulsus_model::FloatHistogram>>) -> u64 {
+    h.as_deref()
+        .map_or(0, |h| super::read_cache::histogram_bytes(h) as u64)
+}
+
+/// What one histogram row's vectors hold beyond the row itself.
+fn hist_row_heap(r: &HistSampleRow) -> u64 {
+    (r.pos_span_offsets.capacity() * size_of::<i32>()
+        + r.pos_span_lengths.capacity() * size_of::<u32>()
+        + r.pos_bucket_deltas.capacity() * size_of::<i64>()
+        + r.neg_span_offsets.capacity() * size_of::<i32>()
+        + r.neg_span_lengths.capacity() * size_of::<u32>()
+        + r.neg_bucket_deltas.capacity() * size_of::<i64>()
+        + r.custom_values.capacity() * size_of::<f64>()) as u64
+}
+
+fn hist_row(fingerprint: Fingerprint, unix_milli: i64, c: &HistogramColumns) -> HistSampleRow {
+    HistSampleRow {
+        fingerprint,
+        unix_milli,
+        schema: c.schema,
+        zero_threshold: c.zero_threshold,
+        zero_count: c.zero_count,
+        count: c.count,
+        sum: c.sum,
+        pos_span_offsets: c.pos_span_offsets.clone(),
+        pos_span_lengths: c.pos_span_lengths.clone(),
+        pos_bucket_deltas: c.pos_bucket_deltas.clone(),
+        neg_span_offsets: c.neg_span_offsets.clone(),
+        neg_span_lengths: c.neg_span_lengths.clone(),
+        neg_bucket_deltas: c.neg_bucket_deltas.clone(),
+        custom_values: c.custom_values.clone(),
+        counter_reset_hint: c.counter_reset_hint,
+    }
+}
+
+/// The merged series' bytes (§6.3).
+fn merged_bytes(series: &[FetchedSeries]) -> u64 {
+    series
+        .iter()
+        .map(|s| {
+            (s.samples.capacity() * size_of::<Sample>()) as u64
+                + s.samples.iter().map(|x| hist_opt_bytes(&x.h)).sum::<u64>()
+                + label_bytes(&s.labels)
+                + name_bytes(&s.metric_name)
+        })
+        .sum()
+}
+
+/// The evaluated result's bytes (§6.3).
+fn result_bytes(value: &QueryValue) -> u64 {
+    match value {
+        QueryValue::Vector(v) => {
+            (v.capacity() * size_of::<InstantSample>()) as u64
+                + v.iter()
+                    .map(|s| {
+                        label_bytes(&s.labels) + name_bytes(&s.metric_name) + hist_opt_bytes(&s.h)
+                    })
+                    .sum::<u64>()
+        }
+        QueryValue::Matrix(m) => {
+            (m.capacity() * size_of::<RangeSeries>()) as u64
+                + m.iter()
+                    .map(|s| {
+                        label_bytes(&s.labels)
+                            + name_bytes(&s.metric_name)
+                            + (s.points.capacity() * size_of::<Point>()) as u64
+                            + s.points.iter().map(|p| hist_opt_bytes(&p.h)).sum::<u64>()
+                    })
+                    .sum::<u64>()
+        }
+        QueryValue::Scalar(_) => 0,
+        QueryValue::String(s) => s.capacity() as u64,
+    }
+}
+
+impl MetricsEngine {
+    /// §6: an instant query answered from this server's memory, or
+    /// declined. `Ok(Some(..))` is the answer, and no statement was sent;
+    /// `Ok(None)` declines, counted with its outcome except for a plan with
+    /// no selector; `Err` only when the client is gone.
+    pub(super) async fn recent_instant(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        expr: &Expr,
+        p: &MetricQueryParams,
+    ) -> Result<Option<(QueryResult, Annotations)>, ReadError> {
+        let decline = |outcome: Outcome| {
+            route.count(outcome);
+            Ok(None)
+        };
+        // 0: the plan, with the engine's own parameters.
+        let plan = match pulsus_promql::plan(
+            expr,
+            p.plan_params(self.config.experimental_functions, self.lookback_ms),
+        ) {
+            Ok(plan) => plan,
+            Err(_) => return decline(Outcome::Error),
+        };
+        // 0b: nothing to read; today's path sends nothing either.
+        if plan.selectors.is_empty() {
+            return Ok(None);
+        }
+        // 1: part 1 serves no cluster.
+        if route.others_listed() {
+            return decline(Outcome::Peers);
+        }
+        // 2 (Q5)
+        if pulsus_promql::has_subquery_or_info(&plan.root) {
+            return decline(Outcome::Shape);
+        }
+        // 3 (Q2)
+        if let Some(levels) = self
+            .rollup_levels
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .filter(|l| !l.levels.is_empty())
+            && super::rollup::instant_resolution(&plan, &levels).is_some()
+        {
+            return decline(Outcome::Rollup);
+        }
+        // 4 (Q1): every selector names one metric and the label cache lists
+        // its series.
+        let mut selected = Vec::with_capacity(plan.selectors.len());
+        for sel in &plan.selectors {
+            let Some(name) = sel.metric_name.as_deref() else {
+                return decline(Outcome::Resolution);
+            };
+            let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
+            let pairs = match super::labels::concrete_name_matches(&sel.name_matchers, name) {
+                Ok(true) => match self.resolver.resolve_labelled(
+                    tenant,
+                    name,
+                    &sel.matchers,
+                    DataWindow {
+                        start_ms: lo,
+                        end_ms: hi,
+                    },
+                ) {
+                    LabelledResolution::Series(pairs) => pairs,
+                    LabelledResolution::SqlFallback { .. } => {
+                        return decline(Outcome::Resolution);
+                    }
+                },
+                // The selector reads no series.
+                Ok(false) => Vec::new(),
+                Err(_) => return decline(Outcome::Resolution),
+            };
+            let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
+            ids.sort_unstable();
+            selected.push(Selected {
+                id: sel.id,
+                name: name.to_string(),
+                ids,
+                labels: pairs.into_iter().collect(),
+                lo,
+                hi,
+            });
+        }
+        // 5 (Q6): a slot, without waiting.
+        let Ok(slot) = Arc::clone(route.slots()).try_acquire_owned() else {
+            return decline(Outcome::Busy);
+        };
+        // 6 (Q3) and 7: every selector's samples in one gather, the bound
+        // read under the same lock.
+        let limit = route.max_request_bytes();
+        let reads: Vec<Read<'_>> = selected
+            .iter()
+            .map(|s| Read {
+                ids: &s.ids,
+                lo: s.lo,
+                hi: s.hi,
+            })
+            .collect();
+        let mut rows: Vec<(Vec<SampleRow>, Vec<HistSampleRow>)> =
+            selected.iter().map(|_| (Vec::new(), Vec::new())).collect();
+        let mut gathered_bytes: u64 = 0;
+        let mut last: Option<(usize, Fingerprint)> = None;
+        let gathered = route
+            .store
+            .gather(tenant.as_str(), now_ms(), &reads, |i, fp, t, v| {
+                // After each id: past the limit, stop.
+                if last != Some((i, fp)) {
+                    if gathered_bytes > limit {
+                        return ControlFlow::Break(());
+                    }
+                    last = Some((i, fp));
+                }
+                let (floats, hists) = &mut rows[i];
+                match v {
+                    Value::Float(bits) => {
+                        let cap = floats.capacity();
+                        floats.push(SampleRow {
+                            fingerprint: fp,
+                            unix_milli: t,
+                            value: f64::from_bits(bits),
+                        });
+                        gathered_bytes +=
+                            ((floats.capacity() - cap) * size_of::<SampleRow>()) as u64;
+                    }
+                    Value::Hist(c) => {
+                        let cap = hists.capacity();
+                        let row = hist_row(fp, t, c);
+                        gathered_bytes += hist_row_heap(&row);
+                        hists.push(row);
+                        gathered_bytes +=
+                            ((hists.capacity() - cap) * size_of::<HistSampleRow>()) as u64;
+                    }
+                }
+                ControlFlow::Continue(())
+            });
+        drop(reads);
+        match gathered {
+            Gathered::Incomplete => return decline(Outcome::Incomplete),
+            Gathered::Stopped => return decline(Outcome::OverLimitGather),
+            Gathered::Done if gathered_bytes > limit => return decline(Outcome::OverLimitGather),
+            Gathered::Done => {}
+        }
+        // 8: merged per selector by the read path's own rule; the gather
+        // buffers are consumed.
+        let mut data = SeriesData::new();
+        let mut merged: u64 = 0;
+        for (sel, (floats, hists)) in selected.iter().zip(rows) {
+            let series = match super::exec::group_merged_rows(floats, hists, &sel.labels, &sel.name)
+            {
+                Ok(series) => series,
+                Err(_) => return decline(Outcome::Error),
+            };
+            merged += merged_bytes(&series);
+            data.insert(sel.id, series);
+        }
+        if merged > limit {
+            return decline(Outcome::OverLimitMerge);
+        }
+        // 9: evaluated as today's path evaluates, the slot held until the
+        // evaluation returns.
+        let hook = self.recent_eval_hook.clone();
+        let evaluated = super::exec::evaluate_offloaded(
+            &self.eval_gate,
+            plan,
+            data,
+            move |plan, data, token| {
+                let _slot = slot;
+                if let Some(h) = &hook {
+                    h(EvalPhase::Before);
+                }
+                let r = pulsus_promql::evaluate_cancellable(plan, data, token);
+                if let Some(h) = &hook {
+                    h(EvalPhase::After {
+                        cancelled: matches!(r, Err(PromqlError::Cancelled)),
+                    });
+                }
+                r
+            },
+        )
+        .await;
+        let (value, annotations) = match evaluated {
+            Ok(answer) => answer,
+            Err(ReadError::Promql(PromqlError::Cancelled)) => {
+                return Err(ReadError::Promql(PromqlError::Cancelled));
+            }
+            Err(_) => return decline(Outcome::Error),
+        };
+        // 10: the merged series and the result.
+        if merged + result_bytes(&value) > limit {
+            return decline(Outcome::OverLimitEval);
+        }
+        route.count(Outcome::Served);
+        Ok(Some((
+            super::exec::value_to_query_result(value),
+            annotations,
+        )))
     }
 }

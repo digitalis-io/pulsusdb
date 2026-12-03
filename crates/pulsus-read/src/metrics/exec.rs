@@ -509,8 +509,8 @@ pub struct MetricsEngine {
     /// without going through the `ChError` classification that turns an
     /// RE2-rejected user matcher into Prometheus's 400 rather than a 500.
     dispatch: super::dispatch::MetricsDispatch,
-    resolver: std::sync::Arc<super::labels::LabelCache>,
-    config: MetricsConfig,
+    pub(super) resolver: std::sync::Arc<super::labels::LabelCache>,
+    pub(super) config: MetricsConfig,
     /// Issue #101: the process-wide eval-concurrency permit bounding the
     /// one CPU-bound offload below (`evaluate_offloaded`). `new` seeds a
     /// throwaway default gate so the ~28 in-crate/live-test call sites need
@@ -518,7 +518,7 @@ pub struct MetricsEngine {
     /// with the `AppState`-owned shared gate (an engine-local gate would
     /// reset every request — the engine is rebuilt per query — and bound
     /// nothing).
-    eval_gate: std::sync::Arc<crate::eval_gate::EvalGate>,
+    pub(super) eval_gate: std::sync::Arc<crate::eval_gate::EvalGate>,
     /// Issue #135: an optional test-only rendezvous installed via
     /// [`MetricsEngine::with_fetch_probe`]. `None` in production and in
     /// every call site that doesn't opt in, so the only cost when unset is
@@ -529,7 +529,7 @@ pub struct MetricsEngine {
     statement_probe: Option<std::sync::Arc<StatementProbe>>,
     /// The staleness lookback, milliseconds (issue #499): the request's
     /// `lookback_delta`, or [`DEFAULT_LOOKBACK_MS`].
-    lookback_ms: i64,
+    pub(super) lookback_ms: i64,
     /// TEST SEAM (issue #501 part 2): the byte budget of one exemplar
     /// answer — [`super::exemplars::EXEMPLAR_ANSWER_BYTES`] in production,
     /// lowered by [`MetricsEngine::with_exemplar_answer_bytes`] so a suite
@@ -537,7 +537,7 @@ pub struct MetricsEngine {
     exemplar_answer_bytes: usize,
     /// Issue #18 part B: the process-wide rollup level list. `None` reads
     /// every selector raw.
-    rollup_levels: Option<std::sync::Arc<super::rollup::LevelSlot>>,
+    pub(super) rollup_levels: Option<std::sync::Arc<super::rollup::LevelSlot>>,
     /// TEST SEAM (issue #18 part 2c): the statement-size cap F13 refuses a
     /// pushed node at; [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
@@ -554,7 +554,7 @@ pub struct MetricsEngine {
     recent: Option<std::sync::Arc<super::promql_recent::RecentRoute>>,
     /// TEST SEAM (issue #917): called around the memory route's evaluation.
     /// `None` in production.
-    recent_eval_hook: Option<RecentEvalHook>,
+    pub(super) recent_eval_hook: Option<RecentEvalHook>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
@@ -874,6 +874,17 @@ impl MetricsEngine {
         mut explain: Option<&mut PlanExplain>,
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
+        // Issue #917: an instant query is answered from this server's memory
+        // when it can be, with no statement; a declined one takes the path
+        // below unchanged.
+        if p.step_ms == 0
+            && explain.is_none()
+            && facts.is_none()
+            && let Some(route) = &self.recent
+            && let Some(answer) = self.recent_instant(route, tenant, expr, p).await?
+        {
+            return Ok(answer);
+        }
         let budget = SampleBudget::new(self.config.max_samples);
         let levels = self
             .rollup_levels
@@ -4633,7 +4644,7 @@ fn hist_scope(
 
 /// A selector's fetch window `(lo, hi]` in a read on `params`; issue #810
 /// (D3): nothing after `read_until`, the last step, is read.
-fn read_window(
+pub(super) fn read_window(
     sel: &SelectorSpec,
     params: &pulsus_promql::PlanParams,
     read_until: Option<i64>,
@@ -5177,7 +5188,7 @@ fn concrete_name(sel: &SelectorSpec) -> Result<&str, ReadError> {
 /// return or the future being dropped mid-`.await`. Either way the
 /// blocking closure observes the flag at its next eval-loop checkpoint and
 /// bails with `PromqlError::Cancelled`.
-async fn evaluate_offloaded<F>(
+pub(super) async fn evaluate_offloaded<F>(
     gate: &crate::eval_gate::EvalGate,
     plan: pulsus_promql::QueryPlan,
     data: pulsus_promql::SeriesData,
@@ -6002,7 +6013,7 @@ fn group_multi_rows(
 /// selector's output is byte-identical to pre-A5a. Per series the two
 /// ascending-`unix_milli` streams 2-way merge via [`merge_series`]
 /// (histogram-wins tie-break).
-fn group_merged_rows(
+pub(super) fn group_merged_rows(
     float: Vec<SampleRow>,
     hist: Vec<HistSampleRow>,
     labels_by_fp: &HashMap<Fingerprint, LabelSet>,
@@ -6177,7 +6188,7 @@ fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
     }
 }
 
-fn value_to_query_result(value: QueryValue) -> QueryResult {
+pub(super) fn value_to_query_result(value: QueryValue) -> QueryResult {
     match value {
         QueryValue::Vector(v) => {
             if v.iter().any(|s| s.h.is_some()) {

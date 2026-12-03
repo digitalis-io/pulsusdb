@@ -375,7 +375,13 @@ fn f50(first: i64, last: i64) -> Vec<FloatSeries> {
     (0..50)
         .map(|i| {
             (
-                labels("m", &[("job", format!("j{}", i % 5).as_str()), ("i", i.to_string().as_str())]),
+                labels(
+                    "m",
+                    &[
+                        ("job", format!("j{}", i % 5).as_str()),
+                        ("i", i.to_string().as_str()),
+                    ],
+                ),
                 (0..=last)
                     .map(|k| (first + 5_000 * k, (i + 1) as f64 * k as f64 * 0.1))
                     .collect(),
@@ -567,7 +573,10 @@ fn value_of(body: &str, needle: &str) -> String {
 
 fn series_in(body: &str) -> usize {
     let v: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
-    v["data"]["result"].as_array().expect("a result array").len()
+    v["data"]["result"]
+        .as_array()
+        .expect("a result array")
+        .len()
 }
 
 const S1_QUERY: &str = "sum by (job) (rate(m[30s]))";
@@ -726,9 +735,12 @@ async fn s12_a_query_a_level_serves_declines() {
         let c = ChClient::new(live_db::conn_config("default"))
             .await
             .expect("connect");
+        // One counter bucket: with the default five, `rate(m[1m])` cannot
+        // read the 60 s level, and Z would answer from raw as A does.
         let ctx = pulsus_schema::RenderCtx {
             rollup_levels: vec![60],
             rollup_ranges: vec![60],
+            rollup_counter_buckets: 1,
             ..pulsus_schema::RenderCtx::for_tests(db.name(), 7)
         };
         pulsus_schema_testkit::run_init(&c, &ctx)
@@ -737,7 +749,9 @@ async fn s12_a_query_a_level_serves_declines() {
     }
     let r = rig(db, a_port, z_port, &[], &[], 140_000);
     stop_levels(&r.db, &["metric_samples_60s_mv"]).await;
-    let t = now_ms();
+    // A whole minute: a level is read only where the window ends on its
+    // bucket ends.
+    let t = now_ms().div_euclid(60_000) * 60_000;
     push(r.a.port, &remote_write(&f50(t - 110_000, 22)));
     settle(&r.a, &r.z, 50);
     write_level(&r.db, t - 120_000, t - 60_000).await;
@@ -793,7 +807,10 @@ async fn s13f_a_result_past_the_limit_declines() {
         WAIT_MS,
     );
     let t = load_f50(&r, &[]);
-    let q = format!("label_replace(m, \"pad\", \"{}\", \"\", \"\")", "x".repeat(4_000));
+    let q = format!(
+        "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
+        "x".repeat(4_000)
+    );
     declined(&r, &q, t, "over_limit_eval", Some(1)).await;
 }
 

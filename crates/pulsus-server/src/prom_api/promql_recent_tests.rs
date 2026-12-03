@@ -12,14 +12,14 @@
 //!     -p pulsus-server --bin pulsusdb promql_recent_tests
 //! ```
 
-#[path = "../../../pulsus-read/tests/pushed_rate_corpus/mod.rs"]
-mod pushed_rate_corpus;
-#[path = "../../../pulsus-read/tests/multi_name_corpus/mod.rs"]
-mod multi_name_corpus;
 #[path = "../../../pulsus-read/tests/answers_corpus/mod.rs"]
 mod answers_corpus;
 #[path = "../../../pulsus-read/tests/grouped_corpus/mod.rs"]
 mod grouped_corpus;
+#[path = "../../../pulsus-read/tests/multi_name_corpus/mod.rs"]
+mod multi_name_corpus;
+#[path = "../../../pulsus-read/tests/pushed_rate_corpus/mod.rs"]
+mod pushed_rate_corpus;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,9 @@ use pulsus_write::protocols::remote_write::{
 use pulsus_write::{MetricSink, MetricWriter, MetricWriterTables};
 
 use super::encode::{ResponseShape, query_response_annotated};
-use pushed_rate_corpus::{anchor, cache_config, engine_config, fresh_database, now_ms, test_config};
+use pushed_rate_corpus::{
+    anchor, cache_config, engine_config, fresh_database, now_ms, test_config,
+};
 
 fn should_run() -> bool {
     pulsus_testkit::live_clickhouse_enabled()
@@ -215,7 +217,10 @@ fn f50(t: i64) -> Vec<Push> {
     (0..50)
         .map(|i| Push {
             metric: "m".to_string(),
-            labels: lbl(&[("job", format!("j{}", i % 5).as_str()), ("i", i.to_string().as_str())]),
+            labels: lbl(&[
+                ("job", format!("j{}", i % 5).as_str()),
+                ("i", i.to_string().as_str()),
+            ]),
             floats: (0..=8)
                 .map(|k| {
                     (
@@ -377,6 +382,9 @@ struct H2 {
     route: Arc<RecentRoute>,
     tenant: Tenant,
     seq: AtomicU64,
+    /// This run's start, in every comment, so no earlier run's statements
+    /// in the query log are counted.
+    run: i64,
     /// Every request sent, for the statement counts read at the end.
     sent: Mutex<Vec<Sent>>,
 }
@@ -426,6 +434,7 @@ async fn h2(name: &str, slots: usize) -> H2 {
         route,
         tenant: Tenant::from_header(None, false).expect("the empty tenant"),
         seq: AtomicU64::new(0),
+        run: now_ms(),
         sent: Mutex::new(Vec::new()),
     }
 }
@@ -512,8 +521,9 @@ impl H2 {
 
     fn comment(&self, side: &str) -> String {
         format!(
-            "{}-{}-{side}",
+            "{}-{}-{}-{side}",
             self.db,
+            self.run,
             self.seq.fetch_add(1, Ordering::Relaxed)
         )
     }
@@ -526,9 +536,7 @@ impl H2 {
         hook: Option<RecentEvalHook>,
     ) -> MetricsEngine {
         let mut e = MetricsEngine::new(
-            ChClient::new(test_config(&self.db))
-                .await
-                .expect("connect"),
+            ChClient::new(test_config(&self.db)).await.expect("connect"),
             Arc::clone(self.cache.as_ref().expect("settled")),
             engine_config(&self.db, true),
         )
@@ -663,11 +671,7 @@ impl H2 {
     ) {
         let expect = n.map_or(Expect::DeclinedAsO, Expect::Declined);
         let (_, moved) = self.pair(query, t, lookback_ms, None, expect).await;
-        assert_eq!(
-            moved,
-            [(outcome.label(), 1)],
-            "{query}: the outcomes moved"
-        );
+        assert_eq!(moved, [(outcome.label(), 1)], "{query}: the outcomes moved");
     }
 
     /// The statements each comment sent, read once the query log stops
@@ -924,7 +928,10 @@ async fn s0e_the_thirty_shapes_are_served_from_memory() {
 /// The series a vector or matrix body holds.
 fn series_in(body: &Body) -> usize {
     let v: serde_json::Value = serde_json::from_slice(&body.bytes).expect("a JSON body");
-    v["data"]["result"].as_array().expect("a result array").len()
+    v["data"]["result"]
+        .as_array()
+        .expect("a result array")
+        .len()
 }
 
 /// **S0f**: a cutting `limit` cuts the memory route's answer where it cuts

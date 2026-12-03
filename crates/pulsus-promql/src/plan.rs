@@ -1573,8 +1573,20 @@ pub fn reads_eval_time(root: &PlanExpr) -> bool {
 /// store: a subquery reads its own grid, and `info()` reads a family the
 /// store does not resolve.
 pub fn has_subquery_or_info(root: &PlanExpr) -> bool {
-    let _ = root;
-    false
+    let here = match root {
+        PlanExpr::Info { .. } => true,
+        PlanExpr::RangeVector { source: s }
+        | PlanExpr::RangeFn { source: s, .. }
+        | PlanExpr::OverTime { source: s, .. }
+        | PlanExpr::AbsentOverTime { source: s }
+        | PlanExpr::OverTimeParam { source: s, .. } => matches!(s, RangeSource::Subquery(_)),
+        _ => false,
+    };
+    let mut found = here;
+    for_each_child(root, &mut |child| {
+        found = found || has_subquery_or_info(child)
+    });
+    found
 }
 
 /// Issue #32 code-review round-1 fix: a `match[]` discovery selector
@@ -5673,7 +5685,11 @@ mod tests {
     #[test]
     fn has_subquery_or_info_finds_either_anywhere() {
         let found = |q: &str| {
-            has_subquery_or_info(&plan(&parse(q).unwrap(), params_experimental()).unwrap().root)
+            has_subquery_or_info(
+                &plan(&parse(q).unwrap(), params_experimental())
+                    .unwrap()
+                    .root,
+            )
         };
         assert!(!found("rate(m[5m])"));
         assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
