@@ -6,7 +6,9 @@
 //! nests statement 1. These tests read each request's statements back out of
 //! `system.query_log` and check that the lookup is read once (L1), that a
 //! lookup matching nothing answers empty (L3), and that every query shape
-//! answers its closed form on the cache route and the SQL route (L2).
+//! answers its closed form on the cache route and the SQL route (L2), and
+//! that a small metric's statement reads its own label rows, not the granule
+//! around them (L4, part 2).
 //!
 //! The fixture goes in through `metric_landing`, so the views write every
 //! table as in production, under the writers' own series IDs. Every expected
@@ -638,5 +640,118 @@ async fn every_shape_answers_its_closed_form_on_both_routes() {
             }
         }
     }
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+}
+
+/// **L4 (part 2).** A small metric's statement reads its own label rows, not
+/// the granule around them. One landing block, so each table holds one part:
+/// `f913n_total`'s 4 series sit between two 20,000-series neighbours
+/// registered three days back, so its label rows start at offset 20,000 of a
+/// part of about 40,000 rows. A lookup that reads 8,192-row granules reads
+/// rows 16,384–24,575 for them.
+#[tokio::test]
+async fn a_small_metric_reads_its_own_label_rows() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l4");
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+    run_init(&bootstrap, &RenderCtx::for_tests(db, 7))
+        .await
+        .expect("run_init");
+    let client = ChClient::new(test_config(db)).await.expect("connect");
+    let now = server_now_ms(&client).await;
+    let t = now.div_euclid(MINUTE) * MINUTE - 2 * MINUTE;
+    // Samples at `T − 1 h + 15 s · (n + 1)`, `n` from 0, up to `T`.
+    let times: Vec<i64> = (0..HOUR / SCRAPE)
+        .map(|n| t - HOUR + SCRAPE * (n + 1))
+        .collect();
+    let mut buckets: Vec<i64> = times
+        .iter()
+        .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
+        .collect();
+    buckets.dedup();
+    let old_bucket = (t - 3 * DAY).div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+
+    let org: Arc<str> = Arc::from("");
+    let series = |name: &'static str, s: u64| {
+        let (labels, _) = LabelSet::from_normalized(
+            pairs(&[("k", format!("v{}", s % 2)), ("i", s.to_string())]).into_iter(),
+        );
+        SeriesRef {
+            metric_name: Arc::from(name),
+            fingerprint: pulsus_model::series_fingerprint(name, &labels),
+            labels,
+        }
+    };
+    let mut rows: Vec<MetricLandingRow> = Vec::new();
+    for name in ["f913m_total", "f913o_total"] {
+        for s in 0..20_000u64 {
+            rows.push(MetricLandingRow::series(
+                &org,
+                now,
+                &series(name, s),
+                old_bucket,
+                0,
+            ));
+        }
+    }
+    for s in 0..4u64 {
+        let one = series("f913n_total", s);
+        for &b in &buckets {
+            rows.push(MetricLandingRow::series(&org, now, &one, b, 0));
+        }
+        for (n, &at) in times.iter().enumerate() {
+            rows.push(MetricLandingRow::float_sample(
+                &org,
+                now,
+                &MetricPoint {
+                    metric_name: one.metric_name.clone(),
+                    fingerprint: one.fingerprint,
+                    unix_milli: at,
+                    value: (s + 1) as f64 * n as f64,
+                },
+            ));
+        }
+    }
+    client
+        .insert_block_with(
+            "metric_landing",
+            &rows,
+            &QuerySettings::landing_insert(&format!("{db}_0"), 1_048_576),
+        )
+        .await
+        .expect("the landing insert commits");
+
+    let p = MetricQueryParams {
+        start_ms: t - 30 * MINUTE,
+        end_ms: t,
+        step_ms: MINUTE,
+    };
+    let c = comment(db, "l4");
+    let cold = engine(db, false, Some(&c)).await;
+    assert_answer(
+        "l4",
+        &ask(&cold, r#"sum(rate(f913n_total{k=~".+"}[5m]))"#, &p).await,
+        &p,
+        &[(&[][..], 10.0 / 15.0)],
+    );
+    let lookups: Vec<Logged> = logged(&bootstrap, &c)
+        .await
+        .into_iter()
+        .filter(|s| s.query.contains("JSONExtractString(labels, 'k')"))
+        .collect();
+    assert!(!lookups.is_empty(), "no statement matched labels");
+    for s in &lookups {
+        assert!(
+            s.read_rows < 4096,
+            "{} rows read for a 4-series metric: the lookup read the granule around \
+             its label rows\n{}",
+            s.read_rows,
+            s.query
+        );
+    }
+
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }

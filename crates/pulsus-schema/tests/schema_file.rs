@@ -1939,6 +1939,25 @@ fn metric_labels_holds_one_label_row_per_series() {
     }
 }
 
+/// **Issue #913 part 2: `metric_labels` reads in 256-row granules.** A
+/// lookup reads its metric's key range in every part that holds the metric,
+/// and each granule it touches is read whole; `metric_series` keeps 8,192.
+#[test]
+fn the_lookup_table_reads_in_256_row_granules() {
+    for ctx in [single(), clustered()] {
+        let labels = create_of(&ctx, "metric_labels");
+        assert!(
+            line_of(&labels, "SETTINGS").contains("index_granularity = 256,"),
+            "{labels}"
+        );
+        let series = create_of(&ctx, "metric_series");
+        assert!(
+            line_of(&series, "SETTINGS").contains("index_granularity = 8192,"),
+            "{series}"
+        );
+    }
+}
+
 /// **F7 (issue #623): the sample tables are keyed by the series ID.** No
 /// `metric_name` column, `ORDER BY (fingerprint, unix_milli)`, and their
 /// views project no name.
@@ -3870,22 +3889,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // which puts the replaced-parts settings first in every table's
     // `SETTINGS`, with issue #828, which adds `mapping_flags` and `period`,
     // with issue #830, which adds `profile_settings`, and with issue #831,
-    // which adds `profile_adhoc`, its view and its wrapper, and with the
-    // later-level plan's `ifNull(any(w0), 0)`.
+    // which adds `profile_adhoc`, its view and its wrapper, with the
+    // later-level plan's `ifNull(any(w0), 0)`, and with issue #913 part 2,
+    // which gives `metric_labels` 256-row granules.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "3d53ab5b4d37ad51276284b00074aa2daf12c3e8ae49ca7494df41ecacfd8eb4",
+            "bb4c866083a3ed5af2a8e81e2632a8a49395574a26a597bcafd689ef279cc2e7",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "a04548ef48709949a80fc3cd9048290eeab78583883c87d450ddfd7a9d443094",
+            "e9013fbf7bb5cf800d531cec0590d0fae440e80525e7009a8a19cc9c576f2f5f",
         ),
         (
             "clustered with a storage policy",
@@ -3895,7 +3915,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "4cf1fea0eee48ecc5452bae5edd40567059a8cc1905025931cb15b3e212bc2e4",
+            "83c32eae9903a8837ef96814e33c14fdce6748af9263c2cf07de6940e1f3aaba",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {
