@@ -20,6 +20,7 @@ mod logs_api;
 mod middleware;
 mod modes;
 mod ops;
+mod peer_api;
 mod profiles_api;
 mod prom_api;
 mod refused_push;

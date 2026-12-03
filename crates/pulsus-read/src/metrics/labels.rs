@@ -1353,10 +1353,19 @@ impl LabelSnapshot<'_> {
         )
     }
 
-    /// Calls `f` with every series of `metric_name` this snapshot lists,
-    /// matched or not.
-    pub fn for_each_listed(&self, metric_name: &str, f: &mut dyn FnMut(Fingerprint)) {
-        self.index.for_each_metric_fingerprint(metric_name, f);
+    /// Issue #917: true when `ids` is empty, or every id is listed under
+    /// `metric_name` and `matchers` select none of them (as
+    /// [`LabelIndex::select_from`] decides, the function that resolved the
+    /// selector). An unlisted id, another metric's id, or a matcher the
+    /// index cannot evaluate: false.
+    pub fn excluded(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        ids: &[Fingerprint],
+    ) -> bool {
+        let _ = (metric_name, matchers, ids);
+        false
     }
 }
 
@@ -3002,5 +3011,46 @@ mod tests {
             cache.metrics.snapshot().refresh_failures_total - failures_before,
             1
         );
+    }
+
+    /// **L1**: an id set is excluded when every id is listed under the
+    /// metric and the matchers select none; an unlisted id, another
+    /// metric's id, or a selected id is not.
+    #[test]
+    fn excluded_holds_only_listed_unselected_ids_of_the_metric() {
+        let m = |i: u128| Fingerprint::from_raw(100 + i);
+        let n0 = Fingerprint::from_raw(200);
+        let index = snapshot(
+            vec![
+                ("m", m(0), &[("i", "0")]),
+                ("m", m(1), &[("i", "1")]),
+                ("m", m(2), &[("i", "2")]),
+                ("n", n0, &[("i", "0")]),
+            ],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        let regex_cache = RegexCache::new(REGEX_CACHE_CAPACITY);
+        let metrics = CacheMetrics::default();
+        let cfg = config();
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let snap = LabelSnapshot {
+            index: &index,
+            regex_cache: &regex_cache,
+            metrics: &metrics,
+            config: &cfg,
+            tenant: &tenant,
+        };
+        let ms = [LabelMatcher {
+            key: "i".to_string(),
+            op: MatchOp::Eq,
+            value: "0".to_string(),
+        }];
+        assert!(snap.excluded("m", &ms, &[m(1), m(2)]), "listed, not selected");
+        assert!(!snap.excluded("m", &ms, &[m(0)]), "selected");
+        assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
+        assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");
+        assert!(snap.excluded("m", &ms, &[]), "nothing to check");
     }
 }

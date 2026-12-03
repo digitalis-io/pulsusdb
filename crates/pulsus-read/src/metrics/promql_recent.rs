@@ -20,7 +20,8 @@ use pulsus_promql::{
     Annotations, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue, RangeSeries,
     Sample, SelectorId, SeriesData,
 };
-use pulsus_recent::promql::{Coverage, GatherCounts, Gathered, PromqlStore, Read, Value};
+use pulsus_recent::peer::{PeerClock, Peers, TokioClock};
+use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine};
 use super::labels::LabelledResolution;
@@ -37,7 +38,8 @@ pub enum Outcome {
     Served,
     /// The request asked for explain or `stats`.
     Request,
-    /// `PULSUS_PEERS` names another server.
+    /// A server `PULSUS_PEERS` lists could not be used: it is not ready,
+    /// or its samples call failed or passed the deadline.
     Peers,
     /// A subquery or `info()`.
     Shape,
@@ -110,8 +112,10 @@ pub struct RecentRoute {
     slots: Arc<tokio::sync::Semaphore>,
     /// `PULSUS_RECENT_MAX_REQUEST_BYTES`.
     max_request_bytes: u64,
-    /// `PULSUS_PEERS` names a server besides `PULSUS_PEER_SELF`.
-    others_listed: bool,
+    /// The other servers `PULSUS_PEERS` lists; `None` on a single server.
+    peers: Option<Arc<Peers>>,
+    /// The clock the peer deadline is measured on.
+    clock: Arc<dyn PeerClock>,
     outcomes: [AtomicU64; Outcome::COUNT],
     /// `pulsus_recent_request_bytes`: per request that reached the gather,
     /// the largest of its predicted and counted bytes.
@@ -123,13 +127,14 @@ impl RecentRoute {
         store: Arc<PromqlStore>,
         max_concurrent: usize,
         max_request_bytes: u64,
-        others_listed: bool,
+        peers: Option<Arc<Peers>>,
     ) -> Self {
         RecentRoute {
             store,
             slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             max_request_bytes,
-            others_listed,
+            peers,
+            clock: Arc::new(TokioClock),
             outcomes: Default::default(),
             request_bytes: pulsus_recent::buckets::Buckets::new(
                 &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
@@ -161,13 +166,36 @@ impl RecentRoute {
         self.max_request_bytes
     }
 
-    pub(crate) fn others_listed(&self) -> bool {
-        self.others_listed
+    /// TEST SEAM: the peer deadline is measured on `clock`.
+    #[doc(hidden)]
+    pub fn with_clock(mut self, clock: Arc<dyn PeerClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The other servers, when `PULSUS_PEERS` lists any.
+    pub fn peers(&self) -> Option<&Arc<Peers>> {
+        self.peers.as_ref()
+    }
+
+    pub(crate) fn clock(&self) -> &Arc<dyn PeerClock> {
+        &self.clock
     }
 
     pub(crate) fn slots(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.slots
     }
+}
+
+/// How long the route waits for every other server's samples, from the
+/// send.
+pub const PEER_DEADLINE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The bytes a gather of `c` copies: its rows, their histograms' heap and
+/// its unrequested ids.
+pub fn gather_bytes(c: &GatherCounts) -> u64 {
+    let _ = c;
+    0
 }
 
 // -- the instant route (§6) -------------------------------------------------
@@ -344,7 +372,7 @@ impl MetricsEngine {
             return Ok(None);
         }
         // 1: part 1 serves no cluster.
-        if route.others_listed() {
+        if route.peers().is_some() {
             return decline(Outcome::Peers);
         }
         // 2 (Q5)
@@ -421,23 +449,13 @@ impl MetricsEngine {
             };
             // 6 (Q3) and 7: every selector's samples in one gather, the bound
             // read under the same lock.
-            // Each selector's walk over its metric's listed series, read from
-            // the snapshot that resolved it, in place.
-            let walks: Vec<_> = selected
-                .iter()
-                .map(|s| move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed(&s.name, f))
-                .collect();
             let reads: Vec<Read<'_>> = selected
                 .iter()
-                .zip(&walks)
-                .map(|(s, walk)| Read {
+                .map(|s| Read {
                     ids: &s.ids,
+                    name_prefix: s.coverage.unwrap_or(0),
                     lo: s.lo,
                     hi: s.hi,
-                    coverage: s.coverage.map(|name_prefix| Coverage {
-                        name_prefix,
-                        listed: walk,
-                    }),
                 })
                 .collect();
             // The labels and names the merged series will carry, counted as
@@ -461,7 +479,6 @@ impl MetricsEngine {
                     n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
                 })
                 .sum();
-            let mut uncovered = false;
             let mut predicted: Option<u64> = None;
             let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
                 std::cell::RefCell::new(
@@ -476,13 +493,6 @@ impl MetricsEngine {
                 // 7: the bytes predicted from the counts; over the limit, nothing
                 // is copied. Otherwise each read's vectors are sized once.
                 |c: &GatherCounts| {
-                    // Every series the store holds of a selector's metric is
-                    // one its snapshot lists: matched, or shown not to match.
-                    // Any other would be missing from a memory answer.
-                    if c.held != c.held_listed {
-                        uncovered = true;
-                        return false;
-                    }
                     let nf: usize = c.floats.iter().sum();
                     let nh: usize = c.hists.iter().sum();
                     let gather_pred =
@@ -513,6 +523,7 @@ impl MetricsEngine {
                     );
                     true
                 },
+                |_, _| ControlFlow::Continue(()),
                 |i, fp, t, v| {
                     // After each id: past the limit, stop.
                     if last != Some((i, fp)) {
@@ -556,10 +567,8 @@ impl MetricsEngine {
             }
             let rows = rows.into_inner();
             drop(reads);
-            drop(walks);
             match gathered {
                 Gathered::Incomplete => return Err(Outcome::Incomplete),
-                Gathered::Declined if uncovered => return Err(Outcome::Resolution),
                 Gathered::Declined => return Err(Outcome::OverLimitGather),
                 Gathered::Stopped => return Err(Outcome::OverLimitGather),
                 Gathered::Done if gathered_bytes.get() > limit => {

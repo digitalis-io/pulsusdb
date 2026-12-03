@@ -230,6 +230,21 @@ const ROWS: &[Row] = &[
         check: |c| c.peer_self.as_deref() == Some("b"),
     },
     Row {
+        var: "PULSUS_PEER_SECRET",
+        value: "row-peer-secret-0123",
+        check: |c| c.peer_secret.as_ref().map(|s| s.expose()) == Some("row-peer-secret-0123"),
+    },
+    Row {
+        var: "PULSUS_PEER_LISTEN",
+        value: "row-host:9300",
+        check: |c| c.peer_listen.as_deref() == Some("row-host:9300"),
+    },
+    Row {
+        var: "PULSUS_PEER_TLS_CA_FILE",
+        value: "row-ca.pem",
+        check: |c| c.peer_tls_ca_file.as_deref() == Some("row-ca.pem"),
+    },
+    Row {
         var: "PULSUS_BATCH_BYTES",
         value: "4MiB",
         check: |c| c.writer.batch_bytes == ByteSize(4 * 1024 * 1024),
@@ -598,6 +613,11 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.recent_max_concurrent == 9,
     },
     Row {
+        var: "PULSUS_PEER_MAX_CONCURRENT",
+        value: "7",
+        check: |c| c.reader.peer_max_concurrent == 7,
+    },
+    Row {
         var: "PULSUS_RULER_ENABLED",
         value: "true",
         check: |c| c.ruler.enabled,
@@ -790,7 +810,10 @@ const NO_LITERAL_DEFAULT: &[(&str, &str)] = &[
     ("PULSUS_AVAILABILITY_ZONE", "unset"),
     ("PULSUS_CLUSTER", "unset"),
     ("PULSUS_PEERS", "unset"),
+    ("PULSUS_PEER_LISTEN", "this server's `PULSUS_PEERS` entry"),
+    ("PULSUS_PEER_SECRET", "unset"),
     ("PULSUS_PEER_SELF", "unset"),
+    ("PULSUS_PEER_TLS_CA_FILE", "unset"),
     ("PULSUS_STORAGE_POLICY", "unset"),
     ("PULSUS_TLS_CERT", "unset"),
     ("PULSUS_TLS_KEY", "unset"),

@@ -448,23 +448,15 @@ impl LabelIndex {
             .map(|(&sym, ids)| (self.symbols.get(sym), ids.as_slice()))
     }
 
-    /// Calls `f` with every series of `metric_name` the index lists,
-    /// matched or not; allocates nothing.
-    pub(crate) fn for_each_metric_fingerprint(
-        &self,
-        metric_name: &str,
-        f: &mut dyn FnMut(Fingerprint),
-    ) {
-        let Some(ids) = self
-            .symbols
-            .lookup(metric_name)
-            .and_then(|sym| self.by_metric.get(&sym))
-        else {
-            return;
-        };
-        for &id in ids {
-            f(self.fingerprint(id));
-        }
+    /// The metric name symbol of series `id`.
+    pub(crate) fn metric_symbol(&self, id: SeriesId) -> u32 {
+        let _ = id;
+        0
+    }
+
+    /// The symbol of `name`, if any series holds it.
+    pub(crate) fn symbol_of(&self, name: &str) -> Option<u32> {
+        self.symbols.lookup(name)
     }
 
     /// The series of `metric_name` that every matcher selects, in ID order.

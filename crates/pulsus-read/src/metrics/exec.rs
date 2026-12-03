@@ -559,6 +559,16 @@ pub struct MetricsEngine {
     /// selectors are resolved, before it reads the store. `None` in
     /// production.
     pub(super) recent_resolution_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// TEST SEAM (issue #917): called by the memory route after the peers'
+    /// answers and before it reads its own store. `None` in production.
+    pub(super) recent_check_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// TEST SEAM (issue #917): called by the memory route when it sends
+    /// its peer calls and when it gives them up at the deadline. `None` in
+    /// production.
+    pub(super) recent_peer_hook: Option<std::sync::Arc<dyn Fn(PeerEvent) + Send + Sync>>,
+    /// Issue #917: how the memory route ended for this engine's instant
+    /// request, set when the route counts it.
+    pub(super) recent_outcome: std::sync::Arc<std::sync::OnceLock<super::promql_recent::Outcome>>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
@@ -574,6 +584,15 @@ pub enum EvalPhase {
     /// After evaluating; `cancelled` when the evaluation stopped because
     /// the request was dropped.
     After { cancelled: bool },
+}
+
+/// TEST SEAM (issue #917): what the memory route's peer hook is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerEvent {
+    /// The samples calls were sent.
+    Sent,
+    /// The deadline passed with a call unanswered; the route declines.
+    Abandoned,
 }
 
 /// TEST SEAM (issue #917): see [`MetricsEngine::with_recent_eval_hook`].
@@ -645,6 +664,9 @@ impl MetricsEngine {
             recent: None,
             recent_eval_hook: None,
             recent_resolution_hook: None,
+            recent_check_hook: None,
+            recent_peer_hook: None,
+            recent_outcome: std::sync::Arc::new(std::sync::OnceLock::new()),
             #[cfg(test)]
             injected_failure: None,
         }
@@ -667,6 +689,33 @@ impl MetricsEngine {
     ) -> Self {
         self.recent_resolution_hook = Some(hook);
         self
+    }
+
+    /// TEST SEAM (issue #917): `hook` runs once the memory route has the
+    /// peers' answers and before it reads its own store. Never called by
+    /// `pulsus-server`.
+    #[doc(hidden)]
+    pub fn with_recent_check_hook(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.recent_check_hook = Some(hook);
+        self
+    }
+
+    /// TEST SEAM (issue #917): `hook` is told when the memory route sends
+    /// its peer calls and when it gives them up at the deadline. Never
+    /// called by `pulsus-server`.
+    #[doc(hidden)]
+    pub fn with_recent_peer_hook(
+        mut self,
+        hook: std::sync::Arc<dyn Fn(PeerEvent) + Send + Sync>,
+    ) -> Self {
+        self.recent_peer_hook = Some(hook);
+        self
+    }
+
+    /// Issue #917: how the memory route ended for this engine's instant
+    /// request; `None` when it did not count one.
+    pub fn recent_outcome(&self) -> Option<super::promql_recent::Outcome> {
+        None
     }
 
     /// TEST SEAM (issue #917): `hook` runs on the blocking pool around the

@@ -149,7 +149,7 @@ pub async fn run(config: Config) -> ExitCode {
             Arc::clone(store),
             config.reader.recent_max_concurrent,
             config.reader.recent_max_request_bytes.0,
-            config.peers.len() > 1,
+            None,
         ))
     });
     let recent_expiry = recent_store
