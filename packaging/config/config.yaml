@@ -43,6 +43,8 @@
 #availability_zone: null          # this node's AZ; pool prefers clickhouse.servers whose zone matches
 #az_detect: off                   # off | aws | gcp | azure | auto (detect zone from cloud metadata)
 #read_spread: all                 # all | zone (zone: read requests go to this node's zone first, as writes do)
+#peers: []                        # PULSUS_PEERS: name=host:port entries, the same list on every server
+#peer_self: null                  # PULSUS_PEER_SELF: this server's name in peers
 #exp_histogram_mode: classic      # classic | native | dual (OTLP exp-histogram storage; M7-A4)
 #otlp_translation_strategy: UnderscoreEscapingWithSuffixes   # UnderscoreEscapingWithSuffixes | UnderscoreEscapingWithoutSuffixes
                                   # | NoUTF8EscapingWithSuffixes | NoTranslation
@@ -127,6 +129,9 @@ clickhouse:
   #tail_catchup_slice: 60s
   #read_cache_bytes: 256MiB
   #read_cache_tenant_share: 50
+  #recent_metrics_bytes: 256MiB
+  #recent_max_request_bytes: 16MiB
+  #recent_max_concurrent: 4
   #profiles_max_query_length: 24h
   #profiles_max_query_lookback: 7d
   #profiles_scan_budget_rows: 50000000
