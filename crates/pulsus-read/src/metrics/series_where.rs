@@ -46,7 +46,7 @@
 //!
 //! # Boundary inventory
 //!
-//! Twenty-one declarations carry a visibility modifier, pinned by the in-file
+//! Twenty-two declarations carry a visibility modifier, pinned by the in-file
 //! census test `the_boundary_inventory_is_pinned` because a
 //! hand-maintained inventory here was wrong once (review round 3 found
 //! it listing three of the six). That pin reads `pub`-prefixed lines and
@@ -62,6 +62,8 @@
 //!   #623).
 //! * [`SeriesWhere::ids_from_where`] — statement 1's `FROM … WHERE …`,
 //!   whole.
+//! * [`SeriesWhere::ids`] — statement 1 whole, its lookup a scalar set
+//!   computed once per statement (issue #913).
 //! * [`SeriesWhere::with_labels`] — statement 2, whole. The probe is in
 //!   the activity read of both, so it cannot be dropped from a regex.
 //! * [`SeriesWhere::label_keys`] — `/labels` over the label index, whole
@@ -334,6 +336,13 @@ impl SeriesWhere {
     /// projection.
     pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {
         self.activity_read(t, "")
+    }
+
+    /// Issue #913: statement 1 whole, its lookup computed once per
+    /// statement.
+    pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {
+        let _ = t;
+        String::new()
     }
 
     /// Statement 2 whole: each series the lookup predicates select whose
@@ -921,6 +930,7 @@ mod tests {
                 "pub(super) struct SeriesWhere {",
                 "pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {",
                 "pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
+                "pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
                 "pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
@@ -969,6 +979,7 @@ mod tests {
                 "SeriesWhere",
                 "SeriesWhere::activity",
                 "SeriesWhere::ids_from_where",
+                "SeriesWhere::ids",
                 "SeriesWhere::with_labels",
                 "SeriesWhere::label_keys",
                 "SeriesWhere::label_values",
@@ -1206,7 +1217,8 @@ mod tests {
 
     /// U2: statement 1 on the index route, positive matchers only (S1),
     /// and with a negative one (S2) — the design's §4 texts after the
-    /// projection line.
+    /// projection line; and both through [`SeriesWhere::ids`], whose set
+    /// is one scalar (issue #913).
     #[test]
     fn u2_statement_one_reads_ids_from_the_index() {
         let s1 = read(
@@ -1257,6 +1269,48 @@ mod tests {
                  \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'zone' AND value = 'z07'\n\
                  \x20   )\n\
                  \x20   WHERE fingerprint NOT IN (SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'env' AND value = 'dev')\n\
+                 \x20 )"
+            )
+        );
+        // Issue #913: the same two reads as statement 1 whole, the set
+        // lines inside one scalar.
+        assert_eq!(
+            s1.ids(indexed()),
+            format!(
+                "SELECT fingerprint\n\
+                 FROM metric_series\n\
+                 WHERE org_id = ''\n\
+                 \x20 {OCT6}\n\
+                 \x20 AND 0 * match('', '(?-s)^(?:5..)$') = 0\n\
+                 \x20 AND {MASK}\n\
+                 \x20 AND fingerprint IN (\n\
+                 \x20   SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n\
+                 \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value = 'api'\n\
+                 \x20     INTERSECT\n\
+                 \x20     SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'status' AND value IN (SELECT value FROM metric_label_values WHERE org_id = '' AND key = 'status' AND match(value, '(?-s)^(?:5..)$'))\n\
+                 \x20   ))) AS fingerprint\n\
+                 \x20 )"
+            )
+        );
+        assert_eq!(
+            s2.ids(indexed()),
+            format!(
+                "SELECT fingerprint\n\
+                 FROM metric_series\n\
+                 WHERE org_id = ''\n\
+                 \x20 {OCT6}\n\
+                 \x20 AND 0 * match('', '(?-s)^(?:api.*)$') = 0\n\
+                 \x20 AND {MASK}\n\
+                 \x20 AND fingerprint IN (\n\
+                 \x20   SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n\
+                 \x20     SELECT fingerprint\n\
+                 \x20     FROM (\n\
+                 \x20       SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value IN (SELECT value FROM metric_label_values WHERE org_id = '' AND key = 'job' AND match(value, '(?-s)^(?:api.*)$'))\n\
+                 \x20       INTERSECT\n\
+                 \x20       SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'zone' AND value = 'z07'\n\
+                 \x20     )\n\
+                 \x20     WHERE fingerprint NOT IN (SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'env' AND value = 'dev')\n\
+                 \x20   ))) AS fingerprint\n\
                  \x20 )"
             )
         );

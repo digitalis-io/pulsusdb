@@ -6440,6 +6440,12 @@ mod tests {
             "byte budgets remain out of scope for the metrics path (issue #398 narrows that \
              decision, it does not reverse it)"
         );
+        // Issue #913 (D8): a lookup that matches nothing stays one empty
+        // row, whatever a profile says.
+        assert_eq!(
+            s.get("empty_result_for_aggregation_by_empty_set"),
+            Some("0")
+        );
         // The `SqlFallback` variant layers on top and must keep both.
         for distributed in [false, true] {
             let f = series_read_settings(TEST_READ_MEM, distributed, false, 5);
@@ -6449,6 +6455,11 @@ mod tests {
                 "series_read_settings(distributed={distributed}) must carry the ceiling"
             );
             assert_eq!(f.get("max_bytes_before_external_group_by"), Some("0"));
+            assert_eq!(
+                f.get("empty_result_for_aggregation_by_empty_set"),
+                Some("0"),
+                "series_read_settings(distributed={distributed}) must pin the empty set"
+            );
         }
     }
 
