@@ -1939,6 +1939,25 @@ fn metric_labels_holds_one_label_row_per_series() {
     }
 }
 
+/// **Issue #913 part 2: `metric_labels` reads in 256-row granules.** A
+/// lookup reads its metric's key range in every part that holds the metric,
+/// and each granule it touches is read whole; `metric_series` keeps 8,192.
+#[test]
+fn the_lookup_table_reads_in_256_row_granules() {
+    for ctx in [single(), clustered()] {
+        let labels = create_of(&ctx, "metric_labels");
+        assert!(
+            line_of(&labels, "SETTINGS").contains("index_granularity = 256,"),
+            "{labels}"
+        );
+        let series = create_of(&ctx, "metric_series");
+        assert!(
+            line_of(&series, "SETTINGS").contains("index_granularity = 8192,"),
+            "{series}"
+        );
+    }
+}
+
 /// **F7 (issue #623): the sample tables are keyed by the series ID.** No
 /// `metric_name` column, `ORDER BY (fingerprint, unix_milli)`, and their
 /// views project no name.
