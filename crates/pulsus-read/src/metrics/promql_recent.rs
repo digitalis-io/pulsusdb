@@ -113,6 +113,9 @@ pub struct RecentRoute {
     /// `PULSUS_PEERS` names a server besides `PULSUS_PEER_SELF`.
     others_listed: bool,
     outcomes: [AtomicU64; Outcome::COUNT],
+    /// `pulsus_recent_request_bytes`: per request that reached the gather,
+    /// the largest of its predicted and counted bytes.
+    request_bytes: pulsus_recent::buckets::Buckets,
 }
 
 impl RecentRoute {
@@ -128,7 +131,15 @@ impl RecentRoute {
             max_request_bytes,
             others_listed,
             outcomes: Default::default(),
+            request_bytes: pulsus_recent::buckets::Buckets::new(
+                &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
+            ),
         }
+    }
+
+    /// `pulsus_recent_request_bytes`.
+    pub fn request_bytes(&self) -> &pulsus_recent::buckets::Buckets {
+        &self.request_bytes
     }
 
     /// The slots free now.
@@ -370,9 +381,12 @@ impl MetricsEngine {
             selected.iter().map(|_| (Vec::new(), Vec::new())).collect();
         let mut gathered_bytes: u64 = 0;
         let mut last: Option<(usize, Fingerprint)> = None;
-        let gathered = route
-            .store
-            .gather(tenant.as_str(), now_ms(), &reads, |i, fp, t, v| {
+        let gathered = route.store.gather(
+            tenant.as_str(),
+            now_ms(),
+            &reads,
+            |_| true,
+            |i, fp, t, v| {
                 // After each id: past the limit, stop.
                 if last != Some((i, fp)) {
                     if gathered_bytes > limit {
@@ -402,10 +416,12 @@ impl MetricsEngine {
                     }
                 }
                 ControlFlow::Continue(())
-            });
+            },
+        );
         drop(reads);
         match gathered {
             Gathered::Incomplete => return decline(Outcome::Incomplete),
+            Gathered::Declined => return decline(Outcome::OverLimitGather),
             Gathered::Stopped => return decline(Outcome::OverLimitGather),
             Gathered::Done if gathered_bytes > limit => return decline(Outcome::OverLimitGather),
             Gathered::Done => {}

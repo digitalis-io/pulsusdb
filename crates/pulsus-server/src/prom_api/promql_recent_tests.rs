@@ -656,8 +656,14 @@ impl H2 {
         limit: Option<usize>,
         expect: Expect,
     ) -> Body {
+        let observed = self.route.request_bytes().snapshot().count;
         let (body, moved) = self.pair(query, t, lookback_ms, limit, expect).await;
         assert_eq!(moved, [("served", 1)], "{query}: the outcomes moved");
+        assert_eq!(
+            self.route.request_bytes().snapshot().count,
+            observed + 1,
+            "{query}: one request-bytes observation"
+        );
         body
     }
 

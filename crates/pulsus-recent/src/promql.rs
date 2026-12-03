@@ -81,7 +81,23 @@ pub enum Gathered {
     Stopped,
     /// A read reaches below the tenant's bound; nothing was visited.
     Incomplete,
+    /// `admit` refused the counts; nothing was copied.
+    Declined,
 }
+
+/// What a gather would visit, counted before anything is copied: per read,
+/// the floats and the histograms in its window, and the heap bytes of
+/// those histograms' vectors once copied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GatherCounts {
+    pub floats: Vec<usize>,
+    pub hists: Vec<usize>,
+    pub hist_heap_bytes: u64,
+}
+
+/// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
+/// lock, released between chunks.
+pub const EXPIRE_CHUNK: usize = 10_000;
 
 /// The store. One lock: a read holds it shared for its whole gather, a
 /// commit, expiry or eviction holds it exclusively.
@@ -89,6 +105,12 @@ pub struct PromqlStore {
     cfg: StoreConfig,
     inner: RwLock<Inner>,
     evictions_total: AtomicU64,
+    /// `pulsus_recent_commit_seconds`, in nanoseconds: each `commit` call,
+    /// its wait for the lock included.
+    commit_ns: crate::buckets::Buckets,
+    /// Test only: write-lock holds taken by `expire`.
+    #[cfg(test)]
+    expire_holds: AtomicU64,
 }
 
 #[derive(Default)]
@@ -120,7 +142,15 @@ impl PromqlStore {
             cfg,
             inner: RwLock::new(Inner::default()),
             evictions_total: AtomicU64::new(0),
+            commit_ns: crate::buckets::Buckets::new(&crate::buckets::COMMIT_SECONDS_BOUNDS_NS),
+            #[cfg(test)]
+            expire_holds: AtomicU64::new(0),
         }
+    }
+
+    /// `pulsus_recent_commit_seconds`, in nanoseconds.
+    pub fn commit_seconds(&self) -> &crate::buckets::Buckets {
+        &self.commit_ns
     }
 
     /// Holds `rows`, which the landing table has committed. A row stamped
@@ -326,10 +356,19 @@ impl PromqlStore {
     /// order, then its histograms in that window in `t` order. When any
     /// read's `lo` is below the tenant's bound, read under the same lock,
     /// nothing is visited. `f` returning `Break` ends the call.
-    pub fn gather<F>(&self, tenant: &str, now_ms: i64, reads: &[Read<'_>], mut f: F) -> Gathered
+    pub fn gather<A, F>(
+        &self,
+        tenant: &str,
+        now_ms: i64,
+        reads: &[Read<'_>],
+        admit: A,
+        mut f: F,
+    ) -> Gathered
     where
+        A: FnOnce(&GatherCounts) -> bool,
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
+        let _ = admit;
         let guard = self.inner.read().expect("recent store lock");
         let bound = self.complete_since_locked(&guard, tenant, now_ms);
         if reads.iter().any(|r| r.lo < bound) {
@@ -547,14 +586,20 @@ mod tests {
         reads: &[Read<'_>],
     ) -> Vec<(usize, Fingerprint, i64, String)> {
         let mut out = Vec::new();
-        let g = s.gather(tenant, now, reads, |i, id, t, v| {
-            let v = match v {
-                Value::Float(bits) => format!("f{:016x}", bits),
-                Value::Hist(h) => format!("h{}", h.count),
-            };
-            out.push((i, id, t, v));
-            ControlFlow::Continue(())
-        });
+        let g = s.gather(
+            tenant,
+            now,
+            reads,
+            |_| true,
+            |i, id, t, v| {
+                let v = match v {
+                    Value::Float(bits) => format!("f{:016x}", bits),
+                    Value::Hist(h) => format!("h{}", h.count),
+                };
+                out.push((i, id, t, v));
+                ControlFlow::Continue(())
+            },
+        );
         assert_eq!(g, Gathered::Done);
         out
     }
@@ -885,6 +930,7 @@ mod tests {
                 lo: now - 15_000,
                 hi: now,
             }],
+            |_| true,
             |_, _, _, _| {
                 visited += 1;
                 ControlFlow::Continue(())
@@ -892,5 +938,158 @@ mod tests {
         );
         assert_eq!(g, Gathered::Incomplete);
         assert_eq!(visited, 0);
+    }
+
+    /// **U2 (chunks)**: the sweep walks 25,000 series in three holds of the
+    /// write lock; a commit trims its own series' samples older than its
+    /// receipt less the window.
+    #[test]
+    fn the_sweep_runs_in_chunks_and_a_commit_trims_its_own_series() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let rows: Vec<Committed<'_>> = (0..25_000u128)
+            .map(|id| float("t", id, base, 1.0))
+            .collect();
+        s.commit(&rows);
+        assert_eq!(s.series(), 25_000);
+        s.expire_holds.store(0, Ordering::Relaxed);
+        s.expire(base + WINDOW_MS + 1);
+        assert_eq!(s.series(), 0);
+        assert_eq!(
+            s.expire_holds.load(Ordering::Relaxed),
+            3,
+            "10,000 series a hold"
+        );
+        assert_eq!(s.bytes(), recount(&s));
+
+        let s = store(1 << 30);
+        s.commit(&[float("t", 1, base, 1.0), float("t", 1, base + MIN, 2.0)]);
+        let later = base + WINDOW_MS + 30_000;
+        s.commit(&[float("t", 1, later, 3.0)]);
+        {
+            let g = s.inner.read().expect("lock");
+            let held: Vec<i64> = g.tenants["t"].series[&fp(1)]
+                .floats
+                .iter()
+                .map(|e| e.0)
+                .collect();
+            assert_eq!(
+                held,
+                vec![base + MIN, later],
+                "the sample at base is past the window"
+            );
+        }
+        assert_eq!(s.bytes(), recount(&s));
+    }
+
+    /// **U7**: `admit` sees the counts before anything is copied; refusing
+    /// returns `Declined` and never calls `f`; the counts are the rows a
+    /// full gather visits.
+    #[test]
+    fn admit_sees_the_counts_and_a_refusal_copies_nothing() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let h = hist(5);
+        let mut rows: Vec<Committed<'_>> = (0..10)
+            .flat_map(|k| (1..=3u128).map(move |id| float("t", id, base + k * 5_000, k as f64)))
+            .collect();
+        rows.push(Committed {
+            tenant: "t",
+            received_ms: base,
+            fingerprint: fp(2),
+            unix_milli: base + 12_000,
+            value: Value::Hist(&h),
+        });
+        s.commit(&rows);
+        let now = base + 2 * MIN;
+        let a = [fp(1), fp(2)];
+        let b = [fp(3), fp(9)];
+        let reads = [
+            Read {
+                ids: &a,
+                lo: base,
+                hi: base + 20_000,
+            },
+            Read {
+                ids: &b,
+                lo: base + 10_000,
+                hi: base + 45_000,
+            },
+        ];
+        let mut called = 0;
+        let g = s.gather(
+            "t",
+            now,
+            &reads,
+            |_| false,
+            |_, _, _, _| {
+                called += 1;
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(g, Gathered::Declined);
+        assert_eq!(called, 0);
+
+        let mut counted = GatherCounts::default();
+        let mut seen = [[0usize; 2]; 2];
+        let g = s.gather(
+            "t",
+            now,
+            &reads,
+            |c| {
+                counted = c.clone();
+                true
+            },
+            |i, _, _, v| {
+                seen[i][usize::from(matches!(v, Value::Hist(_)))] += 1;
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(g, Gathered::Done);
+        assert_eq!(counted.floats, vec![seen[0][0], seen[1][0]]);
+        assert_eq!(counted.hists, vec![seen[0][1], seen[1][1]]);
+        assert_eq!(
+            counted.floats,
+            vec![8, 7],
+            "(base, base+20 s] over two series; (10 s, 45 s] over one"
+        );
+        assert_eq!(counted.hists, vec![1, 0]);
+        assert_eq!(
+            counted.hist_heap_bytes,
+            (4 + 4 + 3 * 8) as u64,
+            "one span offset, one length, three deltas"
+        );
+    }
+
+    /// **U8**: a series map of 1,000 entries emptied by expiry is shrunk,
+    /// and the store's bytes fall with it.
+    #[test]
+    fn an_emptied_series_map_is_shrunk() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let mut rows: Vec<Committed<'_>> =
+            (0..1_000u128).map(|id| float("t", id, base, 1.0)).collect();
+        rows.push(float("t", 5_000, base + WINDOW_MS, 1.0));
+        s.commit(&rows);
+        let (cap_before, bytes_before) = {
+            let g = s.inner.read().expect("lock");
+            (g.tenants["t"].series.capacity(), g.bytes)
+        };
+        s.expire(base + WINDOW_MS + 1);
+        assert_eq!(s.series(), 1);
+        let cap_after = s.inner.read().expect("lock").tenants["t"].series.capacity();
+        assert!(cap_after < cap_before, "{cap_after} not below {cap_before}");
+        assert!(s.bytes() < bytes_before);
+        assert_eq!(s.bytes(), recount(&s));
+    }
+
+    /// Each `commit` call is one `pulsus_recent_commit_seconds` observation.
+    #[test]
+    fn each_commit_is_one_timed_observation() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        s.commit(&[float("t", 1, base, 1.0)]);
+        s.commit(&[float("t", 1, base + 1, 1.0), float("t", 2, base, 1.0)]);
+        assert_eq!(s.commit_seconds().snapshot().count, 2);
     }
 }

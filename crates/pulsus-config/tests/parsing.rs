@@ -580,7 +580,7 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
     assert_eq!(d.reader.recent_metrics_bytes, ByteSize(256 * 1024 * 1024));
     assert_eq!(
         d.reader.recent_max_request_bytes,
-        ByteSize(16 * 1024 * 1024)
+        ByteSize(32 * 1024 * 1024)
     );
     assert_eq!(d.reader.recent_max_concurrent, 4);
     let off = load(&[("PULSUS_RECENT_METRICS_BYTES", "0")]).expect("0 turns the store off");

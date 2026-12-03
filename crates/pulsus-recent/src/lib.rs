@@ -6,4 +6,5 @@
 //! label cache resolves a selector to series ids, and the store answers
 //! the samples of those ids.
 
+pub mod buckets;
 pub mod promql;
