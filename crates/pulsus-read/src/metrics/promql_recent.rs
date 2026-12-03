@@ -238,17 +238,20 @@ fn hist_row(fingerprint: Fingerprint, unix_milli: i64, c: &HistogramColumns) -> 
     }
 }
 
-/// The merged series' bytes (§6.3).
-fn merged_bytes(series: &[FetchedSeries]) -> u64 {
-    series
-        .iter()
-        .map(|s| {
-            (s.samples.capacity() * size_of::<Sample>()) as u64
-                + s.samples.iter().map(|x| hist_opt_bytes(&x.h)).sum::<u64>()
-                + label_bytes(&s.labels)
-                + name_bytes(&s.metric_name)
-        })
-        .sum()
+/// The merged series' bytes (§6.3): the vector's own slots, by its
+/// capacity, and each series' samples, histograms, labels and name.
+#[allow(clippy::ptr_arg)] // the vector's capacity is part of the charge
+fn merged_bytes(series: &Vec<FetchedSeries>) -> u64 {
+    (series.capacity() * size_of::<FetchedSeries>()) as u64
+        + series
+            .iter()
+            .map(|s| {
+                (s.samples.capacity() * size_of::<Sample>()) as u64
+                    + s.samples.iter().map(|x| hist_opt_bytes(&x.h)).sum::<u64>()
+                    + label_bytes(&s.labels)
+                    + name_bytes(&s.metric_name)
+            })
+            .sum::<u64>()
 }
 
 /// The evaluated result's bytes (§6.3).
@@ -419,6 +422,21 @@ impl MetricsEngine {
                     .sum::<u64>()
             })
             .sum();
+        // Slots the merged vectors will take: `group_merged_rows` grows its
+        // vector by doubling from four, and holds at most one series per
+        // resolved id.
+        let slot_bytes: u64 = selected
+            .iter()
+            .map(|sel| match sel.labels.len() {
+                0 => 0,
+                n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
+            })
+            .sum();
+        // The label cache lists no series registered after its last pass
+        // started; a series the store gained since then would be missing
+        // from a memory answer.
+        let cache_pass_ms = self.resolver.sweep_time_ms(tenant).unwrap_or(i64::MIN);
+        let mut newer_series = false;
         let mut observed = RequestBytes { route, bytes: None };
         let mut predicted: Option<u64> = None;
         let rows: std::cell::RefCell<Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>> =
@@ -432,13 +450,19 @@ impl MetricsEngine {
             // 7: the bytes predicted from the counts; over the limit, nothing
             // is copied. Otherwise each read's vectors are sized once.
             |c: &GatherCounts| {
+                if c.newest_series_ms >= cache_pass_ms {
+                    newer_series = true;
+                    return false;
+                }
                 let nf: usize = c.floats.iter().sum();
                 let nh: usize = c.hists.iter().sum();
                 let gather_pred = (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>())
                     as u64
                     + c.hist_heap_bytes;
-                let merged_pred =
-                    ((nf + nh) * size_of::<Sample>()) as u64 + c.hist_heap_bytes + label_bytes;
+                let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
+                    + c.hist_heap_bytes
+                    + label_bytes
+                    + slot_bytes;
                 let p = gather_pred.max(merged_pred);
                 predicted = Some(p);
                 if p > limit {
@@ -504,6 +528,7 @@ impl MetricsEngine {
         drop(reads);
         match gathered {
             Gathered::Incomplete => return decline(Outcome::Incomplete),
+            Gathered::Declined if newer_series => return decline(Outcome::Resolution),
             Gathered::Declined => return decline(Outcome::OverLimitGather),
             Gathered::Stopped => return decline(Outcome::OverLimitGather),
             Gathered::Done if gathered_bytes.get() > limit => {

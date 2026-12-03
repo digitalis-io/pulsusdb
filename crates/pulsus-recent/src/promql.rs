@@ -126,6 +126,10 @@ struct Inner {
 struct TenantStore {
     series: HashMap<Fingerprint, SeriesBuf>,
     complete_since_ms: i64,
+    /// Wall-clock milliseconds when a commit last added a series the store
+    /// did not hold: the label cache lists no series registered after its
+    /// last pass started, so a read compares the two.
+    newest_series_ms: i64,
     /// This tenant's overhead plus every series' charge.
     bytes: u64,
 }
@@ -196,7 +200,13 @@ impl PromqlStore {
                         .max(row.unix_milli.saturating_add(1));
                     continue;
                 }
-                let buf = tenant.series.entry(row.fingerprint).or_default();
+                let buf = match tenant.series.entry(row.fingerprint) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        tenant.newest_series_ms = tenant.newest_series_ms.max(wall_ms());
+                        e.insert(SeriesBuf::default())
+                    }
+                };
                 let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
                 while buf.floats.front().is_some_and(|e| e.0 < cutoff) {
                     buf.floats.pop_front();
@@ -439,6 +449,7 @@ impl PromqlStore {
             newest_series_ms: i64::MIN,
         };
         if let Some(t) = t {
+            counts.newest_series_ms = t.newest_series_ms;
             for (i, read) in reads.iter().enumerate() {
                 for id in read.ids {
                     let Some(s) = t.series.get(id) else {
@@ -510,6 +521,13 @@ impl PromqlStore {
     }
 }
 
+/// Wall-clock milliseconds, as the label cache stamps its passes.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 /// `x + delta`, `delta` signed; the count never goes below zero by
 /// construction (it holds every charge a delta takes back).
 fn add(x: u64, delta: i64) -> u64 {
@@ -527,6 +545,7 @@ fn tenant_mut<'a>(
             TenantStore {
                 series: HashMap::new(),
                 complete_since_ms: i64::MIN,
+                newest_series_ms: i64::MIN,
                 bytes: 0,
             },
         );
