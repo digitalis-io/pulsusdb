@@ -25,6 +25,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, QuerySettings, Row};
+use pulsus_read::metrics::rollup::{
+    RoutedFetch, RoutedRow, RoutedTables, RoutedWindow, routed_fetch,
+};
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 
@@ -2555,6 +2558,19 @@ async fn check_a_on(client: &ChClient, table: &str, m: &MassReturn, samples: &[S
         "check A: the bucket after the return has every series"
     );
     assert_rows_match(&got, &want, "check A");
+    // The fixture's values are integers, so every sum is exact: `sum` and
+    // `inc` compare as bits.
+    let inexact: Vec<(&LevelRow, &LevelRow)> = got
+        .iter()
+        .zip(&want)
+        .filter(|(g, w)| g.sum.to_bits() != w.sum.to_bits() || g.inc.to_bits() != w.inc.to_bits())
+        .collect();
+    assert!(
+        inexact.is_empty(),
+        "check A: {} rows whose sum or inc differ as bits, first {:?}",
+        inexact.len(),
+        inexact.first()
+    );
     let odd = int(
         client,
         &format!(
@@ -2693,8 +2709,9 @@ async fn a_mass_return_in_five_minute_runs() {
 /// test 1's runs, a control table made by the level's own DDL holds the
 /// level's `kind < 2` rows; both are merged. Every last-sample row is in a
 /// partition whose second element is 1, and no other row is; the routed
-/// statement's level arm for one series over eight hours answers the same
-/// rows from both, reading the same rows, parts and marks.
+/// statement the reader sends (`routed_fetch`) for one series over eight
+/// hours answers the same rows from both, reading the same rows, parts and
+/// marks.
 #[tokio::test]
 async fn a_routed_read_skips_last_sample_rows() {
     skip_unless_live!();
@@ -2745,24 +2762,55 @@ async fn a_routed_read_skips_last_sample_rows() {
 
     let fp = m.fps[0];
     let (lo, hi) = (m.e - 8 * HOUR, m.e);
+    let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
     let mut answers = Vec::new();
     for (name, t) in [("level", &level), ("control", &ctl)] {
         let comment = format!("{db} {} routed {name}", now_ms(&client).await);
-        let sql = format!(
-            "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
-                    reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, sum, count, inc \
-             FROM {t} \
-             WHERE kind = 0 AND org_id = '' AND t_end > {lo} AND t_end <= {hi} AND fingerprint IN (toUInt128('{fp}')) \
-                OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} \
-             ORDER BY kind, fingerprint, t_end, reinterpretAsUInt64(last)"
+        let samples = format!("{db}.metric_samples");
+        let hist = format!("{db}.metric_hist_samples");
+        let labels = format!("{db}.metric_labels");
+        let tables = RoutedTables {
+            level: t,
+            samples: &samples,
+            hist: &hist,
+            labels: &labels,
+            shard: "1",
+        };
+        let list = format!("toUInt128('{fp}')");
+        let (sql, by_ids) = routed_fetch(
+            &tenant,
+            &tables,
+            "m",
+            &RoutedWindow {
+                level: (lo, hi),
+                raw: (lo, hi),
+            },
+            RoutedFetch::Gated { others: &[] },
+            Some(&list),
+            "SELECT toUInt128(0) WHERE 0",
+            pulsus_read::MAX_QUERY_TEXT_BYTES,
         );
+        assert!(!by_ids, "the statement names its one series by the list");
         let mut stream = client
-            .query_stream::<LevelRow>(&sql, &QuerySettings::new().set("log_comment", &comment))
+            .query_stream::<RoutedRow>(&sql, &QuerySettings::new().set("log_comment", &comment))
             .await
             .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
         let mut got = Vec::new();
         while let Some(row) = stream.next().await {
-            got.push(row.expect("decode"));
+            let r = row.expect("decode");
+            got.push((
+                r.arm,
+                r.fingerprint,
+                r.t,
+                r.t_last,
+                r.last.to_bits(),
+                r.min.to_bits(),
+                r.max.to_bits(),
+                r.sum.to_bits(),
+                r.count,
+                r.inc.to_bits(),
+                r.flags,
+            ));
         }
         let stats = read_stats(&client, &comment).await;
         println!(
@@ -2775,7 +2823,11 @@ async fn a_routed_read_skips_last_sample_rows() {
         );
         answers.push((got, stats));
     }
-    let series_rows = answers[0].0.iter().filter(|r| r.fingerprint == fp).count();
+    let series_rows = answers[0]
+        .0
+        .iter()
+        .filter(|r| r.0 == 0 && r.1 == pulsus_model::Fingerprint::from_raw(fp))
+        .count();
     assert!(
         series_rows > 400,
         "the routed read answers the series' eight hours: {series_rows} rows"
