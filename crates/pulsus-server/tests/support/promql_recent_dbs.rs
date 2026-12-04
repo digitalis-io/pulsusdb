@@ -39,3 +39,4 @@ pub static S28: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_rec
 pub static S28B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s28b");
 pub static S29: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s29");
 pub static S30: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s30");
+pub static S31: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s31");

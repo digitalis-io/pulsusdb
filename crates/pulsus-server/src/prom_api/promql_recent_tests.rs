@@ -2644,3 +2644,56 @@ async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
     });
     h.finish().await;
 }
+
+/// **S31**: A reads its own memory when it sends its peer calls, not after
+/// they answer. A commits a newer sample after B has replied and while C
+/// is still held: the answer holds A's sample as it was at the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(
+        &promql_recent_dbs::S31,
+        Opts {
+            c_hold: true,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r6 = |i: &str, at: i64, v: f64| Push {
+        metric: "r6".to_string(),
+        labels: lbl(&[("i", i)]),
+        floats: vec![(at, v.to_bits())],
+        ..Default::default()
+    };
+    h.push_to(0, &[r6("a", t - 10_000, 1.0)]).await;
+    h.push_to(1, &[r6("b", t - 10_000, 1.0)]).await;
+    h.h.settle().await;
+    let q = "sum(r6)";
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let b_before = b_ok(&h);
+    let before = outcomes(&h.h.route);
+    let rc = h.h.comment("r");
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let tenant = h.h.tenant.clone();
+    let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+    wait_for("B's reply", || b_ok(&h) > b_before).await;
+    // After the send and B's reply, before C's: A commits a newer sample.
+    h.push_to(0, &[r6("a", t - 5_000, 5.0)]).await;
+    h.c.hold.as_ref().expect("C is held").notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("the request ended")
+        .expect("the request");
+    assert_eq!(moved(&before, &outcomes(&h.h.route)), [("served", 1)]);
+    let v: serde_json::Value = serde_json::from_slice(&r.bytes).expect("a JSON body");
+    assert_eq!(
+        v["data"]["result"][0]["value"][1],
+        "2",
+        "A's sample as it was when the calls were sent: {}",
+        r.text()
+    );
+    // The statement check needs one recorded pair; the database now holds 6.
+    h.h.served(q, t, LOOKBACK_15S).await;
+    h.finish().await;
+}
