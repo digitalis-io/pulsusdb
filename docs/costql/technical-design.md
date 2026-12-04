@@ -18,7 +18,7 @@ before review.
 
 ## 2. The owner's decisions on #923
 
-Taken on 2026-12-03, and W1 on 2026-12-04, in his words.
+Taken on 2026-12-03, and W1 and W2 on 2026-12-04, in his words.
 
 | # | decision | the owner's words |
 |---|---|---|
@@ -34,6 +34,7 @@ Taken on 2026-12-03, and W1 on 2026-12-04, in his words.
 | Q8, revised | A query mixing cost and metrics is two statements on a cluster, the cost and the metric parts apart, after D9 measured one statement at about 30 % more ClickHouse CPU there; it stays one statement on a single node, where one statement used 3 % more, within the quartiles for E7 and 1 ms above the upper quartile for E8. A recorded exception to the one-statement rule (T10) | "yes 2 statements" (2026-12-03) |
 | Q9 | A file that breaks its FOCUS version's non-null rules is stored as given; the broken rows are counted per delivery and reported (T20) | "CostQL Q9 - yes A" |
 | W1 (2026-12-04) | The time window comes from the query: the selector's `[range]`, the request's `time`, `start`, `end` and `step`, and `@` and `offset`, which cost selectors now accept. `during`, the period names (`this_month`, `last_month`, `month()`, the billing-period forms) and `period()` are dropped; a billing period is the `BillingPeriodStart` label. HLD D30; `tid-language.md` §2 | "like the time range must be defined in the query, not 'billing period'"; then "yes" to dropping them |
+| W2 (2026-12-04) | The window comes from the request a dashboard or API caller sends; no query hard-codes it. Examples write the range as the client's range variable (`[$__range]`, instant queries) or interval variable (`[$__interval]`, charts, equal to the step); `@` and `offset` stay valid but no example uses them. HLD D30; `tid-language.md` §2 | of an example with a fixed `@` and range: "I thought I made clear we don't do time ranges this way - it doesn't work with the promql time ranges" |
 
 ## 3. Decisions this design takes
 
@@ -62,6 +63,7 @@ Taken on 2026-12-03, and W1 on 2026-12-04, in his words.
 | T23 | No PulsusDB code computes D24's saving; the caller computes it from the answers of HLD §2's steps 3 and 4 | D24 is arithmetic over two answers | allocation |
 | T24 | Collection reads each file twice: once for its scopes before admission, once to parse it | owner's decision Q5 | ingest §3 |
 | T25 | Each attempt has its own id, carried by its rows. An overwrite is skipped only when it is the scope's current content; an append parses only file revisions not yet delivered to the scope | a retry publishes nothing twice; returning to an earlier snapshot publishes it; a file added to a closed group is appended alone | ingest §6 |
+| T26 | A cost selector without a range is refused, in instant and range queries alike; `sum_over_time(c[r])` is the one form (HLD D31) | PromQL gives a bare selector no window, and an instant request carries no range to lend it; reading it as `(t − step, t]` in a range query would make one expression mean a different thing on each endpoint. With `r` the client's interval variable, a chart's windows already tile its range: no double count, no gap | language §3 |
 
 ## 4. Measurements shared by the documents
 

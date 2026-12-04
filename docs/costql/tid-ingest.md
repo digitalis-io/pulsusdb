@@ -1,7 +1,7 @@
 # CostQL technical design: bill ingest
 
 **Design only. Nothing in this document is built.** Part of #923 (epic #921), one of three documents
-under [`technical-design.md`](technical-design.md), which holds the shared decisions (T1 to T25), the
+under [`technical-design.md`](technical-design.md), which holds the shared decisions (T1 to T26), the
 owner's decisions on #923 and the parts list. This document covers files, attempts, retries, ownership,
 overwrite and append, push, collection, the stage and publication. The high-level design
 ([`design.md`](design.md), "the HLD") and its decisions D1 to D29 bind it.
