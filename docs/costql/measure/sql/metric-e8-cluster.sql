@@ -21,7 +21,7 @@ FROM (
         if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,
         if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,
         if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,
-        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,
+        (sampled + d_start + d_end) / sampled AS factor,
         result * factor AS v
     FROM (
       SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st

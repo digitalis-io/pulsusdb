@@ -14,7 +14,7 @@ def fill(s, sub):
 c7 = L.leaf(0, 'EffectiveCost', ['allocated'], f"\n  AND {L.lab('namespace')} = 'checkout'", ['BillingCurrency', 'cost_source'], join=True)
 c8 = L.rng(0, 'EffectiveCost', ['billed'], '', ['BillingCurrency', 'cost_source', 'node'], join=True)
 S = L.statements()
-for name, cost, union, sub, metric in [('e7', c7, S['L7'], D9, f'metric-e7-{layout}.sql'), ('e8', c8, S['L8'], R8, f'metric-e8-{layout}.sql')]:
+for name, cost, union, sub, metric in [('e7', c7, S['L7'], D9, f'metric-e7-{layout}.sql'), ('e8', c8, S['L8'], R8, f'metric-e8-rate-{layout}.sql')]:
     m = open(os.path.join(M, metric)).read().strip()
     open(f'{out}/{name}-cost.sql', 'w').write(fill(cost, sub))
     open(f'{out}/{name}-metric.sql', 'w').write(m)

@@ -123,10 +123,50 @@ FROM (
 WHERE overlap > 0
 GROUP BY gid, gi
 -- result:
-0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.001041666666	[('P',202612)]
-0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.00005787037	[]
 0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	1	9.999942129629	[]
 0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	1	179.998958333333	[('P',202612)]
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.001041666666	[('P',202612)]
+0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.00005787037	[]
+== [L4] on cluster (ok)
+SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
+FROM (
+  SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('ServiceName', ifNull(toString(c.ServiceName), '')), ('cost_source', toString(c.cost_source))])) AS gid,
+         toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
+         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - 1793577600000) / 86400000)))),
+                         toUInt32(least(30, greatest(0, toInt64(ceil((ce + 86400000 - 1793577600000) / 86400000))))))) AS gi,
+         1793577600000 + gi * 86400000 AS t,
+         if(ce = cs, toInt64(cs > t - 86400000 AND cs <= t), least(ce, t) - greatest(cs, t - 86400000)) AS overlap,
+         c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
+         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli(1796302800000, 'UTC')) AS op
+  FROM ctidp.cost_usage AS c
+  WHERE c.org_id = 't1' AND c.cost_source IN ('billed')
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli(1793577600000 + (30 - 1) * 86400000, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli(1793577600000 - 86400000, 'UTC')
+)
+WHERE overlap > 0
+GROUP BY gid, gi
+-- result:
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	29	20	[]
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	9	180	[('P',202612)]
+0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	9	10	[]
+== [L4] on cluster (ok)
+SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
+FROM (
+  SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('ServiceName', ifNull(toString(c.ServiceName), '')), ('cost_source', toString(c.cost_source))])) AS gid,
+         toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
+         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - 1793577600000) / 86400000)))),
+                         toUInt32(least(30, greatest(0, toInt64(ceil((ce + 86400000 - 1793577600000) / 86400000))))))) AS gi,
+         1793577600000 + gi * 86400000 AS t,
+         if(ce = cs, toInt64(cs > t - 86400000 AND cs <= t), least(ce, t) - greatest(cs, t - 86400000)) AS overlap,
+         c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
+         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli(1796302800000, 'UTC')) AS op
+  FROM ctidp.cost_usage AS c
+  WHERE c.org_id = 'tp' AND c.cost_source IN ('billed')
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli(1793577600000 + (30 - 1) * 86400000, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli(1793577600000 - 86400000, 'UTC')
+)
+WHERE overlap > 0
+GROUP BY gid, gi
+-- result:
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	29	2	[]
 == [L1] on cluster (ok)
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('RegionId', ifNull(toString(c.RegionId), '')), ('cost_source', toString(c.cost_source))])) AS gid,
@@ -413,7 +453,7 @@ FROM (
         if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,
         if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,
         if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,
-        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,
+        (sampled + d_start + d_end) / sampled AS factor,
         result * factor AS v
     FROM (
       SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st

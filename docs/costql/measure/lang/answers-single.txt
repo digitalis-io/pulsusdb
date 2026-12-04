@@ -26,6 +26,14 @@
   answer:   [{'USD': 0.001041666666, 'EUR': 5.787037e-05}, {'EUR': 9.999942129629, 'USD': 179.998958333333}, {}]
   expected: [{'EUR': 5.787037e-05, 'USD': 0.001041666666}, {'EUR': 9.999942129629, 'USD': 179.998958333333}, {}]
   EQUAL
+[L4] November's daily chart, first point 2026-11-02, last 2026-12-01, 1 d step: the points' sum is calendar November
+  answer:   {'USD': 200.0, 'EUR': 10.0}
+  expected: {'EUR': 10.0, 'USD': 200.0}
+  EQUAL
+[L4] the same chart over the point charges: 2026-11-01 00:00 is outside it, 2026-12-01 00:00 at its last point
+  answer:   [('29', '2')]
+  expected: [('29', '2')]
+  EQUAL
 [L1] point charges at 2026-11-01 00:00 (1) and 2026-12-01 00:00 (2): calendar November, (S, E], counts the second only
   answer:   ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"]
   expected: ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"]

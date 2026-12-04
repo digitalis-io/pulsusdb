@@ -471,8 +471,10 @@ The window comes from the request (D30): the time range a dashboard or API calle
 evaluation time `t`, `sum_over_time(effective_cost[r])` reads `(t − r, t]`, `t` being the request's
 `time`, or each step of a range query. Examples write `r` as the client's range variable, `[$__range]`,
 which the client replaces with the length of the range it requests, sending the range's end as `time`;
-a chart is a range query whose `r` is the client's interval variable, `[$__interval]`, which equals the
-step it sends, so the steps' windows tile the range. `@` and `offset` are valid PromQL and work on cost
+a chart is a range query whose `r` is the client's interval variable, `[$__interval]`, sent with the same
+value as the step, so the steps' windows tile the range. A point at `t` covers `(t − step, t]`, as in any
+PromQL range query: a daily breakdown of exactly `(S, E]` requests its first point at `S + step` and its
+last at `E`. `@` and `offset` are valid PromQL and work on cost
 selectors, but no example relies on them. A billing period is a label: `billed_cost{BillingPeriodStart=
 "2026-11-01T00:00:00Z"}` over a requested range holding every charge period of those rows gives the
 November invoice, and so does summing `BilledCost` by `BillingPeriodStart` over `cost_usage_focus` in SQL.
@@ -509,11 +511,11 @@ queries at the end of the requested range.
 | E1 | `sum by (RegionId) (sum_over_time(effective_cost{ServiceName="Virtual Machines"}[$__range]))` | the epic's example, with FOCUS's label names: one compute service's effective cost per region over the requested range |
 | E2 | `sum by (BillingAccountId) (sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[$__range]))` | what each billing account's November billing period invoices, for a requested range holding its charges |
 | E3 | `sum(sum_over_time(list_cost[$__range])) - sum(sum_over_time(effective_cost[$__range]))` | what discounts and commitments saved against list prices over the requested range |
-| E4 | `sum by (ServiceName) (sum_over_time(effective_cost[$__interval]))`, a range query, its step the client's interval | the daily cost trend per service |
+| E4 | `sum by (ServiceName) (sum_over_time(effective_cost[$__interval]))`, a range query at a one-day step, `[$__interval]` sent as `[1d]` | the daily cost trend per service |
 | E5 | `sum by (cost_source) (sum_over_time(effective_cost{cost_source=~"billed\|estimated"}[$__range]))`, the range requested from the month's start to now | month to date: the bill so far, and the estimate for hours not billed yet, with the open-period info |
 | E6 | `topk(5, sum by (namespace, workload) (sum_over_time(effective_cost{cost_source="allocated"}[$__range])))` | the five workloads that cost most in each billing currency: with two currencies, up to ten series, five per currency |
 | E7 | `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range])) / sum(increase(http_requests_total{namespace="checkout"}[$__range])) * 1000` | the epic's cost per 1,000 requests, both sides over the same window |
-| E8 | `sum by (node) (sum_over_time(effective_cost[$__interval])) / sum by (node) (rate(container_cpu_usage_seconds_total{container!=""}[$__interval]))`, a range query | each node's cost per used core-hour |
+| E8 | `sum by (node) (sum_over_time(effective_cost[$__interval])) / (sum by (node) (increase(container_cpu_usage_seconds_total{container!=""}[$__interval])) / 3600)`, a range query | each node's cost per used core-hour: the interval's cost over the core-hours used in it (`increase` of the CPU-seconds counter ÷ 3,600), the same at any resolution |
 | E9 | `sum by (ResourceId, ServiceName) (sum_over_time(effective_cost{map_rule=""}[$__range]))` | the billed resources the map did not match, with their cost |
 
 E1's statement, in outline (#923 writes the exact text and the pruning on `BillingPeriodStart`):

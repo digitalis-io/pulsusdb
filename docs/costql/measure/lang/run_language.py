@@ -97,6 +97,15 @@ r = run('L1', dict(NOV, S=S_, E=E_)); ans('L1', 'a window ending at a fractional
 gs_ = T('2026-11-10 00:00:00.500')
 r = run('L4', dict(NOV, gs=gs_, step='86400000', n='3', r='86400000'))
 ans('L4', 'a range query starting at 2026-11-10 00:00:00.500, 1 d steps: every point against the sum worked in integers', [bycur(r, k) for k in range(3)], [worked(int(gs_) + k * 86400000 - 86400000, int(gs_) + k * 86400000) for k in range(3)])
+DAILY = dict(NOV, gs=T('2026-11-02 00:00:00'), step='86400000', n='30', r='86400000')
+def totals(r):
+    out = {}
+    for x in r.split('\n'):
+        if x:
+            c_ = dict(eval(x.split('\t')[1]))['BillingCurrency']; out[c_] = round(out.get(c_, 0) + float(x.split('\t')[3]), 9)
+    return out
+r = run('L4', DAILY); ans('L4', "November's daily chart, first point 2026-11-02, last 2026-12-01, 1 d step: the points' sum is calendar November", totals(r), {'EUR': 10.0, 'USD': 200.0})
+r = run('L4', dict(DAILY, t="'tp'")); ans('L4', "the same chart over the point charges: 2026-11-01 00:00 is outside it, 2026-12-01 00:00 at its last point", sorted((x.split('\t')[2], x.split('\t')[3]) for x in r.split('\n') if x), [('29', '2')])
 r = run('L1', dict(NOV, t="'tp'")); ans('L1', 'point charges at 2026-11-01 00:00 (1) and 2026-12-01 00:00 (2): calendar November, (S, E], counts the second only', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"])
 EST = {'t': "'est'", 'S': T(N2), 'E': T('2026-12-03 14:30:00'), 'W': T('2026-12-03 14:30:00')}
 r = run('L5', EST); ans('L5', 'E5: billed and estimated, December to 14:30', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t20", "[('BillingCurrency','USD'),('cost_source','estimated')]\t8"])
