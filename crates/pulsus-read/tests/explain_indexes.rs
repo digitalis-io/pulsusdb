@@ -3553,8 +3553,10 @@ fn no_tenant() -> pulsus_model::Tenant {
 // =====================================================================
 
 const F614_DAY_MS: i64 = 86_400_000;
-/// Rows per granule in both sample tables' `CREATE`.
-const F614_GRANULE: u64 = 8_192;
+/// Rows per granule in `metric_samples`' `CREATE` (issue #913 part 3).
+const F614_SAMPLES_GRANULE: u64 = 2_048;
+/// Rows per granule in `metric_hist_samples`' `CREATE`.
+const F614_HIST_GRANULE: u64 = 8_192;
 /// Series that fill one granule each: the shape of a deployment with many
 /// low-volume series, where the series ID changes at nearly every mark.
 const F614_LOW_SERIES: u64 = 100;
@@ -3563,16 +3565,31 @@ const F614_LOW_BASE: u128 = 1_000;
 /// One high-volume series, ten granules over the day, its ID sorting
 /// between two low series.
 const F614_HIGH_FP: u128 = 1_101;
-const F614_HIGH_ROWS: i64 = 81_920;
+const F614_HIGH_GRANULES: u64 = 10;
+
+/// Rows per granule in `table`'s `CREATE`; each fixture population is sized
+/// by it.
+fn f614_granule(table: &str) -> u64 {
+    match table {
+        "metric_hist_samples" => F614_HIST_GRANULE,
+        _ => F614_SAMPLES_GRANULE,
+    }
+}
+
+/// The high series' rows in `table`: ten of its granules.
+fn f614_high_rows(table: &str) -> i64 {
+    (F614_HIGH_GRANULES * f614_granule(table)) as i64
+}
 
 /// 00:00 UTC yesterday, ms — inside retention and wholly in the past.
 fn f614_day0_ms() -> i64 {
     (now_ns() / 1_000_000 / F614_DAY_MS - 1) * F614_DAY_MS
 }
 
-/// The high series' sample times: `day0 + floor(i * 86_400_000 / 81_920)`.
-fn f614_high_t(day0: i64, i: i64) -> i64 {
-    day0 + i * F614_DAY_MS / F614_HIGH_ROWS
+/// The high series' sample times in `table`:
+/// `day0 + floor(i * 86_400_000 / high_rows)`.
+fn f614_high_t(table: &str, day0: i64, i: i64) -> i64 {
+    day0 + i * F614_DAY_MS / f614_high_rows(table)
 }
 
 /// A database with the shipped schema; returns the data client.
@@ -3611,15 +3628,17 @@ async fn f614_number(client: &ChClient, sql: &str) -> u64 {
 
 /// The low series and the high series into `table`, merged to one part.
 async fn f614_seed(client: &ChClient, table: &str, day0: i64) {
-    let step = F614_DAY_MS / F614_GRANULE as i64;
+    let granule = f614_granule(table);
+    let high_rows = f614_high_rows(table);
+    let step = F614_DAY_MS / granule as i64;
     f614_exec(
         client,
         &format!(
             "INSERT INTO {table} (org_id, fingerprint, unix_milli) \
-             SELECT '', toUInt128({F614_LOW_BASE} + 2 * intDiv(number, {F614_GRANULE})), \
-                    {day0} + (number % {F614_GRANULE}) * {step} \
+             SELECT '', toUInt128({F614_LOW_BASE} + 2 * intDiv(number, {granule})), \
+                    {day0} + (number % {granule}) * {step} \
              FROM numbers({})",
-            F614_LOW_SERIES * F614_GRANULE
+            F614_LOW_SERIES * granule
         ),
     )
     .await;
@@ -3628,8 +3647,8 @@ async fn f614_seed(client: &ChClient, table: &str, day0: i64) {
         &format!(
             "INSERT INTO {table} (org_id, fingerprint, unix_milli) \
              SELECT '', toUInt128({F614_HIGH_FP}), \
-                    {day0} + intDiv(number * {F614_DAY_MS}, {F614_HIGH_ROWS}) \
-             FROM numbers({F614_HIGH_ROWS})"
+                    {day0} + intDiv(number * {F614_DAY_MS}, {high_rows}) \
+             FROM numbers({high_rows})"
         ),
     )
     .await;
@@ -3713,15 +3732,15 @@ async fn a_one_series_window_prunes_granules_where_most_marks_change_series() {
         let (selected, total) = f614_pk_granules(&explain_raw(&client, &sql).await);
         assert_eq!(
             total,
-            F614_LOW_SERIES + 10,
+            F614_LOW_SERIES + F614_HIGH_GRANULES,
             "{table}: the fixture's granules"
         );
         assert!(
             selected <= 2,
             "{table}: five minutes of one series read {selected}/{total}"
         );
-        let want = (0..F614_HIGH_ROWS)
-            .map(|i| f614_high_t(day0, i))
+        let want = (0..f614_high_rows(table))
+            .map(|i| f614_high_t(table, day0, i))
             .filter(|t| *t > lo && *t <= hi)
             .count() as u64;
         let got = f614_number(&client, &format!("SELECT count() AS n FROM ({sql})")).await;
