@@ -719,25 +719,39 @@ mod tests {
         assert_eq!(s.iter().collect::<Vec<_>>(), once);
     }
 
-    /// The `(lo, hi)` pairs X5 reads: each stamp and its neighbours, at
-    /// most 400 pairs.
+    /// The `(lo, hi)` pairs X5 reads, at most 400: every pair among the
+    /// neighbours of the first three and last three stamps (each stamp
+    /// less 1, itself, plus 1), then pairs spread over every stamp's
+    /// neighbours.
     fn pairs(input: &[(i64, u64)]) -> Vec<(i64, i64)> {
-        let mut edges: Vec<i64> = input
-            .iter()
-            .flat_map(|&(t, _)| [t.saturating_sub(1), t, t.saturating_add(1)])
-            .collect();
+        let near = |t: i64| [t.saturating_sub(1), t, t.saturating_add(1)];
+        let mut edges: Vec<i64> = input.iter().flat_map(|&(t, _)| near(t)).collect();
         edges.sort();
         edges.dedup();
         if edges.is_empty() {
             return Vec::new();
         }
-        let pick = |k: usize| edges[k * (edges.len() - 1) / 19];
-        let mut out = Vec::new();
-        for a in 0..20 {
-            for b in 0..20 {
-                out.push((pick(a), pick(b)));
-            }
+        let mut ends: Vec<i64> = input
+            .iter()
+            .take(3)
+            .chain(input.iter().rev().take(3))
+            .flat_map(|&(t, _)| near(t))
+            .collect();
+        ends.sort();
+        ends.dedup();
+        let mut out: Vec<(i64, i64)> = ends
+            .iter()
+            .flat_map(|&lo| ends.iter().map(move |&hi| (lo, hi)))
+            .collect();
+        let mut k = 0usize;
+        while out.len() < 400 {
+            k += 1;
+            out.push((
+                edges[(k * 7_919) % edges.len()],
+                edges[(k * 104_729 + k / 3) % edges.len()],
+            ));
         }
+        out.truncate(400);
         out
     }
 
