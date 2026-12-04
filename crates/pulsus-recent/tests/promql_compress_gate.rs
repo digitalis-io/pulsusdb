@@ -213,14 +213,17 @@ fn the_store_holds_a_busy_server_within_the_limit_and_answers_exactly() {
         .map(|(k, v)| (*k, v.iter().copied().collect::<Vec<u128>>()))
         .expect("a metric of 10 to 14 series");
 
+    // Which series the store holds: a series is emptied by the sweep once
+    // its newest float is below the cutoff, and held again by a commit.
+    // Sized before the heap is read, so it does not count as the store's.
+    let distinct: HashSet<u128> = pass1.iter().map(|r| r.fp).collect();
+    let mut newest: HashMap<u128, i64> = HashMap::with_capacity(distinct.len());
+    drop(distinct);
     let h0 = heap();
     let s = PromqlStore::new(StoreConfig {
         budget_bytes: 1 << 40,
         started_ms: 0,
     });
-    // Which series the store holds: a series is emptied by the sweep once
-    // its newest float is below the cutoff, and held again by a commit.
-    let mut newest: HashMap<u128, i64> = HashMap::new();
     let (mut commit_ns, mut sweep_ns) = (Vec::new(), Vec::new());
     let mut longest_sweep = (0u64, 0usize);
     let mut next_sweep = pass1[0].received + SWEEP_EVERY_MS;

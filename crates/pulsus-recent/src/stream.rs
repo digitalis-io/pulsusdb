@@ -7,6 +7,30 @@
 //! decoding. A stream that is evenly spaced and whose value has never
 //! changed holds no bytes at all (inline): its fixed fields describe every
 //! sample until the first change.
+//!
+//! **Time**, from `last_t = 0`, `last_delta = 0` (wrapping i64):
+//! `delta = t - last_t`, `dod = delta - last_delta`; `0` for `dod == 0`,
+//! `10` + 14 bits for `-8192..=8191`, `110` + 17 bits for
+//! `-65536..=65535`, `1110` + 20 bits for `-524288..=524287`, else `1111`
+//! + 64 bits, each the low bits of two's complement.
+//!
+//! **Value**: the first sample's 64 bits; then `x = bits ^ last_bits`, `0`
+//! when zero, else `1`, and either `0` + the bits of `x` inside the current
+//! window (leading and trailing zeros) or `1` + 5 bits of leading zeros
+//! (at most 31) + 6 bits of width (64 written as 0) + the width's bits,
+//! which sets the window.
+
+#[cfg(test)]
+use std::cell::Cell;
+
+#[cfg(test)]
+thread_local! {
+    static ITER_CALLS: Cell<u64> = const { Cell::new(0) };
+    static INLINE_STEPS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The XOR window before any is set.
+const NO_WINDOW: u8 = 0xFF;
 
 /// One series' float samples, `(unix_milli, value bits)` ascending.
 #[derive(Debug, Default, Clone)]
@@ -30,92 +54,447 @@ pub struct FloatStream {
 
 impl FloatStream {
     /// Appends a sample; the caller keeps `(t, bits) >= last()`.
-    pub fn append(&mut self, _t: i64, _bits: u64) {}
+    pub fn append(&mut self, t: i64, bits: u64) {
+        if self.n == 0 {
+            self.n = 1;
+            self.last_t = t;
+            self.last_bits = bits;
+            self.last_delta = 0;
+            return;
+        }
+        if self.bytes.is_empty() {
+            let interval = i128::from(t) - i128::from(self.last_t);
+            let fits = interval <= i128::from(i64::MAX);
+            let d = t.wrapping_sub(self.last_t);
+            if bits == self.last_bits && fits && (self.n == 1 || d == self.last_delta) {
+                self.last_delta = d;
+                self.last_t = t;
+                self.n += 1;
+                return;
+            }
+            // The first change: the inline samples are encoded from the
+            // empty state, then the new sample is appended.
+            let (n, f, d, v) = (
+                self.n,
+                self.first_inline(),
+                self.inline_delta(),
+                self.last_bits,
+            );
+            self.reset();
+            let mut at = f;
+            for k in 0..n {
+                if k > 0 {
+                    at = at.wrapping_add(d);
+                }
+                self.push(at, v);
+            }
+        }
+        self.push(t, bits);
+    }
 
     /// Holds samples and no bytes.
+    #[inline]
     pub fn is_inline(&self) -> bool {
-        false
+        self.n > 0 && self.bytes.is_empty()
     }
 
     /// The newest sample.
+    #[inline]
     pub fn last(&self) -> Option<(i64, u64)> {
-        None
+        (self.n > 0).then_some((self.last_t, self.last_bits))
     }
 
-    /// The oldest sample's stamp.
+    /// The oldest sample's stamp: arithmetic when evenly spaced, else one
+    /// sample decoded.
+    #[inline]
     pub fn first_t(&self) -> Option<i64> {
-        None
+        match self.n {
+            0 => None,
+            _ if self.irregular == 0 => Some(self.first_inline()),
+            _ => self.iter().next().map(|e| e.0),
+        }
     }
 
-    /// The samples with `lo < t <= hi`.
-    pub fn count_in(&self, _lo: i64, _hi: i64) -> usize {
-        0
+    /// The samples with `lo < t <= hi`: by arithmetic when evenly spaced,
+    /// else by decoding.
+    #[inline]
+    pub fn count_in(&self, lo: i64, hi: i64) -> usize {
+        if self.n == 0 || lo >= hi {
+            return 0;
+        }
+        if self.irregular == 0 {
+            return (self.rank(hi) - self.rank(lo)) as usize;
+        }
+        self.iter()
+            .take_while(|e| e.0 <= hi)
+            .filter(|e| e.0 > lo)
+            .count()
     }
 
     /// Samples held.
+    #[inline]
     pub fn len(&self) -> u32 {
-        0
+        self.n
     }
 
     /// No samples held.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        true
+        self.n == 0
     }
 
     /// The buffer's capacity in bytes.
     pub fn capacity(&self) -> usize {
-        0
+        self.bytes.capacity()
     }
 
     /// Gives back the buffer's spare capacity.
-    pub fn shrink_to_fit(&mut self) {}
+    pub fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+    }
+
+    /// Gives back the buffer's spare capacity when its length is under a
+    /// quarter of it (an inline stream's length is 0).
+    pub fn shrink_when_sparse(&mut self) {
+        if self.bytes.len() < self.bytes.capacity() / 4 {
+            self.bytes.shrink_to_fit();
+        }
+    }
 
     /// Test only: `iter()` calls on this thread.
     #[cfg(test)]
     pub fn iter_calls() -> u64 {
-        0
+        ITER_CALLS.with(Cell::get)
     }
 
     /// Test only: samples an inline iterator produced on this thread.
     #[cfg(test)]
     pub fn inline_steps() -> u64 {
-        0
+        INLINE_STEPS.with(Cell::get)
     }
 
     /// `(t, bits)` in stored order; allocates nothing.
+    #[inline]
     pub fn iter(&self) -> Iter<'_> {
-        Iter { _buf: &self.bytes }
+        #[cfg(test)]
+        ITER_CALLS.with(|c| c.set(c.get() + 1));
+        let inline = self.is_inline();
+        Iter {
+            buf: &self.bytes,
+            pos: 0,
+            left: self.n,
+            t: if inline { self.first_inline() } else { 0 },
+            delta: if inline { self.inline_delta() } else { 0 },
+            v: if inline { self.last_bits } else { 0 },
+            lead: 0,
+            trail: 0,
+            first: true,
+            inline,
+            lo: None,
+        }
     }
 
-    /// The samples with `t > lo`.
-    pub fn iter_after(&self, _lo: i64) -> Iter<'_> {
-        self.iter()
+    /// The samples with `t > lo`. An inline read starts at its first such
+    /// sample; an encoded one decodes from the start and skips the rest.
+    #[inline]
+    pub fn iter_after(&self, lo: i64) -> Iter<'_> {
+        let mut it = self.iter();
+        if it.inline {
+            let k = self.rank(lo);
+            it.left = self.n - k;
+            if k > 0 {
+                it.t = it.t.wrapping_add(i64::from(k).wrapping_mul(it.delta));
+            }
+        } else {
+            it.lo = Some(lo);
+        }
+        it
     }
 
-    /// Drops the samples with `t < cutoff`; true when it re-encoded.
-    pub fn trim_before(&mut self, _cutoff: i64, _scratch: &mut Vec<(i64, u64)>) -> bool {
-        false
+    /// Drops the samples with `t < cutoff`; true when it re-encoded. An
+    /// inline stream is trimmed by arithmetic, an encoded one by decoding
+    /// what stays into `scratch` and refilling from it.
+    pub fn trim_before(&mut self, cutoff: i64, scratch: &mut Vec<(i64, u64)>) -> bool {
+        if self.n == 0 {
+            return false;
+        }
+        if self.is_inline() {
+            let k = self.rank_before(cutoff);
+            if k == self.n {
+                self.reset();
+            } else if k > 0 {
+                // `last_t` stays, so the start moves with the count.
+                self.n -= k;
+                if self.n == 1 {
+                    self.last_delta = 0;
+                }
+            }
+            return false;
+        }
+        scratch.clear();
+        scratch.extend(self.iter().filter(|e| e.0 >= cutoff));
+        self.refill(scratch);
+        true
     }
 
     /// Clears the stream, keeping its allocation, and appends each sample.
-    pub fn refill(&mut self, _samples: &[(i64, u64)]) {}
+    pub fn refill(&mut self, samples: &[(i64, u64)]) {
+        self.reset();
+        for &(t, bits) in samples {
+            self.append(t, bits);
+        }
+    }
 
     /// The allocator's block for the buffer plus 8, or 0 with no buffer.
     pub fn block(&self) -> u64 {
-        0
+        if self.bytes.capacity() == 0 {
+            return 0;
+        }
+        // SAFETY: the pointer is the start of a live allocation the global
+        // allocator made with `malloc` (a `Vec<u8>` of nonzero capacity).
+        let usable = unsafe { libc::malloc_usable_size(self.bytes.as_ptr() as *mut libc::c_void) };
+        usable as u64 + 8
+    }
+
+    /// Back to the empty state, keeping the buffer's allocation.
+    fn reset(&mut self) {
+        let mut bytes = std::mem::take(&mut self.bytes);
+        bytes.clear();
+        *self = FloatStream {
+            bytes,
+            ..FloatStream::default()
+        };
+    }
+
+    /// The interval of an evenly spaced stream (0 with one sample).
+    #[inline]
+    fn inline_delta(&self) -> i64 {
+        if self.n >= 2 { self.last_delta } else { 0 }
+    }
+
+    /// The first stamp of an evenly spaced stream.
+    #[inline]
+    fn first_inline(&self) -> i64 {
+        let back = i128::from(self.n.saturating_sub(1)) * i128::from(self.inline_delta());
+        (i128::from(self.last_t) - back) as i64
+    }
+
+    /// For an evenly spaced stream: how many samples have `t <= x`.
+    #[inline]
+    fn rank(&self, x: i64) -> u32 {
+        let (f, d, n, x) = (
+            i128::from(self.first_inline()),
+            i128::from(self.inline_delta()),
+            i128::from(self.n),
+            i128::from(x),
+        );
+        let k = if x < f {
+            0
+        } else if d == 0 {
+            n
+        } else {
+            n.min((x - f) / d + 1)
+        };
+        k as u32
+    }
+
+    /// For an evenly spaced stream: how many samples have `t < x`.
+    fn rank_before(&self, x: i64) -> u32 {
+        if x == i64::MIN { 0 } else { self.rank(x - 1) }
+    }
+
+    /// Writes the low `n` bits of `v`, most significant first.
+    fn put(&mut self, v: u64, n: u32) {
+        let mut left = n;
+        while left > 0 {
+            if self.tail_bits == 0 || self.tail_bits == 8 {
+                self.bytes.push(0);
+                self.tail_bits = 0;
+            }
+            let room = 8 - u32::from(self.tail_bits);
+            let take = room.min(left);
+            let chunk = ((v >> (left - take)) & ((1u64 << take) - 1)) as u8;
+            let last = self.bytes.len() - 1;
+            self.bytes[last] |= chunk << (room - take);
+            self.tail_bits += take as u8;
+            left -= take;
+        }
+    }
+
+    /// Encodes one sample onto the bytes.
+    fn push(&mut self, t: i64, bits: u64) {
+        let delta = t.wrapping_sub(self.last_t);
+        let dod = delta.wrapping_sub(self.last_delta);
+        if self.n >= 1 {
+            let wide = i128::from(t) - i128::from(self.last_t) > i128::from(i64::MAX);
+            if wide || (self.n >= 2 && dod != 0) {
+                self.irregular = 1;
+            }
+        }
+        match dod {
+            0 => self.put(0, 1),
+            -8_192..=8_191 => {
+                self.put(0b10, 2);
+                self.put(dod as u64, 14);
+            }
+            -65_536..=65_535 => {
+                self.put(0b110, 3);
+                self.put(dod as u64, 17);
+            }
+            -524_288..=524_287 => {
+                self.put(0b1110, 4);
+                self.put(dod as u64, 20);
+            }
+            _ => {
+                self.put(0b1111, 4);
+                self.put(dod as u64, 64);
+            }
+        }
+        if self.n == 0 {
+            self.put(bits, 64);
+            self.lead = NO_WINDOW;
+        } else {
+            let x = bits ^ self.last_bits;
+            if x == 0 {
+                self.put(0, 1);
+            } else {
+                self.put(1, 1);
+                let lead = x.leading_zeros().min(31);
+                let trail = x.trailing_zeros();
+                if self.lead != NO_WINDOW
+                    && lead >= u32::from(self.lead)
+                    && trail >= u32::from(self.trail)
+                {
+                    self.put(0, 1);
+                    let width = 64 - u32::from(self.lead) - u32::from(self.trail);
+                    self.put(x >> self.trail, width);
+                } else {
+                    self.put(1, 1);
+                    let width = 64 - lead - trail;
+                    self.put(u64::from(lead), 5);
+                    self.put(u64::from(width % 64), 6);
+                    self.put(x >> trail, width);
+                    self.lead = lead as u8;
+                    self.trail = trail as u8;
+                }
+            }
+        }
+        self.last_t = t;
+        self.last_delta = delta;
+        self.last_bits = bits;
+        self.n += 1;
     }
 }
 
-/// The samples of a [`FloatStream`].
+/// The samples of a [`FloatStream`], `(t, bits)` in stored order.
 pub struct Iter<'a> {
-    _buf: &'a [u8],
+    buf: &'a [u8],
+    /// Bit position in `buf`.
+    pos: usize,
+    /// Samples not yet produced.
+    left: u32,
+    t: i64,
+    delta: i64,
+    v: u64,
+    lead: u32,
+    trail: u32,
+    first: bool,
+    inline: bool,
+    /// Samples with `t <= lo` are skipped; `None` skips nothing.
+    lo: Option<i64>,
+}
+
+impl Iter<'_> {
+    /// The next `n` bits (1..=64), most significant first.
+    #[inline]
+    fn get(&mut self, n: u32) -> u64 {
+        let byte = self.pos >> 3;
+        let off = (self.pos & 7) as u32;
+        let mut w = [0u8; 16];
+        let end = (byte + 9).min(self.buf.len());
+        w[..end - byte].copy_from_slice(&self.buf[byte..end]);
+        let x = u128::from_be_bytes(w);
+        self.pos += n as usize;
+        ((x << off) >> (128 - n)) as u64
+    }
+
+    #[inline]
+    fn bit(&mut self) -> bool {
+        let b = (self.buf[self.pos >> 3] >> (7 - (self.pos & 7))) & 1;
+        self.pos += 1;
+        b == 1
+    }
+
+    /// The next sample, before the `lo` filter.
+    #[inline]
+    fn step(&mut self) -> Option<(i64, u64)> {
+        if self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        if self.inline {
+            #[cfg(test)]
+            INLINE_STEPS.with(|c| c.set(c.get() + 1));
+            if self.first {
+                self.first = false;
+            } else {
+                self.t = self.t.wrapping_add(self.delta);
+            }
+            return Some((self.t, self.v));
+        }
+        let dod: i64 = if !self.bit() {
+            0
+        } else if !self.bit() {
+            sign_extend(self.get(14), 14)
+        } else if !self.bit() {
+            sign_extend(self.get(17), 17)
+        } else if !self.bit() {
+            sign_extend(self.get(20), 20)
+        } else {
+            self.get(64) as i64
+        };
+        self.delta = self.delta.wrapping_add(dod);
+        self.t = self.t.wrapping_add(self.delta);
+        if self.first {
+            self.v = self.get(64);
+            self.first = false;
+        } else if self.bit() {
+            if !self.bit() {
+                let width = 64 - self.lead - self.trail;
+                self.v ^= self.get(width) << self.trail;
+            } else {
+                let lead = self.get(5) as u32;
+                let width = match self.get(6) as u32 {
+                    0 => 64,
+                    w => w,
+                };
+                self.lead = lead;
+                self.trail = 64 - lead - width;
+                self.v ^= self.get(width) << self.trail;
+            }
+        }
+        Some((self.t, self.v))
+    }
+}
+
+/// The low `bits` bits of `v` as a two's complement number.
+#[inline]
+fn sign_extend(v: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
 }
 
 impl Iterator for Iter<'_> {
     type Item = (i64, u64);
 
+    #[inline]
     fn next(&mut self) -> Option<(i64, u64)> {
-        None
+        loop {
+            let e = self.step()?;
+            if self.lo.is_none_or(|lo| e.0 > lo) {
+                return Some(e);
+            }
+        }
     }
 }
 

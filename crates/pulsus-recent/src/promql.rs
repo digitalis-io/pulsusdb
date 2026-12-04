@@ -2,8 +2,10 @@
 //! committed in the last [`WINDOW_MS`], per tenant and series id.
 //!
 //! A sample is held exactly as ClickHouse stores it: a float as its value
-//! bits, a native histogram as its stored columns. Nothing else is held, so
-//! a series costs its samples and one map slot.
+//! bits, a native histogram as its stored columns. A series' floats are
+//! one compressed stream ([`FloatStream`]), which returns every value bit
+//! for bit. Nothing else is held, so a series costs its samples and one map
+//! slot.
 //!
 //! **What the store vouches for.** For a tenant, every sample this server
 //! committed with a stamp from [`PromqlStore::complete_since`] onwards is
@@ -22,6 +24,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use pulsus_model::{Fingerprint, HistogramColumns};
+
+use crate::stream::FloatStream;
 
 /// How far back the store holds samples (design D3).
 pub const WINDOW_MS: i64 = 900_000;
@@ -120,7 +124,7 @@ pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
 /// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
 /// lock, released between chunks.
-pub const EXPIRE_CHUNK: usize = 10_000;
+pub const EXPIRE_CHUNK: usize = 1_000;
 
 /// How far past the window a series' oldest float may lie before the sweep
 /// re-encodes the series without it.
@@ -141,7 +145,7 @@ pub struct PromqlStore {
     /// Test only: walks of a name prefix's set for unrequested ids.
     #[cfg(test)]
     set_walks: AtomicU64,
-    /// Test only: float streams re-encoded.
+    /// Test only: float streams re-encoded (`FloatStream::refill`).
     #[cfg(test)]
     rebuilds: AtomicU64,
 }
@@ -165,13 +169,15 @@ struct TenantStore {
     bytes: u64,
 }
 
+/// A series' native histograms, `(unix_milli, columns)` ascending by stamp.
+type Hists = VecDeque<(i64, Box<HistogramColumns>)>;
+
 #[derive(Default)]
 struct SeriesBuf {
     /// `(unix_milli, value bits)`, ascending.
-    floats: VecDeque<(i64, u64)>,
-    /// `(unix_milli, columns)`, ascending by stamp.
-    hists: VecDeque<(i64, Box<HistogramColumns>)>,
-    charge: u64,
+    floats: FloatStream,
+    /// `None` when the series holds no histogram.
+    hists: Option<Box<Hists>>,
     /// The series' metric name prefix, its key in `by_prefix`.
     name_prefix: u32,
 }
@@ -211,10 +217,11 @@ impl PromqlStore {
             .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
 
-    /// [`PromqlStore::commit`] once timed: each row's series is first
-    /// trimmed of what is older than the row's receipt less the window, so
-    /// a live series is kept short by its own samples and the sweep finds
-    /// little.
+    /// [`PromqlStore::commit`] once timed. A float is appended to its
+    /// series' stream, which is rebuilt only for a float older than the
+    /// newest it holds; floats are trimmed by the sweep alone. A
+    /// histogram's series is first trimmed of histograms older than the
+    /// row's receipt less the window.
     fn commit_locked(&self, rows: &[Committed<'_>]) {
         let mut guard = self.inner.write().expect("recent store lock");
         let inner = &mut *guard;
@@ -251,35 +258,37 @@ impl PromqlStore {
                         })
                     }
                 };
-                let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
-                while buf.floats.front().is_some_and(|e| e.0 < cutoff) {
-                    buf.floats.pop_front();
-                }
-                while buf.hists.front().is_some_and(|e| e.0 < cutoff) {
-                    buf.hists.pop_front();
-                }
+                let before = series_charge(buf);
                 match row.value {
                     Value::Float(bits) => {
                         let item = (row.unix_milli, bits);
-                        if buf.floats.back().is_none_or(|last| *last <= item) {
-                            buf.floats.push_back(item);
+                        if buf.floats.last().is_none_or(|last| last <= item) {
+                            buf.floats.append(item.0, item.1);
                         } else {
-                            let at = buf.floats.partition_point(|e| *e <= item);
-                            buf.floats.insert(at, item);
+                            let mut held: Vec<(i64, u64)> = buf.floats.iter().collect();
+                            let at = held.partition_point(|e| *e <= item);
+                            held.insert(at, item);
+                            buf.floats.refill(&held);
+                            self.note_rebuilds(1);
                         }
                     }
                     Value::Hist(h) => {
+                        let hists = buf.hists.get_or_insert_with(Box::default);
+                        let cutoff = row.received_ms.saturating_sub(WINDOW_MS);
+                        while hists.front().is_some_and(|e| e.0 < cutoff) {
+                            hists.pop_front();
+                        }
                         let t = row.unix_milli;
                         let item = (t, Box::new(h.clone()));
-                        if buf.hists.back().is_none_or(|last| last.0 <= t) {
-                            buf.hists.push_back(item);
+                        if hists.back().is_none_or(|last| last.0 <= t) {
+                            hists.push_back(item);
                         } else {
-                            let at = buf.hists.partition_point(|e| e.0 <= t);
-                            buf.hists.insert(at, item);
+                            let at = hists.partition_point(|e| e.0 <= t);
+                            hists.insert(at, item);
                         }
                     }
                 }
-                series_delta += recharge(buf);
+                series_delta += series_charge(buf) as i64 - before as i64;
             }
             let overhead_after = tenant_charge(name, tenant);
             let delta = series_delta + overhead_after as i64 - overhead_before as i64;
@@ -318,11 +327,13 @@ impl PromqlStore {
         inner.bytes = add(inner.bytes, map_after as i64 - map_before as i64);
     }
 
-    /// The sweep for series that stopped receiving samples: drops every
-    /// sample stamped before `now_ms - WINDOW_MS`, walking the series
-    /// [`EXPIRE_CHUNK`] at a time and taking the write lock once per chunk,
-    /// so no commit waits for a pass over the whole store. A deque left
-    /// under a quarter of its capacity is shrunk and an empty one dropped.
+    /// The sweep: drops the histograms stamped before `now_ms - WINDOW_MS`,
+    /// empties a series whose newest float is before it, and re-encodes a
+    /// series without its floats before it once its oldest float is more
+    /// than [`SLACK_MS`] before it. It walks the series [`EXPIRE_CHUNK`] at
+    /// a time and takes the write lock once per chunk, so no commit waits
+    /// for a pass over the whole store. A buffer left under a quarter of its
+    /// capacity is shrunk and an empty series dropped.
     /// After the last chunk: a series map left under a quarter is shrunk, a
     /// tenant with no series whose bound is no later than the cutoff is
     /// dropped (so dropping it never lowers its bound), and the tenant map
@@ -343,6 +354,7 @@ impl PromqlStore {
                 .collect()
         };
         let mut chunks = keys.chunks(EXPIRE_CHUNK).peekable();
+        let mut scratch: Vec<(i64, u64)> = Vec::new();
         if chunks.peek().is_none() {
             let mut guard = self.inner.write().expect("recent store lock");
             self.note_expire_hold();
@@ -363,9 +375,11 @@ impl PromqlStore {
                 // capacity, so its slots are re-charged around the run.
                 let overhead_before = tenant_charge(name, tenant);
                 let mut tenant_delta: i64 = 0;
+                let mut rebuilt = 0;
                 for (_, fp) in run {
-                    tenant_delta += sweep_series(tenant, fp, cutoff);
+                    tenant_delta += sweep_series(tenant, fp, cutoff, &mut scratch, &mut rebuilt);
                 }
+                self.note_rebuilds(rebuilt);
                 tenant_delta += tenant_charge(name, tenant) as i64 - overhead_before as i64;
                 tenant.bytes = add(tenant.bytes, tenant_delta);
                 delta += tenant_delta;
@@ -393,6 +407,14 @@ impl PromqlStore {
     #[cfg(not(test))]
     fn note_set_walk(&self) {}
 
+    #[cfg(test)]
+    fn note_rebuilds(&self, n: u64) {
+        self.rebuilds.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn note_rebuilds(&self, _n: u64) {}
+
     /// Until the store is within its budget: the tenants considered are the
     /// one holding more than half of the budget if there is one, else all;
     /// the oldest minute any of them holds is dropped from each of them, and
@@ -409,8 +431,8 @@ impl PromqlStore {
                 t.series
                     .values()
                     .filter_map(|s| {
-                        let f = s.floats.front().map(|e| e.0);
-                        let h = s.hists.front().map(|e| e.0);
+                        let f = s.floats.first_t();
+                        let h = s.hists.as_ref().and_then(|h| h.front()).map(|e| e.0);
                         match (f, h) {
                             (Some(a), Some(b)) => Some(a.min(b)),
                             (a, b) => a.or(b),
@@ -434,16 +456,18 @@ impl PromqlStore {
             };
             let minute_end = first.div_euclid(60_000) * 60_000 + 60_000;
             let mut freed: u64 = 0;
+            let mut rebuilt = 0;
             for name in targets.drain(..) {
                 let Some(tenant) = inner.tenants.get_mut(&name) else {
                     continue;
                 };
                 let before = tenant.bytes;
-                if drop_before(&name, tenant, minute_end, true) {
+                if drop_before(&name, tenant, minute_end, true, &mut rebuilt) {
                     tenant.complete_since_ms = tenant.complete_since_ms.max(minute_end);
                 }
                 freed += before - tenant.bytes;
             }
+            self.note_rebuilds(rebuilt);
             inner.bytes -= freed;
             self.evictions_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -562,20 +586,20 @@ impl PromqlStore {
                         continue;
                     };
                     held += 1;
-                    let (a, b) = (
-                        s.floats.partition_point(|e| e.0 <= read.lo),
-                        s.floats.partition_point(|e| e.0 <= read.hi),
-                    );
-                    counts.floats[i] += b - a;
-                    let in_window = b > a;
-                    let (a, b) = (
-                        s.hists.partition_point(|e| e.0 <= read.lo),
-                        s.hists.partition_point(|e| e.0 <= read.hi),
-                    );
-                    counts.hists[i] += b - a;
-                    counts.hist_heap_bytes +=
-                        s.hists.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
-                    if in_window || b > a {
+                    let nf = s.floats.count_in(read.lo, read.hi);
+                    counts.floats[i] += nf;
+                    let mut nh = 0;
+                    if let Some(h) = s.hists.as_deref() {
+                        let (a, b) = (
+                            h.partition_point(|e| e.0 <= read.lo),
+                            h.partition_point(|e| e.0 <= read.hi),
+                        );
+                        nh = b - a;
+                        counts.hist_heap_bytes +=
+                            h.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
+                    }
+                    counts.hists[i] += nh;
+                    if nf > 0 || nh > 0 {
                         counts.series[i] += 1;
                     }
                 }
@@ -634,8 +658,7 @@ impl PromqlStore {
                 let Some(s) = t.series.get(id) else {
                     continue;
                 };
-                let from = s.floats.partition_point(|e| e.0 <= read.lo);
-                for &(ts, bits) in s.floats.range(from..) {
+                for (ts, bits) in s.floats.iter_after(read.lo) {
                     if ts > read.hi {
                         break;
                     }
@@ -643,8 +666,11 @@ impl PromqlStore {
                         return Gathered::Stopped;
                     }
                 }
-                let from = s.hists.partition_point(|e| e.0 <= read.lo);
-                for (ts, h) in s.hists.range(from..) {
+                let Some(hists) = s.hists.as_deref() else {
+                    continue;
+                };
+                let from = hists.partition_point(|e| e.0 <= read.lo);
+                for (ts, h) in hists.range(from..) {
                     if *ts > read.hi {
                         break;
                     }
@@ -662,10 +688,16 @@ impl PromqlStore {
         self.inner.read().expect("recent store lock").bytes
     }
 
-    /// What the store holds, counted again from scratch.
+    /// TEST SEAM: what the store holds, counted again from scratch, which
+    /// [`PromqlStore::bytes`] keeps by deltas.
     #[doc(hidden)]
     pub fn recount_bytes(&self) -> u64 {
-        0
+        let g = self.inner.read().expect("recent store lock");
+        let mut total = map_charge(&g.tenants);
+        for (name, t) in &g.tenants {
+            total += tenant_charge(name, t) + t.series.values().map(series_charge).sum::<u64>();
+        }
+        total
     }
 
     /// The series held, over every tenant.
@@ -693,10 +725,10 @@ struct FloatsView {
 impl SeriesBuf {
     fn floats_view(&self) -> FloatsView {
         FloatsView {
-            samples: self.floats.iter().copied().collect(),
-            inline: false,
+            samples: self.floats.iter().collect(),
+            inline: self.floats.is_inline(),
             capacity: self.floats.capacity(),
-            hists: self.hists.len(),
+            hists: self.hists.as_ref().map_or(0, |h| h.len()),
         }
     }
 }
@@ -743,13 +775,14 @@ fn tenant_charge(name: &str, t: &TenantStore) -> u64 {
         + 64
 }
 
-/// A series' allocations: both deques by capacity, and each histogram's
-/// box and vectors.
+/// A series' allocations: its float stream's block, and with histograms
+/// their deque's box and slots and each histogram's box and vectors.
 fn series_charge(s: &SeriesBuf) -> u64 {
-    let hists: u64 = s.hists.iter().map(|(_, h)| hist_charge(h)).sum();
-    s.floats.capacity() as u64 * size_of::<(i64, u64)>() as u64
-        + s.hists.capacity() as u64 * size_of::<(i64, Box<HistogramColumns>)>() as u64
-        + hists
+    s.floats.block()
+        + s.hists.as_deref().map_or(0, |h| {
+            (size_of::<Hists>() + h.capacity() * size_of::<(i64, Box<HistogramColumns>)>()) as u64
+                + h.iter().map(|(_, x)| hist_charge(x)).sum::<u64>()
+        })
 }
 
 /// The heap bytes of a histogram's vectors once copied (a copy's capacity
@@ -775,29 +808,47 @@ fn hist_charge(h: &HistogramColumns) -> u64 {
         + h.custom_values.capacity() * size_of::<f64>()) as u64
 }
 
-/// Re-charges `s`, returning the change.
-fn recharge(s: &mut SeriesBuf) -> i64 {
-    let now = series_charge(s);
-    let delta = now as i64 - s.charge as i64;
-    s.charge = now;
-    delta
-}
-
-/// One series of the sweep: pops what is older than `cutoff`, shrinks a
-/// deque left under a quarter of its capacity, removes the series when
-/// empty. The change in the tenant's bytes.
-fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 {
+/// One series of the sweep, by `cutoff`: drops older histograms;
+/// empties the floats when the newest is older, re-encodes them from the
+/// cutoff when the oldest is more than [`SLACK_MS`] older; removes the
+/// series when nothing is left. Shrinks a buffer left under a quarter of
+/// its capacity. The change in the tenant's bytes; `rebuilt` counts the
+/// re-encodes.
+fn sweep_series(
+    tenant: &mut TenantStore,
+    fp: &Fingerprint,
+    cutoff: i64,
+    scratch: &mut Vec<(i64, u64)>,
+    rebuilt: &mut u64,
+) -> i64 {
     let Some(s) = tenant.series.get_mut(fp) else {
         return 0;
     };
-    while s.floats.front().is_some_and(|e| e.0 < cutoff) {
-        s.floats.pop_front();
+    let before = series_charge(s) as i64;
+    if let Some(h) = s.hists.as_deref_mut() {
+        while h.front().is_some_and(|e| e.0 < cutoff) {
+            h.pop_front();
+        }
+        if h.is_empty() {
+            s.hists = None;
+        } else if h.len() < h.capacity() / 4 {
+            h.shrink_to_fit();
+        }
     }
-    while s.hists.front().is_some_and(|e| e.0 < cutoff) {
-        s.hists.pop_front();
+    if s.floats.last().is_some_and(|l| l.0 < cutoff) {
+        s.floats = FloatStream::default();
+    } else if s
+        .floats
+        .first_t()
+        .is_some_and(|f| f < cutoff.saturating_sub(SLACK_MS))
+    {
+        if s.floats.trim_before(cutoff, scratch) {
+            *rebuilt += 1;
+        }
+        s.floats.shrink_when_sparse();
     }
-    if s.floats.is_empty() && s.hists.is_empty() {
-        let (charge, prefix) = (s.charge as i64, s.name_prefix);
+    if s.floats.is_empty() && s.hists.is_none() {
+        let prefix = s.name_prefix;
         tenant.series.remove(fp);
         forget_prefix(
             &mut tenant.by_prefix,
@@ -805,15 +856,9 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
             prefix,
             *fp,
         );
-        return -charge;
+        return -before;
     }
-    if s.floats.len() < s.floats.capacity() / 4 {
-        s.floats.shrink_to_fit();
-    }
-    if s.hists.len() < s.hists.capacity() / 4 {
-        s.hists.shrink_to_fit();
-    }
-    recharge(s)
+    series_charge(s) as i64 - before
 }
 
 /// One prefix set's slots, by capacity.
@@ -897,38 +942,54 @@ fn finish_expiry(inner: &mut Inner, cutoff: i64) {
 
 /// Drops `tenant`'s samples stamped before `before`, its series left
 /// empty, and shrinks what is left at under a quarter of its capacity —
-/// or, with `fit`, every deque that lost a sample, so an eviction always
-/// frees what it dropped. Keeps `tenant.bytes` current. Whether a sample
-/// was dropped.
-fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> bool {
+/// or, with `fit`, every buffer that lost a sample, so an eviction always
+/// frees what it dropped. Keeps `tenant.bytes` current; `rebuilt` counts
+/// the float streams re-encoded. Whether a sample was dropped.
+fn drop_before(
+    name: &str,
+    tenant: &mut TenantStore,
+    before: i64,
+    fit: bool,
+    rebuilt: &mut u64,
+) -> bool {
     let overhead_before = tenant_charge(name, tenant);
     let mut delta: i64 = 0;
     let mut lost = false;
     let mut emptied: u64 = 0;
+    let mut scratch: Vec<(i64, u64)> = Vec::new();
     let by_prefix = &mut tenant.by_prefix;
     let sets_bytes = &mut tenant.prefix_sets_bytes;
     tenant.series.retain(|fp, s| {
-        let (f0, h0) = (s.floats.len(), s.hists.len());
-        while s.floats.front().is_some_and(|e| e.0 < before) {
-            s.floats.pop_front();
+        let charge = series_charge(s);
+        let f_lost = s.floats.first_t().is_some_and(|f| f < before);
+        if f_lost && s.floats.trim_before(before, &mut scratch) {
+            *rebuilt += 1;
         }
-        while s.hists.front().is_some_and(|e| e.0 < before) {
-            s.hists.pop_front();
+        if fit && f_lost {
+            s.floats.shrink_to_fit();
+        } else {
+            s.floats.shrink_when_sparse();
         }
-        let (f_lost, h_lost) = (s.floats.len() < f0, s.hists.len() < h0);
+        let mut h_lost = false;
+        if let Some(h) = s.hists.as_deref_mut() {
+            let h0 = h.len();
+            while h.front().is_some_and(|e| e.0 < before) {
+                h.pop_front();
+            }
+            h_lost = h.len() < h0;
+            if h.is_empty() {
+                s.hists = None;
+            } else if (fit && h_lost) || h.len() < h.capacity() / 4 {
+                h.shrink_to_fit();
+            }
+        }
         lost |= f_lost || h_lost;
-        if s.floats.is_empty() && s.hists.is_empty() {
-            emptied += s.charge;
+        if s.floats.is_empty() && s.hists.is_none() {
+            emptied += charge;
             forget_prefix(by_prefix, sets_bytes, s.name_prefix, *fp);
             return false;
         }
-        if (fit && f_lost) || s.floats.len() < s.floats.capacity() / 4 {
-            s.floats.shrink_to_fit();
-        }
-        if (fit && h_lost) || s.hists.len() < s.hists.capacity() / 4 {
-            s.hists.shrink_to_fit();
-        }
-        delta += recharge(s);
+        delta += series_charge(s) as i64 - charge as i64;
         true
     });
     shrink_maps(tenant);
@@ -1039,9 +1100,14 @@ mod tests {
                 + name.len() as u64
                 + 64;
             for sb in t.series.values() {
-                total += sb.floats.capacity() as u64 * 16
-                    + sb.hists.capacity() as u64 * size_of::<(i64, Box<HistogramColumns>)>() as u64;
-                for (_, h) in &sb.hists {
+                total += sb.floats.block();
+                let Some(hists) = sb.hists.as_deref() else {
+                    continue;
+                };
+                total += (size_of::<VecDeque<(i64, Box<HistogramColumns>)>>()
+                    + hists.capacity() * size_of::<(i64, Box<HistogramColumns>)>())
+                    as u64;
+                for (_, h) in hists {
                     total += size_of::<HistogramColumns>() as u64
                         + (h.pos_span_offsets.capacity() * 4
                             + h.pos_span_lengths.capacity() * 4
@@ -1972,7 +2038,7 @@ mod tests {
                             (0, _) if ids[0][..3].contains(&id) => {
                                 Some((now - now % 15_000, 1.0f64.to_bits()))
                             }
-                            (0, _) if next() % 20 == 0 => {
+                            (0, _) if next().is_multiple_of(20) => {
                                 Some((now + FUTURE_MS + 1 + (next() % 1_000) as i64, next()))
                             }
                             (0, _) => Some((now - (next() % 5_000) as i64, next())),
