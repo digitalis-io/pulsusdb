@@ -1,7 +1,7 @@
 # CostQL technical design: the resource map, allocation and the hourly timer
 
 **Design only. Nothing in this document is built.** Part of #923 (epic #921), one of three documents under
-[`technical-design.md`](technical-design.md), which holds the shared decisions (T1 to T25), the owner's
+[`technical-design.md`](technical-design.md), which holds the shared decisions (T1 to T26), the owner's
 decisions on #923 and the parts list. The high-level design ([`design.md`](design.md), "the HLD") binds
 it; the owner's decision Q7 ("Q1-Q8 - yes to all", 2026-12-03, recorded in the index §2) sets how late
 telemetry is found.

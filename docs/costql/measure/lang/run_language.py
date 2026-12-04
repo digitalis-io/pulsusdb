@@ -67,10 +67,14 @@ q(f"INSERT INTO cost_resource_map {MAPCOLS} VALUES ('tN', 'vm-n1', 'auto', 'node
   "('tm', 'vm-1', 'auto', 'node', map('node', 'n-1'), 'kube_node_info', [], now(), now(), 0, now64(3)), ('tm', 'vm-2', 'auto', 'node', map('node', 'n-2'), 'kube_node_info', [], now(), now(), 0, now64(3)), "
   "('est', 'vmE', 'auto', 'node', map('node', 'nE'), 'kube_node_info', [toUInt128(12345)], now(), now(), 0, now64(3))")
 q("INSERT INTO cost_resource_map " + MAPCOLS + " SELECT '', concat('vm-node-', toString(number)), 'auto', 'node', map('node', concat('node-', toString(number))), 'kube_node_info', [], now(), now(), 0, now64(3) FROM numbers(6)")
+q(f"INSERT INTO cost_resource_map {MAPCOLS} VALUES ('', 'vm-kn1', 'auto', 'node', map('node', 'n1'), 'kube_node_info', [], now(), now(), 0, now64(3))")
+
 q("INSERT INTO metric_series (org_id, day, fingerprint, metric_name, hours) VALUES ('est', '2026-12-03', 12345, 'kube_node_info', 16383)")
 END = 1796302800
 tenant0 = open(os.path.join(M, 'tenant0.sql')).read().replace('INSERT INTO cost_usage', 'INSERT INTO cost_usage')
 if q("SELECT count() FROM cost_usage WHERE org_id = ''") == '0': q(tenant0)
+if q("SELECT count() FROM cost_usage WHERE org_id = '' AND ResourceId = 'vm-kn1'") == '0':
+    q(rows('', [('billed', 'USD', N2, J1, '2026-12-02 13:00:00', '2026-12-03 13:00:00', 'vm-kn1', 'Compute', 24, 'map()')]))
 # ------------------------------------------------------------------ the statements
 def rowsof(r): return sorted(l for l in r.split('\n') if l)
 def pick(r): return sorted('\t'.join([x.split('\t')[1], x.split('\t')[3]]) for x in r.split('\n') if x)
@@ -97,6 +101,15 @@ r = run('L1', dict(NOV, S=S_, E=E_)); ans('L1', 'a window ending at a fractional
 gs_ = T('2026-11-10 00:00:00.500')
 r = run('L4', dict(NOV, gs=gs_, step='86400000', n='3', r='86400000'))
 ans('L4', 'a range query starting at 2026-11-10 00:00:00.500, 1 d steps: every point against the sum worked in integers', [bycur(r, k) for k in range(3)], [worked(int(gs_) + k * 86400000 - 86400000, int(gs_) + k * 86400000) for k in range(3)])
+DAILY = dict(NOV, gs=T('2026-11-02 00:00:00'), step='86400000', n='30', r='86400000')
+def totals(r):
+    out = {}
+    for x in r.split('\n'):
+        if x:
+            c_ = dict(eval(x.split('\t')[1]))['BillingCurrency']; out[c_] = round(out.get(c_, 0) + float(x.split('\t')[3]), 9)
+    return out
+r = run('L4', DAILY); ans('L4', "November's daily chart, first point 2026-11-02, last 2026-12-01, 1 d step: the points' sum is calendar November", totals(r), {'EUR': 10.0, 'USD': 200.0})
+r = run('L4', dict(DAILY, t="'tp'")); ans('L4', "the same chart over the point charges: 2026-11-01 00:00 is outside it, 2026-12-01 00:00 at its last point", sorted((x.split('\t')[2], x.split('\t')[3]) for x in r.split('\n') if x), [('29', '2')])
 r = run('L1', dict(NOV, t="'tp'")); ans('L1', 'point charges at 2026-11-01 00:00 (1) and 2026-12-01 00:00 (2): calendar November, (S, E], counts the second only', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"])
 EST = {'t': "'est'", 'S': T(N2), 'E': T('2026-12-03 14:30:00'), 'W': T('2026-12-03 14:30:00')}
 r = run('L5', EST); ans('L5', 'E5: billed and estimated, December to 14:30', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t20", "[('BillingCurrency','USD'),('cost_source','estimated')]\t8"])
@@ -108,7 +121,7 @@ r = r7 = run('L7', dict(D9, **{'metric part': mp(f'metric-e7-{layout}.sql')})); 
 ans('L7', 'E7 one statement: the cost part and the metric part', sorted(x.split('\t')[0] + ' ' + x.split('\t')[2] + ' ' + x.split('\t')[4] for x in r.split('\n')), sorted(["0 [('BillingCurrency','USD'),('cost_source','allocated')] 17.28", "1 [] 19094400", "1 [('','')] 0"]))
 r = r8 = run('L8', dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000', **{'metric part': mp(f'metric-e8-{layout}.sql')}))
 m8 = q(mp(f'metric-e8-{layout}.sql'))
-ans('L8', 'E8 one statement: cost rows; metric rows against the metric part sent alone; node-0 at step 0', [str(sum(1 for x in r.split('\n') if x.startswith('0\t'))), sorted('\t'.join(x.split('\t')[2:5]) for x in r.split('\n') if x.startswith('1\t')) == sorted('\t'.join(x.split('\t')[:3]) for x in m8.split('\n') if x), sorted(x.split('\t')[4] for x in r.split('\n') if x.startswith('0\t') and "'node-0'" in x and x.split('\t')[3] == '0')[0]], ['144', True, '0.5'])
+ans('L8', 'E8 one statement: cost rows; metric rows against the metric part sent alone; node-0 at step 0', [str(sum(1 for x in r.split('\n') if x.startswith('0\t'))), sorted('\t'.join(x.split('\t')[2:5]) for x in r.split('\n') if x.startswith('1\t')) == sorted('\t'.join(x.split('\t')[:3]) for x in m8.split('\n') if x), sorted(x.split('\t')[4] for x in r.split('\n') if x.startswith('0\t') and "'node-0'" in x and x.split('\t')[3] == '0')[0]], ['168', True, '0.5'])
 r = run('L9', dict(NOV, t="'tm'")); ans('L9', 'E9 over three billed nodes, two mapped', pick(r), ["[('BillingCurrency','USD'),('ResourceId','vm-3'),('ServiceName','Compute'),('cost_source','billed')]\t1"])
 r = run('L10', NN); ans('L10', "a series leaf: each pod's value, carrying the map-only label cluster", sorted(x.split('\t')[3] + (' cluster c1' if "('cluster','c1')" in x else ' no cluster') for x in r.split('\n') if "'pod'," in x), ['12 cluster c1', '6 cluster c1'])
 r = run('L11', NN); ans('L11', 'a group leaf: the pods of checkout-api on n1', pick(r), ["[('BillingCurrency','USD'),('cost_source','allocated'),('pod','a')]\t1"])
@@ -137,6 +150,24 @@ cost13 = sorted('\t'.join(u[1:6]) for u in U if u[0] == '0')
 def costrows(rr, union): return sorted('\t'.join(x.split('\t')[1:] if union else x.split('\t')) for x in rr.split('\n') if x and (not union or x.startswith('0\t')))
 r14 = run('L14', D9); ans('L14', 'E7 and E10 on a cluster: the cost statement alone gives the cost rows of [L7] and of [L13], exactly, and the cost 17.28', [costrows(r14, False), costrows(r14, False), [x.split('\t')[3] for x in costrows(r14, False)]], [costrows(r7, True), cost13, ['17.28']])
 r15 = run('L15', dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000')); ans('L15', 'E8 on a cluster: the cost statement alone gives the cost rows of [L8]', costrows(r15, False), costrows(r8, True))
+# E8's quotient on node n1, whose pods' CPU counters two scraper replicas send: the cost part and the published
+# metric part of [L8] (measure/sql/metric-e8-<layout>.sql), cost over core-hours used, at 1 h and, with the
+# statement's grid header set to 30 min, at 30 min. The metric part has one row per container (the max over
+# the replicas); the engine sums by node.
+def e8_quotient(rr):
+    cost, used = {}, {}
+    for x in rr.split('\n'):
+        f_ = x.split('\t')
+        if not x or "('node','n1')" not in f_[2]: continue
+        if f_[0] == '0': cost[int(f_[3])] = float(f_[4])
+        else: used[int(f_[3])] = used.get(int(f_[3]), 0) + float(f_[4])
+    return [sorted({round(cost[g] / (used[g] / 3600), 6) for g in cost if g in used}), len(cost), len(used)]
+ans('L8', 'E8 for n1 at 1 h steps through [L8] and the published metric part: the quotient at every step; cost and metric points', e8_quotient(r8), [[0.666667], 24, 24])
+M8 = mp(f'metric-e8-{layout}.sql'); H1 = M8.split('\n', 1)[0]
+assert H1 == f'WITH {(END - 86400 + 3600) * 1000} AS grid_start, 3600000 AS grid_step, 24 AS grid_n, 3600000 AS range_ms', H1
+M8h = f'WITH {(END - 86400 + 1800) * 1000} AS grid_start, 1800000 AS grid_step, 48 AS grid_n, 1800000 AS range_ms\n' + M8.split('\n', 1)[1]
+r8h = run('L8', dict(D9, gs=str((END - 86400 + 1800) * 1000), step='1800000', n='48', r='1800000', **{'metric part': M8h}))
+ans('L8', 'E8 for n1 at 30 min steps, the same statements with the grid set to 30 min', e8_quotient(r8h), [[0.666667], 48, 48])
 r16 = [x.split('\t') for x in run('L16', sub13).split('\n') if x]
 ans('L16', 'E10 on a cluster: the metric statement alone gives the sample and label rows of [L13]', [sorted('\t'.join(u[1:6]) for u in r16 if u[0] == '1'), sorted('\t'.join([u[2], u[6], u[7]]) for u in r16 if u[0] == '2')], want[1:])
 missing = sorted(set(STMT) - {l for l in re.findall(r'== \[(L\d+)\]', open(f'{out}/statements-{layout}.txt').read())})

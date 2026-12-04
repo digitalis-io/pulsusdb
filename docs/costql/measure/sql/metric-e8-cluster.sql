@@ -1,11 +1,9 @@
 WITH 1796220000000 AS grid_start, 3600000 AS grid_step, 24 AS grid_n, 3600000 AS range_ms
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
-  arrayCumSum(arrayPushFront(vs, 0.)) AS t,
-  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,
-  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),
-           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,
-  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg
+  arrayFilter(x -> NOT isNaN(x), vs) AS nn,
+  arrayMax(nn) AS extremum,
+  if(empty(nn), vs[-1], arrayFirst(x -> x = extremum, nn)) AS agg
 FROM (
   SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
   FROM (
@@ -21,7 +19,7 @@ FROM (
         if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,
         if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,
         if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,
-        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,
+        (sampled + d_start + d_end) / sampled AS factor,
         result * factor AS v
     FROM (
       SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st
@@ -90,7 +88,7 @@ WHERE org_id = ''
         )
       ) AS s
       INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, arrayFilter(kv -> kv.1 IN ('node'), JSONExtractKeysAndValues(l, 'String')) AS gkey
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, arrayFilter(kv -> kv.1 IN ('node', 'namespace', 'pod', 'container'), JSONExtractKeysAndValues(l, 'String')) AS gkey
         FROM (
           SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
           FROM metric_labels_dist
