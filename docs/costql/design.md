@@ -470,7 +470,8 @@ The query sets the window (D30). At each evaluation time `t`, `sum_over_time(eff
 `(t − r, t]`: `t` is the request's `time`, or each step of a range query at any step; `@ e` fixes it at
 `e`; `offset o` moves the window back by `o`. Each row counts by the share of its charge period inside
 the window (D11). A month is written with its length and its end, in UTC: November 2026 is
-`[30d] @ 1796083200` (`@` the first instant of December). A billing period is a label, `BillingPeriodStart`:
+`[30d] @ 1796083200` (`@` the first instant of December; the window is `(S, E]`, so a charge with no length
+at exactly midnight on the 1st falls in the month before). A billing period is a label, `BillingPeriodStart`:
 `billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}` over a window holding every charge period of
 those rows gives the November invoice.
 

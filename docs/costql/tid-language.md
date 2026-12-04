@@ -12,7 +12,9 @@ Every SQL statement below carries a label such as `[L5]`. Each was run, as shown
 filled, on a single node and on a two-shard cluster of ClickHouse 26.8.21.10, over the tables of
 [`tid-ingest.md`](tid-ingest.md) §1 and [`tid-allocation.md`](tid-allocation.md); the runs and each answer
 against its hand-worked value are in [`measure/lang/`](measure/lang/) (§10). Placeholders: `{{db}}` the
-database, `{t}` the tenant, `{S}` and `{E}` an instant leaf's window `(S, E]`, `{W}` the request's wall clock, `{dist}` the
+database, `{t}` the tenant, `{S}` and `{E}` an instant leaf's window `(S, E]`, `{W}` the request's wall clock,
+`{gs}`, `{step}`, `{n}` and `{r}` a range leaf's first point, step, point count and range; every instant and
+length is in integer milliseconds, as the planner holds them (`PlanParams`, `crates/pulsus-promql/src/plan.rs:42`), `{dist}` the
 `_dist` suffix on a cluster and nothing on one node.
 
 ## 1. What a cost series is
@@ -34,16 +36,19 @@ each evaluation time `t` is `(t − r, t]`, as for any range selector. `t` is wh
 | `/api/v1/query_range?start&end&step`, at any step | every point `t_k = start + k × step`; `(t_k − r, t_k]` |
 | `c[r] @ e` | `t = e` at every point; `(e − r, e]` |
 | `c[r] offset o` | `t − o`; `(t − o − r, t − o]` |
-| `c[r] @ e offset o` | `(e − o − r, e − o]` |
+| `c[r] @ e offset o` | `(e − o − r, e − o]` at every point |
 
-A row counts by the share of its charge period inside the window (D11); a row whose charge period has no
-length counts whole if its instant lies in the window. Windows are absolute instants; ranges are fixed
-lengths (`30d` is 30 × 86,400 s), and a calendar month is written with its own length.
+A row counts by the share of its charge period inside the window (D11), the overlap and the charge
+period both in milliseconds, so a request time such as `…12:00:00.500` loses nothing; a row whose charge
+period has no length counts whole if its instant lies in the window. Windows are absolute instants;
+ranges are fixed lengths (`30d` is 30 × 86,400 s), and a calendar month is written with its own length.
 
 | month-end report for November 2026, UTC | written | exact for |
 |---|---|---|
-| the calendar month | `sum_over_time(effective_cost[30d] @ 1796083200)`: `@` the first instant of December, `[30d]` November's length | **the month's cost**: each row by the share charged inside November, exactly as D11 defines it |
-| the November invoice | `sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600)`: the rows the provider bills in the November billing period, in a window from 2026-10-01 to 2027-01-01 | **the invoice**, provided every row of that billing period is charged inside the window, as fixture F's are |
+| the calendar month | `sum_over_time(effective_cost[30d] @ 1796083200)`: `@` the first instant of December, `[30d]` November's length | **the month's cost**: each row by the share charged inside November, exactly as D11 defines it. A point charge (no length) at exactly 2026-12-01 00:00 counts in this window and one at 2026-11-01 00:00 in October's, since the window is `(S, E]` where the calendar is `[S, E)` |
+| the November invoice | `sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600)`: the rows the provider bills in the November billing period, in a window from 2026-10-01 to 2027-01-01 | **the invoice**, provided every row of that billing period is charged inside the window, as fixture F's are. The matcher does not widen the window: over calendar November alone it gives USD 230, not 250 |
+
+Outside CostQL, the November invoice is also one direct-SQL sum: `BilledCost` over `cost_usage_focus` (billed rows only) for the tenant and `BillingPeriodStart = '2026-11-01 00:00:00'`, grouped by `BillingAccountId` and `BillingCurrency`; it needs no window.
 
 ## 3. Planning
 
@@ -66,8 +71,8 @@ answers for it (T9); its window is §2's.
 `QueryPlan` (`crates/pulsus-promql/src/plan.rs:975`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
 position, kind, amount, matchers (all but `cost_source`), the sources its `cost_source` matchers accept
 (none: `billed` only), its range `r`, its `@` and `offset` as the selector carries them and, for sum and
-group, its grouping after the rewrite. A leaf with `@` is read once, at `e`, and its one point serves
-every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
+group, its grouping after the rewrite. A leaf with `@` is read once, its window ending at `e − o` (`o`
+zero without `offset`), and that one point serves every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
 `start − o`. Every cost selector plans to a new `PlanExpr::CostInput { leaf, self_pos }` and adds no
 `SelectorSpec`. **The rewrite of HLD §7.4**: every aggregation whose input holds a cost selector groups
 `by (L ∪ {BillingCurrency, cost_source})`, or `without (L ∖ {BillingCurrency, cost_source})`, or
@@ -136,7 +141,7 @@ owner's revision of Q8, after D9 measured the one statement at about 30 % more C
 | layout | statements | what they are |
 |---|---|---|
 | single node | 1 | the cost parts and the metric parts, each padded to one row type and tagged by a first column `part`, joined by `UNION ALL` (`[L7]`, `[L8]`, `[L13]`) |
-| cluster (the read path uses the `_dist` tables) | 2 | the cost statement (`[L14]` for E7 and E10, `[L15]` for E8); the metric parts in one statement, a single part sent as `main` sends it (E7, E8), several joined by `UNION ALL` as above (`[L16]` for E10). The two are sent at once on the pinned endpoint |
+| cluster (the read path uses the `_dist` tables) | 2 | the cost statement: `[L14]` for E7 and E10 is `[L7]`'s part 0 sent alone, `[L15]` for E8 `[L8]`'s; the metric parts in one statement, a single part sent as `main` sends it (E7, E8), several joined by `UNION ALL` as above (`[L16]` for E10). The two are sent at once on the pinned endpoint |
 
 | the metric part `main` would send | as a part |
 |---|---|
@@ -186,7 +191,7 @@ single node and two on a cluster. The fixtures (§10) give each a hand-worked an
 | example | statement | answer checked |
 |---|---|---|
 | E1 `sum by (RegionId) (sum_over_time(effective_cost{ServiceName="Virtual Machines"}[30d] @ 1796083200))`, November | `[L1]` | fixture F: USD 200, EUR 10 |
-| E2 `sum by (BillingAccountId) (sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600))`, the November invoice | `[L2]` | USD 250, EUR 10 |
+| E2 `sum by (BillingAccountId) (sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600))`, the November invoice | `[L2]` | USD 250, EUR 10; with `[30d] @ 1796083200`, USD 230, EUR 10 |
 | E3 `sum(sum_over_time(list_cost[30d] @ 1796083200)) - sum(sum_over_time(effective_cost[30d] @ 1796083200))` | `[L3]`, two leaves | each leaf USD 200, EUR 10 |
 | E4 `sum by (ServiceName) (sum_over_time(effective_cost[1d]))`, a range from 2026-11-10 at 1 d | `[L4]` | USD 180, EUR 10 at 2026-11-11 only |
 | E5 `sum by (cost_source) (sum_over_time(effective_cost{cost_source=~"billed\|estimated"}[2d14h30m]))` at `time` 2026-12-03 14:30, month to date | `[L5]` | billed 20, estimated 8 |
@@ -209,13 +214,13 @@ to 2027-01-01, E5's and the estimate's from 2026-12-01 to 2026-12-03 14:30.
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('RegionId', ifNull(toString(c.RegionId), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
   AND c.ServiceName = 'Virtual Machines'
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
@@ -224,13 +229,13 @@ GROUP BY gid, gi
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingAccountId', ifNull(toString(c.BillingAccountId), '')), ('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.BilledCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.BilledCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
   AND c.BillingPeriodStart = toDateTime('2026-11-01 00:00:00', 'UTC')
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
@@ -239,41 +244,41 @@ GROUP BY gid, gi
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.ListCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.ListCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 UNION ALL
 SELECT toUInt16(1) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
 ```sql
--- [L4] E4: a range query; {gs} the first point, {step}, {n} points, {r} the range, in seconds
+-- [L4] E4: a range query; {gs} the first point, {step}, {n} points, {r} the range, in milliseconds
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
 FROM (
   SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('ServiceName', ifNull(toString(c.ServiceName), '')), ('cost_source', toString(c.cost_source))])) AS gid,
-         toInt64(toUnixTimestamp(c.ChargePeriodStart)) AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) AS ce,
+         toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
          arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - {gs}) / {step})))),
                          toUInt32(least({n}, greatest(0, toInt64(ceil((ce + {r} - {gs}) / {step}))))))) AS gi,
          {gs} + gi * {step} AS t,
          if(ce = cs, toInt64(cs > t - {r} AND cs <= t), least(ce, t) - greatest(cs, t - {r})) AS overlap,
          c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
-         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS op
+         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS op
   FROM {{db}}.cost_usage AS c
   WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-    AND c.ChargePeriodStart <= toDateTime({gs} + ({n} - 1) * {step}, 'UTC') AND c.ChargePeriodEnd >= toDateTime({gs} - {r}, 'UTC')
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({gs} + ({n} - 1) * {step}, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli({gs} - {r}, 'UTC')
 )
 WHERE overlap > 0
 GROUP BY gid, gi
@@ -284,28 +289,29 @@ GROUP BY gid, gi
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 UNION ALL
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArray(op) AS open
 FROM (
   SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(r.BillingCurrency), '')), ('cost_source', 'estimated')])) AS gid, toUInt32(0) AS gi,
-         r.EffectiveCost * toDecimal64(least(h + 3600, {E}) - greatest(h, {S}), 0) / toDecimal64(dateDiff('second', r.ChargePeriodStart, r.ChargePeriodEnd), 0) AS part,
+         r.EffectiveCost * toDecimal64(least(toInt64(toUnixTimestamp(h)) * 1000 + 3600000, {E}) - greatest(toInt64(toUnixTimestamp(h)) * 1000, {S}), 0)
+           / toDecimal64(toInt64(toUnixTimestamp(r.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(r.ChargePeriodStart)) * 1000, 0) AS part,
          (toString(r.source_provider), toYYYYMM(r.BillingPeriodStart)) AS op
   FROM (
     SELECT c.*, a.active AS active
     FROM {{db}}.cost_usage AS c
     INNER JOIN (SELECT ResourceId, max(ChargePeriodEnd) AS last_end FROM {{db}}.cost_usage
-                WHERE org_id = {t} AND cost_source = 'billed' AND BillingPeriodEnd > {W}
+                WHERE org_id = {t} AND cost_source = 'billed' AND BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')
                 GROUP BY ResourceId) AS e ON c.ResourceId = e.ResourceId
     INNER JOIN (SELECT p.ResourceId AS ResourceId, groupUniqArray(toDateTime(s.day, 'UTC') + toIntervalHour(bit)) AS active
                 FROM (SELECT fingerprint, day, hours FROM {{db}}.metric_series{dist}
-                      WHERE org_id = {t} AND day >= toDate({S})
+                      WHERE org_id = {t} AND day >= toDate(fromUnixTimestamp64Milli({S}, 'UTC'))
                         AND fingerprint IN (SELECT arrayJoin(map_fps) FROM (SELECT ResourceId, argMax(presence_fingerprints, (origin = 'manual', updated_at)) AS map_fps
                                                                       FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId))) AS s
                 INNER JOIN (SELECT ResourceId, arrayJoin(map_fps) AS fp FROM (SELECT ResourceId, argMax(presence_fingerprints, (origin = 'manual', updated_at)) AS map_fps
@@ -313,10 +319,12 @@ FROM (
                 ARRAY JOIN range(24) AS bit
                 WHERE bitTest(s.hours, bit)
                 GROUP BY ResourceId) AS a ON c.ResourceId = a.ResourceId
-    WHERE c.org_id = {t} AND c.cost_source = 'billed' AND c.BillingPeriodEnd > {W}
+    WHERE c.org_id = {t} AND c.cost_source = 'billed' AND c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')
       AND c.ChargePeriodEnd = e.last_end AND c.ChargePeriodEnd > c.ChargePeriodStart
   ) AS r
-  ARRAY JOIN arrayFilter(x -> x >= r.ChargePeriodEnd AND x + 3600 <= least(r.BillingPeriodEnd, {W}) AND x < {E} AND x + 3600 > {S}, r.active) AS h
+  ARRAY JOIN arrayFilter(x -> x >= r.ChargePeriodEnd
+                                AND toInt64(toUnixTimestamp(x)) * 1000 + 3600000 <= least(toInt64(toUnixTimestamp(r.BillingPeriodEnd)) * 1000, {W})
+                                AND toInt64(toUnixTimestamp(x)) * 1000 < {E} AND toInt64(toUnixTimestamp(x)) * 1000 + 3600000 > {S}, r.active) AS h
 )
 GROUP BY gid, gi
 ```
@@ -326,14 +334,14 @@ GROUP BY gid, gi
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('namespace', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace'])), ('workload', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'workload'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['workload'], mapContains(c.x_columns, 'workload'), c.x_columns['workload'], c.Tags['workload']))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
 WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
@@ -343,15 +351,15 @@ SELECT toUInt8(0) AS part, leaf, gid, gi, agg, open FROM (
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
 WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
   AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace']) = 'checkout'
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 )
 UNION ALL
@@ -366,18 +374,18 @@ SELECT toUInt8(0) AS part, leaf, gid, gi, agg, open FROM (
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
 FROM (
   SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('node', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'node'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['node'], mapContains(c.x_columns, 'node'), c.x_columns['node'], c.Tags['node']))])) AS gid,
-         toInt64(toUnixTimestamp(c.ChargePeriodStart)) AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) AS ce,
+         toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
          arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - {gs}) / {step})))),
                          toUInt32(least({n}, greatest(0, toInt64(ceil((ce + {r} - {gs}) / {step}))))))) AS gi,
          {gs} + gi * {step} AS t,
          if(ce = cs, toInt64(cs > t - {r} AND cs <= t), least(ce, t) - greatest(cs, t - {r})) AS overlap,
          c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
-         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS op
+         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS op
   FROM {{db}}.cost_usage AS c
   LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
   WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-    AND c.ChargePeriodStart <= toDateTime({gs} + ({n} - 1) * {step}, 'UTC') AND c.ChargePeriodEnd >= toDateTime({gs} - {r}, 'UTC')
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({gs} + ({n} - 1) * {step}, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli({gs} - {r}, 'UTC')
 )
 WHERE overlap > 0
 GROUP BY gid, gi
@@ -393,15 +401,15 @@ SELECT toUInt8(1) AS part, toUInt16(0) AS leaf, gid, gi, agg, CAST([], 'Array(Tu
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('ResourceId', ifNull(toString(c.ResourceId), '')), ('ServiceName', ifNull(toString(c.ServiceName), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
 WHERE c.org_id = {t} AND c.cost_source IN ('billed')
   AND ifNull(m.chosen_rule, '') = ''
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
@@ -414,15 +422,15 @@ SELECT toUInt16(0) AS leaf,
        groupUniqArrayIf(op.1, op.2) AS open
 FROM (
   SELECT mapUpdate(mapUpdate(mapUpdate(c.Tags, c.x_columns), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)), map('AllocatedMethodId', ifNull(toString(c.AllocatedMethodId), ''), 'AllocatedResourceId', ifNull(toString(c.AllocatedResourceId), ''), 'AllocatedResourceName', ifNull(toString(c.AllocatedResourceName), ''), 'AvailabilityZone', ifNull(toString(c.AvailabilityZone), ''), 'BillingAccountId', ifNull(toString(c.BillingAccountId), ''), 'BillingAccountName', ifNull(toString(c.BillingAccountName), ''), 'BillingAccountType', ifNull(toString(c.BillingAccountType), ''), 'BillingCurrency', ifNull(toString(c.BillingCurrency), ''), 'CapacityReservationId', ifNull(toString(c.CapacityReservationId), ''), 'CapacityReservationStatus', ifNull(toString(c.CapacityReservationStatus), ''), 'ChargeCategory', ifNull(toString(c.ChargeCategory), ''), 'ChargeClass', ifNull(toString(c.ChargeClass), ''), 'ChargeDescription', ifNull(toString(c.ChargeDescription), ''), 'ChargeFrequency', ifNull(toString(c.ChargeFrequency), ''), 'CommitmentDiscountCategory', ifNull(toString(c.CommitmentDiscountCategory), ''), 'CommitmentDiscountId', ifNull(toString(c.CommitmentDiscountId), ''), 'CommitmentDiscountName', ifNull(toString(c.CommitmentDiscountName), ''), 'CommitmentDiscountStatus', ifNull(toString(c.CommitmentDiscountStatus), ''), 'CommitmentDiscountType', ifNull(toString(c.CommitmentDiscountType), ''), 'CommitmentDiscountUnit', ifNull(toString(c.CommitmentDiscountUnit), ''), 'ConsumedUnit', ifNull(toString(c.ConsumedUnit), ''), 'HostProviderName', ifNull(toString(c.HostProviderName), ''), 'InvoiceDetailId', ifNull(toString(c.InvoiceDetailId), ''), 'InvoiceId', ifNull(toString(c.InvoiceId), ''), 'InvoiceIssuerName', ifNull(toString(c.InvoiceIssuerName), ''), 'PricingCategory', ifNull(toString(c.PricingCategory), ''), 'PricingCurrency', ifNull(toString(c.PricingCurrency), ''), 'PricingUnit', ifNull(toString(c.PricingUnit), ''), 'ProviderName', ifNull(toString(c.ProviderName), ''), 'PublisherName', ifNull(toString(c.PublisherName), ''), 'RegionId', ifNull(toString(c.RegionId), ''), 'RegionName', ifNull(toString(c.RegionName), ''), 'ResourceId', ifNull(toString(c.ResourceId), ''), 'ResourceName', ifNull(toString(c.ResourceName), ''), 'ResourceType', ifNull(toString(c.ResourceType), ''), 'ServiceCategory', ifNull(toString(c.ServiceCategory), ''), 'ServiceName', ifNull(toString(c.ServiceName), ''), 'ServiceSubcategory', ifNull(toString(c.ServiceSubcategory), ''), 'SkuId', ifNull(toString(c.SkuId), ''), 'SkuMeter', ifNull(toString(c.SkuMeter), ''), 'SkuPriceId', ifNull(toString(c.SkuPriceId), ''), 'SubAccountId', ifNull(toString(c.SubAccountId), ''), 'SubAccountName', ifNull(toString(c.SubAccountName), ''), 'SubAccountType', ifNull(toString(c.SubAccountType), ''), 'ServiceProviderName', toString(c.service_provider_name), 'BillingPeriodStart', formatDateTime(c.BillingPeriodStart, '%Y-%m-%dT%H:%i:%SZ', 'UTC'), 'BillingPeriodEnd', formatDateTime(c.BillingPeriodEnd, '%Y-%m-%dT%H:%i:%SZ', 'UTC'), 'cost_source', toString(c.cost_source), 'map_rule', ifNull(m.chosen_rule, ''))) AS lset,
-         c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0) AS part,
-         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS op
+         c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0) AS part,
+         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS op
   FROM {{db}}.cost_usage AS c
   LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
   WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
   AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace']) = 'checkout'
-    AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 )
 GROUP BY gid, gi
 ```
@@ -433,13 +441,13 @@ SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('pod', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'pod'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['pod'], mapContains(c.x_columns, 'pod'), c.x_columns['pod'], c.Tags['pod']))])) AS gid,
        toUInt32(0) AS gi,
        toFloat64(1) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
 WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
   AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace']) = 'checkout' AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'workload'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['workload'], mapContains(c.x_columns, 'workload'), c.x_columns['workload'], c.Tags['workload']) = 'checkout-api' AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'node'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['node'], mapContains(c.x_columns, 'node'), c.x_columns['node'], c.Tags['node']) = 'n1'
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 ```
 
@@ -448,17 +456,18 @@ GROUP BY gid, gi
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(1) AS agg, groupUniqArray(op) AS open
 FROM (
   SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(r.BillingCurrency), '')), ('cost_source', 'estimated')])) AS gid, toUInt32(0) AS gi,
-         r.EffectiveCost * toDecimal64(least(h + 3600, {E}) - greatest(h, {S}), 0) / toDecimal64(dateDiff('second', r.ChargePeriodStart, r.ChargePeriodEnd), 0) AS part,
+         r.EffectiveCost * toDecimal64(least(toInt64(toUnixTimestamp(h)) * 1000 + 3600000, {E}) - greatest(toInt64(toUnixTimestamp(h)) * 1000, {S}), 0)
+           / toDecimal64(toInt64(toUnixTimestamp(r.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(r.ChargePeriodStart)) * 1000, 0) AS part,
          (toString(r.source_provider), toYYYYMM(r.BillingPeriodStart)) AS op
   FROM (
     SELECT c.*, a.active AS active
     FROM {{db}}.cost_usage AS c
     INNER JOIN (SELECT ResourceId, max(ChargePeriodEnd) AS last_end FROM {{db}}.cost_usage
-                WHERE org_id = {t} AND cost_source = 'billed' AND BillingPeriodEnd > {W}
+                WHERE org_id = {t} AND cost_source = 'billed' AND BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')
                 GROUP BY ResourceId) AS e ON c.ResourceId = e.ResourceId
     INNER JOIN (SELECT p.ResourceId AS ResourceId, groupUniqArray(toDateTime(s.day, 'UTC') + toIntervalHour(bit)) AS active
                 FROM (SELECT fingerprint, day, hours FROM {{db}}.metric_series{dist}
-                      WHERE org_id = {t} AND day >= toDate({S})
+                      WHERE org_id = {t} AND day >= toDate(fromUnixTimestamp64Milli({S}, 'UTC'))
                         AND fingerprint IN (SELECT arrayJoin(map_fps) FROM (SELECT ResourceId, argMax(presence_fingerprints, (origin = 'manual', updated_at)) AS map_fps
                                                                       FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId))) AS s
                 INNER JOIN (SELECT ResourceId, arrayJoin(map_fps) AS fp FROM (SELECT ResourceId, argMax(presence_fingerprints, (origin = 'manual', updated_at)) AS map_fps
@@ -466,10 +475,12 @@ FROM (
                 ARRAY JOIN range(24) AS bit
                 WHERE bitTest(s.hours, bit)
                 GROUP BY ResourceId) AS a ON c.ResourceId = a.ResourceId
-    WHERE c.org_id = {t} AND c.cost_source = 'billed' AND c.BillingPeriodEnd > {W}
+    WHERE c.org_id = {t} AND c.cost_source = 'billed' AND c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')
       AND c.ChargePeriodEnd = e.last_end AND c.ChargePeriodEnd > c.ChargePeriodStart
   ) AS r
-  ARRAY JOIN arrayFilter(x -> x >= r.ChargePeriodEnd AND x + 3600 <= least(r.BillingPeriodEnd, {W}) AND x < {E} AND x + 3600 > {S}, r.active) AS h
+  ARRAY JOIN arrayFilter(x -> x >= r.ChargePeriodEnd
+                                AND toInt64(toUnixTimestamp(x)) * 1000 + 3600000 <= least(toInt64(toUnixTimestamp(r.BillingPeriodEnd)) * 1000, {W})
+                                AND toInt64(toUnixTimestamp(x)) * 1000 < {E} AND toInt64(toUnixTimestamp(x)) * 1000 + 3600000 > {S}, r.active) AS h
 )
 GROUP BY gid, gi
 ```
@@ -481,15 +492,15 @@ FROM (
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
        toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
+       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, least(toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000, {E}) - greatest(toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000, {S})), 0)
+             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 - toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000), 0))) AS agg,
+       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli({W}, 'UTC')) AS open
 FROM {{db}}.cost_usage AS c
 LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
 WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
   AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace']) = 'checkout'
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
+  AND c.ChargePeriodStart <= fromUnixTimestamp64Milli({E}, 'UTC') AND c.ChargePeriodEnd > fromUnixTimestamp64Milli({S}, 'UTC') AND (c.ChargePeriodStart < fromUnixTimestamp64Milli({E}, 'UTC') OR c.ChargePeriodEnd = c.ChargePeriodStart)
 GROUP BY gid, gi
 )
 UNION ALL
@@ -504,45 +515,6 @@ FROM (
 )
 ```
 
-
-```sql
--- [L14] E7 and E10 on a cluster: the cost statement
-SELECT toUInt16(0) AS leaf,
-       arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source))])) AS gid,
-       toUInt32(0) AS gi,
-       toFloat64(sum(c.EffectiveCost * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)
-             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0))) AS agg,
-       groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS open
-FROM {{db}}.cost_usage AS c
-LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
-             FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
-WHERE c.org_id = {t} AND c.cost_source IN ('allocated')
-  AND multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'namespace'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['namespace'], mapContains(c.x_columns, 'namespace'), c.x_columns['namespace'], c.Tags['namespace']) = 'checkout'
-  AND c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)
-GROUP BY gid, gi
-```
-
-```sql
--- [L15] E8 on a cluster: the cost statement
-SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
-FROM (
-  SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('node', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'node'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['node'], mapContains(c.x_columns, 'node'), c.x_columns['node'], c.Tags['node']))])) AS gid,
-         toInt64(toUnixTimestamp(c.ChargePeriodStart)) AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) AS ce,
-         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - {gs}) / {step})))),
-                         toUInt32(least({n}, greatest(0, toInt64(ceil((ce + {r} - {gs}) / {step}))))))) AS gi,
-         {gs} + gi * {step} AS t,
-         if(ce = cs, toInt64(cs > t - {r} AND cs <= t), least(ce, t) - greatest(cs, t - {r})) AS overlap,
-         c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
-         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W}) AS op
-  FROM {{db}}.cost_usage AS c
-  LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
-             FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
-  WHERE c.org_id = {t} AND c.cost_source IN ('billed')
-    AND c.ChargePeriodStart <= toDateTime({gs} + ({n} - 1) * {step}, 'UTC') AND c.ChargePeriodEnd >= toDateTime({gs} - {r}, 'UTC')
-)
-WHERE overlap > 0
-GROUP BY gid, gi
-```
 
 ```sql
 -- [L16] E10 on a cluster: the metric statement, the sample fetch's two parts
@@ -574,6 +546,7 @@ repeat.
 | map | `tm` | three billed nodes at 1.00, two with a map row |
 | estimate | `est` | `vmE` billed 2.00 an hour from 2026-12-03 00:00 to 10:00, a map row whose presence series has hour bits 0 to 13 set |
 | D9 | `''` | the D19 bills (`technical-design.md` §4.1), six nodes billed hourly with 3,168 allocated rows, and 48 hours of metrics pushed through PulsusDB's `/v1/metrics` |
+| point charges | `tp` | zero-length rows of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00; with F, the windows ending at `…12:00:00.500` and starting at `…00:00:00.500` are checked against sums worked in integer milliseconds |
 | E10's selector | `''` | a second `http_requests_total` series with `pod` `checkout-web-0` in namespace `other`, 24 hourly points in E10's window, pushed through `/v1/metrics`: `[L13]` and `[L16]` must read it, since E10 names only the pod |
 
 `{metric part}` for `[L7]` and `[L8]`, and the two statements for `[L13]`, are what the binary built
@@ -589,7 +562,8 @@ through `measure/pclient`, a client built on the vendored ClickHouse client Puls
 answers, RowBinary), which decodes and matches the rows as the engine does and times its own CPU: 31
 rounds after 3 unrecorded ones, the forms' order rotated each round. Every figure is the median over the
 rounds of the sum over every node's `system.query_log` of the round's queries, initial and secondary
-(`measure/lang/d9/`, query ids `d9r3-<example>-<layout>-<form>-r<round>-s<statement>`).
+(`measure/lang/d9/`, query ids `d9r3-<example>-<layout>-<form>-r<round>-s<statement>`). The statements were
+measured with their windows in seconds; the millisecond form reads the same rows into the same groups.
 
 | measure | counter |
 |---|---|
@@ -626,7 +600,7 @@ number of statements `system.query_log` records for the request's query id.
 
 | id | file | setup | assertion | expected | fails without the part because |
 |---|---|---|---|---|---|
-| Q1 | `crates/pulsus-read/tests/live_costql_query.rs` | F | `sum(sum_over_time(effective_cost[30d] @ 1796083200))`; the same as `[30d] @ 1798761600 offset 31d`; `[31d] @ 1798761600`; a range query over 2026-11-09 to 2026-11-12 at a 12 h step with `[1d]`; `sum(effective_cost)`; a query with `during` | each answer | USD 200, EUR 10; the same; USD 20; per point the share of the day before it; `400` naming the range; `400`, a parse error | `@` or `offset` refused on cost, or a window other than `(t − r, t]` |
+| Q1 | `crates/pulsus-read/tests/live_costql_query.rs` | F, and in another tenant point charges of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00 | over F: `sum(sum_over_time(effective_cost[30d] @ 1796083200))`; the same as `[30d] @ 1798761600 offset 31d`, in an instant and in a range query; `[31d] @ 1798761600`; `sum(sum_over_time(effective_cost[1d]))` at `time` 2026-11-10T12:00:00.500Z; a range query from 2026-11-10T00:00:00.500Z at a 1 d step with `[1d]`; E2's matcher with `[30d] @ 1796083200`; `sum(effective_cost)`; a query with `during`. Over the point charges: the first query | each answer | USD 200, EUR 10; the same at every step; USD 20; USD 90.001041666666, EUR 5.00005787037; per point the share of the day before it, to the millisecond; USD 230, EUR 10; `400` naming the range; `400`, a parse error; USD 2 | `@` or `offset` refused, read at `e` rather than `e − o`, seconds in place of milliseconds, a window other than `(t − r, t]`, or a matcher that ignores the window |
 | Q2 | `crates/pulsus-promql/tests/costql_plan.rs` | each refusal of §3; `sum by (x)`, `sum without (BillingCurrency)`, `sum`, `group by (pod)`, `topk(5, …)` over `sum_over_time(c[1d])`, with and without `@` and `offset` | message; leaf kind; rewritten grouping; the leaf's range, `@` and `offset` | §3's tables | no rules |
 | Q3 | `crates/pulsus-read/tests/live_costql_query.rs` | F, then the 1.4 shape | E1 to E4 through `/api/v1/query` and `query_range` | §9's answers; statements 1 each | no cost statement |
 | Q4 | same | E1 on F | the answer against SQL written by the test over `cost_usage_focus` | equal | — |

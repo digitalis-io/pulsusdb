@@ -4,9 +4,10 @@ import sys, os
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..'))
 import langsql as L
 layout, out = sys.argv[1:3]; M = os.path.join(here, '..', '..', 'sql')
-T = lambda s: f"toDateTime('{s}', 'UTC')"; END = 1796302800
+import datetime as DT_
+T = lambda s: str(int(DT_.datetime.fromisoformat(s).replace(tzinfo=DT_.timezone.utc).timestamp() * 1000)); END = 1796302800
 D9 = {'t': "''", 'S': T('2026-12-02 13:00:00'), 'E': T('2026-12-03 13:00:00'), 'W': T('2026-12-03 13:00:00')}
-R8 = dict(D9, gs=str(END - 86400 + 3600), step='3600', n='24', r='3600')
+R8 = dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000')
 def fill(s, sub):
     for k, v in sub.items(): s = s.replace('{' + k + '}', v)
     return s.replace('{{db}}', 'ctidp').replace('{dist}', '_dist' if layout == 'cluster' else '')

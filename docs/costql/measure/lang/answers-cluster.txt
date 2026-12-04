@@ -6,6 +6,10 @@
   answer:   ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"]
   expected: ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"]
   EQUAL
+[L2] the billing-period matcher over calendar November only: the window still applies
+  answer:   ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t230"]
+  expected: ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t230"]
+  EQUAL
 [L3] E3: list and effective leaves
   answer:   ['0 10', '0 200', '1 10', '1 200']
   expected: ['0 10', '0 200', '1 10', '1 200']
@@ -13,6 +17,18 @@
 [L4] E4 over F, one-day steps from 2026-11-10
   answer:   ["[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 10", "[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 180"]
   expected: ["[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 10", "[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 180"]
+  EQUAL
+[L1] a window ending at a fractional time, 2026-11-10 12:00:00.500: each currency against the sum worked in integers
+  answer:   {'EUR': 5.00005787037, 'USD': 90.001041666666}
+  expected: {'EUR': 5.00005787037, 'USD': 90.001041666666}
+  EQUAL
+[L4] a range query starting at 2026-11-10 00:00:00.500, 1 d steps: every point against the sum worked in integers
+  answer:   [{'USD': 0.001041666666, 'EUR': 5.787037e-05}, {'EUR': 9.999942129629, 'USD': 179.998958333333}, {}]
+  expected: [{'EUR': 5.787037e-05, 'USD': 0.001041666666}, {'EUR': 9.999942129629, 'USD': 179.998958333333}, {}]
+  EQUAL
+[L1] point charges at 2026-11-01 00:00 (1) and 2026-12-01 00:00 (2): calendar November, (S, E], counts the second only
+  answer:   ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"]
+  expected: ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"]
   EQUAL
 [L5] E5: billed and estimated, December to 14:30
   answer:   ["[('BillingCurrency','USD'),('cost_source','billed')]\t20", "[('BillingCurrency','USD'),('cost_source','estimated')]\t8"]
