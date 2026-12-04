@@ -119,6 +119,11 @@ pub struct GatherCounts {
 #[doc(hidden)]
 pub static COVERAGE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
+/// TEST SEAM (issue #917): the longest hold of the write lock by one chunk
+/// of [`PromqlStore::expire`], in nanoseconds, over the process.
+#[doc(hidden)]
+pub static EXPIRE_HOLD_MAX_NS: AtomicU64 = AtomicU64::new(0);
+
 /// A walk over listed series: calls its argument with each.
 pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
@@ -145,9 +150,6 @@ pub struct PromqlStore {
     /// Test only: walks of a name prefix's set for unrequested ids.
     #[cfg(test)]
     set_walks: AtomicU64,
-    /// Test only: float streams re-encoded (`FloatStream::refill`).
-    #[cfg(test)]
-    rebuilds: AtomicU64,
 }
 
 #[derive(Default)]
@@ -193,8 +195,6 @@ impl PromqlStore {
             expire_holds: AtomicU64::new(0),
             #[cfg(test)]
             set_walks: AtomicU64::new(0),
-            #[cfg(test)]
-            rebuilds: AtomicU64::new(0),
         }
     }
 
@@ -269,7 +269,6 @@ impl PromqlStore {
                             let at = held.partition_point(|e| *e <= item);
                             held.insert(at, item);
                             buf.floats.refill(&held);
-                            self.note_rebuilds(1);
                         }
                     }
                     Value::Hist(h) => {
@@ -363,6 +362,7 @@ impl PromqlStore {
         }
         while let Some(chunk) = chunks.next() {
             let mut guard = self.inner.write().expect("recent store lock");
+            let held = std::time::Instant::now();
             self.note_expire_hold();
             let inner = &mut *guard;
             let mut delta: i64 = 0;
@@ -375,11 +375,9 @@ impl PromqlStore {
                 // capacity, so its slots are re-charged around the run.
                 let overhead_before = tenant_charge(name, tenant);
                 let mut tenant_delta: i64 = 0;
-                let mut rebuilt = 0;
                 for (_, fp) in run {
-                    tenant_delta += sweep_series(tenant, fp, cutoff, &mut scratch, &mut rebuilt);
+                    tenant_delta += sweep_series(tenant, fp, cutoff, &mut scratch);
                 }
-                self.note_rebuilds(rebuilt);
                 tenant_delta += tenant_charge(name, tenant) as i64 - overhead_before as i64;
                 tenant.bytes = add(tenant.bytes, tenant_delta);
                 delta += tenant_delta;
@@ -388,6 +386,10 @@ impl PromqlStore {
             if chunks.peek().is_none() {
                 finish_expiry(inner, cutoff);
             }
+            EXPIRE_HOLD_MAX_NS.fetch_max(
+                u64::try_from(held.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -406,14 +408,6 @@ impl PromqlStore {
 
     #[cfg(not(test))]
     fn note_set_walk(&self) {}
-
-    #[cfg(test)]
-    fn note_rebuilds(&self, n: u64) {
-        self.rebuilds.fetch_add(n, Ordering::Relaxed);
-    }
-
-    #[cfg(not(test))]
-    fn note_rebuilds(&self, _n: u64) {}
 
     /// Until the store is within its budget: the tenants considered are the
     /// one holding more than half of the budget if there is one, else all;
@@ -456,18 +450,16 @@ impl PromqlStore {
             };
             let minute_end = first.div_euclid(60_000) * 60_000 + 60_000;
             let mut freed: u64 = 0;
-            let mut rebuilt = 0;
             for name in targets.drain(..) {
                 let Some(tenant) = inner.tenants.get_mut(&name) else {
                     continue;
                 };
                 let before = tenant.bytes;
-                if drop_before(&name, tenant, minute_end, true, &mut rebuilt) {
+                if drop_before(&name, tenant, minute_end, true) {
                     tenant.complete_since_ms = tenant.complete_since_ms.max(minute_end);
                 }
                 freed += before - tenant.bytes;
             }
-            self.note_rebuilds(rebuilt);
             inner.bytes -= freed;
             self.evictions_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -689,13 +681,54 @@ impl PromqlStore {
     }
 
     /// TEST SEAM: what the store holds, counted again from scratch, which
-    /// [`PromqlStore::bytes`] keeps by deltas.
+    /// [`PromqlStore::bytes`] keeps by deltas. Every allocation is measured
+    /// here on its own, not through the charge functions the running count
+    /// uses: map and set slots from their capacities, a float buffer by
+    /// asking the allocator for its block, histograms from their vectors.
     #[doc(hidden)]
     pub fn recount_bytes(&self) -> u64 {
         let g = self.inner.read().expect("recent store lock");
-        let mut total = map_charge(&g.tenants);
+        let slots = |capacity: usize, entry: usize| capacity as u64 * (entry as u64 + 1);
+        let mut total = slots(g.tenants.capacity(), size_of::<(Arc<str>, TenantStore)>());
         for (name, t) in &g.tenants {
-            total += tenant_charge(name, t) + t.series.values().map(series_charge).sum::<u64>();
+            total += slots(t.series.capacity(), size_of::<(Fingerprint, SeriesBuf)>())
+                + slots(
+                    t.by_prefix.capacity(),
+                    size_of::<(u32, HashSet<Fingerprint>)>(),
+                )
+                + t.by_prefix
+                    .values()
+                    .map(|set| slots(set.capacity(), size_of::<Fingerprint>()))
+                    .sum::<u64>()
+                + size_of::<TenantStore>() as u64
+                + name.len() as u64
+                + 64;
+            for sb in t.series.values() {
+                if sb.floats.capacity() > 0 {
+                    // SAFETY: the address of a live `malloc` block.
+                    let usable = unsafe {
+                        libc::malloc_usable_size(sb.floats.buffer_ptr() as *mut libc::c_void)
+                    };
+                    // The allocator's own header beside the block.
+                    total += usable as u64 + 8;
+                }
+                let Some(hists) = sb.hists.as_deref() else {
+                    continue;
+                };
+                total += (size_of::<VecDeque<(i64, Box<HistogramColumns>)>>()
+                    + hists.capacity() * size_of::<(i64, Box<HistogramColumns>)>())
+                    as u64;
+                for (_, h) in hists {
+                    total += size_of::<HistogramColumns>() as u64
+                        + (h.pos_span_offsets.capacity() * 4
+                            + h.pos_span_lengths.capacity() * 4
+                            + h.pos_bucket_deltas.capacity() * 8
+                            + h.neg_span_offsets.capacity() * 4
+                            + h.neg_span_lengths.capacity() * 4
+                            + h.neg_bucket_deltas.capacity() * 8
+                            + h.custom_values.capacity() * 8) as u64;
+                }
+            }
         }
         total
     }
@@ -812,14 +845,12 @@ fn hist_charge(h: &HistogramColumns) -> u64 {
 /// empties the floats when the newest is older, re-encodes them from the
 /// cutoff when the oldest is more than [`SLACK_MS`] older; removes the
 /// series when nothing is left. Shrinks a buffer left under a quarter of
-/// its capacity. The change in the tenant's bytes; `rebuilt` counts the
-/// re-encodes.
+/// its capacity. The change in the tenant's bytes.
 fn sweep_series(
     tenant: &mut TenantStore,
     fp: &Fingerprint,
     cutoff: i64,
     scratch: &mut Vec<(i64, u64)>,
-    rebuilt: &mut u64,
 ) -> i64 {
     let Some(s) = tenant.series.get_mut(fp) else {
         return 0;
@@ -842,9 +873,7 @@ fn sweep_series(
         .first_t()
         .is_some_and(|f| f < cutoff.saturating_sub(SLACK_MS))
     {
-        if s.floats.trim_before(cutoff, scratch) {
-            *rebuilt += 1;
-        }
+        s.floats.trim_before(cutoff, scratch);
         s.floats.shrink_when_sparse();
     }
     if s.floats.is_empty() && s.hists.is_none() {
@@ -943,15 +972,9 @@ fn finish_expiry(inner: &mut Inner, cutoff: i64) {
 /// Drops `tenant`'s samples stamped before `before`, its series left
 /// empty, and shrinks what is left at under a quarter of its capacity —
 /// or, with `fit`, every buffer that lost a sample, so an eviction always
-/// frees what it dropped. Keeps `tenant.bytes` current; `rebuilt` counts
-/// the float streams re-encoded. Whether a sample was dropped.
-fn drop_before(
-    name: &str,
-    tenant: &mut TenantStore,
-    before: i64,
-    fit: bool,
-    rebuilt: &mut u64,
-) -> bool {
+/// frees what it dropped. Keeps `tenant.bytes` current. Whether a sample
+/// was dropped.
+fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> bool {
     let overhead_before = tenant_charge(name, tenant);
     let mut delta: i64 = 0;
     let mut lost = false;
@@ -962,8 +985,8 @@ fn drop_before(
     tenant.series.retain(|fp, s| {
         let charge = series_charge(s);
         let f_lost = s.floats.first_t().is_some_and(|f| f < before);
-        if f_lost && s.floats.trim_before(before, &mut scratch) {
-            *rebuilt += 1;
+        if f_lost {
+            s.floats.trim_before(before, &mut scratch);
         }
         if fit && f_lost {
             s.floats.shrink_to_fit();
@@ -1083,43 +1106,7 @@ mod tests {
 
     /// Everything the store holds, counted again from scratch by §5.4.
     fn recount(s: &PromqlStore) -> u64 {
-        use std::mem::size_of;
-        let g = s.inner.read().expect("lock");
-        let mut total =
-            g.tenants.capacity() as u64 * (size_of::<(Arc<str>, TenantStore)>() as u64 + 1);
-        for (name, t) in &g.tenants {
-            total += t.series.capacity() as u64
-                * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
-                + t.by_prefix.capacity() as u64
-                    * (size_of::<(u32, HashSet<Fingerprint>)>() as u64 + 1)
-                + t.by_prefix
-                    .values()
-                    .map(|set| set.capacity() as u64 * (size_of::<Fingerprint>() as u64 + 1))
-                    .sum::<u64>()
-                + size_of::<TenantStore>() as u64
-                + name.len() as u64
-                + 64;
-            for sb in t.series.values() {
-                total += sb.floats.block();
-                let Some(hists) = sb.hists.as_deref() else {
-                    continue;
-                };
-                total += (size_of::<VecDeque<(i64, Box<HistogramColumns>)>>()
-                    + hists.capacity() * size_of::<(i64, Box<HistogramColumns>)>())
-                    as u64;
-                for (_, h) in hists {
-                    total += size_of::<HistogramColumns>() as u64
-                        + (h.pos_span_offsets.capacity() * 4
-                            + h.pos_span_lengths.capacity() * 4
-                            + h.pos_bucket_deltas.capacity() * 8
-                            + h.neg_span_offsets.capacity() * 4
-                            + h.neg_span_lengths.capacity() * 4
-                            + h.neg_bucket_deltas.capacity() * 8
-                            + h.custom_values.capacity() * 8) as u64;
-                }
-            }
-        }
-        total
+        s.recount_bytes()
     }
 
     /// **U1**: commits out of order read back in `(t, bits)` order, a
@@ -1797,8 +1784,10 @@ mod tests {
             .map(|b| b.floats_view())
     }
 
-    fn rebuilds(s: &PromqlStore) -> u64 {
-        s.rebuilds.load(Ordering::Relaxed)
+    /// Float streams re-encoded on this thread (`FloatStream::refill`
+    /// calls), whoever called it.
+    fn rebuilds(_s: &PromqlStore) -> u64 {
+        FloatStream::refills()
     }
 
     fn xorshift(seed: u64) -> impl FnMut() -> u64 {
@@ -2209,6 +2198,27 @@ mod tests {
         assert_eq!(v.capacity, 0);
         assert_eq!(v.samples[0].0, base + 360_000);
         assert_eq!(s.bytes(), recount(&s));
+        // A gather starts the inline series at its first sample after `lo`:
+        // it produces only the samples it returns.
+        let steps = FloatStream::inline_steps();
+        let got = floats_of(
+            &s,
+            "t",
+            base + WINDOW_MS + 330_001,
+            &[Read {
+                ids: &[fp(1)],
+                name_prefix: 0,
+                lo: base + 600_000,
+                hi: base + WINDOW_MS,
+            }],
+        );
+        assert_eq!(got.ended, Gathered::Done);
+        assert_eq!(got.visits.len(), 9, "(base + 600 s, base + 870 s]");
+        assert_eq!(
+            FloatStream::inline_steps() - steps,
+            9,
+            "inline samples produced by the gather"
+        );
 
         // (b) eviction: one histogram in the first minute takes the store
         // past what the floats alone cost.

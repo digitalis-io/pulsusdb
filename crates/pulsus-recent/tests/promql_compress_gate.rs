@@ -25,11 +25,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use pulsus_model::Fingerprint;
 use pulsus_recent::promql::{
-    Committed, GatherCounts, Gathered, PromqlStore, Read, StoreConfig, Value, WINDOW_MS,
+    Committed, EXPIRE_HOLD_MAX_NS, GatherCounts, Gathered, PromqlStore, Read, StoreConfig, Value,
+    WINDOW_MS,
 };
 
 /// The most the store may charge per sample in the window: the planned
@@ -226,9 +228,14 @@ fn the_store_holds_a_busy_server_within_the_limit_and_answers_exactly() {
     });
     let (mut commit_ns, mut sweep_ns) = (Vec::new(), Vec::new());
     let mut longest_sweep = (0u64, 0usize);
+    let mut holds_reset = false;
     let mut next_sweep = pass1[0].received + SWEEP_EVERY_MS;
     for (k, push) in pushes.iter().enumerate() {
         let received = push[0].received;
+        if k >= second_from && !holds_reset {
+            EXPIRE_HOLD_MAX_NS.store(0, Ordering::Relaxed);
+            holds_reset = true;
+        }
         while received >= next_sweep {
             let cutoff = next_sweep - WINDOW_MS;
             let series = s.series() as usize;
@@ -278,7 +285,7 @@ fn the_store_holds_a_busy_server_within_the_limit_and_answers_exactly() {
         h1.saturating_sub(h0) as f64 / denom as f64,
     );
     println!(
-        "commit CPU per push, second pass: p50 {} us, p99 {} us, mean {:.0} us; sweeps {}, CPU {:.2} s; longest sweep wall {:.2} ms over {} chunks; load {}",
+        "commit CPU per push, second pass: p50 {} us, p99 {} us, mean {:.0} us; sweeps {}, CPU {:.2} s; longest sweep wall {:.2} ms over {} chunks; longest chunk hold {:.2} ms; load {}",
         pct(&mut commit_ns, 50) / 1_000,
         pct(&mut commit_ns, 99) / 1_000,
         commit_mean / 1_000.0,
@@ -286,6 +293,7 @@ fn the_store_holds_a_busy_server_within_the_limit_and_answers_exactly() {
         sweep_total as f64 / 1e9,
         longest_sweep.0 as f64 / 1e6,
         longest_sweep.1,
+        EXPIRE_HOLD_MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
         load_avg(),
     );
     assert!(

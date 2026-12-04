@@ -27,6 +27,7 @@ use std::cell::Cell;
 thread_local! {
     static ITER_CALLS: Cell<u64> = const { Cell::new(0) };
     static INLINE_STEPS: Cell<u64> = const { Cell::new(0) };
+    static REFILLS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The XOR window before any is set.
@@ -156,7 +157,7 @@ impl FloatStream {
     /// Gives back the buffer's spare capacity when its length is under a
     /// quarter of it (an inline stream's length is 0).
     pub fn shrink_when_sparse(&mut self) {
-        if self.bytes.len() < self.bytes.capacity() / 4 {
+        if self.bytes.len() < self.bytes.capacity().div_ceil(4) {
             self.bytes.shrink_to_fit();
         }
     }
@@ -173,6 +174,19 @@ impl FloatStream {
         INLINE_STEPS.with(Cell::get)
     }
 
+    /// Test only: `refill` calls on this thread.
+    #[cfg(test)]
+    pub fn refills() -> u64 {
+        REFILLS.with(Cell::get)
+    }
+
+    /// TEST SEAM: the buffer's address, for a recount that asks the
+    /// allocator itself.
+    #[doc(hidden)]
+    pub fn buffer_ptr(&self) -> *const u8 {
+        self.bytes.as_ptr()
+    }
+
     /// `(t, bits)` in stored order; allocates nothing.
     #[inline]
     pub fn iter(&self) -> Iter<'_> {
@@ -182,6 +196,8 @@ impl FloatStream {
         Iter {
             buf: &self.bytes,
             pos: 0,
+            acc: 0,
+            nbits: 0,
             left: self.n,
             t: if inline { self.first_inline() } else { 0 },
             delta: if inline { self.inline_delta() } else { 0 },
@@ -239,6 +255,8 @@ impl FloatStream {
 
     /// Clears the stream, keeping its allocation, and appends each sample.
     pub fn refill(&mut self, samples: &[(i64, u64)]) {
+        #[cfg(test)]
+        REFILLS.with(|c| c.set(c.get() + 1));
         self.reset();
         for &(t, bits) in samples {
             self.append(t, bits);
@@ -389,8 +407,12 @@ impl FloatStream {
 /// The samples of a [`FloatStream`], `(t, bits)` in stored order.
 pub struct Iter<'a> {
     buf: &'a [u8],
-    /// Bit position in `buf`.
+    /// The next byte of `buf` not yet loaded into `acc`.
     pos: usize,
+    /// The next bits to read, most significant first; `nbits` of them are
+    /// loaded (bits below those may hold later bits of `buf` already).
+    acc: u64,
+    nbits: u32,
     /// Samples not yet produced.
     left: u32,
     t: i64,
@@ -405,24 +427,53 @@ pub struct Iter<'a> {
 }
 
 impl Iter<'_> {
+    /// Loads bytes into `acc` until it holds at least 57 bits, or every
+    /// byte of the buffer.
+    #[inline]
+    fn fill(&mut self) {
+        if self.nbits >= 57 {
+            return;
+        }
+        if let Some(w) = self.buf.get(self.pos..self.pos + 8) {
+            let w = u64::from_be_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+            // Whole bytes taken; the rest of `w` lands below them and is
+            // loaded again, identically, next time.
+            let bytes = (64 - self.nbits) / 8;
+            self.acc |= w >> self.nbits;
+            self.nbits += bytes * 8;
+            self.pos += bytes as usize;
+        } else {
+            while self.nbits <= 56 && self.pos < self.buf.len() {
+                self.acc |= u64::from(self.buf[self.pos]) << (56 - self.nbits);
+                self.nbits += 8;
+                self.pos += 1;
+            }
+        }
+    }
+
+    /// Drops `n` (at most `nbits`) loaded bits.
+    #[inline]
+    fn skip(&mut self, n: u32) {
+        self.acc <<= n;
+        self.nbits -= n;
+    }
+
     /// The next `n` bits (1..=64), most significant first.
     #[inline]
     fn get(&mut self, n: u32) -> u64 {
-        let byte = self.pos >> 3;
-        let off = (self.pos & 7) as u32;
-        let mut w = [0u8; 16];
-        let end = (byte + 9).min(self.buf.len());
-        w[..end - byte].copy_from_slice(&self.buf[byte..end]);
-        let x = u128::from_be_bytes(w);
-        self.pos += n as usize;
-        ((x << off) >> (128 - n)) as u64
-    }
-
-    #[inline]
-    fn bit(&mut self) -> bool {
-        let b = (self.buf[self.pos >> 3] >> (7 - (self.pos & 7))) & 1;
-        self.pos += 1;
-        b == 1
+        self.fill();
+        if n <= 56 {
+            let v = self.acc >> (64 - n);
+            self.skip(n);
+            return v;
+        }
+        let hi = self.acc >> 32;
+        self.skip(32);
+        self.fill();
+        let rest = n - 32;
+        let lo = self.acc >> (64 - rest);
+        self.skip(rest);
+        (hi << rest) | lo
     }
 
     /// The next sample, before the `lo` filter.
@@ -442,36 +493,58 @@ impl Iter<'_> {
             }
             return Some((self.t, self.v));
         }
-        let dod: i64 = if !self.bit() {
-            0
-        } else if !self.bit() {
-            sign_extend(self.get(14), 14)
-        } else if !self.bit() {
-            sign_extend(self.get(17), 17)
-        } else if !self.bit() {
-            sign_extend(self.get(20), 20)
-        } else {
-            self.get(64) as i64
+        // The time's prefix and, but for the 64-bit form, its value, from
+        // the loaded bits.
+        self.fill();
+        let p = self.acc;
+        let dod: i64 = match p.leading_ones() {
+            0 => {
+                self.skip(1);
+                0
+            }
+            1 => {
+                self.skip(2 + 14);
+                sign_extend((p << 2) >> 50, 14)
+            }
+            2 => {
+                self.skip(3 + 17);
+                sign_extend((p << 3) >> 47, 17)
+            }
+            3 => {
+                self.skip(4 + 20);
+                sign_extend((p << 4) >> 44, 20)
+            }
+            _ => {
+                self.skip(4);
+                self.get(64) as i64
+            }
         };
         self.delta = self.delta.wrapping_add(dod);
         self.t = self.t.wrapping_add(self.delta);
         if self.first {
             self.v = self.get(64);
             self.first = false;
-        } else if self.bit() {
-            if !self.bit() {
-                let width = 64 - self.lead - self.trail;
-                self.v ^= self.get(width) << self.trail;
-            } else {
-                let lead = self.get(5) as u32;
-                let width = match self.get(6) as u32 {
-                    0 => 64,
-                    w => w,
-                };
-                self.lead = lead;
-                self.trail = 64 - lead - width;
-                self.v ^= self.get(width) << self.trail;
-            }
+            return Some((self.t, self.v));
+        }
+        self.fill();
+        let p = self.acc;
+        if p >> 63 == 0 {
+            self.skip(1);
+        } else if (p >> 62) & 1 == 0 {
+            self.skip(2);
+            let width = 64 - self.lead - self.trail;
+            self.v ^= self.get(width) << self.trail;
+        } else {
+            // `11`, 5 bits of leading zeros, 6 bits of width (0 is 64).
+            let lead = ((p >> 57) & 31) as u32;
+            let width = match ((p >> 51) & 63) as u32 {
+                0 => 64,
+                w => w,
+            };
+            self.skip(13);
+            self.lead = lead;
+            self.trail = 64 - lead - width;
+            self.v ^= self.get(width) << self.trail;
         }
         Some((self.t, self.v))
     }
