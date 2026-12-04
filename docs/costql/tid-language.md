@@ -32,7 +32,7 @@ and its window at each evaluation time `t` is `(t − r, t]`, as for any range s
 
 | request | `t`, and the window of `sum_over_time(c[r])` | how `r` is written |
 |---|---|---|
-| `/api/v1/query?time=T`, the client's range `R` ending at `T` | `t = T`; `(T − R, T]` | `[$__range]`, the client's range variable: the client sends `[R]` |
+| `/api/v1/query?time=T`, the client's range `R` ending at `T` | `t = T`; `(T − R, T]` | `[$__range]`, the client's range variable, sent as `[R]` |
 | `/api/v1/query_range?start&end&step`, a chart | every point `t_k = start + k × step`; `(t_k − step, t_k]`, as in any PromQL range query: the first point covers the step before `start` | `[$__interval]`, the client's interval variable: the windows tile the range only when the client sends the same value as the step and as the range |
 
 `@ e` and `offset o` are valid PromQL and work on cost selectors, the window `(e − o − r, e − o]` read
@@ -69,9 +69,8 @@ answers for it (T9); its window is §2's.
 
 `QueryPlan` (`crates/pulsus-promql/src/plan.rs:975`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
 position, kind, amount, matchers (all but `cost_source`), the sources its `cost_source` matchers accept
-(none: `billed` only), its range `r`, its `@` and `offset` as the selector carries them and, for sum and
-group, its grouping after the rewrite. A leaf with `@` is read once, its window ending at `e − o` (`o`
-zero without `offset`), and that one point serves every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
+(none: `billed` only), its range `r`, its `@` and `offset` and, for sum and group, its rewritten grouping. A leaf with `@` is read once, its window ending at `e − o`, the
+one point serving every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
 `start − o`. Every cost selector plans to a new `PlanExpr::CostInput { leaf, self_pos }` and adds no
 `SelectorSpec`. **The rewrite of HLD §7.4**: every aggregation whose input holds a cost selector groups
 `by (L ∪ {BillingCurrency, cost_source})`, or `without (L ∖ {BillingCurrency, cost_source})`, or
@@ -121,7 +120,7 @@ apart, §6), all joined by `UNION ALL` into one statement. Each part returns:
 (`crates/pulsus-promql/src/value.rs:349`) installed at the leaf's position, read by the evaluator's `pushed`
 (`crates/pulsus-promql/src/eval/mod.rs:3916`) for an aggregation and by the new `CostInput` arm for a series
 leaf. The amount is multiplied by the overlap before the division: both are `Decimal(…, 0)`, and dividing
-them first would truncate the share. `open` becomes the D16 info annotation.
+them first would truncate the share.
 
 ## 6. Estimated cost
 
@@ -193,9 +192,9 @@ hand-worked over §10's fixtures.
 | E5 `sum by (cost_source) (sum_over_time(effective_cost{cost_source=~"billed\|estimated"}[$__range]))`, month to date: range 2026-12-01 to 2026-12-03 14:30 | `[L5]` | billed 20, estimated 8 |
 | E6 `topk(5, sum by (namespace, workload) (sum_over_time(effective_cost{cost_source="allocated"}[$__range])))` | `[L6]` | fixture N: 12, 6, idle 6 |
 | E7 `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range])) / sum(increase(http_requests_total{namespace="checkout"}[$__range])) * 1000` | `[L7]`; cluster `[L14]` and `{metric part}` | cost 17.28, requests 19,094,400 |
-| E8 `sum by (node) (sum_over_time(effective_cost[$__interval])) / (sum by (node) (max by (node, namespace, pod, container) (increase(container_cpu_usage_seconds_total{container!=""}[$__interval]))) / 3600)`, a range query at a 1 h step | `[L8]`; cluster `[L15]` and `{metric part}` | 144 cost rows, node-0 0.5 a step; the metric rows those of the metric part alone; n1 0.6667 at 1 h and 30 min |
+| E8 `sum by (node) (sum_over_time(effective_cost[$__interval])) / (sum by (node) (max by (node, namespace, pod, container) (increase(container_cpu_usage_seconds_total{container!=""}[$__interval]))) / 3600)`, a range query at a 1 h step | `[L8]`; cluster `[L15]` and `{metric part}` | 168 cost rows, node-0 0.5 a step, n1 0.6667 at 1 h and 30 min; metric rows those of the metric part alone. E8 assumes one CPU counter per container, as the default exporter gives; per-CPU counters, or a container's ID changing within an interval, need the parts summed or the ID kept |
 | E9 `sum by (ResourceId, ServiceName) (sum_over_time(effective_cost{map_rule=""}[$__range]))` | `[L9]` | the one unmapped node |
-| HLD §2 step 3, `topk(5, sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range]))` | `[L10]`, a series leaf | pods a 12, b 6, each with the map's `cluster` |
+| HLD §2 step 3, `topk(5, sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range]))` | `[L10]`, a series leaf | pods a 12, b 6, each with the map-only `cluster` |
 | HLD §2 step 3, `group by (pod) (sum_over_time(effective_cost{…, workload="checkout-api", node="n1"}[$__range]))` | `[L11]`, a group leaf | pod a, value 1 |
 | `group by (cost_source) (sum_over_time(effective_cost{cost_source="estimated"}[$__range]))`, range 2026-12-01 to 2026-12-03 14:30 | `[L12]` | estimated, value 1 |
 | E10 `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range])) / on() max_over_time(http_requests_total{pod="checkout-web-0"}[$__range])` | `[L13]`; cluster `[L14]` and `[L16]` | §7 |
@@ -541,12 +540,12 @@ hand-worked value, `EQUAL` on every line on both layouts); it stops on any diffe
 | D9 | `''` | the D19 bills (`technical-design.md` §4.1), six nodes billed hourly with 3,168 allocated rows, and 48 hours of metrics pushed through PulsusDB's `/v1/metrics` |
 | point charges | `tp` | point charges of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00; with F, `….500` windows checked against sums worked in milliseconds, and November's daily chart |
 | E10's selector | `''` | a second `http_requests_total` series, `pod` `checkout-web-0` in namespace `other`, 24 hourly points: `[L13]` and `[L16]` must read it |
-| E8's quotient | `''` | node `n1` billed 24.00 from 2026-12-01 13:00 to 2026-12-02 13:00, its pods' CPU counters from two scraper replicas (1.5 cores); the quotient over that day at 1 h and 30 min steps |
+| E8's quotient | `''` | node `n1` billed 24.00 over E8's day, its pods' CPU counters from two scraper replicas (1.5 cores); `[L8]` and the published metric part at 1 h, and at 30 min by its grid header |
 
 `{metric part}` for `[L7]` and `[L8]`, and the two statements for `[L13]`, are what a PulsusDB binary sent
 for the metric half of E7, E8 and E10, from `system.query_log`: E7's and E10's built from `9ec030c5`
 (`measure/sql/metric-e7-*.sql`, `measure/lang/e10-main-*.sql`), E8's from `a47e5d81`
-(`measure/sql/metric-e8-single.sql`, `metric-e8-cluster.sql`; `measure/lang/e8-check-*.sql`, §10's quotient check). The runner checks
+(`measure/sql/metric-e8-single.sql`, `metric-e8-cluster.sql`). The runner checks
 `[L8]`'s metric rows and `[L13]`'s sample and label rows against those statements sent alone.
 
 ## 11. D9: one statement or several, on the owner's measure

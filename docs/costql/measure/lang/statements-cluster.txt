@@ -123,10 +123,10 @@ FROM (
 WHERE overlap > 0
 GROUP BY gid, gi
 -- result:
-0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.001041666666	[('P',202612)]
-0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.00005787037	[]
 0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	1	9.999942129629	[]
 0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	1	179.998958333333	[('P',202612)]
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.001041666666	[('P',202612)]
+0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	0	0.00005787037	[]
 == [L4] on cluster (ok)
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
 FROM (
@@ -145,9 +145,9 @@ FROM (
 WHERE overlap > 0
 GROUP BY gid, gi
 -- result:
-0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	29	20	[]
 0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	9	180	[('P',202612)]
 0	[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')]	9	10	[]
+0	[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')]	29	20	[]
 == [L4] on cluster (ok)
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
 FROM (
@@ -572,22 +572,22 @@ ORDER BY gid, gi
 )
 -- result:
 1	0	[('','')]	0	0	[]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	10	0.6	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	0	1	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	1	0.8	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	10	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	15	1	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	18	0.7	[('P',202612)]
 0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	19	0.9	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	13	0.8	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	0	0.9	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	5	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	10	1	[('P',202612)]
 0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	22	0.5	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	2	0.7	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	15	1	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	17	0.7	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	15	0.5	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	22	1	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	15	0.9	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	5	0.6	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	14	0.7	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	9	0.9	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	3	0.6	[('P',202612)]
 0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	8	0.7	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	5	1	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	0	0.6	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	19	0.6	[('P',202612)]
-0	0	[('BillingCurrency','USD'),('cos
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	16	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source
 == [L9] on cluster (ok)
 SELECT toUInt16(0) AS leaf,
        arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('ResourceId', ifNull(toString(c.ResourceId), '')), ('ServiceName', ifNull(toString(c.ServiceName), '')), ('cost_source', toString(c.cost_source))])) AS gid,
@@ -818,67 +818,32 @@ FROM (
 WHERE overlap > 0
 GROUP BY gid, gi
 -- result:
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	10	0.6	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	19	0.9	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	21	0.6	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	12	1	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	6	0.5	[('P',202612)]
 0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	13	0.8	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	0	0.9	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	5	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	22	0.5	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	3	0.9	[('P',202612)]
 0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	2	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	15	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	17	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	15	0.5	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	9	0.6	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	17	0.8	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	16	1	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	1	1	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	23	0.8	[('P',202612)]
 0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	22	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	8	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	5	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	0	0.6	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	19	0.6	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	7	0.8	[('P',20
-== [L15] on cluster (ok)
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	5	0.9	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	4	0.7	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	15	0.6	[('P',202612)]
+0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	10	1	[('P',202612)]
+0
+== [L8] on cluster (ok)
+SELECT toUInt8(0) AS part, leaf, gid, gi, agg, open FROM (
 SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
 FROM (
   SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('node', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'node'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['node'], mapContains(c.x_columns, 'node'), c.x_columns['node'], c.Tags['node']))])) AS gid,
          toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
-         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - 1796133600000) / 3600000)))),
-                         toUInt32(least(24, greatest(0, toInt64(ceil((ce + 3600000 - 1796133600000) / 3600000))))))) AS gi,
-         1796133600000 + gi * 3600000 AS t,
-         if(ce = cs, toInt64(cs > t - 3600000 AND cs <= t), least(ce, t) - greatest(cs, t - 3600000)) AS overlap,
-         c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
-         ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli(1796302800000, 'UTC')) AS op
-  FROM ctidp.cost_usage AS c
-  LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
-             FROM ctidp.cost_resource_map FINAL WHERE org_id = '' AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
-  WHERE c.org_id = '' AND c.cost_source IN ('billed')
-    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli(1796133600000 + (24 - 1) * 3600000, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli(1796133600000 - 3600000, 'UTC')
-)
-WHERE overlap > 0
-GROUP BY gid, gi
--- result:
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	0	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	1	0.8	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	10	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	15	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	18	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	19	0.9	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	10	1	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	22	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	15	0.9	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	5	0.6	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	14	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	9	0.9	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	3	0.6	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	8	0.7	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	16	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	16	1	[('P',202612)]
-0	[('B
-== [L15] on cluster (ok)
-SELECT toUInt16(0) AS leaf, gid, gi, toFloat64(sum(part)) AS agg, groupUniqArrayIf(op.1, op.2) AS open
-FROM (
-  SELECT arraySort(arrayFilter(x -> x.2 != '', [('BillingCurrency', ifNull(toString(c.BillingCurrency), '')), ('cost_source', toString(c.cost_source)), ('node', multiIf(mapContains(if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels), 'node'), if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.alloc_labels), m.map_labels)['node'], mapContains(c.x_columns, 'node'), c.x_columns['node'], c.Tags['node']))])) AS gid,
-         toInt64(toUnixTimestamp(c.ChargePeriodStart)) * 1000 AS cs, toInt64(toUnixTimestamp(c.ChargePeriodEnd)) * 1000 AS ce,
-         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - 1796131800000) / 1800000)))),
-                         toUInt32(least(48, greatest(0, toInt64(ceil((ce + 1800000 - 1796131800000) / 1800000))))))) AS gi,
-         1796131800000 + gi * 1800000 AS t,
+         arrayJoin(range(toUInt32(greatest(0, toInt64(floor((cs - 1796218200000) / 1800000)))),
+                         toUInt32(least(48, greatest(0, toInt64(ceil((ce + 1800000 - 1796218200000) / 1800000))))))) AS gi,
+         1796218200000 + gi * 1800000 AS t,
          if(ce = cs, toInt64(cs > t - 1800000 AND cs <= t), least(ce, t) - greatest(cs, t - 1800000)) AS overlap,
          c.EffectiveCost * toDecimal64(overlap, 0) / toDecimal64(if(ce = cs, 1, ce - cs), 0) AS part,
          ((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > fromUnixTimestamp64Milli(1796302800000, 'UTC')) AS op
@@ -886,27 +851,171 @@ FROM (
   LEFT JOIN (SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule
              FROM ctidp.cost_resource_map FINAL WHERE org_id = '' AND deleted = 0 GROUP BY ResourceId) AS m ON c.ResourceId = m.ResourceId
   WHERE c.org_id = '' AND c.cost_source IN ('billed')
-    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli(1796131800000 + (48 - 1) * 1800000, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli(1796131800000 - 1800000, 'UTC')
+    AND c.ChargePeriodStart <= fromUnixTimestamp64Milli(1796218200000 + (48 - 1) * 1800000, 'UTC') AND c.ChargePeriodEnd >= fromUnixTimestamp64Milli(1796218200000 - 1800000, 'UTC')
 )
 WHERE overlap > 0
 GROUP BY gid, gi
+)
+UNION ALL
+SELECT toUInt8(1) AS part, toUInt16(0) AS leaf, gid, gi, agg, CAST([], 'Array(Tuple(String, UInt32))') AS open FROM (
+WITH 1796218200000 AS grid_start, 1800000 AS grid_step, 48 AS grid_n, 1800000 AS range_ms
+SELECT gid, gi, agg FROM (
+SELECT gid, gi,
+  arrayFilter(x -> NOT isNaN(x), vs) AS nn,
+  arrayMax(nn) AS extremum,
+  if(empty(nn), vs[-1], arrayFirst(x -> x = extremum, nn)) AS agg
+FROM (
+  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  FROM (
+    SELECT gid, rank, toUInt32(st.4) AS gi,
+        st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
+        i_l - i_f + 1 AS n,
+        toFloat64(t_f - (grid_start + gi * grid_step - range_ms)) / 1000. AS d_start_raw,
+        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,
+        toFloat64(t_l - t_f) / 1000. AS sampled,
+        sampled / toFloat64(n - 1) AS avg_dur,
+        avg_dur * 1.1 AS threshold,
+        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,
+        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,
+        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,
+        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,
+        (sampled + d_start + d_end) / sampled AS factor,
+        result * factor AS v
+    FROM (
+      SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st
+      FROM (
+        SELECT fingerprint,
+          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,
+            if(empty(rs),
+               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),
+               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),
+                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),
+            range(grid_n))) AS sts
+        FROM (
+          SELECT fingerprint, rs,
+            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
+            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+          FROM (
+            SELECT fingerprint, rs,
+              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
+                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
+              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - range_ms, toUInt32(0), 0.), ends)),
+                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - range_ms) * 2 + 1, ends))) AS m_f
+            FROM (
+              SELECT fingerprint, pts, rs,
+                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
+                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
+                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              FROM (
+                SELECT fingerprint,
+                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                FROM (
+                  SELECT fingerprint,
+                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  FROM (
+                    SELECT fingerprint, raw,
+                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
+                    FROM (
+                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+                      FROM metric_samples_dist
+                      WHERE org_id = '' AND unix_milli > 1796216400000 AND unix_milli <= 1796302800000 AND fingerprint IN (
+SELECT fingerprint
+FROM metric_series_dist
+WHERE org_id = ''
+  AND day BETWEEN '2026-12-02' AND '2026-12-03'
+  AND bitAnd(hours, multiIf(day = '2026-12-02' AND day = '2026-12-03', 0, day = '2026-12-02', 16773120, day = '2026-12-03', 16383, 16777215)) != 0
+  AND fingerprint IN (
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint
+      FROM metric_labels_dist
+      WHERE org_id = ''
+        AND metric_name = 'container_cpu_usage_seconds_total'
+        AND JSONExtractString(labels, 'container') != ''
+    ))) AS fingerprint
+  )
+)
+                        AND reinterpretAsUInt64(value) != 9218868437227405314
+                      GROUP BY fingerprint
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      ) AS s
+      INNER JOIN (
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, arrayFilter(kv -> kv.1 IN ('node', 'namespace', 'pod', 'container'), JSONExtractKeysAndValues(l, 'String')) AS gkey
+        FROM (
+          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
+          FROM metric_labels_dist
+          WHERE org_id = '' AND metric_name = 'container_cpu_usage_seconds_total'
+            AND fingerprint IN (
+SELECT fingerprint
+FROM metric_series_dist
+WHERE org_id = ''
+  AND day BETWEEN '2026-12-02' AND '2026-12-03'
+  AND bitAnd(hours, multiIf(day = '2026-12-02' AND day = '2026-12-03', 0, day = '2026-12-02', 16773120, day = '2026-12-03', 16383, 16777215)) != 0
+  AND fingerprint IN (
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint
+      FROM metric_labels_dist
+      WHERE org_id = ''
+        AND metric_name = 'container_cpu_usage_seconds_total'
+        AND JSONExtractString(labels, 'container') != ''
+    ))) AS fingerprint
+  )
+            )
+          GROUP BY fingerprint
+        )
+      ) AS m USING (fingerprint)
+    )
+  )
+  GROUP BY gid, gi
+)
+)
+UNION ALL
+SELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,
+  toFloat64((SELECT count() FROM metric_hist_samples_dist
+             WHERE org_id = '' AND unix_milli > 1796216400000 AND unix_milli <= 1796302800000 AND fingerprint IN (
+SELECT fingerprint
+FROM metric_series_dist
+WHERE org_id = ''
+  AND day BETWEEN '2026-12-02' AND '2026-12-03'
+  AND bitAnd(hours, multiIf(day = '2026-12-02' AND day = '2026-12-03', 0, day = '2026-12-02', 16773120, day = '2026-12-03', 16383, 16777215)) != 0
+  AND fingerprint IN (
+    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (
+      SELECT fingerprint
+      FROM metric_labels_dist
+      WHERE org_id = ''
+        AND metric_name = 'container_cpu_usage_seconds_total'
+        AND JSONExtractString(labels, 'container') != ''
+    ))) AS fingerprint
+  )
+))) AS agg
+ORDER BY gid, gi
+)
 -- result:
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	30	0.35	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	21	0.3	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	30	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	31	0.45	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	12	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	36	0.25	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	42	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	47	0.4	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	6	0.25	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	46	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	13	0.4	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	47	0.5	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	32	0.35	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	3	0.45	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	43	0.3	[('P',202612)]
-0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	2	0.35	[('
+1	0	[('','')]	0	0	[]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	6	0.3	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	46	0.45	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	41	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	13	0.35	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	12	0.45	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	36	0.3	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	47	0.35	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-5')]	31	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	29	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-3')]	30	0.4	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-0')]	21	0.25	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-4')]	16	0.45	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','n1')]	24	0.5	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-1')]	26	0.3	[('P',202612)]
+0	0	[('BillingCurrency','USD'),('cost_source','billed'),('node','node-2')]	17	0.35	[('P',202612)]
+0	0	[('BillingCurrency','USD')
 == [L16] on cluster (ok)
 SELECT toUInt8(1) AS part, arm, fingerprint, t, v, h, '' AS metric_name, '' AS labels
 FROM (
@@ -982,8 +1091,6 @@ GROUP BY fingerprint
 ORDER BY metric_name, fingerprint
 )
 -- result:
-2	0	86200614778239638047866877281110072676	0	0	[]	http_requests_total	{"job":"other","namespace":"other","pod":"checkout-web-0"}
-2	0	86200614831863754951269550891590026164	0	0	[]	http_requests_total	{"job":"kubelet","namespace":"checkout","pod":"checkout-web-0","service":"checkout"}
 1	3	86200614778239638047866877281110072676	1796220000000	20.833333333333332	[]		
 1	3	86200614778239638047866877281110072676	1796223600000	41.666666666666664	[]		
 1	3	86200614778239638047866877281110072676	1796227200000	62.5	[]		
@@ -999,7 +1106,11 @@ ORDER BY metric_name, fingerprint
 1	3	86200614778239638047866877281110072676	1796263200000	270.8333333333333	[]		
 1	3	86200614778239638047866877281110072676	1796266800000	291.6666666666667	[]		
 1	3	86200614778239638047866877281110072676	1796270400000	312.5	[]		
-1	3	86200614778239638047866877281110072676	1796274000000	333.3333333333333
+1	3	86200614778239638047866877281110072676	1796274000000	333.3333333333333	[]		
+1	3	86200614778239638047866877281110072676	1796277600000	354.1666666666667	[]		
+1	3	86200614778239638047866877281110072676	1796281200000	375	[]		
+1	3	86200614778239638047866877281110072676	1796284800000	395.8333333333333	[]		
+1	3	86200614778239638047866877281110072676	179628840
 
 labelled statements: ['L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7', 'L8', 'L9', 'L10', 'L11', 'L12', 'L13', 'L14', 'L15', 'L16']
 not run: []
