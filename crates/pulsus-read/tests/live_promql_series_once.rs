@@ -831,14 +831,14 @@ async fn a_few_series_read_their_own_sample_rows() {
     }
     for (k, block) in blocks.iter_mut().enumerate() {
         for (s, one) in targets.iter().enumerate() {
-            for n in 4 * k..4 * k + 4 {
+            for (n, &at) in times.iter().enumerate().skip(4 * k).take(4) {
                 block.push(MetricLandingRow::float_sample(
                     &org,
                     now,
                     &MetricPoint {
                         metric_name: one.metric_name.clone(),
                         fingerprint: one.fingerprint,
-                        unix_milli: times[n],
+                        unix_milli: at,
                         value: (s + 1) as f64 * n as f64,
                     },
                 ));
