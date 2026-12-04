@@ -575,6 +575,9 @@ impl PromqlStore {
                     .get(&read.name_prefix)
                     .map_or(0, |set| set.len());
                 match listed {
+                    // Every held series of the prefix was asked for, or
+                    // none is held: nothing to check.
+                    Some(_) if in_prefix <= held => {}
                     // The held series the listing names, each found by one
                     // lookup; every other held series of the prefix is
                     // unlisted.

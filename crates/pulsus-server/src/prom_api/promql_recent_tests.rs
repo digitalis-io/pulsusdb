@@ -1533,15 +1533,19 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    let mut route = RecentRoute::new(
+    // The answer tests compare answers, not latency: by default R's peer
+    // deadline is on a clock nothing advances, so a debug build's slow peer
+    // answer never passes it. S7b passes its own clock and moves it.
+    let clock = opts
+        .clock
+        .unwrap_or_else(|| ManualClock::new() as Arc<dyn PeerClock>);
+    let route = RecentRoute::new(
         Arc::clone(&h.store),
         4,
         PEER_LIMIT,
         Some(Arc::clone(&peers)),
-    );
-    if let Some(clock) = opts.clock {
-        route = route.with_clock(clock);
-    }
+    )
+    .with_clock(clock);
     h.route = Arc::new(route);
     H2c {
         h,
@@ -1976,12 +1980,10 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         merged_pred <= limit,
         "the merged prediction fits: {merged_pred} of {limit}"
     );
-    h.h.route = Arc::new(RecentRoute::new(
-        Arc::clone(&h.h.store),
-        4,
-        limit,
-        Some(Arc::clone(&h.peers)),
-    ));
+    h.h.route = Arc::new(
+        RecentRoute::new(Arc::clone(&h.h.store), 4, limit, Some(Arc::clone(&h.peers)))
+            .with_clock(ManualClock::new()),
+    );
     let (calls, hook) = counting_hook();
     h.h.check_hook = Some(hook);
     let served = |n: &Node, r| n.peers.served_total(r);
@@ -2032,12 +2034,15 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
     let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "m", &ids, t - 30_000, t));
     assert!(b_bytes > 0, "B holds samples of m");
     assert!(b_bytes < PEER_LIMIT, "within B's own limit");
-    h.h.route = Arc::new(RecentRoute::new(
-        Arc::clone(&h.h.store),
-        4,
-        b_bytes / 2,
-        Some(Arc::clone(&h.peers)),
-    ));
+    h.h.route = Arc::new(
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            b_bytes / 2,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
+    );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
     h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
         .await;

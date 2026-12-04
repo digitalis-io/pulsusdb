@@ -112,6 +112,8 @@ def check_recordings(texts):
             share = float(kv.get("parsed_share", ""))
         except ValueError:
             share = None
+        if share is not None and not math.isfinite(share):
+            share = None
         if not text.strip():
             problems.append(f"server {i}: no recording")
         elif kv.get("valid") != "yes" or share is None or share < 0.95:
