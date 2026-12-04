@@ -25,6 +25,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, QuerySettings, Row};
+use pulsus_read::metrics::rollup::{
+    RoutedFetch, RoutedRow, RoutedTables, RoutedWindow, routed_fetch,
+};
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 
@@ -971,7 +974,7 @@ async fn each_run_reads_its_window() {
         &client,
         &format!(
             "SELECT rows FROM system.parts WHERE database = '{db}' AND table = 'metric_samples_7200s' \
-             AND active AND partition = toString(toDate(fromUnixTimestamp64Milli({day}), 'UTC'))"
+             AND active AND partition = concat('(\\'', toString(toDate(fromUnixTimestamp64Milli({day}), 'UTC')), '\\',0)')"
         ),
     )
     .await;
@@ -1497,8 +1500,10 @@ async fn every_level_plan_analyses_without_a_null_window() {
             .find(|s| s.starts_with(&head))
             .unwrap_or_else(|| panic!("the {r} s level's view"));
         let body = &view[view.find("AS WITH ").expect("AS WITH") + 3..];
+        // Issue #931: the first level's data part names its kind `k`.
         let w = &body[..body
             .find("\nSELECT toUInt8(0) AS kind")
+            .or_else(|| body.find("\nSELECT k AS kind"))
             .expect("the data part")];
         let probe = format!(
             "CREATE VIEW {db}.plan_probe_{r} AS {w}\nSELECT range(toUInt64(intDiv(lo, 86400000)), \
@@ -1673,9 +1678,9 @@ fn expected_inc(samples: &[TenantSample], lo: i64, hi: i64) -> BTreeMap<(String,
 /// tenant `b`: the same 200 series IDs at 15 s with no gap; three hours,
 /// built by 180 separate one-minute runs. Tenant `c`, in one 26-hour run
 /// whose samples start 30 s after its `lo`: two series whose only earlier
-/// row is a hand-made 60 s row exactly 86,400,000 ms and 86,400,001 ms
-/// before that sample, and two series with two samples inside the run,
-/// 25 h and 23 h apart. Every 60 s row's `inc` equals the increase from
+/// row is a hand-made last-sample row (`kind = 2`, issue #931) exactly
+/// 86,400,000 ms and 86,400,001 ms before that sample, and two series
+/// with two samples inside the run, 25 h and 23 h apart. Every 60 s row's `inc` equals the increase from
 /// every landed sample of its tenant and series; tenant `c`'s four steps
 /// count 30, 0, 0 and 30.
 #[tokio::test]
@@ -1683,7 +1688,12 @@ async fn a_sparse_counter_keeps_its_steps() {
     skip_unless_live!();
     let client = ChClient::new(test_config()).await.expect("connect");
     let db = DB_SPARSE.name();
-    let ctx = part_a(db, 7);
+    // Issue #931: the hand-made last-sample rows are about 55 hours old;
+    // 72 landing hours keep them for four days after their day.
+    let ctx = RenderCtx {
+        metrics_landing_retention_hours: 72,
+        ..part_a(db, 7)
+    };
     fresh(&client, &ctx).await;
     let now = now_ms(&client).await;
     let t0 = (now / HOUR) * HOUR - 4 * HOUR;
@@ -1736,18 +1746,19 @@ async fn a_sparse_counter_keeps_its_steps() {
         ),
     )
     .await;
-    // The hand-made rows: series 1's 86,400,000 ms and series 2's
-    // 86,400,001 ms before the first sample, both in the bucket ending
-    // 86,340,000 ms before `lo_c`, `last` 100.
+    // The hand-made last-sample rows (issue #931): series 1's 86,400,000
+    // ms and series 2's 86,400,001 ms before the first sample, each with
+    // the `t_end` of the run that would have written it, the first minute
+    // at least 120,000 ms after it, `last` 100.
     for (fp, before) in [(1u128, DAY), (2, DAY + 1)] {
         let t_last = first_c - before;
-        let t_end = ((t_last - 1).div_euclid(MINUTE) + 1) * MINUTE;
+        let t_end = ((t_last + LOOKBACK - 1).div_euclid(MINUTE) + 1) * MINUTE;
         assert!(t_end <= lo_c && t_end > lo_c - DAY);
         exec(
             &client,
             &format!(
                 "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, min, max, sum, count, inc, built_at) \
-                 VALUES (0, 'c', {fp}, {t_end}, {t_last}, 100, 100, 100, 100, 1, 0, 0)"
+                 VALUES (2, 'c', {fp}, {t_end}, {t_last}, 100, 100, 100, 100, 1, 0, 0)"
             ),
         )
         .await;
@@ -1876,7 +1887,14 @@ async fn stale_markers_and_nan_at_the_levels() {
     skip_unless_live!();
     let client = ChClient::new(test_config()).await.expect("connect");
     let db = DB_STALE.name();
-    let ctx = part_a(db, 7);
+    // Issue #931: `c3`'s first run ends 60 to under 84 hours ago, its second
+    // 24 to under 48. A view run starts at most `H` hours back and a
+    // last-sample row lives `⌈H ÷ 24⌉ + 1` days past its day, so 72 landing
+    // hours keep the row the second run needs.
+    let ctx = RenderCtx {
+        metrics_landing_retention_hours: 72,
+        ..part_a(db, 7)
+    };
     fresh(&client, &ctx).await;
     let now = now_ms(&client).await;
     let d = (now / DAY) * DAY - DAY;
@@ -1920,6 +1938,14 @@ async fn stale_markers_and_nan_at_the_levels() {
     )
     .await;
     exec(&client, &first_level_insert(&ctx, d - 2 * DAY, l)).await;
+    // Issue #931: `c3`'s previous sample reaches the second run only as
+    // the first run's last-sample row. Merging here applies its expiry
+    // now, as a background merge may at any time.
+    exec(
+        &client,
+        &format!("OPTIMIZE TABLE {db}.metric_samples_60s FINAL"),
+    )
+    .await;
     exec(&client, &first_level_insert(&ctx, l, d)).await;
     for r in [720u32, 7200, 86400] {
         until_idle(&client, db, r, 400).await;
@@ -2288,4 +2314,542 @@ async fn every_bucket_is_one_part_with_its_run_row() {
         "T9: the first level holds {first} rows"
     );
     assert!(failures.is_empty(), "T9:\n{}", failures.join("\n"));
+}
+
+// ------------------------------------------------------------- issue #931
+
+static DB_MASS_RETURN: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_schema_it_levels_mass_return");
+static DB_MASS_RETURN_5M: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_schema_it_levels_mass_return_5m");
+static DB_ROUTED_SKIP: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_schema_it_levels_routed_skip");
+
+/// 5,000 series IDs sampled from a production `metric_series`, one decimal
+/// `UInt128` per line.
+const PRODUCTION_FINGERPRINTS: &str = include_str!("data/promql_production_fingerprints.txt");
+
+/// The fixture's returning series: lines `0..RETURNING`, 92 %.
+const RETURNING: usize = 4_600;
+
+/// The mass-return fixture's times (issue #931): `l` the return run's `lo`,
+/// `g` the gap's start, `r` the first run's `lo`, `e` the last run's `hi`.
+struct MassReturn {
+    fps: Vec<u128>,
+    r: i64,
+    g: i64,
+    l: i64,
+    e: i64,
+}
+
+impl MassReturn {
+    fn new(now: i64, s: i64) -> Self {
+        let fps: Vec<u128> = PRODUCTION_FINGERPRINTS
+            .lines()
+            .map(|l| l.trim().parse().expect("a decimal UInt128"))
+            .collect();
+        assert_eq!(fps.len(), 5_000);
+        assert_eq!(fps.iter().collect::<BTreeSet<_>>().len(), 5_000);
+        let l = now / MINUTE * MINUTE - 10 * MINUTE;
+        MassReturn {
+            fps,
+            r: l - 90 * MINUTE,
+            g: l - 30 * MINUTE + s,
+            l,
+            e: l + 5 * MINUTE,
+        }
+    }
+
+    /// The SQL value of series `i` at `t`, an integer, so sums are exact.
+    fn value_sql(&self, i: &str, t: &str) -> String {
+        format!(
+            "toFloat64(2 * intDiv({t} - {}, 30000) + {i} % 997)",
+            self.r - DAY - 600_000
+        )
+    }
+}
+
+/// Builds the mass-return fixture in `ctx`'s database: the series IDs in
+/// `fps`, their landed samples, and a day of the 60 s level before `r`,
+/// one insert per UTC day.
+async fn mass_return_fixture(client: &ChClient, ctx: &RenderCtx, m: &MassReturn) {
+    let db = &ctx.db;
+    exec(
+        client,
+        &format!("CREATE TABLE {db}.fps (i UInt32, fp UInt128) ENGINE = MergeTree ORDER BY i"),
+    )
+    .await;
+    let tuples: Vec<String> = m
+        .fps
+        .iter()
+        .enumerate()
+        .map(|(i, fp)| format!("({i}, {fp})"))
+        .collect();
+    for chunk in tuples.chunks(1_000) {
+        exec(
+            client,
+            &format!("INSERT INTO {db}.fps (i, fp) VALUES {}", chunk.join(", ")),
+        )
+        .await;
+    }
+    let offset = "((toInt64(i) * 6007) % 30000 + 1)";
+    let n = (m.e - m.r + 240_000) / 30_000 + 1;
+    exec(
+        client,
+        &format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', t + 5000, 0, '', fp, t, {} \
+             FROM (SELECT i, fp, toInt64({}) + toInt64(j) * 30000 + {offset} AS t \
+                   FROM {db}.fps ARRAY JOIN range({n}) AS j) \
+             WHERE t <= {} AND NOT (i < {RETURNING} AND t > {} AND t <= {})",
+            m.value_sql("i", "t"),
+            m.r - 240_000,
+            m.e,
+            m.g,
+            m.l
+        ),
+    )
+    .await;
+    for day in (m.r - DAY).div_euclid(DAY)..=(m.r - 1).div_euclid(DAY) {
+        exec(
+            client,
+            &format!(
+                "INSERT INTO {db}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last, last, min, max, sum, count, inc, flags, built_at) \
+                 SELECT 0, '', fp, te, te - 30000 + o, v1, v0, v1, v0 + v1, 2, 4., 0, 0 \
+                 FROM (SELECT fp, toInt64({}) + toInt64(k) * 60000 AS te, {offset} AS o, \
+                              {} AS v0, {} AS v1 \
+                       FROM {db}.fps ARRAY JOIN range(1, 1441) AS k) \
+                 WHERE intDiv(te - 1, {DAY}) = {day}",
+                m.r - DAY,
+                m.value_sql("i", "(te - 60000 + o)"),
+                m.value_sql("i", "(te - 30000 + o)"),
+            ),
+        )
+        .await;
+    }
+    assert_eq!(
+        int(
+            client,
+            &format!("SELECT toInt64(count()) AS v FROM {db}.metric_samples_60s WHERE kind = 0")
+        )
+        .await,
+        7_200_000,
+        "the day of history"
+    );
+}
+
+/// What a statement read, from `system.query_log`, by its `log_comment`.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+struct ReadStats {
+    read_rows: u64,
+    duration_ms: u64,
+    parts: u64,
+    marks: u64,
+}
+
+async fn read_stats(client: &ChClient, comment: &str) -> ReadStats {
+    let sql = format!(
+        "SELECT read_rows, query_duration_ms AS duration_ms, \
+                ProfileEvents['SelectedParts'] AS parts, ProfileEvents['SelectedMarks'] AS marks \
+         FROM system.query_log WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
+         ORDER BY event_time_microseconds DESC LIMIT 1"
+    );
+    for _ in 0..60 {
+        exec(client, "SYSTEM FLUSH LOGS").await;
+        if let Some(s) = rows::<ReadStats>(client, &sql).await.first() {
+            return *s;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("no QueryFinish row for {comment:?}");
+}
+
+/// The first level built over `(r, e]` by its own statement in runs of
+/// `w`, each with a `log_comment` naming its `lo`; returns what the run
+/// whose `lo` is `l` read, after checking it wrote its run row.
+async fn mass_return_runs(client: &ChClient, ctx: &RenderCtx, m: &MassReturn, w: i64) -> ReadStats {
+    let db = &ctx.db;
+    let started = now_ms(client).await;
+    let mut lo = m.r;
+    let mut ran_return = false;
+    while lo + w <= m.e {
+        let comment = format!("{db} {started} lo={lo}");
+        client
+            .execute(
+                &first_level_insert(ctx, lo, lo + w),
+                &QuerySettings::new().set("log_comment", &comment),
+                Idempotency::Idempotent,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the run from {lo} failed: {e}"));
+        ran_return |= lo == m.l;
+        lo += w;
+    }
+    assert!(ran_return, "a run starts at the return");
+    let run_row = int(
+        client,
+        &format!(
+            "SELECT toInt64(count()) AS v FROM {db}.metric_samples_60s \
+             WHERE kind = 1 AND t_last = {} AND t_end = {}",
+            m.l,
+            m.l + w
+        ),
+    )
+    .await;
+    assert_eq!(run_row, 1, "the return run wrote its run row");
+    read_stats(client, &format!("{db} {started} lo={}", m.l)).await
+}
+
+/// Check A (issue #931): every data row of `(r, e]` equals the rows the
+/// landed samples give, `inc` stepping from each series' previous sample
+/// up to a day back, `flags` and `built_at` 0, one row per series and
+/// bucket. Returns the landed samples.
+async fn check_a(client: &ChClient, db: &str, table: &str, m: &MassReturn) -> Vec<Sample> {
+    let samples = landed_from(client, &format!("{db}.metric_landing")).await;
+    check_a_on(client, table, m, &samples).await;
+    samples
+}
+
+/// The distinct samples `source` stores.
+async fn landed_from(client: &ChClient, source: &str) -> Vec<Sample> {
+    #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+    struct LandedRow {
+        fingerprint: u128,
+        unix_milli: i64,
+        bits: u64,
+    }
+    rows::<LandedRow>(
+        client,
+        &format!(
+            "SELECT DISTINCT fingerprint, unix_milli, reinterpretAsUInt64(value) AS bits \
+             FROM {source} WHERE kind = 0"
+        ),
+    )
+    .await
+    .into_iter()
+    .map(|r| (r.fingerprint, r.unix_milli, r.bits))
+    .collect()
+}
+
+async fn check_a_on(client: &ChClient, table: &str, m: &MassReturn, samples: &[Sample]) {
+    let tenant: Vec<TenantSample> = samples
+        .iter()
+        .map(|(fp, t, b)| (String::new(), *fp, *t, *b))
+        .collect();
+    let inc = expected_inc(&tenant, m.r, m.e);
+    let mut want = expected_first(samples, m.r, m.e, MINUTE);
+    for row in &mut want {
+        row.inc = inc[&(String::new(), row.fingerprint, row.t_end)];
+    }
+    let got: Vec<LevelRow> = rows(
+        client,
+        &format!(
+            "SELECT fingerprint, t_end, t_last, reinterpretAsUInt64(last) AS last_bits, \
+             reinterpretAsUInt64(min) AS min_bits, reinterpretAsUInt64(max) AS max_bits, \
+             sum, count, inc FROM {table} WHERE kind = 0 AND t_end > {} AND t_end <= {} \
+             ORDER BY fingerprint, t_end",
+            m.r, m.e
+        ),
+    )
+    .await;
+    let returned = got.iter().filter(|r| r.t_end == m.l + MINUTE).count();
+    assert_eq!(
+        returned, 5_000,
+        "check A: the bucket after the return has every series"
+    );
+    assert_rows_match(&got, &want, "check A");
+    // The fixture's values are integers, so every sum is exact: `sum` and
+    // `inc` compare as bits.
+    let inexact: Vec<(&LevelRow, &LevelRow)> = got
+        .iter()
+        .zip(&want)
+        .filter(|(g, w)| g.sum.to_bits() != w.sum.to_bits() || g.inc.to_bits() != w.inc.to_bits())
+        .collect();
+    assert!(
+        inexact.is_empty(),
+        "check A: {} rows whose sum or inc differ as bits, first {:?}",
+        inexact.len(),
+        inexact.first()
+    );
+    let odd = int(
+        client,
+        &format!(
+            "SELECT toInt64(countIf(flags != 0 OR built_at != 0)) AS v FROM {table} \
+             WHERE kind = 0 AND t_end > {} AND t_end <= {}",
+            m.r, m.e
+        ),
+    )
+    .await;
+    assert_eq!(odd, 0, "check A: flags and built_at are 0");
+}
+
+/// Each returning series' last landed sample at or before the gap.
+fn last_before_gap(m: &MassReturn, samples: &[Sample]) -> Vec<(u128, i64, u64)> {
+    let returning: BTreeSet<u128> = m.fps[..RETURNING].iter().copied().collect();
+    let mut last: BTreeMap<u128, (i64, u64)> = BTreeMap::new();
+    for &(fp, t, bits) in samples {
+        if returning.contains(&fp) && t <= m.g && last.get(&fp).is_none_or(|x| t > x.0) {
+            last.insert(fp, (t, bits));
+        }
+    }
+    last.into_iter().map(|(fp, (t, b))| (fp, t, b)).collect()
+}
+
+#[derive(
+    Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord,
+)]
+struct LastSampleRow {
+    fingerprint: u128,
+    t_last: i64,
+    last_bits: u64,
+    t_end: i64,
+}
+
+async fn last_sample_rows(client: &ChClient, table: &str, until: i64) -> Vec<LastSampleRow> {
+    rows(
+        client,
+        &format!(
+            "SELECT fingerprint, t_last, reinterpretAsUInt64(last) AS last_bits, t_end FROM {table} \
+             WHERE kind = 2 AND t_end <= {until} ORDER BY fingerprint, t_last, t_end"
+        ),
+    )
+    .await
+}
+
+/// **Issue #931, test 1: a mass return reads only last-sample rows.** The
+/// mass-return fixture, the gap starting at `l − 30 min`, built by 95
+/// one-minute runs. The return run completes under the view's own settings
+/// and writes its run row; it reads fewer than 1,000,000 rows, where the
+/// lookup of each returning series' history inside the day reads over
+/// 6,210,000; the level answers check A; and the rows of `kind = 2` up to
+/// `l` are exactly one per returning series, its last landed sample at or
+/// before the gap.
+#[tokio::test]
+async fn a_mass_return_reads_only_last_sample_rows() {
+    skip_unless_live!();
+    let client = ChClient::new(test_config()).await.expect("connect");
+    let db = DB_MASS_RETURN.name();
+    let ctx = part_a(db, 7);
+    fresh(&client, &ctx).await;
+    let m = MassReturn::new(now_ms(&client).await, 0);
+    mass_return_fixture(&client, &ctx, &m).await;
+    let stats = mass_return_runs(&client, &ctx, &m, MINUTE).await;
+    println!(
+        "#931 test 1, single node: the return run read {} rows in {} ms",
+        stats.read_rows, stats.duration_ms
+    );
+    assert!(
+        stats.read_rows < 1_000_000,
+        "the return run read {} rows",
+        stats.read_rows
+    );
+    let samples = check_a(&client, db, &format!("{db}.metric_samples_60s"), &m).await;
+    let got = last_sample_rows(&client, &format!("{db}.metric_samples_60s"), m.l).await;
+    let got: Vec<(u128, i64, u64)> = got
+        .iter()
+        .map(|r| (r.fingerprint, r.t_last, r.last_bits))
+        .collect();
+    assert_eq!(
+        got,
+        last_before_gap(&m, &samples),
+        "one last-sample row per returning series, its last sample before the gap"
+    );
+    drop_db(&client, db).await;
+}
+
+/// **Issue #931, test 2: a mass return in five-minute runs.** The fixture
+/// with the gap starting two minutes into the run `(r + 60 min, r + 65
+/// min]`, built by 19 five-minute runs: the level answers check A, each
+/// returning series' last-sample row was written by the run that read its
+/// last sample inside its window (`t_end − 300000 < t_last ≤ t_end −
+/// 120000`), and the return run reads fewer than 1,500,000 rows.
+#[tokio::test]
+async fn a_mass_return_in_five_minute_runs() {
+    skip_unless_live!();
+    let client = ChClient::new(test_config()).await.expect("connect");
+    let db = DB_MASS_RETURN_5M.name();
+    let ctx = part_a(db, 7);
+    fresh(&client, &ctx).await;
+    let m = MassReturn::new(now_ms(&client).await, 2 * MINUTE);
+    mass_return_fixture(&client, &ctx, &m).await;
+    let stats = mass_return_runs(&client, &ctx, &m, 5 * MINUTE).await;
+    println!(
+        "#931 test 2, single node: the return run read {} rows in {} ms",
+        stats.read_rows, stats.duration_ms
+    );
+    assert!(
+        stats.read_rows < 1_500_000,
+        "the return run read {} rows",
+        stats.read_rows
+    );
+    check_a(&client, db, &format!("{db}.metric_samples_60s"), &m).await;
+    let got = last_sample_rows(&client, &format!("{db}.metric_samples_60s"), m.l).await;
+    let fps: Vec<u128> = got.iter().map(|r| r.fingerprint).collect();
+    let want: Vec<u128> = m.fps[..RETURNING]
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(fps, want, "one last-sample row per returning series");
+    let outside: Vec<&LastSampleRow> = got
+        .iter()
+        .filter(|r| !(r.t_end - 300_000 < r.t_last && r.t_last <= r.t_end - LOOKBACK))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "{} last-sample rows not written by the run that read the sample: {:?}",
+        outside.len(),
+        outside.iter().take(3).collect::<Vec<_>>()
+    );
+    drop_db(&client, db).await;
+}
+
+/// **Issue #931, test 5: a routed read skips the last-sample rows.** After
+/// test 1's runs, a control table made by the level's own DDL holds the
+/// level's `kind < 2` rows; both are merged. Every last-sample row is in a
+/// partition whose second element is 1, and no other row is; the routed
+/// statement the reader sends (`routed_fetch`) for one series over eight
+/// hours answers the same rows from both, reading the same rows, parts and
+/// marks.
+#[tokio::test]
+async fn a_routed_read_skips_last_sample_rows() {
+    skip_unless_live!();
+    let client = ChClient::new(test_config()).await.expect("connect");
+    let db = DB_ROUTED_SKIP.name();
+    let ctx = part_a(db, 7);
+    fresh(&client, &ctx).await;
+    let m = MassReturn::new(now_ms(&client).await, 0);
+    mass_return_fixture(&client, &ctx, &m).await;
+    mass_return_runs(&client, &ctx, &m, MINUTE).await;
+    let level = format!("{db}.metric_samples_60s");
+    let ctl = format!("{db}.ctl");
+    let head = format!("CREATE TABLE IF NOT EXISTS {level}\n");
+    let ddl = pulsus_schema::rendered_statements(&ctx)
+        .into_iter()
+        .find(|s| s.starts_with(&head))
+        .expect("the level's DDL");
+    exec(
+        &client,
+        &format!("CREATE TABLE IF NOT EXISTS {ctl}\n{}", &ddl[head.len()..]),
+    )
+    .await;
+    exec(
+        &client,
+        &format!("INSERT INTO {ctl} SELECT * FROM {level} WHERE kind < 2"),
+    )
+    .await;
+    for t in [&level, &ctl] {
+        exec(&client, &format!("OPTIMIZE TABLE {t} FINAL")).await;
+    }
+
+    #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+    struct Placement {
+        apart: u64,
+        mixed: u64,
+        stray: u64,
+    }
+    let placed = rows::<Placement>(
+        &client,
+        &format!(
+            "SELECT countIf(kind = 2 AND tupleElement(_partition_value, 2, 0) = 1) AS apart, \
+                    countIf(kind = 2 AND tupleElement(_partition_value, 2, 0) = 0) AS mixed, \
+                    countIf(kind < 2 AND tupleElement(_partition_value, 2, 0) = 1) AS stray \
+             FROM {level}"
+        ),
+    )
+    .await;
+
+    let fp = m.fps[0];
+    let (lo, hi) = (m.e - 8 * HOUR, m.e);
+    let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+    let mut answers = Vec::new();
+    for (name, t) in [("level", &level), ("control", &ctl)] {
+        let comment = format!("{db} {} routed {name}", now_ms(&client).await);
+        let samples = format!("{db}.metric_samples");
+        let hist = format!("{db}.metric_hist_samples");
+        let labels = format!("{db}.metric_labels");
+        let tables = RoutedTables {
+            level: t,
+            samples: &samples,
+            hist: &hist,
+            labels: &labels,
+            shard: "1",
+        };
+        let list = format!("toUInt128('{fp}')");
+        let (sql, by_ids) = routed_fetch(
+            &tenant,
+            &tables,
+            "m",
+            &RoutedWindow {
+                level: (lo, hi),
+                raw: (lo, hi),
+            },
+            RoutedFetch::Gated { others: &[] },
+            Some(&list),
+            "SELECT toUInt128(0) WHERE 0",
+            pulsus_read::MAX_QUERY_TEXT_BYTES,
+        );
+        assert!(!by_ids, "the statement names its one series by the list");
+        let mut stream = client
+            .query_stream::<RoutedRow>(&sql, &QuerySettings::new().set("log_comment", &comment))
+            .await
+            .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
+        let mut got = Vec::new();
+        while let Some(row) = stream.next().await {
+            let r = row.expect("decode");
+            got.push((
+                r.arm,
+                r.fingerprint,
+                r.t,
+                r.t_last,
+                r.last.to_bits(),
+                r.min.to_bits(),
+                r.max.to_bits(),
+                r.sum.to_bits(),
+                r.count,
+                r.inc.to_bits(),
+                r.flags,
+            ));
+        }
+        let stats = read_stats(&client, &comment).await;
+        println!(
+            "#931 test 5, routed read on the {name}: {} rows answered; read {} rows, {} parts, {} marks, {} ms",
+            got.len(),
+            stats.read_rows,
+            stats.parts,
+            stats.marks,
+            stats.duration_ms
+        );
+        answers.push((got, stats));
+    }
+    let series_rows = answers[0]
+        .0
+        .iter()
+        .filter(|r| r.0 == 0 && r.1 == pulsus_model::Fingerprint::from_raw(fp))
+        .count();
+    assert!(
+        series_rows > 400,
+        "the routed read answers the series' eight hours: {series_rows} rows"
+    );
+    assert_eq!(
+        answers[0].0, answers[1].0,
+        "the same rows from the level and the control"
+    );
+    assert_eq!(
+        placed,
+        vec![Placement {
+            apart: RETURNING as u64,
+            mixed: 0,
+            stray: 0
+        }],
+        "the last-sample rows, and only they, sit in their own partition"
+    );
+    let reads = |s: &ReadStats| (s.read_rows, s.parts, s.marks);
+    assert_eq!(
+        reads(&answers[0].1),
+        reads(&answers[1].1),
+        "rows, parts and marks read from the level and the control"
+    );
+    drop_db(&client, db).await;
 }

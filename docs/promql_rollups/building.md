@@ -43,7 +43,7 @@ Changing the set is a rebuild: drop the database and run `schema/schema.sh` agai
 
 `PULSUS_ROLLUP_COUNTER_BUCKETS` is a whole number from 2 to 1000 with no leading zero, else `<v> is not a whole number from 2 to 1000` (`parse_rollup_counter_buckets`, `crates/pulsus-schema/src/render.rs:434`). One bucket would give a `rate` window one point at the levels under 720 s.
 
-`the_script_renders_exactly_what_this_crate_renders` (`crates/pulsus-schema/tests/schema_file.rs:505`) holds the script's render and the crate's equal, and `the_script_and_the_crate_refuse_the_same_level_lists` (`crates/pulsus-schema/tests/schema_file.rs:3477`) and `the_script_and_the_crate_refuse_the_same_ranges_and_counter_buckets` (`crates/pulsus-schema/tests/schema_file.rs:3675`) hold their refusals equal.
+`the_script_renders_exactly_what_this_crate_renders` (`crates/pulsus-schema/tests/schema_file.rs:505`) holds the script's render and the crate's equal, and `the_script_and_the_crate_refuse_the_same_level_lists` (`crates/pulsus-schema/tests/schema_file.rs:3512`) and `the_script_and_the_crate_refuse_the_same_ranges_and_counter_buckets` (`crates/pulsus-schema/tests/schema_file.rs:3710`) hold their refusals equal.
 
 ### 1.3 The default, and what each set costs
 
@@ -70,7 +70,7 @@ Only sets drawn from 5, 60, 720, 7200 and 86400 s were measured; the `flags` col
 
 ### 2.1 One template, rendered once per level
 
-`schema/schema.sql` holds one level template, one contiguous block at the end of the file (`schema/schema.sql:1004-1171`). Its lines carry a prefix that `expand_levels` (`crates/pulsus-schema/src/render.rs:694`) and the script's `awk` resolve before the `--@single`/`--@cluster` pass; the marker and exactly one space after it are removed, so a line may then carry a mode marker:
+`schema/schema.sql` holds one level template, one contiguous block at the end of the file (`schema/schema.sql:1333-1486`). Its lines carry a prefix that `expand_levels` (`crates/pulsus-schema/src/render.rs:694`) and the script's `awk` resolve before the `--@single`/`--@cluster` pass; the marker and exactly one space after it are removed, so a line may then carry a mode marker:
 
 | prefix | rendered for |
 |---|---|
@@ -93,7 +93,7 @@ The block is replaced, in place, by its lines for each level in turn, smallest f
 
 ### 2.2 The level table
 
-The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `schema/schema.sql:1020-1071` carries them:
+The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `schema/schema.sql:1333-1384` carries them:
 
 ```sql
 --@level CREATE TABLE IF NOT EXISTS {{db}}.metric_samples_{{level}}{{on_cluster}}
@@ -114,12 +114,13 @@ The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `sch
 --@level )
 --@level --@single  ENGINE = MergeTree
 --@level --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/{{db}}.metric_samples_{{level}}', '{replica}')
---@level PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')
+--@level PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)
 --@level ORDER BY (org_id, fingerprint, t_end)
---@level TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + ({{level_retention_days}} * 86400), 4294967295))
+--@level TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv({{metrics_landing_retention_hours}} + 23, 24) + 1, {{level_retention_days}}), {{level_retention_days}}) * 86400), 4294967295))
 --@level-cold , toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + ({{level_hot_days}} * 86400), 4294967295)) TO VOLUME '{{cold_volume}}'
 --@level --@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, index_granularity = 1024, non_replicated_deduplication_window = {{metrics_dedup_window}}{{storage_policy}}
 --@level --@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, index_granularity = 1024, replicated_deduplication_window = {{metrics_dedup_window}}, replicated_deduplication_window_seconds = {{dedup_window_seconds}}{{storage_policy}}
+--@level-first , auto_statistics_types = ''
 --@level COMMENT 'rollup_res_ms={{level_ms}} rollup_from_ms={{from_ms}} counter_buckets={{counter_buckets}}';
 --@level --@cluster CREATE TABLE IF NOT EXISTS {{db}}.metric_samples_{{level}}{{dist_suffix}}{{on_cluster}} AS {{db}}.metric_samples_{{level}}
 --@level --@cluster ENGINE = Distributed('{{cluster}}', '{{db}}', 'metric_samples_{{level}}', cityHash64(fingerprint));
@@ -146,12 +147,12 @@ The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `sch
 --@level-feeds SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600, index_granularity = 1024{{storage_policy_local}};
 --@level-feeds CREATE MATERIALIZED VIEW {{db}}.metric_samples_{{level}}_stage_mv{{on_cluster}} TO {{db}}.metric_samples_{{level}}_stage
 --@level-feeds AS SELECT kind, org_id, fingerprint, t_end, t_last, last, min, max, sum, count, inc, flags
---@level-feeds FROM {{db}}.metric_samples_{{level}};
+--@level-feeds FROM {{db}}.metric_samples_{{level}} WHERE kind < 2;
 ```
 
 | column | value |
 |---|---|
-| `kind` | `0` a data row, `1` a run row (§2.3) |
+| `kind` | `0` a data row, `1` a run row (§2.3), `2` a last-sample row, first level only (§3.1) |
 | `t_end` | the bucket's end |
 | `t_last`, `last` | the time and value of the bucket's last sample that is not a stale marker; `t_last = 0` when the bucket holds only stale markers |
 | `min`, `max`, `sum`, `count` | over the bucket's values that are not NaN |
@@ -163,7 +164,7 @@ The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `sch
 |---|---|
 | main key | fingerprint first, for queries. A parent-block main key would make queries read 4 to 120 times more rows (§6.3) |
 | stage | `metric_samples_<N>s_stage`, a local `MergeTree` keyed by `kind` and then the next level's bucket, partitioned by the hour of `staged_at` and due `S = H + 2 × ⌈R_next ÷ 3600 s⌉ + 1` hours after staging (`H` = `PULSUS_METRICS_LANDING_RETENTION_HOURS`: 9 h for the 60 s stage and 11 h for the 720 s stage at the defaults), dropped by whole part; `metric_samples_<N>s_stage_mv` copies each insert into the level, `built_at` aside. Never replicated and never wrapped: only its shard's builder writes it, as the view fires on the replica that inserts, and only that builder's next run reads it. It is a cache of the level, never its record (§3.1). A level whose next level is a day has none: the day run reads the source's day partition whole (§3.4) |
-| expiry | in the table's own DDL. Every row of a UTC day expires at the day's end plus the level's retention (`PULSUS_ROLLUP_RETENTION_DAYS`, else `PULSUS_RETENTION_DAYS`); with `PULSUS_ROLLUP_HOT_DAYS` its `--@level-cold ` line moves the part to the cold volume at the day's end plus the move age; and `ttl_only_drop_parts` drops a day's part whole |
+| expiry | in the table's own DDL. Every row of a UTC day expires at the day's end plus the level's retention (`PULSUS_ROLLUP_RETENTION_DAYS`, else `PULSUS_RETENTION_DAYS`), a last-sample row at the day's end plus `least(⌈H ÷ 24⌉ + 1, retention)` days, as long as a run's lookup can need it; with `PULSUS_ROLLUP_HOT_DAYS` its `--@level-cold ` line moves the part to the cold volume at the day's end plus the move age; and `ttl_only_drop_parts` drops a day's part whole |
 | comment | `rollup_res_ms=<ms> rollup_from_ms=<ms> counter_buckets=<n>`, which the binary reads to discover the levels, the query range from which each is the resolution and the counter bucket count (`reading.md` §2). `{{from_ms}}` is the level's range followed by `000`, written as text as `{{level_ms}}` is: 7,776,000,000 exceeds 32 bits |
 | wrapper | created `AS` the level's table, with its columns |
 
@@ -171,7 +172,7 @@ The table's `CREATE TABLE`, its wrapper, its stage and the stage's view, as `sch
 
 Every run that has a window, whether or not it found samples, appends a run row with `kind = 1`, `org_id = ''`, `fingerprint = 0`, `t_last = lo`, `t_end = hi`, `built_at` = the run's start and every other column `0`: one row for each UTC day its `(lo, hi]` touches, each cut at midnight, so each lies in its day's partition. A run with no window, and every run on a replica that is not its shard's builder (§4.1), writes nothing. Data rows carry `built_at = 0`; the run row's clock is what makes two runs' blocks differ for the level's insert deduplication window.
 
-The run row is a `UNION ALL` branch of the run's own `SELECT`. With the block pins `max_insert_threads = 1` and `min_insert_block_size_rows` (`schema/schema.sql:1483`), a run's data rows and its run row are one part per partition, so a replica holds both or neither. Measured: each one-hour first-level run wrote 240,001 rows, 240,000 data rows and one run row, into one part (`measure/projection-run/10_60s_parts.tsv`).
+The run row is a `UNION ALL` branch of the run's own `SELECT`. With the block pins `max_insert_threads = 1` and `min_insert_block_size_rows` (`schema/schema.sql:1486`), a run's data rows and its run row are one part per partition, so a replica holds both or neither. Measured: each one-hour first-level run wrote 240,001 rows, 240,000 data rows and one run row, into one part (`measure/projection-run/10_60s_parts.tsv`).
 
 A level's coverage on a shard is the union of its run rows' `(t_last, t_end]`. A run row expires with its day's data.
 
@@ -191,7 +192,7 @@ Its partition and expiry are those it had before. The cost is §6.1's: landing i
 
 ### 3.1 The view
 
-Each level's view, as `schema/schema.sql:1315-1414` carries it. `--@level-first` lines build the first level from `metric_landing`; `--@level-next` lines build every later level from the level below: from `{{stage}}`, its stage, where the stage's run rows cover a row, and from `{{source}}`, the level itself, elsewhere.
+Each level's view, as `schema/schema.sql:1385-1486` carries it. `--@level-first` lines build the first level from `metric_landing`; `--@level-next` lines build every later level from the level below: from `{{stage}}`, its stage, where the stage's run rows cover a row, and from `{{source}}`, the level itself, elsewhere.
 
 ```sql
 --@level CREATE MATERIALIZED VIEW {{db}}.metric_samples_{{level}}_mv{{on_cluster}} REFRESH {{timer}} APPEND TO {{db}}.metric_samples_{{level}}
@@ -226,22 +227,23 @@ Each level's view, as `schema/schema.sql:1315-1414` carries it. `--@level-first`
 --@level      tupleElement(plan, 1) AS lo,
 --@level      tupleElement(plan, 2) AS hi,
 --@level      builder = 1 AND tupleElement(plan, 3) AS work
---@level-first SELECT toUInt8(0) AS kind, org_id, fingerprint, (intDiv(unix_milli - 1, {{level_ms}}) + 1) * {{level_ms}} AS t_end,
+--@level-first SELECT k AS kind, org_id, fingerprint, if(k = 2, hi, (intDiv(unix_milli - 1, {{level_ms}}) + 1) * {{level_ms}}) AS t_end,
 --@level-first   maxIf(unix_milli, bits != 9218868437227405314) AS t_last, argMaxIf(value, (unix_milli, bits), bits != 9218868437227405314) AS last,
 --@level-first   minIf(value, NOT isNaN(value)) AS min, maxIf(value, NOT isNaN(value)) AS max,
 --@level-first   sumIf(value, NOT isNaN(value)) AS sum, toUInt32(countIf(NOT isNaN(value))) AS count,
 --@level-first   sum(d) AS inc, toUInt8(if(argMax(bits, (unix_milli, bits)) = 9218868437227405314, 1, 0) + if(countIf(isNaN(value) AND bits != 9218868437227405314) > 0, 2, 0)) AS flags, toInt64(0) AS built_at
 --@level-first FROM (
---@level-first   SELECT org_id, fingerprint, unix_milli, bits, value,
+--@level-first   SELECT org_id, fingerprint, unix_milli, bits, value, tn,
 --@level-first     if(q IS NULL OR isNaN(value) OR isNaN(assumeNotNull(q)), 0.,
 --@level-first        if(value >= assumeNotNull(q), value - assumeNotNull(q), value)) AS d
 --@level-first   FROM (
---@level-first     SELECT org_id, fingerprint, unix_milli, bits, value,
+--@level-first     SELECT org_id, fingerprint, unix_milli, bits, value, tn,
 --@level-first       if(isNull(q0), if(unix_milli - tp0 <= 86400000, p0, NULL), if(unix_milli - t0 <= 86400000, q0, NULL)) AS q
 --@level-first     FROM (
 --@level-first       SELECT org_id, fingerprint, unix_milli, bits, reinterpretAsFloat64(bits) AS value,
 --@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(reinterpretAsFloat64(bits)))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS q0,
---@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(unix_milli))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS t0
+--@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(unix_milli))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS t0,
+--@level-first         max(if(bits = 9218868437227405314, toInt64(0), unix_milli)) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS tn
 --@level-first       FROM (SELECT DISTINCT org_id, fingerprint, unix_milli, reinterpretAsUInt64(value) AS bits
 --@level-first --@single             FROM {{db}}.metric_landing
 --@level-first --@cluster             FROM clusterAllReplicas('{{cluster}}', {{db}}.metric_landing)
@@ -254,7 +256,7 @@ Each level's view, as `schema/schema.sql:1315-1414` carries it. `--@level-first`
 --@level-first              toNullable(argMaxIf(last, t_last, t_last > 0)) AS p0,
 --@level-first              toNullable(maxIf(t_last, t_last > 0)) AS tp0
 --@level-first       FROM {{db}}.metric_samples_{{level}}
---@level-first       WHERE kind = 0 AND t_end <= lo AND t_end > lo - 86400000
+--@level-first       WHERE kind = 2 AND t_end <= lo AND t_end > lo - 86400000
 --@level-first         AND (org_id, fingerprint) IN (SELECT org_id, fingerprint
 --@level-first --@single  FROM {{db}}.metric_landing
 --@level-first --@cluster FROM clusterAllReplicas('{{cluster}}', {{db}}.metric_landing)
@@ -264,8 +266,9 @@ Each level's view, as `schema/schema.sql:1315-1414` carries it. `--@level-first`
 --@level-first                                 AND fingerprint BETWEEN toUInt128(slice_lo) AND toUInt128(slice_hi)
 --@level-first                               GROUP BY org_id, fingerprint HAVING minIf(unix_milli, reinterpretAsUInt64(value) != 9218868437227405314) > lo)
 --@level-first       GROUP BY org_id, fingerprint) AS z USING (org_id, fingerprint))
---@level-first   WHERE unix_milli > lo)
---@level-first GROUP BY org_id, fingerprint, t_end
+--@level-first   WHERE unix_milli > lo OR (unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314))
+--@level-first ARRAY JOIN if(unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314, if(unix_milli > lo, [toUInt8(0), toUInt8(2)], [toUInt8(2)]), [toUInt8(0)]) AS k
+--@level-first GROUP BY kind, org_id, fingerprint, t_end
 --@level-next SELECT toUInt8(0) AS kind, org_id, fingerprint, (intDiv(te - 1, {{level_ms}}) + 1) * {{level_ms}} AS t_end,
 --@level-next   max(tl) AS t_last, argMax(lv, tl) AS last,
 --@level-next   minIf(mn, ct > 0) AS min, maxIf(mx, ct > 0) AS max,
@@ -304,12 +307,30 @@ Each level's view, as `schema/schema.sql:1315-1414` carries it. `--@level-first`
 | first level's window | `ready` = `⌊(now − 150 s) ÷ p⌋ × p`; `lo` = one period before `ready` on the first run, else the later of the watermark `w` and the oldest start landing still holds, `now − H × 3600 s + 720 s` rounded up to a period; `hi` = the earlier of `ready` and `lo + 5p`; work when `lo < hi` |
 | `t_last`, `last` | the last sample that is not a stale marker (`maxIf`, `argMaxIf` on `bits != 9218868437227405314`, the stale marker's bits) |
 | `flags` | bit 1 when the bucket's last sample, by `(unix_milli, bits)`, is a stale marker; bit 2 when it holds a NaN that is not one. A later level takes bit 1 from its last source row and bit 2 from any (`bitAnd(argMax(fl, te), 1) + bitAnd(groupBitOr(fl), 2)`) |
-| predecessor `q` | the series' previous sample that is not a stale marker: `anyLast` over the preceding rows, a stale marker given as NULL (`q0`, `t0`). When the run holds no earlier sample of the series, it is the level's own newest row before `lo` that has `t_last > 0`, at most a day back (`p0`, `tp0`, the `LEFT JOIN … USING (org_id, fingerprint)`), for the series whose first non-stale sample in the run comes after `lo`. A predecessor more than 86,400,000 ms before the sample is not used, and that step counts `0` |
+| predecessor `q` | the series' previous sample that is not a stale marker: `anyLast` over the preceding rows, a stale marker given as NULL (`q0`, `t0`). When the run holds no earlier sample of the series, it is the level's newest last-sample row (`kind = 2`) before `lo` that has `t_last > 0`, at most a day back (`p0`, `tp0`, the `LEFT JOIN … USING (org_id, fingerprint)`), for the series whose first non-stale sample in the run comes after `lo`. The same statement writes those rows: for each series whose newest non-stale sample `tn` the run reads is at or before `hi − 120000`, so the next run's lookback will not see it, one row with `t_last = tn`, `last` its value and `t_end = hi` (`tn`, the `ARRAY JOIN … AS k`). They sit in their own partition, `(day, 1)`, which every reader prunes, and the stage view does not copy them. A predecessor more than 86,400,000 ms before the sample is not used, and that step counts `0` |
 | `inc` | `v − q` when `v ≥ q`, else `v`; `0` when there is no `q` or either is NaN. `count`, `sum`, `min` and `max` skip NaN |
 | `work` | false when there is no window or the replica is not the builder: the data branches read nothing and the run-row branch emits nothing |
 | settings | `max_threads = 2` (§5), `max_memory_usage = 4294967296`, `max_execution_time = 50`, the block pins, and, clustered, `skip_unavailable_shards = 0`, so a replica that does not answer fails the run and no run row is written |
 
 **Why the predecessor comes from the level's own table.** Measured on the development server: 200 series at a 60 s scrape with 30 % of scrapes missing and a 20-minute gap on every tenth series, built by 180 separate one-minute runs. With the predecessor taken only from the run's two-minute lookback, the step into a bucket was lost in 2,270 of 24,644 buckets (8,181 of increase); with the level's own row, the increase matched the increase computed from every sample in all 24,644. Keyed by fingerprint alone, a second tenant's samples on the same 200 fingerprints hid tenant `a`'s predecessor in the same 2,270 buckets; keyed by `(org_id, fingerprint)`, in none. Cost, 2,000 series at 15 s, 60 one-minute runs: rows read per run 69,950 → 139,898 on average (90,113 → 180,225 at most), 21 → 33 ms on average, 16.7 → 18.6 MB; the rows equal those without the join (120,000 rows, 0 differ). Output not kept.
+
+**Why it reads last-sample rows, not data rows.** Reading a returning series' newest data row reads every granule of its history inside the day, so a run after most series return from a gap read most of the level's two newest partitions and stalled. Measured on a single node (26.8.21.10): 20,000 series IDs from the development server's `metric_series`, 30 s scrape, 18,453 of them (92.3 %) absent for 30 minutes, a day of history in the level, built by the view's own statement on the earlier layout and on this one:
+
+| runs | data rows equal on every column, both ways, floats as bits | last-sample rows | the return run, before → after |
+|---|---|---|---|
+| 95 one-minute runs, gap 09:57–10:27 | 30,146,410 = 30,146,410; 0 and 0 differ | 18,453 | 30,271,302 → 349,751 rows; 1.15 GiB → 12.04 MiB; 4,858 → 360 ms |
+| 19 five-minute runs, gap 09:59–10:27 | 30,183,316 = 30,183,316; 0 and 0 differ | 18,453, all written by the run that read the sample in its window | 30,523,384 → 564,999 rows; 4,479 → 767 ms |
+
+Reads of the level, the same fixture, three rounds: the earlier table, a second copy of it, and this layout holding the 18,453 last-sample rows, all merged:
+
+| read | rows | logical bytes | parts / marks |
+|---|---|---|---|
+| routed (data and coverage), 240 reads | 629,760 on all three | 24,981,912 on all three | 240 / 615 on all three |
+| data only, 240 reads | 384,000 | 17,330,700 | 240 / 375 |
+| watermark, 48 reads | 49,152 | 127,728 | 48 / 48 |
+| the mass-return lookup, 18,453 series | 30,174,153 → 174,101 | 1,235,895,375 → 5,911,418 | — |
+
+The last-sample partition is pruned before any granule is read. With the default `auto_statistics_types`, a read loads the column statistics of every active part, the pruned last-sample parts included, when the statistics cache is cold: the routed reads' compressed bytes were 8,980,005 against 6,870,405 on the earlier table. The first level sets `auto_statistics_types = ''`, which brings them to 1,331,685; nothing in the schema creates explicit statistics. Output not kept.
 
 **Why the predecessor skips stale markers.** With the immediately preceding sample as `q`, `100, stale, 130` stored `inc` 0. Measured on the development server, 2,000 counters over one hour at 15 s, every seventh series stale for three scrapes then resuming, 1 % ordinary NaN on 40 series, against an expectation computed from each series' non-stale samples: the immediate-predecessor form was wrong on 287 series, the `anyLast` form on none; 118–124 ms and 69–88 MB against 108–121 ms and 77–82 MB. Output not kept.
 
@@ -401,6 +422,7 @@ Per day at a 15 s scrape and 4,000 series, a first-level run every minute read 1
 | a stop longer than landing holds | the first level resumes at `now − H × 3600 s + 720 s`; the run rows have a hole, and every coarser level leaves unbuilt exactly the buckets it touches | no value from the level there (`reading.md` §3) |
 | a coarser run fires before its source's | it sees the old watermark and builds less | unchanged |
 | a run's data part is on a replica and its run row is not | cannot happen: they are one part (§2.3) | — |
+| a first-level run's data part commits and its last-sample part does not (the two commit one after the other) | the watermark moves; the series that left the lookback in that window have no last-sample row | each such series' first step after it returns is wrong: `0` when no older last-sample row is within 24 hours, too large (`v − q` on an older, lower `q`) when one is. One step per series; later steps take their predecessor from the run's own samples |
 | the stage view's insert fails (disk, memory, a refused row) | the level's data and run row are committed; the run reports failure, and the next run starts past it. The stage holds none of the run's rows | unchanged: the next level builds that window as usual, reading those rows from the level itself (§3.1) |
 | the level's insert fails | nothing in the level and nothing in the stage: the view runs after the level's part is written | unchanged |
 | the next level stopped longer than `H` hours | the oldest unread stage rows fall due and can be dropped at any TTL merge from then, with their run rows | unchanged: it builds as usual, reading the dropped rows from the level itself |

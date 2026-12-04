@@ -1348,12 +1348,13 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level )
 --@level --@single  ENGINE = MergeTree
 --@level --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/{{db}}.metric_samples_{{level}}', '{replica}')
---@level PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')
+--@level PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)
 --@level ORDER BY (org_id, fingerprint, t_end)
---@level TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + ({{level_retention_days}} * 86400), 4294967295))
+--@level TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv({{metrics_landing_retention_hours}} + 23, 24) + 1, {{level_retention_days}}), {{level_retention_days}}) * 86400), 4294967295))
 --@level-cold , toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + ({{level_hot_days}} * 86400), 4294967295)) TO VOLUME '{{cold_volume}}'
 --@level --@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, index_granularity = 1024, non_replicated_deduplication_window = {{metrics_dedup_window}}{{storage_policy}}
 --@level --@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, index_granularity = 1024, replicated_deduplication_window = {{metrics_dedup_window}}, replicated_deduplication_window_seconds = {{dedup_window_seconds}}{{storage_policy}}
+--@level-first , auto_statistics_types = ''
 --@level COMMENT 'rollup_res_ms={{level_ms}} rollup_from_ms={{from_ms}} counter_buckets={{counter_buckets}}';
 --@level --@cluster CREATE TABLE IF NOT EXISTS {{db}}.metric_samples_{{level}}{{dist_suffix}}{{on_cluster}} AS {{db}}.metric_samples_{{level}}
 --@level --@cluster ENGINE = Distributed('{{cluster}}', '{{db}}', 'metric_samples_{{level}}', cityHash64(fingerprint));
@@ -1380,7 +1381,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level-feeds SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600, index_granularity = 1024{{storage_policy_local}};
 --@level-feeds CREATE MATERIALIZED VIEW {{db}}.metric_samples_{{level}}_stage_mv{{on_cluster}} TO {{db}}.metric_samples_{{level}}_stage
 --@level-feeds AS SELECT kind, org_id, fingerprint, t_end, t_last, last, min, max, sum, count, inc, flags
---@level-feeds FROM {{db}}.metric_samples_{{level}};
+--@level-feeds FROM {{db}}.metric_samples_{{level}} WHERE kind < 2;
 --@level CREATE MATERIALIZED VIEW {{db}}.metric_samples_{{level}}_mv{{on_cluster}} REFRESH {{timer}} APPEND TO {{db}}.metric_samples_{{level}}
 --@level --@single  AS WITH toUInt8(1) AS builder, toUInt256(1) AS n_shards, toUInt256(0) AS shard_ix,
 --@level --@cluster AS WITH (SELECT toUInt8(any(replica_num) = (SELECT min(replica_num) FROM system.clusters WHERE cluster = '{{cluster}}' AND shard_num = (SELECT any(shard_num) FROM system.clusters WHERE cluster = '{{cluster}}' AND is_local))) FROM system.clusters WHERE cluster = '{{cluster}}' AND is_local) AS builder,
@@ -1413,22 +1414,23 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level      tupleElement(plan, 1) AS lo,
 --@level      tupleElement(plan, 2) AS hi,
 --@level      builder = 1 AND tupleElement(plan, 3) AS work
---@level-first SELECT toUInt8(0) AS kind, org_id, fingerprint, (intDiv(unix_milli - 1, {{level_ms}}) + 1) * {{level_ms}} AS t_end,
+--@level-first SELECT k AS kind, org_id, fingerprint, if(k = 2, hi, (intDiv(unix_milli - 1, {{level_ms}}) + 1) * {{level_ms}}) AS t_end,
 --@level-first   maxIf(unix_milli, bits != 9218868437227405314) AS t_last, argMaxIf(value, (unix_milli, bits), bits != 9218868437227405314) AS last,
 --@level-first   minIf(value, NOT isNaN(value)) AS min, maxIf(value, NOT isNaN(value)) AS max,
 --@level-first   sumIf(value, NOT isNaN(value)) AS sum, toUInt32(countIf(NOT isNaN(value))) AS count,
 --@level-first   sum(d) AS inc, toUInt8(if(argMax(bits, (unix_milli, bits)) = 9218868437227405314, 1, 0) + if(countIf(isNaN(value) AND bits != 9218868437227405314) > 0, 2, 0)) AS flags, toInt64(0) AS built_at
 --@level-first FROM (
---@level-first   SELECT org_id, fingerprint, unix_milli, bits, value,
+--@level-first   SELECT org_id, fingerprint, unix_milli, bits, value, tn,
 --@level-first     if(q IS NULL OR isNaN(value) OR isNaN(assumeNotNull(q)), 0.,
 --@level-first        if(value >= assumeNotNull(q), value - assumeNotNull(q), value)) AS d
 --@level-first   FROM (
---@level-first     SELECT org_id, fingerprint, unix_milli, bits, value,
+--@level-first     SELECT org_id, fingerprint, unix_milli, bits, value, tn,
 --@level-first       if(isNull(q0), if(unix_milli - tp0 <= 86400000, p0, NULL), if(unix_milli - t0 <= 86400000, q0, NULL)) AS q
 --@level-first     FROM (
 --@level-first       SELECT org_id, fingerprint, unix_milli, bits, reinterpretAsFloat64(bits) AS value,
 --@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(reinterpretAsFloat64(bits)))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS q0,
---@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(unix_milli))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS t0
+--@level-first         anyLast(if(bits = 9218868437227405314, NULL, toNullable(unix_milli))) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS t0,
+--@level-first         max(if(bits = 9218868437227405314, toInt64(0), unix_milli)) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS tn
 --@level-first       FROM (SELECT DISTINCT org_id, fingerprint, unix_milli, reinterpretAsUInt64(value) AS bits
 --@level-first --@single             FROM {{db}}.metric_landing
 --@level-first --@cluster             FROM clusterAllReplicas('{{cluster}}', {{db}}.metric_landing)
@@ -1441,7 +1443,7 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level-first              toNullable(argMaxIf(last, t_last, t_last > 0)) AS p0,
 --@level-first              toNullable(maxIf(t_last, t_last > 0)) AS tp0
 --@level-first       FROM {{db}}.metric_samples_{{level}}
---@level-first       WHERE kind = 0 AND t_end <= lo AND t_end > lo - 86400000
+--@level-first       WHERE kind = 2 AND t_end <= lo AND t_end > lo - 86400000
 --@level-first         AND (org_id, fingerprint) IN (SELECT org_id, fingerprint
 --@level-first --@single  FROM {{db}}.metric_landing
 --@level-first --@cluster FROM clusterAllReplicas('{{cluster}}', {{db}}.metric_landing)
@@ -1451,8 +1453,9 @@ GROUP BY org_id, bucket, service, resource_id;
 --@level-first                                 AND fingerprint BETWEEN toUInt128(slice_lo) AND toUInt128(slice_hi)
 --@level-first                               GROUP BY org_id, fingerprint HAVING minIf(unix_milli, reinterpretAsUInt64(value) != 9218868437227405314) > lo)
 --@level-first       GROUP BY org_id, fingerprint) AS z USING (org_id, fingerprint))
---@level-first   WHERE unix_milli > lo)
---@level-first GROUP BY org_id, fingerprint, t_end
+--@level-first   WHERE unix_milli > lo OR (unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314))
+--@level-first ARRAY JOIN if(unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314, if(unix_milli > lo, [toUInt8(0), toUInt8(2)], [toUInt8(2)]), [toUInt8(0)]) AS k
+--@level-first GROUP BY kind, org_id, fingerprint, t_end
 --@level-next SELECT toUInt8(0) AS kind, org_id, fingerprint, (intDiv(te - 1, {{level_ms}}) + 1) * {{level_ms}} AS t_end,
 --@level-next   max(tl) AS t_last, argMax(lv, tl) AS last,
 --@level-next   minIf(mn, ct > 0) AS min, maxIf(mx, ct > 0) AS max,

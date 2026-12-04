@@ -22,6 +22,8 @@ pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # a database this crate's schema built. Dev-only; the normal graph is
 # unchanged.
 pulsus-read = { path = "../pulsus-read" }
+# Issue #931: the tenant the reader's routed statement is rendered for.
+pulsus-model = { path = "../pulsus-model" }
 # Issue #320: the shared live-gate guard for the environment-gated
 # suites in this crate — with `PULSUS_TEST_CLICKHOUSE` absent they used to
 # exit 0, so a CI wiring regression was silent.

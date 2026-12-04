@@ -247,7 +247,7 @@ These variables are read by `schema/schema.sh` alone. They are not configuration
 | `metric_landing` | `received_ms` + `H` hours | whole part | hour of `received_ms` |
 | `metric_metadata` | `updated_ns` + `C` days | row by row | none |
 | `metric_samples` | `unix_milli` + `R` days | whole part | UTC day of `unix_milli` |
-| `metric_samples_<N>s` | the end of the UTC day of `t_end − 1 ms` + `L` days | whole part | UTC day of `t_end − 1 ms` |
+| `metric_samples_<N>s` | the end of the UTC day of `t_end − 1 ms` + `L` days; the first level's last-sample rows, the end of the UTC day of `t_end − 1 ms` + `min(⌈H ÷ 24⌉ + 1, L)` days | whole part | UTC day of `t_end − 1 ms`, last-sample rows apart |
 | `metric_samples_<N>s_stage` | `staged_at` + `H` + 2 × ⌈the next level ÷ 3600 s⌉ + 1 hours | whole part | hour of `staged_at` |
 | `metric_series` | the end of the UTC day `day` + `C` days | whole part | `day`, a UTC day |
 | `profile_adhoc` | `uploaded_at` + `R` days | whole part | UTC day of `uploaded_at` |

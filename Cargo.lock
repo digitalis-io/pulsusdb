@@ -1921,6 +1921,7 @@ dependencies = [
  "futures",
  "pulsus-clickhouse",
  "pulsus-config",
+ "pulsus-model",
  "pulsus-read",
  "pulsus-schema-testkit",
  "pulsus-testkit",

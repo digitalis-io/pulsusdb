@@ -2770,11 +2770,12 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
         None,
     ),
     // Issue #18: the rollup levels, one row each, due at the end of the
-    // UTC day of `t_end − 1 ms` plus the retention.
+    // UTC day of `t_end − 1 ms` plus the retention; issue #931: a
+    // last-sample row (`kind = 2`) plus `min(⌈H ÷ 24⌉ + 1, retention)` days.
     (
         "metric_samples_60s",
         Some(
-            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (17 * 86400), 4294967295))",
+            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(3 + 23, 24) + 1, 17), 17) * 86400), 4294967295))",
         ),
         true,
         None,
@@ -2790,7 +2791,7 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
     (
         "metric_samples_720s",
         Some(
-            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (17 * 86400), 4294967295))",
+            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(3 + 23, 24) + 1, 17), 17) * 86400), 4294967295))",
         ),
         true,
         None,
@@ -2804,7 +2805,7 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
     (
         "metric_samples_7200s",
         Some(
-            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (17 * 86400), 4294967295))",
+            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(3 + 23, 24) + 1, 17), 17) * 86400), 4294967295))",
         ),
         true,
         None,
@@ -2812,7 +2813,7 @@ const EXPIRY: &[(&str, Option<&str>, bool, Option<u32>)] = &[
     (
         "metric_samples_86400s",
         Some(
-            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (17 * 86400), 4294967295))",
+            "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(3 + 23, 24) + 1, 17), 17) * 86400), 4294967295))",
         ),
         true,
         None,
@@ -2960,9 +2961,9 @@ fn every_day_partition_is_a_utc_day() {
         assert_eq!(
             by_form,
             vec![
+                "PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)",
                 "PARTITION BY day",
                 "PARTITION BY month",
-                "PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')",
                 "PARTITION BY toDate(fromUnixTimestamp64Milli(unix_milli), 'UTC')",
                 "PARTITION BY toDate(fromUnixTimestamp64Milli(uploaded_at), 'UTC')",
                 "PARTITION BY toDate(fromUnixTimestamp64Nano(bucket * 300000000000), 'UTC')",
@@ -3323,12 +3324,19 @@ fn the_rollup_levels_render_from_one_template() {
                     format!(
                         "COMMENT 'rollup_res_ms={r}000 rollup_from_ms={from} counter_buckets=5';"
                     ),
-                    "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (7 * 86400), 4294967295))".to_string(),
+                    "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv(6 + 23, 24) + 1, 7), 7) * 86400), 4294967295))".to_string(),
                     "ORDER BY (org_id, fingerprint, t_end)".to_string(),
-                    "PARTITION BY toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC')".to_string(),
+                    "PARTITION BY (toDate(fromUnixTimestamp64Milli(t_end - 1), 'UTC'), kind = 2)".to_string(),
                 ] {
                     assert!(lines.contains(&line.as_str()), "{what}: {r}s lacks {line}: {table}");
                 }
+                // Issue #931: the first level alone reads no column
+                // statistics.
+                assert_eq!(
+                    lines.contains(&", auto_statistics_types = ''"),
+                    i == 0,
+                    "{what}: {r}s and the statistics setting: {table}"
+                );
                 // Issue #800: no level carries a projection; a level whose
                 // next level is shorter than a day has a stage instead.
                 assert!(
@@ -3341,6 +3349,18 @@ fn the_rollup_levels_render_from_one_template() {
                         &format!("CREATE TABLE IF NOT EXISTS pulsus.metric_samples_{r}s_stage{on}"),
                     );
                     let stage_lines: Vec<&str> = stage.lines().collect();
+                    // Issue #931: the stage copies no last-sample row.
+                    let stage_view = statement_headed(
+                        &stmts,
+                        &format!(
+                            "CREATE MATERIALIZED VIEW pulsus.metric_samples_{r}s_stage_mv{on} TO pulsus.metric_samples_{r}s_stage"
+                        ),
+                    );
+                    let from_level = format!("FROM pulsus.metric_samples_{r}s WHERE kind < 2;");
+                    assert!(
+                        stage_view.lines().any(|l| l == from_level),
+                        "{what}: {r}s's stage view lacks {from_level:?}: {stage_view}"
+                    );
                     for line in [
                         "ENGINE = MergeTree".to_string(),
                         "PARTITION BY toStartOfHour(staged_at)".to_string(),
@@ -3382,6 +3402,14 @@ fn the_rollup_levels_render_from_one_template() {
                             "{what}: {r}s's view lacks {needle:?}: {view}"
                         );
                     }
+                    // Issue #931: a last-sample row ends at the run's `hi`.
+                    let head = format!(
+                        "\nSELECT k AS kind, org_id, fingerprint, if(k = 2, hi, (intDiv(unix_milli - 1, {r}000) + 1) * {r}000) AS t_end,\n"
+                    );
+                    assert!(
+                        view.contains(&head),
+                        "{what}: {r}s's view lacks {head:?}: {view}"
+                    );
                     // Issue #18 part B: a series with no sample in the
                     // lookback takes its predecessor from the level's own
                     // newest row before `lo`, up to a day back, and no
@@ -3396,7 +3424,14 @@ fn the_rollup_levels_render_from_one_template() {
                         "toNullable(argMaxIf(last, t_last, t_last > 0)) AS p0,",
                         "toNullable(maxIf(t_last, t_last > 0)) AS tp0",
                         own.as_str(),
-                        "WHERE kind = 0 AND t_end <= lo AND t_end > lo - 86400000",
+                        // Issue #931: from the last-sample rows, which
+                        // the same statement writes for each series whose
+                        // newest sample leaves the next run's lookback.
+                        "WHERE kind = 2 AND t_end <= lo AND t_end > lo - 86400000",
+                        "max(if(bits = 9218868437227405314, toInt64(0), unix_milli)) OVER (PARTITION BY org_id, fingerprint ORDER BY unix_milli, bits ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS tn",
+                        "WHERE unix_milli > lo OR (unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314))",
+                        "ARRAY JOIN if(unix_milli = tn AND tn <= hi - 120000 AND bits != 9218868437227405314, if(unix_milli > lo, [toUInt8(0), toUInt8(2)], [toUInt8(2)]), [toUInt8(0)]) AS k",
+                        "GROUP BY kind, org_id, fingerprint, t_end",
                         "AND (org_id, fingerprint) IN (SELECT org_id, fingerprint",
                         "GROUP BY org_id, fingerprint HAVING minIf(unix_milli, reinterpretAsUInt64(value) != 9218868437227405314) > lo)",
                         "USING (org_id, fingerprint)",
@@ -3890,22 +3925,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // `SETTINGS`, with issue #828, which adds `mapping_flags` and `period`,
     // with issue #830, which adds `profile_settings`, and with issue #831,
     // which adds `profile_adhoc`, its view and its wrapper, with the
-    // later-level plan's `ifNull(any(w0), 0)`, and with issue #913 part 2,
-    // which gives `metric_labels` 256-row granules.
+    // later-level plan's `ifNull(any(w0), 0)`, with issue #913 part 2,
+    // which gives `metric_labels` 256-row granules, and with issue #931,
+    // which gives the first rollup level its last-sample rows.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "bb4c866083a3ed5af2a8e81e2632a8a49395574a26a597bcafd689ef279cc2e7",
+            "a9789f2f51b874a529d3952747e4a6f26a9902b4d167d9b000c0ecbe5f273ad8",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "e9013fbf7bb5cf800d531cec0590d0fae440e80525e7009a8a19cc9c576f2f5f",
+            "bcaa94617a7fbbf0da0d3a98e951874f01ec057363595b582f865ca6b6d801be",
         ),
         (
             "clustered with a storage policy",
@@ -3915,7 +3951,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "83c32eae9903a8837ef96814e33c14fdce6748af9263c2cf07de6940e1f3aaba",
+            "40677c85bce10f5859ab82d5ebd46102888bf3dcf61e1d469b118031635a044f",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {
@@ -4712,10 +4748,11 @@ fn the_script_and_the_crate_refuse_the_same_level_day_lists() {
     }
 }
 
-/// The level `TTL` line at `days`, and the level move line at `days`.
-fn level_ttl(days: u32) -> String {
+/// The level `TTL` line at `days`, a last-sample row's at `⌈h ÷ 24⌉ + 1`
+/// at most (issue #931), and the level move line at `days`.
+fn level_ttl(days: u32, h: u32) -> String {
     format!(
-        "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + ({days} * 86400), 4294967295))"
+        "TTL toDateTime(least((intDiv(t_end - 1, 86400000) + 1) * 86400 + (if(kind = 2, least(intDiv({h} + 23, 24) + 1, {days}), {days}) * 86400), 4294967295))"
     )
 }
 
@@ -4770,7 +4807,7 @@ fn each_level_keeps_its_own_retention_and_the_catalogue_the_longest() {
         ];
         for (name, keep, moves) in levels {
             let stmt = &tables[name];
-            let ttl = level_ttl(keep);
+            let ttl = level_ttl(keep, ctx.metrics_landing_retention_hours);
             assert!(
                 stmt.lines().any(|l| l == ttl),
                 "{mode}: {name} carries `{ttl}`:\n{stmt}"

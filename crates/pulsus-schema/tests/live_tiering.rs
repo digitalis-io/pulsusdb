@@ -269,7 +269,7 @@ async fn old_days_move_and_every_answer_is_unchanged() {
             &client,
             &format!(
                 "SELECT disk_name AS s FROM system.parts WHERE database = '{t}' \
-                 AND table = 'metric_samples_720s' AND active AND partition = '{partition}'"
+                 AND table = 'metric_samples_720s' AND active AND partition = concat('(\\'', '{partition}', '\\',0)')"
             ),
         )
         .await;
@@ -598,7 +598,7 @@ async fn a_level_day_counts_from_its_end() {
                  toString(max(toUnixTimestamp(move_ttl_info.max[1])))) AS s \
                  FROM system.parts \
                  WHERE database = '{db}' AND table = 'metric_samples_60s' AND active \
-                 AND partition = '{p}'"
+                 AND partition = concat('(\\'', '{p}', '\\',0)')"
             ),
         )
         .await;
