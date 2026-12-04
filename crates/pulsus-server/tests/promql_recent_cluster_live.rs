@@ -559,6 +559,14 @@ async fn served(r: &Rig, q: &str, t: i64) -> String {
     assert_pair(r, q, t, "served", Some(0), None).await
 }
 
+/// **served(q)**, sent as soon as A's label cache has committed a pass.
+async fn served_after_pass(r: &Rig, q: &str, t: i64) -> String {
+    let passes = |r: &Rig| r.a().metric("pulsus_label_cache_refreshes_total", &[]);
+    let before = passes(r);
+    wait_for("a pass on A", || passes(r) > before);
+    served(r, q, t).await
+}
+
 /// **declined(q, outcome, n)**; `n` `None` is Z's own count.
 async fn declined(r: &Rig, q: &str, t: i64, outcome: &str, n: Option<usize>) -> String {
     assert_pair(r, q, t, outcome, n, n).await
@@ -732,7 +740,11 @@ async fn sm_rows_from_several_servers_merge_as_clickhouse_reads_them() {
         z: z_port,
     };
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_sm_it")).await;
-    let r = rig(db, ports, no_extra());
+    // A's label cache refreshes every 10 s, and each query waits for a
+    // refresh to land first: no pass commits on A while a query runs, so a
+    // pass between its two snapshots cannot decline it.
+    let slow = || vec![("PULSUS_CACHE_TTL".to_string(), "10s".to_string())];
+    let r = rig(db, ports, [slow(), slow(), slow()]);
     let t = now_ms();
     let at = |k: i64| t - 40_000 + 5_000 * k;
     let (a, b, c) = (r.server(0).port, r.server(1).port, r.server(2).port);
@@ -788,14 +800,14 @@ async fn sm_rows_from_several_servers_merge_as_clickhouse_reads_them() {
     push_histogram(b, labels("hf", &[("i", "0")]), t - 10_000, 2);
     settle(&[r.a(), &r.z], 7);
 
-    let body = served(&r, "count_over_time(r{i=\"0\"}[30s])", t).await;
+    let body = served_after_pass(&r, "count_over_time(r{i=\"0\"}[30s])", t).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "1", "{body}");
-    served(&r, "increase(mv[30s])", t).await;
-    let body = served(&r, "count_over_time(s[30s])", t).await;
+    served_after_pass(&r, "increase(mv[30s])", t).await;
+    let body = served_after_pass(&r, "count_over_time(s[30s])", t).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "2", "{body}");
-    let body = served(&r, "stale_probe", t).await;
+    let body = served_after_pass(&r, "stale_probe", t).await;
     assert_eq!(series_in(&body), 0, "{body}");
-    let body = served(&r, "histogram_count(hf)", t).await;
+    let body = served_after_pass(&r, "histogram_count(hf)", t).await;
     assert_eq!(value_of(&body, "\"i\":\"0\""), "6", "{body}");
 }
 

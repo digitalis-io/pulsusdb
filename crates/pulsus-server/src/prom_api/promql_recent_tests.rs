@@ -2567,3 +2567,79 @@ async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
     assert_eq!(passes.load(Ordering::Relaxed), 1, "one pass mid-request");
     h.finish().await;
 }
+
+/// **S30**: on a clustered request, B replies, then B commits a new
+/// matching series, a label-cache pass lists it, A commits a newer sample,
+/// and only then does C reply and A read its own memory. B's reply predates
+/// both commits while A's read follows them: no single moment holds that
+/// sum. The pass committed between the selector's resolution and A's read,
+/// so the request declines and ClickHouse answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(
+        &promql_recent_dbs::S30,
+        Opts {
+            c_hold: true,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r5 = |i: &str, at: i64, v: f64| Push {
+        metric: "r5".to_string(),
+        labels: lbl(&[("i", i)]),
+        floats: vec![(at, v.to_bits())],
+        ..Default::default()
+    };
+    h.push_to(0, &[r5("a", t - 10_000, 1.0)]).await;
+    h.push_to(1, &[r5("b", t - 10_000, 1.0)]).await;
+    h.h.settle().await;
+    let q = "sum(r5)";
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let b_before = b_ok(&h);
+    let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
+    let before = outcomes(&h.h.route);
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let tenant = h.h.tenant.clone();
+    let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+    wait_for("B's reply", || b_ok(&h) > b_before).await;
+    // B commits a new matching series; a pass lists it; A commits a newer
+    // sample of its own series. Then C replies.
+    h.push_to(1, &[r5("b2", t - 10_000, 10.0)]).await;
+    h.h.cache
+        .as_ref()
+        .expect("settled")
+        .refresh()
+        .await
+        .expect("a pass");
+    h.push_to(0, &[r5("a", t - 5_000, 2.0)]).await;
+    h.c.hold.as_ref().expect("C is held").notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("the request ended")
+        .expect("the request");
+    let after = outcomes(&h.h.route);
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&o.bytes).expect("a JSON body");
+    assert_eq!(
+        v["data"]["result"][0]["value"][1], "13",
+        "the database holds 13"
+    );
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    assert_eq!(moved(&before, &after), [("resolution", 1)]);
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::DeclinedAsO,
+    });
+    h.finish().await;
+}

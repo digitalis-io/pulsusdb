@@ -38,3 +38,4 @@ pub static STMT: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_re
 pub static S28: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s28");
 pub static S28B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s28b");
 pub static S29: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s29");
+pub static S30: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s30");
