@@ -146,7 +146,7 @@ pub use labels::{
     MultiMetricScanProbe, Resolution, SeriesResolver, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot,
 };
 pub use matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};
-pub use promql_label_index::LabelIndex;
+pub use promql_label_index::{LabelIndex, MATCHER_EVALUATIONS};
 pub use promql_recent::{Outcome, PEER_DEADLINE, RecentRoute, gather_bytes};
 #[doc(hidden)]
 pub use re2_authority::pattern_requires_re2_authority_for_test;

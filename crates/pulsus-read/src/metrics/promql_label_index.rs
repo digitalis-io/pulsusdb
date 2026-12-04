@@ -22,6 +22,11 @@ use regex::Regex;
 use super::labels::{FallbackReason, RegexCache};
 use super::matcher::{LabelMatcher, MatchOp};
 
+/// TEST SEAM (issue #917): every call of [`LabelIndex::matches_one`], the
+/// one-id matcher test.
+#[doc(hidden)]
+pub static MATCHER_EVALUATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A series' place in the index: dense, ascending in insertion order, and
 /// renumbered (keeping that order) at each age-out.
 pub(crate) type SeriesId = u32;
@@ -462,6 +467,7 @@ impl LabelIndex {
         matchers: &[LabelMatcher],
         regex_cache: &RegexCache,
     ) -> Result<bool, FallbackReason> {
+        MATCHER_EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for m in matchers {
             let stored = self.value_of(id, self.symbols.lookup(&m.key));
             let ok = match m.op {

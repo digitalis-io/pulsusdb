@@ -2378,3 +2378,91 @@ async fn the_statement_count_includes_a_failed_statement() {
     h.writer.shutdown(Duration::from_secs(5)).await;
     pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
 }
+
+/// **S28**: a server listing only itself, holding all 18,000 series of a
+/// metric, answers one of them with no matcher evaluated while it holds the
+/// store's lock, so a commit that starts during the query waits no longer
+/// than part 1's coverage walk made it wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S28, 4).await;
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 32 << 20, None));
+    let wide: Vec<Push> = (0..18_000)
+        .map(|i| Push {
+            metric: "wide".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: vec![(t - 10_000, 1.0f64.to_bits())],
+            ..Default::default()
+        })
+        .collect();
+    h.push(&wide).await;
+    h.settle().await;
+    let q = "wide{i=\"1\"}";
+    h.served(q, t, LOOKBACK_15S).await;
+
+    // Commits from another thread while the narrow query runs 25 times.
+    let store = Arc::clone(&h.store);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committer = {
+        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut took = Vec::new();
+            let mut k: u128 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                k += 1;
+                let row = Committed {
+                    tenant: "s28-other",
+                    received_ms: now_ms(),
+                    fingerprint: pulsus_model::Fingerprint::from_raw(k),
+                    name_prefix: 0,
+                    unix_milli: now_ms(),
+                    value: Value::Float(1.0f64.to_bits()),
+                };
+                let started = Instant::now();
+                store.commit(&[row]);
+                took.push(started.elapsed());
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            took
+        })
+    };
+    let before = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
+    for _ in 0..25 {
+        let rc = h.comment("r");
+        let r = H2::ask(
+            &h.engine(true, LOOKBACK_15S, &rc, None).await,
+            &h.tenant,
+            q,
+            t,
+            None,
+        )
+        .await;
+        assert!(r.ok, "{}", r.text());
+    }
+    let evaluated = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - before;
+    stop.store(true, Ordering::Relaxed);
+    let mut took = committer.join().expect("the committer");
+    took.sort();
+    let median = took[took.len() / 2];
+    let worst = *took.last().expect("a commit");
+    eprintln!(
+        "s28: {} commits, median {median:?}, worst {worst:?}; {evaluated} matcher evaluations",
+        took.len()
+    );
+    assert_eq!(
+        h.route.outcome_total(Outcome::Served),
+        26,
+        "every narrow query served from memory"
+    );
+    assert_eq!(
+        evaluated, 0,
+        "matchers evaluated per held id while the query ran"
+    );
+    assert!(
+        median < Duration::from_millis(20),
+        "the median commit during the queries took {median:?}"
+    );
+    h.finish().await;
+}
