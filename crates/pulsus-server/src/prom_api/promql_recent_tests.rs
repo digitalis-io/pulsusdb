@@ -2491,3 +2491,79 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     );
     h.finish().await;
 }
+
+/// **S28b**: on three servers each holding a third of a metric's series, a
+/// query asking for every series makes no coverage lookup on A: its own
+/// held series are all among the ids it asked for, which include the
+/// other servers' series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28b_a_query_over_a_split_metric_makes_no_coverage_lookup() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S28B, Opts::default()).await;
+    let split: Vec<Push> = (0..6_000)
+        .map(|i| Push {
+            metric: "split".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: vec![(t - 10_000, 1.0f64.to_bits())],
+            ..Default::default()
+        })
+        .collect();
+    for w in 0..3 {
+        let part: Vec<Push> = split
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == w)
+            .map(|(_, p)| p.clone())
+            .collect();
+        h.push_to(w, &part).await;
+    }
+    h.h.settle().await;
+    assert_eq!(h.h.store.series(), 2_000, "A holds a third");
+    let before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
+    h.h.served("count(split)", t, LOOKBACK_15S).await;
+    assert_eq!(
+        pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - before,
+        0,
+        "coverage lookups on A for a query that asked for every series"
+    );
+    h.finish().await;
+}
+
+/// **S29**: a label-cache pass that lists nothing new, committed between
+/// the selector's resolution and A's own read, does not decline the
+/// request: only a pass that renumbers the series can make the resolving
+/// listing stale.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S29, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let cache = Arc::clone(h.h.cache.as_ref().expect("settled"));
+    let tenant = h.h.tenant.clone();
+    let rt = tokio::runtime::Handle::current();
+    let passes = Arc::new(AtomicU64::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let passes = Arc::clone(&passes);
+        Arc::new(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pass = Arc::clone(&cache);
+            rt.spawn(async move {
+                let _ = tx.send(pass.refresh().await);
+            });
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("the pass ended")
+                .expect("the pass succeeded");
+            let (generation, _, _) = cache.header_for_test(&tenant);
+            assert!(generation > 0, "the pass committed");
+            passes.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    h.h.check_hook = Some(hook);
+    h.h.served(S1_QUERY, t, LOOKBACK_15S).await;
+    h.h.check_hook = None;
+    assert_eq!(passes.load(Ordering::Relaxed), 1, "one pass mid-request");
+    h.finish().await;
+}

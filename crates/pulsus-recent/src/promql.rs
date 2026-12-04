@@ -1664,5 +1664,10 @@ mod tests {
         );
         assert_eq!(walks(&[], q), (0, vec![0]), "nothing held under the prefix");
         assert_eq!(walks(&[a], p), (1, vec![0]), "b was not asked for: walked");
+        assert_eq!(
+            walks(&[a, b, pfp(p, 3)], p),
+            (0, vec![0]),
+            "every held id asked for, with one held elsewhere"
+        );
     }
 }
