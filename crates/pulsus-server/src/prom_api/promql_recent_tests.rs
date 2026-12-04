@@ -2028,11 +2028,24 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2c(&promql_recent_dbs::S13G, Opts::default()).await;
-    h.push_to(1, &f50(t)).await;
+    // Ten series of 120 samples each, all on B: their rows (38,400 bytes)
+    // outweigh their labels and merged slots (about 3 KB), so half of B's
+    // bytes is a limit A's own read passes and B's answer exceeds.
+    let w: Vec<Push> = (0..10)
+        .map(|i| Push {
+            metric: "w".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    h.push_to(1, &w).await;
     h.h.settle().await;
-    let ids = h.ids_of("m");
-    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "m", &ids, t - 30_000, t));
-    assert!(b_bytes > 0, "B holds samples of m");
+    let ids = h.ids_of("w");
+    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, t - 600_000, t));
+    assert_eq!(b_bytes, 1_200 * 32, "B holds every sample of w");
     assert!(b_bytes < PEER_LIMIT, "within B's own limit");
     h.h.route = Arc::new(
         RecentRoute::new(
@@ -2044,8 +2057,14 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
         .with_clock(ManualClock::new()),
     );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
-        .await;
+    h.h.declined(
+        "sum(sum_over_time(w[10m]))",
+        t,
+        LOOKBACK_15S,
+        Outcome::OverLimitGather,
+        Some(1),
+    )
+    .await;
     assert_eq!(
         h.b.peers.served_total(ServedResult::OverLimit),
         before + 1,
@@ -2693,7 +2712,24 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
         "A's sample as it was when the calls were sent: {}",
         r.text()
     );
-    // The statement check needs one recorded pair; the database now holds 6.
-    h.h.served(q, t, LOOKBACK_15S).await;
+    // The statement check: R sent none. Any further R request would ask C
+    // again, which the hold pauses with no deadline on the test's clock, so
+    // the database side is asked alone.
+    let oc = h.h.comment("o");
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    assert!(o.ok, "{}", o.text());
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::ServedAnyO,
+    });
     h.finish().await;
 }

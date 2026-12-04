@@ -254,9 +254,9 @@ struct Rows {
     unrequested: Vec<Vec<Vec<Fingerprint>>>,
     /// The decoded histograms' heap.
     hist_heap: u64,
-    /// Rows from the peers, for the merged prediction.
-    peer_floats: usize,
-    peer_hists: usize,
+    /// Rows from every source, for the merged prediction.
+    floats_total: usize,
+    hists_total: usize,
     /// The route's held-bytes peak: what the rows hold when they are
     /// dropped, on any path, is recorded there.
     peak: Arc<AtomicU64>,
@@ -325,8 +325,8 @@ impl AnswerSink for PeerSink<'_> {
             if c.floats + c.hists > 0 {
                 self.rows.sources[sel] += 1;
             }
-            self.rows.peer_floats += c.floats;
-            self.rows.peer_hists += c.hists;
+            self.rows.floats_total += c.floats;
+            self.rows.hists_total += c.hists;
         }
         true
     }
@@ -662,10 +662,131 @@ impl MetricsEngine {
             sources: vec![0; selected.len()],
             unrequested: Vec::new(),
             hist_heap: 0,
-            peer_floats: 0,
-            peer_hists: 0,
+            floats_total: 0,
+            hists_total: 0,
             peak: Arc::clone(&route.held_peak),
         };
+        // 9, this server's own samples, read now, as the peer calls go out:
+        // one label snapshot right after resolution, no await between. Every
+        // series it holds under a selector's name prefix must be one the
+        // resolving snapshot listed. The rows are held, and charged, while
+        // the peers answer.
+        if !reads.is_empty() {
+            let section = self.resolver.with_snapshot(tenant, |snap| {
+                // The listing below stays the one that resolved the selectors
+                // until an age-out renumbers the series: other passes only
+                // append, and the walk counts what they appended as unlisted.
+                if snap.mark().age_outs != mark.age_outs {
+                    return Err(Outcome::Resolution);
+                }
+                let walks: Vec<_> = of_read
+                    .iter()
+                    .map(|&i| {
+                        let name = selected[i].name.as_str();
+                        move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed_at(name, mark, f)
+                    })
+                    .collect();
+                let listed: Vec<&pulsus_recent::promql::Walk<'_>> = walks
+                    .iter()
+                    .map(|w| w as &pulsus_recent::promql::Walk<'_>)
+                    .collect();
+                let cell = std::cell::RefCell::new(&mut rows);
+                let mut predicted: Option<u64> = None;
+                let mut last: Option<(usize, Fingerprint)> = None;
+                let mut uncovered = false;
+                let gathered = route.store.gather_listed(
+                    tenant.as_str(),
+                    now,
+                    &reads,
+                    &listed,
+                    // 9: the bytes predicted from the counts; over the limit,
+                    // nothing is copied. Otherwise the vectors are sized once.
+                    // The unrequested ids are never copied, so not charged.
+                    |c: &GatherCounts| {
+                        // 10, this server: every series it holds under a
+                        // selector's name prefix is one the resolving
+                        // snapshot listed (part 1's coverage walk, a lookup
+                        // per listed series); listed and not resolved means
+                        // not selected.
+                        if c.unlisted.iter().any(|&n| n > 0) {
+                            uncovered = true;
+                            return false;
+                        }
+                        let mut guard = cell.borrow_mut();
+                        let rows: &mut Rows = &mut guard;
+                        let nf: usize = c.floats.iter().sum();
+                        let nh: usize = c.hists.iter().sum();
+                        // The merged series of this server's rows; the
+                        // peers' rows join the prediction once they arrive.
+                        let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
+                            + c.hist_heap_bytes
+                            + label_bytes
+                            + slot_bytes;
+                        let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
+                        predicted = Some(p);
+                        if p > limit {
+                            return false;
+                        }
+                        rows.floats_total += nf;
+                        rows.hists_total += nh;
+                        for (i, &sel) in of_read.iter().enumerate() {
+                            let (floats, hists) = &mut rows.rows[sel];
+                            floats.reserve_exact(c.floats[i]);
+                            hists.reserve_exact(c.hists[i]);
+                            if c.floats[i] + c.hists[i] > 0 {
+                                rows.sources[sel] += 1;
+                            }
+                        }
+                        true
+                    },
+                    |i, fp, t, v| {
+                        let mut guard = cell.borrow_mut();
+                        let rows: &mut Rows = &mut guard;
+                        // After each id: past the limit, stop.
+                        if last != Some((i, fp)) {
+                            if rows.counted() > limit {
+                                return ControlFlow::Break(());
+                            }
+                            last = Some((i, fp));
+                        }
+                        let (floats, hists) = &mut rows.rows[of_read[i]];
+                        match v {
+                            Value::Float(bits) => floats.push(SampleRow {
+                                fingerprint: fp,
+                                unix_milli: t,
+                                value: f64::from_bits(bits),
+                            }),
+                            Value::Hist(c) => {
+                                let row = hist_row(fp, t, c);
+                                rows.hist_heap += hist_row_heap(&row);
+                                hists.push(row);
+                            }
+                        }
+                        ControlFlow::Continue(())
+                    },
+                );
+                let counted = rows.counted();
+                route.note_held(counted);
+                if let Some(p) = predicted {
+                    observed.saw(p.max(counted));
+                }
+                match gathered {
+                    Gathered::Incomplete => return Err(Outcome::Incomplete),
+                    Gathered::Declined if uncovered => return Err(Outcome::Resolution),
+                    Gathered::Declined | Gathered::Stopped => {
+                        return Err(Outcome::OverLimitGather);
+                    }
+                    Gathered::Done if counted > limit => {
+                        return Err(Outcome::OverLimitGather);
+                    }
+                    Gathered::Done => {}
+                }
+                Ok(())
+            });
+            if let Err(outcome) = section {
+                return decline(outcome);
+            }
+        }
         // 8: every other listed server's samples, under one deadline from
         // the send; the first failure declines, and the rest are dropped.
         if let Some(peers) = route.peers()
@@ -750,142 +871,40 @@ impl MetricsEngine {
         if let Some(hook) = &self.recent_check_hook {
             hook();
         }
-        // 9 and 10, guard 2: this server's samples, its own unrequested ids
-        // checked where they lie, then every peer's unrequested ids, all
-        // against this snapshot.
-        let section = self.resolver.with_snapshot(tenant, |snap| {
-            if !reads.is_empty() {
-                // With only this server's memory read, the listing below
-                // stays the one that resolved the selectors until an age-out
-                // renumbers the series: other passes only append, and the
-                // walk counts what they appended as unlisted. When other
-                // servers answered, any pass committed since resolution
-                // declines: a server that replied before the pass may have
-                // committed what the pass listed, and its reply cannot show
-                // it.
-                let now_at = snap.mark();
-                let stale = if route.peers().is_some() {
-                    now_at.passes != mark.passes
-                } else {
-                    now_at.age_outs != mark.age_outs
-                };
-                if stale {
+        // 10, after every peer answered: when other servers answered, any
+        // label pass committed since resolution declines, since a server
+        // that replied before the pass may have committed what the pass
+        // listed and its reply cannot show it; and every id a peer holds
+        // under a selector's prefix and was not asked for is listed and not
+        // selected.
+        if route.peers().is_some() && !reads.is_empty() {
+            // The merged series of every source's rows.
+            let merged_pred = ((rows.floats_total + rows.hists_total) * size_of::<Sample>()) as u64
+                + rows.hist_heap
+                + label_bytes
+                + slot_bytes;
+            observed.saw(merged_pred);
+            if merged_pred > limit {
+                return decline(Outcome::OverLimitGather);
+            }
+            let section = self.resolver.with_snapshot(tenant, |snap| {
+                if snap.mark().passes != mark.passes {
                     return Err(Outcome::Resolution);
                 }
-                let walks: Vec<_> = of_read
-                    .iter()
-                    .map(|&i| {
-                        let name = selected[i].name.as_str();
-                        move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed_at(name, mark, f)
-                    })
-                    .collect();
-                let listed: Vec<&pulsus_recent::promql::Walk<'_>> = walks
-                    .iter()
-                    .map(|w| w as &pulsus_recent::promql::Walk<'_>)
-                    .collect();
-                let cell = std::cell::RefCell::new(&mut rows);
-                let mut predicted: Option<u64> = None;
-                let mut last: Option<(usize, Fingerprint)> = None;
-                let mut uncovered = false;
-                let gathered = route.store.gather_listed(
-                    tenant.as_str(),
-                    now,
-                    &reads,
-                    &listed,
-                    // 9: the bytes predicted from the counts; over the limit,
-                    // nothing is copied. Otherwise the vectors are sized once.
-                    // The unrequested ids are never copied, so not charged.
-                    |c: &GatherCounts| {
-                        // 10, this server: every series it holds under a
-                        // selector's name prefix is one the resolving
-                        // snapshot listed (part 1's coverage walk, a lookup
-                        // per listed series); listed and not resolved means
-                        // not selected.
-                        if c.unlisted.iter().any(|&n| n > 0) {
-                            uncovered = true;
-                            return false;
+                // 10, every peer: the same check over the ids each sent.
+                for source in &rows.unrequested {
+                    for (i, ids) in source.iter().enumerate() {
+                        let sel = &selected[of_read[i]];
+                        if !snap.excluded(&sel.name, sel.matchers, ids) {
+                            return Err(Outcome::Resolution);
                         }
-                        let mut guard = cell.borrow_mut();
-                        let rows: &mut Rows = &mut guard;
-                        let nf: usize = c.floats.iter().sum();
-                        let nh: usize = c.hists.iter().sum();
-                        let merged_pred = ((rows.peer_floats + rows.peer_hists + nf + nh)
-                            * size_of::<Sample>()) as u64
-                            + rows.hist_heap
-                            + c.hist_heap_bytes
-                            + label_bytes
-                            + slot_bytes;
-                        let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
-                        predicted = Some(p);
-                        if p > limit {
-                            return false;
-                        }
-                        for (i, &sel) in of_read.iter().enumerate() {
-                            let (floats, hists) = &mut rows.rows[sel];
-                            floats.reserve_exact(c.floats[i]);
-                            hists.reserve_exact(c.hists[i]);
-                            if c.floats[i] + c.hists[i] > 0 {
-                                rows.sources[sel] += 1;
-                            }
-                        }
-                        true
-                    },
-                    |i, fp, t, v| {
-                        let mut guard = cell.borrow_mut();
-                        let rows: &mut Rows = &mut guard;
-                        // After each id: past the limit, stop.
-                        if last != Some((i, fp)) {
-                            if rows.counted() > limit {
-                                return ControlFlow::Break(());
-                            }
-                            last = Some((i, fp));
-                        }
-                        let (floats, hists) = &mut rows.rows[of_read[i]];
-                        match v {
-                            Value::Float(bits) => floats.push(SampleRow {
-                                fingerprint: fp,
-                                unix_milli: t,
-                                value: f64::from_bits(bits),
-                            }),
-                            Value::Hist(c) => {
-                                let row = hist_row(fp, t, c);
-                                rows.hist_heap += hist_row_heap(&row);
-                                hists.push(row);
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    },
-                );
-                let counted = rows.counted();
-                route.note_held(counted);
-                if let Some(p) = predicted {
-                    observed.saw(p.max(counted));
-                }
-                match gathered {
-                    Gathered::Incomplete => return Err(Outcome::Incomplete),
-                    Gathered::Declined if uncovered => return Err(Outcome::Resolution),
-                    Gathered::Declined | Gathered::Stopped => {
-                        return Err(Outcome::OverLimitGather);
                     }
-                    Gathered::Done if counted > limit => {
-                        return Err(Outcome::OverLimitGather);
-                    }
-                    Gathered::Done => {}
                 }
+                Ok(())
+            });
+            if let Err(outcome) = section {
+                return decline(outcome);
             }
-            // 10, every peer: the same check over the ids each sent.
-            for source in &rows.unrequested {
-                for (i, ids) in source.iter().enumerate() {
-                    let sel = &selected[of_read[i]];
-                    if !snap.excluded(&sel.name, sel.matchers, ids) {
-                        return Err(Outcome::Resolution);
-                    }
-                }
-            }
-            Ok(())
-        });
-        if let Err(outcome) = section {
-            return decline(outcome);
         }
         drop(reads);
         // 11: merged per selector by the read path's own rule; rows from
