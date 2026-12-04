@@ -67,10 +67,14 @@ q(f"INSERT INTO cost_resource_map {MAPCOLS} VALUES ('tN', 'vm-n1', 'auto', 'node
   "('tm', 'vm-1', 'auto', 'node', map('node', 'n-1'), 'kube_node_info', [], now(), now(), 0, now64(3)), ('tm', 'vm-2', 'auto', 'node', map('node', 'n-2'), 'kube_node_info', [], now(), now(), 0, now64(3)), "
   "('est', 'vmE', 'auto', 'node', map('node', 'nE'), 'kube_node_info', [toUInt128(12345)], now(), now(), 0, now64(3))")
 q("INSERT INTO cost_resource_map " + MAPCOLS + " SELECT '', concat('vm-node-', toString(number)), 'auto', 'node', map('node', concat('node-', toString(number))), 'kube_node_info', [], now(), now(), 0, now64(3) FROM numbers(6)")
+q(f"INSERT INTO cost_resource_map {MAPCOLS} VALUES ('', 'vm-kn1', 'auto', 'node', map('node', 'n1'), 'kube_node_info', [], now(), now(), 0, now64(3))")
+
 q("INSERT INTO metric_series (org_id, day, fingerprint, metric_name, hours) VALUES ('est', '2026-12-03', 12345, 'kube_node_info', 16383)")
 END = 1796302800
 tenant0 = open(os.path.join(M, 'tenant0.sql')).read().replace('INSERT INTO cost_usage', 'INSERT INTO cost_usage')
 if q("SELECT count() FROM cost_usage WHERE org_id = ''") == '0': q(tenant0)
+if q("SELECT count() FROM cost_usage WHERE org_id = '' AND ResourceId = 'vm-kn1'") == '0':
+    q(rows('', [('billed', 'USD', N2, J1, '2026-12-01 13:00:00', '2026-12-02 13:00:00', 'vm-kn1', 'Compute', 24, 'map()')]))
 # ------------------------------------------------------------------ the statements
 def rowsof(r): return sorted(l for l in r.split('\n') if l)
 def pick(r): return sorted('\t'.join([x.split('\t')[1], x.split('\t')[3]]) for x in r.split('\n') if x)
@@ -146,6 +150,17 @@ cost13 = sorted('\t'.join(u[1:6]) for u in U if u[0] == '0')
 def costrows(rr, union): return sorted('\t'.join(x.split('\t')[1:] if union else x.split('\t')) for x in rr.split('\n') if x and (not union or x.startswith('0\t')))
 r14 = run('L14', D9); ans('L14', 'E7 and E10 on a cluster: the cost statement alone gives the cost rows of [L7] and of [L13], exactly, and the cost 17.28', [costrows(r14, False), costrows(r14, False), [x.split('\t')[3] for x in costrows(r14, False)]], [costrows(r7, True), cost13, ['17.28']])
 r15 = run('L15', dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000')); ans('L15', 'E8 on a cluster: the cost statement alone gives the cost rows of [L8]', costrows(r15, False), costrows(r8, True))
+# E8's quotient on node n1, whose pods' CPU counters two scraper replicas send: cost over core-hours used, at two resolutions
+for lab_, step_ in (('1h', 3600000), ('30m', 1800000)):
+    n_ = 86400000 // step_; first = (END - 172800) * 1000 + step_
+    rc = run('L15', dict(D9, gs=str(first), step=str(step_), n=str(n_), r=str(step_)))
+    cost = {int(x.split('\t')[2]): float(x.split('\t')[3]) for x in rc.split('\n') if x and "('node','n1')" in x}
+    mt = q(mp(f'../lang/e8-check-{lab_}-{layout}.sql'))
+    used = {}  # the metric statement returns one row per container (the max over the replicas); the engine sums by node
+    for x in mt.split('\n'):
+        if x and "('node','n1')" in x: used[int(x.split('\t')[1])] = used.get(int(x.split('\t')[1]), 0) + float(x.split('\t')[2])
+    quot = sorted({round(cost[g] / (used[g] / 3600), 6) for g in cost if g in used})
+    ans('L15', f'E8 for n1 at {lab_} steps over 2026-12-01 13:00 to 2026-12-02 13:00: the quotient at every step; cost and metric points', [quot, len(cost), len(used)], [[0.666667], n_, n_])
 r16 = [x.split('\t') for x in run('L16', sub13).split('\n') if x]
 ans('L16', 'E10 on a cluster: the metric statement alone gives the sample and label rows of [L13]', [sorted('\t'.join(u[1:6]) for u in r16 if u[0] == '1'), sorted('\t'.join([u[2], u[6], u[7]]) for u in r16 if u[0] == '2')], want[1:])
 missing = sorted(set(STMT) - {l for l in re.findall(r'== \[(L\d+)\]', open(f'{out}/statements-{layout}.txt').read())})

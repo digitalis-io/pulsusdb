@@ -27,7 +27,7 @@ columns the measured statements read have the same types in both.
 | `results/d19-cluster-a-*.txt` | A on the cluster: load, deliveries with the time until the other node has the rows, restarts of the second node | index §4.1 |
 | `otlp_metrics.py` | the metric data of D9: 120 container CPU counters on 6 nodes and 17 request counters, a point a minute for 48 hours, pushed to the built binary's `/v1/metrics` with rollup levels off | language §11 |
 | `sql/metric-e7-*.sql`, `sql/metric-e8-rate-*.sql`, `sql/metric-cluster-settings.txt` | the statements the binary built from `9ec030c5` sent for `sum(increase(http_requests_total{namespace="checkout"}[24h]))` and the range query `sum by (node) (rate(container_cpu_usage_seconds_total{container!=""}[1h]))` (24 hourly steps), read back from `system.query_log`, and the settings they carried; D9 measured these | language §11 |
-| `sql/metric-e8-*.sql` | the statement the binary built from `a47e5d81` sent for E8's metric half as revised, the range query `sum by (node) (increase(container_cpu_usage_seconds_total{container!=""}[1h]))` (24 hourly steps) | language §7, §10 |
+| `sql/metric-e8-single.sql`, `sql/metric-e8-cluster.sql` | the statement the binary built from `a47e5d81` sent for E8's metric half as revised, the range query `sum by (node) (max by (node, namespace, pod, container) (increase(container_cpu_usage_seconds_total{container!=""}[1h])))` (24 hourly steps) | language §7, §10 |
 | `sql/tenant0.sql` | tenant `''`'s cost rows for D9: 6 nodes billed hourly, 3,168 allocated rows | language §11 |
 
 `d19-single-stats-e1.txt` and `d19-single-a-e1.txt` begin with the five rows of an earlier, interrupted

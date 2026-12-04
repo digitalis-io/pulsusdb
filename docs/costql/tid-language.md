@@ -181,8 +181,8 @@ flowchart LR
 *Figure 1. A query is one statement, except a query mixing cost and metrics on a cluster, which is two:
 the cost parts, and the metric parts `main` would have sent, pushed aggregates and sample fetches alike.*
 
-E7, E8 and E10 are one statement on a single node and two on a cluster; the others one on both. §10's
-fixtures give each a hand-worked answer.
+E7, E8 and E10 are one statement on one node, two on a cluster; the others one on both. Answers are
+hand-worked over §10's fixtures.
 
 | example | statement | answer checked |
 |---|---|---|
@@ -193,7 +193,7 @@ fixtures give each a hand-worked answer.
 | E5 `sum by (cost_source) (sum_over_time(effective_cost{cost_source=~"billed\|estimated"}[$__range]))`, month to date: range 2026-12-01 to 2026-12-03 14:30 | `[L5]` | billed 20, estimated 8 |
 | E6 `topk(5, sum by (namespace, workload) (sum_over_time(effective_cost{cost_source="allocated"}[$__range])))` | `[L6]` | fixture N: 12, 6, idle 6 |
 | E7 `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range])) / sum(increase(http_requests_total{namespace="checkout"}[$__range])) * 1000` | `[L7]`; cluster `[L14]` and `{metric part}` | cost 17.28, requests 19,094,400 |
-| E8 `sum by (node) (sum_over_time(effective_cost[$__interval])) / (sum by (node) (increase(container_cpu_usage_seconds_total{container!=""}[$__interval])) / 3600)`, a range query at a 1 h step | `[L8]`; cluster `[L15]` and `{metric part}` | 144 cost rows, node-0 0.5 a step; the metric rows those of the metric part sent alone |
+| E8 `sum by (node) (sum_over_time(effective_cost[$__interval])) / (sum by (node) (max by (node, namespace, pod, container) (increase(container_cpu_usage_seconds_total{container!=""}[$__interval]))) / 3600)`, a range query at a 1 h step | `[L8]`; cluster `[L15]` and `{metric part}` | 144 cost rows, node-0 0.5 a step; the metric rows those of the metric part alone; n1 0.6667 at 1 h and 30 min |
 | E9 `sum by (ResourceId, ServiceName) (sum_over_time(effective_cost{map_rule=""}[$__range]))` | `[L9]` | the one unmapped node |
 | HLD §2 step 3, `topk(5, sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[$__range]))` | `[L10]`, a series leaf | pods a 12, b 6, each with the map's `cluster` |
 | HLD §2 step 3, `group by (pod) (sum_over_time(effective_cost{…, workload="checkout-api", node="n1"}[$__range]))` | `[L11]`, a group leaf | pod a, value 1 |
@@ -539,13 +539,14 @@ hand-worked value, `EQUAL` on every line on both layouts); it stops on any diffe
 | map | `tm` | three billed nodes at 1.00, two with a map row |
 | estimate | `est` | `vmE` billed 2.00 an hour from 2026-12-03 00:00 to 10:00, a map row whose presence series has hour bits 0 to 13 set |
 | D9 | `''` | the D19 bills (`technical-design.md` §4.1), six nodes billed hourly with 3,168 allocated rows, and 48 hours of metrics pushed through PulsusDB's `/v1/metrics` |
-| point charges | `tp` | zero-length rows of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00; with F, the windows ending at `…12:00:00.500` and starting at `…00:00:00.500` are checked against sums worked in integer milliseconds; November's daily chart is checked on both |
-| E10's selector | `''` | a second `http_requests_total` series with `pod` `checkout-web-0` in namespace `other`, 24 hourly points in E10's window, pushed through `/v1/metrics`: `[L13]` and `[L16]` must read it, since E10 names only the pod |
+| point charges | `tp` | point charges of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00; with F, `….500` windows checked against sums worked in milliseconds, and November's daily chart |
+| E10's selector | `''` | a second `http_requests_total` series, `pod` `checkout-web-0` in namespace `other`, 24 hourly points: `[L13]` and `[L16]` must read it |
+| E8's quotient | `''` | node `n1` billed 24.00 from 2026-12-01 13:00 to 2026-12-02 13:00, its pods' CPU counters from two scraper replicas (1.5 cores); the quotient over that day at 1 h and 30 min steps |
 
 `{metric part}` for `[L7]` and `[L8]`, and the two statements for `[L13]`, are what a PulsusDB binary sent
 for the metric half of E7, E8 and E10, from `system.query_log`: E7's and E10's built from `9ec030c5`
-(`measure/sql/metric-e7-*.sql`, `measure/lang/e10-main-*.sql`), E8's `increase` from `a47e5d81`
-(`measure/sql/metric-e8-*.sql`). The runner checks
+(`measure/sql/metric-e7-*.sql`, `measure/lang/e10-main-*.sql`), E8's from `a47e5d81`
+(`measure/sql/metric-e8-single.sql`, `metric-e8-cluster.sql`; `measure/lang/e8-check-*.sql`, §10's quotient check). The runner checks
 `[L8]`'s metric rows and `[L13]`'s sample and label rows against those statements sent alone.
 
 ## 11. D9: one statement or several, on the owner's measure
@@ -561,9 +562,9 @@ measured with their windows in seconds; the millisecond form reads the same rows
 
 | measure | counter |
 |---|---|
-| disk read | `ReadBufferFromFileDescriptorReadBytes` (`OSReadBytes`, from the device, in the files) |
-| CPU, both components | ClickHouse `UserTimeMicroseconds + SystemTimeMicroseconds` on every node, plus PulsusDB's own CPU decoding and matching the answers |
-| network | `NetworkSendBytes` on every node (answers to PulsusDB and between nodes, compressed as sent), plus the statement bytes PulsusDB sends |
+| disk read | `ReadBufferFromFileDescriptorReadBytes` (`OSReadBytes` in the files) |
+| CPU, both components | ClickHouse `UserTimeMicroseconds + SystemTimeMicroseconds` on every node, plus PulsusDB's CPU decoding and matching |
+| network | `NetworkSendBytes` on every node (answers and between nodes, compressed), plus the statement bytes |
 
 | example, layout | form | queries a round, every node | disk read, bytes | ClickHouse CPU, ms (quartiles) | PulsusDB CPU, ms | CPU both, ms | `NetworkSendBytes` | statement bytes | network both, bytes |
 |---|---|---|---|---|---|---|---|---|---|
@@ -587,9 +588,8 @@ on a single node (T10, §7). E8 was measured in its earlier form, `rate` in plac
 
 ## 12. Tests
 
-Each test is written first and fails before its part. Fixtures are §10's, written by test code; the
-ingest fixtures F and the 1.4 shape are [`tid-ingest.md`](tid-ingest.md) §11's. "Statements" is the
-number of statements `system.query_log` records for the request's query id.
+Each test is written first and fails before its part, over §10's fixtures and [`tid-ingest.md`](tid-ingest.md)
+§11's, written by test code. "Statements" counts `system.query_log` entries for the request's query id.
 
 | id | file | setup | assertion | expected | fails without the part because |
 |---|---|---|---|---|---|
@@ -601,7 +601,7 @@ number of statements `system.query_log` records for the request's query id.
 | Q6 | same | N; `http_requests_total{namespace="checkout"}` pushed to increase by 4,000 over November; E7 | value and labels; statements, each layout | 18 ÷ 4,000 × 1,000 = 4.5 (the idle row has no `namespace`), `BillingCurrency="USD"`, `cost_source="allocated"`; 1 on one node, 2 on a cluster | the mixed statements, the per-layout form, or §8's label rule is wrong |
 | Q7 | same | rows giving `ServiceName` groups USD A 200, USD B 5, EUR C 100; `sort_desc(sum by (ServiceName) (…))` | order | USD A 200, USD B 5, EUR C 100 | sort by value only puts EUR C 100 second |
 | Q8 | same | a query whose window reads a billing period still open | `infos` | the D16 message | no annotation |
-| Q9 | same | N with its map row, pods' CPU counters 1.5 cores used; E8 ending 2026-11-10T12:00:00Z at a 1 h step, then at a 30 min step | value for `node="n1"`; statements, each layout | 1.00 ÷ 1.5 = 0.6667 at both steps (cost per used core-hour does not depend on resolution); 1 on one node, 2 on a cluster | the mixed path, the per-layout form, or a formula dividing by cores rather than core-hours (0.3333 at 30 min) is wrong |
+| Q9 | same | N with its map row, pods' CPU counters 1.5 cores used, each series sent by two scraper replicas; E8 ending 2026-11-10T12:00:00Z at a 1 h step, then at a 30 min step | value for `node="n1"`; statements, each layout | 1.00 ÷ 1.5 = 0.6667 at both steps; 1 on one node, 2 on a cluster | the mixed path or per-layout form is wrong, or E8 divides by cores (0.3333 at 30 min) or sums both replicas (0.3333) |
 | Q10 | same | N with its map row (`node` `n1`, `cluster` `c1`); HLD §2 step 3 with `S` = `checkout`: the `topk`, then the `group by (pod)` for (`checkout-api`, `n1`) | the series' labels and values; the pods; statements | (`checkout-api`, `n1`) 12.00 and (`checkout-worker`, `n1`) 6.00, each series carrying `cluster="c1"`; `a`, value 1; 1 each | a series leaf drops the map's labels, or a group leaf is refused |
 | Q11 | same | N; `http_requests_total{pod="checkout-web-0"}` pushed rising to 1,000 by 2026-11-10T23:00:00Z; E10 at 2026-11-11T00:00:00Z | value; statements, each layout; on a cluster, each statement's result columns and the tables it reads (`system.query_log.tables`, `system.one` allowed) | 18 ÷ 1,000 = 0.018; 1 on one node; on a cluster 2: one returns the cost row's columns (`leaf`, `gid`, `gi`, `agg`, `open`) and reads `cost_usage` and `cost_resource_map` only; the other returns a `part` column whose values are exactly {1, 2} and reads only metric tables | a sample fetch is sent apart, or a cluster splits the parts another way |
 | Q12 | same | fixture F delivered as 1.2 into `t1` and as 1.4 into `t3` (ingest P4); `sum by (ServiceProviderName) (sum_over_time(effective_cost[$__range]))` for each | the label's value; `focus_version` of the rows read | `"Prövider Ltd. "` in both; `1.2` and `1.4` | the CostQL label is not the view's column for one version |
@@ -618,5 +618,5 @@ number of statements `system.query_log` records for the request's query id.
 ## 14. What this document cannot see
 
 - D9 ran on one machine; between-node bytes crossed a local network.
-- The metric statements are `main`'s at `9ec030c5`; a later change to them changes the padded parts.
-- Fixtures are small; no cost statement was timed at a large tenant's row count.
+- The metric statements are `main`'s at `9ec030c5` (E8's at `a47e5d81`); a later change changes the padded parts.
+- Fixtures are small; no cost statement was timed at a large tenant's size.
