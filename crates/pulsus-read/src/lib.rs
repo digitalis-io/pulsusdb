@@ -27,8 +27,9 @@ pub use metrics::{
     CacheMetricsSnapshot, DEFAULT_STALENESS_MULTIPLIER, DataWindow, DiscoveryFilter, EvalPhase,
     ExemplarSeries, FallbackReason, FetchProbe, LabelCache, LabelCacheConfig, LabelMatcher,
     LabelledResolution, MatchOp, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine,
-    Outcome, RecentEvalHook, RecentRoute, Resolution, SeriesResolver, StatementProbe,
-    StoredExemplar, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot, TsdbStatus, spawn_refresh_loop,
+    Outcome, PEER_DEADLINE, PeerEvent, RecentEvalHook, RecentRoute, Resolution, SeriesResolver,
+    StatementProbe, StoredExemplar, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot, TsdbStatus,
+    gather_bytes, spawn_refresh_loop,
 };
 pub use querytext::{MAX_QUERY_TEXT_BYTES, ensure_query_text_fits};
 pub use traces::{

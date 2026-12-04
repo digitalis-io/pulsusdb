@@ -1323,6 +1323,17 @@ impl LabelCache {
     }
 }
 
+/// Issue #917: where a label snapshot is: the passes and the age-outs its
+/// index has committed, and its series count. A later snapshot with the
+/// same age-out count holds the same series under the same ids, plus the
+/// ones inserted since, numbered from the series count on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingMark {
+    pub passes: u64,
+    pub age_outs: u64,
+    pub len: usize,
+}
+
 /// Issue #917: one tenant's label index, read under one guard (see
 /// [`LabelCache::with_snapshot`]).
 pub struct LabelSnapshot<'a> {
@@ -1353,10 +1364,72 @@ impl LabelSnapshot<'_> {
         )
     }
 
-    /// Calls `f` with every series of `metric_name` this snapshot lists,
-    /// matched or not.
-    pub fn for_each_listed(&self, metric_name: &str, f: &mut dyn FnMut(Fingerprint)) {
-        self.index.for_each_metric_fingerprint(metric_name, f);
+    /// Issue #917: true when `ids` is empty, or every id is listed under
+    /// `metric_name` and `matchers` select none of them (as
+    /// [`LabelIndex::select_from`] decides, the function that resolved the
+    /// selector). An unlisted id, another metric's id, or a matcher the
+    /// index cannot evaluate: false.
+    pub fn excluded(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        ids: &[Fingerprint],
+    ) -> bool {
+        if ids.is_empty() {
+            return true;
+        }
+        let metric = self.metric_symbol(metric_name);
+        ids.iter()
+            .all(|fp| self.excluded_one(metric, matchers, *fp))
+    }
+
+    /// Where this snapshot is (see [`ListingMark`]).
+    pub fn mark(&self) -> ListingMark {
+        ListingMark {
+            passes: self.index.generation,
+            age_outs: self.index.renumbered,
+            len: self.index.len(),
+        }
+    }
+
+    /// Issue #917: calls `f` with every series of `metric_name` the
+    /// snapshot at `mark` listed. Valid only while this snapshot's age-out
+    /// count is `mark`'s: the caller checks [`LabelSnapshot::mark`] first.
+    /// A series that snapshot listed and did not resolve for a selector is
+    /// one the selector does not select, since a series' labels never
+    /// change. Allocates nothing.
+    pub fn for_each_listed_at(
+        &self,
+        metric_name: &str,
+        mark: ListingMark,
+        f: &mut dyn FnMut(Fingerprint),
+    ) {
+        self.index
+            .for_each_metric_fingerprint_before(metric_name, mark.len, f);
+    }
+
+    /// The symbol [`LabelSnapshot::excluded_one`] takes for `metric_name`;
+    /// `None` when no listed series has that name.
+    pub fn metric_symbol(&self, metric_name: &str) -> Option<u32> {
+        self.index.symbol_of(metric_name)
+    }
+
+    /// [`LabelSnapshot::excluded`] for one id, allocating nothing:
+    /// `metric` is [`LabelSnapshot::metric_symbol`] of the selector's
+    /// metric.
+    pub fn excluded_one(
+        &self,
+        metric: Option<u32>,
+        matchers: &[LabelMatcher],
+        fp: Fingerprint,
+    ) -> bool {
+        match (metric, self.index.find(fp)) {
+            (Some(metric), Some(id)) if self.index.metric_symbol(id) == metric => matches!(
+                self.index.matches_one(id, matchers, self.regex_cache),
+                Ok(false)
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -3002,5 +3075,49 @@ mod tests {
             cache.metrics.snapshot().refresh_failures_total - failures_before,
             1
         );
+    }
+
+    /// **L1**: an id set is excluded when every id is listed under the
+    /// metric and the matchers select none; an unlisted id, another
+    /// metric's id, or a selected id is not.
+    #[test]
+    fn excluded_holds_only_listed_unselected_ids_of_the_metric() {
+        let m = |i: u128| Fingerprint::from_raw(100 + i);
+        let n0 = Fingerprint::from_raw(200);
+        let index = snapshot(
+            vec![
+                ("m", m(0), &[("i", "0")]),
+                ("m", m(1), &[("i", "1")]),
+                ("m", m(2), &[("i", "2")]),
+                ("n", n0, &[("i", "0")]),
+            ],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        let regex_cache = RegexCache::new(REGEX_CACHE_CAPACITY);
+        let metrics = CacheMetrics::default();
+        let cfg = config();
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let snap = LabelSnapshot {
+            index: &index,
+            regex_cache: &regex_cache,
+            metrics: &metrics,
+            config: &cfg,
+            tenant: &tenant,
+        };
+        let ms = [LabelMatcher {
+            key: "i".to_string(),
+            op: MatchOp::Eq,
+            value: "0".to_string(),
+        }];
+        assert!(
+            snap.excluded("m", &ms, &[m(1), m(2)]),
+            "listed, not selected"
+        );
+        assert!(!snap.excluded("m", &ms, &[m(0)]), "selected");
+        assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
+        assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");
+        assert!(snap.excluded("m", &ms, &[]), "nothing to check");
     }
 }

@@ -1910,7 +1910,21 @@ dependencies = [
 name = "pulsus-recent"
 version = "0.0.0"
 dependencies = [
+ "bytes",
+ "flate2",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
+ "pulsus-clickhouse",
  "pulsus-model",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "webpki-roots",
 ]
 
 [[package]]

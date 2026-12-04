@@ -125,6 +125,19 @@ pub struct Config {
     /// `PULSUS_PEER_SELF` (issue #917): this server's name in `peers`.
     /// Required when `peers` is set; set without it is an error.
     pub peer_self: Option<String>,
+    /// `PULSUS_PEER_SECRET` (issue #917): sent with every call to another
+    /// server in `peers` and required on every call this server answers.
+    /// Required, at least 16 bytes, when `peers` names a server besides
+    /// `peer_self`.
+    pub peer_secret: Option<Secret>,
+    /// `PULSUS_PEER_LISTEN` (issue #917): `host:port` where this server
+    /// answers the other servers' calls; unset, this server's own `peers`
+    /// entry.
+    pub peer_listen: Option<String>,
+    /// `PULSUS_PEER_TLS_CA_FILE` (issue #917): with TLS on, the PEM file of
+    /// the CA certificates another server's certificate must chain to;
+    /// unset, the public roots.
+    pub peer_tls_ca_file: Option<String>,
     /// `PULSUS_METRICS_EXP_HISTOGRAM_MODE` (M7-A4, issue #120): how OTLP
     /// exponential-histogram data points are stored. `classic` (default,
     /// current behavior unchanged) flattens to `_bucket`/`_sum`/`_count`
@@ -182,6 +195,9 @@ impl Default for Config {
             read_spread: ReadSpread::default(),
             peers: Vec::new(),
             peer_self: None,
+            peer_secret: None,
+            peer_listen: None,
+            peer_tls_ca_file: None,
             exp_histogram_mode: ExpHistogramMode::default(),
             otlp_translation_strategy: OtlpTranslationStrategy::default(),
             otlp_promote_scope_metadata: false,
@@ -698,6 +714,9 @@ pub struct ReaderConfig {
     pub recent_max_request_bytes: ByteSize,
     /// Issue #917: memory-answered requests at once. >= 1.
     pub recent_max_concurrent: usize,
+    /// Issue #917: answers to other servers' samples calls this server
+    /// builds at once. >= 1.
+    pub peer_max_concurrent: usize,
     /// Issue #821: the longest window a profiles query may cover. > 0.
     pub profiles_max_query_length: HumanDuration,
     /// Issue #821: how far back a profiles query may reach; a window ending
@@ -762,6 +781,7 @@ impl Default for ReaderConfig {
             recent_metrics_bytes: ByteSize(256 * 1024 * 1024),
             recent_max_request_bytes: ByteSize(32 * 1024 * 1024),
             recent_max_concurrent: 4,
+            peer_max_concurrent: 16,
             profiles_max_query_length: HumanDuration(Duration::from_secs(24 * 3_600)),
             profiles_max_query_lookback: HumanDuration(Duration::from_secs(7 * 86_400)),
             profiles_scan_budget_rows: 50_000_000,

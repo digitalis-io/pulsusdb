@@ -136,18 +136,18 @@ pub(crate) use series_where::profile_series_where;
 pub(crate) use series_where::profile_service_terms;
 
 pub use exec::{
-    EvalPhase, FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine,
+    EvalPhase, FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig, MetricsEngine, PeerEvent,
     RecentEvalHook, StatementProbe, TsdbStatus,
 };
 pub use exemplars::{ExemplarSeries, StoredExemplar};
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,
-    LabelSnapshot, LabelledResolution, MetricSeriesGroup, MultiMetricResolution,
+    LabelSnapshot, LabelledResolution, ListingMark, MetricSeriesGroup, MultiMetricResolution,
     MultiMetricScanProbe, Resolution, SeriesResolver, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot,
 };
 pub use matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};
-pub use promql_label_index::LabelIndex;
-pub use promql_recent::{Outcome, RecentRoute};
+pub use promql_label_index::{LabelIndex, MATCHER_EVALUATIONS};
+pub use promql_recent::{Outcome, PEER_DEADLINE, RecentRoute, gather_bytes};
 #[doc(hidden)]
 pub use re2_authority::pattern_requires_re2_authority_for_test;
 pub use refresh::spawn_refresh_loop;

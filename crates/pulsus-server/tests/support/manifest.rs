@@ -3777,6 +3777,13 @@ pub struct PinnedFunctionBody {
 }
 
 static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
+    // Issue #917 part 2: the peer listener, on its own port; its two calls
+    // are dispatched by one handler and are not routes of the API router.
+    PinnedFunctionBody {
+        file: "crates/pulsus-server/src/peer_api.rs",
+        function: "router",
+        body: "axum::Router::new().fallback(dispatch).layer(axum::middleware::from_fn_with_state(state.clone(), secret)).with_state(state)",
+    },
     // Re-pinned for issue #803 (both fetch handlers): the fetch is one read
     // request through `with_engine`, which builds the prefixed engine.
     PinnedFunctionBody {

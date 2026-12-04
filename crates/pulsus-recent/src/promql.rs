@@ -14,7 +14,7 @@
 //! minute dropped for the budget. A read reaching below the bound is
 //! answered [`Gathered::Incomplete`] and goes to ClickHouse.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,34 +67,15 @@ pub struct Committed<'a> {
     pub value: Value<'a>,
 }
 
-/// One selector's read: its series ids, ascending, and its window
-/// `(lo, hi]`.
+/// One selector's read: its series ids, ascending and all under
+/// `name_prefix`, and its window `(lo, hi]`.
 #[derive(Debug, Clone, Copy)]
 pub struct Read<'a> {
     pub ids: &'a [Fingerprint],
+    /// The selector's metric name prefix: the top 32 bits of every id.
+    pub name_prefix: u32,
     pub lo: i64,
     pub hi: i64,
-    /// The selector's metric, for the coverage check: its name prefix and
-    /// every series of it the label cache's snapshot lists, ascending.
-    pub coverage: Option<Coverage<'a>>,
-}
-
-/// See [`Read::coverage`].
-#[derive(Clone, Copy)]
-pub struct Coverage<'a> {
-    pub name_prefix: u32,
-    pub listed: &'a Walk<'a>,
-}
-
-/// A walk over listed series: calls its argument with each.
-pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
-
-impl std::fmt::Debug for Coverage<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Coverage")
-            .field("name_prefix", &self.name_prefix)
-            .finish_non_exhaustive()
-    }
 }
 
 /// How a [`PromqlStore::gather`] ended.
@@ -118,12 +99,24 @@ pub struct GatherCounts {
     pub floats: Vec<usize>,
     pub hists: Vec<usize>,
     pub hist_heap_bytes: u64,
-    /// Per read with a coverage: the series the store holds under its name
-    /// prefix, and how many of those its snapshot lists. Equal means every
-    /// series the store holds of that metric is in the snapshot.
-    pub held: Vec<usize>,
-    pub held_listed: Vec<usize>,
+    /// Per read: the requested ids held with at least one sample in its
+    /// window.
+    pub series: Vec<usize>,
+    /// Per read: the ids held under its name prefix that it did not ask
+    /// for (with no listing; see [`PromqlStore::gather_listed`]).
+    pub unrequested: Vec<usize>,
+    /// Per read with a listing: the ids held under its name prefix that the
+    /// listing does not name.
+    pub unlisted: Vec<usize>,
 }
+
+/// TEST SEAM (issue #917): every lookup the coverage walk of
+/// [`PromqlStore::gather_listed`] makes in the store, under its lock.
+#[doc(hidden)]
+pub static COVERAGE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+/// A walk over listed series: calls its argument with each.
+pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
 /// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
 /// lock, released between chunks.
@@ -141,6 +134,9 @@ pub struct PromqlStore {
     /// Test only: write-lock holds taken by `expire`.
     #[cfg(test)]
     expire_holds: AtomicU64,
+    /// Test only: walks of a name prefix's set for unrequested ids.
+    #[cfg(test)]
+    set_walks: AtomicU64,
 }
 
 #[derive(Default)]
@@ -154,7 +150,10 @@ struct TenantStore {
     series: HashMap<Fingerprint, SeriesBuf>,
     complete_since_ms: i64,
     /// Per metric name prefix, the series held under it.
-    by_prefix: HashMap<u32, u32>,
+    by_prefix: HashMap<u32, HashSet<Fingerprint>>,
+    /// The sets' own slots: `Σ set.capacity() × (size_of::<Fingerprint>()
+    /// + 1)`, kept current as each set changes.
+    prefix_sets_bytes: u64,
     /// This tenant's overhead plus every series' charge.
     bytes: u64,
 }
@@ -179,6 +178,8 @@ impl PromqlStore {
             commit_ns: crate::buckets::Buckets::new(&crate::buckets::COMMIT_SECONDS_BOUNDS_NS),
             #[cfg(test)]
             expire_holds: AtomicU64::new(0),
+            #[cfg(test)]
+            set_walks: AtomicU64::new(0),
         }
     }
 
@@ -230,7 +231,11 @@ impl PromqlStore {
                 let buf = match tenant.series.entry(row.fingerprint) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        *tenant.by_prefix.entry(row.name_prefix).or_insert(0) += 1;
+                        let set = tenant.by_prefix.entry(row.name_prefix).or_default();
+                        let cap = set.capacity();
+                        set.insert(row.fingerprint);
+                        tenant.prefix_sets_bytes =
+                            tenant.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
                         e.insert(SeriesBuf {
                             name_prefix: row.name_prefix,
                             ..SeriesBuf::default()
@@ -371,6 +376,14 @@ impl PromqlStore {
     #[cfg(not(test))]
     fn note_expire_hold(&self) {}
 
+    #[cfg(test)]
+    fn note_set_walk(&self) {
+        self.set_walks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(test))]
+    fn note_set_walk(&self) {}
+
     /// Until the store is within its budget: the tenants considered are the
     /// one holding more than half of the budget if there is one, else all;
     /// the oldest minute any of them holds is dropped from each of them, and
@@ -451,17 +464,71 @@ impl PromqlStore {
     /// and per id in order, its floats with `lo < t <= hi` in `(t, bits)`
     /// order, then its histograms in that window in `t` order. When any
     /// read's `lo` is below the tenant's bound, read under the same lock,
-    /// nothing is visited. `f` returning `Break` ends the call.
-    pub fn gather<A, F>(
+    /// nothing is visited. Before the samples, `unrequested` is called with
+    /// each id held under a read's name prefix that the read did not ask
+    /// for. `unrequested` or `f` returning `Break` ends the call.
+    pub fn gather<A, U, F>(
         &self,
         tenant: &str,
         now_ms: i64,
         reads: &[Read<'_>],
         admit: A,
+        unrequested: U,
+        f: F,
+    ) -> Gathered
+    where
+        A: FnOnce(&GatherCounts) -> bool,
+        U: FnMut(usize, Fingerprint) -> ControlFlow<()>,
+        F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
+    {
+        self.gather_impl(tenant, now_ms, reads, None, admit, unrequested, f)
+    }
+
+    /// [`PromqlStore::gather`] with, per read, a walk over the series a
+    /// label cache lists under its metric: instead of handing over the ids
+    /// a read did not ask for, the store counts in
+    /// [`GatherCounts::unlisted`] the held ids under its prefix the walk
+    /// does not name. A lookup per listed series, under the lock: the
+    /// coverage check of a server that reads its own memory.
+    pub fn gather_listed<A, F>(
+        &self,
+        tenant: &str,
+        now_ms: i64,
+        reads: &[Read<'_>],
+        listed: &[&Walk<'_>],
+        admit: A,
+        f: F,
+    ) -> Gathered
+    where
+        A: FnOnce(&GatherCounts) -> bool,
+        F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
+    {
+        assert_eq!(listed.len(), reads.len(), "one walk per read");
+        self.gather_impl(
+            tenant,
+            now_ms,
+            reads,
+            Some(listed),
+            admit,
+            |_, _| ControlFlow::Continue(()),
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_impl<A, U, F>(
+        &self,
+        tenant: &str,
+        now_ms: i64,
+        reads: &[Read<'_>],
+        listed: Option<&[&Walk<'_>]>,
+        admit: A,
+        mut unrequested: U,
         mut f: F,
     ) -> Gathered
     where
         A: FnOnce(&GatherCounts) -> bool,
+        U: FnMut(usize, Fingerprint) -> ControlFlow<()>,
         F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
     {
         let guard = self.inner.read().expect("recent store lock");
@@ -470,39 +537,28 @@ impl PromqlStore {
             return Gathered::Incomplete;
         }
         let t = guard.tenants.get(tenant);
-        // Counted under the same lock as the copy below, so the copy visits
-        // exactly what was counted.
         let mut counts = GatherCounts {
             floats: vec![0; reads.len()],
             hists: vec![0; reads.len()],
             hist_heap_bytes: 0,
-            held: vec![0; reads.len()],
-            held_listed: vec![0; reads.len()],
+            series: vec![0; reads.len()],
+            unrequested: vec![0; reads.len()],
+            unlisted: vec![0; reads.len()],
         };
         if let Some(t) = t {
             for (i, read) in reads.iter().enumerate() {
-                if let Some(c) = read.coverage {
-                    counts.held[i] = t.by_prefix.get(&c.name_prefix).copied().unwrap_or(0) as usize;
-                    let mut n = 0;
-                    (c.listed)(&mut |fp| {
-                        if t.series
-                            .get(&fp)
-                            .is_some_and(|s| s.name_prefix == c.name_prefix)
-                        {
-                            n += 1;
-                        }
-                    });
-                    counts.held_listed[i] = n;
-                }
+                let mut held = 0;
                 for id in read.ids {
                     let Some(s) = t.series.get(id) else {
                         continue;
                     };
+                    held += 1;
                     let (a, b) = (
                         s.floats.partition_point(|e| e.0 <= read.lo),
                         s.floats.partition_point(|e| e.0 <= read.hi),
                     );
                     counts.floats[i] += b - a;
+                    let in_window = b > a;
                     let (a, b) = (
                         s.hists.partition_point(|e| e.0 <= read.lo),
                         s.hists.partition_point(|e| e.0 <= read.hi),
@@ -510,6 +566,35 @@ impl PromqlStore {
                     counts.hists[i] += b - a;
                     counts.hist_heap_bytes +=
                         s.hists.range(a..b).map(|(_, h)| hist_heap(h)).sum::<u64>();
+                    if in_window || b > a {
+                        counts.series[i] += 1;
+                    }
+                }
+                let in_prefix = t
+                    .by_prefix
+                    .get(&read.name_prefix)
+                    .map_or(0, |set| set.len());
+                match listed {
+                    // Every held series of the prefix was asked for, or
+                    // none is held: nothing to check.
+                    Some(_) if in_prefix <= held => {}
+                    // The held series the listing names, each found by one
+                    // lookup; every other held series of the prefix is
+                    // unlisted.
+                    Some(walks) => {
+                        let mut named = 0;
+                        (walks[i])(&mut |fp| {
+                            COVERAGE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+                            if t.series
+                                .get(&fp)
+                                .is_some_and(|s| s.name_prefix == read.name_prefix)
+                            {
+                                named += 1;
+                            }
+                        });
+                        counts.unlisted[i] = in_prefix.saturating_sub(named);
+                    }
+                    None => counts.unrequested[i] = in_prefix.saturating_sub(held),
                 }
             }
         }
@@ -519,6 +604,22 @@ impl PromqlStore {
         let Some(t) = t else {
             return Gathered::Done;
         };
+        // 4: the held ids each read did not ask for; a read with none does
+        // not walk its prefix's set.
+        for (i, read) in reads.iter().enumerate() {
+            if counts.unrequested[i] == 0 {
+                continue;
+            }
+            let Some(set) = t.by_prefix.get(&read.name_prefix) else {
+                continue;
+            };
+            self.note_set_walk();
+            for id in set {
+                if read.ids.binary_search(id).is_err() && unrequested(i, *id).is_break() {
+                    return Gathered::Stopped;
+                }
+            }
+        }
         for (i, read) in reads.iter().enumerate() {
             for id in read.ids {
                 let Some(s) = t.series.get(id) else {
@@ -582,6 +683,7 @@ fn tenant_mut<'a>(
                 series: HashMap::new(),
                 complete_since_ms: i64::MIN,
                 by_prefix: HashMap::new(),
+                prefix_sets_bytes: 0,
                 bytes: 0,
             },
         );
@@ -594,11 +696,12 @@ fn map_charge(tenants: &HashMap<Arc<str>, TenantStore>) -> u64 {
     tenants.capacity() as u64 * (size_of::<(Arc<str>, TenantStore)>() as u64 + 1)
 }
 
-/// A tenant's own allocations beside its series: its map's slots and
-/// control bytes, its struct, its name.
+/// A tenant's own allocations beside its series: its maps' slots and
+/// control bytes, the prefix sets' slots, its struct, its name.
 fn tenant_charge(name: &str, t: &TenantStore) -> u64 {
     t.series.capacity() as u64 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
-        + t.by_prefix.capacity() as u64 * (size_of::<(u32, u32)>() as u64 + 1)
+        + t.by_prefix.capacity() as u64 * (size_of::<(u32, HashSet<Fingerprint>)>() as u64 + 1)
+        + t.prefix_sets_bytes
         + size_of::<TenantStore>() as u64
         + name.len() as u64
         + 64
@@ -660,7 +763,12 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
     if s.floats.is_empty() && s.hists.is_empty() {
         let (charge, prefix) = (s.charge as i64, s.name_prefix);
         tenant.series.remove(fp);
-        forget_prefix(&mut tenant.by_prefix, prefix);
+        forget_prefix(
+            &mut tenant.by_prefix,
+            &mut tenant.prefix_sets_bytes,
+            prefix,
+            *fp,
+        );
         return -charge;
     }
     if s.floats.len() < s.floats.capacity() / 4 {
@@ -672,20 +780,43 @@ fn sweep_series(tenant: &mut TenantStore, fp: &Fingerprint, cutoff: i64) -> i64 
     recharge(s)
 }
 
-/// One series of `prefix` is gone.
-fn forget_prefix(by_prefix: &mut HashMap<u32, u32>, prefix: u32) {
+/// One prefix set's slots, by capacity.
+fn set_charge(capacity: usize) -> u64 {
+    capacity as u64 * (size_of::<Fingerprint>() as u64 + 1)
+}
+
+/// The series `fp` of `prefix` is gone; an emptied set is dropped.
+fn forget_prefix(
+    by_prefix: &mut HashMap<u32, HashSet<Fingerprint>>,
+    sets_bytes: &mut u64,
+    prefix: u32,
+    fp: Fingerprint,
+) {
     if let std::collections::hash_map::Entry::Occupied(mut e) = by_prefix.entry(prefix) {
-        *e.get_mut() -= 1;
-        if *e.get() == 0 {
+        // A removal can leave a tombstone, which lowers the set's capacity.
+        let cap = e.get().capacity();
+        e.get_mut().remove(&fp);
+        *sets_bytes = *sets_bytes + set_charge(e.get().capacity()) - set_charge(cap);
+        if e.get().is_empty() {
+            *sets_bytes -= set_charge(e.get().capacity());
             e.remove();
         }
     }
 }
 
-/// Shrinks a tenant's maps left under a quarter of their capacity.
+/// Shrinks a tenant's maps, and its prefix sets, left under a quarter of
+/// their capacity.
 fn shrink_maps(t: &mut TenantStore) {
     if t.series.len() < t.series.capacity() / 4 {
         t.series.shrink_to_fit();
+    }
+    for set in t.by_prefix.values_mut() {
+        if set.len() < set.capacity() / 4 {
+            let cap = set.capacity();
+            set.shrink_to_fit();
+            t.prefix_sets_bytes =
+                t.prefix_sets_bytes + set_charge(set.capacity()) - set_charge(cap);
+        }
     }
     if t.by_prefix.len() < t.by_prefix.capacity() / 4 {
         t.by_prefix.shrink_to_fit();
@@ -701,6 +832,9 @@ fn finish_expiry(inner: &mut Inner, cutoff: i64) {
     for (name, t) in inner.tenants.iter_mut() {
         if t.series.len() < t.series.capacity() / 4
             || t.by_prefix.len() < t.by_prefix.capacity() / 4
+            || t.by_prefix
+                .values()
+                .any(|set| set.len() < set.capacity() / 4)
         {
             let before = tenant_charge(name, t);
             shrink_maps(t);
@@ -736,7 +870,8 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
     let mut lost = false;
     let mut emptied: u64 = 0;
     let by_prefix = &mut tenant.by_prefix;
-    tenant.series.retain(|_, s| {
+    let sets_bytes = &mut tenant.prefix_sets_bytes;
+    tenant.series.retain(|fp, s| {
         let (f0, h0) = (s.floats.len(), s.hists.len());
         while s.floats.front().is_some_and(|e| e.0 < before) {
             s.floats.pop_front();
@@ -748,7 +883,7 @@ fn drop_before(name: &str, tenant: &mut TenantStore, before: i64, fit: bool) -> 
         lost |= f_lost || h_lost;
         if s.floats.is_empty() && s.hists.is_empty() {
             emptied += s.charge;
-            forget_prefix(by_prefix, s.name_prefix);
+            forget_prefix(by_prefix, sets_bytes, s.name_prefix, *fp);
             return false;
         }
         if (fit && f_lost) || s.floats.len() < s.floats.capacity() / 4 {
@@ -829,6 +964,7 @@ mod tests {
             now,
             reads,
             |_| true,
+            |_, _| ControlFlow::Continue(()),
             |i, id, t, v| {
                 let v = match v {
                     Value::Float(bits) => format!("f{:016x}", bits),
@@ -855,7 +991,12 @@ mod tests {
         for (name, t) in &g.tenants {
             total += t.series.capacity() as u64
                 * (size_of::<(Fingerprint, SeriesBuf)>() as u64 + 1)
-                + t.by_prefix.capacity() as u64 * 9
+                + t.by_prefix.capacity() as u64
+                    * (size_of::<(u32, HashSet<Fingerprint>)>() as u64 + 1)
+                + t.by_prefix
+                    .values()
+                    .map(|set| set.capacity() as u64 * (size_of::<Fingerprint>() as u64 + 1))
+                    .sum::<u64>()
                 + size_of::<TenantStore>() as u64
                 + name.len() as u64
                 + 64;
@@ -906,7 +1047,7 @@ mod tests {
                 ids: &ids,
                 lo: base,
                 hi: base + 30_000,
-                coverage: None,
+                name_prefix: 0,
             }],
         );
         assert_eq!(
@@ -930,13 +1071,13 @@ mod tests {
                     ids: &only_two,
                     lo: base + 10_000,
                     hi: base + 20_000,
-                    coverage: None,
+                    name_prefix: 0,
                 },
                 Read {
                     ids: &only_two,
                     lo: base + 9_999,
                     hi: base + 10_000,
-                    coverage: None,
+                    name_prefix: 0,
                 },
             ],
         );
@@ -969,7 +1110,7 @@ mod tests {
                     ids: &ids,
                     lo: now - WINDOW_MS,
                     hi: now,
-                    coverage: None
+                    name_prefix: 0
                 }]
             ),
             vec![(0, fp(1), base + MIN, f(2.0))]
@@ -1060,7 +1201,7 @@ mod tests {
                 ids: &ids,
                 lo: base + MIN,
                 hi: now,
-                coverage: None,
+                name_prefix: 0,
             }],
         );
         assert_eq!(
@@ -1113,7 +1254,7 @@ mod tests {
                     ids: &y_ids,
                     lo: base - 1,
                     hi: now,
-                    coverage: None
+                    name_prefix: 0
                 }]
             )
             .len(),
@@ -1178,9 +1319,10 @@ mod tests {
                 ids: &ids,
                 lo: now - 15_000,
                 hi: now,
-                coverage: None,
+                name_prefix: 0,
             }],
             |_| true,
+            |_, _| ControlFlow::Continue(()),
             |_, _, _, _| {
                 visited += 1;
                 ControlFlow::Continue(())
@@ -1260,13 +1402,13 @@ mod tests {
                 ids: &a,
                 lo: base,
                 hi: base + 20_000,
-                coverage: None,
+                name_prefix: 0,
             },
             Read {
                 ids: &b,
                 lo: base + 10_000,
                 hi: base + 45_000,
-                coverage: None,
+                name_prefix: 0,
             },
         ];
         let mut called = 0;
@@ -1275,6 +1417,7 @@ mod tests {
             now,
             &reads,
             |_| false,
+            |_, _| ControlFlow::Continue(()),
             |_, _, _, _| {
                 called += 1;
                 ControlFlow::Continue(())
@@ -1293,6 +1436,7 @@ mod tests {
                 counted = c.clone();
                 true
             },
+            |_, _| ControlFlow::Continue(()),
             |i, _, _, v| {
                 seen[i][usize::from(matches!(v, Value::Hist(_)))] += 1;
                 ControlFlow::Continue(())
@@ -1371,48 +1515,159 @@ mod tests {
         }
     }
 
-    /// The coverage counts: the series held under a read's name prefix,
-    /// and how many of them the snapshot's list holds; a series swept out
-    /// leaves the count.
+    /// **U10**: a read's unrequested ids are the ids held under its name
+    /// prefix it did not ask for, walked only when there are some; a
+    /// series swept out leaves them.
     #[test]
-    fn the_counts_say_which_held_series_the_snapshot_lists() {
+    fn unrequested_ids_are_the_held_ids_a_read_did_not_ask_for() {
         let s = store(1 << 30);
         let base = 100 * MIN;
+        let (p, q) = (7u32, 9u32);
+        let (a, b, c, d) = (pfp(p, 1), pfp(p, 2), pfp(p, 3), pfp(q, 1));
         s.commit(&[
-            named(pfp(7, 1), 7, base),
-            named(pfp(7, 2), 7, base),
-            named(pfp(7, 3), 7, base + 10 * MIN),
-            named(pfp(9, 1), 9, base),
+            named(a, p, base + 10 * MIN),
+            named(b, p, base),
+            named(c, p, base + 10 * MIN),
+            named(d, q, base + 10 * MIN),
         ]);
-        let ids = [pfp(7, 1)];
-        let listed = [pfp(7, 1), pfp(7, 3), pfp(7, 5)];
-        let counts = |s: &PromqlStore, now: i64| {
-            let mut out = GatherCounts::default();
-            s.gather(
+        let run = |s: &PromqlStore, ids: &[Fingerprint], now: i64| {
+            let mut counts = GatherCounts::default();
+            let mut got: Vec<(usize, Fingerprint)> = Vec::new();
+            let g = s.gather(
                 "t",
                 now,
                 &[Read {
-                    ids: &ids,
+                    ids,
+                    name_prefix: p,
                     lo: now - MIN,
                     hi: now,
-                    coverage: Some(Coverage {
-                        name_prefix: 7,
-                        listed: &|f: &mut dyn FnMut(Fingerprint)| {
-                            listed.iter().for_each(|&fp| f(fp))
-                        },
-                    }),
                 }],
                 |c| {
-                    out = c.clone();
+                    counts = c.clone();
+                    true
+                },
+                |i, id| {
+                    got.push((i, id));
+                    ControlFlow::Continue(())
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            assert_eq!(g, Gathered::Done);
+            got.sort();
+            (counts.unrequested, got)
+        };
+        let now = base + 10 * MIN + 1;
+        assert_eq!(run(&s, &[a], now), (vec![2], vec![(0, b), (0, c)]));
+        s.set_walks.store(0, Ordering::Relaxed);
+        assert_eq!(run(&s, &[a, b, c], now), (vec![0], vec![]));
+        assert_eq!(
+            s.set_walks.load(Ordering::Relaxed),
+            0,
+            "a read with nothing unrequested does not walk the set"
+        );
+        s.expire(base + WINDOW_MS + 1);
+        let now = base + WINDOW_MS + 1;
+        assert_eq!(run(&s, &[a], now), (vec![1], vec![(0, c)]));
+        assert_eq!(s.bytes(), recount(&s));
+    }
+
+    /// With a listing, a read counts the held ids under its prefix the
+    /// listing does not name, and hands over no unrequested id.
+    #[test]
+    fn a_listing_counts_the_held_ids_it_does_not_name() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let (p, q) = (7u32, 9u32);
+        let (a, b, c, d) = (pfp(p, 1), pfp(p, 2), pfp(p, 3), pfp(q, 1));
+        s.commit(&[
+            named(a, p, base),
+            named(b, p, base),
+            named(c, p, base),
+            named(d, q, base),
+        ]);
+        let now = base + MIN;
+        let run = |listing: &[Fingerprint]| {
+            let walk = |f: &mut dyn FnMut(Fingerprint)| listing.iter().for_each(|&fp| f(fp));
+            let mut counts = GatherCounts::default();
+            let g = s.gather_listed(
+                "t",
+                now,
+                &[Read {
+                    ids: &[a],
+                    name_prefix: p,
+                    lo: now - 2 * MIN,
+                    hi: now,
+                }],
+                &[&walk],
+                |c| {
+                    counts = c.clone();
                     true
                 },
                 |_, _, _, _| ControlFlow::Continue(()),
             );
-            (out.held, out.held_listed)
+            assert_eq!(g, Gathered::Done);
+            (counts.unlisted, counts.unrequested)
         };
-        assert_eq!(counts(&s, base + MIN), (vec![3], vec![2]));
-        s.expire(base + WINDOW_MS + 1);
-        assert_eq!(counts(&s, base + WINDOW_MS + 1), (vec![1], vec![1]));
-        assert_eq!(s.bytes(), recount(&s));
+        assert_eq!(run(&[a, b, c]), (vec![0], vec![0]), "every held id listed");
+        assert_eq!(
+            run(&[a, b, d]),
+            (vec![1], vec![0]),
+            "c is held and not listed"
+        );
+        assert_eq!(
+            run(&[a, b, c, pfp(p, 9)]),
+            (vec![0], vec![0]),
+            "a listed id not held counts nothing"
+        );
+    }
+
+    /// **U11**: the listing is not walked when the read's own ids are every
+    /// id held under its prefix, nor when nothing is held under it.
+    #[test]
+    fn the_listing_is_walked_only_when_a_held_id_was_not_asked_for() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let (p, q) = (7u32, 9u32);
+        let (a, b) = (pfp(p, 1), pfp(p, 2));
+        s.commit(&[named(a, p, base), named(b, p, base)]);
+        let now = base + MIN;
+        let walks = |ids: &[Fingerprint], prefix: u32| {
+            let calls = std::sync::atomic::AtomicU32::new(0);
+            let walk = |f: &mut dyn FnMut(Fingerprint)| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                [a, b].iter().for_each(|&fp| f(fp));
+            };
+            let mut counts = GatherCounts::default();
+            let g = s.gather_listed(
+                "t",
+                now,
+                &[Read {
+                    ids,
+                    name_prefix: prefix,
+                    lo: now - 2 * MIN,
+                    hi: now,
+                }],
+                &[&walk],
+                |c| {
+                    counts = c.clone();
+                    true
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            assert_eq!(g, Gathered::Done);
+            (calls.load(Ordering::Relaxed), counts.unlisted)
+        };
+        assert_eq!(
+            walks(&[a, b], p),
+            (0, vec![0]),
+            "every held id was asked for"
+        );
+        assert_eq!(walks(&[], q), (0, vec![0]), "nothing held under the prefix");
+        assert_eq!(walks(&[a], p), (1, vec![0]), "b was not asked for: walked");
+        assert_eq!(
+            walks(&[a, b, pfp(p, 3)], p),
+            (0, vec![0]),
+            "every held id asked for, with one held elsewhere"
+        );
     }
 }

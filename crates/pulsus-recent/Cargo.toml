@@ -9,3 +9,20 @@ rust-version.workspace = true
 # `Fingerprint` and `HistogramColumns`: the series id and the stored
 # histogram columns, so a held sample is exactly what ClickHouse holds.
 pulsus-model = { path = "../pulsus-model" }
+# The peer calls (`peer.rs`, `wire.rs`): an HTTP/1.1 client with TLS when
+# the API has it, gzip bodies, the summary as JSON, and the CA file loader
+# the ClickHouse client uses.
+bytes.workspace = true
+flate2.workspace = true
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+pulsus-clickhouse = { path = "../pulsus-clickhouse" }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time", "sync", "rt"] }
+webpki-roots.workspace = true

@@ -22,6 +22,11 @@ use regex::Regex;
 use super::labels::{FallbackReason, RegexCache};
 use super::matcher::{LabelMatcher, MatchOp};
 
+/// TEST SEAM (issue #917): every call of [`LabelIndex::matches_one`], the
+/// one-id matcher test.
+#[doc(hidden)]
+pub static MATCHER_EVALUATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A series' place in the index: dense, ascending in insertion order, and
 /// renumbered (keeping that order) at each age-out.
 pub(crate) type SeriesId = u32;
@@ -258,6 +263,10 @@ pub(crate) fn intersect(a: &[SeriesId], b: &[SeriesId]) -> Vec<SeriesId> {
 pub struct LabelIndex {
     /// `0` = cold (no committed pass yet).
     pub(crate) generation: u64,
+    /// Issue #917: the age-outs committed so far. Between two, a series
+    /// keeps its id and new ones are appended, so a listing taken at one
+    /// series count stays the ids below it.
+    pub(crate) renumbered: u64,
     /// The start of the last committed pass: the recency anchor.
     pub(crate) sweep_time_ms: i64,
     /// `floor_to_activity_bucket(now - window)` of the last committed pass
@@ -290,6 +299,7 @@ impl Default for LabelIndex {
     fn default() -> Self {
         LabelIndex {
             generation: 0,
+            renumbered: 0,
             sweep_time_ms: 0,
             covered_from_ms: 0,
             watermark_ms: 0,
@@ -448,11 +458,53 @@ impl LabelIndex {
             .map(|(&sym, ids)| (self.symbols.get(sym), ids.as_slice()))
     }
 
-    /// Calls `f` with every series of `metric_name` the index lists,
-    /// matched or not; allocates nothing.
-    pub(crate) fn for_each_metric_fingerprint(
+    /// The metric name symbol of series `id`.
+    pub(crate) fn metric_symbol(&self, id: SeriesId) -> u32 {
+        self.metric.get(id as usize)
+    }
+
+    /// Whether `matchers` select series `id`, as [`Self::select_from`]
+    /// decides it over a list holding only `id`, with no list built.
+    /// `Err` names a regex that cannot be evaluated in process.
+    pub(crate) fn matches_one(
+        &self,
+        id: SeriesId,
+        matchers: &[LabelMatcher],
+        regex_cache: &RegexCache,
+    ) -> Result<bool, FallbackReason> {
+        MATCHER_EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for m in matchers {
+            let stored = self.value_of(id, self.symbols.lookup(&m.key));
+            let ok = match m.op {
+                MatchOp::Eq | MatchOp::Neq => {
+                    let equal = match stored {
+                        Some(s) => Some(s) == self.symbols.lookup(&m.value),
+                        None => m.value.is_empty(),
+                    };
+                    equal == (m.op == MatchOp::Eq)
+                }
+                MatchOp::Re | MatchOp::Nre => {
+                    let Some(re) = regex_cache.compiled(&m.value) else {
+                        return Err(FallbackReason::RegexUnsupported { key: m.key.clone() });
+                    };
+                    let text = stored.map_or("", |s| self.symbols.get(s));
+                    re.is_match(text) == (m.op == MatchOp::Re)
+                }
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Calls `f` with every series of `metric_name` whose id is below
+    /// `limit`: the ones the index listed when it held `limit` series, as
+    /// long as no pass has committed since. Allocates nothing.
+    pub(crate) fn for_each_metric_fingerprint_before(
         &self,
         metric_name: &str,
+        limit: usize,
         f: &mut dyn FnMut(Fingerprint),
     ) {
         let Some(ids) = self
@@ -463,8 +515,16 @@ impl LabelIndex {
             return;
         };
         for &id in ids {
+            if id as usize >= limit {
+                break;
+            }
             f(self.fingerprint(id));
         }
+    }
+
+    /// The symbol of `name`, if any series holds it.
+    pub(crate) fn symbol_of(&self, name: &str) -> Option<u32> {
+        self.symbols.lookup(name)
     }
 
     /// The series of `metric_name` that every matcher selects, in ID order.
@@ -685,6 +745,7 @@ impl LabelIndex {
         if lower_bound_ms > self.covered_from_ms {
             self.covered_from_ms = lower_bound_ms;
             self.age_out(lower_bound_ms);
+            self.renumbered = self.renumbered.saturating_add(1);
         }
         self.sweep_time_ms = now_ms;
         self.watermark_ms = now_ms;

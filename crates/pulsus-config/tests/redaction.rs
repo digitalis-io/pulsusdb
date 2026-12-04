@@ -14,6 +14,7 @@ fn redacted_yaml_and_debug_never_contain_secret_values() {
     support::set("PULSUS_ADMIN_USER", "root");
     support::set("PULSUS_ADMIN_PASSWORD", "top-secret-admin-password");
     support::set("CLICKHOUSE_AUTH", "admin:top-secret-ch-password");
+    support::set("PULSUS_PEER_SECRET", "top-secret-peer-secret");
 
     let cfg = parse(None, None).expect("parse with secrets set");
     assert!(
@@ -35,6 +36,14 @@ fn redacted_yaml_and_debug_never_contain_secret_values() {
         "clickhouse.auth password leaked into the redacted dump"
     );
     assert!(
+        cfg.peer_secret.is_some(),
+        "PULSUS_PEER_SECRET must be read, or its absence below checks nothing"
+    );
+    assert!(
+        !dump.contains("top-secret-peer-secret"),
+        "peer_secret leaked into the redacted dump"
+    );
+    assert!(
         dump.contains("***"),
         "redacted dump should contain the \"***\" placeholder"
     );
@@ -51,6 +60,10 @@ fn redacted_yaml_and_debug_never_contain_secret_values() {
     assert!(
         !debug_repr.contains("top-secret-ch-password"),
         "clickhouse.auth password leaked into Debug output"
+    );
+    assert!(
+        !debug_repr.contains("top-secret-peer-secret"),
+        "peer_secret leaked into Debug output"
     );
 
     support::clear_all();

@@ -57,6 +57,9 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_READ_SPREAD",
     "PULSUS_PEERS",
     "PULSUS_PEER_SELF",
+    "PULSUS_PEER_SECRET",
+    "PULSUS_PEER_LISTEN",
+    "PULSUS_PEER_TLS_CA_FILE",
     "PULSUS_BATCH_BYTES",
     "PULSUS_BATCH_MS",
     "PULSUS_INSERT_MODE",
@@ -129,6 +132,7 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_RECENT_METRICS_BYTES",
     "PULSUS_RECENT_MAX_REQUEST_BYTES",
     "PULSUS_RECENT_MAX_CONCURRENT",
+    "PULSUS_PEER_MAX_CONCURRENT",
     "PULSUS_RULER_ENABLED",
     "PULSUS_RULER_POLL_INTERVAL",
     "PULSUS_RULER_MAX_RESULT_BYTES",
@@ -382,6 +386,15 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_PEER_SELF") {
         cfg.peer_self = Some(v);
     }
+    if let Some(v) = read("PULSUS_PEER_SECRET") {
+        cfg.peer_secret = Some(Secret::new(v));
+    }
+    if let Some(v) = read("PULSUS_PEER_LISTEN") {
+        cfg.peer_listen = Some(v);
+    }
+    if let Some(v) = read("PULSUS_PEER_TLS_CA_FILE") {
+        cfg.peer_tls_ca_file = Some(v);
+    }
     if let Some(v) = read("PULSUS_BATCH_BYTES") {
         cfg.writer.batch_bytes = parse_size("PULSUS_BATCH_BYTES", &v)?;
     }
@@ -600,6 +613,9 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     }
     if let Some(v) = read("PULSUS_RECENT_MAX_CONCURRENT") {
         cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &v)?;
+    }
+    if let Some(v) = read("PULSUS_PEER_MAX_CONCURRENT") {
+        cfg.reader.peer_max_concurrent = parse_int("PULSUS_PEER_MAX_CONCURRENT", &v)?;
     }
     if let Some(v) = read("PULSUS_RULER_ENABLED") {
         cfg.ruler.enabled = parse_bool("PULSUS_RULER_ENABLED", &v)?;

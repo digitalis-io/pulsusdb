@@ -31,9 +31,15 @@ use std::time::{Duration, Instant};
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
 use pulsus_read::{
-    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, RecentEvalHook, RecentRoute,
+    EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PeerEvent, RecentEvalHook,
+    RecentRoute, gather_bytes,
 };
-use pulsus_recent::promql::{Committed, PromqlStore, StoreConfig, Value};
+use pulsus_recent::peer::{
+    Call, CallResult, ManualClock, PeerClock, PeerConfig, Peers, ServedResult, client_tls,
+};
+use pulsus_recent::promql::{
+    Committed, GatherCounts, Gathered, PromqlStore, Read, StoreConfig, Value,
+};
 use pulsus_write::protocols::remote_write::{
     BucketSpan, Histogram, HistogramCount, Label, Sample, TimeSeries,
 };
@@ -389,6 +395,8 @@ struct H2 {
     run: i64,
     /// Every request sent, for the statement counts read at the end.
     sent: Mutex<Vec<Sent>>,
+    /// The check hook R's engines carry, when set.
+    check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Debug, Clone)]
@@ -425,7 +433,7 @@ async fn h2(db: &pulsus_testkit::TestDb, slots: usize) -> H2 {
         MetricWriterTables::metrics_default(),
         Arc::clone(&store),
     );
-    let route = Arc::new(RecentRoute::new(Arc::clone(&store), slots, 16 << 20, false));
+    let route = Arc::new(RecentRoute::new(Arc::clone(&store), slots, 16 << 20, None));
     H2 {
         db,
         bootstrap,
@@ -438,6 +446,7 @@ async fn h2(db: &pulsus_testkit::TestDb, slots: usize) -> H2 {
         seq: AtomicU64::new(0),
         run: now_ms(),
         sent: Mutex::new(Vec::new()),
+        check_hook: None,
     }
 }
 
@@ -476,38 +485,43 @@ fn moved(
         .collect()
 }
 
+/// Pushes `series` through `writer` as `tenant`, at most 10,000 samples a
+/// request, each request required to commit.
+async fn push_via(writer: &MetricWriter, tenant: &Tenant, series: &[Push]) {
+    let mut chunks: Vec<&[Push]> = Vec::new();
+    let (mut start, mut samples) = (0, 0);
+    for (i, s) in series.iter().enumerate() {
+        let n = s.floats.len() + s.hists.len();
+        if samples + n > 10_000 && i > start {
+            chunks.push(&series[start..i]);
+            (start, samples) = (i, 0);
+        }
+        samples += n;
+    }
+    if start < series.len() {
+        chunks.push(&series[start..]);
+    }
+    for chunk in chunks {
+        let req = pulsus_write::WriteRequest {
+            timeseries: chunk.iter().map(Push::series).collect(),
+            metadata: vec![],
+        };
+        let parsed = pulsus_write::parse_remote_write(&req, 0).expect("the body parses");
+        let wait = writer
+            .admit_flush(tenant, parsed, pulsus_write::PushHeaders::default())
+            .expect("the queue has room");
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("the push settles")
+            .expect("the landing block commits");
+    }
+}
+
 impl H2 {
     /// Pushes `series` through the writer, at most 10,000 samples a request,
     /// each request required to commit.
     async fn push(&self, series: &[Push]) {
-        let mut chunks: Vec<&[Push]> = Vec::new();
-        let (mut start, mut samples) = (0, 0);
-        for (i, s) in series.iter().enumerate() {
-            let n = s.floats.len() + s.hists.len();
-            if samples + n > 10_000 && i > start {
-                chunks.push(&series[start..i]);
-                (start, samples) = (i, 0);
-            }
-            samples += n;
-        }
-        if start < series.len() {
-            chunks.push(&series[start..]);
-        }
-        for chunk in chunks {
-            let req = pulsus_write::WriteRequest {
-                timeseries: chunk.iter().map(Push::series).collect(),
-                metadata: vec![],
-            };
-            let parsed = pulsus_write::parse_remote_write(&req, 0).expect("the body parses");
-            let wait = self
-                .writer
-                .admit_flush(&self.tenant, parsed, pulsus_write::PushHeaders::default())
-                .expect("the queue has room");
-            tokio::time::timeout(Duration::from_secs(30), wait)
-                .await
-                .expect("the push settles")
-                .expect("the landing block commits");
-        }
+        push_via(&self.writer, &self.tenant, series).await;
     }
 
     /// The label cache, refreshed once after the pushes.
@@ -548,6 +562,9 @@ impl H2 {
         }
         if recent {
             e = e.with_recent(Arc::clone(&self.route));
+            if let Some(hook) = &self.check_hook {
+                e = e.with_recent_check_hook(Arc::clone(hook));
+            }
         }
         if let Some(h) = hook {
             e = e.with_recent_eval_hook(h);
@@ -602,6 +619,20 @@ impl H2 {
         limit: Option<usize>,
         expect: Expect,
     ) -> (Body, Vec<(&'static str, u64)>) {
+        self.pair_as(&self.tenant, query, t, lookback_ms, limit, expect)
+            .await
+    }
+
+    /// [`H2::pair`] as `tenant`.
+    async fn pair_as(
+        &self,
+        tenant: &Tenant,
+        query: &str,
+        t: i64,
+        lookback_ms: Option<i64>,
+        limit: Option<usize>,
+        expect: Expect,
+    ) -> (Body, Vec<(&'static str, u64)>) {
         assert!(
             now_ms() - t < 300_000,
             "{query}: the test set is older than 5 minutes, past what the store vouches for"
@@ -610,7 +641,7 @@ impl H2 {
         let before = outcomes(&self.route);
         let r = Self::ask(
             &self.engine(true, lookback_ms, &rc, None).await,
-            &self.tenant,
+            tenant,
             query,
             t,
             limit,
@@ -619,7 +650,7 @@ impl H2 {
         let after = outcomes(&self.route);
         let o = Self::ask(
             &self.engine(false, lookback_ms, &oc, None).await,
-            &self.tenant,
+            tenant,
             query,
             t,
             limit,
@@ -667,6 +698,15 @@ impl H2 {
         body
     }
 
+    /// **served(q)** as `tenant`; R's body.
+    async fn served_as(&self, tenant: &Tenant, query: &str, t: i64) -> Body {
+        let (body, moved) = self
+            .pair_as(tenant, query, t, LOOKBACK_15S, None, Expect::Served)
+            .await;
+        assert_eq!(moved, [("served", 1)], "{query}: the outcomes moved");
+        body
+    }
+
     /// **declined(q, outcome, n)**: identical bodies, `outcome` +1 and
     /// nothing else; `n` statements each, `None` for O's own count.
     async fn declined(
@@ -690,10 +730,16 @@ impl H2 {
             .map(|c| format!("'{c}'"))
             .collect::<Vec<_>>()
             .join(",");
+        // A statement is one `(query_id, query_start_time_microseconds)`,
+        // counted by its end in any terminal state; one started with no end
+        // is reported after the log settles.
         let sql = format!(
-            "SELECT concat(log_comment, ' ', toString(count())) AS s FROM system.query_log \
-             WHERE type = 'QueryFinish' AND is_initial_query AND log_comment IN ({list}) \
-             GROUP BY log_comment"
+            "SELECT concat(log_comment, ' ', toString(countIf(ended AND initial)), ' ', \
+             toString(countIf(started AND NOT ended))) AS s FROM (SELECT log_comment, \
+             max(type IN ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing')) \
+             AS ended, max(type = 'QueryStart') AS started, max(is_initial_query) AS initial \
+             FROM system.query_log WHERE log_comment IN ({list}) \
+             GROUP BY log_comment, query_id, query_start_time_microseconds) GROUP BY log_comment"
         );
         let mut previous: Option<HashMap<String, u64>> = None;
         for _ in 0..30 {
@@ -710,14 +756,23 @@ impl H2 {
                 .query_strings(&sql, &QuerySettings::new())
                 .await
                 .expect("the query log");
-            let now: HashMap<String, u64> = rows
+            let parsed: Vec<(String, u64, u64)> = rows
                 .iter()
                 .map(|r| {
-                    let (c, n) = r.rsplit_once(' ').expect("comment count");
-                    (c.to_string(), n.parse().expect("a count"))
+                    let mut f = r.rsplitn(3, ' ');
+                    let open: u64 = f
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("an open count");
+                    let n: u64 = f.next().and_then(|v| v.parse().ok()).expect("a count");
+                    (f.next().expect("a comment").to_string(), n, open)
                 })
                 .collect();
+            let now: HashMap<String, u64> =
+                parsed.iter().map(|(c, n, _)| (c.clone(), *n)).collect();
             if previous.as_ref() == Some(&now) {
+                let open: Vec<&(String, u64, u64)> = parsed.iter().filter(|p| p.2 > 0).collect();
+                assert!(open.is_empty(), "statements started with no end: {open:?}");
                 return now;
             }
             previous = Some(now);
@@ -1203,7 +1258,7 @@ async fn s18_the_merged_vector_counts_against_the_limit() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S18, 4).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, false));
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, None));
     let samples: Vec<Push> = (0..513)
         .map(|i| Push {
             metric: "probe_load".into(),
@@ -1329,5 +1384,1352 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     assert_eq!(moved(&before, &after), [("resolution", 1)]);
     // The pass lists the new series; the next request is served.
     h.served(q, t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+// -- H2c: three servers in process (part 2) ---------------------------------
+
+/// The shared secret of every H2c server: 20 bytes.
+const SECRET: &str = "peer-secret-01234567";
+/// The listeners' limit, and R's.
+const PEER_LIMIT: u64 = 32 << 20;
+
+/// A server of H2c besides A: its store and writer, and its listener.
+struct Node {
+    store: Arc<PromqlStore>,
+    writer: MetricWriter,
+    peers: Arc<Peers>,
+    addr: String,
+    slots: Arc<tokio::sync::Semaphore>,
+    hold: Option<Arc<tokio::sync::Notify>>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Node {
+    async fn new(db: &str, me: &str, cfg: PeerConfig, hold: bool) -> Self {
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 256 << 20,
+            started_ms: now_ms() - 3_600_000,
+        }));
+        let writer = MetricWriter::new_with_recent(
+            Arc::new(ChClient::new(test_config(db)).await.expect("connect")),
+            &pulsus_config::WriterConfig::default(),
+            pulsus_model::ACTIVITY_BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Arc::clone(&store),
+        );
+        let addr = cfg
+            .peers
+            .iter()
+            .find(|(n, _)| n == me)
+            .map(|(_, a)| a.clone())
+            .expect("this node in the list");
+        let peers = Peers::new(PeerConfig {
+            me: me.to_string(),
+            tls: None,
+            ..cfg
+        });
+        let mut node = Node {
+            store,
+            writer,
+            peers,
+            addr,
+            slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            hold: hold.then(|| Arc::new(tokio::sync::Notify::new())),
+            tls: None,
+            server: tokio::spawn(async {}),
+        };
+        node.serve(PEER_LIMIT).await;
+        node
+    }
+
+    /// (Re)binds the listener with `limit`.
+    async fn serve(&mut self, limit: u64) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+        let state = crate::peer_api::PeerState {
+            store: Arc::clone(&self.store),
+            peers: Arc::clone(&self.peers),
+            slots: Arc::clone(&self.slots),
+            limit,
+            hold: self.hold.clone(),
+        };
+        self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)
+            .await
+            .expect("the listener binds");
+    }
+}
+
+/// A loopback address no listener holds now.
+fn free_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
+    let addr = l.local_addr().expect("its address");
+    format!("127.0.0.1:{}", addr.port())
+}
+
+/// What an H2c case changes.
+#[derive(Default)]
+struct Opts {
+    /// C waits on its hold before answering samples.
+    c_hold: bool,
+    /// C's build, when not `test`.
+    c_build: Option<&'static str>,
+    /// The listeners' TLS, and A's client TLS.
+    tls: Option<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)>,
+    /// R's peer clock.
+    clock: Option<Arc<dyn PeerClock>>,
+    /// Return before A's peers are ready.
+    no_wait: bool,
+}
+
+/// **H2c**: A (the H2 harness, its route with peers), and B and C, each
+/// with a store, a writer over the same database and a listener.
+struct H2c {
+    h: H2,
+    b: Node,
+    c: Node,
+    peers: Arc<Peers>,
+    pull: tokio::task::JoinHandle<()>,
+}
+
+fn peer_list(b: &str, c: &str) -> Vec<(String, String)> {
+    vec![
+        ("a".to_string(), "127.0.0.1:1".to_string()),
+        ("b".to_string(), b.to_string()),
+        ("c".to_string(), c.to_string()),
+    ]
+}
+
+async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
+    let mut h = h2(db, 4).await;
+    let list = peer_list(&free_addr(), &free_addr());
+    let cfg = |build: &str| PeerConfig {
+        me: String::new(),
+        peers: list.clone(),
+        secret: SECRET.to_string(),
+        tls: None,
+        build: build.to_string(),
+    };
+    let tls_server = opts.tls.as_ref().map(|(s, _)| Arc::clone(s));
+    let mut b = Node::new(&h.db, "b", cfg("test"), false).await;
+    let mut c = Node::new(&h.db, "c", cfg(opts.c_build.unwrap_or("test")), opts.c_hold).await;
+    if tls_server.is_some() {
+        b.tls = tls_server.clone();
+        c.tls = tls_server;
+        b.serve(PEER_LIMIT).await;
+        c.serve(PEER_LIMIT).await;
+    }
+    let peers = Peers::new(PeerConfig {
+        me: "a".to_string(),
+        tls: opts.tls.as_ref().map(|(_, c)| Arc::clone(c)),
+        ..cfg("test")
+    });
+    let pull = peers.spawn_pull();
+    if !opts.no_wait {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !peers.ready(now_ms()) {
+            assert!(Instant::now() < deadline, "A's peers never became ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // The answer tests compare answers, not latency: by default R's peer
+    // deadline is on a clock nothing advances, so a debug build's slow peer
+    // answer never passes it. S7b passes its own clock and moves it.
+    let clock = opts
+        .clock
+        .unwrap_or_else(|| ManualClock::new() as Arc<dyn PeerClock>);
+    let route = RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        PEER_LIMIT,
+        Some(Arc::clone(&peers)),
+    )
+    .with_clock(clock);
+    h.route = Arc::new(route);
+    H2c {
+        h,
+        b,
+        c,
+        peers,
+        pull,
+    }
+}
+
+impl H2c {
+    fn writer(&self, w: usize) -> &MetricWriter {
+        match w {
+            0 => &self.h.writer,
+            1 => &self.b.writer,
+            _ => &self.c.writer,
+        }
+    }
+
+    /// `push_to(w, series)`: every sample through writer `w` (0 A, 1 B, 2 C).
+    async fn push_to(&self, w: usize, series: &[Push]) {
+        push_via(self.writer(w), &self.h.tenant, series).await;
+    }
+
+    /// `push_spread(series)`: sample `k` of series `i` (floats, then
+    /// histograms, numbered together) through writer `(i + k) % 3`.
+    async fn push_spread(&self, series: &[Push]) {
+        let mut parts: [Vec<Push>; 3] = Default::default();
+        for (i, s) in series.iter().enumerate() {
+            let mut split: [Push; 3] = std::array::from_fn(|_| Push {
+                metric: s.metric.clone(),
+                labels: s.labels.clone(),
+                ..Default::default()
+            });
+            for (k, f) in s.floats.iter().enumerate() {
+                split[(i + k) % 3].floats.push(*f);
+            }
+            for (j, t) in s.hists.iter().enumerate() {
+                let w = (i + s.floats.len() + j) % 3;
+                split[w].hists.push(*t);
+                if let Some(c) = s.hist_counts.get(j) {
+                    split[w].hist_counts.push(*c);
+                }
+            }
+            for (w, p) in split.into_iter().enumerate() {
+                if !p.floats.is_empty() || !p.hists.is_empty() {
+                    parts[w].push(p);
+                }
+            }
+        }
+        for (w, part) in parts.iter().enumerate() {
+            self.push_to(w, part).await;
+        }
+    }
+
+    /// The fingerprints the label cache lists for `metric`, ascending.
+    fn ids_of(&self, metric: &str) -> Vec<pulsus_model::Fingerprint> {
+        let cache = self.h.cache.as_ref().expect("settled");
+        let mut ids: Vec<_> = match cache.resolve_labelled(
+            &self.h.tenant,
+            metric,
+            &[],
+            pulsus_read::DataWindow {
+                start_ms: now_ms() - 600_000,
+                end_ms: now_ms(),
+            },
+        ) {
+            pulsus_read::LabelledResolution::Series(pairs) => {
+                pairs.into_iter().map(|(fp, _)| fp).collect()
+            }
+            other => panic!("{metric}: not resolved: {other:?}"),
+        };
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The counts `store` reports for one read of `ids` of `metric` over
+    /// `(lo, hi]`.
+    fn counts_of(
+        &self,
+        store: &PromqlStore,
+        metric: &str,
+        ids: &[pulsus_model::Fingerprint],
+        lo: i64,
+        hi: i64,
+    ) -> GatherCounts {
+        let mut out = GatherCounts::default();
+        let g = store.gather(
+            self.h.tenant.as_str(),
+            now_ms(),
+            &[Read {
+                ids,
+                name_prefix: pulsus_model::series_name_prefix(metric),
+                lo,
+                hi,
+            }],
+            |c| {
+                out = c.clone();
+                false
+            },
+            |_, _| std::ops::ControlFlow::Continue(()),
+            |_, _, _, _| std::ops::ControlFlow::Continue(()),
+        );
+        assert_eq!(g, Gathered::Declined, "the counts were read");
+        out
+    }
+
+    async fn finish(mut self) {
+        self.pull.abort();
+        let _ = (&mut self.pull).await;
+        for node in [&mut self.b, &mut self.c] {
+            if let Some(hold) = &node.hold {
+                hold.notify_waiters();
+            }
+            node.server.abort();
+            let _ = (&mut node.server).await;
+            node.writer.shutdown(Duration::from_secs(5)).await;
+        }
+        self.h.finish().await;
+    }
+}
+
+/// **S0p (a)**: part 1's S0a over three servers, every series spread so
+/// each server holds a third of its samples.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0p_a_the_answer_set_is_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0PA, Opts::default()).await;
+    h.push_spread(&distinct(from_answers(answers_corpus::fixture(t))))
+        .await;
+    h.h.settle().await;
+    let mut queries = answers_corpus::differential_queries(t);
+    queries.extend(modifier_queries(t));
+    for q in &queries {
+        if q.contains("__name__=~") {
+            h.h.declined(q, t, None, Outcome::Resolution, None).await;
+        } else {
+            h.h.served(q, t, None).await;
+        }
+    }
+    h.finish().await;
+}
+
+/// **S0p (b)**: part 1's S0b over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0p_b_the_rate_sets_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let from = t - 900_000;
+    let mut h = h2c(&promql_recent_dbs::S0PB, Opts::default()).await;
+    let (edges, repeats) = pushed_rate_corpus::sample_edge_corpus(t);
+    let mut fx = pushed_rate_corpus::cpu_corpus(t);
+    fx.extend(pushed_rate_corpus::edge_corpus(t));
+    fx.extend(pushed_rate_corpus::histogram_corpora(t));
+    fx.extend(edges);
+    let fx: Vec<Push> = distinct(from_seed(fx))
+        .into_iter()
+        .map(|p| p.after(from))
+        .collect();
+    h.push_spread(&fx).await;
+    let repeats: Vec<Push> = from_seed(repeats)
+        .into_iter()
+        .map(|p| p.after(from))
+        .collect();
+    h.push_spread(&repeats).await;
+    h.h.settle().await;
+    for q in &rate_queries() {
+        h.h.served(q, t, None).await;
+    }
+    h.finish().await;
+}
+
+/// **S0p (d)**: part 1's S0d over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0p_d_the_grouped_set_is_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0PD, Opts::default()).await;
+    h.push_spread(&distinct(from_grouped(grouped_corpus::wide_corpus(t))))
+        .await;
+    h.h.settle().await;
+    for q in grouped_corpus::twelve_queries() {
+        h.h.served(&q, t, None).await;
+    }
+    h.finish().await;
+}
+
+/// **S0p (e)**: part 1's S0e over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0p_e_the_thirty_shapes_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0PE, Opts::default()).await;
+    h.push_spread(&c_s0(t)).await;
+    h.h.settle().await;
+    for q in E {
+        if q == "absent(no_such_metric)" {
+            h.h.served_limit(q, t, LOOKBACK_15S, None, Expect::ServedAnyO)
+                .await;
+        } else {
+            h.h.served(q, t, LOOKBACK_15S).await;
+        }
+    }
+    h.finish().await;
+}
+
+/// **S0p (f)**: part 1's S0f over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0p_f_a_cutting_limit_cuts_the_same_series_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0PF, Opts::default()).await;
+    h.push_spread(&c_s0(t)).await;
+    h.h.settle().await;
+    for (q, n) in [
+        ("sort_desc(m)", 3),
+        ("m", 7),
+        ("sum by (job) (rate(m[30s]))", 2),
+        ("max by (status) (http_requests_total)", 1),
+        ("topk(3, m)", 2),
+        ("m[30s]", 5),
+    ] {
+        let body =
+            h.h.served_limit(q, t, LOOKBACK_15S, Some(n), Expect::Served)
+                .await;
+        assert_eq!(series_in(&body), n, "{q}: the series kept");
+    }
+    h.finish().await;
+}
+
+/// Runs the paused runtime's tasks until `done`, never letting it idle,
+/// so its clock does not move (wall time, up to 10 s).
+async fn drive_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// **S7b**: the route gives up on a peer exactly 200 ms after the send, on
+/// its own clock: B's completed answer is discarded and the request goes
+/// to ClickHouse.
+#[test]
+fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
+    skip_unless_live!();
+    let bg = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let clock = ManualClock::new();
+    let t = anchor();
+    let mut h = bg.block_on(async {
+        let h = h2c(
+            &promql_recent_dbs::S7B,
+            Opts {
+                c_hold: true,
+                clock: Some(Arc::clone(&clock) as Arc<dyn PeerClock>),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let bx: Vec<Push> = (0..4)
+            .map(|i| Push {
+                metric: "bx".to_string(),
+                labels: lbl(&[("i", &i.to_string())]),
+                floats: vec![(t - 10_000, 7.0f64.to_bits())],
+                ..Default::default()
+            })
+            .collect();
+        h.push_to(1, &bx).await;
+        let m = f50(t);
+        let (even, odd): (Vec<_>, Vec<_>) =
+            m.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+        let even: Vec<Push> = even.into_iter().map(|(_, p)| p).collect();
+        let odd: Vec<Push> = odd.into_iter().map(|(_, p)| p).collect();
+        h.push_to(0, &even).await;
+        h.push_to(2, &odd).await;
+        h
+    });
+    bg.block_on(h.h.settle());
+    let q = "sum(m) + sum(bx)";
+    let events: Arc<Mutex<Vec<(PeerEvent, std::time::Instant)>>> = Arc::default();
+    let hook: Arc<dyn Fn(PeerEvent) + Send + Sync> = {
+        let (clock, events) = (Arc::clone(&clock), Arc::clone(&events));
+        Arc::new(move |e| events.lock().expect("events").push((e, clock.now())))
+    };
+    let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
+    let engine = bg
+        .block_on(h.h.engine(true, LOOKBACK_15S, &rc, None))
+        .with_recent_peer_hook(hook);
+    let before = outcomes(&h.h.route);
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let b_before = b_ok(&h);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("a paused runtime");
+    let tenant = h.h.tenant.clone();
+    let r = rt.block_on(async {
+        let task = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+        drive_until("the send", || {
+            events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Sent)
+        })
+        .await;
+        drive_until("B's answer", || b_ok(&h) > b_before).await;
+        let sent = events.lock().expect("events")[0].1;
+        assert_eq!(
+            clock.deadlines(),
+            vec![sent + Duration::from_millis(200)],
+            "one deadline, at exactly 200 ms"
+        );
+        clock.advance(Duration::from_millis(199));
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Abandoned),
+            "abandoned before 200 ms"
+        );
+        assert!(!task.is_finished(), "the request ended before 200 ms");
+        clock.advance(Duration::from_millis(1));
+        drive_until("the request", || task.is_finished()).await;
+        assert!(
+            events
+                .lock()
+                .expect("events")
+                .iter()
+                .any(|(e, _)| *e == PeerEvent::Abandoned),
+            "abandoned at 200 ms"
+        );
+        task.await.expect("the request")
+    });
+    let after = outcomes(&h.h.route);
+    let o = bg.block_on(async {
+        H2::ask(
+            &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+            &h.h.tenant,
+            q,
+            t,
+            None,
+        )
+        .await
+    });
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    assert_eq!(moved(&before, &after), [("peers", 1)]);
+    assert_eq!(b_ok(&h), b_before + 1, "B's answer was recorded ok");
+    assert_eq!(
+        h.peers.calls_total("c", Call::Samples, CallResult::Timeout),
+        1,
+        "C recorded as timed out"
+    );
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::DeclinedAsO,
+    });
+    h.h.check_hook = None;
+    drop(rt);
+    bg.block_on(h.finish());
+}
+
+/// A check hook that counts its calls.
+fn counting_hook() -> (Arc<AtomicU64>, Arc<dyn Fn() + Send + Sync>) {
+    let n = Arc::new(AtomicU64::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let n = Arc::clone(&n);
+        Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    (n, hook)
+}
+
+/// **S13b**: the caller counts each peer's answer as it decodes it; two
+/// answers together past the limit decline before its own store is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S13B, Opts::default()).await;
+    let w: Vec<Push> = (0..10)
+        .map(|i| Push {
+            metric: "w".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let (even, odd): (Vec<_>, Vec<_>) = w.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    h.push_to(1, &even.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.push_to(2, &odd.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.h.settle().await;
+    let ids = h.ids_of("w");
+    assert_eq!(ids.len(), 10);
+    let (lo, hi) = (t - 600_000, t);
+    let cb = h.counts_of(&h.b.store, "w", &ids, lo, hi);
+    let cc = h.counts_of(&h.c.store, "w", &ids, lo, hi);
+    assert_eq!(
+        (cb.floats.clone(), cc.floats.clone()),
+        (vec![600], vec![600])
+    );
+    let (b_bytes, c_bytes) = (gather_bytes(&cb), gather_bytes(&cc));
+    let limit = (b_bytes + c_bytes) * 9 / 10;
+    let label_bytes = 10 * (std::mem::size_of::<(String, String)>() as u64 + 2 + 1);
+    let merged_pred = 1_200 * std::mem::size_of::<pulsus_promql::Sample>() as u64
+        + label_bytes
+        + 16 * std::mem::size_of::<pulsus_promql::FetchedSeries>() as u64;
+    assert!(
+        b_bytes.max(c_bytes) <= limit,
+        "one answer fits: {b_bytes}, {c_bytes} of {limit}"
+    );
+    assert!(
+        merged_pred <= limit,
+        "the merged prediction fits: {merged_pred} of {limit}"
+    );
+    h.h.route = Arc::new(
+        RecentRoute::new(Arc::clone(&h.h.store), 4, limit, Some(Arc::clone(&h.peers)))
+            .with_clock(ManualClock::new()),
+    );
+    let (calls, hook) = counting_hook();
+    h.h.check_hook = Some(hook);
+    let served = |n: &Node, r| n.peers.served_total(r);
+    let before = [
+        served(&h.b, ServedResult::Ok),
+        served(&h.c, ServedResult::Ok),
+        served(&h.b, ServedResult::OverLimit),
+        served(&h.c, ServedResult::OverLimit),
+    ];
+    h.h.declined(
+        "sum(sum_over_time(w[10m]))",
+        t,
+        LOOKBACK_15S,
+        Outcome::OverLimitGather,
+        Some(1),
+    )
+    .await;
+    h.h.check_hook = None;
+    assert_eq!(
+        [
+            served(&h.b, ServedResult::Ok),
+            served(&h.c, ServedResult::Ok),
+            served(&h.b, ServedResult::OverLimit),
+            served(&h.c, ServedResult::OverLimit),
+        ],
+        [before[0] + 1, before[1] + 1, before[2], before[3]],
+        "both peers answered ok"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "the check hook ran");
+    assert!(
+        h.h.route.held_peak() <= limit,
+        "the caller held {} bytes of peer rows against a {limit}-byte limit",
+        h.h.route.held_peak()
+    );
+    h.finish().await;
+}
+
+/// **S13g**: a peer refuses an answer past the caller's allowance, though
+/// within its own limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13g_a_peer_refuses_past_the_callers_allowance() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S13G, Opts::default()).await;
+    // Ten series of 120 samples each, all on B: their rows (38,400 bytes)
+    // outweigh their labels and merged slots (about 3 KB), so half of B's
+    // bytes is a limit A's own read passes and B's answer exceeds.
+    let w: Vec<Push> = (0..10)
+        .map(|i| Push {
+            metric: "w".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    h.push_to(1, &w).await;
+    h.h.settle().await;
+    let ids = h.ids_of("w");
+    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, t - 600_000, t));
+    assert_eq!(b_bytes, 1_200 * 32, "B holds every sample of w");
+    assert!(b_bytes < PEER_LIMIT, "within B's own limit");
+    h.h.route = Arc::new(
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            b_bytes / 2,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
+    );
+    let before = h.b.peers.served_total(ServedResult::OverLimit);
+    h.h.declined(
+        "sum(sum_over_time(w[10m]))",
+        t,
+        LOOKBACK_15S,
+        Outcome::OverLimitGather,
+        Some(1),
+    )
+    .await;
+    assert_eq!(
+        h.b.peers.served_total(ServedResult::OverLimit),
+        before + 1,
+        "B refused by the caller's allowance"
+    );
+    h.finish().await;
+}
+
+/// **S13f**: a peer refuses an answer past its own limit, though within
+/// the caller's allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13f_a_peer_refuses_past_its_own_limit() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S13F, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let ids = h.ids_of("m");
+    let cb = h.counts_of(&h.b.store, "m", &ids, t - 30_000, t);
+    let b_bytes = gather_bytes(&cb);
+    assert!(b_bytes > 0, "B holds samples of m");
+    h.b.serve(b_bytes / 2).await;
+    let before = h.b.peers.served_total(ServedResult::OverLimit);
+    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
+        .await;
+    assert_eq!(h.b.peers.served_total(ServedResult::OverLimit), before + 1);
+    h.finish().await;
+}
+
+/// **S13d**: a peer with every answer slot taken refuses; the request goes
+/// to ClickHouse, and is served once a slot is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13d_a_peer_with_no_slot_free_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S13D, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let held = Arc::clone(&h.b.slots)
+        .acquire_many_owned(16)
+        .await
+        .expect("B's slots");
+    let before = h.b.peers.served_total(ServedResult::Busy);
+    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Peers, Some(1))
+        .await;
+    assert_eq!(h.b.peers.served_total(ServedResult::Busy), before + 1);
+    drop(held);
+    h.h.served(S1_QUERY, t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+/// **S21**: a series a peer holds that the label cache does not list
+/// declines (`resolution`) until a pass lists it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s21_a_peer_series_the_cache_does_not_list_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S21, Opts::default()).await;
+    let cv = |i: u32| Push {
+        metric: "cv".to_string(),
+        labels: lbl(&[("i", &i.to_string())]),
+        floats: (0..=8)
+            .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+            .collect(),
+        ..Default::default()
+    };
+    h.push_spread(&[cv(0), cv(1)]).await;
+    h.h.settle().await;
+    h.push_to(1, &[cv(2)]).await;
+    h.h.declined("sum(cv)", t, LOOKBACK_15S, Outcome::Resolution, None)
+        .await;
+    h.h.cache
+        .as_ref()
+        .expect("settled")
+        .refresh()
+        .await
+        .expect("a pass");
+    h.h.served("sum(cv)", t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+/// **S22**: unrequested ids the selector's matchers exclude do not
+/// decline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s22_unrequested_ids_the_matchers_exclude_are_served() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S22, Opts::default()).await;
+    let mut nm = Vec::new();
+    for mode in ["idle", "user"] {
+        for cpu in 0..4 {
+            nm.push(Push {
+                metric: "nm".to_string(),
+                labels: lbl(&[("mode", mode), ("cpu", &cpu.to_string())]),
+                floats: (0..=8)
+                    .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+                    .collect(),
+                ..Default::default()
+            });
+        }
+    }
+    h.push_spread(&nm).await;
+    h.h.settle().await;
+    let cache = h.h.cache.as_ref().expect("settled");
+    let user: Vec<pulsus_model::Fingerprint> = match cache.resolve_labelled(
+        &h.h.tenant,
+        "nm",
+        &[pulsus_read::LabelMatcher {
+            key: "mode".to_string(),
+            op: pulsus_read::MatchOp::Neq,
+            value: "idle".to_string(),
+        }],
+        pulsus_read::DataWindow {
+            start_ms: t - 60_000,
+            end_ms: t,
+        },
+    ) {
+        pulsus_read::LabelledResolution::Series(pairs) => {
+            let mut ids: Vec<_> = pairs.into_iter().map(|(fp, _)| fp).collect();
+            ids.sort_unstable();
+            ids
+        }
+        other => panic!("not resolved: {other:?}"),
+    };
+    assert_eq!(user.len(), 4);
+    let c = h.counts_of(&h.b.store, "nm", &user, t - 15_000, t);
+    assert!(c.unrequested[0] >= 1, "B holds an idle series: {c:?}");
+    h.h.served("sum(nm{mode!=\"idle\"})", t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+/// **S23**: a series a peer holds that a pass lists between the two
+/// snapshots, and the selector selects, declines: the first snapshot did
+/// not resolve it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s23_a_series_listed_between_the_snapshots_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S23, Opts::default()).await;
+    let m = |i: u32| Push {
+        metric: "m".to_string(),
+        labels: lbl(&[("i", &i.to_string())]),
+        floats: (0..=8)
+            .map(|k| (t - 40_000 + 5_000 * k, (k as f64).to_bits()))
+            .collect(),
+        ..Default::default()
+    };
+    h.push_spread(&(0..10).map(m).collect::<Vec<_>>()).await;
+    h.h.settle().await;
+    h.push_to(1, &[m(10)]).await;
+    let cache = Arc::clone(h.h.cache.as_ref().expect("settled"));
+    let tenant = h.h.tenant.clone();
+    let rt = tokio::runtime::Handle::current();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pass = Arc::clone(&cache);
+        rt.spawn(async move {
+            let _ = tx.send(pass.refresh().await);
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the pass ended")
+            .expect("the pass succeeded");
+        let listed = match cache.resolve_labelled(
+            &tenant,
+            "m",
+            &[pulsus_read::LabelMatcher {
+                key: "i".to_string(),
+                op: pulsus_read::MatchOp::Eq,
+                value: "10".to_string(),
+            }],
+            pulsus_read::DataWindow {
+                start_ms: now_ms() - 60_000,
+                end_ms: now_ms(),
+            },
+        ) {
+            pulsus_read::LabelledResolution::Series(pairs) => pairs.len(),
+            _ => 0,
+        };
+        assert_eq!(listed, 1, "the pass lists m{{i=\"10\"}}");
+    });
+    h.h.check_hook = Some(hook);
+    h.h.declined("count(m)", t, LOOKBACK_15S, Outcome::Resolution, None)
+        .await;
+    h.h.check_hook = None;
+    let oc = h.h.comment("o");
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.tenant,
+        "count(m)",
+        t,
+        None,
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&o.bytes).expect("a JSON body");
+    assert_eq!(v["data"]["result"][0]["value"][1], "11", "O counts 11");
+    h.finish().await;
+}
+
+/// **S25b**: a peer reporting another build is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s25b_a_peer_with_another_build_is_not_asked() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(
+        &promql_recent_dbs::S25B,
+        Opts {
+            c_build: Some("other"),
+            no_wait: true,
+            ..Opts::default()
+        },
+    )
+    .await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let summary_ok = |h: &H2c, p: &str| h.peers.calls_total(p, Call::Summary, CallResult::Ok);
+    let (b0, c0) = (summary_ok(&h, "b"), summary_ok(&h, "c"));
+    wait_for("a summary from each peer", || {
+        summary_ok(&h, "b") > b0 && summary_ok(&h, "c") > c0
+    })
+    .await;
+    let c_samples = |h: &H2c| {
+        CallResult::ALL
+            .iter()
+            .map(|r| h.peers.calls_total("c", Call::Samples, *r))
+            .sum::<u64>()
+    };
+    let before = c_samples(&h);
+    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Peers, Some(1))
+        .await;
+    assert_eq!(c_samples(&h), before, "C was not asked");
+    h.finish().await;
+}
+
+/// **S26**: the peer calls use TLS when the API does: served with the
+/// listeners' CA trusted; with the public roots only, no peer is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s26_the_peer_calls_use_tls() {
+    skip_unless_live!();
+    let t = anchor();
+    let (server, pem) = crate::tls::test_server_config();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        roots.add(cert.expect("a certificate")).expect("a root");
+    }
+    let mut h = h2c(
+        &promql_recent_dbs::S26,
+        Opts {
+            tls: Some((server, client_tls(Some(roots)))),
+            ..Opts::default()
+        },
+    )
+    .await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    h.h.served(S1_QUERY, t, LOOKBACK_15S).await;
+
+    let public = Peers::new(PeerConfig {
+        me: "a".to_string(),
+        peers: peer_list(&h.b.addr, &h.c.addr),
+        secret: SECRET.to_string(),
+        tls: Some(client_tls(None)),
+        build: "test".to_string(),
+    });
+    let pull = public.spawn_pull();
+    wait_for("a failed summary", || {
+        public.calls_total("b", Call::Summary, CallResult::Error) >= 1
+    })
+    .await;
+    assert_eq!(public.calls_total("b", Call::Summary, CallResult::Ok), 0);
+    h.h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.h.store),
+        4,
+        PEER_LIMIT,
+        Some(Arc::clone(&public)),
+    ));
+    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Peers, Some(1))
+        .await;
+    pull.abort();
+    h.finish().await;
+}
+
+/// **S27**: the tenant crosses with the request: one id and stamp held
+/// under two tenants answers each tenant its own value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s27_each_tenant_reads_its_own_samples_from_a_peer() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S27, Opts::default()).await;
+    let tenant = |name: &'static str| {
+        Tenant::from_header(Some(&axum::http::HeaderValue::from_static(name)), false)
+            .expect("a tenant")
+    };
+    let (t1, t2) = (tenant("t1"), tenant("t2"));
+    let tn = |v: f64| {
+        vec![Push {
+            metric: "tn".to_string(),
+            labels: lbl(&[("i", "0")]),
+            floats: vec![(t - 10_000, v.to_bits())],
+            ..Default::default()
+        }]
+    };
+    push_via(&h.b.writer, &t1, &tn(1.0)).await;
+    push_via(&h.b.writer, &t2, &tn(2.0)).await;
+    push_via(&h.h.writer, &t1, &f50(t)).await;
+    push_via(&h.h.writer, &t2, &f50(t)).await;
+    h.h.settle().await;
+    let cache = h.h.cache.as_ref().expect("settled");
+    cache.refresh_tenant(&t1).await.expect("t1's pass");
+    cache.refresh_tenant(&t2).await.expect("t2's pass");
+    for (tenant, want) in [(&t1, "1"), (&t2, "2")] {
+        let body = h.h.served_as(tenant, "sum(tn)", t).await;
+        let v: serde_json::Value = serde_json::from_slice(&body.bytes).expect("a JSON body");
+        assert_eq!(v["data"]["result"][0]["value"][1], want, "{tenant:?}");
+    }
+    h.finish().await;
+}
+
+/// The statement count reads every terminal state: a statement that ended
+/// in an exception is one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_statement_count_includes_a_failed_statement() {
+    skip_unless_live!();
+    let h = h2(&promql_recent_dbs::STMT, 4).await;
+    let c = h.comment("failed");
+    let failed = h
+        .admin
+        .query_strings(
+            "SELECT toString(throwIf(number = 0)) AS s FROM numbers(1)",
+            &QuerySettings::new().set("log_comment", c.as_str()),
+        )
+        .await;
+    assert!(failed.is_err(), "the statement fails");
+    let counts = h.statement_counts(std::slice::from_ref(&c)).await;
+    assert_eq!(counts.get(&c).copied(), Some(1), "one failed statement");
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
+}
+
+/// **S28**: a server listing only itself, holding all 18,000 series of a
+/// metric, answers one of them with no matcher evaluated per held series
+/// while it holds the store's lock: the work under the lock is part 1's
+/// coverage walk, a lookup per listed series. The commits made meanwhile
+/// are timed and printed. Their milliseconds are not asserted: in a debug
+/// build on a shared machine, part 1's own walk spans the same range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S28, 4).await;
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 32 << 20, None));
+    let wide: Vec<Push> = (0..18_000)
+        .map(|i| Push {
+            metric: "wide".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: vec![(t - 10_000, 1.0f64.to_bits())],
+            ..Default::default()
+        })
+        .collect();
+    h.push(&wide).await;
+    h.settle().await;
+    let q = "wide{i=\"1\"}";
+    h.served(q, t, LOOKBACK_15S).await;
+
+    // Commits from another thread while the narrow query runs 25 times.
+    let store = Arc::clone(&h.store);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committer = {
+        let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut took = Vec::new();
+            let mut k: u128 = 0;
+            while !stop.load(Ordering::Relaxed) {
+                k += 1;
+                let row = Committed {
+                    tenant: "s28-other",
+                    received_ms: now_ms(),
+                    fingerprint: pulsus_model::Fingerprint::from_raw(k),
+                    name_prefix: 0,
+                    unix_milli: now_ms(),
+                    value: Value::Float(1.0f64.to_bits()),
+                };
+                let started = Instant::now();
+                store.commit(&[row]);
+                took.push(started.elapsed());
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            took
+        })
+    };
+    let lookups_before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
+    let before = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
+    for _ in 0..25 {
+        let rc = h.comment("r");
+        let r = H2::ask(
+            &h.engine(true, LOOKBACK_15S, &rc, None).await,
+            &h.tenant,
+            q,
+            t,
+            None,
+        )
+        .await;
+        assert!(r.ok, "{}", r.text());
+    }
+    let evaluated = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - before;
+    let lookups = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - lookups_before;
+    stop.store(true, Ordering::Relaxed);
+    let mut took = committer.join().expect("the committer");
+    took.sort();
+    let median = took[took.len() / 2];
+    let worst = *took.last().expect("a commit");
+    let held_up = took
+        .iter()
+        .filter(|d| **d > Duration::from_millis(10))
+        .count();
+    eprintln!(
+        "s28: {} commits, median {median:?}, worst {worst:?}, {held_up} over 10 ms; \
+         {evaluated} matcher evaluations",
+        took.len()
+    );
+    assert_eq!(
+        h.route.outcome_total(Outcome::Served),
+        26,
+        "every narrow query served from memory"
+    );
+    assert_eq!(
+        evaluated, 0,
+        "matchers evaluated per held id while the query ran"
+    );
+    // Part 1's walk: one store lookup per listed series of the metric, no
+    // more.
+    assert!(
+        lookups <= 25 * 18_000,
+        "{lookups} store lookups for 25 queries over an 18,000-series listing"
+    );
+    // A query that asks for every series the store holds of the metric
+    // walks nothing.
+    let before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
+    h.served("count(wide)", t, LOOKBACK_15S).await;
+    assert_eq!(
+        pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - before,
+        0,
+        "store lookups for a query that asked for every held series"
+    );
+    h.finish().await;
+}
+
+/// **S28b**: on three servers each holding a third of a metric's series, a
+/// query asking for every series makes no coverage lookup on A: its own
+/// held series are all among the ids it asked for, which include the
+/// other servers' series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s28b_a_query_over_a_split_metric_makes_no_coverage_lookup() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S28B, Opts::default()).await;
+    let split: Vec<Push> = (0..6_000)
+        .map(|i| Push {
+            metric: "split".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: vec![(t - 10_000, 1.0f64.to_bits())],
+            ..Default::default()
+        })
+        .collect();
+    for w in 0..3 {
+        let part: Vec<Push> = split
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == w)
+            .map(|(_, p)| p.clone())
+            .collect();
+        h.push_to(w, &part).await;
+    }
+    h.h.settle().await;
+    assert_eq!(h.h.store.series(), 2_000, "A holds a third");
+    let before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
+    h.h.served("count(split)", t, LOOKBACK_15S).await;
+    assert_eq!(
+        pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - before,
+        0,
+        "coverage lookups on A for a query that asked for every series"
+    );
+    h.finish().await;
+}
+
+/// **S29**: on a server listing only itself, a label-cache pass that lists
+/// nothing new, committed between the selector's resolution and the read of
+/// its memory, does not decline the request: with no other server read,
+/// only a pass that renumbers the series makes the resolving listing stale.
+/// (With other servers, any pass declines: S30.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S29, 4).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let cache = Arc::clone(h.cache.as_ref().expect("settled"));
+    let tenant = h.tenant.clone();
+    let rt = tokio::runtime::Handle::current();
+    let passes = Arc::new(AtomicU64::new(0));
+    let hook: Arc<dyn Fn() + Send + Sync> = {
+        let passes = Arc::clone(&passes);
+        Arc::new(move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pass = Arc::clone(&cache);
+            rt.spawn(async move {
+                let _ = tx.send(pass.refresh().await);
+            });
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("the pass ended")
+                .expect("the pass succeeded");
+            let (generation, _, _) = cache.header_for_test(&tenant);
+            assert!(generation > 0, "the pass committed");
+            passes.fetch_add(1, Ordering::Relaxed);
+        })
+    };
+    h.check_hook = Some(hook);
+    h.served(S1_QUERY, t, LOOKBACK_15S).await;
+    h.check_hook = None;
+    assert_eq!(passes.load(Ordering::Relaxed), 1, "one pass mid-request");
+    h.finish().await;
+}
+
+/// **S30**: on a clustered request, B replies, then B commits a new
+/// matching series, a label-cache pass lists it, A commits a newer sample,
+/// and only then does C reply and A read its own memory. B's reply predates
+/// both commits while A's read follows them: no single moment holds that
+/// sum. The pass committed between the selector's resolution and A's read,
+/// so the request declines and ClickHouse answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(
+        &promql_recent_dbs::S30,
+        Opts {
+            c_hold: true,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r5 = |i: &str, at: i64, v: f64| Push {
+        metric: "r5".to_string(),
+        labels: lbl(&[("i", i)]),
+        floats: vec![(at, v.to_bits())],
+        ..Default::default()
+    };
+    h.push_to(0, &[r5("a", t - 10_000, 1.0)]).await;
+    h.push_to(1, &[r5("b", t - 10_000, 1.0)]).await;
+    h.h.settle().await;
+    let q = "sum(r5)";
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let b_before = b_ok(&h);
+    let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
+    let before = outcomes(&h.h.route);
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let tenant = h.h.tenant.clone();
+    let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+    wait_for("B's reply", || b_ok(&h) > b_before).await;
+    // B commits a new matching series; a pass lists it; A commits a newer
+    // sample of its own series. Then C replies.
+    h.push_to(1, &[r5("b2", t - 10_000, 10.0)]).await;
+    h.h.cache
+        .as_ref()
+        .expect("settled")
+        .refresh()
+        .await
+        .expect("a pass");
+    h.push_to(0, &[r5("a", t - 5_000, 2.0)]).await;
+    h.c.hold.as_ref().expect("C is held").notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("the request ended")
+        .expect("the request");
+    let after = outcomes(&h.h.route);
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&o.bytes).expect("a JSON body");
+    assert_eq!(
+        v["data"]["result"][0]["value"][1], "13",
+        "the database holds 13"
+    );
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    assert_eq!(moved(&before, &after), [("resolution", 1)]);
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::DeclinedAsO,
+    });
+    h.finish().await;
+}
+
+/// **S31**: A reads its own memory when it sends its peer calls, not after
+/// they answer. A commits a newer sample after B has replied and while C
+/// is still held: the answer holds A's sample as it was at the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(
+        &promql_recent_dbs::S31,
+        Opts {
+            c_hold: true,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r6 = |i: &str, at: i64, v: f64| Push {
+        metric: "r6".to_string(),
+        labels: lbl(&[("i", i)]),
+        floats: vec![(at, v.to_bits())],
+        ..Default::default()
+    };
+    h.push_to(0, &[r6("a", t - 10_000, 1.0)]).await;
+    h.push_to(1, &[r6("b", t - 10_000, 1.0)]).await;
+    h.h.settle().await;
+    let q = "sum(r6)";
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let b_before = b_ok(&h);
+    let before = outcomes(&h.h.route);
+    let rc = h.h.comment("r");
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let tenant = h.h.tenant.clone();
+    let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+    wait_for("B's reply", || b_ok(&h) > b_before).await;
+    // After the send and B's reply, before C's: A commits a newer sample.
+    h.push_to(0, &[r6("a", t - 5_000, 5.0)]).await;
+    h.c.hold.as_ref().expect("C is held").notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("the request ended")
+        .expect("the request");
+    assert_eq!(moved(&before, &outcomes(&h.h.route)), [("served", 1)]);
+    let v: serde_json::Value = serde_json::from_slice(&r.bytes).expect("a JSON body");
+    assert_eq!(
+        v["data"]["result"][0]["value"][1],
+        "2",
+        "A's sample as it was when the calls were sent: {}",
+        r.text()
+    );
+    // The statement check: R sent none. Any further R request would ask C
+    // again, which the hold pauses with no deadline on the test's clock, so
+    // the database side is asked alone.
+    let oc = h.h.comment("o");
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    assert!(o.ok, "{}", o.text());
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::ServedAnyO,
+    });
     h.finish().await;
 }

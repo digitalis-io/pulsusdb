@@ -7,4 +7,6 @@
 //! the samples of those ids.
 
 pub mod buckets;
+pub mod peer;
 pub mod promql;
+pub mod wire;

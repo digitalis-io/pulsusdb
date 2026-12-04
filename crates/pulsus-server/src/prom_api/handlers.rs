@@ -376,26 +376,56 @@ async fn run_query(
         stats_requested: opts.stats_requested,
     };
     let explain = opts.explain;
-    let (result, annotations, plan_explain) =
+    let (result, annotations, plan_explain, outcome) =
         with_engine(state, engine_options, |engine| async move {
             if explain {
                 let (result, annotations, plan_explain) =
                     engine.query_explained(tenant, expr, query_params).await?;
-                Ok((result, annotations, Some(plan_explain)))
+                Ok((
+                    result,
+                    annotations,
+                    Some(plan_explain),
+                    engine.recent_outcome(),
+                ))
             } else {
                 let (result, annotations) = engine.query(tenant, expr, query_params).await?;
-                Ok((result, annotations, None))
+                Ok((result, annotations, None, engine.recent_outcome()))
             }
         })
         .await?;
-    Ok(encode::query_response_annotated(
-        result,
-        plan_explain,
-        at_ms,
-        query,
-        annotations,
-        shape,
-    ))
+    let mut res =
+        encode::query_response_annotated(result, plan_explain, at_ms, query, annotations, shape);
+    // Issue #917: how the memory route ended, on an instant query that
+    // reads a selector, on a server with a route.
+    if query_params.step_ms == 0 && state.recent.is_some() {
+        let outcome = outcome.or_else(|| {
+            (!recent && reads_a_selector(expr)).then_some(pulsus_read::Outcome::Request)
+        });
+        if let Some(o) = outcome {
+            res.headers_mut().insert(
+                axum::http::HeaderName::from_static("x-pulsus-recent"),
+                axum::http::HeaderValue::from_static(o.label()),
+            );
+        }
+    }
+    Ok(res)
+}
+
+/// Issue #917: `expr` holds a vector selector. The parser caps the depth,
+/// so the recursion is bounded.
+fn reads_a_selector(expr: &Expr) -> bool {
+    match expr {
+        Expr::VectorSelector(_) | Expr::MatrixSelector(_) => true,
+        Expr::Aggregate(a) => {
+            reads_a_selector(&a.expr) || a.param.as_deref().is_some_and(reads_a_selector)
+        }
+        Expr::Unary(u) => reads_a_selector(&u.expr),
+        Expr::Binary(b) => reads_a_selector(&b.lhs) || reads_a_selector(&b.rhs),
+        Expr::Paren(p) => reads_a_selector(&p.expr),
+        Expr::Subquery(s) => reads_a_selector(&s.expr),
+        Expr::Call(c) => c.args.args.iter().any(|a| reads_a_selector(a)),
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => false,
+    }
 }
 
 /// Issue #778: `X-Pulsus-Read-Cache`, and with `hit` or `miss` the last
