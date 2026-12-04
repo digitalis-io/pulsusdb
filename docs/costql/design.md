@@ -537,9 +537,9 @@ names 19, and the latest version each supports is:
 | FOCUS version | generators |
 |---|---|
 | 1.4 | none |
-| 1.3 | 6, among them OVHcloud, MongoDB, Snowflake, Vercel and Databricks |
-| 1.2 | 8, among them AWS, Microsoft Azure, Google Cloud, IBM Cloud, Nebius, Redis and STACKIT |
-| 1.0 | 5: Alibaba Cloud, Tencent Cloud, Huawei Cloud, Cloudflare and CoreWeave |
+| 1.3 | 6, among them a European cloud provider, two data-warehouse and data-platform services, a database service and a web-hosting platform |
+| 1.2 | 8, among them the three largest public clouds, three other cloud providers and an in-memory database service |
+| 1.0 | 5: three cloud providers, an edge network and a GPU cloud |
 
 So the writer accepts 1.0 to 1.4 and stores each file raw (D10); differences are normalised when read
 (§4.1). Of 1.4's 65 columns an older export cannot fill: 1.0, 23; 1.1, 16; 1.2, 9; 1.3, 2, counting
