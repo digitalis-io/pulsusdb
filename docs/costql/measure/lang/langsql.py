@@ -7,7 +7,7 @@ JSONCOLS = {'AllocatedMethodDetails', 'CommitmentProgramEligibilityDetails', 'Co
 STRLABELS = sorted({c for c, _ in cols if c not in JSONCOLS and c != 'ServiceProviderName'})
 SHARE = ("c.{amt} * toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', greatest(c.ChargePeriodStart, {S}), least(c.ChargePeriodEnd, {E}))), 0)"
          "\n             / toDecimal64(if(c.ChargePeriodEnd = c.ChargePeriodStart, 1, dateDiff('second', c.ChargePeriodStart, c.ChargePeriodEnd)), 0)")
-PERIOD = "c.ChargePeriodStart < {E} AND (c.ChargePeriodEnd > {S} OR (c.ChargePeriodEnd = c.ChargePeriodStart AND c.ChargePeriodStart >= {S}))"
+PERIOD = "c.ChargePeriodStart <= {E} AND c.ChargePeriodEnd > {S} AND (c.ChargePeriodStart < {E} OR c.ChargePeriodEnd = c.ChargePeriodStart)"
 OPEN = "groupUniqArrayIf((toString(c.source_provider), toYYYYMM(c.BillingPeriodStart)), c.BillingPeriodEnd > {W})"
 MAP = ("SELECT ResourceId, argMax(labels, (origin = 'manual', updated_at)) AS map_labels, argMax(map_rule, (origin = 'manual', updated_at)) AS chosen_rule\n"
        "             FROM {{db}}.cost_resource_map FINAL WHERE org_id = {t} AND deleted = 0 GROUP BY ResourceId")
@@ -24,10 +24,10 @@ def gid(names):
 def fullset():
     focus = ', '.join(f"'{n}', {lab(n)}" for n in STRLABELS + ['ServiceProviderName', 'BillingPeriodStart', 'BillingPeriodEnd', 'cost_source', 'map_rule'])
     return ("arraySort(arrayFilter(x -> x.2 != '', arrayZip(mapKeys(lset), mapValues(lset))))", f"mapUpdate(mapUpdate(mapUpdate(c.Tags, c.x_columns), {TEL}), map({focus}))")
-def leaf(i, amt, sources, where, grouping, kind='sum', join=False, period='calendar'):
-    """One leaf part over a period ({S}, {E}). grouping: label names (sum, group); kind series: the whole label set."""
-    share = SHARE.replace('{amt}', amt) if period == 'calendar' else f'c.{amt}'
-    pw = PERIOD if period == 'calendar' else "c.BillingPeriodStart >= {S} AND c.BillingPeriodStart < {E}"
+def leaf(i, amt, sources, where, grouping, kind='sum', join=False):
+    """One leaf part over the window ({S}, {E}]. grouping: label names (sum, group); kind series: the whole label set."""
+    share = SHARE.replace('{amt}', amt)
+    pw = PERIOD
     src = ', '.join(f"'{x}'" for x in sources)
     if kind == 'series':
         g, lset = fullset()
@@ -102,7 +102,7 @@ def metric_only(samples_ph, labels_ph):
 def statements():
     S = {}
     S['L1'] = leaf(0, 'EffectiveCost', ['billed'], "\n  AND c.ServiceName = 'Virtual Machines'", ['BillingCurrency', 'RegionId', 'cost_source'])
-    S['L2'] = leaf(0, 'BilledCost', ['billed'], '', ['BillingAccountId', 'BillingCurrency', 'cost_source'], period='billing')
+    S['L2'] = leaf(0, 'BilledCost', ['billed'], "\n  AND c.BillingPeriodStart = toDateTime('2026-11-01 00:00:00', 'UTC')", ['BillingAccountId', 'BillingCurrency', 'cost_source'])
     S['L3'] = leaf(0, 'ListCost', ['billed'], '', ['BillingCurrency', 'cost_source']) + '\nUNION ALL\n' + leaf(1, 'EffectiveCost', ['billed'], '', ['BillingCurrency', 'cost_source'])
     S['L4'] = rng(0, 'EffectiveCost', ['billed'], '', ['BillingCurrency', 'ServiceName', 'cost_source'])
     S['L5'] = leaf(0, 'EffectiveCost', ['billed'], '', ['BillingCurrency', 'cost_source']) + '\nUNION ALL\n' + estimate(0, ['BillingCurrency', 'cost_source'])

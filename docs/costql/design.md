@@ -33,11 +33,11 @@ them.
 | D10 | Store raw: `cost_usage` has every Cost and Usage column of FOCUS 1.0 to 1.4, the deprecated and removed ones included (`ProviderName`, `PublisherName`), each holding exactly what the file said. Exports of 1.0 to 1.4 are accepted | owner, 2026-12-03: "our storage is not focus"; "what I mean is we should store raw - so we have to have all the columns that are deprecated - is that gonna be a problem?"; "yes go with raw storage" (Q5) | §4 |
 | D11 | A row's cost is spread evenly over its charge period. A time window takes the share of the row it overlaps | design | §7.3 |
 | D12 | Every cost series carries `BillingCurrency` and `cost_source`. Every aggregation, ranking included, works within each (`BillingCurrency`, `cost_source`) group. Cost matched with metrics matches without them, and the result keeps the cost side's | design | §7.2 |
-| D13 | A calendar period selects rows by charge period. A billing period selects rows by `BillingPeriodStart` | design | §7.3 |
+| D13 | A cost window selects rows by charge period, each by its share (D11). A billing period is selected by the `BillingPeriodStart` label | design; owner, 2026-12-04 (D30) | §7.3 |
 | D14 | Estimated cost covers only the hours after a resource's last billed hour, at that resource's billed rate, so an estimate and a bill never count the same hour. A resource never billed has no estimate. Estimated cost is kept | design; owner, 2026-12-03: "keep it" (Q11) | §6.3 |
 | D15 | Allocated cost is stored as rows of `cost_usage` in the bill's own scope, computed from the delivery's rows before they are published, after the resource map has been brought up to date from those same rows, so a bill and its allocation become visible in the same step. Direct SQL and FOCUS exports read the billed-only view `cost_usage_focus` | design; owner, 2026-12-03: "agreed" (Q3) | §6.1 |
 | D16 | A response that includes a billing period still open carries an info annotation saying so | design | §6.3 |
-| D17 | Every period boundary is UTC | design | §7.3 |
+| D17 | `BillingPeriodStart` and `BillingPeriodEnd` read as UTC instants; a window's bounds are absolute instants | design | §7.3 |
 | D18 | A push writes only to the tenant in its own `X-Scope-OrgID`. Routing applies only to a bill source the operator configured | design | §5 |
 | D19 | Each scope is one partition, swapped with `REPLACE PARTITION`. #923 measures start-up and merge time at about 7,200 partitions; if that is poor, partitions become per billing period and a small table names each scope's current delivery, which every query filters through | owner, 2026-12-03: "agreed" (Q6) | §3 |
 | D20 | The export collector is a role of the PulsusDB binary, beside writer and reader | owner, 2026-12-03: "we will need ingestion in pulsusdb" (Q1) | §3 |
@@ -50,6 +50,7 @@ them.
 | D27 | Differences between versions are resolved when read, by computed columns that take no storage. CostQL labels, the allocator, the map builder and `cost_usage_focus` read the computed columns, never the raw ones they replace; the map builder and the allocator, which read a delivery's rows before they are staged or inserted, apply the same expressions to those rows, for an overwrite and an append alike | design, following D10 | §4.1 |
 | D28 | The provider in a scope (D6) is the export's provider, recorded per row in `source_provider` from the source's configuration or the push request, not a row's `ServiceProviderName`: one bill carries rows of many service providers, for example marketplace sellers, and that column's meaning changed in 1.3 (§4.1) | design | §4 |
 | D29 | Each scope has exactly one owning source, recorded in `cost_scope_owners` against the full scope: tenant, provider, billing account and billing period, the partition key (D19, D28). The configured bill source or named push source whose delivery first reaches a free scope becomes its owner. Before its first write, a delivery's ownership is checked for every scope it would change, a scope it would empty included; if any belongs to another source, the whole delivery is refused, with an error naming the owner, and nothing is written: no rows, no ownership, no map rows. This holds for collection and push alike. An owner's overwrite must be its complete snapshot of the scope (D6). Moving a scope to another source is an operator action that rewrites that scope's row in `cost_scope_owners`, the one record admission reads | design | §5 |
+| D30 | The time window comes from the query: the selector's `[range]`; the request's `time`, `start`, `end` and `step`; `@` and `offset`, which cost selectors accept. CostQL has no `during`, no period names and no `period()`; a billing period is the `BillingPeriodStart` label | owner, 2026-12-04: "like the time range must be defined in the query, not 'billing period'"; then "yes" to dropping `during`, the period forms and `period()` | §7.3 |
 
 ## 2. The acceptance question, end to end
 
@@ -62,11 +63,11 @@ or log query is one statement; a query mixing cost and metrics is sent in the fo
 | step | what is asked | signal | example query | today | new, and stage |
 |---|---|---|---|---|---|
 | 1 | What does service S run on? | metrics: pod to node and pod to workload | `count by (node) (kube_pod_info{namespace="S"})` | yes | — |
-| 2 | What does each of those things cost? | cost, through the resource map | `sum by (node) (effective_cost{map_rule!=""}) during last_month` | no | cost table and ingest (1); map (3) |
-| 3 | What is S's share of the shared nodes, and which of its workloads cost most? | cost allocated from metrics | `topk(5, sum by (workload, node) (effective_cost{cost_source="allocated", namespace="S"})) during last_month` names the costly pairs (W, N); then, for each pair, `group by (pod) (effective_cost{cost_source="allocated", namespace="S", workload="W", node="N"}) during last_month` lists P, the pods of W that ran on N, as the allocator resolved their owner | inputs only | allocation (4) |
+| 2 | What does each of those things cost? | cost, through the resource map | `sum by (node) (sum_over_time(effective_cost{map_rule!=""}[30d] @ 1796083200))`, November | no | cost table and ingest (1); map (3) |
+| 3 | What is S's share of the shared nodes, and which of its workloads cost most? | cost allocated from metrics | `topk(5, sum by (workload, node) (sum_over_time(effective_cost{cost_source="allocated", namespace="S"}[30d] @ 1796083200)))` names the costly pairs (W, N); then, for each pair, `group by (pod) (sum_over_time(effective_cost{cost_source="allocated", namespace="S", workload="W", node="N"}[30d] @ 1796083200))` lists P, the pods of W that ran on N, as the allocator resolved their owner | inputs only | allocation (4) |
 | 4 | For each pair (W, N): how much of what W's pods on N ask for do they use at their peak, and how full is N? | metrics: requests and limits against use, CPU and memory, for that pair, over weeks | with `P` written as the exact list `pod=~"p1\|p2\|…"` from step 3: `sum(kube_pod_container_resource_requests{namespace="S", node="N", pod=~"P", resource="cpu"})` and the same for `kube_pod_container_resource_limits`, against `max_over_time(sum(rate(container_cpu_usage_seconds_total{namespace="S", node="N", pod=~"P", container!=""}[5m]))[30d:5m])`; the same for memory against `container_memory_working_set_bytes`. For N: `kube_node_status_capacity{node="N"}` against `max_over_time(sum(rate(container_cpu_usage_seconds_total{node="N", container!=""}[5m]))[30d:5m])` | yes | — |
 | 5 | Are W's pods on N under strain? | metrics and logs | with the same `node="N", pod=~"P"` on every selector that carries those labels: out-of-memory kills, `sum(increase(container_oom_events_total{namespace="S", node="N", pod=~"P"}[30d]))`; throttling per container, `sum by (pod, container) (increase(container_cpu_cfs_throttled_periods_total{namespace="S", node="N", pod=~"P"}[30d])) / sum by (pod, container) (increase(container_cpu_cfs_periods_total{namespace="S", node="N", pod=~"P"}[30d]))`; latency, `histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{namespace="S", pod=~"P"}[5m])))` over 30 days (P already lies on N); errors from the request counters' status label; LogQL `sum(count_over_time({namespace="S", pod=~"P"} \|~ "(?i)out of memory\|oomkilled" [30d]))` | yes | — |
-| 6 | What does S pay per core it uses? | cost and metrics in one expression | `sum(effective_cost{cost_source="allocated", namespace="S"}) / sum(rate(container_cpu_usage_seconds_total{namespace="S", container!=""}[period()])) during last_month` | no | CostQL (2) |
+| 6 | What does S pay per core it uses? | cost and metrics in one expression | `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="S"}[30d] @ 1796083200)) / sum(rate(container_cpu_usage_seconds_total{namespace="S", container!=""}[30d] @ 1796083200))` | no | CostQL (2) |
 
 The answer the epic asks for reads: "The database is 54% of checkout's infrastructure cost and averages
 11% CPU; one size smaller saves about $1,400 a month with no sign of strain." Steps 2, 3 and 6 give the
@@ -389,8 +390,8 @@ Readers never read `cost_deliveries` to get a right answer, so a failure there c
   annotation, for example `billing period 2026-12 for provider P is open; figures may change`. It is
   worked out from the rows the statement read; nothing extra is read.
 - Late usage for a closed period arrives, under FOCUS, as rows with `ChargeClass = "Correction"` in a
-  later billing period. A calendar query over the old month includes them; a billing-period query over
-  the old period does not (D13). Figure 4 shows both.
+  later billing period. A window over the old month includes them; a `BillingPeriodStart` filter on the
+  old period does not (D13). Figure 4 shows both.
 
 ```mermaid
 sequenceDiagram
@@ -458,33 +459,31 @@ plain label name is written in quotes, as PromQL allows for UTF-8 label names: `
 |---|---|
 | every aggregation over cost series groups by `BillingCurrency` and `cost_source` as if both were in its `by`, and drops them from any `without`. This includes `topk`, `bottomk`, `limitk`, `quantile`, `min`, `max` and `count_values`: a ranking ranks within each (currency, source) group | D5; a sum never mixes dollars with euros or a bill with an estimate, and a ranking never puts euros beside dollars as if comparable |
 | `sort` and `sort_desc` over cost series order by `BillingCurrency`, then `cost_source`, then value | an ordered list never interleaves currencies |
-| a cost name needs a range or a period: `sum_over_time(effective_cost[1d])`, or `effective_cost` inside `during`; a bare instant selector is a `400` | an amount has no "latest value" |
+| a cost name needs a range: `sum_over_time(effective_cost[1d])`; a bare instant selector is a `400`. `@` and `offset` move its window as for any selector | an amount has no "latest value" |
 | `sum_over_time` is the only function a cost range selector takes; any other is a `400` | the other `_over_time` functions have no meaning for amounts |
 | cost against metrics: the two cost labels take no part in matching and are copied to the result from the cost side | cost per request needs no `ignoring(…)`; the result still says its currency and source |
 | cost against cost: the two labels take part in matching | two currencies or two sources never combine |
 
-### 7.3 Periods
+### 7.3 Time windows
 
-`during <period>` ends a query and applies to all of it. It makes the query an instant query
-evaluated at the period's end, or now if the period has not ended. Inside it, a cost selector without a
-range reads the whole period, and a metric selector reads the period through `period()`, a duration
-function like `range()` and `step()`: `increase(http_requests_total[period()])`. `period()` is the
-length from the period's start to the evaluation time. A range query with `during` is a `400`.
-
-| period | selects rows by | boundaries |
-|---|---|---|
-| `this_month`, `last_month`, `month("2026-11")` | charge period, each row by the share it overlaps (D11) | calendar months, UTC |
-| `this_billing_period`, `last_billing_period`, `billing_period("2026-11")` | `BillingPeriodStart` in that month, whole rows | the provider's billing period |
+The query sets the window (D30). At each evaluation time `t`, `sum_over_time(effective_cost[r])` reads
+`(t − r, t]`: `t` is the request's `time`, or each step of a range query at any step; `@ e` fixes it at
+`e`; `offset o` moves the window back by `o`. Each row counts by the share of its charge period inside
+the window (D11). A month is written with its length and its end, in UTC: November 2026 is
+`[30d] @ 1796083200` (`@` the first instant of December). A billing period is a label, `BillingPeriodStart`:
+`billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}` over a window holding every charge period of
+those rows gives the November invoice.
 
 The share of a row in a window is its amount times the length of the overlap divided by the length of
-its charge period. A row whose charge period has no length counts whole if it starts inside the window.
+its charge period. A row whose charge period has no length counts whole if its instant lies in the
+window.
 
 ### 7.4 Where it plugs in
 
 | layer | today | CostQL adds |
 |---|---|---|
-| parser: `vendor/promql-parser/src/parser/promql.y` | postfix modifiers in the `anchored_expr` and `smoothed_expr` productions; duration functions `start()`, `end()`, `step()`, `range()` | `during <period>` as a query-level postfix; the period forms; `period()` |
-| planner: `crates/pulsus-promql/src/plan.rs` | `SelectorSpec`, one per selector, in `QueryPlan` | a selector whose source is the cost tables; the period on the plan; the cost rules of §7.2, applied when planning: every aggregation whose input holds a cost selector gets `BillingCurrency` and `cost_source` added to its `Grouping` (`by`), or removed from it (`without`), or a `by` of the two where it had none; a `sort` or `sort_desc` over cost is marked to order by the two labels first |
+| parser: `vendor/promql-parser/src/parser/promql.y` | postfix modifiers in the `anchored_expr` and `smoothed_expr` productions; duration functions `start()`, `end()`, `step()`, `range()` | nothing: ranges, `@` and `offset` are PromQL's own |
+| planner: `crates/pulsus-promql/src/plan.rs` | `SelectorSpec`, one per selector, in `QueryPlan` | a selector whose source is the cost tables, with its range, `@` and `offset`; the cost rules of §7.2, applied when planning: every aggregation whose input holds a cost selector gets `BillingCurrency` and `cost_source` added to its `Grouping` (`by`), or removed from it (`without`), or a `by` of the two where it had none; a `sort` or `sort_desc` over cost is marked to order by the two labels first |
 | reader: `crates/pulsus-read/src/metrics/exec.rs` and `grouped_sql.rs` | `MetricsEngine` sends the statements; `join_aggregate_fetch` already writes one statement that reads two selectors and matches them | a cost part of the statement over `cost_usage` and `cost_resource_map`, with the share of §7.3 computed in it |
 | evaluator: `crates/pulsus-promql/src/eval` | every PromQL function and operator; an aggregation with no grouping is one anonymous group (`group_key` in `eval/aggregation.rs`) | aggregation unchanged, because the planner has already rewritten the grouping and the pushed statement reads the same `Grouping`; `sort_vector` in `eval/labels.rs`, which today orders by value only, is changed to order a marked sort by `BillingCurrency`, then `cost_source`, then value; the cost labels' matching rule in binary operators |
 | annotations: `crates/pulsus-promql/src/annotations.rs` | the response's `warnings` and `infos` | the open-period info of §6.3 |
@@ -493,27 +492,26 @@ its charge period. A row whose charge period has no length counts whole if it st
 New modules and test files are named `costql`, as the other languages' are named after them.
 
 **Statements per query.** A CostQL query over cost alone is one statement. A query mixing cost and
-metrics is sent in whichever form does less total work, measured as D9 says: either one statement holding the cost part, the metric parts and their matching, or one
-statement for the cost part and the metric parts' own statements, with the engine matching the rows.
-#923 measures both forms for E7 and E8 and picks. On `main` today, a query with two aggregate nodes
-sends one statement per node (#904).
+metrics is one statement on a single node and two on a cluster, the cost part and the metric parts
+apart, as D9's measurement led the owner to decide (`technical-design.md`, Q8 revised).
 
 ### 7.5 Example queries
 
-E1 to E6 and E9 are one statement each; E7 and E8 use the form D9 picks. Every result is split by
-`BillingCurrency` and `cost_source`.
+E1 to E6 and E9 are one statement each; E7 and E8 are one on a single node and two on a cluster. Every
+result is split by `BillingCurrency` and `cost_source`. Each is an instant query at its `@`, or at the
+request's `time` where it has none.
 
 | # | query | answers |
 |---|---|---|
-| E1 | `sum by (RegionId) (effective_cost{ServiceName="Amazon EC2"}) during last_month` | the epic's example, with FOCUS's label names: EC2's effective cost per region last calendar month |
-| E2 | `sum by (BillingAccountId) (billed_cost) during billing_period("2026-11")` | what each billing account's November billing period invoices |
-| E3 | `sum(list_cost) - sum(effective_cost) during last_month` | what discounts and commitments saved against list prices last month |
+| E1 | `sum by (RegionId) (sum_over_time(effective_cost{ServiceName="Virtual Machines"}[30d] @ 1796083200))` | the epic's example, with FOCUS's label names: one compute service's effective cost per region in November 2026 |
+| E2 | `sum by (BillingAccountId) (sum_over_time(billed_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600))` | what each billing account's November billing period invoices: its rows, over the three months around it |
+| E3 | `sum(sum_over_time(list_cost[30d] @ 1796083200)) - sum(sum_over_time(effective_cost[30d] @ 1796083200))` | what discounts and commitments saved against list prices in November |
 | E4 | `sum by (ServiceName) (sum_over_time(effective_cost[1d]))`, a range query over 30 days at a 1-day step | the daily cost trend per service |
-| E5 | `sum by (cost_source) (effective_cost{cost_source=~"billed\|estimated"}) during this_month` | month to date: the bill so far, and the estimate for hours not billed yet, with the open-period info |
-| E6 | `topk(5, sum by (namespace, workload) (effective_cost{cost_source="allocated"})) during last_month` | the five workloads that cost most in each billing currency: with two currencies, up to ten series, five per currency |
-| E7 | `sum(effective_cost{cost_source="allocated", namespace="checkout"}) / sum(increase(http_requests_total{namespace="checkout"}[period()])) * 1000 during last_month` | the epic's cost per 1,000 requests, written with a period: the epic's form puts a range inside `sum`, which PromQL does not accept |
+| E5 | `sum by (cost_source) (sum_over_time(effective_cost{cost_source=~"billed\|estimated"}[2d14h30m]))` at `time` 2026-12-03 14:30 | month to date: the bill so far, and the estimate for hours not billed yet, with the open-period info |
+| E6 | `topk(5, sum by (namespace, workload) (sum_over_time(effective_cost{cost_source="allocated"}[30d] @ 1796083200)))` | the five workloads that cost most in each billing currency: with two currencies, up to ten series, five per currency |
+| E7 | `sum(sum_over_time(effective_cost{cost_source="allocated", namespace="checkout"}[30d] @ 1796083200)) / sum(increase(http_requests_total{namespace="checkout"}[30d] @ 1796083200)) * 1000` | the epic's cost per 1,000 requests, both sides over the same window |
 | E8 | `sum by (node) (sum_over_time(effective_cost[1h])) / sum by (node) (rate(container_cpu_usage_seconds_total{container!=""}[1h]))` | each node's cost per used core-hour |
-| E9 | `sum by (ResourceId, ServiceName) (effective_cost{map_rule=""}) during last_month` | the billed resources the map did not match, with their cost |
+| E9 | `sum by (ResourceId, ServiceName) (sum_over_time(effective_cost{map_rule=""}[30d] @ 1796083200))` | the billed resources the map did not match, with their cost |
 
 E1's statement, in outline (#923 writes the exact text and the pruning on `BillingPeriodStart`):
 
@@ -525,9 +523,9 @@ SELECT RegionId, BillingCurrency, 'billed' AS cost_source,
 FROM cost_usage
 WHERE org_id = {tenant}
   AND cost_source = 'billed'
-  AND ServiceName = 'Amazon EC2'
-  AND ChargePeriodStart < {end}
-  AND (ChargePeriodEnd > {start} OR ChargePeriodStart >= {start})
+  AND ServiceName = 'Virtual Machines'
+  AND ChargePeriodStart <= {end} AND ChargePeriodEnd > {start}
+  AND (ChargePeriodStart < {end} OR ChargePeriodEnd = ChargePeriodStart)
 GROUP BY RegionId, BillingCurrency
 ```
 
@@ -583,10 +581,10 @@ Expected values, each worked out by hand from this table, and what a wrong build
 
 | query, after deliveries 1 to 3 | expected | a build that … answers |
 |---|---|---|
-| `sum(effective_cost) during billing_period("2026-11")`, tenant t1 | 250 USD; 10 EUR | appends delivery 2 to delivery 1: 550 USD. Mixes currencies: 260 |
-| `sum(effective_cost) during month("2026-11")`, t1 | 200 USD (100 + 110 + 20 + -30); 10 EUR | counts n4 whole: 220. Selects by billing period: 250 |
-| `sum(effective_cost) during billing_period("2026-12")`, t1 | -30 USD | — |
-| `sum(effective_cost) during month("2026-12")`, t1 | 20 USD (n4's second half) | counts n4 whole in November: 0 |
+| `sum(sum_over_time(effective_cost{BillingPeriodStart="2026-11-01T00:00:00Z"}[92d] @ 1798761600))`, tenant t1 | 250 USD; 10 EUR | appends delivery 2 to delivery 1: 550 USD. Mixes currencies: 260 |
+| `sum(sum_over_time(effective_cost[30d] @ 1796083200))`, t1 | 200 USD (100 + 110 + 20 + -30); 10 EUR | counts n4 whole: 220. Selects by billing period: 250 |
+| `sum(sum_over_time(effective_cost{BillingPeriodStart="2026-12-01T00:00:00Z"}[92d] @ 1801440000))`, t1 | -30 USD | — |
+| `sum(sum_over_time(effective_cost[31d] @ 1798761600))`, t1 | 20 USD (n4's second half) | counts n4 whole in November: 0 |
 | the first query, tenant t2 | 70 USD | lets t1's deliveries touch t2: anything else |
 | the first query, repeated while delivery 2 is applied | 300 USD or 250 USD, nothing else | swaps in pieces: another figure |
 
@@ -594,7 +592,7 @@ Expected values, each worked out by hand from this table, and what a wrong build
 |---|---|---|---|
 | 0 | #922, #923 | this design; the technical design | both merged; it waits on no open question |
 | 1 | #924 | `cost_usage`, `cost_deliveries` and `cost_scope_owners`, single node and cluster; the writer, the push endpoint, the export collector; routing; FOCUS 1.0 to 1.4 | fixture F's rows load and read back with these totals by direct SQL; the swap test above sees only 300 or 250; the published 1.0 sample and a second provider's file load; fixture F's whole delivery sequence (deliveries 1 to 3 and tenant t2's) run twice, once written as FOCUS 1.2 files into tenants t1 and t2 and once as FOCUS 1.4 files into two other tenants, gives the hand-worked answer to every row of the expected-values table in both; in the 1.2 files every row carries `ProviderName` `"Prövider Ltd. "` (non-ASCII, trailing space) and `PublisherName` the same, and no `ServiceProviderName`, while the 1.4 files carry `ServiceProviderName` `"Prövider Ltd. "`: the `ServiceProviderName` label reads `"Prövider Ltd. "` in both (the direct-purchase fallback), and the raw `ProviderName` and `PublisherName` of the 1.2 rows read back byte for byte as written, empty in the 1.4 rows; `focus_version` reads `1.2` and `1.4`; a file with a column in no FOCUS version keeps it in `x_columns`; a file with no version anywhere loads, with `focus_version = 'unknown'`; a second source delivering to a scope another source owns is refused and the owner's rows are unchanged; one delivery from source B routed to two scopes, one free and one owned by source A, is refused whole: neither scope's rows change, and `cost_scope_owners` is unchanged (the free scope stays unowned); the same holds when the owned scope is one the delivery would empty |
-| 2 | #925 | CostQL: the four names, the labels and rules of §7, periods, mixing with metrics | every row of the expected-values table, through `/api/v1/query`; E1 equals a hand-written SQL sum over the same rows; E7 over F plus a request counter with a known increase equals the hand-worked figure; the query log shows one statement for each of E1 to E6 and E9, and for E7 and E8 the statement count of the form #923 chose |
+| 2 | #925 | CostQL: the four names, the labels and rules of §7, windows from the query, mixing with metrics | every row of the expected-values table, through `/api/v1/query`; E1 equals a hand-written SQL sum over the same rows; E7 over F plus a request counter with a known increase equals the hand-worked figure; the query log shows one statement for each of E1 to E6 and E9, and for E7 and E8 one on a single node and two on a cluster |
 | 3 | #926 | `cost_resource_map` and the map builder; estimated cost | three billed nodes, two with telemetry: two matched and one listed by E9. A node billed up to 10:00 at 2.00 an hour and present in telemetry until 14:00: estimate 8.00; after a delivery bills 10:00 to 11:00 at the same 2.00, estimate 6.00 and billed plus estimated unchanged. Both refusal cases of stage 1 again, with the free scope's rows carrying a resource that would add a row to `cost_resource_map` if admitted: the map is unchanged |
 | 4 | #927 | the allocator, allocated rows and `cost_usage_focus` | a node of 4 cores and 8 GiB costing 24.00 for a day, with pod a requesting 2 cores and 4 GiB and pod b 1 core and 2 GiB, each using less than it requested: a 12.00, b 6.00, idle 6.00, summing to 24.00 under any CPU and memory weighting (a build that splits by pod count answers 12.00, 12.00 and 0). A re-delivery that changes the node's cost to 20.00: a reader polling during it sees 24.00 with a 12.00/6.00/6.00 split, or 20.00 with 10.00/5.00/5.00, never one bill with the other's split. A node whose first bill is this delivery is matched and allocated in the same publication (its allocated rows sum to its cost, not 0). `sum(EffectiveCost)` over `cost_usage_focus` returns 24.00 (a build without the view's filter: 48.00). Then the acceptance question answered on dev as §8 describes, with the measured figures written into the issue |
 | later | — | forecasts, waste and savings estimates, budgets, anomaly detection | — |

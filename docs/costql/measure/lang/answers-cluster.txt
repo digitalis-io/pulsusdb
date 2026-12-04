@@ -2,7 +2,7 @@
   answer:   ["[('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingCurrency','USD'),('cost_source','billed')]\t200"]
   expected: ["[('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingCurrency','USD'),('cost_source','billed')]\t200"]
   EQUAL
-[L2] E2 over fixture F, billing period November
+[L2] E2 over fixture F: BillingPeriodStart November, the window the three months around it
   answer:   ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"]
   expected: ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"]
   EQUAL
