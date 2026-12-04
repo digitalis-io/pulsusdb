@@ -11,6 +11,9 @@ text = open(doc).read(); STMT = {}
 for blk in re.findall(r'```sql\n(.*?)```', text, re.S):
     m = re.match(r'-- \[(L\d+)\][^\n]*\n(.*)', blk, re.S)
     if m: STMT[m.group(1)] = m.group(2).strip().rstrip(';')
+# [L14] and [L15], the cluster's cost statements, are [L7]'s and [L8]'s part 0 as the document writes them
+for lab_, src_ in (('L14', 'L7'), ('L15', 'L8')):
+    STMT[lab_] = STMT[src_].split('FROM (\n', 1)[1].split('\n)\nUNION ALL', 1)[0]
 LOG = open(f'{out}/statements-{layout}.txt', 'w'); ANS = open(f'{out}/answers-{layout}.txt', 'w')
 EXTRA = {'distributed_product_mode': 'local', 'join_algorithm': 'hash', 'max_parallel_replicas': '1', 'max_query_size': '8388608', 'async_insert': '0', 'insert_deduplicate': '0'}
 def http(sql):
@@ -21,7 +24,10 @@ def http(sql):
     except urllib.error.HTTPError as x: return False, x.read().decode()
 def q(sql):
     ok, r = http(sql); assert ok, r[:300]; return r.strip()
-def T(s): return f"toDateTime('{s}', 'UTC')"
+import datetime as DT_, decimal as DEC
+def T(s):
+    """An instant, 'YYYY-MM-DD HH:MM:SS[.fff]' UTC, as the integer milliseconds the planner holds."""
+    return str(int(round(DT_.datetime.fromisoformat(s).replace(tzinfo=DT_.timezone.utc).timestamp() * 1000)))
 def run(label, sub):
     s = STMT[label]
     for k, v in sub.items(): s = s.replace('{' + k + '}', v)
@@ -34,7 +40,7 @@ def run(label, sub):
 def ans(label, what, got, want):
     ANS.write(f'[{label}] {what}\n  answer:   {got}\n  expected: {want}\n  {"EQUAL" if got == want else "DIFFERENT"}\n'); ANS.flush()
 # ------------------------------------------------------------------ fixtures (plain inserts, as read-path tests write them)
-for pid in q("SELECT DISTINCT partition_id FROM system.parts WHERE database = 'ctidp' AND table = 'cost_usage' AND active AND partition LIKE '(\\'t1\\',%' OR (database = 'ctidp' AND table = 'cost_usage' AND active AND (partition LIKE '(\\'tN\\',%' OR partition LIKE '(\\'tm\\',%' OR partition LIKE '(\\'est\\',%'))").split():
+for pid in q("SELECT DISTINCT partition_id FROM system.parts WHERE database = 'ctidp' AND table = 'cost_usage' AND active AND partition LIKE '(\\'t1\\',%' OR (database = 'ctidp' AND table = 'cost_usage' AND active AND (partition LIKE '(\\'tN\\',%' OR partition LIKE '(\\'tm\\',%' OR partition LIKE '(\\'est\\',%' OR partition LIKE '(\\'tp\\',%'))").split():
     q(f"ALTER TABLE cost_usage DROP PARTITION ID '{pid}'")
 if q("SELECT count() FROM cost_resource_map WHERE org_id IN ('t1', 'tN', 'tm', 'est', '')") != '0':
     q("ALTER TABLE cost_resource_map DELETE WHERE org_id IN ('t1', 'tN', 'tm', 'est', '') SETTINGS mutations_sync = 2")
@@ -55,6 +61,7 @@ q(rows('tN', [('billed', 'USD', N1, N2, D1, D2, 'vm-n1', 'Compute', 24, 'map()')
               ('allocated', 'USD', N1, N2, D1, D2, 'vm-n1', 'Compute', 6, AL('checkout-worker', 'b')), ('allocated', 'USD', N1, N2, D1, D2, 'vm-n1', 'Compute', 6, AL('idle', ''))]))
 q(rows('tm', [('billed', 'USD', N1, N2, D1, D2, f'vm-{i}', 'Compute', 1, 'map()') for i in (1, 2, 3)]))
 q(rows('est', [('billed', 'USD', N2, J1, f'2026-12-03 {h:02d}:00:00', f'2026-12-03 {h + 1:02d}:00:00', 'vmE', 'Compute', 2, 'map()') for h in range(10)]))
+q(rows('tp', [('billed', 'USD', N1, N2, '2026-11-01 00:00:00', '2026-11-01 00:00:00', 'p1', 'Virtual Machines', 1, 'map()'), ('billed', 'USD', N1, N2, '2026-12-01 00:00:00', '2026-12-01 00:00:00', 'p2', 'Virtual Machines', 2, 'map()')]))
 MAPCOLS = "(org_id, ResourceId, origin, map_rule, labels, presence_metric, presence_fingerprints, first_seen, last_seen, deleted, updated_at)"
 q(f"INSERT INTO cost_resource_map {MAPCOLS} VALUES ('tN', 'vm-n1', 'auto', 'node', map('node', 'n1', 'cluster', 'c1'), 'kube_node_info', [], now(), now(), 0, now64(3)), "
   "('tm', 'vm-1', 'auto', 'node', map('node', 'n-1'), 'kube_node_info', [], now(), now(), 0, now64(3)), ('tm', 'vm-2', 'auto', 'node', map('node', 'n-2'), 'kube_node_info', [], now(), now(), 0, now64(3)), "
@@ -69,9 +76,28 @@ def rowsof(r): return sorted(l for l in r.split('\n') if l)
 def pick(r): return sorted('\t'.join([x.split('\t')[1], x.split('\t')[3]]) for x in r.split('\n') if x)
 NOV = {'t': "'t1'", 'S': T(N1), 'E': T(N2), 'W': T('2026-12-03 13:00:00')}
 r = run('L1', NOV); ans('L1', 'E1 over fixture F, calendar November', pick(r), ["[('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingCurrency','USD'),('cost_source','billed')]\t200"])
-r = run('L2', NOV); ans('L2', 'E2 over fixture F, billing period November', pick(r), ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"])
+r = run('L2', dict(NOV, S=T('2026-10-01 00:00:00'), E=T('2027-01-01 00:00:00'))); ans('L2', 'E2 over fixture F: BillingPeriodStart November, the window the three months around it', pick(r), ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t250"])
+r = run('L2', NOV); ans('L2', 'the billing-period matcher over calendar November only: the window still applies', pick(r), ["[('BillingAccountId','A'),('BillingCurrency','EUR'),('cost_source','billed')]\t10", "[('BillingAccountId','A'),('BillingCurrency','USD'),('cost_source','billed')]\t230"])
 r = run('L3', NOV); ans('L3', 'E3: list and effective leaves', sorted(x.split('\t')[0] + ' ' + x.split('\t')[3] for x in r.split('\n')), ['0 10', '0 200', '1 10', '1 200'])
-r = run('L4', dict(NOV, gs=str(int(__import__('datetime').datetime(2026, 11, 10, tzinfo=__import__('datetime').timezone.utc).timestamp())), step='86400', n='3', r='86400')); ans('L4', 'E4 over F, one-day steps from 2026-11-10', sorted(x.split('\t')[1] + ' ' + x.split('\t')[2] + ' ' + x.split('\t')[3] for x in r.split('\n')), sorted(["[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 10", "[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 180"]))
+r = run('L4', dict(NOV, gs=T('2026-11-10 00:00:00'), step='86400000', n='3', r='86400000')); ans('L4', 'E4 over F, one-day steps from 2026-11-10', sorted(x.split('\t')[1] + ' ' + x.split('\t')[2] + ' ' + x.split('\t')[3] for x in r.split('\n')), sorted(["[('BillingCurrency','EUR'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 10", "[('BillingCurrency','USD'),('ServiceName','Virtual Machines'),('cost_source','billed')] 1 180"]))
+# fixture F's billed rows (currency, amount, charge start, charge end), for the checks worked here in integers
+FROWS = [('USD', 100, D1, D2), ('USD', 110, D1, D2), ('USD', 40, '2026-11-30 12:00:00', '2026-12-01 12:00:00'), ('EUR', 10, D1, D2), ('USD', -30, D1, D2)]
+def worked(S_, E_):
+    """Each currency's sum over (S, E], each row's share cut to 12 decimals toward zero, as the statement's decimals do."""
+    out = {}
+    for cur, amt, cs, ce in FROWS:
+        cs_, ce_ = int(T(cs)), int(T(ce)); ov = min(ce_, E_) - max(cs_, S_)
+        if ov <= 0: continue
+        sh = (DEC.Decimal(amt) * ov / (ce_ - cs_)).quantize(DEC.Decimal('1e-12'), rounding=DEC.ROUND_DOWN)
+        out[cur] = out.get(cur, 0) + sh
+    return {k: float(v) for k, v in sorted(out.items())}
+def bycur(r, gi=None): return {dict(eval(x.split('\t')[1]))['BillingCurrency']: float(x.split('\t')[3]) for x in r.split('\n') if x and (gi is None or x.split('\t')[2] == str(gi))}
+S_, E_ = T('2026-11-09 12:00:00.500'), T('2026-11-10 12:00:00.500')
+r = run('L1', dict(NOV, S=S_, E=E_)); ans('L1', 'a window ending at a fractional time, 2026-11-10 12:00:00.500: each currency against the sum worked in integers', bycur(r), worked(int(S_), int(E_)))
+gs_ = T('2026-11-10 00:00:00.500')
+r = run('L4', dict(NOV, gs=gs_, step='86400000', n='3', r='86400000'))
+ans('L4', 'a range query starting at 2026-11-10 00:00:00.500, 1 d steps: every point against the sum worked in integers', [bycur(r, k) for k in range(3)], [worked(int(gs_) + k * 86400000 - 86400000, int(gs_) + k * 86400000) for k in range(3)])
+r = run('L1', dict(NOV, t="'tp'")); ans('L1', 'point charges at 2026-11-01 00:00 (1) and 2026-12-01 00:00 (2): calendar November, (S, E], counts the second only', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t2"])
 EST = {'t': "'est'", 'S': T(N2), 'E': T('2026-12-03 14:30:00'), 'W': T('2026-12-03 14:30:00')}
 r = run('L5', EST); ans('L5', 'E5: billed and estimated, December to 14:30', pick(r), ["[('BillingCurrency','USD'),('cost_source','billed')]\t20", "[('BillingCurrency','USD'),('cost_source','estimated')]\t8"])
 NN = dict(NOV, t="'tN'")
@@ -80,7 +106,7 @@ D9 = {'t': "''", 'S': T('2026-12-02 13:00:00'), 'E': T('2026-12-03 13:00:00'), '
 mp = lambda f: open(os.path.join(M, f)).read().strip()
 r = r7 = run('L7', dict(D9, **{'metric part': mp(f'metric-e7-{layout}.sql')})); m7 = q(mp(f'metric-e7-{layout}.sql')); ANS.write(f'[L7] the metric part sent alone: {m7!r}\n')
 ans('L7', 'E7 one statement: the cost part and the metric part', sorted(x.split('\t')[0] + ' ' + x.split('\t')[2] + ' ' + x.split('\t')[4] for x in r.split('\n')), sorted(["0 [('BillingCurrency','USD'),('cost_source','allocated')] 17.28", "1 [] 19094400", "1 [('','')] 0"]))
-r = r8 = run('L8', dict(D9, gs=str(END - 86400 + 3600), step='3600', n='24', r='3600', **{'metric part': mp(f'metric-e8-{layout}.sql')}))
+r = r8 = run('L8', dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000', **{'metric part': mp(f'metric-e8-{layout}.sql')}))
 m8 = q(mp(f'metric-e8-{layout}.sql'))
 ans('L8', 'E8 one statement: cost rows; metric rows against the metric part sent alone; node-0 at step 0', [str(sum(1 for x in r.split('\n') if x.startswith('0\t'))), sorted('\t'.join(x.split('\t')[2:5]) for x in r.split('\n') if x.startswith('1\t')) == sorted('\t'.join(x.split('\t')[:3]) for x in m8.split('\n') if x), sorted(x.split('\t')[4] for x in r.split('\n') if x.startswith('0\t') and "'node-0'" in x and x.split('\t')[3] == '0')[0]], ['144', True, '0.5'])
 r = run('L9', dict(NOV, t="'tm'")); ans('L9', 'E9 over three billed nodes, two mapped', pick(r), ["[('BillingCurrency','USD'),('ResourceId','vm-3'),('ServiceName','Compute'),('cost_source','billed')]\t1"])
@@ -110,7 +136,7 @@ cost13 = sorted('\t'.join(u[1:6]) for u in U if u[0] == '0')
 # the cluster form (owner's revision of Q8): the cost statement and the metric statement apart, the same rows
 def costrows(rr, union): return sorted('\t'.join(x.split('\t')[1:] if union else x.split('\t')) for x in rr.split('\n') if x and (not union or x.startswith('0\t')))
 r14 = run('L14', D9); ans('L14', 'E7 and E10 on a cluster: the cost statement alone gives the cost rows of [L7] and of [L13], exactly, and the cost 17.28', [costrows(r14, False), costrows(r14, False), [x.split('\t')[3] for x in costrows(r14, False)]], [costrows(r7, True), cost13, ['17.28']])
-r15 = run('L15', dict(D9, gs=str(END - 86400 + 3600), step='3600', n='24', r='3600')); ans('L15', 'E8 on a cluster: the cost statement alone gives the cost rows of [L8]', costrows(r15, False), costrows(r8, True))
+r15 = run('L15', dict(D9, gs=str((END - 86400 + 3600) * 1000), step='3600000', n='24', r='3600000')); ans('L15', 'E8 on a cluster: the cost statement alone gives the cost rows of [L8]', costrows(r15, False), costrows(r8, True))
 r16 = [x.split('\t') for x in run('L16', sub13).split('\n') if x]
 ans('L16', 'E10 on a cluster: the metric statement alone gives the sample and label rows of [L13]', [sorted('\t'.join(u[1:6]) for u in r16 if u[0] == '1'), sorted('\t'.join([u[2], u[6], u[7]]) for u in r16 if u[0] == '2')], want[1:])
 missing = sorted(set(STMT) - {l for l in re.findall(r'== \[(L\d+)\]', open(f'{out}/statements-{layout}.txt').read())})

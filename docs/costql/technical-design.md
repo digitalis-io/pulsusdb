@@ -13,12 +13,12 @@ before review.
 | document | covers | owns the tables | status |
 |---|---|---|---|
 | [`tid-ingest.md`](tid-ingest.md) | files, attempts, retries, ownership, overwrite and append, push, collection, the stage and publication | `cost_usage`, `cost_usage_stage`, `cost_deliveries`, `cost_scope_owners`, the view `cost_usage_focus` | written; every statement run (`measure/ingest/`) |
-| [`tid-language.md`](tid-language.md) | the CostQL grammar and semantics, the SQL for each example, estimated cost, statement counts, D9 | none | written; every statement run (`measure/lang/`) |
+| [`tid-language.md`](tid-language.md) | CostQL's semantics and time windows, the SQL for each example, estimated cost, statement counts, D9 | none | written; every statement run (`measure/lang/`) |
 | [`tid-allocation.md`](tid-allocation.md) | the resource map, allocation and the hourly timer | `cost_resource_map` | written; every statement run (`measure/alloc/`) |
 
 ## 2. The owner's decisions on #923
 
-Taken on 2026-12-03, in his words.
+Taken on 2026-12-03, and W1 on 2026-12-04, in his words.
 
 | # | decision | the owner's words |
 |---|---|---|
@@ -33,6 +33,7 @@ Taken on 2026-12-03, in his words.
 | Q8 | One statement for every query, a query mixing cost and metrics included; revised in the next row | as Q1 |
 | Q8, revised | A query mixing cost and metrics is two statements on a cluster, the cost and the metric parts apart, after D9 measured one statement at about 30 % more ClickHouse CPU there; it stays one statement on a single node, where one statement used 3 % more, within the quartiles for E7 and 1 ms above the upper quartile for E8. A recorded exception to the one-statement rule (T10) | "yes 2 statements" (2026-12-03) |
 | Q9 | A file that breaks its FOCUS version's non-null rules is stored as given; the broken rows are counted per delivery and reported (T20) | "CostQL Q9 - yes A" |
+| W1 (2026-12-04) | The time window comes from the query: the selector's `[range]`, the request's `time`, `start`, `end` and `step`, and `@` and `offset`, which cost selectors now accept. `during`, the period names (`this_month`, `last_month`, `month()`, the billing-period forms) and `period()` are dropped; a billing period is the `BillingPeriodStart` label. HLD D30; `tid-language.md` §2 | "like the time range must be defined in the query, not 'billing period'"; then "yes" to dropping them |
 
 ## 3. Decisions this design takes
 
@@ -44,7 +45,7 @@ Taken on 2026-12-03, in his words.
 | T6 | `cost_scope_owners` holds, per scope, the owner (D29) and a publication lease, as append-only versions changed by a compare-and-set on ClickHouse's insert deduplication token, quorum inserts and sequentially consistent read-backs on a cluster; the holder is the attempt id | one winner per race (ingest §5) | ingest §5 |
 | T7 | Every statement of one attempt goes to one ClickHouse endpoint | the stage is local to a node | ingest §2 |
 | T8 | `PULSUS_MODE=collector` is a new role and `all` includes it. The push endpoint, collection, the map builder, the allocator and the hourly timer run there | the allocator reads telemetry through the PromQL engine, which the writer role does not have | ingest §8 |
-| T9 | A cost selector is answered in the database. Under `sum` or `group`, directly or through `sum_over_time`, the statement returns the aggregation's groups; anywhere else it returns one series per distinct label set, and the evaluator does the rest | the database adds the rows; other aggregations, such as HLD §2's `group by (pod)` and `topk`, still work | language |
+| T9 | A cost selector is answered in the database. Under `sum` or `group`, through `sum_over_time`, the statement returns the aggregation's groups; anywhere else it returns one series per distinct label set, and the evaluator does the rest | the database adds the rows; other aggregations, such as HLD §2's `group by (pod)` and `topk`, still work | language |
 | T10 | Every query is one statement, but a query mixing cost and metrics on a cluster is two: the cost statement and the metric statement (owner's decision Q8 as revised) | D9 on a cluster: one statement used about 30 % more ClickHouse CPU, disk equal; on one node 3 % more, within the quartiles for E7 and 1 ms above the upper quartile for E8 (`tid-language.md` §11) | language §7 |
 | T11 | The PromQL read cache never answers a plan that holds a cost selector | cost rows are not in it | language |
 | T12 | Estimated cost (D14) counts the hours a mapped resource's presence series was active, from `metric_series`' hour bits, inside the resource's open billing period only | presence per hour without reading samples; an estimate stops at the period's end | language §6 |
@@ -115,7 +116,7 @@ A stored 28.82 compressed bytes per synthetic row. Every node holds every cost t
 
 ## 5. Parts
 
-Four issues (#924 to #927) become eleven parts, each its own plan of one comment or less, review, branch
+Four issues (#924 to #927) become ten parts, each its own plan of one comment or less, review, branch
 and pull request within its issue. A part is accepted by its document's tests passing on both layouts.
 
 | part | issue | builds | document |
@@ -123,7 +124,6 @@ and pull request within its issue. A part is accepted by its document's tests pa
 | 1.1 | #924 | the tables and view, `PULSUS_COST_RETENTION_MONTHS`, the schema tests | ingest §12 |
 | 1.2 | #924 | `crates/pulsus-costql`: attempts, covered scopes, parsing, the scope record, publishing | ingest §12 |
 | 1.3 | #924 | the collector role, push, collection, `CostConfig` | ingest §12 |
-| 2.1 | #925 | grammar patch G5, `parse_query`, period resolution | language §13 |
 | 2.2 | #925 | cost leaves, labels and matchers with the map join, the cost statement, the read-cache refusal | language §13 |
 | 2.3 | #925 | mixed queries, one statement on a single node and two on a cluster (T10), the label rule, the marked sort, the info annotation | language §13 |
 | 3.1 | #926 | the map builder and the resource-map routes | allocation §7 |
