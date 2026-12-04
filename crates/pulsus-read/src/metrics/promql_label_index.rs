@@ -493,6 +493,30 @@ impl LabelIndex {
         Ok(true)
     }
 
+    /// Calls `f` with every series of `metric_name` whose id is below
+    /// `limit`: the ones the index listed when it held `limit` series, as
+    /// long as no pass has committed since. Allocates nothing.
+    pub(crate) fn for_each_metric_fingerprint_before(
+        &self,
+        metric_name: &str,
+        limit: usize,
+        f: &mut dyn FnMut(Fingerprint),
+    ) {
+        let Some(ids) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|sym| self.by_metric.get(&sym))
+        else {
+            return;
+        };
+        for &id in ids {
+            if id as usize >= limit {
+                break;
+            }
+            f(self.fingerprint(id));
+        }
+    }
+
     /// The symbol of `name`, if any series holds it.
     pub(crate) fn symbol_of(&self, name: &str) -> Option<u32> {
         self.symbols.lookup(name)

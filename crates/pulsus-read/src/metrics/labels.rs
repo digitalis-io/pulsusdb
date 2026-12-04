@@ -1372,6 +1372,30 @@ impl LabelSnapshot<'_> {
             .all(|fp| self.excluded_one(metric, matchers, *fp))
     }
 
+    /// Where this snapshot is: the index's pass count and its series count.
+    /// A later snapshot with the same pass count holds the same series
+    /// under the same ids, plus the ones inserted since, numbered from the
+    /// series count on.
+    pub fn mark(&self) -> (u64, usize) {
+        (self.index.generation, self.index.len())
+    }
+
+    /// Issue #917: calls `f` with every series of `metric_name` the
+    /// snapshot at `mark` listed. Valid only while this snapshot's pass
+    /// count is `mark`'s: the caller checks [`LabelSnapshot::mark`] first.
+    /// A series that snapshot listed and did not resolve for a selector is
+    /// one the selector does not select, since a series' labels never
+    /// change. Allocates nothing.
+    pub fn for_each_listed_at(
+        &self,
+        metric_name: &str,
+        mark: (u64, usize),
+        f: &mut dyn FnMut(Fingerprint),
+    ) {
+        self.index
+            .for_each_metric_fingerprint_before(metric_name, mark.1, f);
+    }
+
     /// The symbol [`LabelSnapshot::excluded_one`] takes for `metric_name`;
     /// `None` when no listed series has that name.
     pub fn metric_symbol(&self, metric_name: &str) -> Option<u32> {

@@ -94,6 +94,37 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+def check_hosts(hosts):
+    """Problems with the server list: the gate needs three distinct ones."""
+    if len(hosts) != 3 or len(set(hosts)) != 3:
+        return [f"GATE_HOSTS must name three distinct servers, not {hosts}"]
+    return []
+
+
+def check_recordings(texts):
+    """Problems with the recordings, one `record.txt` text per server: each
+    must be present, valid, and parsed at least 95 % of the server's own
+    count."""
+    problems = []
+    for i, text in enumerate(texts):
+        kv = dict(l.split("\t", 1) for l in text.splitlines() if "\t" in l)
+        try:
+            share = float(kv.get("parsed_share", ""))
+        except ValueError:
+            share = None
+        if not text.strip():
+            problems.append(f"server {i}: no recording")
+        elif kv.get("valid") != "yes" or share is None or share < 0.95:
+            problems.append(f"server {i}: recording not valid (valid {kv.get('valid')}, parsed_share {share})")
+    return problems
+
+
+def gate_units(i):
+    """The transient units the gate starts on server `i`: one replay and one
+    pairs unit per phase. Rollback stops exactly these."""
+    return [f"gate917-{mode}-{tag}-{i}" for tag in ("off1", "on1", "on2", "off2") for mode in ("replay", "pairs")]
+
+
 def ssh(host, script, stdin=None, check=True):
     """Runs `script` with bash as root on `host` (`local:<n>` runs it here,
     as this user, for a local test); its standard output."""
@@ -142,6 +173,9 @@ def peers_env(i):
 
 
 def prepare():
+    problems = check_hosts(HOSTS)
+    if problems:
+        raise SystemExit("; ".join(problems))
     secret = os.urandom(16).hex()
     for i, h in enumerate(HOSTS):
         lst, me = peers_env(i)
@@ -172,7 +206,8 @@ def switch(state):
 
 def rollback():
     for i, h in enumerate(HOSTS):
-        ssh(h, f"{SYSTEMCTL} stop 'gate917-*' 2>/dev/null || true", check=False)
+        units = " ".join(shlex.quote(u) for u in gate_units(i))
+        ssh(h, f"{SYSTEMCTL} stop {units} 2>/dev/null || true", check=False)
     switch("off")
     for i, h in enumerate(HOSTS):
         env = os.path.join(CFG[i], "peers.env")
@@ -246,16 +281,21 @@ def norm(body):
     return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
 def run_pair(send, r, T, wait_until):
     """One pair at `T` and up to two re-sends at the same `T`, 60 s apart.
-    The pair closes when the memory request answered served and matches the
-    stats request; anything else stays open for the next re-send."""
+    The pair closes when the two bodies match and the first was served from
+    memory, or came from a server with no memory route (no
+    `X-Pulsus-Recent`, as in an off phase); a mismatch, or a match whose
+    first request went to the database on a server with a route, stays open
+    for the next re-send."""
     tries = []
     for k in range(3):
         if k: wait_until(T + 60 + 60 * k)
         a = send(r, [("time", str(T))]); b = send(r, [("time", str(T)), ("stats", "all")])
-        same = a["status"] == 200 and b["status"] == 200 and norm(a["body"]) == norm(b["body"])
+        da, db = norm(a["body"]), norm(b["body"])
+        same = a["status"] == 200 and b["status"] == 200 and da == db
         tries.append({"recent": a["recent"], "qid": a["query_id"], "stats_qid": b["query_id"],
-                      "status": a["status"], "stats_status": b["status"], "same": same})
-        if same and a["recent"] == "served": break
+                      "status": a["status"], "stats_status": b["status"], "same": same,
+                      "digest": da, "stats_digest": db})
+        if same and a["recent"] in ("served", ""): break
     return tries
 # -- main
 mode, work, out, port, envfile, m_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
@@ -372,10 +412,12 @@ def phase(name, state):
         fut = ex.submit(sampler)
         log(name, "window M: the replay")
         rec["replay"] = each(run_helper, "replay", name)
+        # Window M ends with the replay: its figures are read here, before
+        # the sampler's last interval.
+        rec["m_end"] = each(proc)
+        rec["m_end_metrics"] = each(api, "/metrics")
         stop[0] = True
         fut.result()
-    rec["m_end"] = each(proc)
-    rec["m_end_metrics"] = each(api, "/metrics")
     rec["samples"] = samples
     log(name, "window P and the re-sends")
     rec["pairs"] = each(run_helper, "pairs", name)
@@ -486,8 +528,10 @@ def judge(phases):
         return st[p["name"]][0].get(qid, {}).get("n", 0)
 
     def counts(p):
+        """Per (server, request): statements and series, for the requests
+        that name their query id; one with no id gives no count."""
         return {(i, x["index"]): (n_of(p, x["query_id"]), x["series"])
-                for i, srv in enumerate(p["replay"]) for x in srv}
+                for i, srv in enumerate(p["replay"]) for x in srv if x["query_id"]}
 
     off_counts = [counts(p) for p in off]
     # J1: every served response sent nothing, and names its query id; every
@@ -513,6 +557,9 @@ def judge(phases):
                     continue
                 n = n_of(p, x["query_id"])
                 offs = [oc.get((i, x["index"])) for oc in off_counts]
+                if all(o is None for o in offs):
+                    j1.append(f"{p['name']} server {i} request {x['index']}: no off-phase count to compare")
+                    continue
                 if any(o is not None and o[0] == n for o in offs):
                     continue
                 changed = len({o for o in offs if o is not None}) > 1
@@ -640,6 +687,9 @@ def finish(report):
 
 
 def run():
+    problems = check_hosts(HOSTS)
+    if problems:
+        raise SystemExit("; ".join(problems))
     rev = E["GATE_REVISION"]
     for i, h in enumerate(HOSTS):
         got = json.loads(api(i, "/buildinfo")).get("revision")
@@ -648,6 +698,9 @@ def run():
     sums = each(lambda i: ssh(HOSTS[i], f"sha256sum {os.path.join(WORK[i], 'workload.tsv')}").split()[0])
     save("workload-sha256.json", dict(zip(HOSTS, sums)))
     left_out = each(lambda i: ssh(HOSTS[i], f"cat {os.path.join(WORK[i], 'record.txt')}", check=False))
+    problems = check_recordings(left_out)
+    if problems:
+        raise SystemExit("recordings: " + "; ".join(problems))
     phases = [phase(n, s) for n, s in (("off1", "off"), ("on1", "on"), ("on2", "on"), ("off2", "off"))]
     report = judge(phases)
     report["reported"]["recording"] = dict(zip(HOSTS, left_out))

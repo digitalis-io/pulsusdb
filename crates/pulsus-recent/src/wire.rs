@@ -690,6 +690,7 @@ mod tests {
             hist_heap_bytes: 0,
             series: vec![0, 1, 1],
             unrequested: vec![0, 2, 0],
+            unlisted: vec![0, 0, 0],
         });
         let _ = enc.unrequested(1, fp(q, 9));
         let _ = enc.unrequested(1, fp(q, (1 << 96) - 2));

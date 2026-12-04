@@ -103,9 +103,15 @@ pub struct GatherCounts {
     /// window.
     pub series: Vec<usize>,
     /// Per read: the ids held under its name prefix that it did not ask
-    /// for.
+    /// for (with no listing; see [`PromqlStore::gather_listed`]).
     pub unrequested: Vec<usize>,
+    /// Per read with a listing: the ids held under its name prefix that the
+    /// listing does not name.
+    pub unlisted: Vec<usize>,
 }
+
+/// A walk over listed series: calls its argument with each.
+pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
 /// Series a sweep of [`PromqlStore::expire`] handles per hold of the write
 /// lock, released between chunks.
@@ -462,6 +468,56 @@ impl PromqlStore {
         now_ms: i64,
         reads: &[Read<'_>],
         admit: A,
+        unrequested: U,
+        f: F,
+    ) -> Gathered
+    where
+        A: FnOnce(&GatherCounts) -> bool,
+        U: FnMut(usize, Fingerprint) -> ControlFlow<()>,
+        F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
+    {
+        self.gather_impl(tenant, now_ms, reads, None, admit, unrequested, f)
+    }
+
+    /// [`PromqlStore::gather`] with, per read, a walk over the series a
+    /// label cache lists under its metric: instead of handing over the ids
+    /// a read did not ask for, the store counts in
+    /// [`GatherCounts::unlisted`] the held ids under its prefix the walk
+    /// does not name. A lookup per listed series, under the lock: the
+    /// coverage check of a server that reads its own memory.
+    pub fn gather_listed<A, F>(
+        &self,
+        tenant: &str,
+        now_ms: i64,
+        reads: &[Read<'_>],
+        listed: &[&Walk<'_>],
+        admit: A,
+        f: F,
+    ) -> Gathered
+    where
+        A: FnOnce(&GatherCounts) -> bool,
+        F: FnMut(usize, Fingerprint, i64, Value<'_>) -> ControlFlow<()>,
+    {
+        assert_eq!(listed.len(), reads.len(), "one walk per read");
+        self.gather_impl(
+            tenant,
+            now_ms,
+            reads,
+            Some(listed),
+            admit,
+            |_, _| ControlFlow::Continue(()),
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather_impl<A, U, F>(
+        &self,
+        tenant: &str,
+        now_ms: i64,
+        reads: &[Read<'_>],
+        listed: Option<&[&Walk<'_>]>,
+        admit: A,
         mut unrequested: U,
         mut f: F,
     ) -> Gathered
@@ -482,6 +538,7 @@ impl PromqlStore {
             hist_heap_bytes: 0,
             series: vec![0; reads.len()],
             unrequested: vec![0; reads.len()],
+            unlisted: vec![0; reads.len()],
         };
         if let Some(t) = t {
             for (i, read) in reads.iter().enumerate() {
@@ -508,10 +565,28 @@ impl PromqlStore {
                         counts.series[i] += 1;
                     }
                 }
-                counts.unrequested[i] = t
+                let in_prefix = t
                     .by_prefix
                     .get(&read.name_prefix)
-                    .map_or(0, |set| set.len().saturating_sub(held));
+                    .map_or(0, |set| set.len());
+                match listed {
+                    // The held series the listing names, each found by one
+                    // lookup; every other held series of the prefix is
+                    // unlisted.
+                    Some(walks) => {
+                        let mut named = 0;
+                        (walks[i])(&mut |fp| {
+                            if t.series
+                                .get(&fp)
+                                .is_some_and(|s| s.name_prefix == read.name_prefix)
+                            {
+                                named += 1;
+                            }
+                        });
+                        counts.unlisted[i] = in_prefix.saturating_sub(named);
+                    }
+                    None => counts.unrequested[i] = in_prefix.saturating_sub(held),
+                }
             }
         }
         if !admit(&counts) {
@@ -1485,5 +1560,55 @@ mod tests {
         let now = base + WINDOW_MS + 1;
         assert_eq!(run(&s, &[a], now), (vec![1], vec![(0, c)]));
         assert_eq!(s.bytes(), recount(&s));
+    }
+
+    /// With a listing, a read counts the held ids under its prefix the
+    /// listing does not name, and hands over no unrequested id.
+    #[test]
+    fn a_listing_counts_the_held_ids_it_does_not_name() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let (p, q) = (7u32, 9u32);
+        let (a, b, c, d) = (pfp(p, 1), pfp(p, 2), pfp(p, 3), pfp(q, 1));
+        s.commit(&[
+            named(a, p, base),
+            named(b, p, base),
+            named(c, p, base),
+            named(d, q, base),
+        ]);
+        let now = base + MIN;
+        let run = |listing: &[Fingerprint]| {
+            let walk = |f: &mut dyn FnMut(Fingerprint)| listing.iter().for_each(|&fp| f(fp));
+            let mut counts = GatherCounts::default();
+            let g = s.gather_listed(
+                "t",
+                now,
+                &[Read {
+                    ids: &[a],
+                    name_prefix: p,
+                    lo: now - 2 * MIN,
+                    hi: now,
+                }],
+                &[&walk],
+                |c| {
+                    counts = c.clone();
+                    true
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            assert_eq!(g, Gathered::Done);
+            (counts.unlisted, counts.unrequested)
+        };
+        assert_eq!(run(&[a, b, c]), (vec![0], vec![0]), "every held id listed");
+        assert_eq!(
+            run(&[a, b, d]),
+            (vec![1], vec![0]),
+            "c is held and not listed"
+        );
+        assert_eq!(
+            run(&[a, b, c, pfp(p, 9)]),
+            (vec![0], vec![0]),
+            "a listed id not held counts nothing"
+        );
     }
 }

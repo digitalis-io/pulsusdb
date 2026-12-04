@@ -125,7 +125,7 @@ pub struct RecentRoute {
     request_bytes: pulsus_recent::buckets::Buckets,
     /// TEST SEAM: the most bytes of rows a request held at once before
     /// evaluation.
-    held_peak: AtomicU64,
+    held_peak: Arc<AtomicU64>,
 }
 
 impl RecentRoute {
@@ -145,7 +145,7 @@ impl RecentRoute {
             request_bytes: pulsus_recent::buckets::Buckets::new(
                 &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
             ),
-            held_peak: AtomicU64::new(0),
+            held_peak: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -257,6 +257,15 @@ struct Rows {
     /// Rows from the peers, for the merged prediction.
     peer_floats: usize,
     peer_hists: usize,
+    /// The route's held-bytes peak: what the rows hold when they are
+    /// dropped, on any path, is recorded there.
+    peak: Arc<AtomicU64>,
+}
+
+impl Drop for Rows {
+    fn drop(&mut self) {
+        self.peak.fetch_max(self.counted(), Ordering::Relaxed);
+    }
 }
 
 impl Rows {
@@ -590,13 +599,16 @@ impl MetricsEngine {
                     name_prefix,
                 });
             }
+            // Where the resolving snapshot is, so guard 2 can tell the
+            // series it listed from the ones listed since.
+            let mark = snap.mark();
             if let Some(hook) = &self.recent_resolution_hook {
                 hook();
             }
-            Ok(selected)
+            Ok((selected, mark))
         });
-        let selected = match resolved {
-            Ok(selected) => selected,
+        let (selected, mark) = match resolved {
+            Ok(resolved) => resolved,
             Err(outcome) => return decline(outcome),
         };
         // The reads: every selector that reads a series.
@@ -652,6 +664,7 @@ impl MetricsEngine {
             hist_heap: 0,
             peer_floats: 0,
             peer_hists: 0,
+            peak: Arc::clone(&route.held_peak),
         };
         // 8: every other listed server's samples, under one deadline from
         // the send; the first failure declines, and the rest are dropped.
@@ -742,22 +755,45 @@ impl MetricsEngine {
         // against this snapshot.
         let section = self.resolver.with_snapshot(tenant, |snap| {
             if !reads.is_empty() {
-                let metrics: Vec<Option<u32>> = of_read
+                // A pass committed since resolution may have renumbered the
+                // series: the listing below would not be the one that
+                // resolved the selectors.
+                if snap.mark().0 != mark.0 {
+                    return Err(Outcome::Resolution);
+                }
+                let walks: Vec<_> = of_read
                     .iter()
-                    .map(|&i| snap.metric_symbol(&selected[i].name))
+                    .map(|&i| {
+                        let name = selected[i].name.as_str();
+                        move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed_at(name, mark, f)
+                    })
+                    .collect();
+                let listed: Vec<&pulsus_recent::promql::Walk<'_>> = walks
+                    .iter()
+                    .map(|w| w as &pulsus_recent::promql::Walk<'_>)
                     .collect();
                 let cell = std::cell::RefCell::new(&mut rows);
                 let mut predicted: Option<u64> = None;
                 let mut last: Option<(usize, Fingerprint)> = None;
                 let mut uncovered = false;
-                let gathered = route.store.gather(
+                let gathered = route.store.gather_listed(
                     tenant.as_str(),
                     now,
                     &reads,
+                    &listed,
                     // 9: the bytes predicted from the counts; over the limit,
                     // nothing is copied. Otherwise the vectors are sized once.
                     // The unrequested ids are never copied, so not charged.
                     |c: &GatherCounts| {
+                        // 10, this server: every series it holds under a
+                        // selector's name prefix is one the resolving
+                        // snapshot listed (part 1's coverage walk, a lookup
+                        // per listed series); listed and not resolved means
+                        // not selected.
+                        if c.unlisted.iter().any(|&n| n > 0) {
+                            uncovered = true;
+                            return false;
+                        }
                         let mut guard = cell.borrow_mut();
                         let rows: &mut Rows = &mut guard;
                         let nf: usize = c.floats.iter().sum();
@@ -782,18 +818,6 @@ impl MetricsEngine {
                             }
                         }
                         true
-                    },
-                    // 10, this server: each id it holds under a selector's
-                    // name prefix and was not asked for is listed under the
-                    // metric and not selected, checked as it is met.
-                    |i, id| {
-                        let sel = &selected[of_read[i]];
-                        if snap.excluded_one(metrics[i], sel.matchers, id) {
-                            ControlFlow::Continue(())
-                        } else {
-                            uncovered = true;
-                            ControlFlow::Break(())
-                        }
                     },
                     |i, fp, t, v| {
                         let mut guard = cell.borrow_mut();
@@ -828,7 +852,7 @@ impl MetricsEngine {
                 }
                 match gathered {
                     Gathered::Incomplete => return Err(Outcome::Incomplete),
-                    Gathered::Stopped if uncovered => return Err(Outcome::Resolution),
+                    Gathered::Declined if uncovered => return Err(Outcome::Resolution),
                     Gathered::Declined | Gathered::Stopped => {
                         return Err(Outcome::OverLimitGather);
                     }
@@ -857,8 +881,12 @@ impl MetricsEngine {
         // more than one source are put in order first.
         let mut data = SeriesData::new();
         let mut merged: u64 = 0;
+        route.note_held(rows.counted());
+        let per_selector = std::mem::take(&mut rows.rows);
+        let sources = std::mem::take(&mut rows.sources);
+        drop(rows);
         for ((sel, (mut floats, mut hists)), sources) in
-            selected.iter().zip(rows.rows).zip(rows.sources)
+            selected.iter().zip(per_selector).zip(sources)
         {
             if sources > 1 {
                 floats.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
