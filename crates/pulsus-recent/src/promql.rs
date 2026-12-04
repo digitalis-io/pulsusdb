@@ -1861,10 +1861,16 @@ mod tests {
             .iter()
             .map(|&p| (1..=10u128).map(|k| pfp(p, k)).collect())
             .collect();
-        let all: Vec<(u32, Fingerprint)> = prefixes
+        // The first three ids of the second prefix scrape a 15 s grid with
+        // one value, so they stay inline; the rest take every other kind
+        // of row.
+        let grid: Vec<(u32, Fingerprint)> =
+            ids[1][..3].iter().map(|&id| (prefixes[1], id)).collect();
+        let others: Vec<(u32, Fingerprint)> = prefixes
             .iter()
             .zip(&ids)
             .flat_map(|(&p, v)| v.iter().map(move |&id| (p, id)))
+            .filter(|e| !grid.contains(e))
             .collect();
         let mut model: BTreeMap<Fingerprint, Vec<(i64, u64)>> = BTreeMap::new();
         // The tenant's own bound: uncertain inserts and samples stamped too
@@ -1905,6 +1911,7 @@ mod tests {
                      now: i64,
                      round: &str| {
             let bound = FUTURE_MS.max(now - WINDOW_MS).max(own);
+            let mut served = 0;
             for lo in [bound - 1, bound, now - 60_000] {
                 let reads: Vec<Read<'_>> = prefixes
                     .iter()
@@ -1939,8 +1946,10 @@ mod tests {
                     .map(|i| got.visits.iter().filter(|v| v.0 == i).count())
                     .collect();
                 assert_eq!(got.counted, per_read, "{round}, lo {lo}: counts");
+                served += 1;
             }
             assert_eq!(s.bytes(), recount(s), "{round}");
+            served
         };
 
         // Fixed rounds: an in-order commit; a sample of id 2 stamped
@@ -2000,6 +2009,8 @@ mod tests {
             u64::MAX,
         ];
         let mut next = xorshift(0x0917_0003);
+        let mut grid_next = now - now % 15_000 + 15_000;
+        let (mut served, mut inline_seen) = (0, 0);
         for round in 0..300 {
             let kind = next() % 7;
             let label = format!("round {round}, kind {kind}");
@@ -2011,7 +2022,7 @@ mod tests {
                 6 => {
                     let rows: Vec<Committed<'_>> = (0..1 + next() % 5)
                         .map(|_| {
-                            let (p, id) = all[(next() % 20) as usize];
+                            let (p, id) = others[(next() % others.len() as u64) as usize];
                             Committed {
                                 tenant: "t",
                                 received_ms: now,
@@ -2029,18 +2040,21 @@ mod tests {
                     now += 1_000 + (next() % 4_000) as i64;
                     let n = 1 + next() % 50;
                     let mut rows = Vec::new();
+                    while grid_next <= now {
+                        for &(p, id) in &grid {
+                            rows.push((p, id, grid_next, 1.0f64.to_bits()));
+                        }
+                        grid_next += 15_000;
+                    }
+                    if kind == 0 && next().is_multiple_of(10) {
+                        let (p, id) = others[(next() % others.len() as u64) as usize];
+                        rows.push((p, id, now + FUTURE_MS + 1 + (next() % 1_000) as i64, next()));
+                    }
                     for _ in 0..n {
-                        let (p, id) = all[(next() % 20) as usize];
+                        let (p, id) = others[(next() % others.len() as u64) as usize];
                         let held = model.get(&id).filter(|v| !v.is_empty());
                         let sample = match (kind, held) {
-                            // In order; the first three ids of the first
-                            // prefix scrape a 15 s grid with one value.
-                            (0, _) if ids[0][..3].contains(&id) => {
-                                Some((now - now % 15_000, 1.0f64.to_bits()))
-                            }
-                            (0, _) if next().is_multiple_of(20) => {
-                                Some((now + FUTURE_MS + 1 + (next() % 1_000) as i64, next()))
-                            }
+                            // In order.
                             (0, _) => Some((now - (next() % 5_000) as i64, next())),
                             // Out of order, behind what earlier commits held.
                             (1, _) => Some((now - (next() % 600_000) as i64, next())),
@@ -2061,8 +2075,23 @@ mod tests {
                     commit(&s, &mut model, &mut own, now, &rows);
                 }
             }
-            check(&s, &model, own, now, &label);
+            served += check(&s, &model, own, now, &label);
+            let grid_inline = grid
+                .iter()
+                .filter(|&&(_, id)| {
+                    view(&s, "t", id).is_some_and(|v| v.inline && v.samples.len() > 1)
+                })
+                .count();
+            if grid_inline == grid.len() {
+                inline_seen += 1;
+            }
         }
+        assert!(served >= 300, "{served} of 900 reads served");
+        assert!(
+            inline_seen >= 250,
+            "the grid series inline after {inline_seen} rounds"
+        );
+        assert!(rebuilds(&s) > 0);
     }
 
     /// **U12**: the sweep leaves a series' floats until its oldest is past
