@@ -559,8 +559,9 @@ pub struct MetricsEngine {
     /// selectors are resolved, before it reads the store. `None` in
     /// production.
     pub(super) recent_resolution_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// TEST SEAM (issue #917): called by the memory route after the peers'
-    /// answers and before it reads its own store. `None` in production.
+    /// TEST SEAM (issue #917): called by the memory route on a server
+    /// listing only itself between the resolution and the read of its own
+    /// store; with other servers, after their answers. `None` in production.
     pub(super) recent_check_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// TEST SEAM (issue #917): called by the memory route when it sends
     /// its peer calls and when it gives them up at the deadline. `None` in
@@ -691,9 +692,10 @@ impl MetricsEngine {
         self
     }
 
-    /// TEST SEAM (issue #917): `hook` runs once the memory route has the
-    /// peers' answers and before it reads its own store. Never called by
-    /// `pulsus-server`.
+    /// TEST SEAM (issue #917): `hook` runs, on a server listing only
+    /// itself, between the memory route's resolution and the read of its own
+    /// store; with other servers, once the route has their answers. Never
+    /// called by `pulsus-server`.
     #[doc(hidden)]
     pub fn with_recent_check_hook(mut self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) -> Self {
         self.recent_check_hook = Some(hook);

@@ -666,6 +666,14 @@ impl MetricsEngine {
             hists_total: 0,
             peak: Arc::clone(&route.held_peak),
         };
+        // On a server listing only itself, the test seam runs between the
+        // resolution and this server's read; with other servers, after their
+        // answers.
+        if route.peers().is_none()
+            && let Some(hook) = &self.recent_check_hook
+        {
+            hook();
+        }
         // 9, this server's own samples, read now, as the peer calls go out:
         // one label snapshot right after resolution, no await between. Every
         // series it holds under a selector's name prefix must be one the
@@ -868,7 +876,9 @@ impl MetricsEngine {
                 }
             }
         }
-        if let Some(hook) = &self.recent_check_hook {
+        if route.peers().is_some()
+            && let Some(hook) = &self.recent_check_hook
+        {
             hook();
         }
         // 10, after every peer answered: when other servers answered, any
