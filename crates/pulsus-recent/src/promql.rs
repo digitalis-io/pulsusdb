@@ -110,6 +110,11 @@ pub struct GatherCounts {
     pub unlisted: Vec<usize>,
 }
 
+/// TEST SEAM (issue #917): every lookup the coverage walk of
+/// [`PromqlStore::gather_listed`] makes in the store, under its lock.
+#[doc(hidden)]
+pub static COVERAGE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
 /// A walk over listed series: calls its argument with each.
 pub type Walk<'a> = dyn Fn(&mut dyn FnMut(Fingerprint)) + Sync + 'a;
 
@@ -576,6 +581,7 @@ impl PromqlStore {
                     Some(walks) => {
                         let mut named = 0;
                         (walks[i])(&mut |fp| {
+                            COVERAGE_LOOKUPS.fetch_add(1, Ordering::Relaxed);
                             if t.series
                                 .get(&fp)
                                 .is_some_and(|s| s.name_prefix == read.name_prefix)
@@ -1610,5 +1616,50 @@ mod tests {
             (vec![0], vec![0]),
             "a listed id not held counts nothing"
         );
+    }
+
+    /// **U11**: the listing is not walked when the read's own ids are every
+    /// id held under its prefix, nor when nothing is held under it.
+    #[test]
+    fn the_listing_is_walked_only_when_a_held_id_was_not_asked_for() {
+        let s = store(1 << 30);
+        let base = 100 * MIN;
+        let (p, q) = (7u32, 9u32);
+        let (a, b) = (pfp(p, 1), pfp(p, 2));
+        s.commit(&[named(a, p, base), named(b, p, base)]);
+        let now = base + MIN;
+        let walks = |ids: &[Fingerprint], prefix: u32| {
+            let calls = std::sync::atomic::AtomicU32::new(0);
+            let walk = |f: &mut dyn FnMut(Fingerprint)| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                [a, b].iter().for_each(|&fp| f(fp));
+            };
+            let mut counts = GatherCounts::default();
+            let g = s.gather_listed(
+                "t",
+                now,
+                &[Read {
+                    ids,
+                    name_prefix: prefix,
+                    lo: now - 2 * MIN,
+                    hi: now,
+                }],
+                &[&walk],
+                |c| {
+                    counts = c.clone();
+                    true
+                },
+                |_, _, _, _| ControlFlow::Continue(()),
+            );
+            assert_eq!(g, Gathered::Done);
+            (calls.load(Ordering::Relaxed), counts.unlisted)
+        };
+        assert_eq!(
+            walks(&[a, b], p),
+            (0, vec![0]),
+            "every held id was asked for"
+        );
+        assert_eq!(walks(&[], q), (0, vec![0]), "nothing held under the prefix");
+        assert_eq!(walks(&[a], p), (1, vec![0]), "b was not asked for: walked");
     }
 }

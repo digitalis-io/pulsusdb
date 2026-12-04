@@ -2430,6 +2430,7 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
             took
         })
     };
+    let lookups_before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
     let before = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
     for _ in 0..25 {
         let rc = h.comment("r");
@@ -2444,6 +2445,7 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
         assert!(r.ok, "{}", r.text());
     }
     let evaluated = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - before;
+    let lookups = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - lookups_before;
     stop.store(true, Ordering::Relaxed);
     let mut took = committer.join().expect("the committer");
     took.sort();
@@ -2466,6 +2468,21 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     assert_eq!(
         evaluated, 0,
         "matchers evaluated per held id while the query ran"
+    );
+    // Part 1's walk: one store lookup per listed series of the metric, no
+    // more.
+    assert!(
+        lookups <= 25 * 18_000,
+        "{lookups} store lookups for 25 queries over an 18,000-series listing"
+    );
+    // A query that asks for every series the store holds of the metric
+    // walks nothing.
+    let before = pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed);
+    h.served("count(wide)", t, LOOKBACK_15S).await;
+    assert_eq!(
+        pulsus_recent::promql::COVERAGE_LOOKUPS.load(Ordering::Relaxed) - before,
+        0,
+        "store lookups for a query that asked for every held series"
     );
     h.finish().await;
 }
