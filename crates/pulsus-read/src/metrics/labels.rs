@@ -1323,6 +1323,17 @@ impl LabelCache {
     }
 }
 
+/// Issue #917: where a label snapshot is: the passes and the age-outs its
+/// index has committed, and its series count. A later snapshot with the
+/// same age-out count holds the same series under the same ids, plus the
+/// ones inserted since, numbered from the series count on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListingMark {
+    pub passes: u64,
+    pub age_outs: u64,
+    pub len: usize,
+}
+
 /// Issue #917: one tenant's label index, read under one guard (see
 /// [`LabelCache::with_snapshot`]).
 pub struct LabelSnapshot<'a> {
@@ -1372,12 +1383,13 @@ impl LabelSnapshot<'_> {
             .all(|fp| self.excluded_one(metric, matchers, *fp))
     }
 
-    /// Where this snapshot is: the index's age-out count and its series
-    /// count. A later snapshot with the same age-out count holds the same
-    /// series under the same ids, plus the ones inserted since, numbered
-    /// from the series count on, however many passes committed between.
-    pub fn mark(&self) -> (u64, usize) {
-        (self.index.renumbered, self.index.len())
+    /// Where this snapshot is (see [`ListingMark`]).
+    pub fn mark(&self) -> ListingMark {
+        ListingMark {
+            passes: self.index.generation,
+            age_outs: self.index.renumbered,
+            len: self.index.len(),
+        }
     }
 
     /// Issue #917: calls `f` with every series of `metric_name` the
@@ -1389,11 +1401,11 @@ impl LabelSnapshot<'_> {
     pub fn for_each_listed_at(
         &self,
         metric_name: &str,
-        mark: (u64, usize),
+        mark: ListingMark,
         f: &mut dyn FnMut(Fingerprint),
     ) {
         self.index
-            .for_each_metric_fingerprint_before(metric_name, mark.1, f);
+            .for_each_metric_fingerprint_before(metric_name, mark.len, f);
     }
 
     /// The symbol [`LabelSnapshot::excluded_one`] takes for `metric_name`;

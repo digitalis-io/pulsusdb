@@ -2530,19 +2530,20 @@ async fn s28b_a_query_over_a_split_metric_makes_no_coverage_lookup() {
     h.finish().await;
 }
 
-/// **S29**: a label-cache pass that lists nothing new, committed between
-/// the selector's resolution and A's own read, does not decline the
-/// request: only a pass that renumbers the series can make the resolving
-/// listing stale.
+/// **S29**: on a server listing only itself, a label-cache pass that lists
+/// nothing new, committed between the selector's resolution and the read of
+/// its memory, does not decline the request: with no other server read,
+/// only a pass that renumbers the series makes the resolving listing stale.
+/// (With other servers, any pass declines: S30.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2c(&promql_recent_dbs::S29, Opts::default()).await;
-    h.push_spread(&f50(t)).await;
-    h.h.settle().await;
-    let cache = Arc::clone(h.h.cache.as_ref().expect("settled"));
-    let tenant = h.h.tenant.clone();
+    let mut h = h2(&promql_recent_dbs::S29, 4).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let cache = Arc::clone(h.cache.as_ref().expect("settled"));
+    let tenant = h.tenant.clone();
     let rt = tokio::runtime::Handle::current();
     let passes = Arc::new(AtomicU64::new(0));
     let hook: Arc<dyn Fn() + Send + Sync> = {
@@ -2561,9 +2562,9 @@ async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
             passes.fetch_add(1, Ordering::Relaxed);
         })
     };
-    h.h.check_hook = Some(hook);
-    h.h.served(S1_QUERY, t, LOOKBACK_15S).await;
-    h.h.check_hook = None;
+    h.check_hook = Some(hook);
+    h.served(S1_QUERY, t, LOOKBACK_15S).await;
+    h.check_hook = None;
     assert_eq!(passes.load(Ordering::Relaxed), 1, "one pass mid-request");
     h.finish().await;
 }

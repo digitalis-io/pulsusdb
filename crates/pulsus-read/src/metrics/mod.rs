@@ -142,7 +142,7 @@ pub use exec::{
 pub use exemplars::{ExemplarSeries, StoredExemplar};
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,
-    LabelSnapshot, LabelledResolution, MetricSeriesGroup, MultiMetricResolution,
+    LabelSnapshot, LabelledResolution, ListingMark, MetricSeriesGroup, MultiMetricResolution,
     MultiMetricScanProbe, Resolution, SeriesResolver, TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot,
 };
 pub use matcher::{DataWindow, DiscoveryFilter, LabelMatcher, MatchOp};

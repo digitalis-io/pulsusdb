@@ -755,10 +755,21 @@ impl MetricsEngine {
         // against this snapshot.
         let section = self.resolver.with_snapshot(tenant, |snap| {
             if !reads.is_empty() {
-                // An age-out committed since resolution renumbered the
-                // series: the listing below would not be the one that
-                // resolved the selectors. Other passes only append.
-                if snap.mark().0 != mark.0 {
+                // With only this server's memory read, the listing below
+                // stays the one that resolved the selectors until an age-out
+                // renumbers the series: other passes only append, and the
+                // walk counts what they appended as unlisted. When other
+                // servers answered, any pass committed since resolution
+                // declines: a server that replied before the pass may have
+                // committed what the pass listed, and its reply cannot show
+                // it.
+                let now_at = snap.mark();
+                let stale = if route.peers().is_some() {
+                    now_at.passes != mark.passes
+                } else {
+                    now_at.age_outs != mark.age_outs
+                };
+                if stale {
                     return Err(Outcome::Resolution);
                 }
                 let walks: Vec<_> = of_read
