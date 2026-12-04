@@ -1372,16 +1372,16 @@ impl LabelSnapshot<'_> {
             .all(|fp| self.excluded_one(metric, matchers, *fp))
     }
 
-    /// Where this snapshot is: the index's pass count and its series count.
-    /// A later snapshot with the same pass count holds the same series
-    /// under the same ids, plus the ones inserted since, numbered from the
-    /// series count on.
+    /// Where this snapshot is: the index's age-out count and its series
+    /// count. A later snapshot with the same age-out count holds the same
+    /// series under the same ids, plus the ones inserted since, numbered
+    /// from the series count on, however many passes committed between.
     pub fn mark(&self) -> (u64, usize) {
-        (self.index.generation, self.index.len())
+        (self.index.renumbered, self.index.len())
     }
 
     /// Issue #917: calls `f` with every series of `metric_name` the
-    /// snapshot at `mark` listed. Valid only while this snapshot's pass
+    /// snapshot at `mark` listed. Valid only while this snapshot's age-out
     /// count is `mark`'s: the caller checks [`LabelSnapshot::mark`] first.
     /// A series that snapshot listed and did not resolve for a selector is
     /// one the selector does not select, since a series' labels never

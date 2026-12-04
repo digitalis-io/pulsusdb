@@ -755,9 +755,9 @@ impl MetricsEngine {
         // against this snapshot.
         let section = self.resolver.with_snapshot(tenant, |snap| {
             if !reads.is_empty() {
-                // A pass committed since resolution may have renumbered the
+                // An age-out committed since resolution renumbered the
                 // series: the listing below would not be the one that
-                // resolved the selectors.
+                // resolved the selectors. Other passes only append.
                 if snap.mark().0 != mark.0 {
                     return Err(Outcome::Resolution);
                 }

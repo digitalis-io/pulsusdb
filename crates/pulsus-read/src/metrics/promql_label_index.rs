@@ -263,6 +263,10 @@ pub(crate) fn intersect(a: &[SeriesId], b: &[SeriesId]) -> Vec<SeriesId> {
 pub struct LabelIndex {
     /// `0` = cold (no committed pass yet).
     pub(crate) generation: u64,
+    /// Issue #917: the age-outs committed so far. Between two, a series
+    /// keeps its id and new ones are appended, so a listing taken at one
+    /// series count stays the ids below it.
+    pub(crate) renumbered: u64,
     /// The start of the last committed pass: the recency anchor.
     pub(crate) sweep_time_ms: i64,
     /// `floor_to_activity_bucket(now - window)` of the last committed pass
@@ -295,6 +299,7 @@ impl Default for LabelIndex {
     fn default() -> Self {
         LabelIndex {
             generation: 0,
+            renumbered: 0,
             sweep_time_ms: 0,
             covered_from_ms: 0,
             watermark_ms: 0,
@@ -740,6 +745,7 @@ impl LabelIndex {
         if lower_bound_ms > self.covered_from_ms {
             self.covered_from_ms = lower_bound_ms;
             self.age_out(lower_bound_ms);
+            self.renumbered = self.renumbered.saturating_add(1);
         }
         self.sweep_time_ms = now_ms;
         self.watermark_ms = now_ms;
