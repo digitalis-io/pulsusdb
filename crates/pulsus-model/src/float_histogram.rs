@@ -125,6 +125,12 @@ pub struct FloatHistogram {
 }
 
 impl FloatHistogram {
+    /// Issue #917: the bytes this histogram holds, the struct and its
+    /// vectors by capacity.
+    pub fn bytes(&self) -> usize {
+        0
+    }
+
     /// Mirrors upstream `UsesCustomBuckets` (`float_histogram.go:64`).
     pub fn uses_custom_buckets(&self) -> bool {
         is_custom_buckets_schema(self.schema)

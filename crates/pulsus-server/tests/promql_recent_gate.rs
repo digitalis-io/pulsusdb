@@ -1142,3 +1142,880 @@ async fn the_recent_store_gate() {
     );
     assert!(pass, "a gate condition failed:\n{verdict}");
 }
+
+// -- stage 2: the read cache tail gate --------------------------------------
+//
+// Three servers that answer from each other's memory (A, B, C) and one
+// without (Z), over one fresh database. Series `i` is pushed to server
+// `i % 3`, one sample every 20 s. At minute 13, after a 60 s window with
+// load only, G1-G8 fill both read caches as one-hour range requests; then
+// three runs of 150 s refresh each G on A and on Z every 15 s, and a second
+// load-only window follows. Every figure is written as TSV under
+// `PULSUS_RECENT_GATE_OUT`, the pass conditions in `tail-verdict.tsv`.
+//
+// ```text
+// PULSUS_TEST_CLICKHOUSE=1 PULSUS_RECENT_GATE_LABELS=<labels.tsv> \
+//   PULSUS_RECENT_GATE_OUT=<dir> \
+//   cargo test --release -p pulsus-server --test promql_recent_gate \
+//   the_recent_tail_gate -- --ignored --nocapture
+// ```
+
+/// The shared secret of the tail gate's three servers.
+const TAIL_SECRET: &str = "tail-gate-secret-0123456789";
+/// Load until minute 13, then the first load-only window.
+const TAIL_LOAD_ONLY_S: u64 = 13 * 60;
+const TAIL_QUIET_S: u64 = 60;
+const TAIL_RUNS: usize = 3;
+const TAIL_RUN_S: u64 = 150;
+const TAIL_ROUND_S: u64 = 15;
+const TAIL_ROUNDS: usize = 10;
+const TAIL_RSS_AT_S: u64 = 24 * 60;
+/// `n_G`: Z's statements per refresh of each G. One for every G: each
+/// names one metric.
+const TAIL_N_G: [u64; 8] = [1; 8];
+
+/// The rank of a `_bucket` series' `le` among its metric's distinct `le`
+/// values, ascending, `+Inf` last; `None` for any other series.
+fn bucket_ranks(series: &[Series]) -> Vec<Option<usize>> {
+    let le_of = |s: &Series| {
+        s.labels
+            .iter()
+            .find(|(k, _)| k == "le")
+            .map(|(_, v)| v.clone())
+    };
+    let bound = |le: &str| -> f64 {
+        if le == "+Inf" {
+            f64::INFINITY
+        } else {
+            le.parse().unwrap_or(f64::INFINITY)
+        }
+    };
+    let mut per_metric: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for s in series {
+        if s.name.ends_with("_bucket")
+            && let Some(le) = le_of(s)
+        {
+            per_metric.entry(&s.name).or_default().push(le);
+        }
+    }
+    for les in per_metric.values_mut() {
+        les.sort_by(|a, b| bound(a).total_cmp(&bound(b)).then_with(|| a.cmp(b)));
+        les.dedup();
+    }
+    series
+        .iter()
+        .map(|s| {
+            if !s.name.ends_with("_bucket") {
+                return None;
+            }
+            let le = le_of(s)?;
+            per_metric[s.name.as_str()].iter().position(|x| *x == le)
+        })
+        .collect()
+}
+
+/// Sample `k` of series `i`: the stage 1 value, except that a bucket takes
+/// `k · (1 + rank)`, so buckets are cumulative.
+fn tail_value(s: &Series, rank: Option<usize>, i: usize, k: usize) -> f64 {
+    match rank {
+        Some(r) => (k * (1 + r)) as f64,
+        None => value(&s.name, i, k),
+    }
+}
+
+/// One load round's push to one server.
+struct TailPush {
+    round: usize,
+    server: usize,
+    at_ms: i64,
+    ms: f64,
+    status: u16,
+}
+
+/// What the load thread shares: the stamp of the newest round every push of
+/// which returned on all three servers, and every push.
+#[derive(Default)]
+struct TailLoad {
+    complete_stamp: std::sync::atomic::AtomicI64,
+    pushes: Mutex<Vec<TailPush>>,
+}
+
+/// Pushes every round, every 20 s from `start`, until `stop`: series `i`
+/// to server `i % 3`, in requests of 5,000 series, one thread per server.
+fn tail_load(
+    ports: [u16; 3],
+    series: &[Series],
+    ranks: &[Option<usize>],
+    start: Instant,
+    stop: &AtomicBool,
+    load: &TailLoad,
+) {
+    use pulsus_write::protocols::remote_write::{Label, Sample, TimeSeries};
+    // Per server: its series' indices, chunked, and the bodies' series.
+    let mut parts: Vec<Vec<(Vec<usize>, Vec<TimeSeries>)>> = Vec::new();
+    for s in 0..3 {
+        let idx: Vec<usize> = (0..series.len()).filter(|i| i % 3 == s).collect();
+        parts.push(
+            idx.chunks(PER_PUSH)
+                .map(|chunk| {
+                    let ts = chunk
+                        .iter()
+                        .map(|&i| {
+                            let mut labels = series[i].labels.clone();
+                            labels.push(("__name__".to_string(), series[i].name.clone()));
+                            labels.sort();
+                            TimeSeries {
+                                labels: labels
+                                    .into_iter()
+                                    .map(|(name, value)| Label { name, value })
+                                    .collect(),
+                                samples: vec![Sample {
+                                    value: 0.0,
+                                    timestamp: 0,
+                                }],
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    (chunk.to_vec(), ts)
+                })
+                .collect(),
+        );
+    }
+    let mut round = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let due = start + TICK * round as u32;
+        while let Some(left) = due.checked_duration_since(Instant::now()) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
+        let stamp = now_ms();
+        let ok = std::thread::scope(|scope| {
+            let handles: Vec<_> = parts
+                .iter_mut()
+                .enumerate()
+                .map(|(server, chunks)| {
+                    let port = ports[server];
+                    scope.spawn(move || {
+                        let mut recs = Vec::new();
+                        for (idx, ts) in chunks.iter_mut() {
+                            for (j, t) in ts.iter_mut().enumerate() {
+                                let i = idx[j];
+                                t.samples[0].value = tail_value(&series[i], ranks[i], i, round);
+                                t.samples[0].timestamp = stamp;
+                            }
+                            let body = {
+                                use prost::Message;
+                                let req = pulsus_write::protocols::remote_write::WriteRequest {
+                                    timeseries: std::mem::take(ts),
+                                    ..Default::default()
+                                };
+                                let bytes = snap::raw::Encoder::new()
+                                    .compress_vec(&req.encode_to_vec())
+                                    .expect("snappy");
+                                *ts = req.timeseries;
+                                bytes
+                            };
+                            let at_ms = now_ms();
+                            let t0 = Instant::now();
+                            let status = try_http(
+                                port,
+                                "POST",
+                                "/api/v1/write",
+                                &[("Content-Type", "application/x-protobuf")],
+                                &body,
+                            )
+                            .map_or(0, |r| r.status);
+                            recs.push(TailPush {
+                                round,
+                                server,
+                                at_ms,
+                                ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                status,
+                            });
+                        }
+                        recs
+                    })
+                })
+                .collect();
+            let mut ok = true;
+            for h in handles {
+                let recs = h.join().expect("a push thread");
+                ok &= recs.iter().all(|r| r.status / 100 == 2);
+                load.pushes.lock().expect("pushes").extend(recs);
+            }
+            ok
+        });
+        if ok {
+            load.complete_stamp.store(stamp, Ordering::Relaxed);
+        }
+        round += 1;
+    }
+}
+
+/// One fill or refresh.
+struct TailRec {
+    run: usize,
+    round: usize,
+    g: usize,
+    side: char,
+    t_ms: i64,
+    status: u16,
+    read_cache: String,
+    through: bool,
+    recent: String,
+    annotated: bool,
+    digest: u64,
+    id: String,
+    ms: f64,
+    load1: f64,
+    /// A only: around the request, the byte observations, the ≤ 32 MiB
+    /// bucket and the range `served` count moved by these.
+    bytes_observations: f64,
+    bytes_within_32mib: f64,
+    served_moved: f64,
+}
+
+fn header_of(r: &Resp, name: &str) -> Option<String> {
+    r.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.clone())
+}
+
+fn digest(body: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    h.finish()
+}
+
+/// G `g` as a one-hour range ending at `t`, on `port`; returns the
+/// response and its wall milliseconds.
+fn tail_query(port: u16, g: usize, t: i64) -> (Resp, f64) {
+    let started = Instant::now();
+    let r = http(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step=15",
+            encode(G[g]),
+            secs(t - 3_600_000),
+            secs(t)
+        ),
+        &[],
+        b"",
+    );
+    (r, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+const TAIL_SERVED: &str = "pulsus_recent_range_requests_total{outcome=\"served\"}";
+
+/// One request of G `g` at `t` on `server` (A when `a`), recorded.
+#[allow(clippy::too_many_arguments)]
+fn tail_ask(
+    server: &Server,
+    a: bool,
+    run: usize,
+    round: usize,
+    g: usize,
+    t: i64,
+    out: &Path,
+    recs: &mut Vec<TailRec>,
+) -> String {
+    let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{MIB32}\"}}");
+    let before = a.then(|| server.metrics());
+    let (r, ms) = tail_query(server.port, g, t);
+    let after = a.then(|| server.metrics());
+    let delta = |name: &str| match (&before, &after) {
+        (Some(b), Some(x)) => metric_in(x, name) - metric_in(b, name),
+        _ => 0.0,
+    };
+    let annotated = serde_json::from_str::<serde_json::Value>(&r.body)
+        .is_ok_and(|v| v.get("warnings").is_some() || v.get("infos").is_some());
+    if r.status != 200 {
+        let dir = out.join("tail-errors");
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join(format!(
+                "run{run}-round{round}-g{}-{}.txt",
+                g + 1,
+                if a { 'a' } else { 'z' }
+            )),
+            &r.body,
+        )
+        .expect("write");
+    }
+    recs.push(TailRec {
+        run,
+        round,
+        g,
+        side: if a { 'A' } else { 'Z' },
+        t_ms: t,
+        status: r.status,
+        read_cache: header_of(&r, "x-pulsus-read-cache").unwrap_or_default(),
+        through: header_of(&r, "x-pulsus-read-cache-through").is_some(),
+        recent: header_of(&r, "x-pulsus-recent").unwrap_or_default(),
+        annotated,
+        digest: digest(&r.body),
+        id: query_id(&r),
+        ms,
+        load1: load_average(),
+        bytes_observations: delta("pulsus_recent_request_bytes_count"),
+        bytes_within_32mib: delta(&within),
+        served_moved: delta(TAIL_SERVED),
+    });
+    r.body
+}
+
+/// Per statement comment: statements, rows read, bytes read, CPU
+/// microseconds and wall milliseconds, once the query log stops changing.
+async fn tail_query_log(db: &str, ids: &[String]) -> BTreeMap<String, [u64; 5]> {
+    let c = ChClient::new(live_db::conn_config(db))
+        .await
+        .expect("connect");
+    let mut out = BTreeMap::new();
+    for chunk in ids.chunks(200) {
+        let list = chunk
+            .iter()
+            .map(|c| format!("'{c}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT concat(log_comment, '\t', toString(count()), '\t', toString(sum(read_rows)), \
+             '\t', toString(sum(read_bytes)), '\t', \
+             toString(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds'])), \
+             '\t', toString(sum(query_duration_ms))) AS s \
+             FROM system.query_log WHERE type IN ('QueryFinish', 'ExceptionBeforeStart', \
+             'ExceptionWhileProcessing') AND is_initial_query \
+             AND log_comment IN ({list}) GROUP BY log_comment"
+        );
+        let mut previous: Option<Vec<String>> = None;
+        let rows = loop {
+            c.execute(
+                "SYSTEM FLUSH LOGS",
+                &QuerySettings::new(),
+                Idempotency::Idempotent,
+            )
+            .await
+            .expect("flush logs");
+            let mut rows = c
+                .query_strings(&sql, &QuerySettings::new())
+                .await
+                .expect("the query log");
+            rows.sort();
+            if previous.as_ref() == Some(&rows) {
+                break rows;
+            }
+            previous = Some(rows);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        for r in rows {
+            let f: Vec<&str> = r.split('\t').collect();
+            let n = |i: usize| f[i].parse::<u64>().expect("a figure");
+            out.insert(f[0].to_string(), [n(1), n(2), n(3), n(4), n(5)]);
+        }
+    }
+    out
+}
+
+/// The CPU seconds of each of `servers` now.
+fn cpu_of(servers: &[&Server]) -> Vec<f64> {
+    servers.iter().map(|s| s.cpu_seconds()).collect()
+}
+
+/// Sleeps until `at`.
+fn sleep_until(at: Instant) {
+    if let Some(left) = at.checked_duration_since(Instant::now()) {
+        std::thread::sleep(left);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the read cache tail gate before merge, run by hand: about 30 minutes"]
+async fn the_recent_tail_gate() {
+    assert!(
+        pulsus_testkit::live_clickhouse_enabled(),
+        "the gate needs PULSUS_TEST_CLICKHOUSE=1 and a throwaway ClickHouse"
+    );
+    let labels = PathBuf::from(
+        std::env::var("PULSUS_RECENT_GATE_LABELS").expect("PULSUS_RECENT_GATE_LABELS"),
+    );
+    let out =
+        PathBuf::from(std::env::var("PULSUS_RECENT_GATE_OUT").expect("PULSUS_RECENT_GATE_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let series = load_labels(&labels);
+    let ranks = bucket_ranks(&series);
+    eprintln!("[tail gate] {} series", series.len());
+
+    let api: [u16; 3] = [31_969, 31_970, 31_971];
+    let peer: [u16; 3] = [31_972, 31_973, 31_974];
+    let z_port: u16 = 31_975;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_tail")).await;
+    let list = ["a", "b", "c"]
+        .iter()
+        .zip(peer)
+        .map(|(n, p)| format!("{n}=127.0.0.1:{p}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let abc: Vec<Server> = ["a", "b", "c"]
+        .iter()
+        .zip(api)
+        .map(|(name, port)| {
+            Server::spawn(
+                port,
+                &db,
+                &[
+                    ("PULSUS_PEERS", list.as_str()),
+                    ("PULSUS_PEER_SELF", name),
+                    ("PULSUS_PEER_SECRET", TAIL_SECRET),
+                ],
+            )
+        })
+        .collect();
+    let z = Server::spawn(z_port, &db, &[]);
+    let (a, b, c) = (&abc[0], &abc[1], &abc[2]);
+    let all = [a, b, c, &z];
+
+    // The load average, every 10 s, for the whole run.
+    let sampling = Arc::new(AtomicBool::new(true));
+    let samples = Arc::new(Mutex::new(Vec::new()));
+    let sampler = {
+        let (sampling, samples) = (Arc::clone(&sampling), Arc::clone(&samples));
+        std::thread::spawn(move || {
+            while sampling.load(Ordering::Relaxed) {
+                samples
+                    .lock()
+                    .expect("samples")
+                    .push((now_ms(), load_average()));
+                for _ in 0..100 {
+                    if !sampling.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+    };
+
+    let start = Instant::now();
+    let stop = AtomicBool::new(false);
+    let load = TailLoad::default();
+    let mut recs: Vec<TailRec> = Vec::new();
+    // Per window, the CPU seconds of A, B, C and Z at its ends, and its
+    // seconds.
+    let mut quiet: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+    let mut runs: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+    let mut fill_ok = true;
+    let mut rss: Vec<u64> = Vec::new();
+    let peer_metrics = |s: &Server| {
+        let m = s.metrics();
+        [
+            metric_in(&m, "pulsus_peer_serve_cpu_seconds_sum"),
+            metric_in(&m, "pulsus_peer_serve_cpu_seconds_count"),
+            metric_in(&m, "pulsus_peer_bytes_total{direction=\"sent\"}"),
+            metric_in(&m, "pulsus_peer_bytes_total{direction=\"received\"}"),
+        ]
+    };
+    let mut peer_before = Vec::new();
+    let mut peer_after = Vec::new();
+    std::thread::scope(|scope| {
+        let loader = scope.spawn(|| tail_load(api, &series, &ranks, start, &stop, &load));
+        sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S));
+        let q0 = cpu_of(&all);
+        sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S + TAIL_QUIET_S));
+        quiet.push((q0, cpu_of(&all), TAIL_QUIET_S as f64));
+        eprintln!("[tail gate] fill");
+        // The fill: G1-G8, A then Z, at the newest complete round.
+        let t = load
+            .complete_stamp
+            .load(Ordering::Relaxed)
+            .div_euclid(15_000)
+            * 15_000;
+        for g in 0..G.len() {
+            let ab = tail_ask(a, true, 0, 0, g, t, &out, &mut recs);
+            let zb = tail_ask(&z, false, 0, 0, g, t, &out, &mut recs);
+            fill_ok &= ab == zb;
+        }
+        peer_before = abc.iter().map(peer_metrics).collect();
+        let runs_from = Instant::now();
+        for run in 1..=TAIL_RUNS {
+            let run_start = runs_from + Duration::from_secs(TAIL_RUN_S * (run as u64 - 1));
+            sleep_until(run_start);
+            eprintln!("[tail gate] run {run}");
+            let r0 = cpu_of(&all);
+            for round in 0..TAIL_ROUNDS {
+                sleep_until(run_start + Duration::from_secs(TAIL_ROUND_S * round as u64));
+                let t = load
+                    .complete_stamp
+                    .load(Ordering::Relaxed)
+                    .div_euclid(15_000)
+                    * 15_000;
+                for g in 0..G.len() {
+                    let ab = tail_ask(a, true, run, round, g, t, &out, &mut recs);
+                    let zb = tail_ask(&z, false, run, round, g, t, &out, &mut recs);
+                    if ab != zb {
+                        let dir = out.join("tail-differ");
+                        std::fs::create_dir_all(&dir).expect("dir");
+                        std::fs::write(
+                            dir.join(format!("run{run}-round{round}-g{}-a.json", g + 1)),
+                            &ab,
+                        )
+                        .expect("write");
+                        std::fs::write(
+                            dir.join(format!("run{run}-round{round}-g{}-z.json", g + 1)),
+                            &zb,
+                        )
+                        .expect("write");
+                    }
+                }
+            }
+            let end = run_start + Duration::from_secs(TAIL_RUN_S);
+            let late = Instant::now().saturating_duration_since(end).as_secs_f64();
+            sleep_until(end);
+            runs.push((r0, cpu_of(&all), TAIL_RUN_S as f64 + late));
+        }
+        peer_after = abc.iter().map(peer_metrics).collect();
+        let q0 = cpu_of(&all);
+        std::thread::sleep(Duration::from_secs(TAIL_QUIET_S));
+        quiet.push((q0, cpu_of(&all), TAIL_QUIET_S as f64));
+        sleep_until(start + Duration::from_secs(TAIL_RSS_AT_S));
+        rss = abc.iter().map(|s| s.rss_bytes()).collect();
+        stop.store(true, Ordering::Relaxed);
+        loader.join().expect("the load thread");
+    });
+    sampling.store(false, Ordering::Relaxed);
+    sampler.join().expect("the load sampler");
+    let samples = std::mem::take(&mut *samples.lock().expect("samples"));
+
+    // The statements of every request.
+    let ids: Vec<String> = recs.iter().map(|r| r.id.clone()).collect();
+    let log = tail_query_log(db.name(), &ids).await;
+    let stmt = |id: &str| log.get(id).copied().unwrap_or_default();
+
+    // Raw figures.
+    let mut s = String::from("at_ms\tload1\n");
+    for (at, l) in &samples {
+        writeln!(s, "{at}\t{l:.2}").expect("fmt");
+    }
+    std::fs::write(out.join("tail-loadavg.tsv"), s).expect("write");
+    let mut s = String::from("round\tserver\tat_ms\tpush_ms\tstatus\n");
+    for p in load.pushes.lock().expect("pushes").iter() {
+        writeln!(
+            s,
+            "{}\t{}\t{}\t{:.3}\t{}",
+            p.round, p.server, p.at_ms, p.ms, p.status
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("tail-pushes.tsv"), s).expect("write");
+    let mut s = String::from(
+        "run\tround\tg\tside\tt_ms\tstatus\tread_cache\tthrough\trecent\tannotated\tdigest\tquery_id\twall_ms\tload1\tbytes_observations\tbytes_within_32mib\tserved_moved\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
+    );
+    for r in &recs {
+        let st = stmt(&r.id);
+        writeln!(
+            s,
+            "{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{:.3}\t{:.2}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.run,
+            r.round,
+            r.g + 1,
+            r.side,
+            r.t_ms,
+            r.status,
+            r.read_cache,
+            r.through,
+            r.recent,
+            r.annotated,
+            r.digest,
+            r.id,
+            r.ms,
+            r.load1,
+            r.bytes_observations,
+            r.bytes_within_32mib,
+            r.served_moved,
+            st[0],
+            st[1],
+            st[2],
+            st[3],
+            st[4]
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("tail-requests.tsv"), s).expect("write");
+
+    // The CPU per refresh.
+    let names = ["A", "B", "C", "Z"];
+    let q: Vec<f64> = (0..4)
+        .map(|x| {
+            quiet.iter().map(|(b, e, _)| e[x] - b[x]).sum::<f64>()
+                / quiet.iter().map(|(_, _, s)| s).sum::<f64>()
+        })
+        .collect();
+    let per_run = (TAIL_ROUNDS * G.len()) as f64;
+    let mut cpu = String::from(
+        "window\tseconds\tA_cpu_s\tB_cpu_s\tC_cpu_s\tZ_cpu_s\tm_r_s\tz_r_s\tz_ch_cpu_s\tload1_mean\n",
+    );
+    let load_between = |from: i64, to: i64| {
+        let v: Vec<f64> = samples
+            .iter()
+            .filter(|(at, _)| *at >= from && *at <= to)
+            .map(|(_, l)| *l)
+            .collect();
+        if v.is_empty() {
+            f64::NAN
+        } else {
+            v.iter().sum::<f64>() / v.len() as f64
+        }
+    };
+    let (mut ms, mut zs) = (Vec::new(), Vec::new());
+    for (i, (b, e, secs_)) in quiet.iter().enumerate() {
+        writeln!(
+            cpu,
+            "quiet{}\t{secs_:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t-\t-\t-\t-",
+            i + 1,
+            e[0] - b[0],
+            e[1] - b[1],
+            e[2] - b[2],
+            e[3] - b[3]
+        )
+        .expect("fmt");
+    }
+    for (i, (b, e, secs_)) in runs.iter().enumerate() {
+        let run = i + 1;
+        let m_r: f64 = (0..3)
+            .map(|x| (e[x] - b[x]) - q[x] * TAIL_RUN_S as f64)
+            .sum::<f64>()
+            / per_run;
+        let z_ch: f64 = recs
+            .iter()
+            .filter(|r| r.run == run && r.side == 'Z')
+            .map(|r| stmt(&r.id)[3] as f64 / 1e6)
+            .sum();
+        let z_r = ((e[3] - b[3]) - q[3] * TAIL_RUN_S as f64) / per_run + z_ch / per_run;
+        let ats: Vec<i64> = recs
+            .iter()
+            .filter(|r| r.run == run)
+            .map(|r| r.t_ms)
+            .collect();
+        let lm = load_between(
+            ats.iter().copied().min().unwrap_or(0),
+            ats.iter().copied().max().unwrap_or(0) + 30_000,
+        );
+        writeln!(
+            cpu,
+            "run{run}\t{secs_:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.3}\t{lm:.2}",
+            e[0] - b[0],
+            e[1] - b[1],
+            e[2] - b[2],
+            e[3] - b[3]
+        )
+        .expect("fmt");
+        ms.push(m_r);
+        zs.push(z_r);
+    }
+    writeln!(
+        cpu,
+        "quiet_rate\t-\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t-\t-\t-\t-",
+        q[0], q[1], q[2], q[3]
+    )
+    .expect("fmt");
+    std::fs::write(out.join("tail-cpu.tsv"), cpu).expect("write");
+
+    // Per G.
+    let refreshes = |side: char, g: usize, run: usize| -> Vec<&TailRec> {
+        recs.iter()
+            .filter(|r| r.run == run && r.side == side && r.g == g)
+            .collect()
+    };
+    let mut per_g = String::from(
+        "g\tz_median_rows\tz_median_bytes\tz_median_cpu_ms\tz_median_wall_ms\td_run1_ms\td_run2_ms\td_run3_ms\tmedian_d_ms\n",
+    );
+    let mut t4 = Vec::new();
+    for g in 0..G.len() {
+        let zr: Vec<&TailRec> = (1..=TAIL_RUNS)
+            .flat_map(|run| refreshes('Z', g, run))
+            .collect();
+        let d: Vec<f64> = (1..=TAIL_RUNS)
+            .map(|run| {
+                median(refreshes('A', g, run).iter().map(|r| r.ms).collect())
+                    - median(refreshes('Z', g, run).iter().map(|r| r.ms).collect())
+            })
+            .collect();
+        let md = median(d.clone());
+        writeln!(
+            per_g,
+            "G{}\t{}\t{}\t{:.3}\t{}\t{:.3}\t{:.3}\t{:.3}\t{md:.3}",
+            g + 1,
+            median(zr.iter().map(|r| stmt(&r.id)[1] as f64).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[2] as f64).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[3] as f64 / 1000.0).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[4] as f64).collect()),
+            d[0],
+            d[1],
+            d[2]
+        )
+        .expect("fmt");
+        t4.push((g, md));
+    }
+    std::fs::write(out.join("tail-per-query.tsv"), per_g).expect("write");
+    let mut peers = String::from(
+        "server\tserve_cpu_s\tserve_calls\tbytes_sent\tbytes_received\trss_at_minute_24\n",
+    );
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let (b, e) = (&peer_before[i], &peer_after[i]);
+        writeln!(
+            peers,
+            "{n}\t{:.3}\t{}\t{}\t{}\t{}",
+            e[0] - b[0],
+            e[1] - b[1],
+            e[2] - b[2],
+            e[3] - b[3],
+            rss[i]
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("tail-peers.tsv"), peers).expect("write");
+
+    // The verdict.
+    let mut verdict = String::from("condition\tfigure\tpass\n");
+    let mut pass = true;
+    let mut judge = |what: &str, figure: String, ok: bool| {
+        writeln!(verdict, "{what}\t{figure}\t{ok}").expect("fmt");
+        pass &= ok;
+    };
+    let fills: Vec<&TailRec> = recs.iter().filter(|r| r.run == 0).collect();
+    let bad: Vec<String> = fills
+        .iter()
+        .filter(|r| {
+            !(r.status == 200
+                && stmt(&r.id)[0] == 1
+                && r.read_cache == "miss"
+                && r.through
+                && !r.annotated)
+        })
+        .map(|r| format!("{} G{}", r.side, r.g + 1))
+        .collect();
+    judge(
+        "T0: every fill 200, 1 statement, miss, a through header, no annotation; bodies equal",
+        format!(
+            "{} fills; bad: {bad:?}; bodies equal: {fill_ok}",
+            fills.len()
+        ),
+        bad.is_empty() && fill_ok && fills.len() == 2 * G.len(),
+    );
+    let refreshed: Vec<&TailRec> = recs.iter().filter(|r| r.run > 0).collect();
+    let bad_a: Vec<String> = refreshed
+        .iter()
+        .filter(|r| r.side == 'A')
+        .filter(|r| {
+            !(r.status == 200
+                && r.read_cache == "hit"
+                && r.recent == "served"
+                && stmt(&r.id)[0] == 0)
+        })
+        .map(|r| {
+            format!(
+                "run{} round{} G{}: {} {} {} {}",
+                r.run,
+                r.round,
+                r.g + 1,
+                r.status,
+                r.read_cache,
+                r.recent,
+                stmt(&r.id)[0]
+            )
+        })
+        .collect();
+    let bad_z: Vec<String> = refreshed
+        .iter()
+        .filter(|r| r.side == 'Z')
+        .filter(|r| !(r.status == 200 && r.read_cache == "hit" && stmt(&r.id)[0] == TAIL_N_G[r.g]))
+        .map(|r| {
+            format!(
+                "run{} round{} G{}: {} {} {}",
+                r.run,
+                r.round,
+                r.g + 1,
+                r.status,
+                r.read_cache,
+                stmt(&r.id)[0]
+            )
+        })
+        .collect();
+    let n_a = refreshed.iter().filter(|r| r.side == 'A').count();
+    judge(
+        "T1: every A refresh 200, hit, served, 0 statements; every Z refresh 200, hit, n_G statements",
+        format!("{n_a} A refreshes; bad A: {bad_a:?}; bad Z: {bad_z:?}"),
+        bad_a.is_empty() && bad_z.is_empty() && n_a == TAIL_RUNS * TAIL_ROUNDS * G.len(),
+    );
+    let mut differ = Vec::new();
+    for pair in refreshed.chunks(2) {
+        if pair.len() != 2 || pair[0].digest != pair[1].digest {
+            differ.push(format!(
+                "run{} round{} G{}",
+                pair[0].run,
+                pair[0].round,
+                pair[0].g + 1
+            ));
+        }
+    }
+    judge(
+        "T2: every pair, A's body = Z's body",
+        format!("{} pairs; differ: {differ:?}", refreshed.len() / 2),
+        differ.is_empty(),
+    );
+    let (mm, mz) = (median(ms.clone()), median(zs.clone()));
+    judge(
+        "T3: CPU per refresh, median m_r < median z_r",
+        format!("m {ms:.6?} (median {mm:.6} s) vs z {zs:.6?} (median {mz:.6} s)"),
+        mm < mz,
+    );
+    for (g, md) in &t4 {
+        judge(
+            &format!(
+                "T4: G{} median over runs of (A median wall - Z median wall) <= 0",
+                g + 1
+            ),
+            format!("{md:.3} ms"),
+            *md <= 0.0,
+        );
+    }
+    let bad_t5: Vec<String> = refreshed
+        .iter()
+        .filter(|r| r.side == 'A' && !(r.bytes_observations == 1.0 && r.bytes_within_32mib == 1.0))
+        .map(|r| format!("run{} round{} G{}", r.run, r.round, r.g + 1))
+        .collect();
+    let served: f64 = refreshed
+        .iter()
+        .filter(|r| r.side == 'A')
+        .map(|r| r.served_moved)
+        .sum();
+    judge(
+        "T5: each A refresh one byte observation at most 32 MiB; range served +240",
+        format!("bad: {bad_t5:?}; served +{served}"),
+        bad_t5.is_empty() && served == (TAIL_RUNS * TAIL_ROUNDS * G.len()) as f64,
+    );
+    let max_load = samples.iter().map(|(_, l)| *l).fold(0.0, f64::max);
+    writeln!(
+        verdict,
+        "REPORTED: load average\tmax {max_load:.2} over {} samples\t-",
+        samples.len()
+    )
+    .expect("fmt");
+    for (i, n) in names.iter().enumerate() {
+        writeln!(
+            verdict,
+            "REPORTED: {n} load-only CPU\t{:.4} s per s\t-",
+            q[i]
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("tail-verdict.tsv"), &verdict).expect("write");
+    eprintln!("{verdict}");
+    drop(abc);
+    drop(z);
+    assert!(pass, "a gate condition failed:\n{verdict}");
+}

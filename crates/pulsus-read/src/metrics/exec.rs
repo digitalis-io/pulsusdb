@@ -570,6 +570,8 @@ pub struct MetricsEngine {
     /// Issue #917: how the memory route ended for this engine's instant
     /// request, set when the route counts it.
     pub(super) recent_outcome: std::sync::Arc<std::sync::OnceLock<super::promql_recent::Outcome>>,
+    /// Issue #917: the evaluations this engine ran.
+    evaluations: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
@@ -668,6 +670,7 @@ impl MetricsEngine {
             recent_check_hook: None,
             recent_peer_hook: None,
             recent_outcome: std::sync::Arc::new(std::sync::OnceLock::new()),
+            evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
         }
@@ -718,6 +721,11 @@ impl MetricsEngine {
     /// request; `None` when it did not count one.
     pub fn recent_outcome(&self) -> Option<super::promql_recent::Outcome> {
         self.recent_outcome.get().copied()
+    }
+
+    /// Issue #917: this engine ran an evaluation.
+    pub fn evaluated(&self) -> bool {
+        false
     }
 
     /// TEST SEAM (issue #917): `hook` runs on the blocking pool around the

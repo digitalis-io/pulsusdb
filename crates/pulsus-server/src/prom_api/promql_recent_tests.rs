@@ -30,6 +30,10 @@ use std::time::{Duration, Instant};
 
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
+use pulsus_read::metrics::read_cache::{
+    self, CacheKey, Header, RangeRequest, ReadCache, ReadCacheConfig,
+};
+use pulsus_read::metrics::rollup::{Level, LevelSlot, Levels};
 use pulsus_read::{
     EvalPhase, LabelCache, MetricQueryParams, MetricsEngine, Outcome, PeerEvent, RecentEvalHook,
     RecentRoute, gather_bytes,
@@ -81,6 +85,9 @@ struct Push {
     /// Per histogram stamp, its count; empty: 4 at each, the shared test
     /// sets' one shape.
     hist_counts: Vec<u64>,
+    /// The histograms are written by [`histogram_exact`], not
+    /// [`histogram`].
+    hist_exact: bool,
 }
 
 /// The shared test sets' histogram shape — buckets `[1, 2, 1]`, count 4,
@@ -98,6 +105,21 @@ fn histogram(t: i64, count: u64) -> Histogram {
             length: 3,
         }],
         positive_deltas: vec![n as i64, n as i64, -(n as i64)],
+        timestamp: t,
+        ..Default::default()
+    }
+}
+
+/// A native histogram holding exactly `count`: schema 0, every
+/// observation in the zero bucket, no other bucket, `sum` = `count`, the
+/// reset hint unknown.
+fn histogram_exact(t: i64, count: u64) -> Histogram {
+    Histogram {
+        count: Some(HistogramCount::Int(count)),
+        sum: count as f64,
+        schema: 0,
+        zero_threshold: 0.0,
+        zero_count: Some(HistogramCount::Int(count)),
         timestamp: t,
         ..Default::default()
     }
@@ -125,7 +147,14 @@ impl Push {
                 .hists
                 .iter()
                 .enumerate()
-                .map(|(j, t)| histogram(*t, self.hist_counts.get(j).copied().unwrap_or(4)))
+                .map(|(j, t)| {
+                    let count = self.hist_counts.get(j).copied().unwrap_or(4);
+                    if self.hist_exact {
+                        histogram_exact(*t, count)
+                    } else {
+                        histogram(*t, count)
+                    }
+                })
                 .collect(),
             ..Default::default()
         }
@@ -184,6 +213,7 @@ fn from_answers(fx: Vec<answers_corpus::FixtureSeries>) -> Vec<Push> {
             floats: s.samples,
             hists: s.hist_samples,
             hist_counts: Vec::new(),
+            hist_exact: false,
         })
         .collect()
 }
@@ -196,6 +226,7 @@ fn from_grouped(fx: Vec<grouped_corpus::Series>) -> Vec<Push> {
             floats: s.samples,
             hists: s.hist_samples,
             hist_counts: Vec::new(),
+            hist_exact: false,
         })
         .collect()
 }
@@ -208,6 +239,7 @@ fn from_seed(fx: Vec<pushed_rate_corpus::SeedSeries>) -> Vec<Push> {
             floats: s.samples.iter().map(|(t, v)| (*t, v.to_bits())).collect(),
             hists: s.hist,
             hist_counts: Vec::new(),
+            hist_exact: false,
         })
         .collect()
 }
@@ -417,14 +449,16 @@ enum Expect {
     Declined(u64),
     /// R and O the same count, at least 1.
     DeclinedAsO,
+    /// R 0, O exactly `n`.
+    ServedExactly(u64),
 }
 
-async fn h2(db: &pulsus_testkit::TestDb, slots: usize) -> H2 {
+async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
     let db = db.name().to_string();
     let (bootstrap, admin) = fresh_database(&db).await;
     let store = Arc::new(PromqlStore::new(StoreConfig {
         budget_bytes: 256 << 20,
-        started_ms: now_ms() - 3_600_000,
+        started_ms,
     }));
     let writer = MetricWriter::new_with_recent(
         Arc::new(ChClient::new(test_config(&db)).await.expect("connect")),
@@ -550,6 +584,8 @@ impl H2 {
         lookback_ms: Option<i64>,
         comment: &str,
         hook: Option<RecentEvalHook>,
+        request: Option<MetricQueryParams>,
+        levels: Option<Arc<LevelSlot>>,
     ) -> MetricsEngine {
         let mut e = MetricsEngine::new(
             ChClient::new(test_config(&self.db)).await.expect("connect"),
@@ -568,6 +604,12 @@ impl H2 {
         }
         if let Some(h) = hook {
             e = e.with_recent_eval_hook(h);
+        }
+        if let Some(p) = request {
+            e = e.with_request(p);
+        }
+        if let Some(slot) = levels {
+            e = e.with_rollup_levels(slot);
         }
         e
     }
@@ -640,7 +682,7 @@ impl H2 {
         let (rc, oc) = (self.comment("r"), self.comment("o"));
         let before = outcomes(&self.route);
         let r = Self::ask(
-            &self.engine(true, lookback_ms, &rc, None).await,
+            &self.engine(true, lookback_ms, &rc, None, None, None).await,
             tenant,
             query,
             t,
@@ -649,7 +691,7 @@ impl H2 {
         .await;
         let after = outcomes(&self.route);
         let o = Self::ask(
-            &self.engine(false, lookback_ms, &oc, None).await,
+            &self.engine(false, lookback_ms, &oc, None, None, None).await,
             tenant,
             query,
             t,
@@ -807,6 +849,10 @@ impl H2 {
                     assert_eq!(r, o, "{}: R sent {r}, O sent {o}", s.query);
                     assert!(o >= 1, "{}: O sent none", s.query);
                 }
+                Expect::ServedExactly(want) => {
+                    assert_eq!(r, 0, "{}: R sent {r} statements", s.query);
+                    assert_eq!(o, want, "{}: O's statements", s.query);
+                }
             }
         }
     }
@@ -840,7 +886,7 @@ fn modifier_queries(t: i64) -> Vec<String> {
 async fn s0a_the_answer_set_is_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S0A, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0A, 4, now_ms() - 3_600_000).await;
     h.push(&distinct(from_answers(answers_corpus::fixture(t))))
         .await;
     h.settle().await;
@@ -903,7 +949,7 @@ async fn s0b_the_rate_sets_are_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
     let from = t - 900_000;
-    let mut h = h2(&promql_recent_dbs::S0B, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0B, 4, now_ms() - 3_600_000).await;
     let (edges, repeats) = pushed_rate_corpus::sample_edge_corpus(t);
     let mut fx = pushed_rate_corpus::cpu_corpus(t);
     fx.extend(pushed_rate_corpus::edge_corpus(t));
@@ -935,7 +981,7 @@ async fn s0c_the_multi_name_set_declines() {
     skip_unless_live!();
     let t = anchor();
     let from = t - 900_000;
-    let mut h = h2(&promql_recent_dbs::S0C, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0C, 4, now_ms() - 3_600_000).await;
     let fx: Vec<Push> = distinct(from_seed(multi_name_corpus::multi_name_corpus(t)))
         .into_iter()
         .map(|p| p.after(from))
@@ -959,7 +1005,7 @@ async fn s0c_the_multi_name_set_declines() {
 async fn s0d_the_grouped_set_is_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S0D, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0D, 4, now_ms() - 3_600_000).await;
     h.push(&distinct(from_grouped(grouped_corpus::wide_corpus(t))))
         .await;
     h.settle().await;
@@ -974,7 +1020,7 @@ async fn s0d_the_grouped_set_is_served_from_memory() {
 async fn s0e_the_thirty_shapes_are_served_from_memory() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S0E, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0E, 4, now_ms() - 3_600_000).await;
     h.push(&c_s0(t)).await;
     h.settle().await;
     for q in E {
@@ -1003,7 +1049,7 @@ fn series_in(body: &Body) -> usize {
 async fn s0f_a_cutting_limit_cuts_the_same_series() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S0F, 4).await;
+    let mut h = h2(&promql_recent_dbs::S0F, 4, now_ms() - 3_600_000).await;
     h.push(&c_s0(t)).await;
     h.settle().await;
     for (q, n) in [
@@ -1033,7 +1079,7 @@ async fn s0f_a_cutting_limit_cuts_the_same_series() {
 async fn s9b_an_uncertain_insert_in_the_window_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S9B, 4).await;
+    let mut h = h2(&promql_recent_dbs::S9B, 4, now_ms() - 3_600_000).await;
     let fx: Vec<Push> = (0..10)
         .map(|i| Push {
             metric: "m".to_string(),
@@ -1128,7 +1174,7 @@ const S1_QUERY: &str = "sum by (job) (rate(m[30s]))";
 async fn s13c_a_request_with_no_slot_free_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S13C, 4).await;
+    let mut h = h2(&promql_recent_dbs::S13C, 4, now_ms() - 3_600_000).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let h = Arc::new(h);
@@ -1140,7 +1186,9 @@ async fn s13c_a_request_with_no_slot_free_declines() {
         let hook = gate.hook();
         held.push(tokio::spawn(async move {
             let rc = h.comment("r");
-            let e = h.engine(true, LOOKBACK_15S, &rc, Some(hook)).await;
+            let e = h
+                .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
+                .await;
             (rc, H2::ask(&e, &h.tenant, S1_QUERY, t, None).await)
         }));
     }
@@ -1152,7 +1200,7 @@ async fn s13c_a_request_with_no_slot_free_declines() {
     gate.release();
     let oc = h.comment("o");
     let o = H2::ask(
-        &h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.tenant,
         S1_QUERY,
         t,
@@ -1190,7 +1238,7 @@ async fn s13c_a_request_with_no_slot_free_declines() {
 async fn s13e_a_dropped_request_releases_its_slot() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S13E, 4).await;
+    let mut h = h2(&promql_recent_dbs::S13E, 4, now_ms() - 3_600_000).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let h = Arc::new(h);
@@ -1201,7 +1249,9 @@ async fn s13e_a_dropped_request_releases_its_slot() {
         let hook = gate.hook();
         tokio::spawn(async move {
             let rc = h.comment("r");
-            let e = h.engine(true, LOOKBACK_15S, &rc, Some(hook)).await;
+            let e = h
+                .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
+                .await;
             H2::ask(&e, &h.tenant, S1_QUERY, t, None).await
         })
     };
@@ -1236,7 +1286,7 @@ async fn s13e_a_dropped_request_releases_its_slot() {
 async fn s17_a_series_newer_than_the_cache_pass_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S17, 4).await;
+    let mut h = h2(&promql_recent_dbs::S17, 4, now_ms() - 3_600_000).await;
     let series = f50(t);
     h.push(&series[1..2]).await;
     h.settle().await;
@@ -1257,7 +1307,7 @@ async fn s17_a_series_newer_than_the_cache_pass_declines() {
 async fn s18_the_merged_vector_counts_against_the_limit() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S18, 4).await;
+    let mut h = h2(&promql_recent_dbs::S18, 4, now_ms() - 3_600_000).await;
     h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, None));
     let samples: Vec<Push> = (0..513)
         .map(|i| Push {
@@ -1292,7 +1342,7 @@ async fn s18_the_merged_vector_counts_against_the_limit() {
 async fn s19_a_pass_over_a_lagging_feed_declines() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S19, 4).await;
+    let mut h = h2(&promql_recent_dbs::S19, 4, now_ms() - 3_600_000).await;
     let series = f50(t);
     h.push(&series[1..2]).await;
     let q = "count(rate(m[30s]))";
@@ -1331,7 +1381,7 @@ async fn s19_a_pass_over_a_lagging_feed_declines() {
 async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S20, 4).await;
+    let mut h = h2(&promql_recent_dbs::S20, 4, now_ms() - 3_600_000).await;
     let series = f50(t);
     h.push(&series[1..2]).await;
     h.settle().await;
@@ -1356,7 +1406,7 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     let (rc, oc) = (h.comment("r"), h.comment("o"));
     let before = outcomes(&h.route);
     let r = H2::ask(
-        &h.engine(true, LOOKBACK_15S, &rc, None)
+        &h.engine(true, LOOKBACK_15S, &rc, None, None, None)
             .await
             .with_recent_resolution_hook(hook),
         &h.tenant,
@@ -1373,7 +1423,7 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
         .expect("the pass ran")
         .expect("the pass succeeded");
     let o = H2::ask(
-        &h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.tenant,
         q,
         t,
@@ -1396,6 +1446,7 @@ const PEER_LIMIT: u64 = 32 << 20;
 
 /// A server of H2c besides A: its store and writer, and its listener.
 struct Node {
+    db: String,
     store: Arc<PromqlStore>,
     writer: MetricWriter,
     peers: Arc<Peers>,
@@ -1431,6 +1482,7 @@ impl Node {
             ..cfg
         });
         let mut node = Node {
+            db: db.to_string(),
             store,
             writer,
             peers,
@@ -1442,6 +1494,29 @@ impl Node {
         };
         node.serve(PEER_LIMIT).await;
         node
+    }
+
+    /// A restart: the listener stops, a new store (started now) and writer
+    /// take the old ones' place, and the listener is bound again on the
+    /// same address.
+    async fn restart(&mut self) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+        self.store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 256 << 20,
+            started_ms: now_ms(),
+        }));
+        let writer = MetricWriter::new_with_recent(
+            Arc::new(ChClient::new(test_config(&self.db)).await.expect("connect")),
+            &pulsus_config::WriterConfig::default(),
+            pulsus_model::ACTIVITY_BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Arc::clone(&self.store),
+        );
+        std::mem::replace(&mut self.writer, writer)
+            .shutdown(Duration::from_secs(5))
+            .await;
+        self.serve(PEER_LIMIT).await;
     }
 
     /// (Re)binds the listener with `limit`.
@@ -1502,7 +1577,7 @@ fn peer_list(b: &str, c: &str) -> Vec<(String, String)> {
 }
 
 async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
-    let mut h = h2(db, 4).await;
+    let mut h = h2(db, 4, now_ms() - 3_600_000).await;
     let list = peer_list(&free_addr(), &free_addr());
     let cfg = |build: &str| PeerConfig {
         me: String::new(),
@@ -1578,6 +1653,7 @@ impl H2c {
             let mut split: [Push; 3] = std::array::from_fn(|_| Push {
                 metric: s.metric.clone(),
                 labels: s.labels.clone(),
+                hist_exact: s.hist_exact,
                 ..Default::default()
             });
             for (k, f) in s.floats.iter().enumerate() {
@@ -1838,7 +1914,7 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
     };
     let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
     let engine = bg
-        .block_on(h.h.engine(true, LOOKBACK_15S, &rc, None))
+        .block_on(h.h.engine(true, LOOKBACK_15S, &rc, None, None, None))
         .with_recent_peer_hook(hook);
     let before = outcomes(&h.h.route);
     let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
@@ -1895,7 +1971,7 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
     let after = outcomes(&h.h.route);
     let o = bg.block_on(async {
         H2::ask(
-            &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+            &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
             &h.h.tenant,
             q,
             t,
@@ -2251,7 +2327,7 @@ async fn s23_a_series_listed_between_the_snapshots_declines() {
     h.h.check_hook = None;
     let oc = h.h.comment("o");
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.h.tenant,
         "count(m)",
         t,
@@ -2387,7 +2463,7 @@ async fn s27_each_tenant_reads_its_own_samples_from_a_peer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_statement_count_includes_a_failed_statement() {
     skip_unless_live!();
-    let h = h2(&promql_recent_dbs::STMT, 4).await;
+    let h = h2(&promql_recent_dbs::STMT, 4, now_ms() - 3_600_000).await;
     let c = h.comment("failed");
     let failed = h
         .admin
@@ -2413,7 +2489,7 @@ async fn the_statement_count_includes_a_failed_statement() {
 async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S28, 4).await;
+    let mut h = h2(&promql_recent_dbs::S28, 4, now_ms() - 3_600_000).await;
     h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 32 << 20, None));
     let wide: Vec<Push> = (0..18_000)
         .map(|i| Push {
@@ -2459,7 +2535,7 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     for _ in 0..25 {
         let rc = h.comment("r");
         let r = H2::ask(
-            &h.engine(true, LOOKBACK_15S, &rc, None).await,
+            &h.engine(true, LOOKBACK_15S, &rc, None, None, None).await,
             &h.tenant,
             q,
             t,
@@ -2558,7 +2634,7 @@ async fn s28b_a_query_over_a_split_metric_makes_no_coverage_lookup() {
 async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
     skip_unless_live!();
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S29, 4).await;
+    let mut h = h2(&promql_recent_dbs::S29, 4, now_ms() - 3_600_000).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let cache = Arc::clone(h.cache.as_ref().expect("settled"));
@@ -2620,7 +2696,7 @@ async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
     let b_before = b_ok(&h);
     let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
     let before = outcomes(&h.h.route);
-    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
     let tenant = h.h.tenant.clone();
     let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
     wait_for("B's reply", || b_ok(&h) > b_before).await;
@@ -2641,7 +2717,7 @@ async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
         .expect("the request");
     let after = outcomes(&h.h.route);
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.h.tenant,
         q,
         t,
@@ -2693,7 +2769,7 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
     let b_before = b_ok(&h);
     let before = outcomes(&h.h.route);
     let rc = h.h.comment("r");
-    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None).await;
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
     let tenant = h.h.tenant.clone();
     let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
     wait_for("B's reply", || b_ok(&h) > b_before).await;
@@ -2717,7 +2793,7 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
     // the database side is asked alone.
     let oc = h.h.comment("o");
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.h.tenant,
         q,
         t,
@@ -2731,5 +2807,907 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
         o: oc,
         expect: Expect::ServedAnyO,
     });
+    h.finish().await;
+}
+
+// -- stage 2: range evaluations from memory ----------------------------------
+
+/// The range outcome counts of a route, in [`Outcome::ALL`]'s order.
+fn range_outcomes(route: &RecentRoute) -> [u64; Outcome::COUNT] {
+    let mut out = [0; Outcome::COUNT];
+    for (i, o) in Outcome::ALL.iter().enumerate() {
+        out[i] = route.range_outcome_total(*o);
+    }
+    out
+}
+
+/// A range request over `(start, end]` at `step`, all in milliseconds.
+fn range(start_ms: i64, end_ms: i64, step_ms: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms,
+        end_ms,
+        step_ms,
+    }
+}
+
+/// What a range pair installs beyond the defaults: R's evaluation and
+/// resolution hooks, and both engines' whole request and level slot.
+#[derive(Default, Clone)]
+struct RangeOpts {
+    eval_hook: Option<RecentEvalHook>,
+    resolution_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    request: Option<MetricQueryParams>,
+    levels: Option<Arc<LevelSlot>>,
+}
+
+/// A range answer encoded as `run_range_query` encodes it.
+async fn encode_range(
+    result: pulsus_read::logql::exec::QueryResult,
+    annotations: pulsus_promql::Annotations,
+    query: &str,
+    p: MetricQueryParams,
+) -> Vec<u8> {
+    let shape = ResponseShape {
+        ordered: false,
+        limit: None,
+        stats_requested: false,
+    };
+    let res = query_response_annotated(result, None, p.end_ms, query, annotations, shape);
+    axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("the body")
+        .to_vec()
+}
+
+impl H2 {
+    /// One range request's body.
+    async fn ask_range(
+        engine: &MetricsEngine,
+        tenant: &Tenant,
+        query: &str,
+        p: MetricQueryParams,
+    ) -> Body {
+        let expr = pulsus_promql::parse(query).expect("parse");
+        match engine.query(tenant, &expr, &p).await {
+            Ok((result, annotations)) => Body {
+                ok: true,
+                bytes: encode_range(result, annotations, query, p).await,
+            },
+            Err(e) => Body {
+                ok: false,
+                bytes: format!("{e:?}").into_bytes(),
+            },
+        }
+    }
+
+    /// R then O for the range request `query` over `p`; asserts their
+    /// bodies are identical and returns R's body and the range outcomes R's
+    /// request moved. The instant outcomes do not move.
+    async fn pair_range(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        opts: RangeOpts,
+        expect: Expect,
+    ) -> (Body, Vec<(&'static str, u64)>) {
+        assert!(
+            now_ms() - p.end_ms < 180_000,
+            "{query}: the request ends more than 3 minutes ago"
+        );
+        let (rc, oc) = (self.comment("r"), self.comment("o"));
+        let (before, instants) = (range_outcomes(&self.route), outcomes(&self.route));
+        let mut re = self
+            .engine(
+                true,
+                lookback_ms,
+                &rc,
+                opts.eval_hook.clone(),
+                opts.request,
+                opts.levels.clone(),
+            )
+            .await;
+        if let Some(hook) = &opts.resolution_hook {
+            re = re.with_recent_resolution_hook(Arc::clone(hook));
+        }
+        let r = Self::ask_range(&re, &self.tenant, query, p).await;
+        let after = range_outcomes(&self.route);
+        assert_eq!(
+            outcomes(&self.route),
+            instants,
+            "{query}: a range request moved an instant outcome"
+        );
+        let o = Self::ask_range(
+            &self
+                .engine(false, lookback_ms, &oc, None, opts.request, opts.levels)
+                .await,
+            &self.tenant,
+            query,
+            p,
+        )
+        .await;
+        assert!(r.ok, "{query}: R failed: {}", r.text());
+        assert!(
+            r == o,
+            "{query}: R and O differ\nR: {}\nO: {}",
+            r.text(),
+            o.text()
+        );
+        self.sent.lock().expect("sent").push(Sent {
+            query: query.to_string(),
+            r: rc,
+            o: oc,
+            expect,
+        });
+        (r, moved(&before, &after))
+    }
+
+    /// **served_range(q, n)**: identical bodies, the range `served` +1 and
+    /// nothing else, one request-bytes observation; R 0 statements and O
+    /// exactly `n`.
+    async fn served_range(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        opts: RangeOpts,
+        n: u64,
+    ) -> Body {
+        let observed = self.route.request_bytes().snapshot().count;
+        let (body, moved) = self
+            .pair_range(query, p, lookback_ms, opts, Expect::ServedExactly(n))
+            .await;
+        assert_eq!(moved, [("served", 1)], "{query}: the range outcomes moved");
+        assert_eq!(
+            self.route.request_bytes().snapshot().count,
+            observed + 1,
+            "{query}: one request-bytes observation"
+        );
+        body
+    }
+
+    /// **declined_range(q, outcome, n)**: identical bodies, the range
+    /// `outcome` +1 and nothing else; R and O exactly `n` statements.
+    async fn declined_range(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        opts: RangeOpts,
+        outcome: Outcome,
+        n: u64,
+    ) -> Body {
+        let (body, moved) = self
+            .pair_range(query, p, lookback_ms, opts, Expect::Declined(n))
+            .await;
+        assert_eq!(
+            moved,
+            [(outcome.label(), 1)],
+            "{query}: the range outcomes moved"
+        );
+        body
+    }
+}
+
+/// One request of an S0r list: the query, its lookback, what R does, and
+/// O's statements.
+struct RangeCase {
+    query: String,
+    lookback_ms: Option<i64>,
+    /// `None` served; otherwise the outcome it declines with.
+    declined: Option<Outcome>,
+    n: u64,
+}
+
+fn case(query: impl Into<String>, lookback_ms: Option<i64>, n: u64) -> RangeCase {
+    RangeCase {
+        query: query.into(),
+        lookback_ms,
+        declined: None,
+        n,
+    }
+}
+
+/// S0a's requests as range requests: the fan-out declines (`resolution`).
+fn s0r_a_cases(t: i64) -> Vec<RangeCase> {
+    let mut queries = answers_corpus::differential_queries(t);
+    queries.extend(modifier_queries(t));
+    queries
+        .into_iter()
+        .map(|q| {
+            if q.contains("__name__=~") {
+                RangeCase {
+                    declined: Some(Outcome::Resolution),
+                    ..case(q, None, 1)
+                }
+            } else {
+                case(q, None, 1)
+            }
+        })
+        .collect()
+}
+
+/// S0b's requests: a 5-minute rate over the histogram-only and the mixed
+/// series sends two statements today.
+fn s0r_b_cases() -> Vec<RangeCase> {
+    use pushed_rate_corpus::{HIST_ONLY_METRIC, MIXED_METRIC};
+    rate_queries()
+        .into_iter()
+        .map(|q| {
+            let two = [MIXED_METRIC, HIST_ONLY_METRIC]
+                .iter()
+                .any(|m| q.contains(&format!("(rate({m}[5m]))")));
+            case(q, None, if two { 2 } else { 1 })
+        })
+        .collect()
+}
+
+fn s0r_d_cases() -> Vec<RangeCase> {
+    grouped_corpus::twelve_queries()
+        .into_iter()
+        .map(|q| case(q, None, 1))
+        .collect()
+}
+
+/// E1-E29 (E30, a range vector, is refused by both routes), and a
+/// subquery, which declines (`shape`).
+fn s0r_e_cases() -> Vec<RangeCase> {
+    let mut out: Vec<RangeCase> = E
+        .iter()
+        .filter(|q| **q != "m[30s]")
+        .map(|q| {
+            let n = if *q == "absent(no_such_metric)" { 0 } else { 1 };
+            case(*q, LOOKBACK_15S, n)
+        })
+        .collect();
+    out.push(RangeCase {
+        declined: Some(Outcome::Shape),
+        ..case("max_over_time(sum(m)[30s:5s])", LOOKBACK_15S, 1)
+    });
+    out
+}
+
+/// Every case of `cases` as a range `(t − 120 s, t]` at a 15 s step.
+async fn run_range_cases(h: &H2, t: i64, cases: &[RangeCase]) {
+    let p = range(t - 120_000, t, 15_000);
+    for c in cases {
+        match c.declined {
+            None => {
+                h.served_range(&c.query, p, c.lookback_ms, RangeOpts::default(), c.n)
+                    .await;
+            }
+            Some(outcome) => {
+                h.declined_range(
+                    &c.query,
+                    p,
+                    c.lookback_ms,
+                    RangeOpts::default(),
+                    outcome,
+                    c.n,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// The S0b fixture, pushed by `push`.
+fn s0b_fixture(t: i64) -> (Vec<Push>, Vec<Push>) {
+    let from = t - 900_000;
+    let (edges, repeats) = pushed_rate_corpus::sample_edge_corpus(t);
+    let mut fx = pushed_rate_corpus::cpu_corpus(t);
+    fx.extend(pushed_rate_corpus::edge_corpus(t));
+    fx.extend(pushed_rate_corpus::histogram_corpora(t));
+    fx.extend(edges);
+    let fx: Vec<Push> = distinct(from_seed(fx))
+        .into_iter()
+        .map(|p| p.after(from))
+        .collect();
+    let repeats: Vec<Push> = from_seed(repeats)
+        .into_iter()
+        .map(|p| p.after(from))
+        .collect();
+    (fx, repeats)
+}
+
+/// **S0r (a)**: S0a's requests as range requests, served from memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0r_a_the_answer_set_ranges_are_served_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S0RA, 4, now_ms() - 3_600_000).await;
+    h.push(&distinct(from_answers(answers_corpus::fixture(t))))
+        .await;
+    h.settle().await;
+    run_range_cases(&h, t, &s0r_a_cases(t)).await;
+    h.finish().await;
+}
+
+/// **S0r (b)**: S0b's requests as range requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0r_b_the_rate_set_ranges_are_served_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S0RB, 4, now_ms() - 3_600_000).await;
+    let (fx, repeats) = s0b_fixture(t);
+    h.push(&fx).await;
+    h.push(&repeats).await;
+    h.settle().await;
+    run_range_cases(&h, t, &s0r_b_cases()).await;
+    h.finish().await;
+}
+
+/// **S0r (d)**: S0d's requests as range requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0r_d_the_grouped_set_ranges_are_served_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S0RD, 4, now_ms() - 3_600_000).await;
+    h.push(&distinct(from_grouped(grouped_corpus::wide_corpus(t))))
+        .await;
+    h.settle().await;
+    run_range_cases(&h, t, &s0r_d_cases()).await;
+    h.finish().await;
+}
+
+/// **S0r (e)**: E1-E29 as range requests, and a subquery declines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0r_e_the_thirty_shape_ranges_are_served_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S0RE, 4, now_ms() - 3_600_000).await;
+    h.push(&c_s0(t)).await;
+    h.settle().await;
+    run_range_cases(&h, t, &s0r_e_cases()).await;
+    h.finish().await;
+}
+
+/// **S0rp (a)**: S0r (a) over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0rp_a_the_answer_set_ranges_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0RPA, Opts::default()).await;
+    h.push_spread(&distinct(from_answers(answers_corpus::fixture(t))))
+        .await;
+    h.h.settle().await;
+    run_range_cases(&h.h, t, &s0r_a_cases(t)).await;
+    h.finish().await;
+}
+
+/// **S0rp (b)**: S0r (b) over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0rp_b_the_rate_set_ranges_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0RPB, Opts::default()).await;
+    let (fx, repeats) = s0b_fixture(t);
+    h.push_spread(&fx).await;
+    h.push_spread(&repeats).await;
+    h.h.settle().await;
+    run_range_cases(&h.h, t, &s0r_b_cases()).await;
+    h.finish().await;
+}
+
+/// **S0rp (d)**: S0r (d) over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0rp_d_the_grouped_set_ranges_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0RPD, Opts::default()).await;
+    h.push_spread(&distinct(from_grouped(grouped_corpus::wide_corpus(t))))
+        .await;
+    h.h.settle().await;
+    run_range_cases(&h.h, t, &s0r_d_cases()).await;
+    h.finish().await;
+}
+
+/// **S0rp (e)**: S0r (e) over three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s0rp_e_the_thirty_shape_ranges_are_served_across_servers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S0RPE, Opts::default()).await;
+    h.push_spread(&c_s0(t)).await;
+    h.h.settle().await;
+    run_range_cases(&h.h, t, &s0r_e_cases()).await;
+    h.finish().await;
+}
+
+/// F-60's `m` and `h_bucket` over the 60 minutes before `t`, one sample
+/// every 15 s.
+fn f60(t: i64) -> Vec<Push> {
+    let stamps = |f: &dyn Fn(i64) -> f64| -> Vec<(i64, u64)> {
+        (1..=240)
+            .map(|k| (t - 3_600_000 + 15_000 * k, f(k).to_bits()))
+            .collect()
+    };
+    let mut out: Vec<Push> = (0..50)
+        .map(|i| Push {
+            metric: "m".to_string(),
+            labels: lbl(&[
+                ("job", format!("j{}", i % 5).as_str()),
+                ("i", i.to_string().as_str()),
+            ]),
+            floats: stamps(&|k| (i + 1) as f64 * k as f64 * 0.1),
+            ..Default::default()
+        })
+        .collect();
+    for (le, scale) in [("0.1", 1.0), ("1", 3.0), ("+Inf", 4.0)] {
+        for i in 0..4 {
+            out.push(Push {
+                metric: "h_bucket".to_string(),
+                labels: lbl(&[("le", le), ("i", &i.to_string())]),
+                floats: stamps(&|k| scale * k as f64),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+const S10_QUERY: &str = "sum by (job) (rate(m[1m]))";
+
+/// **H2r**: H2c with a read cache for each side.
+struct H2r {
+    c: H2c,
+    cache_r: Arc<ReadCache>,
+    cache_o: Arc<ReadCache>,
+    polls: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// One side of a [`H2r::cached_pair`].
+struct CachedSide {
+    body: Body,
+    header: Header,
+    through_ms: Option<i64>,
+}
+
+/// What a [`H2r::cached_pair`] saw.
+struct Cached {
+    r: CachedSide,
+    o: CachedSide,
+    /// The range outcomes R's request moved.
+    moved: Vec<(&'static str, u64)>,
+}
+
+async fn h2r(db: &pulsus_testkit::TestDb) -> H2r {
+    let c = h2c(db, Opts::default()).await;
+    let config = ReadCacheConfig {
+        budget_bytes: 64 << 20,
+        tenant_share_pct: 100,
+        clustered: false,
+    };
+    let cache_r = Arc::new(ReadCache::new(config));
+    let cache_o = Arc::new(ReadCache::new(config));
+    let mut polls = Vec::new();
+    for cache in [&cache_r, &cache_o] {
+        polls.push(read_cache::spawn_poll_loop(
+            Arc::clone(cache),
+            ChClient::new(test_config(&c.h.db)).await.expect("connect"),
+            c.h.db.clone(),
+            None,
+            Arc::new(LevelSlot::new()),
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !(cache_r.identity_fresh() && cache_o.identity_fresh()) {
+        assert!(
+            Instant::now() < deadline,
+            "the read caches never read the identity"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    H2r {
+        c,
+        cache_r,
+        cache_o,
+        polls,
+    }
+}
+
+impl H2r {
+    /// One side's answer through its read cache, as `run_range_query`
+    /// builds it.
+    async fn answer(
+        &self,
+        cache: &ReadCache,
+        engine: &MetricsEngine,
+        query: &str,
+        p: MetricQueryParams,
+    ) -> CachedSide {
+        let h = &self.c.h;
+        let label_cache = h.cache.as_ref().expect("settled");
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let req = RangeRequest {
+            key: CacheKey::new(
+                h.tenant.clone(),
+                query,
+                &p,
+                engine.lookback_ms(),
+                engine.resolution_ms(&p),
+            )
+            .with_levels_id(engine.levels_id()),
+            query,
+            params: p,
+            facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+            retention_floor_ms: Some(i64::MIN),
+            sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
+        };
+        let a = read_cache::answer_range_on(cache, engine, &h.tenant, &expr, req)
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        CachedSide {
+            body: Body {
+                ok: true,
+                bytes: encode_range(a.result, a.annotations, query, p).await,
+            },
+            header: a.header,
+            through_ms: a.through_ms,
+        }
+    }
+
+    /// R through its read cache, then O through its own; the label cache
+    /// is refreshed first. Asserts the bodies are identical; `expect` is
+    /// the statement count checked at the end.
+    async fn cached_pair(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        expect: Expect,
+    ) -> Cached {
+        let h = &self.c.h;
+        h.cache
+            .as_ref()
+            .expect("settled")
+            .refresh()
+            .await
+            .expect("refresh");
+        let (rc, oc) = (h.comment("r"), h.comment("o"));
+        let before = range_outcomes(&h.route);
+        let re = h.engine(true, lookback_ms, &rc, None, Some(p), None).await;
+        let r = self.answer(&self.cache_r, &re, query, p).await;
+        let after = range_outcomes(&h.route);
+        let oe = h.engine(false, lookback_ms, &oc, None, Some(p), None).await;
+        let o = self.answer(&self.cache_o, &oe, query, p).await;
+        assert!(
+            r.body == o.body,
+            "{query}: R and O differ\nR: {}\nO: {}",
+            r.body.text(),
+            o.body.text()
+        );
+        h.sent.lock().expect("sent").push(Sent {
+            query: query.to_string(),
+            r: rc,
+            o: oc,
+            expect,
+        });
+        Cached {
+            r,
+            o,
+            moved: moved(&before, &after),
+        }
+    }
+
+    /// A first request, a miss on both sides: R declines (`incomplete`),
+    /// and each side sends exactly one statement.
+    async fn first(&self, query: &str, p: MetricQueryParams, lookback_ms: Option<i64>) {
+        let c = self
+            .cached_pair(query, p, lookback_ms, Expect::Declined(1))
+            .await;
+        assert_eq!(
+            (c.r.header, c.o.header),
+            (Header::Miss, Header::Miss),
+            "{query}"
+        );
+        assert_eq!(c.moved, [("incomplete", 1)], "{query}: the range outcomes");
+    }
+
+    /// A refresh: a hit on both sides, R's tail served from memory with no
+    /// statement, O's with exactly one. Returns what it saw.
+    async fn refresh(&self, query: &str, p: MetricQueryParams, lookback_ms: Option<i64>) -> Cached {
+        let c = self
+            .cached_pair(query, p, lookback_ms, Expect::ServedExactly(1))
+            .await;
+        assert_eq!(
+            (c.r.header, c.o.header),
+            (Header::Hit, Header::Hit),
+            "{query}"
+        );
+        assert_eq!(c.moved, [("served", 1)], "{query}: the range outcomes");
+        c
+    }
+
+    async fn finish(mut self) {
+        for poll in &mut self.polls {
+            poll.abort();
+            let _ = poll.await;
+        }
+        self.c.finish().await;
+    }
+}
+
+/// **The S10 rig**: H2r with F-60 pushed, and S10's first request sent: a
+/// miss on both sides, R declining (`incomplete`). Returns the rig and the
+/// request.
+async fn s10_rig(db: &pulsus_testkit::TestDb) -> (H2r, MetricQueryParams) {
+    let mut h = h2r(db).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    h.c.push_spread(&f60(t)).await;
+    h.c.h.settle().await;
+    let p = range(t - 3_600_000, t, 15_000);
+    h.first(S10_QUERY, p, None).await;
+    (h, p)
+}
+
+/// **S10, S10b**: a read cache hit's tail is answered from every server's
+/// memory with no statement, and the points it keeps are those ClickHouse
+/// would give; then the tail of each other shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s10_a_read_cache_tail_is_served_from_memory() {
+    skip_unless_live!();
+    let (h, p) = s10_rig(&promql_recent_dbs::S10).await;
+    let second = h.refresh(S10_QUERY, p, None).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let p = range(p.start_ms + 60_000, p.end_ms + 60_000, p.step_ms);
+    let third = h.refresh(S10_QUERY, p, None).await;
+    assert_eq!(third.r.through_ms, third.o.through_ms, "the points kept");
+    assert!(
+        third.r.through_ms > second.r.through_ms,
+        "the kept points grew: {:?} after {:?}",
+        third.r.through_ms,
+        second.r.through_ms
+    );
+    // S10b.
+    for (q, lookback) in [
+        ("m", LOOKBACK_15S),
+        ("max by (job) (m)", LOOKBACK_15S),
+        ("rate(m[5m])", None),
+        ("count_over_time(m[1m])", None),
+        ("sum(m offset 1m)", LOOKBACK_15S),
+        ("m > 3", LOOKBACK_15S),
+        (
+            "histogram_quantile(0.9, sum by (le) (rate(h_bucket[1m])))",
+            None,
+        ),
+    ] {
+        h.first(q, p, lookback).await;
+        h.refresh(q, p, lookback).await;
+    }
+    h.finish().await;
+}
+
+/// **S7r**: a server down within its 5 s: the tail's peer call fails, the
+/// evaluation declines (`peers`) and ClickHouse answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s7r_a_peer_down_sends_the_tail_to_clickhouse() {
+    skip_unless_live!();
+    let (mut h, p) = s10_rig(&promql_recent_dbs::S7R).await;
+    let errors = || h.c.peers.calls_total("c", Call::Samples, CallResult::Error);
+    let before = errors();
+    h.c.c.server.abort();
+    let _ = (&mut h.c.c.server).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let c = h.cached_pair(S10_QUERY, p, None, Expect::Declined(1)).await;
+    assert_eq!((c.r.header, c.o.header), (Header::Hit, Header::Hit));
+    assert_eq!(c.moved, [("peers", 1)], "the range outcomes");
+    assert_eq!(errors(), before + 1, "one failed samples call to C");
+    h.finish().await;
+}
+
+/// **S8r**: a restarted server cannot vouch for the tail's window: its
+/// answer is incomplete, and ClickHouse answers the tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s8r_a_restarted_peer_sends_the_tail_to_clickhouse() {
+    skip_unless_live!();
+    let (mut h, p) = s10_rig(&promql_recent_dbs::S8R).await;
+    h.c.b.restart().await;
+    let c = h.cached_pair(S10_QUERY, p, None, Expect::Declined(1)).await;
+    assert_eq!((c.r.header, c.o.header), (Header::Hit, Header::Hit));
+    assert_eq!(c.moved, [("incomplete", 1)], "the range outcomes");
+    h.finish().await;
+}
+
+/// **S12r**: a tail whose whole request selects a rollup level declines
+/// (`rollup`), though its own span would not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s12r_a_tail_of_a_level_request_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S12R, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let levels = Arc::new(LevelSlot::new());
+    levels.set(Levels {
+        levels: vec![Level {
+            res_ms: 60_000,
+            table: "metric_samples_60s".into(),
+            from_ms: 600_000,
+        }],
+        shards: 1,
+        counter_buckets: 5,
+    });
+    let opts = RangeOpts {
+        request: Some(range(t - 1_200_000, t, 15_000)),
+        levels: Some(levels),
+        ..RangeOpts::default()
+    };
+    h.declined_range(
+        "sum(rate(m[1m]))",
+        range(t - 120_000, t, 15_000),
+        None,
+        opts,
+        Outcome::Rollup,
+        1,
+    )
+    .await;
+    h.finish().await;
+}
+
+/// The phases an evaluation hook saw.
+fn after_hook() -> (Arc<Mutex<Vec<EvalPhase>>>, RecentEvalHook) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook: RecentEvalHook = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |phase| seen.lock().expect("seen").push(phase))
+    };
+    (seen, hook)
+}
+
+/// **S13r**: a range evaluation whose first step passes the limit stops at
+/// the second step's check and declines (`over_limit_eval`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13r_a_range_evaluation_stops_at_the_step_past_the_limit() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S13R, 4, now_ms() - 3_600_000).await;
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 65_536, None));
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let (seen, hook) = after_hook();
+    let q = format!(
+        "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
+        "x".repeat(4_000)
+    );
+    h.declined_range(
+        &q,
+        range(t - 30_000, t, 1_000),
+        LOOKBACK_15S,
+        RangeOpts {
+            eval_hook: Some(hook),
+            ..RangeOpts::default()
+        },
+        Outcome::OverLimitEval,
+        1,
+    )
+    .await;
+    assert_eq!(
+        seen.lock().expect("seen").last(),
+        Some(&EvalPhase::After { cancelled: true }),
+        "the evaluation stopped"
+    );
+    assert_eq!(h.route.last_bound().1, 1, "one step charged");
+    h.finish().await;
+}
+
+/// **S16r**: a range evaluation reaching below this server's bound
+/// declines (`incomplete`); one whose required window starts at the bound
+/// is served, though its fetch window would not be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s16r_a_range_below_the_bound_declines() {
+    skip_unless_live!();
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    let mut h = h2(&promql_recent_dbs::S16R, 4, t - 120_000).await;
+    let fx = f60(t);
+    let older: Vec<Push> = fx
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.floats.retain(|(at, _)| *at <= t - 60_000);
+            p
+        })
+        .collect();
+    let newer: Vec<Push> = fx.into_iter().map(|p| p.after(t - 60_000)).collect();
+    let storeless = MetricWriter::new_with_tables(
+        Arc::new(ChClient::new(test_config(&h.db)).await.expect("connect")),
+        &pulsus_config::WriterConfig::default(),
+        pulsus_model::ACTIVITY_BUCKET_MS,
+        MetricWriterTables::metrics_default(),
+    );
+    push_via(&storeless, &h.tenant, &older).await;
+    storeless.shutdown(Duration::from_secs(5)).await;
+    h.push(&newer).await;
+    h.settle().await;
+    h.declined_range(
+        S10_QUERY,
+        range(t - 600_000, t, 15_000),
+        None,
+        RangeOpts::default(),
+        Outcome::Incomplete,
+        1,
+    )
+    .await;
+    h.served_range(
+        "rate(m[30s])",
+        range(t - 30_000, t, 5_000),
+        None,
+        RangeOpts::default(),
+        1,
+    )
+    .await;
+    h.finish().await;
+}
+
+/// **S17r**: a cold range request whose windows reach below the bound
+/// declines (`incomplete`) before any selector is resolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s17r_a_cold_range_declines_before_resolving() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S17R, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let (calls, hook) = counting_hook();
+    h.declined_range(
+        "sum(rate(m[1m]))",
+        range(t - 3_600_000, t, 15_000),
+        None,
+        RangeOpts {
+            resolution_hook: Some(hook),
+            ..RangeOpts::default()
+        },
+        Outcome::Incomplete,
+        1,
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "no resolution");
+    h.finish().await;
+}
+
+/// S18r's histograms: counts 5, 1, 2 at `t − 100 s`, `t − 40 s`, `t − 10 s`.
+fn s18r_series(t: i64, case: &str, stamps: &[(i64, u64)]) -> Push {
+    Push {
+        metric: "h".to_string(),
+        labels: lbl(&[("case", case)]),
+        hists: stamps.iter().map(|(dt, _)| t - dt).collect(),
+        hist_counts: stamps.iter().map(|(_, c)| *c).collect(),
+        hist_exact: true,
+        ..Default::default()
+    }
+}
+
+/// **S18r**: a histogram accessor over a range selector whose memory
+/// window starts later than its fetch window declines (`shape`) when a
+/// source holds a native histogram for it, so the reset hint the earlier
+/// sample sets reaches the answer: (a) on this server, (b) on a peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s18r_a_narrowed_histogram_accessor_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S18R, Opts::default()).await;
+    let all = [(100_000, 5), (40_000, 1), (10_000, 2)];
+    h.push_to(0, &[s18r_series(t, "a", &all)]).await;
+    h.push_to(0, &[s18r_series(t, "b", &all[..1])]).await;
+    h.push_to(1, &[s18r_series(t, "b", &all[1..])]).await;
+    h.h.settle().await;
+    for case in ["a", "b"] {
+        let body =
+            h.h.declined_range(
+                &format!("histogram_count(sum_over_time(h{{case=\"{case}\"}}[1m]))"),
+                range(t - 30_000, t, 15_000),
+                None,
+                RangeOpts::default(),
+                Outcome::Shape,
+                1,
+            )
+            .await;
+        assert!(
+            body.text()
+                .contains("conflicting counter resets during histogram aggregation"),
+            "({case}): {}",
+            body.text()
+        );
+    }
     h.finish().await;
 }

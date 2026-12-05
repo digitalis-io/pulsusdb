@@ -34,7 +34,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::annotations::Annotations;
 use crate::error::PromqlError;
@@ -204,26 +204,85 @@ enum Held {
     Scalar(f64),
 }
 
+/// Issue #917: the bytes a range evaluation from memory holds, counted
+/// against a limit. It starts at what the caller already holds; each range
+/// step adds what it allocated, and once the count passes the limit the
+/// evaluation stops at the next step's cancellation check.
+#[derive(Debug)]
+pub struct ByteBound {
+    limit: u64,
+    held: AtomicU64,
+    tripped: AtomicBool,
+    charges: AtomicU64,
+}
+
+impl ByteBound {
+    /// A bound holding `base` bytes against `limit`.
+    pub fn new(base: u64, limit: u64) -> Arc<Self> {
+        Arc::new(ByteBound {
+            limit,
+            held: AtomicU64::new(base),
+            tripped: AtomicBool::new(false),
+            charges: AtomicU64::new(0),
+        })
+    }
+
+    /// The bytes counted so far.
+    pub fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The count passed the limit.
+    pub fn tripped(&self) -> bool {
+        self.tripped.load(Ordering::Relaxed)
+    }
+
+    /// The steps charged.
+    pub fn charges(&self) -> u64 {
+        self.charges.load(Ordering::Relaxed)
+    }
+
+    fn charge(&self, _bytes: u64) {}
+}
+
 /// Cooperative cancellation, checked at eval-loop checkpoints (issue #93):
 /// once per range step, once per subquery inner-grid point, and before the
 /// single instant `eval_step`. `None` (via [`CancelToken::never`]) means
 /// "never cancelled" — the shape [`evaluate`] uses, so every existing
 /// caller (corpus, benches, count-gates) observes byte-identical behavior.
 /// Carried by value on [`EvalCaches`], not a borrow: the flag is a fresh
-/// per-call `Arc` owned by the read path, cheap to clone.
+/// per-call `Arc` owned by the read path, cheap to clone. Issue #917: a
+/// token may also carry a [`ByteBound`], which each range step charges and
+/// which cancels once tripped.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Option<Arc<AtomicBool>>);
+pub struct CancelToken {
+    flag: Option<Arc<AtomicBool>>,
+    bound: Option<Arc<ByteBound>>,
+}
 
 impl CancelToken {
     /// Wraps a caller-owned flag: the read path sets it when the awaiting
     /// request future is dropped (client disconnect / timeout).
     pub fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(Some(flag))
+        Self {
+            flag: Some(flag),
+            bound: None,
+        }
     }
 
     /// A token that never fires — [`evaluate`]'s wrapper shape.
     pub const fn never() -> Self {
-        Self(None)
+        Self {
+            flag: None,
+            bound: None,
+        }
+    }
+
+    /// Issue #917: this token, also charging every range step to `bound`
+    /// and cancelling once it is tripped.
+    pub fn with_bound(mut self, bound: Arc<ByteBound>) -> Self {
+        self.bound = Some(bound);
+        self
     }
 
     /// `Relaxed` is sufficient: per-location atomic coherence guarantees
@@ -233,7 +292,17 @@ impl CancelToken {
     /// `false` without touching an atomic.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.0.as_deref().is_some_and(|f| f.load(Ordering::Relaxed))
+        self.flag
+            .as_deref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// Issue #917: charges one step's `bytes`; nothing without a bound.
+    #[allow(dead_code)]
+    fn charge(&self, bytes: u64) {
+        if let Some(b) = &self.bound {
+            b.charge(bytes);
+        }
     }
 }
 
@@ -10613,6 +10682,229 @@ mod tests {
             };
             assert_eq!(m.len(), 1, "{route}: one series: {m:?}");
             assert_eq!(m[0].points, want, "{route}: points");
+        }
+    }
+
+    // -- issue #917: the per-step byte check (P1) --
+
+    /// What `label_bytes` counts for a series' labels and name: the pair
+    /// slots by capacity, each key's and value's capacity, and the name's.
+    fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
+        (labels.0.capacity() * std::mem::size_of::<(String, String)>()
+            + labels
+                .0
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>()
+            + name.map_or(0, String::capacity)) as u64
+    }
+
+    /// P1's input: two float series of 20 samples every 5 s from 100 s, and
+    /// one native-histogram series with one sample at the tenth step.
+    fn p1_input(q: &str) -> (QueryPlan, SeriesData) {
+        let floats = |fp: u64, job: &str| {
+            series(
+                fp,
+                &[("job", job)],
+                (0..20)
+                    .map(|j| s(100_000 + 5_000 * j, (fp * 10 + j as u64) as f64))
+                    .collect(),
+            )
+        };
+        planned_over(
+            q,
+            params(100_000, 190_000, 10_000),
+            vec![
+                floats(1, "a"),
+                floats(2, "b"),
+                series(3, &[("job", "h")], vec![Sample::hist(190_000, h1())]),
+            ],
+        )
+    }
+
+    /// `C_k` for the step loop: the charge through each step, from the
+    /// capacities of vectors and a map built here exactly as the loop
+    /// builds them.
+    fn p1_step_loop_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
+        let p = plan.params;
+        let eval_data = EvalData::new(&plan.selectors, data);
+        let caches = EvalCaches::default();
+        let mut index: HashMap<SeriesIdentity, usize> = HashMap::new();
+        let mut acc: Vec<(bool, Vec<Point>)> = Vec::new();
+        let (mut total, mut out) = (0u64, Vec::new());
+        let mut t = p.start_ms;
+        while t <= p.end_ms {
+            let mut step = 0usize;
+            let StepValue::Vector(v) = eval_step(
+                &plan.root,
+                &plan.selectors,
+                &eval_data,
+                t,
+                p.lookback_ms,
+                &caches,
+            )
+            .expect("a step") else {
+                panic!("a vector step");
+            };
+            for smp in v {
+                let key = (smp.metric_name, smp.labels);
+                let i = match index.get(&key) {
+                    Some(i) => *i,
+                    None => {
+                        let labels = p1_label_bytes(&key.1, key.0.as_ref()) as usize;
+                        let acc_cap = acc.capacity();
+                        acc.push((smp.drop_name, Vec::new()));
+                        step +=
+                            (acc.capacity() - acc_cap) * std::mem::size_of::<(bool, Vec<Point>)>();
+                        let cap = index.capacity();
+                        index.insert(key, acc.len() - 1);
+                        step += (index.capacity() - cap)
+                            * (std::mem::size_of::<(SeriesIdentity, usize)>() + 1)
+                            + labels;
+                        acc.len() - 1
+                    }
+                };
+                if let Some(h) = &smp.h {
+                    step += h.bytes();
+                }
+                let cap = acc[i].1.capacity();
+                acc[i].1.push(Point {
+                    t_ms: t,
+                    v: smp.v,
+                    h: smp.h,
+                });
+                step += (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
+            }
+            total += step as u64;
+            out.push(total);
+            t += p.step_ms;
+        }
+        out
+    }
+
+    /// `C_k` for `selector_range`, built the same way.
+    fn p1_selector_range_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
+        let p = plan.params;
+        let sel = &plan.selectors[0];
+        let eval_data = EvalData::new(&plan.selectors, data);
+        let read = eval_data.get_read(sel.id, false);
+        let mut index: HashMap<(Option<&str>, &Labels), usize> = HashMap::new();
+        let mut out: Vec<RangeSeries> = Vec::new();
+        let (mut total, mut charges) = (0u64, Vec::new());
+        let mut t = p.start_ms;
+        while t <= p.end_ms {
+            let mut step = 0usize;
+            for series in read {
+                let Some(sample) = staleness::instant_value(&series.samples, t, p.lookback_ms)
+                else {
+                    continue;
+                };
+                let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                let i = match index.get(&(name, &series.labels)) {
+                    Some(i) => *i,
+                    None => {
+                        let out_cap = out.capacity();
+                        out.push(RangeSeries {
+                            labels: series.labels.clone(),
+                            metric_name: name.map(str::to_owned),
+                            drop_name: false,
+                            points: Vec::new(),
+                        });
+                        step += (out.capacity() - out_cap) * std::mem::size_of::<RangeSeries>();
+                        let last = out.last().expect("pushed");
+                        step += p1_label_bytes(&last.labels, last.metric_name.as_ref()) as usize;
+                        let cap = index.capacity();
+                        index.insert((name, &series.labels), out.len() - 1);
+                        step += (index.capacity() - cap)
+                            * (std::mem::size_of::<((Option<&str>, &Labels), usize)>() + 1);
+                        out.len() - 1
+                    }
+                };
+                if let Some(h) = &sample.h {
+                    step += h.bytes();
+                }
+                let cap = out[i].points.capacity();
+                out[i].points.push(Point {
+                    t_ms: t,
+                    v: sample.v,
+                    h: sample.h,
+                });
+                step += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
+            }
+            total += step as u64;
+            charges.push(total);
+            t += p.step_ms;
+        }
+        charges
+    }
+
+    /// **P1 (issue #917)**: each range step charges what it allocated, by
+    /// capacity, to the token's bound; the evaluation stops at the first
+    /// step after the count passes the limit, and a crossing on the last
+    /// step still marks the bound tripped.
+    #[test]
+    fn each_range_step_charges_what_it_allocated() {
+        for (q, charges) in [
+            (
+                "m * 1",
+                p1_step_loop_charges as fn(&QueryPlan, &SeriesData) -> Vec<u64>,
+            ),
+            ("m", p1_selector_range_charges),
+        ] {
+            let (plan, data) = p1_input(q);
+            let c = charges(&plan, &data);
+            assert_eq!(c.len(), 10, "{q}: ten steps");
+            assert!(
+                c[9] > c[8],
+                "{q}: the histogram raises the tenth step's charge"
+            );
+
+            // L = C_3: stops at the first step past it.
+            let limit = c[2];
+            let k = c
+                .iter()
+                .position(|&x| x > limit)
+                .expect("a later step passes C_3")
+                + 1;
+            assert!(k < 10, "{q}: the crossing is before the last step");
+            let bound = ByteBound::new(0, limit);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            assert!(matches!(r, Err(PromqlError::Cancelled)), "{q}: {r:?}");
+            assert!(bound.tripped(), "{q}: tripped");
+            assert_eq!(bound.charges(), k as u64, "{q}: steps charged");
+            assert_eq!(bound.held(), c[k - 1], "{q}: bytes held at the stop");
+
+            // L = C_10 - 1: a crossing on the last step.
+            let bound = ByteBound::new(0, c[9] - 1);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            assert!(r.is_ok(), "{q}: {r:?}");
+            assert!(bound.tripped(), "{q}: tripped on the last step");
+            assert_eq!(bound.charges(), 10, "{q}: every step charged");
+
+            // No limit: every step's bytes, each histogram once.
+            let bound = ByteBound::new(0, u64::MAX);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            let today = super::evaluate(&plan, &data);
+            assert!(!bound.tripped(), "{q}");
+            assert_eq!(bound.held(), c[9], "{q}: every step's bytes");
+            assert_eq!(
+                format!("{r:?}"),
+                format!("{today:?}"),
+                "{q}: a bound leaves the answer unchanged"
+            );
+            assert!(h1().bytes() > 0, "a histogram holds bytes");
         }
     }
 }

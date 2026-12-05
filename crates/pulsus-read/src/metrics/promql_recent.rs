@@ -120,6 +120,8 @@ pub struct RecentRoute {
     /// The clock the peer deadline is measured on.
     clock: Arc<dyn PeerClock>,
     outcomes: [AtomicU64; Outcome::COUNT],
+    /// `pulsus_recent_range_requests_total`: one per range evaluation.
+    range_outcomes: [AtomicU64; Outcome::COUNT],
     /// `pulsus_recent_request_bytes`: per request that reached the gather,
     /// the largest of its predicted and counted bytes.
     request_bytes: pulsus_recent::buckets::Buckets,
@@ -142,6 +144,7 @@ impl RecentRoute {
             peers,
             clock: Arc::new(TokioClock),
             outcomes: Default::default(),
+            range_outcomes: Default::default(),
             request_bytes: pulsus_recent::buckets::Buckets::new(
                 &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
             ),
@@ -178,6 +181,20 @@ impl RecentRoute {
     /// The requests counted with `outcome`.
     pub fn outcome_total(&self, outcome: Outcome) -> u64 {
         self.outcomes[outcome.index()].load(Ordering::Relaxed)
+    }
+
+    /// Counts one range evaluation with `outcome`.
+    pub fn count_range(&self, _outcome: Outcome) {}
+
+    /// The range evaluations counted with `outcome`.
+    pub fn range_outcome_total(&self, _outcome: Outcome) -> u64 {
+        0
+    }
+
+    /// TEST SEAM: the last evaluation's byte bound, `(held, charges)`.
+    #[doc(hidden)]
+    pub fn last_bound(&self) -> (u64, u64) {
+        (0, 0)
     }
 
     pub(crate) fn max_request_bytes(&self) -> u64 {
@@ -501,6 +518,33 @@ impl Drop for RequestBytes<'_> {
             self.route.request_bytes.observe(b);
         }
     }
+}
+
+/// What the route asks of: an instant request, or one range evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Instant,
+    Range,
+}
+
+/// How an evaluation from memory ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Served,
+    Declined(Outcome),
+    /// The client is gone.
+    Gone,
+}
+
+/// The verdict on an evaluation: its result, whether its byte bound
+/// tripped, and the merged series' and result's bytes against `limit`.
+pub(crate) fn eval_verdict<T>(
+    _result: &Result<T, ReadError>,
+    _tripped: bool,
+    _post_bytes: u64,
+    _limit: u64,
+) -> Verdict {
+    Verdict::Served
 }
 
 impl MetricsEngine {
@@ -992,6 +1036,29 @@ impl MetricsEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **V1**: a bound tripped on the last step declines though the
+    /// result's own count fits; a cancel without it is the client gone.
+    #[test]
+    fn the_verdict_reads_the_bound_and_the_count() {
+        let ok: Result<(), ReadError> = Ok(());
+        let cancelled: Result<(), ReadError> = Err(ReadError::Promql(PromqlError::Cancelled));
+        let limit = 1_000;
+        assert_eq!(
+            eval_verdict(&ok, true, 10, limit),
+            Verdict::Declined(Outcome::OverLimitEval)
+        );
+        assert_eq!(
+            eval_verdict(&cancelled, true, 0, limit),
+            Verdict::Declined(Outcome::OverLimitEval)
+        );
+        assert_eq!(eval_verdict(&cancelled, false, 0, limit), Verdict::Gone);
+        assert_eq!(
+            eval_verdict(&ok, false, limit + 1, limit),
+            Verdict::Declined(Outcome::OverLimitEval)
+        );
+        assert_eq!(eval_verdict(&ok, false, limit, limit), Verdict::Served);
+    }
 
     /// The merged series' charge holds the vector's own slots: 46,000
     /// one-sample series with seven labels each hold more than the 32 MiB
