@@ -144,7 +144,7 @@ docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1582-1636	crates/pulsus
 docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1649	crates/pulsus-read/src/logql/sql.rs	1649		prose	timestamp_ns	ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
 docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:950	crates/pulsus-read/src/logql/sql.rs	950		line	streams_table	pub fn stage2(tenant: &Tenant, streams_table: &str, fingerprints: &[FpLiteral]) -> String {
 docs/query-to-sql.md	crates/pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		line	MAX_QUERY_TEXT_BYTES	pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;
-docs/query-to-sql.md	crates/pulsus-schema/src/checks.rs:29	crates/pulsus-schema/src/checks.rs	29		line	minor	if (major, minor) < (26, 8) {
+docs/query-to-sql.md	crates/pulsus-schema/src/checks.rs:29	crates/pulsus-schema/src/checks.rs	29		line	minor	if (major, minor) < (26, 11) {
 docs/query-to-sql.md	crates/pulsus-schema/src/checks.rs:76	crates/pulsus-schema/src/checks.rs	76		line	format	let sql = format!(
 docs/query-to-sql.md	crates/pulsus-server/src/traces_api/error.rs:307	crates/pulsus-server/src/traces_api/error.rs	307		line	BAD_REQUEST	ApiError::Plan(e) => (StatusCode::BAD_REQUEST, e.to_string()),
 docs/query-to-sql.md	crates/pulsus-server/src/traces_api/search_response.rs:437-439	crates/pulsus-server/src/traces_api/search_response.rs	437	439	line	matched	let mut set = json!({ "matched": group.matched, "spans": spans,

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<!-- Every server in the CI fixtures mounts this file.
+
+     filesystem_isolation: the 26.11 image turns it on, and then nothing can
+     run inside the container: `clickhouse-client` as root fails and `wget`,
+     `nc` and `sh` are absent, so every compose health check stays unhealthy.
+
+     trace_log symbolize: on 26.11 symbolizing trace_log makes
+     `SYSTEM FLUSH LOGS` take 15 to 34 s, past the tests' 30 s timeout.
+     Nothing here reads `trace_log.symbols`. -->
+<clickhouse>
+    <filesystem_isolation>disabled</filesystem_isolation>
+    <trace_log>
+        <symbolize>false</symbolize>
+    </trace_log>
+</clickhouse>

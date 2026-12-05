@@ -14,12 +14,13 @@ pub enum SchemaError {
     Clickhouse(#[from] ChError),
 
     /// The connected server's `SELECT version()` is older than the
-    /// minimum (docs/schemas.md §8: ClickHouse 26.8 LTS).
+    /// minimum (docs/schemas.md §8: ClickHouse 26.11).
     #[error(
-        "unsupported ClickHouse version {found:?}: PulsusDB requires >= 26.8 \
-         (docs/schemas.md §8 — the supported LTS line; servers before 26.3 do \
-         not tag an HTTP-200 mid-stream exception, so it cannot be told apart \
-         from result text — issue #412)"
+        "unsupported ClickHouse version {found:?}: PulsusDB requires >= 26.11 \
+         (docs/schemas.md §8 — 26.8 to 26.10 return wrong values from wide \
+         parts when a read skips granules; servers before 26.3 do not tag an \
+         HTTP-200 mid-stream exception, so it cannot be told apart from \
+         result text — issue #412)"
     )]
     UnsupportedVersion { found: String },
 

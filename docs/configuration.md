@@ -379,7 +379,7 @@ Each is printed as `schema.sh: <message>` on standard error, and the script exit
 | 46 | `the server said:` | 1 |
 | 47 | `clickhouse at <server>:<port> did not answer within <wait_seconds>s` | 1 |
 | 48 | `could not read a version from '<version>'` | 1 |
-| 49 | `clickhouse <version> is below the minimum supported version 26.8` | 1 |
+| 49 | `clickhouse <version> is below the minimum supported version 26.11` | 1 |
 | 50 | `cluster '<cluster>' is not defined on <server>:<port>` | 1 |
 | 51 | `only <live> of <want_hosts> hosts in cluster '<cluster>' answered within <wait_seconds>s; ON CLUSTER DDL would fail on the rest` | 1 |
 | 52 | `<policy_what> is defined on <policy_have> of <policy_want> hosts; every server's configuration must carry it (docs/configuration.md §3)` | 1 |
@@ -553,8 +553,11 @@ Durations accept `ms|s|m|h|d|w` (`log_rollup_resolution` without spaces or a lea
 ```yaml
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8.21.10
+    image: clickhouse/clickhouse-server:26.11.11.13
     volumes: [ clickhouse-data:/var/lib/clickhouse ]
+    configs:
+      - source: clickhouse-server
+        target: /etc/clickhouse-server/config.d/pulsusdb.xml
     healthcheck:
       test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
       interval: 5s
@@ -589,6 +592,17 @@ services:
 
 volumes:
   clickhouse-data:
+
+# `filesystem_isolation` is on by default from ClickHouse 26.11 and stops any
+# command running inside the container, the health check included.
+# Symbolizing `trace_log` makes `SYSTEM FLUSH LOGS` take tens of seconds.
+configs:
+  clickhouse-server:
+    content: |-
+      <clickhouse>
+          <filesystem_isolation>disabled</filesystem_isolation>
+          <trace_log><symbolize>false</symbolize></trace_log>
+      </clickhouse>
 ```
 
 `otel-config.yaml` — the collector receives OTLP from your applications and pushes everything to PulsusDB:
@@ -612,4 +626,4 @@ service:
 
 Query via the PulsusDB API (`/api/logs/v1`, `/api/v1`, `/api/traces/v1`, `/api/profiles/v1`). To use existing dashboards or datasources that speak third-party observability APIs, set `PULSUS_COMPAT_ENDPOINTS=true` and point them at `http://pulsusdb:3100`.
 
-**Minimum supported ClickHouse: 26.8 LTS** (the supported LTS line; servers before 26.3 do not tag an HTTP-200 mid-stream exception, so it cannot be told apart from result text — issue #412). `schema/schema.sh` verifies the server version before it sends anything and refuses an older server; the serving process verifies it again at startup. CI also runs the clustered trace suite on ClickHouse 26.10.2.103.
+**Minimum supported ClickHouse: 26.11** (26.8 to 26.10 return wrong values from wide parts when a read skips granules, so series go missing; servers before 26.3 do not tag an HTTP-200 mid-stream exception, so it cannot be told apart from result text — issue #412). `schema/schema.sh` verifies the server version before it sends anything and refuses an older server; the serving process verifies it again at startup.

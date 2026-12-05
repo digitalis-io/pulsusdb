@@ -515,7 +515,7 @@ each language's compiler (`docs/query-lowering.md:831-832`). This part is
 that work for the two languages. Each decision rests on three things and says which: the table
 schema in `schema/schema.sql`, what the shipped builders already emit, and what
 ClickHouse 26.3 did when the expression was executed. The version floor is now
-26.8 LTS (`crates/pulsus-schema/src/checks.rs:29`).
+26.11 (`crates/pulsus-schema/src/checks.rs:29`).
 
 **Part 2.7 is where the decisions are set out in full**, one row per stage kind, with the clause the
 fragment lands in and what the database stops doing because of it. Parts 2.8 and 2.9 work fourteen

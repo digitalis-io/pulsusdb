@@ -8,5 +8,5 @@ trace_largest	248398a4d2b3efd5ee750d3bb575bd52	1000 spans
 t02_key	rpc.method
 t02_candidates_tried	rpc.method(8 values)
 nproc	4
-clickhouse_image	clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+clickhouse_image	clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
 reference_image	deploy/e2e/compose.single.yaml's pinned image, sha256:cda87c212d8c584dc0b89e337e7ed648a5100feb657e5d528480ee4fa03dbbe3

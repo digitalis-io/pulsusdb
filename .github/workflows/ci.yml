@@ -228,9 +228,9 @@ jobs:
 
 
   # Issue #5: every DDL block in docs/schemas.md must be applied to a fresh
-  # ClickHouse in CI. Single-node 26.8 leg (the live schema suites, plus
+  # ClickHouse in CI. Single-node 26.11 leg (the live schema suites, plus
   # `schema/schema.sh` building the whole schema twice identically) and a
-  # negative leg proving the script's < 26.8 version refusal.
+  # negative leg proving the script's < 26.11 version refusal.
   # Uses the runner's own docker (task-manager resolution #3 on issue #5);
   # local development uses podman against the same runtime-neutral fixtures.
 
@@ -653,11 +653,11 @@ jobs:
       - name: Install cargo-nextest (pinned)
         run: curl -LsSf https://get.nexte.st/0.9.140/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      # Pinned by digest rather than by the floating `26.8` tag, the way the
+      # Pinned by digest rather than by the floating `26.11` tag, the way the
       # reference images below already are: that tag moves to each new LTS
       # patch, so any branch can go red with no commit behind it. This digest
-      # is clickhouse-server 26.8.21.10, the supported floor, read from the
-      # registry on 2026-10-09 (issue #624, part 3d).
+      # is clickhouse-server 26.11.11.13, the supported floor, read from the
+      # registry on 2026-12-05 (first pinned in issue #624, part 3d).
       # The two compose files under `ci/` carry the same digest and the
       # matching clickhouse-keeper one; this comment is the reason for all
       # nine references. The object store's image (issue #743 part A) is
@@ -667,11 +667,12 @@ jobs:
       # The 24.8 start further down is deliberately left on its tag: it is
       # the negative test that the version floor is enforced, so what it
       # needs is a server below the floor, not a reproducible one.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-schema-it -p 19123:8123 -p 19000:9000 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -907,7 +908,7 @@ jobs:
       # override, so this step never silently runs the 50,000-breadth
       # verdict-evaluation shape in CI (that is `--profile full`,
       # manual-only — see docs/benchmarks/m1-logs-late-hydration.md's
-      # reproduction section). Reuses this job's ClickHouse 26.8 container.
+      # reproduction section). Reuses this job's ClickHouse 26.11 container.
       - name: M1 late-hydration benchmark (--profile ci smoke)
         run: |
           cargo run -p xtask -- bench logs-hydration \
@@ -924,7 +925,7 @@ jobs:
             docs/benchmarks/data/logs-hydration-ci.json
             /tmp/logs-hydration-ci.md
 
-      - name: Stop ClickHouse 26.8
+      - name: Stop ClickHouse 26.11
         if: always()
         run: docker rm -f pulsus-ch-schema-it
 
@@ -966,11 +967,11 @@ jobs:
       - name: Install cargo-nextest (pinned)
         run: curl -LsSf https://get.nexte.st/0.9.140/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      # Pinned by digest rather than by the floating `26.8` tag, the way the
+      # Pinned by digest rather than by the floating `26.11` tag, the way the
       # reference images below already are: that tag moves to each new LTS
       # patch, so any branch can go red with no commit behind it. This digest
-      # is clickhouse-server 26.8.21.10, the supported floor, read from the
-      # registry on 2026-10-09 (issue #624, part 3d).
+      # is clickhouse-server 26.11.11.13, the supported floor, read from the
+      # registry on 2026-12-05 (first pinned in issue #624, part 3d).
       # The two compose files under `ci/` carry the same digest and the
       # matching clickhouse-keeper one; this comment is the reason for all
       # nine references. The object store's image (issue #743 part A) is
@@ -980,13 +981,14 @@ jobs:
       # The 24.8 start further down is deliberately left on its tag: it is
       # the negative test that the version floor is enforced, so what it
       # needs is a server below the floor, not a reproducible one.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-schema-it -p 19123:8123 -p 19000:9000 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -998,7 +1000,7 @@ jobs:
       - name: Live suites (parallel)
         run: ci/live-suites.sh ci/suites/schema-it-promql-p1.tsv
 
-      - name: Stop ClickHouse 26.8
+      - name: Stop ClickHouse 26.11
         if: always()
         run: docker rm -f pulsus-ch-schema-it
 
@@ -1036,11 +1038,11 @@ jobs:
       - name: Install cargo-nextest (pinned)
         run: curl -LsSf https://get.nexte.st/0.9.140/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      # Pinned by digest rather than by the floating `26.8` tag, the way the
+      # Pinned by digest rather than by the floating `26.11` tag, the way the
       # reference images below already are: that tag moves to each new LTS
       # patch, so any branch can go red with no commit behind it. This digest
-      # is clickhouse-server 26.8.21.10, the supported floor, read from the
-      # registry on 2026-10-09 (issue #624, part 3d).
+      # is clickhouse-server 26.11.11.13, the supported floor, read from the
+      # registry on 2026-12-05 (first pinned in issue #624, part 3d).
       # The two compose files under `ci/` carry the same digest and the
       # matching clickhouse-keeper one; this comment is the reason for all
       # nine references. The object store's image (issue #743 part A) is
@@ -1050,13 +1052,14 @@ jobs:
       # The 24.8 start further down is deliberately left on its tag: it is
       # the negative test that the version floor is enforced, so what it
       # needs is a server below the floor, not a reproducible one.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-schema-it -p 19123:8123 -p 19000:9000 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -1068,7 +1071,7 @@ jobs:
       - name: Live suites (parallel)
         run: ci/live-suites.sh ci/suites/schema-it-promql-p2.tsv
 
-      - name: Stop ClickHouse 26.8
+      - name: Stop ClickHouse 26.11
         if: always()
         run: docker rm -f pulsus-ch-schema-it
 
@@ -1106,11 +1109,11 @@ jobs:
       - name: Install cargo-nextest (pinned)
         run: curl -LsSf https://get.nexte.st/0.9.140/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      # Pinned by digest rather than by the floating `26.8` tag, the way the
+      # Pinned by digest rather than by the floating `26.11` tag, the way the
       # reference images below already are: that tag moves to each new LTS
       # patch, so any branch can go red with no commit behind it. This digest
-      # is clickhouse-server 26.8.21.10, the supported floor, read from the
-      # registry on 2026-10-09 (issue #624, part 3d).
+      # is clickhouse-server 26.11.11.13, the supported floor, read from the
+      # registry on 2026-12-05 (first pinned in issue #624, part 3d).
       # The two compose files under `ci/` carry the same digest and the
       # matching clickhouse-keeper one; this comment is the reason for all
       # nine references. The object store's image (issue #743 part A) is
@@ -1120,13 +1123,14 @@ jobs:
       # The 24.8 start further down is deliberately left on its tag: it is
       # the negative test that the version floor is enforced, so what it
       # needs is a server below the floor, not a reproducible one.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-schema-it -p 19123:8123 -p 19000:9000 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -1138,7 +1142,7 @@ jobs:
       - name: Live suites (parallel)
         run: ci/live-suites.sh ci/suites/schema-it-promql-p3.tsv
 
-      - name: Stop ClickHouse 26.8
+      - name: Stop ClickHouse 26.11
         if: always()
         run: docker rm -f pulsus-ch-schema-it
 
@@ -1193,7 +1197,7 @@ jobs:
       # Issue #743 part A: one ClickHouse with a cold volume on a local
       # object store, at compose.yaml's addresses so storage.xml serves both.
       # The second bucket request makes a rerun pass when the bucket exists.
-      - name: Start the object store and ClickHouse 26.8
+      - name: Start the object store and ClickHouse 26.11
         run: |
           docker network create --subnet 172.28.0.0/24 pulsus-schema-it-cluster
           docker run -d --name pulsus-store-it --network pulsus-schema-it-cluster --ip 172.28.0.30 \
@@ -1216,7 +1220,8 @@ jobs:
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -1248,11 +1253,11 @@ jobs:
       - name: Install cargo-nextest (pinned)
         run: curl -LsSf https://get.nexte.st/0.9.140/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
 
-      # Pinned by digest rather than by the floating `26.8` tag, the way the
+      # Pinned by digest rather than by the floating `26.11` tag, the way the
       # reference images below already are: that tag moves to each new LTS
       # patch, so any branch can go red with no commit behind it. This digest
-      # is clickhouse-server 26.8.21.10, the supported floor, read from the
-      # registry on 2026-10-09 (issue #624, part 3d).
+      # is clickhouse-server 26.11.11.13, the supported floor, read from the
+      # registry on 2026-12-05 (first pinned in issue #624, part 3d).
       # The two compose files under `ci/` carry the same digest and the
       # matching clickhouse-keeper one; this comment is the reason for all
       # nine references. The object store's image (issue #743 part A) is
@@ -1262,13 +1267,14 @@ jobs:
       # The 24.8 start further down is deliberately left on its tag: it is
       # the negative test that the version floor is enforced, so what it
       # needs is a server below the floor, not a reproducible one.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-schema-it -p 19123:8123 -p 19000:9000 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/storage.xml:/etc/clickhouse-server/config.d/storage.xml:ro \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
@@ -1433,7 +1439,7 @@ jobs:
             exit 1
           fi
 
-      - name: Stop ClickHouse 26.8
+      - name: Stop ClickHouse 26.11
         if: always()
         run: docker rm -f pulsus-ch-schema-it
 
@@ -1447,7 +1453,7 @@ jobs:
             sleep 1
           done
 
-      - name: "schema.sh refuses ClickHouse < 26.8 with a clear error"
+      - name: "schema.sh refuses ClickHouse < 26.11 with a clear error"
         env:
           CLICKHOUSE_SERVER: localhost
           CLICKHOUSE_HTTP_PORT: "19124"
@@ -1460,11 +1466,11 @@ jobs:
           set -e
           echo "$output"
           if [ "$status" -eq 0 ]; then
-            echo "::error::expected a nonzero exit refusing ClickHouse < 26.8, got 0"
+            echo "::error::expected a nonzero exit refusing ClickHouse < 26.11, got 0"
             exit 1
           fi
-          if ! echo "$output" | grep -qi "26.8"; then
-            echo "::error::refusal message did not name the minimum supported version (26.8)"
+          if ! echo "$output" | grep -qi "26.11"; then
+            echo "::error::refusal message did not name the minimum supported version (26.11)"
             exit 1
           fi
 
@@ -2221,66 +2227,6 @@ jobs:
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v
 
-  # Issue #798: the clustered trace suite on ClickHouse 26.10.2.103. That
-  # server refused the service-graph refresh at planning (`TOO_BIG_AST`)
-  # while every job here ran the 26.8 floor. Same fixture, with the three
-  # servers' image laid over by `compose.26.10.yaml`.
-  schema-it-cluster-26-10:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: "workspace"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Start the 2-shard cluster on 26.10
-        run: docker compose -f ci/clickhouse-cluster/compose.yaml -f ci/clickhouse-cluster/compose.26.10.yaml up -d
-
-      - name: Wait for cluster health
-        run: |
-          for _ in $(seq 1 60); do
-            h1=$(docker inspect -f '{{.State.Health.Status}}' pulsus-ch-shard1-it 2>/dev/null || echo starting)
-            h1b=$(docker inspect -f '{{.State.Health.Status}}' pulsus-ch-shard1b-it 2>/dev/null || echo starting)
-            h2=$(docker inspect -f '{{.State.Health.Status}}' pulsus-ch-shard2-it 2>/dev/null || echo starting)
-            hk=$(docker inspect -f '{{.State.Health.Status}}' pulsus-keeper-it 2>/dev/null || echo starting)
-            if [ "$h1" = healthy ] && [ "$h1b" = healthy ] && [ "$h2" = healthy ] && [ "$hk" = healthy ]; then
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "::error::cluster did not become healthy in time"
-          docker ps -a
-          exit 1
-
-      - name: Every server is 26.10.2.103
-        run: |
-          for svc in ch-shard1 ch-shard1b ch-shard2; do
-            v=$(docker compose -f ci/clickhouse-cluster/compose.yaml -f ci/clickhouse-cluster/compose.26.10.yaml \
-                  exec -T "$svc" clickhouse-client -q 'SELECT version()')
-            echo "$svc: $v"
-            if [ "$v" != "26.10.2.103" ]; then
-              echo "::error::$svc runs $v, expected 26.10.2.103"
-              exit 1
-            fi
-          done
-
-      - name: Nested-set search and the service graph on 26.10 (cluster)
-        env:
-          PULSUS_TEST_CLICKHOUSE: "1"
-        # `--test-threads=5`: the clock-case batch holds one thread asleep;
-        # the other tests keep the runner's 4.
-        run: cargo test -p pulsus-read --test traces_nested_set_cluster -- --show-output --test-threads=5 --skip the_job_keeps_up_under_steady_ingest
-
-      - name: Tear down the cluster
-        if: always()
-        run: docker compose -f ci/clickhouse-cluster/compose.yaml -f ci/clickhouse-cluster/compose.26.10.yaml down -v
-
   # Issue #7: e2e harness skeleton. Both legs build the local `pulsusdb:e2e`
   # image once via buildx (GHA layer cache, so the image build itself is
   # fast on both legs) then hand the whole stack lifecycle — up, poll
@@ -2622,11 +2568,12 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The digest is `schema-it-traceql`'s, for the reason given there.
-      - name: Start ClickHouse 26.8
+      - name: Start ClickHouse 26.11
         run: |
           docker run -d --name pulsus-ch-catalogue -p 19123:8123 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           for _ in $(seq 1 30); do
             curl -sf http://localhost:19123/ping && break
             sleep 1
