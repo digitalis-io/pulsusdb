@@ -765,6 +765,11 @@ async fn promql_memory_breach_is_422_and_actually_dispatched() {
         .env("PULSUS_HOST", "127.0.0.1")
         .env("PULSUS_PORT", port.to_string())
         .env("PULSUS_PROMQL_READ_MAX_MEMORY_BYTES", "1024")
+        // The 1 KiB cap also bounds the label cache's startup sweep, which
+        // on ClickHouse 26.11 now and then fails before it starts; `/ready`
+        // waits for the next pass, one TTL later. At 1 s that is within the
+        // deadline below.
+        .env("PULSUS_CACHE_TTL", "1s")
         .env(
             "CLICKHOUSE_SERVER",
             std::env::var("PULSUS_TEST_CH_HOST").unwrap_or_else(|_| "localhost".to_string()),
