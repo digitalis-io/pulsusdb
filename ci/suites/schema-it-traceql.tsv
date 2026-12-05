@@ -9,7 +9,7 @@ traces_query_v2_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=
 # returned, one at exactly `end` is not, a window ending at the next
 # UTC midnight reads one day's partitions — plus the guards on the
 # two windows that do NOT move, the service graph's and `compare()`'s
-# own arguments. Reuses this job's ClickHouse 26.8 container.
+# own arguments. Reuses this job's ClickHouse 26.11 container.
 traces_api_v2_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test traces_api_v2_live
 tempo_differential	trace-ref	all	PULSUSDB_TEMPO_DIFF_URL=http://localhost:13200 PULSUSDB_TEMPO_VECTORS=1	cargo test -p pulsus-traceql --test tempo_differential
 # Issue #335: the parser accept-surface audit. Replays the whole
@@ -25,7 +25,7 @@ accept_surface	trace-ref	all	PULSUSDB_TEMPO_DIFF_URL=http://localhost:13200	carg
 # (non-skipped). Pushes fixture OTLP spans to the reference's :4318
 # receiver, waits for them to become metrics-queryable, then asserts
 # byte-parity of compare()'s statusMessage / rootName / rootServiceName
-# values against PulsusDB (over this job's ClickHouse 26.8 on 19123).
+# values against PulsusDB (over this job's ClickHouse 26.11 on 19123).
 compare_value_differential	trace-ref	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 PULSUSDB_COMPARE_DIFF_URL=http://localhost:13200 PULSUSDB_COMPARE_OTLP_URL=http://localhost:4318	cargo test -p pulsus-read --test compare_value_differential
 # Issue #460: the compare() ARITY value differential, ENFORCED
 # (non-skipped). Same digest-pinned oracle and same ClickHouse. Gates
@@ -42,7 +42,7 @@ compare_arity_differential	trace-ref	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH
 # oracle: pushes fixture spans to :4318, then asserts grouped /
 # coalesced spanSet-array parity (per-trace group-tuple set + per-group
 # span-id membership + attributes typing) against PulsusDB's real
-# search executor over this job's ClickHouse 26.8 on 19123.
+# search executor over this job's ClickHouse 26.11 on 19123.
 traces_search_grouping_differential	trace-ref	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 PULSUSDB_GROUPING_DIFF_URL=http://localhost:13200 PULSUSDB_GROUPING_OTLP_URL=http://localhost:4318	cargo test -p pulsus-read --test traces_search_grouping_differential
 # Issue #458: the metrics-FILTER accept surface, oracle half. Replays
 # every probe in crates/pulsus-read/tests/fixtures/metrics_filter_accept.json
@@ -71,14 +71,14 @@ trace_nullable_wire_differential	trace-ref	all	PULSUSDB_NULLABLE_WIRE_DIFF_URL=h
 # Issue #55: the trace-by-ID point read's EXPLAIN primary-key gate
 # (PrimaryKey block keyed on trace_id, granules pruned) on a seeded
 # 100k-trace corpus, plus the TraceEngine fetch round-trip. Reuses
-# this job's ClickHouse 26.8 container.
+# this job's ClickHouse 26.11 container.
 traces_point_read	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test traces_point_read
 # Issue #57 AC3/AC5: spawns the real `pulsusdb` binary and drives
 # `GET /api/traces/v1/search` end-to-end — exact trace-ID sets for
 # the pre-committed q= cases, legacy-params equivalence, ordering/
 # tiebreak, cap/partial contract, scan-budget 422. Wired here by
 # issue #58 — the step was omitted when #57 landed. Reuses this job's
-# ClickHouse 26.8 container.
+# ClickHouse 26.11 container.
 traces_search_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traces_search_live -p pulsus-server --test traces_search_live
 live_schema	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_schema
 live_profile_views	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_profile_views
@@ -136,27 +136,27 @@ profileql_adhoc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123
 # `/api/traces/v1/trace/{traceId}[/json]` fetch surface end-to-end —
 # OTLP ingest seed, JSON/protobuf negotiation (incl. the 406
 # mapping), dedup, short-id resolution, canonical ordering. Reuses
-# this job's ClickHouse 26.8 container.
+# this job's ClickHouse 26.11 container.
 traces_api_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traces_api_live -p pulsus-server --test traces_api_live
 # Issue #817: spawns the `pulsusdb` binary as a writer and pushes
 # profiles over both transports, the Connect push route and `/ingest`:
 # what each stores per tenant, the request and ingest metrics, and that
 # each push sends one insert and no read. Reuses this job's ClickHouse
-# 26.8 container.
+# 26.11 container.
 profile_push	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run profile_push -p pulsus-server --test profile_push
 # Issue #54 AC5: the OTLP traces round-trip — POST /v1/traces ->
 # TraceWriter (sync) -> exact count()s on every table the landing
 # views fill, plus a FixedString id read-back.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 trace_ingest_roundtrip	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test trace_ingest_roundtrip
 # The profile writer: one push is one landing insert, and the five
 # views fill every profile table off it. Reuses this job's ClickHouse
-# 26.8 container.
+# 26.11 container.
 live_profile_writer	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test live_profile_writer
 # OTLP profiles over HTTP: spawns the `pulsusdb` binary and pushes one
 # profile to /v1development/profiles — what it stores under its tenant,
 # and that the push sends one insert and no read. Reuses this job's
-# ClickHouse 26.8 container.
+# ClickHouse 26.11 container.
 otlp_profiles_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test otlp_profiles_live
 # Issue #822: the profiles differential. Pushes one fixture through
 # every receiver to the spawned binary and to the pinned profiles
@@ -168,7 +168,7 @@ otlp_profiles_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 profileql_differential	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123 PULSUSDB_PROFILEQL_DIFF_URL=http://localhost:14040	cargo test -p pulsus-server --test profileql_differential
 # Issue #816: each signal's OTLP export over gRPC (h2c and TLS h2, gzip and
 # identity) stores the rows its HTTP route stores. Reuses this job's
-# ClickHouse 26.8 container.
+# ClickHouse 26.11 container.
 otlp_grpc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test otlp_grpc
 # Issue #43: multi-endpoint connection spreading + transport-failure
 # failover on ONE node — both SHARD endpoints point at this job's
@@ -194,13 +194,13 @@ live_clickhouse	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123
 # GET /api/traces/v1/service_graph exact JSON edges (client fan-out,
 # messaging vs cross-kind decoy, error failed count, replay + FINAL
 # invariance, Zipkin shared-span correctness). Reuses this job's
-# ClickHouse 26.8 container.
+# ClickHouse 26.11 container.
 traces_graph_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traces_graph_live -p pulsus-server --test traces_graph_live
 # Issue #58 AC8: spawns the real `pulsusdb` binary and drives the
 # §4.3 tags/tag-values surface end-to-end — deduped scoped names,
 # the STORED value type (issue #476), q= superset semantics, the
 # truncation contract, and the zero-payload query_log proof
-# (catalog-only reads). Reuses this job's ClickHouse 26.8 container.
+# (catalog-only reads). Reuses this job's ClickHouse 26.11 container.
 # Issue #476's acceptance case rides this same step: it pushes its
 # corpus, reads the type back, builds the query a client builds from
 # it and re-queries /api/search and /api/metrics/query_range.
@@ -208,7 +208,7 @@ traces_tags_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=1912
 # Issue #36: the live exhaustive API conformance matrix — every
 # mounted route x case-class over loopback HTTP against five
 # `pulsusdb` spawns (mode/auth/compat permutations), reusing this
-# job's ClickHouse 26.8 container. The hermetic drift-guard/docs-gap
+# job's ClickHouse 26.11 container. The hermetic drift-guard/docs-gap
 # half (`route_inventory`) needs no step here — it runs under the
 # `ci` job's plain `cargo test --workspace` above.
 api_conformance	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run api_conformance -p pulsus-server --test api_conformance
@@ -219,12 +219,12 @@ trace_tag_values_differential	pool	all	PULSUSDB_TAG_VALUES_DIFF_URL=http://local
 # the dotted-key escaping, the non-finite doubles, the resource
 # identity, and the two catalogs. It could not run until the type
 # parser read a named tuple (issue #585, `vendor/clickhouse-types`).
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 trace_rows_v2	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test trace_rows_v2
 # Issues #584 to #586: the trace landing table, its five views, the
 # five tables the TraceQL reads query, their sorting keys and codecs,
 # the six deduplication windows and the three saturating TTLs. Reuses
-# this job's 26.8 container.
+# this job's 26.11 container.
 live_traces_v2	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_traces_v2
 # Issue #586: the trace write path on the landing table — one push is
 # one insert, the three per-push ceilings, the admission over the
@@ -232,7 +232,7 @@ live_traces_v2	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	
 # refusal containers. Every case but one is hermetic;
 # the one that is not reads `system.asynchronous_insert_log`, which is
 # the only observable that tells a synchronous insert from a queued one.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 trace_landing	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test trace_landing
 live_cityhash	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-model --test live_cityhash
 # Spawns the real `pulsusdb` binary against this job's ClickHouse
@@ -252,20 +252,20 @@ live_server	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	car
 # empty-day pair with a query_log assertion that the span read
 # really ran. The reference's half of the same fixture is replayed
 # by the oracle leg in the differential job. Reuses this job's
-# ClickHouse 26.8 container.
+# ClickHouse 26.11 container.
 traces_tag_values_narrow_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traces_tag_values_narrow_live -p pulsus-server --test traces_tag_values_narrow_live
 # Issue #58 AC9 (Tier-1, scale-invariant): the tag-discovery index
 # gates on the exact tags_sql shapes — strict (scope)/(scope, key)
 # primary-key-prefix pruning for the scoped shapes (two-shape
 # query_log comparison), the two unscoped degraded paths recorded.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 traces_tags_explain	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test traces_tags_explain
 # Issue #75: the Zipkin v2 JSON ingest round-trip — ingest_zipkin ->
 # zipkin::to_otlp -> the landing decode -> TraceWriter (sync) ->
 # ClickHouse. Proves fingerprint identity (Zipkin summary columns
 # byte-identical to the equivalent OTLP ingest) and shared-span
 # storage (a shared RPC span stores both the SERVER and CLIENT sides).
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 zipkin_ingest_roundtrip	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test zipkin_ingest_roundtrip
 # Issue #803: startup checks move off a server that fails them.
 live_startup_failover	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test live_startup_failover
@@ -274,7 +274,7 @@ live_startup_failover	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT
 # run time — no committed keys) and proves the inbound TLS listener
 # end-to-end: /ready reaches 200 over TLS, a plaintext GET on the
 # TLS port gets no valid HTTP response, and /config over TLS shows
-# both path fields. Reuses this job's ClickHouse 26.8 container.
+# both path fields. Reuses this job's ClickHouse 26.11 container.
 tls_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run tls_live -p pulsus-server --test tls_live
 # Issue #583 (requirement R9), the compile-side half: one window
 # compiled five ways — search, trace fetch, tag-value read, metrics

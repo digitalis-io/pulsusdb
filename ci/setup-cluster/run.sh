@@ -30,8 +30,8 @@ root=$(cd "$here/../.." && pwd)
 target=${CARGO_TARGET_DIR:-$root/target}
 work=$(mktemp -d)
 
-SERVER_IMAGE=docker.io/clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
-KEEPER_IMAGE=docker.io/clickhouse/clickhouse-keeper@sha256:112ce72cf0ad4c48b5884159d40c4821914c06e3df3e73da61a5b69398960c63
+SERVER_IMAGE=docker.io/clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
+KEEPER_IMAGE=docker.io/clickhouse/clickhouse-keeper@sha256:b321d61271eed512bae2b2c88580ff98375e4a6dfe1a0bea728d388406361a3c
 STORE_IMAGE=docker.io/rustfs/rustfs@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
 
 # Test-only secrets, set in each server's environment as setup.md's step 2 says.
@@ -185,6 +185,7 @@ start_server() {
     done
     # shellcheck disable=SC2086
     $RT run -d --name "${P}ch$i" --network "${P}net" --ip "$ip" $mounts \
+        -v "$root/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/zz-ci-server.xml:ro" \
         -v "$tls:/etc/ch:ro" \
         -e CLICKHOUSE_INTERSERVER_SECRET=$INTERSERVER \
         -e PULSUS_CLICKHOUSE_PASSWORD="$PULSUS_CLICKHOUSE_PASSWORD" \

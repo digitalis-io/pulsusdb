@@ -2281,7 +2281,7 @@ So a re-take at the default **refuses a statement the shipped reader would run**
 metered column by anywhere between 0% and 48% on the same statement. Two competent
 measurements of §9.7's headline figure landed a factor of 4.7 apart for exactly this reason, and
 neither was wrong about what it measured. `search_settings_pin_the_layer_1_budget_contract`
-(`crates/pulsus-read/src/traces/exec.rs:2762`) is what keeps 4,096 shipped: it asserts that the
+(`crates/pulsus-read/src/traces/exec.rs:2811`) is what keeps 4,096 shipped: it asserts that the
 rendered search settings contain the substring `max_block_size` and the substring `4096` — as two
 independent substring checks, not bound to each other, so it would not catch a different value
 arriving beside a stray `4096`.
@@ -2439,7 +2439,7 @@ between two takes, is over statements and granules. Rows read and metered bytes 
 rather than checked, and they are outside it because they were measured to be, not because
 excluding them was convenient.**
 
-`search_settings_pin_the_layer_1_budget_contract` (`crates/pulsus-read/src/traces/exec.rs:2762`)
+`search_settings_pin_the_layer_1_budget_contract` (`crates/pulsus-read/src/traces/exec.rs:2811`)
 is what keeps 4,096 shipped, and it is worth knowing exactly how much it keeps: it asserts that the
 rendered search settings contain the substring `max_block_size` and the substring `4096`, as two
 independent checks that are not bound to each other. It would not catch a different block size
@@ -5360,7 +5360,7 @@ with `PULSUS_TEST_CLICKHOUSE` unset it printed `Starting 14 tests across 1 binar
 `14 tests run: 14 passed, 0 skipped`, exit 0 — **and that green is not evidence of anything**,
 because each test self-skips internally when the variable is absent. The binary exists — run here it printed `Starting 14 tests` — and CI runs the whole of it with
 `cargo test -p pulsus-read --test query_log_gates` in the `schema-it` job, with the variable set
-(`.github/workflows/ci.yml:1033-1037`). A local run without it proves nothing, and this document
+(`ci/suites/schema-it-logql.tsv:8`). A local run without it proves nothing, and this document
 does not count it.
 
 **The first is vacuous until a later change even after #492 part 1 writes it.** At base the golden corpus

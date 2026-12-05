@@ -21,7 +21,7 @@
 //!
 //! ```text
 //! podman run -d --rm --name pulsus-ch-patterns -p 19123:8123 \
-//!     clickhouse/clickhouse-server:26.8.21.10
+//!     clickhouse/clickhouse-server:26.11.11.13
 //! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-read --test patterns_explain
 //! podman rm -f pulsus-ch-patterns
 //! ```

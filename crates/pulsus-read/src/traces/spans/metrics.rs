@@ -1158,13 +1158,21 @@ fn instant_sql(plan: &TraceMetricsPlan, shape: &Shape, read: &Read, max_series: 
             v = shape.value(read, plan.window_seconds())
         )
     };
+    let compare = shape.compare("v");
     if shape.grouped {
+        // The cap and the comparison as one arithmetic predicate: `+` does
+        // not short-circuit, so the cap is evaluated on every row even when
+        // the comparison excludes it. ClickHouse 26.11 merges two separate
+        // layers and evaluates the comparison first.
+        let keep = match &compare {
+            Some(c) => format!("(over + toUInt8({c})) = 1"),
+            None => "over = 0".to_string(),
+        };
         sql = format!(
             "SELECT g, o, v FROM (SELECT g, o, v, throwIf(count() OVER () > {max_series}, \
-             '{SERIES_CAP_MESSAGE}') AS over FROM ({sql})) WHERE over = 0"
+             '{SERIES_CAP_MESSAGE}') AS over FROM ({sql})) WHERE {keep}"
         );
-    }
-    if let Some(c) = shape.compare("v") {
+    } else if let Some(c) = compare {
         sql = format!("SELECT g, o, v FROM ({sql})\nWHERE {c}");
     }
     if let Some((dir, n)) = shape.ranking() {

@@ -4,7 +4,7 @@
 # scale-invariant system.query_log ratio gate for the logs read path
 # (CI-scale corpus). Includes issue #261's /detected_labels fan-in
 # identity: the aggregation returns one row per distinct KEY at any
-# value cardinality. Reuses this job's ClickHouse 26.8 container.
+# value cardinality. Reuses this job's ClickHouse 26.11 container.
 query_log_gates	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test query_log_gates
 # SCOPED to the one test that talks to the reference. The suite's
 # binary also holds four live-DATABASE tests, and running the whole
@@ -20,14 +20,14 @@ categorize_labels_capture	pool	not-pull-request	PULSUSDB_LOGQL_DIFF_URL=http://l
 # label-set pairs ingested through the shipped push routes. The defect
 # this issue removes is invisible in any SQL text — it is a `200` with
 # the wrong series' data — so the check is the answer. Reuses this
-# job's 26.8 container.
+# job's 26.11 container.
 fingerprint_collision_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test fingerprint_collision_live
 # Issue #498: every `Row` struct that carries a fingerprint, read back
 # through the `UInt128` column it reads. The client validates a row
 # type per STATEMENT, so one row per table proves nothing about the
 # other structs reading the same table — this suite drives one
 # statement per struct at the four 2^64 boundary values. Reuses this
-# job's 26.8 container.
+# job's 26.11 container.
 live_fingerprint_rowbinary	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test live_fingerprint_rowbinary
 # Issue #77 (M6-14): spawns the real `pulsusdb` binary with
 # PULSUS_COMPAT_ENDPOINTS on, pushes a stream to /loki/api/v1/push in
@@ -35,7 +35,7 @@ live_fingerprint_rowbinary	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP
 # correctness gate live: the pushed stream is queryable via LogQL
 # query_range (native + /loki alias) and appears in
 # /api/logs/v1/tail with its exact entries + labels. Reuses this
-# job's ClickHouse 26.8 container.
+# job's ClickHouse 26.11 container.
 loki_push_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run loki_push_live -p pulsus-server --test loki_push_live
 # Issue #87: this step and the API-suite steps below run via
 # ci/test-summary.sh (cargo-nextest + JUnit) so their per-suite
@@ -57,7 +57,7 @@ logql_metadata_filter_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP
 # the first-page start bound and slice-bounded backlog scans proven
 # from system.query_log, the live slow-consumer eviction/accounting
 # contract, the tail-vs-range differential, and the
-# /loki/api/v1/tail alias. Reuses this job's ClickHouse 26.8
+# /loki/api/v1/tail alias. Reuses this job's ClickHouse 26.11
 # container.
 logs_tail_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run logs_tail_live -p pulsus-server --test logs_tail_live
 # Issue #544: the writer-side half — every stored metadata text is
@@ -88,7 +88,7 @@ logql_regex_accept_matrix	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost:1310
 # doubled while `rate` looked right. The check is the answer, on
 # every reader — the raw range, the rollup, the volume endpoint and
 # the pattern counts — plus a control with `PULSUS_INGEST_DEDUP=false`
-# that must show the doubling. Reuses this job's 26.8 container.
+# that must show the doubling. Reuses this job's 26.11 container.
 #
 # `--test-threads=1`: the suite spawns a server per test on fixed
 # loopback ports, and one of its tests restarts a server on the same
@@ -96,7 +96,7 @@ logql_regex_accept_matrix	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost:1310
 push_dedup_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-server --test push_dedup_live -- --test-threads=1
 # Issue #11: docs/schemas.md §9's "EXPLAIN indexes = 1 output for the
 # canonical queries is snapshot-tested" gate for the LogQL read path —
-# reuses this job's ClickHouse 26.8 container verbatim.
+# reuses this job's ClickHouse 26.11 container verbatim.
 explain_indexes	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test explain_indexes
 # Issue #463: the PulsusDB half of the categorise-labels
 # differential. The reference half of the same file runs on the
@@ -143,7 +143,7 @@ ingest_fidelity	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123
 # emits their SQL, so only a live suite can see a rendering defect.
 logql_line_filter_differential	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test logql_line_filter_differential
 # Issue #455: the invalid-UTF-8 substitution differential. Spawns
-# the built `pulsusdb` binary against this job's ClickHouse 26.8 on
+# the built `pulsusdb` binary against this job's ClickHouse 26.11 on
 # 19123 with PULSUS_COMPAT_ENDPOINTS on, pushes the SAME seed to
 # both stores over /loki/api/v1/push, then compares the
 # `__error_details__` label and the log line at
@@ -186,7 +186,7 @@ logqltest_replay	pool	dispatch-or-schedule	PULSUSDB_LOGQL_DIFF_URL=http://localh
 # answered from that window rather than the calendar month, and —
 # separately named because it discriminates a different wrong fix —
 # a line whose rollup bucket STARTS BEFORE `start` still counts.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 logs_detected_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run logs_detected_live -p pulsus-server --test logs_detected_live
 rollup_differential	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test rollup_differential
 logql_differential	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost:13100	cargo test -p pulsus-logql --test logql_differential
@@ -240,7 +240,7 @@ logql_pattern_expr_matrix	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost:1310
 # count and the raw route.
 rollup_route_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test rollup_route_live
 # Issue #277: the `variants(...)` skip-and-warn leg. Spawns the real
-# `pulsusdb` binary against this job's ClickHouse 26.8 on 19123,
+# `pulsusdb` binary against this job's ClickHouse 26.11 on 19123,
 # seeds a 501-group dataset into BOTH stores, and asserts at the
 # HTTP surface that a breaching variant is skipped with a 200 and a
 # `warnings` array rather than failing the query — plus that the
@@ -278,14 +278,14 @@ detected_level_reference_cases	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost
 # `| line_format "{{ __timestamp__ }}"` response text. The hermetic
 # suites cannot see this: removing the install call from serve::run
 # leaves every one of them green. Reuses this
-# job's ClickHouse 26.8 container.
+# job's ClickHouse 26.11 container.
 template_timezone_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run template_timezone_live -p pulsus-server --test template_timezone_live
 # Issue #169: /api/logs/v1/volume — seeded exact per-key bytes in
 # series/labels modes, targetLabels regroup, post-sort limit
 # truncation, the zero-body-read pushdown proof from
 # X-Pulsus-Explain stage SQL (log_metrics_5s only, never
 # log_samples), and /loki/api/v1/index/volume byte-identity.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 logs_volume_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run logs_volume_live -p pulsus-server --test logs_volume_live
 # Issue #171 (M7-C3): the `/api/logs/v1/patterns` Tier-1 gate — the
 # `(fingerprint, bucket_ns, pattern)` PK prefix time-key pruning (narrow
@@ -314,7 +314,7 @@ series_stream_cap	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=191
 # the adjudicated partition-count proxy), the Tier-1 rollup-vs-raw
 # pushdown routing gate from X-Pulsus-Explain stage SQL, and
 # /loki/api/v1/index/stats byte-identity. Reuses this
-# job's ClickHouse 26.8 container.
+# job's ClickHouse 26.11 container.
 logs_stats_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run logs_stats_live -p pulsus-server --test logs_stats_live
 # Issue #392: the identifier rune set — general category `L`, plus
 # `Nd` in non-leading position, which is Go `text/scanner`'s default
@@ -362,5 +362,5 @@ structured_metadata_collisions	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost
 # a >256 KiB rendered stage2/sample_fetch_multi SQL text fails to
 # parse under ClickHouse's server-default max_query_size and
 # succeeds once the raised product setting is applied. Reuses this
-# job's ClickHouse 26.8 container.
+# job's ClickHouse 26.11 container.
 query_text_cap_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test query_text_cap_live

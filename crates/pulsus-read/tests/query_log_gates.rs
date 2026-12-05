@@ -29,7 +29,7 @@
 //!
 //! ```text
 //! podman run -d --rm --name pulsus-ch-test -p 19123:8123 -p 19000:9000 \
-//!     clickhouse/clickhouse-server:26.8.21.10
+//!     clickhouse/clickhouse-server:26.11.11.13
 //! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-read --test query_log_gates
 //! podman rm -f pulsus-ch-test
 //! ```
@@ -6967,7 +6967,7 @@ const SELECTION_GOLDEN: &str = "crates/pulsus-read/tests/golden/logql_selection_
 /// alone leaves this constant standing and B2 fails, so the author has to
 /// move a source line in the same change and the diff carries both.
 const PINNED_SELECTION_STATEMENTS: &str =
-    "5244a71a08e26f01e823b38b6f1415f8c3c3a4bc56b1d9bac28e67fbd37f260f";
+    "2431597ae71eaf06f67e6a4d2e6c25b50e5f3341fcd1dafca82f8ef93b75462d";
 
 /// One grid point, on a step boundary: 2030-01-01T00:00:00Z.
 ///
