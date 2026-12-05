@@ -1550,8 +1550,14 @@ async fn the_recent_tail_gate() {
     let ranks = bucket_ranks(&series);
     eprintln!("[tail gate] {} series", series.len());
 
-    let api: [u16; 3] = [31_969, 31_970, 31_971];
-    let peer: [u16; 3] = [31_972, 31_973, 31_974];
+    let a_port: u16 = 31_969;
+    let b_port: u16 = 31_970;
+    let c_port: u16 = 31_971;
+    let a_peer_port: u16 = 31_972;
+    let b_peer_port: u16 = 31_973;
+    let c_peer_port: u16 = 31_974;
+    let api = [a_port, b_port, c_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port];
     let z_port: u16 = 31_975;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_tail")).await;
     let list = ["a", "b", "c"]

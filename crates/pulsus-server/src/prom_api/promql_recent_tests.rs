@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
 use pulsus_read::metrics::read_cache::{
-    self, CacheKey, Header, RangeRequest, ReadCache, ReadCacheConfig,
+    self, CacheKey, Header, RangeRequest, ReadCache, ReadCacheConfig, answer_range_on,
 };
 use pulsus_read::metrics::rollup::{Level, LevelSlot, Levels};
 use pulsus_read::{
@@ -3342,7 +3342,9 @@ impl H2r {
             retention_floor_ms: Some(i64::MIN),
             sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
         };
-        let a = read_cache::answer_range_on(cache, engine, &h.tenant, &expr, req)
+        // The function `run_range_query` calls, imported by name: the source
+        // check of its one production call site reads this file too.
+        let a = answer_range_on(cache, engine, &h.tenant, &expr, req)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         CachedSide {
