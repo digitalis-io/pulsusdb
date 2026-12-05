@@ -258,7 +258,25 @@ impl SelectorSpec {
     /// `smoothed` reaches back its range only, every other selector as far
     /// as [`SelectorSpec::fetch_window`].
     pub fn memory_window(&self, p: &PlanParams) -> (i64, i64) {
-        self.fetch_window(p)
+        let (fetch_lo, fetch_hi) = self.fetch_window(p);
+        let hi = match self.fetch.at_ms {
+            Some(_) => fetch_hi,
+            None => {
+                let last = if p.step_ms > 0 {
+                    p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms
+                } else {
+                    p.end_ms
+                };
+                let upper_extra = if self.smoothed { p.lookback_ms } else { 0 };
+                last - self.fetch.total_offset_ms + upper_extra
+            }
+        };
+        let lo = if self.range_ms.is_some() && !self.anchored && !self.smoothed {
+            fetch_lo + p.lookback_ms
+        } else {
+            fetch_lo
+        };
+        (lo, hi)
     }
 }
 

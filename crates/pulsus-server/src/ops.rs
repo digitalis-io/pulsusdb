@@ -260,12 +260,14 @@ fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache
     metrics::counter!("pulsus_read_cache_poll_failures_total").absolute(snap.poll_failures_total);
 }
 
-/// Issue #917: the memory route's outcomes, every one from the first
-/// scrape, and the recent store's size and evictions.
+/// Issue #917: the memory route's outcomes, instant and range, every one
+/// from the first scrape, and the recent store's size and evictions.
 fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
     for outcome in pulsus_read::Outcome::ALL {
         metrics::counter!("pulsus_recent_requests_total", "outcome" => outcome.label())
             .absolute(route.outcome_total(outcome));
+        metrics::counter!("pulsus_recent_range_requests_total", "outcome" => outcome.label())
+            .absolute(route.range_outcome_total(outcome));
     }
     metrics::gauge!("pulsus_recent_bytes").set(route.store.bytes() as f64);
     metrics::gauge!("pulsus_recent_series").set(route.store.series() as f64);

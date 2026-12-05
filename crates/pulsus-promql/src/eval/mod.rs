@@ -222,7 +222,7 @@ impl ByteBound {
         Arc::new(ByteBound {
             limit,
             held: AtomicU64::new(base),
-            tripped: AtomicBool::new(false),
+            tripped: AtomicBool::new(base > limit),
             charges: AtomicU64::new(0),
         })
     }
@@ -242,7 +242,15 @@ impl ByteBound {
         self.charges.load(Ordering::Relaxed)
     }
 
-    fn charge(&self, _bytes: u64) {}
+    /// One step's charge: `bytes` more held, and tripped once the count
+    /// passes the limit.
+    fn charge(&self, bytes: u64) {
+        self.charges.fetch_add(1, Ordering::Relaxed);
+        let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if held > self.limit {
+            self.tripped.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Cooperative cancellation, checked at eval-loop checkpoints (issue #93):
@@ -295,15 +303,28 @@ impl CancelToken {
         self.flag
             .as_deref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
+            || self.bound.as_deref().is_some_and(ByteBound::tripped)
     }
 
     /// Issue #917: charges one step's `bytes`; nothing without a bound.
-    #[allow(dead_code)]
     fn charge(&self, bytes: u64) {
         if let Some(b) = &self.bound {
             b.charge(bytes);
         }
     }
+}
+
+/// Issue #917: what a series' labels and name hold, as the memory route
+/// counts them: the pair slots by capacity, each key's and value's
+/// capacity, and the name's.
+fn held_label_bytes(labels: &Labels, name: Option<&String>) -> usize {
+    labels.0.capacity() * std::mem::size_of::<(String, String)>()
+        + labels
+            .0
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()
+        + name.map_or(0, String::capacity)
 }
 
 /// Evaluates `plan` against `data` — pure, no I/O. Returns the value
@@ -574,6 +595,9 @@ fn evaluate_counted_with(
         if caches.cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
+        // Issue #917: what this step allocates, by capacity, charged at its
+        // end.
+        let mut step_bytes = 0usize;
         let tau = match fill {
             Some(f) if t <= f.until_ms => -(-t).div_euclid(f.width_ms) * f.width_ms,
             _ => t,
@@ -583,16 +607,23 @@ fn evaluate_counted_with(
                 Held::Vector(rows) => {
                     saw_vector = true;
                     for (i, v, h) in rows {
+                        if let Some(h) = h {
+                            step_bytes += h.bytes();
+                        }
+                        let cap = acc[*i].1.capacity();
                         acc[*i].1.push(Point {
                             t_ms: t,
                             v: *v,
                             h: h.clone(),
                         });
+                        step_bytes += (acc[*i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                 }
                 Held::Scalar(v) => {
                     saw_scalar = true;
+                    let cap = scalar_points.capacity();
                     scalar_points.push(Point::float(t, *v));
+                    step_bytes += (scalar_points.capacity() - cap) * std::mem::size_of::<Point>();
                 }
             },
             _ => match eval_step(
@@ -607,26 +638,41 @@ fn evaluate_counted_with(
                     saw_vector = true;
                     let mut rows = Vec::new();
                     for s in v {
+                        let (index_cap, acc_cap) = (index.capacity(), acc.capacity());
+                        let mut inserted = None;
                         let i = match index.entry((s.metric_name, s.labels)) {
                             Entry::Occupied(e) => *e.get(),
                             // First step wins (the latch): later steps only
                             // append points.
                             Entry::Vacant(e) => {
+                                inserted = Some(held_label_bytes(&e.key().1, e.key().0.as_ref()));
                                 acc.push((s.drop_name, Vec::new()));
                                 *e.insert(acc.len() - 1)
                             }
                         };
+                        if let Some(labels) = inserted {
+                            step_bytes += (acc.capacity() - acc_cap)
+                                * std::mem::size_of::<(bool, Vec<Point>)>()
+                                + (index.capacity() - index_cap)
+                                    * (std::mem::size_of::<(SeriesIdentity, usize)>() + 1)
+                                + labels;
+                        }
                         if fill.is_some() {
                             rows.push((i, s.v, s.h.clone()));
+                        }
+                        if let Some(h) = &s.h {
+                            step_bytes += h.bytes();
                         }
                         // M7-A5a: the histogram channel rides the range
                         // materialization step point (the second selection
                         // site) verbatim; float steps carry `h: None`.
+                        let cap = acc[i].1.capacity();
                         acc[i].1.push(Point {
                             t_ms: t,
                             v: s.v,
                             h: s.h,
                         });
+                        step_bytes += (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                     if fill.is_some() {
                         held = Some((tau, Held::Vector(rows)));
@@ -634,7 +680,9 @@ fn evaluate_counted_with(
                 }
                 StepValue::Scalar(v) => {
                     saw_scalar = true;
+                    let cap = scalar_points.capacity();
                     scalar_points.push(Point::float(t, v));
+                    step_bytes += (scalar_points.capacity() - cap) * std::mem::size_of::<Point>();
                     if fill.is_some() {
                         held = Some((tau, Held::Scalar(v)));
                     }
@@ -649,6 +697,7 @@ fn evaluate_counted_with(
                 }
             },
         }
+        caches.cancel.charge(step_bytes as u64);
         t += p.step_ms;
     }
 
@@ -2403,6 +2452,9 @@ fn selector_range(
         if slot.len() != read.len() {
             *slot = vec![None; read.len()];
         }
+        // Issue #917: what this step allocates, by capacity, charged at its
+        // end.
+        let mut step_bytes = 0usize;
         for (k, series) in read.iter().enumerate() {
             let Some(sample) = staleness::instant_value(&series.samples, eff_t, p.lookback_ms)
             else {
@@ -2412,7 +2464,10 @@ fn selector_range(
                 Some(i) => i,
                 None => {
                     let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                    let (index_cap, out_cap) = (index.capacity(), out.capacity());
+                    let mut created = false;
                     let i = *index.entry((name, &series.labels)).or_insert_with(|| {
+                        created = true;
                         out.push(RangeSeries {
                             labels: series.labels.clone(),
                             metric_name: name.map(str::to_owned),
@@ -2421,16 +2476,29 @@ fn selector_range(
                         });
                         out.len() - 1
                     });
+                    if created {
+                        step_bytes += (out.capacity() - out_cap)
+                            * std::mem::size_of::<RangeSeries>()
+                            + (index.capacity() - index_cap)
+                                * (std::mem::size_of::<((Option<&str>, &Labels), usize)>() + 1)
+                            + held_label_bytes(&out[i].labels, out[i].metric_name.as_ref());
+                    }
                     slot[k] = Some(i);
                     i
                 }
             };
+            if let Some(h) = &sample.h {
+                step_bytes += h.bytes();
+            }
+            let cap = out[i].points.capacity();
             out[i].points.push(Point {
                 t_ms: t,
                 v: sample.v,
                 h: sample.h,
             });
+            step_bytes += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
         }
+        cancel.charge(step_bytes as u64);
         t += p.step_ms;
     }
     out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));

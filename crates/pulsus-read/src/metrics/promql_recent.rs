@@ -1,13 +1,15 @@
-//! Issue #917: the memory route for instant PromQL queries.
+//! Issue #917: the memory route for PromQL instant requests and range
+//! evaluations.
 //!
-//! An instant query whose every selector names one metric the label cache
-//! lists, with no subquery and no `info()`, that no rollup level serves,
-//! and whose whole window lies in what every listed server's recent store
-//! vouches for, is answered from those stores: its series resolve in the
-//! label cache, their samples come from this server's store and from every
-//! other server `PULSUS_PEERS` lists instead of a statement, they merge by
-//! the read path's per-millisecond rule, and the evaluation runs in process.
-//! No statement is sent. Anything else declines, and today's path answers.
+//! An instant request or range evaluation whose every selector names one
+//! metric the label cache lists, with no subquery and no `info()`, that no
+//! rollup level serves, and whose whole window lies in what every listed
+//! server's recent store vouches for, is answered from those stores: its
+//! series resolve in the label cache, their samples come from this server's
+//! store and from every other server `PULSUS_PEERS` lists instead of a
+//! statement, they merge by the read path's per-millisecond rule, and the
+//! evaluation runs in process. No statement is sent. Anything else
+//! declines, and today's path answers.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -19,22 +21,23 @@ use futures::StreamExt;
 use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
-    Annotations, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue, RangeSeries,
-    Sample, SelectorId, SeriesData,
+    Annotations, ByteBound, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue,
+    RangeSeries, Sample, SelectorId, SeriesData,
 };
 use pulsus_recent::peer::{Bytes, CallResult, PeerClock, PeerFailure, Peers, TokioClock};
 use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
-use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent};
+use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
 use super::labels::LabelledResolution;
 use super::matcher::{DataWindow, LabelMatcher};
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 use crate::logql::exec::QueryResult;
 
-/// What one instant request on a server with a route came to: the
-/// `outcome` label of `pulsus_recent_requests_total`.
+/// What one instant request or range evaluation on a server with a route
+/// came to: the `outcome` label of `pulsus_recent_requests_total` and
+/// `pulsus_recent_range_requests_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Answered from memory.
@@ -128,6 +131,8 @@ pub struct RecentRoute {
     /// TEST SEAM: the most bytes of rows a request held at once before
     /// evaluation.
     held_peak: Arc<AtomicU64>,
+    /// TEST SEAM: the last evaluation's byte bound, `(held, charges)`.
+    last_bound: std::sync::Mutex<(u64, u64)>,
 }
 
 impl RecentRoute {
@@ -149,6 +154,7 @@ impl RecentRoute {
                 &pulsus_recent::buckets::REQUEST_BYTES_BOUNDS,
             ),
             held_peak: Arc::new(AtomicU64::new(0)),
+            last_bound: std::sync::Mutex::new((0, 0)),
         }
     }
 
@@ -173,28 +179,43 @@ impl RecentRoute {
         self.slots.available_permits()
     }
 
-    /// Counts one request with `outcome`.
+    /// Counts one instant request with `outcome`.
     pub fn count(&self, outcome: Outcome) {
         self.outcomes[outcome.index()].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The requests counted with `outcome`.
+    /// The instant requests counted with `outcome`.
     pub fn outcome_total(&self, outcome: Outcome) -> u64 {
         self.outcomes[outcome.index()].load(Ordering::Relaxed)
     }
 
     /// Counts one range evaluation with `outcome`.
-    pub fn count_range(&self, _outcome: Outcome) {}
+    pub fn count_range(&self, outcome: Outcome) {
+        self.range_outcomes[outcome.index()].fetch_add(1, Ordering::Relaxed);
+    }
 
     /// The range evaluations counted with `outcome`.
-    pub fn range_outcome_total(&self, _outcome: Outcome) -> u64 {
-        0
+    pub fn range_outcome_total(&self, outcome: Outcome) -> u64 {
+        self.range_outcomes[outcome.index()].load(Ordering::Relaxed)
+    }
+
+    /// Counts one request of `kind` with `outcome`.
+    fn count_kind(&self, kind: Kind, outcome: Outcome) {
+        match kind {
+            Kind::Instant => self.count(outcome),
+            Kind::Range => self.count_range(outcome),
+        }
     }
 
     /// TEST SEAM: the last evaluation's byte bound, `(held, charges)`.
     #[doc(hidden)]
     pub fn last_bound(&self) -> (u64, u64) {
-        (0, 0)
+        *self.last_bound.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn note_bound(&self, bound: &ByteBound) {
+        *self.last_bound.lock().unwrap_or_else(|p| p.into_inner()) =
+            (bound.held(), bound.charges());
     }
 
     pub(crate) fn max_request_bytes(&self) -> u64 {
@@ -242,10 +263,12 @@ fn rows_bytes(c: &GatherCounts) -> u64 {
     (nf * size_of::<SampleRow>() + nh * size_of::<HistSampleRow>()) as u64 + c.hist_heap_bytes
 }
 
-// -- the instant route (§6) -------------------------------------------------
+// -- the route (§6) ---------------------------------------------------------
 
 /// One selector the route reads: its id, name, matchers, series ids
-/// (ascending), their labels, and its window `(lo, hi]`.
+/// (ascending), their labels, and the window `(lo, hi]` its samples are
+/// read over: a range evaluation's required window, an instant request's
+/// fetch window.
 struct Selected<'p> {
     id: SelectorId,
     name: String,
@@ -254,6 +277,10 @@ struct Selected<'p> {
     labels: HashMap<Fingerprint, LabelSet>,
     lo: i64,
     hi: i64,
+    /// Rule H: a range evaluation's read that starts later than its fetch
+    /// window, under a histogram accessor; it declines (`shape`) when a
+    /// source holds a native histogram for it.
+    hist_rule: bool,
     /// The metric's name prefix; `None` when the selector reads no series,
     /// and is left out of the reads.
     name_prefix: Option<u32>,
@@ -310,12 +337,26 @@ impl Rows {
 struct PeerSink<'a> {
     rows: &'a mut Rows,
     of_read: &'a [usize],
+    /// Per read, rule H.
+    hist_rule: &'a [bool],
     unrequested: Vec<Vec<Fingerprint>>,
     limit: u64,
+    /// The answer was refused by rule H.
+    hist_refused: bool,
 }
 
 impl AnswerSink for PeerSink<'_> {
     fn counts(&mut self, counts: &[ReadCounts]) -> bool {
+        // Rule H: a native histogram for a narrowed read under a histogram
+        // accessor.
+        if counts
+            .iter()
+            .zip(self.hist_rule)
+            .any(|(c, rule)| *rule && c.hists > 0)
+        {
+            self.hist_refused = true;
+            return false;
+        }
         // What the caller will hold once this answer is copied: the rows
         // and ids it holds, and this answer's rows and ids. Its histograms'
         // heap is counted once they are decoded.
@@ -539,29 +580,43 @@ pub(crate) enum Verdict {
 /// The verdict on an evaluation: its result, whether its byte bound
 /// tripped, and the merged series' and result's bytes against `limit`.
 pub(crate) fn eval_verdict<T>(
-    _result: &Result<T, ReadError>,
-    _tripped: bool,
-    _post_bytes: u64,
-    _limit: u64,
+    result: &Result<T, ReadError>,
+    tripped: bool,
+    post_bytes: u64,
+    limit: u64,
 ) -> Verdict {
-    Verdict::Served
+    match result {
+        Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => {
+            Verdict::Declined(Outcome::OverLimitEval)
+        }
+        Err(ReadError::Promql(PromqlError::Cancelled)) => Verdict::Gone,
+        Err(_) => Verdict::Declined(Outcome::Error),
+        Ok(_) if tripped || post_bytes > limit => Verdict::Declined(Outcome::OverLimitEval),
+        Ok(_) => Verdict::Served,
+    }
 }
 
 impl MetricsEngine {
-    /// An instant query answered from memory — this server's and every
-    /// other listed server's — or declined. `Ok(Some(..))` is the answer,
-    /// and no statement was sent; `Ok(None)` declines, counted with its
-    /// outcome except for a plan with no selector; `Err` only when the
-    /// client is gone.
-    pub(super) async fn recent_instant(
+    /// An instant request or range evaluation answered from memory — this
+    /// server's and every other listed server's — or declined.
+    /// `Ok(Some(..))` is the answer and its plan facts, and no statement was
+    /// sent; `Ok(None)` declines, counted with its outcome under its kind
+    /// except for a plan with no selector; `Err` only when the client is
+    /// gone.
+    pub(super) async fn recent_eval(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
         expr: &Expr,
         p: &MetricQueryParams,
-    ) -> Result<Option<(QueryResult, Annotations)>, ReadError> {
+    ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
+        let kind = if p.step_ms == 0 {
+            Kind::Instant
+        } else {
+            Kind::Range
+        };
         let decline = |outcome: Outcome| {
-            route.count(outcome);
+            route.count_kind(kind, outcome);
             let _ = self.recent_outcome.set(outcome);
             Ok(None)
         };
@@ -581,15 +636,40 @@ impl MetricsEngine {
         if pulsus_promql::has_subquery_or_info(&plan.root) {
             return decline(Outcome::Shape);
         }
-        // 3 (Q2)
+        // 3 (Q2): an instant request by its smallest selector range; a range
+        // evaluation by the whole request's span, as today's routing reads.
         if let Some(levels) = self
             .rollup_levels
             .as_ref()
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty())
-            && super::rollup::instant_resolution(&plan, &levels).is_some()
         {
-            return decline(Outcome::Rollup);
+            let routed = match kind {
+                Kind::Instant => super::rollup::instant_resolution(&plan, &levels).is_some(),
+                Kind::Range => {
+                    super::exec::request_grid_routing(&plan, p, Some(levels), self.request.as_ref())
+                        .is_some()
+                }
+            };
+            if routed {
+                return decline(Outcome::Rollup);
+            }
+        }
+        // 3b (Q3), a range evaluation: this server's bound, before any
+        // label cache read, so a cold request resolves its selectors once.
+        if kind == Kind::Range {
+            let bound = route.store.complete_since(tenant.as_str(), now_ms());
+            let below = plan.selectors.iter().any(|sel| {
+                sel.metric_name.as_deref().is_some_and(|name| {
+                    !matches!(
+                        super::labels::concrete_name_matches(&sel.name_matchers, name),
+                        Ok(false)
+                    )
+                }) && sel.memory_window(&plan.params).0 < bound
+            });
+            if below {
+                return decline(Outcome::Incomplete);
+            }
         }
         // 4 (Q4): every other listed server reported this build and list
         // within the last 5 s.
@@ -609,6 +689,14 @@ impl MetricsEngine {
                     return Err(Outcome::Resolution);
                 };
                 let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
+                // A range evaluation reads each selector's required window.
+                let (read_lo, read_hi, hist_rule) = match kind {
+                    Kind::Instant => (lo, hi, false),
+                    Kind::Range => {
+                        let (w_lo, w_hi) = sel.memory_window(&plan.params);
+                        (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
+                    }
+                };
                 let (pairs, name_prefix) =
                     match super::labels::concrete_name_matches(&sel.name_matchers, name) {
                         Ok(true) => match snap.resolve_labelled(
@@ -638,8 +726,9 @@ impl MetricsEngine {
                     matchers: &sel.matchers,
                     ids,
                     labels: pairs.into_iter().collect(),
-                    lo,
-                    hi,
+                    lo: read_lo,
+                    hi: read_hi,
+                    hist_rule,
                     name_prefix,
                 });
             }
@@ -671,6 +760,7 @@ impl MetricsEngine {
                 }
             })
             .collect();
+        let hist_rule: Vec<bool> = of_read.iter().map(|&i| selected[i].hist_rule).collect();
         let now = now_ms();
         // 6 (Q3): this server's bound.
         let bound = route.store.complete_since(tenant.as_str(), now);
@@ -746,6 +836,7 @@ impl MetricsEngine {
                 let mut predicted: Option<u64> = None;
                 let mut last: Option<(usize, Fingerprint)> = None;
                 let mut uncovered = false;
+                let mut hist_refused = false;
                 let gathered = route.store.gather_listed(
                     tenant.as_str(),
                     now,
@@ -762,6 +853,16 @@ impl MetricsEngine {
                         // not selected.
                         if c.unlisted.iter().any(|&n| n > 0) {
                             uncovered = true;
+                            return false;
+                        }
+                        // Rule H: a native histogram for a narrowed read under
+                        // a histogram accessor.
+                        if c.hists
+                            .iter()
+                            .zip(&hist_rule)
+                            .any(|(&n, &rule)| rule && n > 0)
+                        {
+                            hist_refused = true;
                             return false;
                         }
                         let mut guard = cell.borrow_mut();
@@ -825,6 +926,7 @@ impl MetricsEngine {
                 match gathered {
                     Gathered::Incomplete => return Err(Outcome::Incomplete),
                     Gathered::Declined if uncovered => return Err(Outcome::Resolution),
+                    Gathered::Declined if hist_refused => return Err(Outcome::Shape),
                     Gathered::Declined | Gathered::Stopped => {
                         return Err(Outcome::OverLimitGather);
                     }
@@ -876,8 +978,10 @@ impl MetricsEngine {
                         let mut sink = PeerSink {
                             rows: &mut rows,
                             of_read: &of_read,
+                            hist_rule: &hist_rule,
                             unrequested: Vec::new(),
                             limit,
+                            hist_refused: false,
                         };
                         match wire::decode_answer(&raw, &prefixes, &mut sink) {
                             Ok(AnswerStatus::Complete) => {
@@ -891,7 +995,11 @@ impl MetricsEngine {
                             }
                             Ok(AnswerStatus::Declined) => {
                                 peers.record(peer, CallResult::Ok);
-                                return decline(Outcome::OverLimitGather);
+                                return decline(if sink.hist_refused {
+                                    Outcome::Shape
+                                } else {
+                                    Outcome::OverLimitGather
+                                });
                             }
                             Err(_) => {
                                 peers.record(peer, CallResult::Error);
@@ -990,45 +1098,55 @@ impl MetricsEngine {
             return decline(Outcome::OverLimitMerge);
         }
         // 12: evaluated as today's path evaluates, the slot held until the
-        // evaluation returns.
+        // evaluation returns. Each range step adds what it allocated to the
+        // merged series' bytes, and the evaluation stops at the next step
+        // once they pass the limit.
+        let plan_facts = super::exec::plan_facts_of(&plan);
+        let bound = ByteBound::new(merged, limit);
         let hook = self.recent_eval_hook.clone();
-        let evaluated = super::exec::evaluate_offloaded(
-            &self.eval_gate,
-            plan,
-            data,
-            move |plan, data, token| {
-                let _slot = slot;
-                if let Some(h) = &hook {
-                    h(EvalPhase::Before);
-                }
-                let r = pulsus_promql::evaluate_cancellable(plan, data, token);
-                if let Some(h) = &hook {
-                    h(EvalPhase::After {
-                        cancelled: matches!(r, Err(PromqlError::Cancelled)),
-                    });
-                }
-                r
-            },
-        )
-        .await;
-        let (value, annotations) = match evaluated {
-            Ok(answer) => answer,
-            Err(ReadError::Promql(PromqlError::Cancelled)) => {
-                return Err(ReadError::Promql(PromqlError::Cancelled));
-            }
-            Err(_) => return decline(Outcome::Error),
+        let evaluated = {
+            let bound = Arc::clone(&bound);
+            super::exec::evaluate_offloaded(
+                &self.eval_gate,
+                plan,
+                data,
+                move |plan, data, token| {
+                    let _slot = slot;
+                    if let Some(h) = &hook {
+                        h(EvalPhase::Before);
+                    }
+                    let r =
+                        pulsus_promql::evaluate_cancellable(plan, data, token.with_bound(bound));
+                    if let Some(h) = &hook {
+                        h(EvalPhase::After {
+                            cancelled: matches!(r, Err(PromqlError::Cancelled)),
+                        });
+                    }
+                    r
+                },
+            )
+            .await
         };
+        observed.saw(bound.held());
+        route.note_bound(&bound);
         // The merged series and the result.
-        let evaluated_bytes = merged + result_bytes(&value);
+        let evaluated_bytes = match &evaluated {
+            Ok((value, _)) => merged + result_bytes(value),
+            Err(_) => 0,
+        };
         observed.saw(evaluated_bytes);
-        if evaluated_bytes > limit {
-            return decline(Outcome::OverLimitEval);
+        match eval_verdict(&evaluated, bound.tripped(), evaluated_bytes, limit) {
+            Verdict::Served => {}
+            Verdict::Declined(outcome) => return decline(outcome),
+            Verdict::Gone => return Err(ReadError::Promql(PromqlError::Cancelled)),
         }
-        route.count(Outcome::Served);
+        let (value, annotations) = evaluated?;
+        route.count_kind(kind, Outcome::Served);
         let _ = self.recent_outcome.set(Outcome::Served);
         Ok(Some((
             super::exec::value_to_query_result(value),
             annotations,
+            plan_facts,
         )))
     }
 }

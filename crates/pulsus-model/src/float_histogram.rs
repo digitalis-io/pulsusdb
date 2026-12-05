@@ -128,7 +128,13 @@ impl FloatHistogram {
     /// Issue #917: the bytes this histogram holds, the struct and its
     /// vectors by capacity.
     pub fn bytes(&self) -> usize {
-        0
+        use std::mem::size_of;
+        size_of::<FloatHistogram>()
+            + self.positive_spans.capacity() * size_of::<Span>()
+            + self.negative_spans.capacity() * size_of::<Span>()
+            + self.positive_buckets.capacity() * size_of::<f64>()
+            + self.negative_buckets.capacity() * size_of::<f64>()
+            + self.custom_values.capacity() * size_of::<f64>()
     }
 
     /// Mirrors upstream `UsesCustomBuckets` (`float_histogram.go:64`).

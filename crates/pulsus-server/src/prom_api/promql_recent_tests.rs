@@ -1496,12 +1496,9 @@ impl Node {
         node
     }
 
-    /// A restart: the listener stops, a new store (started now) and writer
-    /// take the old ones' place, and the listener is bound again on the
-    /// same address.
+    /// A restart: a new store (started now) and writer take the old ones'
+    /// place, and the listener is bound again on the same address.
     async fn restart(&mut self) {
-        self.server.abort();
-        let _ = (&mut self.server).await;
         self.store = Arc::new(PromqlStore::new(StoreConfig {
             budget_bytes: 256 << 20,
             started_ms: now_ms(),
@@ -3027,16 +3024,18 @@ fn s0r_a_cases(t: i64) -> Vec<RangeCase> {
         .collect()
 }
 
-/// S0b's requests: a 5-minute rate over the histogram-only and the mixed
-/// series sends two statements today.
+/// S0b's requests. The issue's query reads two selectors and sends two
+/// statements (`live_metrics_plan_parts.rs:671`); a 5-minute rate over the
+/// histogram-only and the mixed series sends two today.
 fn s0r_b_cases() -> Vec<RangeCase> {
-    use pushed_rate_corpus::{HIST_ONLY_METRIC, MIXED_METRIC};
+    use pushed_rate_corpus::{HIST_ONLY_METRIC, ISSUE_QUERY, MIXED_METRIC};
     rate_queries()
         .into_iter()
         .map(|q| {
-            let two = [MIXED_METRIC, HIST_ONLY_METRIC]
-                .iter()
-                .any(|m| q.contains(&format!("(rate({m}[5m]))")));
+            let two = q == ISSUE_QUERY
+                || [MIXED_METRIC, HIST_ONLY_METRIC]
+                    .iter()
+                    .any(|m| q.contains(&format!("(rate({m}[5m]))")));
             case(q, None, if two { 2 } else { 1 })
         })
         .collect()
@@ -3050,13 +3049,22 @@ fn s0r_d_cases() -> Vec<RangeCase> {
 }
 
 /// E1-E29 (E30, a range vector, is refused by both routes), and a
-/// subquery, which declines (`shape`).
+/// subquery, which declines (`shape`). O's statements: none for E29; two
+/// for E26 and E27, which read two selectors
+/// (`live_metrics_plan_parts.rs:671`); two for E24, a rate over native
+/// histograms, as for S0b's histogram rates; one for every other.
 fn s0r_e_cases() -> Vec<RangeCase> {
     let mut out: Vec<RangeCase> = E
         .iter()
         .filter(|q| **q != "m[30s]")
         .map(|q| {
-            let n = if *q == "absent(no_such_metric)" { 0 } else { 1 };
+            let n = match *q {
+                "absent(no_such_metric)" => 0,
+                "histogram_quantile(0.9, sum(rate(h[30s])))"
+                | "m * on (job) group_left (team) m_info"
+                | "m_info * on (job) group_right (team) m" => 2,
+                _ => 1,
+            };
             case(*q, LOOKBACK_15S, n)
         })
         .collect();
@@ -3487,7 +3495,7 @@ async fn s7r_a_peer_down_sends_the_tail_to_clickhouse() {
     let errors = || h.c.peers.calls_total("c", Call::Samples, CallResult::Error);
     let before = errors();
     h.c.c.server.abort();
-    let _ = (&mut h.c.c.server).await;
+    let _ = std::mem::replace(&mut h.c.c.server, tokio::spawn(async {})).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let c = h.cached_pair(S10_QUERY, p, None, Expect::Declined(1)).await;
     assert_eq!((c.r.header, c.o.header), (Header::Hit, Header::Hit));
