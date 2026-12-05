@@ -19,6 +19,11 @@ it, and what PulsusDB does about it. "Not established" means no source we hold s
 | [10. An invalid regex is not reported when no row reaches it](#10-an-invalid-regex-is-not-reported-when-no-row-reaches-it) | Not established | None | A constant probe per regex matcher |
 | [11. A JSON integer past 64 bits reads as a string](#11-a-json-integer-past-64-bits-reads-as-a-string) | 26.8 onwards | None; it is a change in behaviour | Such values go to the in-process route |
 | [12. A compressed reply uses ZSTD from 26.10](#12-a-compressed-reply-uses-zstd-from-2610) | 26.10 onwards | None; it is a default | The client asks for LZ4 by name |
+| [13. Nine new settings change parallel-replica reads](#13-nine-new-settings-change-parallel-replica-reads) | 26.11.11.13 | None; new settings | All nine exempted; parallel replicas stay off (#943) |
+| [14. Reordered conditions skip a per-row refusal](#14-reordered-conditions-skip-a-per-row-refusal) | 26.11.11.13; 26.8.21.10 is not affected | None; new default | Both reorderings off on statements that carry a refusal (#943) |
+| [15. `org_id = ''` becomes `empty(org_id)` and loses read-in-order](#15-org_id---becomes-emptyorg_id-and-loses-read-in-order) | 26.11.11.13; 26.8.21.10 is not affected | None; the rewrite is a default | The tenant is `org_id IN (<t>)` in three reads (#943) |
+| [16. The series-cap refusal is skipped when a comparison excludes every series](#16-the-series-cap-refusal-is-skipped-when-a-comparison-excludes-every-series) | 26.11.11.13; 26.8.21.10 is not affected | None | Cap and comparison in one predicate (#943) |
+| [17. The query condition cache skews a measurement taken by subtraction](#17-the-query-condition-cache-skews-a-measurement-taken-by-subtraction) | 26.11.11.13; 26.8.21.10 is not affected | None; the cache is on by default | Tests turn the cache off where they measure (#943) |
 
 ## 1. A read that skips granules returns other granules' values
 
@@ -232,3 +237,80 @@ failed and PulsusDB never became ready. 26.8.21.10 answers with LZ4 whatever the
 
 **PulsusDB.** The vendored client adds `network_compression_method=lz4` to every request that asks for a
 compressed reply (`vendor/clickhouse/PATCHES.md` §5).
+
+## 13. Nine new settings change parallel-replica reads
+
+**What changed.** 26.11.11.13 adds nine settings to the families PulsusDB pins or exempts: five
+`automatic_parallel_replicas_*` settings (`ignore_thresholds`, `max_duplicated_read_ratio`,
+`remember_boundary`, `statistics_drift_ratio`, `undecided_retry_after_executions`), three that tune a
+parallel-replica read (`parallel_replicas_allow_merge_tables`, `parallel_replicas_for_object_storage_tables`,
+`parallel_replicas_for_queries_with_multiple_tables`), and `distributed_group_by_top_k`, an internal setting the
+initiator sends only in parallel-replica mode. The test `every_answer_family_member_is_pinned_or_exempt`
+failed with the nine names missing.
+
+**Affected.** 26.11.11.13. **Fix.** None; they are new settings.
+
+**PulsusDB.** All nine are exempt in `ANSWER_FAMILIES` (`crates/pulsus-clickhouse/src/settings.rs`). The
+first eight take effect only with parallel replicas on, and every read pins `enable_parallel_replicas = 0`. At 0
+and 2, `distributed_group_by_top_k` changed no measured count, local or across two shards (#943).
+
+## 14. Reordered conditions skip a per-row refusal
+
+**What goes wrong.** A TraceQL `!attr` condition is checked per row by a demand,
+`(throwIf(<non-boolean present>, msg) + toUInt8(E)) = 1`, which refuses the query when the attribute is not a
+boolean. 26.11 adds `short_circuit_function_evaluation_reorder_arguments` (default 1). With
+`allow_reorder_prewhere_conditions` (1 on both versions), it evaluates the cheaper condition first. When that
+condition excludes the offending row, the demand never runs and the refusal becomes an empty answer. Example:
+in a sibling search, `parent_span_id != ''` excludes the root span holding a string `x`. 26.8.21.10 answers code
+395; 26.11.11.13 answers with nothing. Over 30 relation cases, 30 refused on 26.8.21.10 and 20 on 26.11.11.13.
+
+**Affected.** 26.11.11.13; 26.8.21.10 is not affected. **Fix.** None; the new setting defaults to on.
+
+**PulsusDB.** A statement that carries at least one demand is sent with `allow_reorder_prewhere_conditions = 0`
+and `short_circuit_function_evaluation_reorder_arguments = 0`; with both at 0, all 30 cases refuse again. Other
+statements are sent as before, and the SQL is unchanged. The helper is `keep_demand_order` in
+`crates/pulsus-read/src/traces/exec.rs` (#943).
+
+## 15. `org_id = ''` becomes `empty(org_id)` and loses read-in-order
+
+**What goes wrong.** In 26.11, `optimize_empty_string_comparisons` (default 1 on both versions) also rewrites
+`LowCardinality` columns. `org_id = ''` becomes `empty(org_id)`, the read loses its fixed key prefix, and with it
+read-in-order. Example: the tag cut over 3 × 50,000 spans read 37,360 rows in reverse order on 26.8.21.10, and
+all 150,000 on 26.11.11.13. `org_id IN ('')` and `org_id = 'blue'` are not rewritten.
+
+**Affected.** 26.11.11.13; 26.8.21.10 is not affected. **Fix.** None; the rewrite is a default.
+
+**PulsusDB.** Three reads render the tenant as `org_id IN (<t>)`: the tag cut and the tag-name read
+(`crates/pulsus-read/src/traces/spans/tags.rs`), and the LogQL statement
+`metric_raw_samples_sliding_with_rx` (`crates/pulsus-read/src/logql/sql.rs`). The tenant check accepts that form only with the request's own single
+literal (`crates/pulsus-read/src/traces/tenant_scope.rs`). On 26.11.11.13 the tag cut reads 29,168 rows in reverse
+order with the same answer. Every other string comparison keeps the rewrite (#943).
+
+## 16. The series-cap refusal is skipped when a comparison excludes every series
+
+**What goes wrong.** A grouped TraceQL metrics instant query with a comparison filters twice: the series cap
+(`WHERE over = 0`, where `over` is a `throwIf`) and then the comparison. 26.11 merges the two layers and
+evaluates the comparison first. With four series, a cap of 3 and a comparison that excludes every series,
+26.8.21.10 refuses with the cap and 26.11.11.13 answers with 0 series. Example:
+`{} | count_over_time() by(resource.service.name) > 100`.
+
+**Affected.** 26.11.11.13; 26.8.21.10 is not affected. **Fix.** None.
+
+**PulsusDB.** When the query is grouped and has a comparison, the cap and the comparison are one predicate,
+`(over + toUInt8(<c>)) = 1`. `+` does not short-circuit, so the cap is checked on every row. This restores the
+cap refusal on both versions with no extra read (`instant_sql` in `crates/pulsus-read/src/traces/spans/metrics.rs`,
+#943).
+
+## 17. The query condition cache skews a measurement taken by subtraction
+
+**What goes wrong.** A test measured one table's rows as the difference between two runs: the statement as
+sent, then the same text with that table swapped for an empty one. On 26.11.11.13 the first run fills the query
+condition cache, and the second run skips a granule of another table on the strength of it. The difference was
+1,024 rows, or −1,024 with the runs in the other order, though the statement read no row of the measured table.
+26.8.21.10 gave 0 either way. The product's answer is not affected.
+
+**Affected.** 26.11.11.13; 26.8.21.10 is not affected. **Fix.** None; the cache is on by default.
+
+**PulsusDB.** The test's `rows_read` sends `use_query_condition_cache = 0` and reads the setting back from
+`system.query_log` (`crates/pulsus-read/tests/live_metrics_rollup.rs`), as the gates in
+`crates/pulsus-read/tests/query_log_gates.rs` already did (#943).
