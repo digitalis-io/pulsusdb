@@ -310,8 +310,26 @@ impl CancelToken {
     fn charge(&self, bytes: u64) {
         if let Some(b) = &self.bound {
             b.charge(bytes);
+            #[cfg(test)]
+            tests::alloc_meter::step_end(b.held());
         }
     }
+}
+
+/// Issue #917: the bytes a hash map's table holds at `capacity` entries of
+/// `slot` bytes: its buckets (the capacity is seven eighths of them, or one
+/// fewer below eight), one control byte each and one 16-byte group of
+/// control bytes more, the slots rounded up to that group's alignment.
+fn map_table_bytes(capacity: usize, slot: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = if capacity < 8 {
+        capacity + 1
+    } else {
+        capacity / 7 * 8
+    };
+    (buckets * slot).next_multiple_of(16) + buckets + 16
 }
 
 /// Issue #917: what a series' labels and name hold, as the memory route
@@ -651,10 +669,11 @@ fn evaluate_counted_with(
                             }
                         };
                         if let Some(labels) = inserted {
+                            let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
                             step_bytes += (acc.capacity() - acc_cap)
                                 * std::mem::size_of::<(bool, Vec<Point>)>()
-                                + (index.capacity() - index_cap)
-                                    * (std::mem::size_of::<(SeriesIdentity, usize)>() + 1)
+                                + map_table_bytes(index.capacity(), slot)
+                                - map_table_bytes(index_cap, slot)
                                 + labels;
                         }
                         if fill.is_some() {
@@ -2449,12 +2468,15 @@ fn selector_range(
         let (eff_t, _, tail) = window_end(sel, tau);
         let read = data.get_read(sel.id, tail);
         let slot = &mut slots[usize::from(tail)];
-        if slot.len() != read.len() {
-            *slot = vec![None; read.len()];
-        }
         // Issue #917: what this step allocates, by capacity, charged at its
         // end.
         let mut step_bytes = 0usize;
+        if slot.len() != read.len() {
+            let cap = slot.capacity();
+            *slot = vec![None; read.len()];
+            step_bytes +=
+                slot.capacity().saturating_sub(cap) * std::mem::size_of::<Option<usize>>();
+        }
         for (k, series) in read.iter().enumerate() {
             let Some(sample) = staleness::instant_value(&series.samples, eff_t, p.lookback_ms)
             else {
@@ -2477,10 +2499,11 @@ fn selector_range(
                         out.len() - 1
                     });
                     if created {
+                        let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
                         step_bytes += (out.capacity() - out_cap)
                             * std::mem::size_of::<RangeSeries>()
-                            + (index.capacity() - index_cap)
-                                * (std::mem::size_of::<((Option<&str>, &Labels), usize)>() + 1)
+                            + map_table_bytes(index.capacity(), entry)
+                            - map_table_bytes(index_cap, entry)
                             + held_label_bytes(&out[i].labels, out[i].metric_name.as_ref());
                     }
                     slot[k] = Some(i);
@@ -10755,6 +10778,132 @@ mod tests {
 
     // -- issue #917: the per-step byte check (P1) --
 
+    /// Issue #917: a count of the bytes this thread has allocated and not
+    /// freed, and, while watched, the most the evaluation held at a step's
+    /// end beyond what its byte bound was charged. Per thread: a
+    /// `#[global_allocator]` serves every thread of the test binary, and the
+    /// evaluation measured runs on the test's own thread. `const`-initialised
+    /// and written through `try_with`, so the allocator never re-enters
+    /// itself and allocates nothing during thread teardown.
+    pub(super) mod alloc_meter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Meter;
+
+        thread_local! {
+            static LIVE: Cell<i64> = const { Cell::new(0) };
+            /// The live bytes and the bound's held bytes when watching began.
+            static WATCH: Cell<Option<(i64, u64)>> = const { Cell::new(None) };
+            static WORST: Cell<i64> = const { Cell::new(i64::MIN) };
+        }
+
+        fn add(n: i64) {
+            let _ = LIVE.try_with(|c| c.set(c.get() + n));
+        }
+
+        // SAFETY: delegates to the system allocator; the only side effect is
+        // a thread-local counter, which allocates nothing.
+        unsafe impl GlobalAlloc for Meter {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc_zeroed(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                add(-(layout.size() as i64));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                if !p.is_null() {
+                    add(new_size as i64 - layout.size() as i64);
+                }
+                p
+            }
+        }
+
+        #[global_allocator]
+        static METER: Meter = Meter;
+
+        /// Starts watching, with the bound holding `held`.
+        pub fn watch(held: u64) {
+            WATCH.set(Some((LIVE.get(), held)));
+            WORST.set(i64::MIN);
+        }
+
+        /// Stops watching; the most allocated beyond the charge at any step
+        /// end.
+        pub fn stop() -> i64 {
+            WATCH.set(None);
+            WORST.get()
+        }
+
+        /// A step's end, its bound holding `held`.
+        pub fn step_end(held: u64) {
+            if let Ok(Some((live0, held0))) = WATCH.try_with(Cell::get) {
+                let live = LIVE.try_with(Cell::get).unwrap_or(live0);
+                let excess = (live - live0) - (held as i64 - held0 as i64);
+                let _ = WORST.try_with(|w| w.set(w.get().max(excess)));
+            }
+        }
+    }
+
+    /// **Issue #917**: at every step's end, what the evaluation has
+    /// allocated and not freed, counted by the allocator, is within what its
+    /// byte bound was charged (and a few KiB made before the first step):
+    /// 14,300 series over 21 steps, through `selector_range` (`m`) and the
+    /// step loop (`m * 1`).
+    #[test]
+    fn the_charge_covers_what_each_step_holds() {
+        const SLACK: i64 = 16 << 10;
+        let p = params(0, 300_000, 15_000);
+        let series: Vec<FetchedSeries> = (0..14_300u64)
+            .map(|i| {
+                let instance = format!("host-{i}");
+                series(
+                    i,
+                    &[
+                        ("instance", instance.as_str()),
+                        ("job", "service"),
+                        ("zone", "west"),
+                        ("cluster", "primary"),
+                    ],
+                    (0..30)
+                        .map(|k| s(-280_000 + k * 20_000, k as f64))
+                        .collect(),
+                )
+            })
+            .collect();
+        for q in ["m", "m * 1"] {
+            let (plan, data) = planned_over(q, p, series.clone());
+            let bound = ByteBound::new(0, u64::MAX);
+            alloc_meter::watch(bound.held());
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            let worst = alloc_meter::stop();
+            assert!(r.is_ok(), "{q}");
+            assert_eq!(bound.charges(), 21, "{q}: every step charged");
+            assert!(
+                worst <= SLACK,
+                "{q}: a step's end held {worst} B more than its charge of {} B",
+                bound.held()
+            );
+        }
+    }
+
     /// What `label_bytes` counts for a series' labels and name: the pair
     /// slots by capacity, each key's and value's capacity, and the name's.
     fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
@@ -10826,8 +10975,9 @@ mod tests {
                             (acc.capacity() - acc_cap) * std::mem::size_of::<(bool, Vec<Point>)>();
                         let cap = index.capacity();
                         index.insert(key, acc.len() - 1);
-                        step += (index.capacity() - cap)
-                            * (std::mem::size_of::<(SeriesIdentity, usize)>() + 1)
+                        let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
+                        step += map_table_bytes(index.capacity(), slot)
+                            - map_table_bytes(cap, slot)
                             + labels;
                         acc.len() - 1
                     }
@@ -10861,7 +11011,12 @@ mod tests {
         let (mut total, mut charges) = (0u64, Vec::new());
         let mut t = p.start_ms;
         while t <= p.end_ms {
-            let mut step = 0usize;
+            // The per-series slots, made at the first step.
+            let mut step = if t == p.start_ms {
+                read.len() * std::mem::size_of::<Option<usize>>()
+            } else {
+                0
+            };
             for series in read {
                 let Some(sample) = staleness::instant_value(&series.samples, t, p.lookback_ms)
                 else {
@@ -10883,8 +11038,9 @@ mod tests {
                         step += p1_label_bytes(&last.labels, last.metric_name.as_ref()) as usize;
                         let cap = index.capacity();
                         index.insert((name, &series.labels), out.len() - 1);
-                        step += (index.capacity() - cap)
-                            * (std::mem::size_of::<((Option<&str>, &Labels), usize)>() + 1);
+                        let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
+                        step +=
+                            map_table_bytes(index.capacity(), entry) - map_table_bytes(cap, entry);
                         out.len() - 1
                     }
                 };

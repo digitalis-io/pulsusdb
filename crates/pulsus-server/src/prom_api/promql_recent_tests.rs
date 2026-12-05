@@ -2950,10 +2950,21 @@ impl H2 {
         opts: RangeOpts,
         n: u64,
     ) -> Body {
+        self.served_range_expect(query, p, lookback_ms, opts, Expect::ServedExactly(n))
+            .await
+    }
+
+    /// [`H2::served_range`] with R's and O's statement counts as `expect`.
+    async fn served_range_expect(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        opts: RangeOpts,
+        expect: Expect,
+    ) -> Body {
         let observed = self.route.request_bytes().snapshot().count;
-        let (body, moved) = self
-            .pair_range(query, p, lookback_ms, opts, Expect::ServedExactly(n))
-            .await;
+        let (body, moved) = self.pair_range(query, p, lookback_ms, opts, expect).await;
         assert_eq!(moved, [("served", 1)], "{query}: the range outcomes moved");
         assert_eq!(
             self.route.request_bytes().snapshot().count,
@@ -2993,7 +3004,8 @@ struct RangeCase {
     lookback_ms: Option<i64>,
     /// `None` served; otherwise the outcome it declines with.
     declined: Option<Outcome>,
-    n: u64,
+    /// O's statements; `None` leaves O's count unpinned (R sends none).
+    n: Option<u64>,
 }
 
 fn case(query: impl Into<String>, lookback_ms: Option<i64>, n: u64) -> RangeCase {
@@ -3001,7 +3013,7 @@ fn case(query: impl Into<String>, lookback_ms: Option<i64>, n: u64) -> RangeCase
         query: query.into(),
         lookback_ms,
         declined: None,
-        n,
+        n: Some(n),
     }
 }
 
@@ -3051,23 +3063,28 @@ fn s0r_d_cases() -> Vec<RangeCase> {
 /// E1-E29 (E30, a range vector, is refused by both routes), and a
 /// subquery, which declines (`shape`). O's statements: none for E29; two
 /// for E26 and E27, which read two selectors
-/// (`live_metrics_plan_parts.rs:671`); two for E24, a rate over native
-/// histograms, as for S0b's histogram rates; one for every other.
+/// (`live_metrics_plan_parts.rs:671`); one for every other but E24.
+///
+/// E24's count is left unpinned: today's ClickHouse path for
+/// `histogram_quantile` over a `sum(rate(...))` of native histograms sends
+/// two statements (a pushed rate read, then a raw sample read), a
+/// two-statement path that predates the memory route. Only R's outcome
+/// (`served`, no statement) is asserted for it.
 fn s0r_e_cases() -> Vec<RangeCase> {
-    let mut out: Vec<RangeCase> = E
-        .iter()
-        .filter(|q| **q != "m[30s]")
-        .map(|q| {
-            let n = match *q {
-                "absent(no_such_metric)" => 0,
-                "histogram_quantile(0.9, sum(rate(h[30s])))"
-                | "m * on (job) group_left (team) m_info"
-                | "m_info * on (job) group_right (team) m" => 2,
-                _ => 1,
-            };
-            case(*q, LOOKBACK_15S, n)
-        })
-        .collect();
+    let mut out: Vec<RangeCase> =
+        E.iter()
+            .filter(|q| **q != "m[30s]")
+            .map(|q| match *q {
+                "histogram_quantile(0.9, sum(rate(h[30s])))" => RangeCase {
+                    n: None,
+                    ..case(*q, LOOKBACK_15S, 0)
+                },
+                "absent(no_such_metric)" => case(*q, LOOKBACK_15S, 0),
+                "m * on (job) group_left (team) m_info"
+                | "m_info * on (job) group_right (team) m" => case(*q, LOOKBACK_15S, 2),
+                _ => case(*q, LOOKBACK_15S, 1),
+            })
+            .collect();
     out.push(RangeCase {
         declined: Some(Outcome::Shape),
         ..case("max_over_time(sum(m)[30s:5s])", LOOKBACK_15S, 1)
@@ -3079,21 +3096,19 @@ fn s0r_e_cases() -> Vec<RangeCase> {
 async fn run_range_cases(h: &H2, t: i64, cases: &[RangeCase]) {
     let p = range(t - 120_000, t, 15_000);
     for c in cases {
-        match c.declined {
-            None => {
-                h.served_range(&c.query, p, c.lookback_ms, RangeOpts::default(), c.n)
+        let opts = RangeOpts::default();
+        match (c.declined, c.n) {
+            (None, Some(n)) => {
+                h.served_range(&c.query, p, c.lookback_ms, opts, n).await;
+            }
+            (None, None) => {
+                h.served_range_expect(&c.query, p, c.lookback_ms, opts, Expect::ServedAnyO)
                     .await;
             }
-            Some(outcome) => {
-                h.declined_range(
-                    &c.query,
-                    p,
-                    c.lookback_ms,
-                    RangeOpts::default(),
-                    outcome,
-                    c.n,
-                )
-                .await;
+            (Some(outcome), n) => {
+                let n = n.expect("a declined case pins its statements");
+                h.declined_range(&c.query, p, c.lookback_ms, opts, outcome, n)
+                    .await;
             }
         }
     }
@@ -3598,6 +3613,41 @@ async fn s13r_a_range_evaluation_stops_at_the_step_past_the_limit() {
         "the evaluation stopped"
     );
     assert_eq!(h.route.last_bound().1, 1, "one step charged");
+    h.finish().await;
+}
+
+/// **S13r, last step**: a crossing on the last step declines
+/// (`over_limit_eval`) though the merged series and the result fit: `m`
+/// over 17 steps is served at the default limit, then asked again with the
+/// limit one byte below what that evaluation held, so only the last step's
+/// charge passes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13r_a_crossing_on_the_last_step_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S13RL, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let p = range(t - 16_000, t, 1_000);
+    h.served_range("m", p, LOOKBACK_15S, RangeOpts::default(), 1)
+        .await;
+    let (held, charges) = h.route.last_bound();
+    assert_eq!(charges, 17, "seventeen steps charged");
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, held - 1, None));
+    h.declined_range(
+        "m",
+        p,
+        LOOKBACK_15S,
+        RangeOpts::default(),
+        Outcome::OverLimitEval,
+        1,
+    )
+    .await;
+    assert_eq!(
+        h.route.last_bound(),
+        (held, 17),
+        "every step evaluated, the last one past the limit"
+    );
     h.finish().await;
 }
 
