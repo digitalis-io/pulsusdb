@@ -591,7 +591,8 @@ CREATE TABLE log_samples (
     severity      Int8    DEFAULT 0,             -- OTel SeverityNumber (0 = unset)
     body          String  CODEC(ZSTD(1)),
     structured_metadata String DEFAULT '',        -- per-entry Loki structured metadata (issue #97); added by additive ALTER, see note below
-    INDEX idx_body_ngrams body TYPE text(tokenizer = ngrams(4)),
+    INDEX idx_body_words upperUTF8(lowerUTF8(body)) TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 1,
+    INDEX idx_body_ngrams lowerUTF8(body) TYPE ngrambf_v1(4, 32768, 3, 0) GRANULARITY 1,
     INDEX idx_severity severity TYPE minmax GRANULARITY 4
 ) ENGINE = MergeTree
 PARTITION BY toDate(fromUnixTimestamp64Nano(timestamp_ns), 'UTC')
