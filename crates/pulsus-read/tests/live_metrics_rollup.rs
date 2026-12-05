@@ -4151,14 +4151,17 @@ async fn a_filled_request_pushes_only_its_second_read() {
 
 // ------------------------------------------- issue #18 part 2c, T60-T65
 
-/// One logged statement: its text, `read_rows`, the tables it read and
-/// its replica delay setting.
+/// One logged statement: its text, `read_rows`, the tables it read, its
+/// replica delay setting and its query condition cache setting
+/// (`system.query_log` records only a setting the query changed, so `""`
+/// when it was left alone).
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct LoggedRead {
     query: String,
     read_rows: u64,
     tables: Vec<String>,
     delay: String,
+    condition_cache: String,
 }
 
 /// Every statement that finished under `comment`, in start order.
@@ -4168,7 +4171,8 @@ async fn logged(admin: &ChClient, comment: &str) -> Vec<LoggedRead> {
         .query_stream::<LoggedRead>(
             &format!(
                 "SELECT query, toUInt64(read_rows) AS read_rows, tables, \
-                        Settings['max_replica_delay_for_distributed_queries'] AS delay \
+                        Settings['max_replica_delay_for_distributed_queries'] AS delay, \
+                        Settings['use_query_condition_cache'] AS condition_cache \
                  FROM system.query_log \
                  WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
                  ORDER BY query_start_time_microseconds"
@@ -5708,6 +5712,13 @@ async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
         .unwrap_or_else(|e| panic!("{what}: {e}\nSQL:\n{sql}"));
     let sent = logged(admin, &comment).await;
     assert_eq!(sent.len(), 1, "{what}: one statement");
+    // Test 5a: the two runs a gate check compares are comparable only with
+    // the query condition cache off; on 26.11 the second run of the same
+    // condition otherwise skips granules the first one read.
+    assert_eq!(
+        sent[0].condition_cache, "0",
+        "{what}: the run must carry use_query_condition_cache = 0"
+    );
     sent[0].read_rows
 }
 
