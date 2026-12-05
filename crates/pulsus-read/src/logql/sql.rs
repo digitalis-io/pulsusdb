@@ -5186,6 +5186,28 @@ mod tests {
     /// **T13 (issue #624, part 3a, D6): each raw read adds the `rx` column
     /// only when asked**, right after its column list; without it, the
     /// statement is today's text byte for byte.
+    /// Test 3d: the log scan leads its `WHERE` with `org_id IN (<t>)`, which
+    /// keeps the read in key order.
+    #[test]
+    fn the_log_scan_leads_with_the_ordered_tenant_term() {
+        let f = W0Fixtures::new();
+        let sql = metric_raw_samples_sliding_with_rx(
+            &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            "log_samples",
+            &f.one_service,
+            &f.fingerprints,
+            f.window,
+            ScanLowerBound::Exclusive,
+            &f.one_predicate,
+            ScanProjection::WithStructuredMetadata,
+            None,
+        );
+        assert!(
+            sql.contains("\nWHERE org_id IN ('') AND fingerprint IN ("),
+            "{sql}"
+        );
+    }
+
     #[test]
     fn the_regexp_column_is_added_only_when_asked() {
         use crate::logql::predicate::regexp_captures_column;

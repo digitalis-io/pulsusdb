@@ -754,6 +754,19 @@ mod tests {
     use crate::logql::escape::ch_string;
     use crate::traces::{TAG_NAMES_MAX, TAG_VALUES_MAX};
 
+    /// Test 3b: the cut leads its `WHERE` with the ordered tenant term,
+    /// `org_id IN (<t>)`, which keeps the read in key order.
+    #[test]
+    fn the_cut_leads_with_the_ordered_tenant_term() {
+        let w =
+            WindowSql::start_closed_end_open(1_700_000_000_000_000_000, 1_700_003_600_000_000_000);
+        let sql = cut_sql(crate::traces::tenant_scope::empty_term(), "spans", w, 10);
+        assert!(
+            sql.contains("FROM spans WHERE org_id IN ('') AND "),
+            "{sql}"
+        );
+    }
+
     /// All four documented forms, byte for byte (the `LIMIT` is the cap
     /// + 1 truncation probe).
     #[test]
@@ -767,7 +780,7 @@ mod tests {
             ),
             "SELECT DISTINCT scope, key\n\
              FROM tag_names\n\
-             WHERE org_id = '' AND scope = 'resource'\n\
+             WHERE org_id IN ('') AND scope = 'resource'\n\
              \x20 AND last_start_ns >= 1700000000000000000\n\
              ORDER BY scope, key\n\
              LIMIT 10001"
@@ -785,7 +798,7 @@ mod tests {
             ),
             "SELECT DISTINCT scope, key\n\
              FROM tag_names\n\
-             WHERE org_id = '' AND scope IN ('event', 'instrumentation', 'link', 'resource', 'span')\n\
+             WHERE org_id IN ('') AND scope IN ('event', 'instrumentation', 'link', 'resource', 'span')\n\
              \x20 AND last_start_ns >= 1700000000000000000\n\
              ORDER BY scope, key\n\
              LIMIT 10001"

@@ -1133,7 +1133,7 @@ impl TraceEngine {
             w,
             &n,
         );
-        self.stream_tag_values(&sql, &tag_store_settings(&self.config), &n)
+        self.stream_tag_values(&sql, &tag_values_settings(&self.config, &n), &n)
             .await
     }
 
@@ -1167,7 +1167,7 @@ impl TraceEngine {
         };
         let n = req.narrowing(&ctx);
         let sql = span_names_statement(&self.tenant, &self.config, self.tag_read_rows, w, &n);
-        let settings = tag_store_settings(&self.config);
+        let settings = span_names_settings(&self.config, &n);
         let mut values = Vec::new();
         // Scoped stream: same lease/drain contract as list_tag_names.
         let mut stream = self
@@ -1429,6 +1429,32 @@ fn tag_store_settings(config: &TraceReadConfig) -> QuerySettings {
         .set("max_rows_in_distinct", 10_000u64)
         .set("distinct_overflow_mode", "break")
         .set("max_threads", 4u64)
+}
+
+/// The settings of the narrowed values read: [`tag_store_settings`], kept in
+/// demand order when the narrowing carries a `!` demand.
+fn tag_values_settings(
+    config: &TraceReadConfig,
+    n: &super::spans::tags::TagNarrowing,
+) -> QuerySettings {
+    let _ = n;
+    tag_store_settings(config)
+}
+
+/// The settings of the span-name read: as [`tag_values_settings`].
+fn span_names_settings(
+    config: &TraceReadConfig,
+    n: &super::spans::tags::TagNarrowing,
+) -> QuerySettings {
+    let _ = n;
+    tag_store_settings(config)
+}
+
+/// A statement carrying a `!` demand keeps its conjuncts in the order
+/// written, so the demand sees every row the statement reads.
+pub(super) fn keep_demand_order(settings: QuerySettings, demands: bool) -> QuerySettings {
+    let _ = demands;
+    settings
 }
 
 /// The narrowed values statement for one attribute key (issue #598 part
@@ -2800,6 +2826,31 @@ mod tests {
                 tenant: crate::traces::tenant_scope::empty_term(),
             },
         )
+    }
+
+    /// Test 2c: the narrowed tag reads keep demand order only when the
+    /// narrowing carries a `!` demand.
+    #[test]
+    fn the_narrowed_tag_reads_keep_demand_order_only_with_a_demand() {
+        let w = super::super::window_sql::WindowSql::start_closed_end_open(
+            1_700_000_000_000_000_000,
+            1_700_003_600_000_000_000,
+        );
+        let keys = [
+            "allow_reorder_prewhere_conditions",
+            "short_circuit_function_evaluation_reorder_arguments",
+        ];
+        for (q, want) in [("{ !span.x }", Some("0")), (r#"{span.a="x"}"#, None)] {
+            let n = tag_narrowing(q, w);
+            for (site, s) in [
+                ("tag values", tag_values_settings(&cfg(), &n)),
+                ("span names", span_names_settings(&cfg(), &n)),
+            ] {
+                for k in keys {
+                    assert_eq!(s.get(k), want, "{site}, {q}: {k}");
+                }
+            }
+        }
     }
 
     /// U6 (issue #598 part 2a): `R` is sized from the budget and the

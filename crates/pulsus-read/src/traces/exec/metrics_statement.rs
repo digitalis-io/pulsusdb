@@ -88,7 +88,7 @@ impl TraceEngine {
         demands: &[String],
         keeps_final: bool,
     ) -> Result<Vec<R>, ReadError> {
-        let settings = statement_settings(&self.config, keeps_final);
+        let settings = metric_statement_settings(&self.config, keeps_final, demands);
         let mut stream = self
             .dispatch
             .query_stream::<R, _>(sql, &settings, |e| self.map_statement_error(e, demands))
@@ -349,5 +349,55 @@ mod tests {
             Some(MetricLabelValue::Str("x".to_string()))
         );
         assert!(typed_value("1", "q").is_err(), "an unknown type");
+    }
+}
+
+/// The settings a metrics statement runs under: [`statement_settings`],
+/// kept in demand order when the statement carries a `!` demand.
+fn metric_statement_settings(
+    config: &super::TraceReadConfig,
+    keeps_final: bool,
+    demands: &[String],
+) -> pulsus_clickhouse::QuerySettings {
+    let _ = demands;
+    statement_settings(config, keeps_final)
+}
+
+#[cfg(test)]
+mod demand_order_tests {
+    use super::*;
+
+    /// Test 2c: a metrics statement keeps demand order only when it
+    /// carries a `!` demand.
+    #[test]
+    fn a_metrics_statement_keeps_demand_order_only_with_a_demand() {
+        let cfg = super::super::TraceReadConfig {
+            spans_table: "spans".to_string(),
+            error_spans_table: "error_spans".to_string(),
+            traces_table: "traces".to_string(),
+            resources_table: "resources".to_string(),
+            scan_budget_rows: 1_000,
+            max_depth: 64,
+            max_series: 1_000,
+            read_max_memory_bytes: 1 << 30,
+            distributed: false,
+            skip_unavailable_shards: false,
+        };
+        let demand = vec!["expression (!span.x) expected a boolean".to_string()];
+        for (demands, want) in [(&demand[..], Some("0")), (&[][..], None)] {
+            for keeps_final in [false, true] {
+                let s = metric_statement_settings(&cfg, keeps_final, demands);
+                for k in [
+                    "allow_reorder_prewhere_conditions",
+                    "short_circuit_function_evaluation_reorder_arguments",
+                ] {
+                    assert_eq!(
+                        s.get(k),
+                        want,
+                        "demands {demands:?}, final {keeps_final}: {k}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -9594,6 +9594,85 @@ fn rule_bodies(base_ns: i64) -> Vec<ExportTraceServiceRequest> {
     )]
 }
 
+/// Test 2b: a span holding a string `x` on a trace older than the newest
+/// slice the search reads does not refuse `!span.x`: 25 traces in the newest
+/// 5-minute bucket hold `x = false`, each with one `span.b = true` sibling
+/// pair, and one trace 2 h older holds `x = "old"`. The search answers its
+/// 20 traces from the newest slice and never reads the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_value_outside_the_selected_traces_does_not_refuse() {
+    skip_unless_live!();
+    const S: i64 = 1_000_000_000;
+    let base_ns = (now_ns() / S) * S;
+    let sp = |t: u8, n: u8, parent: Vec<u8>, at: i64, attrs: Vec<_>| {
+        span_of(
+            vec![t; 16],
+            span_id_bytes(n),
+            parent,
+            "op",
+            2,
+            base_ns + at * S,
+            S / 10,
+            attrs,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let mut spans = Vec::new();
+    for i in 0..25u8 {
+        let t = 0x40 + i;
+        let at = -100 + i64::from(i);
+        spans.push(sp(
+            t,
+            0x01,
+            Vec::new(),
+            at,
+            vec![kv("x", bool_value(false))],
+        ));
+        for n in [0x02, 0x03] {
+            spans.push(sp(
+                t,
+                n,
+                span_id_bytes(0x01),
+                at,
+                vec![kv("x", bool_value(false)), kv("b", bool_value(true))],
+            ));
+        }
+    }
+    spans.push(sp(
+        0x99,
+        0x01,
+        Vec::new(),
+        -2 * 3600,
+        vec![kv("x", str_value("old"))],
+    ));
+    let (db, _client) = seed(
+        pulsus_testkit::test_db("pulsus_read_it_ch2611_outside"),
+        &[by_body("svc", spans)],
+        76,
+        "ch2611-outside",
+    )
+    .await;
+    let engine = engine_of(&db).await;
+    let query = "{ !span.x } ~ { span.b = true }";
+    let plan = plan_of(
+        &engine,
+        &parse_query(query),
+        (base_ns - 3 * 3600 * S, base_ns),
+        20,
+        20,
+    );
+    let routed = engine.search_routed(&plan).await;
+    drop_db(&db).await;
+    let out = routed.unwrap_or_else(|e| panic!("{query}: refused: {e:?}"));
+    assert_eq!(out.traces.len(), 20, "{query}: traces answered");
+    assert!(
+        out.traces.iter().all(|t| t.trace_id != [0x99; 16]),
+        "{query}: the old trace is not in the answer"
+    );
+}
+
 /// Today's relation rules, one trace each, and the composed operands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_structural_operator_answers_as_today() {
@@ -9645,6 +9724,10 @@ async fn a_refused_condition_under_a_relation_answers_as_today() {
         "{ !span.x } > { span.b = true }",
         "{ span.a = true } < { !span.x }",
         "{ !span.x } ~ { span.b = true }",
+        "{ !span.x } < { span.b = true }",
+        "({ !span.x } ~ { span.b = true }) > { span.a = true }",
+        "{ span.a = true } > ({ !span.x } || { span.b = true })",
+        "({ span.b = true } > { !span.x }) || { span.a = true }",
     ] {
         let plan = plan_of(
             &engine,
@@ -13869,6 +13952,19 @@ async fn the_routed_series_cap() {
     ));
     let three = metrics_engine(&db, 3).await;
     got.push(shape(&instant_answer(&three, q, l - 240, l).await));
+    // Test 4a: a comparison that excludes every series still meets the cap.
+    got.push(shape(
+        &instant_answer(&three, &format!("{q} > 100"), l - 240, l).await,
+    ));
+    got.push(shape(
+        &instant_answer(
+            &three,
+            "{} | avg_over_time(duration) by(resource.service.name) > 100",
+            l - 240,
+            l,
+        )
+        .await,
+    ));
     let five = metrics_engine(&db, 5).await;
     got.push(shape(&range_answer(&five, q, l - 240, l).await));
     got.push(shape(&instant_answer(&five, q, l - 240, l).await));
@@ -13879,6 +13975,8 @@ async fn the_routed_series_cap() {
             "cap(5, 4)",
             "Ok(4 series)",
             "cap(5, 4)",
+            "cap(4, 3)",
+            "cap(4, 3)",
             "cap(4, 3)",
             "Ok(5 series)",
             "Ok(4 series)"

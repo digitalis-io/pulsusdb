@@ -579,6 +579,36 @@ mod tests {
         .collect()
     }
 
+    /// Test 3c: the ordered term `org_id IN (<the request's literal>)` scopes
+    /// a read, leading its `WHERE` or alone; another tenant's, two literals
+    /// or a subquery do not.
+    #[test]
+    fn the_ordered_term_scopes_a_read() {
+        let a = term("a");
+        let tables = tables();
+        for sql in [
+            "SELECT 1 FROM spans WHERE org_id IN ('a') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN ('a')",
+        ] {
+            assert_eq!(
+                check(sql, &a, &tables),
+                Ok(()),
+                "accepted, as tenant 'a': {sql}"
+            );
+        }
+        for sql in [
+            "SELECT 1 FROM spans WHERE x",
+            "SELECT 1 FROM spans WHERE org_id IN ('b') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN ('a', 'b') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN (SELECT 'a') AND x",
+        ] {
+            assert!(
+                check(sql, &a, &tables).is_err(),
+                "refused, as tenant 'a': {sql}"
+            );
+        }
+    }
+
     /// **T-G (issue #738): the check refuses every unscoped read.** Each
     /// refused statement reads a trace table without the request's term
     /// leading its `WHERE`, or with an `OR` beside it; each accepted one

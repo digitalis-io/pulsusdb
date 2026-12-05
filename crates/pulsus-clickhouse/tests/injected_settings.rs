@@ -42,6 +42,9 @@ use pulsus_clickhouse::{
 /// plus `ANSWER_PIN_NAMES`, whose overflow modes `QuerySettings::answer_pins`
 /// sets in a loop the textual scan cannot see.
 const INJECTED_SETTINGS: &[&str] = &[
+    // A trace statement carrying a `!` demand keeps its conjuncts in the
+    // order written.
+    "allow_reorder_prewhere_conditions",
     "async_insert",
     "deduplicate_blocks_in_dependent_materialized_views",
     "deduplicate_insert",
@@ -130,6 +133,7 @@ const INJECTED_SETTINGS: &[&str] = &[
     "select_sequential_consistency",
     "session_timezone",
     "set_overflow_mode",
+    "short_circuit_function_evaluation_reorder_arguments",
     "skip_unavailable_shards",
     "skip_unavailable_shards_mode",
     "sort_overflow_mode",

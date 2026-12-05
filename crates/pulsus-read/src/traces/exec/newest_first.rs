@@ -319,6 +319,56 @@ mod tests {
         }
     }
 
+    /// Test 2c: a search statement keeps demand order only when it
+    /// carries a `!` demand.
+    #[test]
+    fn a_search_statement_keeps_demand_order_only_with_a_demand() {
+        let cfg = TraceReadConfig {
+            spans_table: "spans".to_string(),
+            error_spans_table: "error_spans".to_string(),
+            traces_table: "traces".to_string(),
+            resources_table: "resources".to_string(),
+            scan_budget_rows: 1_000,
+            max_depth: 64,
+            max_series: 1_000,
+            read_max_memory_bytes: 1 << 30,
+            distributed: false,
+            skip_unavailable_shards: false,
+        };
+        for (q, want) in [
+            ("{ !span.x }", Some("0")),
+            ("{ !span.x } ~ { span.b = true }", Some("0")),
+            ("{ span.a = true }", None),
+            ("{ span.a = true } ~ { span.b = true }", None),
+        ] {
+            let request = SearchRequest {
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_003_600_000_000_000,
+                limit: 20,
+                spss: 3,
+                query: pulsus_traceql::parse(q).expect("parses"),
+            };
+            let stmt = crate::traces::spans::search::plan_statement_sliced(
+                crate::traces::tenant_scope::empty_term(),
+                &request,
+                "spans",
+                "traces",
+                "resources",
+                64,
+                &[],
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            let s = search_statement_settings(&cfg, &stmt);
+            for k in [
+                "allow_reorder_prewhere_conditions",
+                "short_circuit_function_evaluation_reorder_arguments",
+            ] {
+                assert_eq!(s.get(k), want, "{q}: {k}");
+            }
+        }
+    }
+
     /// TP1b (#603 follow-up): the newest-first statements' settings — the
     /// composition `TraceEngine::statement_settings` returns — carry the
     /// answer pins, pruning as the deployment is sharded.
