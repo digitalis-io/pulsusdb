@@ -24,12 +24,13 @@
 > `cityHash64(fingerprint)`, so a metrics push's content insert is one block per shard its series
 > select, its descriptor insert one more block on fingerprint `0`'s shard, and all of a series' rows sit
 > on the shard every metrics table's wrapper names. A metrics push's samples, series and exemplars
-> carry an `insert_deduplication_token` derived from its tenant and content; its descriptors go in
-> an insert of their own under a minted token. Every landing insert pins
+> carry an `insert_deduplication_token` derived from its tenant and content when they travel alone in
+> their batch, and a token minted for the batch when they share it with another push's; its
+> descriptors go in an insert of their own under a minted token. Every landing insert pins
 > `distributed_foreground_insert`, `insert_shard_id`, `skip_unavailable_shards`,
 > `prefer_localhost_replica` and `timeout_overflow_mode`. Passages below that say a landing table has
-> no wrapper, that a push is placed by the connection, or that a landing token is minted for a
-> metrics block, are out of date. Current behaviour: `schema/schema.sql`,
+> no wrapper, that a push is placed by the connection, or that every metrics block carries a minted
+> token, are out of date. Current behaviour: `schema/schema.sql`,
 > `QuerySettings::landing_insert` (`crates/pulsus-clickhouse/src/settings.rs`), `metric_landing_token`
 > (`crates/pulsus-write/src/writer/push_dedup.rs`), and `docs/configuration.md`'s
 > connection-spreading section.
