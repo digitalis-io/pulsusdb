@@ -226,12 +226,13 @@ const PINNED_SPANS_SEARCH_CORPUS: u64 = 0xc035_b775_6b4a_eb53;
 /// that keeps one row per span identity — a count and a rate have no such
 /// read, and a statement with neither reads no value through it; all
 /// twenty-three by issue #738, whose every read of a trace table leads its
-/// `WHERE` with the tenant's term; issue #764 added `explore_root_status`),
-/// each the
+/// `WHERE` with the tenant's term; issue #764 added `explore_root_status`;
+/// on ClickHouse 26.11 `count_compared` meets the series cap and its
+/// comparison in one arithmetic predicate), each the
 /// range and instant forms of one request's statement, rendered by
 /// `crates/pulsus-read/src/traces/spans/metrics.rs`'s
 /// `plan_trace_metrics_routed`, under [`corpus_digest`]'s encoding.
-const PINNED_SPANS_METRICS_CORPUS: u64 = 0xe01e_3642_6ce0_5d39;
+const PINNED_SPANS_METRICS_CORPUS: u64 = 0x9874_4778_0d83_a0b1;
 
 #[test]
 fn the_search_statement_golden_corpus_matches_its_committed_digest() {

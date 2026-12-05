@@ -359,8 +359,7 @@ fn metric_statement_settings(
     keeps_final: bool,
     demands: &[String],
 ) -> pulsus_clickhouse::QuerySettings {
-    let _ = demands;
-    statement_settings(config, keeps_final)
+    super::keep_demand_order(statement_settings(config, keeps_final), !demands.is_empty())
 }
 
 #[cfg(test)]
@@ -383,7 +382,7 @@ mod demand_order_tests {
             distributed: false,
             skip_unavailable_shards: false,
         };
-        let demand = vec!["expression (!span.x) expected a boolean".to_string()];
+        let demand = ["expression (!span.x) expected a boolean".to_string()];
         for (demands, want) in [(&demand[..], Some("0")), (&[][..], None)] {
             for keeps_final in [false, true] {
                 let s = metric_statement_settings(&cfg, keeps_final, demands);

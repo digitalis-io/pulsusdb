@@ -92,6 +92,8 @@ pub fn tag_names_sql(
     floor_ns: i64,
     limit: usize,
 ) -> String {
+    // The ordered term keeps the read in key order (ClickHouse 26.11).
+    let tenant = tenant.ordered();
     let mut sql = format!("SELECT DISTINCT scope, key\nFROM {TAG_NAMES_TABLE}\n");
     match scope_literal {
         Some(scope) => sql.push_str(&format!("WHERE {tenant} AND scope = {scope}\n")),
@@ -178,10 +180,12 @@ pub fn table_reads(shape: TagShape, n: &TagNarrowing) -> u64 {
 }
 
 /// The 5-minute bucket that holds the window's `r`-th newest span: an
-/// ordered read of `start_ns` alone.
+/// ordered read of `start_ns` alone, under the ordered tenant term, which
+/// keeps the read in key order (ClickHouse 26.11).
 fn cut_sql(tenant: &TenantTerm, spans: &str, w: WindowSql, r: u64) -> String {
     format!(
-        "(SELECT min(b) FROM (SELECT intDiv(start_ns, 300000000000) AS b FROM {spans} WHERE {tenant} AND {} AND {} AND {} ORDER BY b DESC LIMIT {r})) AS cut",
+        "(SELECT min(b) FROM (SELECT intDiv(start_ns, 300000000000) AS b FROM {spans} WHERE {} AND {} AND {} AND {} ORDER BY b DESC LIMIT {r})) AS cut",
+        tenant.ordered(),
         w.span_time_clause(),
         w.span_bucket_clause(),
         w.span_day_clause()
@@ -971,7 +975,7 @@ mod tests {
 
     fn cut() -> String {
         format!(
-            "(SELECT min(b) FROM (SELECT intDiv(start_ns, 300000000000) AS b FROM spans WHERE org_id = '' AND {TIME} AND {BUCKET} AND {DAY} ORDER BY b DESC LIMIT 123456)) AS cut"
+            "(SELECT min(b) FROM (SELECT intDiv(start_ns, 300000000000) AS b FROM spans WHERE org_id IN ('') AND {TIME} AND {BUCKET} AND {DAY} ORDER BY b DESC LIMIT 123456)) AS cut"
         )
     }
     // Issue #493: the span row's string, else the resource row's value.

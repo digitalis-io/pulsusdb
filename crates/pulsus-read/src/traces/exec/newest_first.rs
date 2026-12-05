@@ -236,7 +236,8 @@ fn search_statement_settings(config: &TraceReadConfig, stmt: &SearchStatement) -
     } else {
         settings
     };
-    product_mode(settings, config.distributed, stmt.nests_reads())
+    let settings = product_mode(settings, config.distributed, stmt.nests_reads());
+    super::keep_demand_order(settings, !stmt.demands().is_empty())
 }
 
 /// [`TraceEngine::statement_settings`]'s rule, on its own.

@@ -1437,8 +1437,7 @@ fn tag_values_settings(
     config: &TraceReadConfig,
     n: &super::spans::tags::TagNarrowing,
 ) -> QuerySettings {
-    let _ = n;
-    tag_store_settings(config)
+    keep_demand_order(tag_store_settings(config), narrowing_demands(n))
 }
 
 /// The settings of the span-name read: as [`tag_values_settings`].
@@ -1446,15 +1445,27 @@ fn span_names_settings(
     config: &TraceReadConfig,
     n: &super::spans::tags::TagNarrowing,
 ) -> QuerySettings {
-    let _ = n;
-    tag_store_settings(config)
+    keep_demand_order(tag_store_settings(config), narrowing_demands(n))
+}
+
+/// Whether the narrowing's predicate carries a `!` demand.
+fn narrowing_demands(n: &super::spans::tags::TagNarrowing) -> bool {
+    n.predicate()
+        .is_some_and(|p| !p.demand_messages().is_empty())
 }
 
 /// A statement carrying a `!` demand keeps its conjuncts in the order
-/// written, so the demand sees every row the statement reads.
+/// written, so the demand sees every row the statement reads. From
+/// ClickHouse 26.11 the server otherwise evaluates a cheaper conjunct first
+/// and skips the demand on the rows it excludes.
 pub(super) fn keep_demand_order(settings: QuerySettings, demands: bool) -> QuerySettings {
-    let _ = demands;
-    settings
+    if demands {
+        settings
+            .set("allow_reorder_prewhere_conditions", 0u64)
+            .set("short_circuit_function_evaluation_reorder_arguments", 0u64)
+    } else {
+        settings
+    }
 }
 
 /// The narrowed values statement for one attribute key (issue #598 part

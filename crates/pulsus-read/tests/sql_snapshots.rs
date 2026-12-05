@@ -1514,7 +1514,7 @@ fn an_unwrapped_sum_over_time_renders_a_sliding_raw_scan_with_no_aggregate_and_n
         "SELECT fingerprint, timestamp_ns, body, structured_metadata\n\
          FROM log_samples\n\
          PREWHERE service = 'checkout'\n\
-         WHERE org_id = '' AND fingerprint IN ('18374', '99120')\n\
+         WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')\n\
          \x20 AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000\n\
          ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC"
     );
