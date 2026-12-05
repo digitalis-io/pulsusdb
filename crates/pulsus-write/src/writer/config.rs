@@ -164,10 +164,10 @@ pub struct WriterRuntime {
     /// ceiling, counted over **all five landed kinds**, and the value both
     /// row limits every profiles landing insert pins carry.
     pub profile_landing_max_rows: u64,
-    /// `PULSUS_LANDING_BATCH_MS` (issue #494 part 2): how long a landing
-    /// worker keeps adding queued log or trace blocks to the batch it is
-    /// forming, counted from its take of the batch's first block. Zero sends
-    /// every block alone; metrics blocks are never batched.
+    /// `PULSUS_LANDING_BATCH_MS` (issue #494 part 2, metrics from issue #913
+    /// part 3a): how long a landing worker keeps adding queued blocks to the
+    /// batch it is forming, counted from its take of the batch's first block.
+    /// Zero sends every block alone.
     pub landing_batch: Duration,
     /// Test seam: a lapse before each attempt is authorized, bounded by the
     /// batch's deadline. Zero in production.

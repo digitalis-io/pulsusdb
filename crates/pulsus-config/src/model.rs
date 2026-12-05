@@ -449,10 +449,10 @@ pub struct WriterConfig {
     /// `/v1development/profiles` reads, both as sent and once decompressed;
     /// a larger one is refused `413`. `0` turns the cap off.
     pub profile_max_body_bytes: ByteSize,
-    /// `PULSUS_LANDING_BATCH_MS` (issue #494 part 2): how long a landing
-    /// worker keeps adding queued log or trace blocks to the insert it is
-    /// forming, from the moment it takes the batch's first block. `0` sends
-    /// every block as its own insert. Metrics blocks are never batched.
+    /// `PULSUS_LANDING_BATCH_MS` (issue #494 part 2, metrics from issue #913
+    /// part 3a): how long a landing worker keeps adding queued blocks to the
+    /// insert it is forming, from the moment it takes the batch's first block.
+    /// `0` sends every block as its own insert.
     /// Accepted range `0..=10000`.
     pub landing_batch_ms: u64,
 }

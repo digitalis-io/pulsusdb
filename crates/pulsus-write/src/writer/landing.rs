@@ -153,6 +153,9 @@ pub(crate) struct LandingBlock<R> {
     /// block with none. A batch's span is its members' union, and a batch
     /// closes before it would pass [`BATCH_DAY_LIMIT`] days.
     span: Option<(i64, i64)>,
+    /// Whether the block is inserted alone, never in a batch with another
+    /// (issue #913 part 3a): a metrics descriptors block.
+    alone: bool,
 }
 
 /// The widest inclusive UTC-date span one landing batch may cover: the
@@ -160,6 +163,23 @@ pub(crate) struct LandingBlock<R> {
 /// pins, so one insert makes at most this many parts in any day-partitioned
 /// target (issue #494 part 2).
 pub(crate) const BATCH_DAY_LIMIT: u64 = pulsus_clickhouse::MAX_PARTITIONS_PER_INSERT_BLOCK;
+
+/// A metrics batch closes once it holds this many samples blocks (issue #913
+/// part 3a).
+pub(crate) const METRICS_BATCH_CLOSE_MEMBERS: usize = 2;
+
+/// A metrics batch whose first samples block holds this many rows or more
+/// closes at once (issue #913 part 3a).
+pub(crate) const METRICS_BATCH_CLOSE_ROWS: u64 = 8_000;
+
+/// The longest a metrics batch waits for a partner, from its first take:
+/// the wait is `min(PULSUS_LANDING_BATCH_MS, this)` (issue #913 part 3a).
+pub(crate) const METRICS_BATCH_MAX_WAIT: Duration = Duration::from_millis(300);
+
+/// A metrics batch waits for a partner only while the queue's mean gap
+/// between samples blocks' admissions is unset or at least this (issue #913
+/// part 3a); below it the batch takes only blocks already queued.
+pub(crate) const METRICS_BATCH_WAIT_GAP: Duration = Duration::from_millis(100);
 
 /// How many members of a failed batch write their spool copies at once.
 /// Each holds its charge, rows and waiter until its own write is done.
@@ -242,8 +262,6 @@ impl<R> LandingBlock<R> {
         span: Option<(i64, i64)>,
         alone: bool,
     ) -> Self {
-        // Stub (issue #913 part 3a, tests first): not yet read.
-        let _ = alone;
         LandingBlock {
             rows,
             bytes,
@@ -252,6 +270,7 @@ impl<R> LandingBlock<R> {
             waiter,
             admitted_at,
             span,
+            alone,
         }
     }
 
@@ -293,6 +312,7 @@ impl<R> LandingBlock<R> {
             waiter,
             admitted_at: _,
             span: _,
+            alone: _,
         } = self;
         drop(rows);
         drop(settings);
@@ -321,9 +341,9 @@ pub(crate) struct LandingContext<R> {
     pub(crate) table: Arc<str>,
     pub(crate) inserter: Arc<dyn BlockInserter<R>>,
     pub(crate) runtime: Arc<WriterRuntime>,
-    /// The landing table's own per-table counters. One insert per batch for
-    /// logs and traces, per block for metrics, so `flushes_total` counts
-    /// inserts stored and `rows_total` counts landed events of every kind.
+    /// The landing table's own per-table counters. One insert per batch, so
+    /// `flushes_total` counts inserts stored and `rows_total` counts landed
+    /// events of every kind.
     pub(crate) table_metrics: Arc<TableMetrics>,
     pub(crate) queued_bytes: Arc<AtomicU64>,
     pub(crate) spool: Arc<SpoolWriter>,
@@ -346,19 +366,34 @@ pub(crate) struct LandingContext<R> {
     /// row limits carry on every insert sent against this table, and the row
     /// count a batch stays strictly under.
     pub(crate) max_rows: u64,
-    /// The settings constructor of a batched signal (logs, traces), called
-    /// with a token minted when a batch closes; `None` for metrics, whose
-    /// blocks are never batched and carry their own settings (issue #494
-    /// part 2).
+    /// The settings constructor of a batched signal, called with a token
+    /// minted when a batch closes (issue #494 part 2). A batch of one block
+    /// that carries settings of its own is sent under those instead (issue
+    /// #913 part 3a). `None` sends every block alone under its own settings.
     pub(crate) batch_settings: Option<fn(&str, u64) -> QuerySettings>,
     /// The batch tokens' generator, shared by this queue's workers so no two
     /// batches share a token.
     pub(crate) token_rng: std::sync::Mutex<XorShift64>,
+    /// A batch closes once it holds this many members; `0` sets no such
+    /// close. [`METRICS_BATCH_CLOSE_MEMBERS`] for metrics.
+    pub(crate) close_members: usize,
+    /// A batch whose first block holds this many rows or more closes at
+    /// once; `0` sets no such close. [`METRICS_BATCH_CLOSE_ROWS`] for
+    /// metrics.
+    pub(crate) close_rows: u64,
+    /// The longest a batch waits after its first take, below the window;
+    /// `None` waits the whole window. [`METRICS_BATCH_MAX_WAIT`] for metrics.
+    pub(crate) max_wait: Option<Duration>,
+    /// A batch waits for more blocks only while the queue's mean admission
+    /// gap ([`LandingQueue`]) is unset or at least this, and otherwise takes
+    /// only blocks already queued; `None` always waits.
+    /// [`METRICS_BATCH_WAIT_GAP`] for metrics.
+    pub(crate) wait_gap: Option<Duration>,
 }
 
 impl<R> LandingContext<R> {
     /// How long a worker forms a batch: `PULSUS_LANDING_BATCH_MS` for a
-    /// batched signal, zero for metrics.
+    /// batched signal, zero otherwise.
     fn window(&self) -> Duration {
         if self.batch_settings.is_some() {
             self.runtime.landing_batch
@@ -374,11 +409,45 @@ impl<R> LandingContext<R> {
 pub(crate) struct LandingQueue<R> {
     rx: mpsc::UnboundedReceiver<LandingBlock<R>>,
     carry: Option<LandingBlock<R>>,
+    /// The admission of the newest samples block taken (issue #913 part 3a).
+    last_admitted: Option<tokio::time::Instant>,
+    /// The exponentially weighted mean of the gaps between consecutive
+    /// samples blocks' admissions, each gap moving it an eighth of the way;
+    /// the first gap sets it (issue #913 part 3a).
+    mean_gap: Option<Duration>,
 }
 
 impl<R> LandingQueue<R> {
     pub(crate) fn new(rx: mpsc::UnboundedReceiver<LandingBlock<R>>) -> Self {
-        LandingQueue { rx, carry: None }
+        LandingQueue {
+            rx,
+            carry: None,
+            last_admitted: None,
+            mean_gap: None,
+        }
+    }
+
+    /// Counts a block taken from the channel into the mean admission gap. A
+    /// block that travels alone is not counted, and a carried block was
+    /// counted when it was first taken. A gap to an admission older than the
+    /// newest counts as zero.
+    fn observe(&mut self, block: &LandingBlock<R>) {
+        if block.alone {
+            return;
+        }
+        let Some(last) = self.last_admitted else {
+            self.last_admitted = Some(block.admitted_at);
+            return;
+        };
+        let gap = block.admitted_at.saturating_duration_since(last);
+        self.mean_gap = Some(match self.mean_gap {
+            None => gap,
+            Some(mean) => {
+                let (gap, mean) = (gap.as_nanos() as i128, mean.as_nanos() as i128);
+                Duration::from_nanos((mean + (gap - mean) / 8) as u64)
+            }
+        });
+        self.last_admitted = Some(last.max(block.admitted_at));
     }
 }
 
@@ -462,11 +531,13 @@ pub(crate) fn mint_landing_token(rng: &mut XorShift64) -> String {
     )
 }
 
-/// What one turn of a former produced: a batch to send, a block whose
-/// deadline had passed when it was taken (settled alone), and whether the
-/// queue is closed and empty.
+/// What one turn of a former produced: a batch to send, the blocks taken
+/// while it formed that travel alone (sent after it, each its own insert, in
+/// the order taken), a block whose deadline had passed when it was taken
+/// (settled alone), and whether the queue is closed and empty.
 struct Formed<R> {
     batch: Vec<LandingBlock<R>>,
+    aside: Vec<LandingBlock<R>>,
     expired: Option<LandingBlock<R>>,
     done: bool,
 }
@@ -485,17 +556,22 @@ async fn take_first<R>(
     if let Some(block) = queue.carry.take() {
         return Some(block);
     }
-    if watch.is_announced() {
+    let block = if watch.is_announced() {
         queue.rx.close();
-        return queue.rx.recv().await;
-    }
-    tokio::select! {
-        block = queue.rx.recv() => block,
-        () = watch.until_announced() => {
-            queue.rx.close();
-            queue.rx.recv().await
+        queue.rx.recv().await
+    } else {
+        tokio::select! {
+            block = queue.rx.recv() => block,
+            () = watch.until_announced() => {
+                queue.rx.close();
+                queue.rx.recv().await
+            }
         }
+    };
+    if let Some(block) = &block {
+        queue.observe(block);
     }
+    block
 }
 
 /// Forms one batch under the queue's mutex, by issue #494 part 2's rules: it
@@ -505,6 +581,23 @@ async fn take_first<R>(
 /// is carried to the next batch); at once when its earliest member deadline
 /// is at or before its close; and at once when the drain is announced. A
 /// block whose deadline has passed when it is taken joins nothing.
+///
+/// A block that travels alone (issue #913 part 3a) taken first is a batch of
+/// one, closed at once; one taken while a batch forms is set aside, and the
+/// batch keeps forming.
+///
+/// The context's closes (issue #913 part 3a, set for metrics): the window
+/// is at most `max_wait`; a batch closes at once when its first block has
+/// `close_rows` rows or more, and when it holds `close_members` members; and
+/// it waits for more blocks only while the queue's mean admission gap is
+/// unset or at least `wait_gap`, read once after the first take. Otherwise
+/// it takes only blocks already queued and closes when the queue is empty.
+/// A lone sender that waits for each reply spaces its pushes by its own
+/// wait plus its insert: while that sum is at least `wait_gap` its pushes
+/// keep waiting for a partner that does not come, and a shorter sum, as
+/// with a short window, brings the mean under `wait_gap`, after which its
+/// pushes are sent at once. Either way a batch waits at most
+/// `min(window, max_wait)`.
 async fn form<R>(
     ctx: &LandingContext<R>,
     queue: &mut LandingQueue<R>,
@@ -513,6 +606,7 @@ async fn form<R>(
     let Some(first) = take_first(queue, watch).await else {
         return Formed {
             batch: Vec::new(),
+            aside: Vec::new(),
             expired: None,
             done: true,
         };
@@ -521,48 +615,68 @@ async fn form<R>(
     if deadline_of(ctx, &first) <= first_take {
         return Formed {
             batch: Vec::new(),
+            aside: Vec::new(),
             expired: Some(first),
             done: false,
         };
     }
     let window = ctx.window();
-    let close_at = first_take + window;
+    let wait = ctx.max_wait.map_or(window, |max| window.min(max));
+    let close_at = first_take + wait;
+    let waits = match (ctx.wait_gap, queue.mean_gap) {
+        (Some(gap), Some(mean)) => mean >= gap,
+        _ => true,
+    };
     let mut rows = first.rows.len() as u64;
     let mut bytes = first.bytes;
     let mut span = first.span;
     let mut deadline = deadline_of(ctx, &first);
+    let first_alone = first.alone;
     let mut batch = vec![first];
-    let formed = |batch, expired| Formed {
+    let mut aside = Vec::new();
+    let formed = |batch, aside, expired| Formed {
         batch,
+        aside,
         expired,
         done: false,
     };
-    if window.is_zero() || deadline <= close_at {
-        return formed(batch, None);
+    if first_alone
+        || window.is_zero()
+        || deadline <= close_at
+        || (ctx.close_rows > 0 && rows >= ctx.close_rows)
+    {
+        return formed(batch, aside, None);
     }
     loop {
-        let next = if watch.is_announced() {
-            // The drain is announced: what is already queued may join, and
-            // nothing is waited for.
-            queue.rx.close();
+        let next = if watch.is_announced() || !waits {
+            // The drain is announced, or the batch does not wait: what is
+            // already queued may join, and nothing is waited for.
+            if watch.is_announced() {
+                queue.rx.close();
+            }
             match queue.rx.try_recv() {
                 Ok(block) => block,
-                Err(_) => return formed(batch, None),
+                Err(_) => return formed(batch, aside, None),
             }
         } else {
             tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(close_at) => return formed(batch, None),
-                () = watch.until_announced() => return formed(batch, None),
+                () = tokio::time::sleep_until(close_at) => return formed(batch, aside, None),
+                () = watch.until_announced() => return formed(batch, aside, None),
                 block = queue.rx.recv() => match block {
                     Some(block) => block,
-                    None => return formed(batch, None),
+                    None => return formed(batch, aside, None),
                 },
             }
         };
+        queue.observe(&next);
         let take = tokio::time::Instant::now();
         if deadline_of(ctx, &next) <= take {
-            return formed(batch, Some(next));
+            return formed(batch, aside, Some(next));
+        }
+        if next.alone {
+            aside.push(next);
+            continue;
         }
         let joined_span = union_span(span, next.span);
         if rows + next.rows.len() as u64 >= ctx.max_rows
@@ -570,15 +684,15 @@ async fn form<R>(
             || span_days(joined_span) > BATCH_DAY_LIMIT
         {
             queue.carry = Some(next);
-            return formed(batch, None);
+            return formed(batch, aside, None);
         }
         rows += next.rows.len() as u64;
         bytes += next.bytes;
         span = joined_span;
         deadline = deadline.min(deadline_of(ctx, &next));
         batch.push(next);
-        if deadline <= close_at {
-            return formed(batch, None);
+        if deadline <= close_at || (ctx.close_members > 0 && batch.len() >= ctx.close_members) {
+            return formed(batch, aside, None);
         }
     }
 }
@@ -611,6 +725,7 @@ where
         loop {
             let Formed {
                 batch,
+                aside,
                 expired,
                 done,
             } = {
@@ -626,9 +741,14 @@ where
                     settle_batch(&ctx, vec![block], fate, TerminalCause::Normal).await;
                 }
             };
+            // The blocks set aside while the batch formed go after it, each
+            // its own insert, in the order taken.
             let sent = async {
                 if !batch.is_empty() {
                     run_batch(&ctx, batch, &mut watch, &mut rng).await;
+                }
+                for block in aside {
+                    run_batch(&ctx, vec![block], &mut watch, &mut rng).await;
                 }
             };
             tokio::join!(expired, sent);
@@ -645,8 +765,10 @@ where
 /// before one and every sleep between them runs inside the batch's deadline,
 /// the earliest member admission plus `WriterRuntime::landing_budget`, and
 /// at it every member settles with the same ending. Every attempt sends the
-/// same members' rows, in the same order, under the one token minted for the
-/// batch when it closed.
+/// same members' rows, in the same order, under the one token chosen for the
+/// batch when it closed: a batch of one block that carries settings of its
+/// own (a metrics block, sealed with its token) is sent under them, and any
+/// other batch under a token minted for it.
 ///
 /// The announced shutdown deadline is `writer::drain`'s, and this loop neither
 /// reads nor reasons about it: it asks [`DrainWatch::attempt`] for an attempt
@@ -668,10 +790,14 @@ async fn run_batch<R>(
         .expect("a batch has a member");
     let deadline = first_admitted + ctx.runtime.landing_budget;
     // A batched signal's insert: every row takes the first member's receive
-    // stamp, so the batch is one block on one shard and in one landing
-    // partition, and the token is minted for the batch.
+    // stamp, so the batch is in one landing partition (and, where the stamp
+    // is the sharding key, one block on one shard), and the token is minted
+    // for the batch. A batch of one block that carries its own settings keeps
+    // them, so a metrics samples block that travels alone keeps its content
+    // token (issue #913 part 3a).
+    let own = members.len() == 1 && !members[0].settings.is_empty();
     let settings = match ctx.batch_settings {
-        Some(build) => {
+        Some(build) if !own => {
             if let Some(stamp) = members
                 .first()
                 .and_then(|m| m.rows.first())
@@ -689,7 +815,7 @@ async fn run_batch<R>(
             };
             build(&token, ctx.max_rows)
         }
-        None => std::mem::take(&mut members[0].settings),
+        _ => std::mem::take(&mut members[0].settings),
     };
 
     let mut fate = LandingFate::NeverSent(String::new());
@@ -999,6 +1125,10 @@ mod tests {
             max_rows: 1_000,
             batch_settings: None,
             token_rng: std::sync::Mutex::new(XorShift64::seeded()),
+            close_members: 0,
+            close_rows: 0,
+            max_wait: None,
+            wait_gap: None,
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let boundary = crate::writer::drain::DrainBoundary::new();

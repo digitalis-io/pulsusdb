@@ -15,20 +15,24 @@
 //! targets a transaction.
 //!
 //! A push's samples, histogram samples and exemplars, with their
-//! registrations, are never spread over two inserts, and an insert never
-//! carries two pushes; only its descriptors go in an insert of their own. A
-//! push over its size ceiling is refused whole
+//! registrations, are never spread over two inserts, and an insert carries
+//! the samples blocks of at most two pushes; a descriptors block is inserted
+//! alone (issue #913). A push over its size ceiling is refused whole
 //! ([`AdmitRefusal::PushTooLarge`]), never split — two inserts of its samples
 //! could commit a prefix, and a prefix is not all-or-nothing.
 //!
-//! **Retry safety** is the `insert_deduplication_token`, derived from the
-//! push's tenant and content ([`metric_landing_token`]) and repeated on every
-//! resend, so a resend — the writer's, or a client's of the same content to
-//! any writer — stores no sample, series or exemplar twice while the tables'
-//! deduplication windows hold it; a resend received in another hour is held a
-//! second time only in `metric_landing`, whose rows no user-facing read
-//! returns. The descriptor block carries a minted token, as every insert of
-//! descriptors did on `main`.
+//! **Retry safety** is the `insert_deduplication_token`, repeated on every
+//! resend of an insert. A batch of one samples block is sent under that
+//! block's own token, derived from the push's tenant and content
+//! ([`metric_landing_token`]), so a resend — the writer's, or a client's of
+//! the same content to any writer that also travels alone — stores no
+//! sample, series or exemplar twice while the tables' deduplication windows
+//! hold it; a resend received in another hour is held a second time only in
+//! `metric_landing`, whose rows no user-facing read returns. A batch of two
+//! is sent under a token minted for it, so the writer's own resend of it
+//! stores nothing twice, and a client's resend of one of its pushes is
+//! stored again (issue #913 part 3a). The descriptor block carries a minted
+//! token, as every insert of descriptors did on `main`.
 //!
 //! **Registration**: `SeriesLru` promotion stays success-only — the LRU is
 //! promoted when the block commits, never at admission — keyed
@@ -84,8 +88,10 @@ use crate::writer::config::WriterRuntime;
 use crate::writer::drain::{AdmissionPass, DrainBoundary};
 use crate::writer::error::WriteError;
 use crate::writer::landing::{
-    LandingBlock, LandingContext, LandingFate, MSG_SHUTDOWN_QUEUED, TerminalCause, landing_charge,
-    mint_landing_token, settle_block, spawn_landing_worker,
+    LandingBlock, LandingContext, LandingFate, METRICS_BATCH_CLOSE_MEMBERS,
+    METRICS_BATCH_CLOSE_ROWS, METRICS_BATCH_MAX_WAIT, METRICS_BATCH_WAIT_GAP, MSG_SHUTDOWN_QUEUED,
+    TerminalCause, day_span, landing_charge, mint_landing_token, settle_block,
+    spawn_landing_worker,
 };
 use crate::writer::metrics::{MetricWriterMetrics, MetricWriterMetricsSnapshot};
 use crate::writer::push_dedup::{self, Admission, ClaimTicket, PushDedup, metric_landing_token};
@@ -465,11 +471,16 @@ impl MetricWriter {
             on_failure: Some(on_failure),
             retries: runtime.metrics_landing_retries,
             max_rows: runtime.metrics_landing_max_rows,
-            // Metrics blocks are never batched (issue #494 part 2): a samples
-            // block's token comes from its content, and a batch under one
-            // token would store a client's resent push again.
-            batch_settings: None,
+            // Metrics blocks are batched in pairs (issue #913 part 3a). A
+            // batch of one keeps its block's own token, so a samples block
+            // that travels alone keeps its content token; a descriptors block
+            // always travels alone.
+            batch_settings: Some(QuerySettings::landing_insert),
             token_rng: Mutex::new(XorShift64::seeded()),
+            close_members: METRICS_BATCH_CLOSE_MEMBERS,
+            close_rows: METRICS_BATCH_CLOSE_ROWS,
+            max_wait: Some(METRICS_BATCH_MAX_WAIT),
+            wait_gap: Some(METRICS_BATCH_WAIT_GAP),
         });
 
         let (landing_tx, landing_rx) = mpsc::unbounded_channel::<LandingBlock<MetricLandingRow>>();
@@ -795,6 +806,8 @@ impl MetricWriter {
                     ClaimTicket::inert(),
                     None,
                     admitted_at,
+                    None,
+                    true,
                 );
             }
             return Ok(Admitted::Suppressed(suppressed));
@@ -870,10 +883,10 @@ impl MetricWriter {
 
         // The push's claim rides the block that answers it: the content
         // block, or the descriptor block of a push with nothing else. It is
-        // replay-safe: the content block's token is derived from its content,
-        // so a retry after an uncertain ending is dropped by the tables that
-        // kept it, and a descriptors-only retry stores at most one more
-        // descriptor row, which no answer counts.
+        // replay-safe: a retry after an uncertain ending stores at most a
+        // second copy of samples, which a read drops, and a descriptors-only
+        // retry stores at most one more descriptor row, which no answer
+        // counts.
         let mut claim = ClaimTicket::new(self.shared.dedup.clone(), true).replay_safe();
         if let Some(g) = guard.as_ref() {
             claim.push(g.key());
@@ -899,6 +912,8 @@ impl MetricWriter {
                 claim,
                 waiter,
                 admitted_at,
+                None,
+                true,
             );
         } else {
             let token = metric_landing_token(tenant, &rows);
@@ -910,6 +925,8 @@ impl MetricWriter {
                 claim,
                 waiter,
                 admitted_at,
+                day_span(days.iter().copied()),
+                false,
             );
             if !descriptor_rows.is_empty() {
                 let token = self.mint_token();
@@ -921,6 +938,8 @@ impl MetricWriter {
                     ClaimTicket::inert(),
                     None,
                     admitted_at,
+                    None,
+                    true,
                 );
             }
         }
@@ -1070,7 +1089,10 @@ impl MetricWriter {
     }
 
     /// Seals one block under `token` — the content token, or a minted one for
-    /// a descriptor block — and hands it to the queue.
+    /// a descriptor block — and hands it to the queue. A samples block carries
+    /// its UTC-date `span`, so a batch stays within [`METRICS_LANDING_DAY_LIMIT`]
+    /// dates; a descriptor block carries none and travels `alone` (issue #913
+    /// part 3a).
     ///
     /// **A block that reaches here after the queue closed is settled by a task
     /// of this admission's own**, through the same ending a worker gives a
@@ -1098,6 +1120,8 @@ impl MetricWriter {
         claim: ClaimTicket,
         waiter: Option<oneshot::Sender<Result<(), WriteError>>>,
         admitted_at: tokio::time::Instant,
+        span: Option<(i64, i64)>,
+        alone: bool,
     ) {
         let block = LandingBlock::seal(
             rows,
@@ -1106,8 +1130,8 @@ impl MetricWriter {
             claim,
             waiter,
             admitted_at,
-            None,
-            false,
+            span,
+            alone,
         );
         if let Err(closed) = self.shared.landing_tx.send(block) {
             let ctx = self.shared.ctx.clone();

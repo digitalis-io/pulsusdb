@@ -353,6 +353,10 @@ impl<R: TestRow> Rig<R> {
             max_rows: opts.max_rows,
             batch_settings: R::batch_settings(),
             token_rng: std::sync::Mutex::new(XorShift64::from_seed(17)),
+            close_members: 0,
+            close_rows: 0,
+            max_wait: None,
+            wait_gap: None,
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let queue = Arc::new(tokio::sync::Mutex::new(LandingQueue::new(rx)));
