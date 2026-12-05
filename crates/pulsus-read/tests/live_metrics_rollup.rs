@@ -5705,6 +5705,10 @@ async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
                 .set("max_memory_usage", 4_294_967_296u64)
                 .set("join_algorithm", "hash")
                 .set("max_bytes_before_external_group_by", 0u64)
+                // The cache off, as `query_log_gates.rs` does: a gate
+                // check subtracts two runs, which are comparable only when
+                // neither is served from the other's cache.
+                .set("use_query_condition_cache", 0u64)
                 .set("log_comment", comment.as_str()),
             Idempotency::Idempotent,
         )
