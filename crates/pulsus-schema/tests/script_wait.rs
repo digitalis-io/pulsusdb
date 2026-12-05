@@ -26,7 +26,7 @@ struct Seen {
 /// 200 with a server version to everything.
 fn stub(busy: Duration) -> (u16, Arc<Mutex<Vec<Seen>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let port = listener.local_addr().expect("addr").port();
+    let addr = listener.local_addr().expect("addr");
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&seen);
     let start = Instant::now();
@@ -68,7 +68,7 @@ fn stub(busy: Duration) -> (u16, Arc<Mutex<Vec<Seen>>>) {
             let _ = stream.write_all(answer);
         }
     });
-    (port, seen)
+    (addr.port(), seen)
 }
 
 /// A server answering 503 for its first two seconds: the script keeps
@@ -77,14 +77,14 @@ fn stub(busy: Duration) -> (u16, Arc<Mutex<Vec<Seen>>>) {
 #[test]
 fn the_wait_takes_only_a_successful_authenticated_answer() {
     let busy = Duration::from_secs(2);
-    let (port, seen) = stub(busy);
+    let (listening, seen) = stub(busy);
     let out = Command::new("sh")
         .arg(script_path())
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("PULSUS_RETENTION_DAYS", "7")
         .env("CLICKHOUSE_SERVER", "127.0.0.1")
-        .env("CLICKHOUSE_HTTP_PORT", port.to_string())
+        .env("CLICKHOUSE_HTTP_PORT", listening.to_string())
         .env("CLICKHOUSE_AUTH", "pulsus:secret")
         .env("PULSUS_SCHEMA_WAIT_SECONDS", "10")
         .output()

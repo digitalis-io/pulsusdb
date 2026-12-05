@@ -40,6 +40,25 @@ pub fn holds_structural(spanset: &SpansetExpr) -> bool {
     }
 }
 
+/// Whether `spanset` holds a structural operator and every one climbs
+/// (`>>`, `<<`): no child, parent or sibling relation.
+pub fn only_climbing_relations(spanset: &SpansetExpr) -> bool {
+    fn direct(spanset: &SpansetExpr) -> bool {
+        match spanset {
+            SpansetExpr::Filter(_) => false,
+            SpansetExpr::Binary { lhs, rhs, .. } => direct(lhs) || direct(rhs),
+            SpansetExpr::Structural { op, lhs, rhs, .. } => {
+                matches!(
+                    op,
+                    StructuralOp::Child | StructuralOp::Parent | StructuralOp::Sibling
+                ) || direct(lhs)
+                    || direct(rhs)
+            }
+        }
+    }
+    holds_structural(spanset) && !direct(spanset)
+}
+
 /// The default of `PULSUS_TRACEQL_MAX_DEPTH`: the most parent links one
 /// climb of `>>` or `<<` follows.
 pub const DEFAULT_MAX_DEPTH: u32 = 64;

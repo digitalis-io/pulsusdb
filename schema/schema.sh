@@ -685,11 +685,15 @@ send_file() {
 # zero and back deliberately. A Job that gave up inside that window would
 # leave a release that can never become ready. `PULSUS_SCHEMA_WAIT_SECONDS`
 # shortens it where a caller wants a fast refusal.
+#
+# Ready means a successful answer to the script's own credentials: a server
+# that is still starting can answer HTTP 503, which `--fail` keeps waiting
+# through.
 wait_seconds=${PULSUS_SCHEMA_WAIT_SECONDS:-300}
 ready=0
 for _ in $(seq 1 "$wait_seconds"); do
     # shellcheck disable=SC2086
-    if (set -f; curl -sS -o /dev/null $cacert "$url" --data-binary 'SELECT 1') 2>/dev/null; then
+    if (set -f; curl -sS --fail -o /dev/null $auth $cacert "$url" --data-binary 'SELECT 1') 2>/dev/null; then
         ready=1
         break
     fi

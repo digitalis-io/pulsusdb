@@ -17,6 +17,11 @@
 services:
   clickhouse:
     image: clickhouse/clickhouse-server:26.11.11.13
+    # A password: without one the image lets the passwordless `default`
+    # user connect only from inside its own container. Change it here and in
+    # `CLICKHOUSE_AUTH` below.
+    environment:
+      CLICKHOUSE_PASSWORD: change-me
     volumes: [ clickhouse-data:/var/lib/clickhouse ]
     configs:
       - source: clickhouse-server
@@ -31,6 +36,7 @@ services:
     entrypoint: [ "/usr/local/share/pulsusdb/schema/schema.sh" ]
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
       PULSUS_RETENTION_DAYS: "7"
     # `schema.sh` waits for the server to answer before it sends anything.
     depends_on:
@@ -40,6 +46,7 @@ services:
     image: ghcr.io/digitalis-io/pulsusdb:latest
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
     ports: [ "3100:3100" ]
     depends_on:
       clickhouse: { condition: service_started }

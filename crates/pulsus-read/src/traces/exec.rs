@@ -1459,10 +1459,22 @@ fn narrowing_demands(n: &super::spans::tags::TagNarrowing) -> bool {
 /// ClickHouse 26.11 the server otherwise evaluates a cheaper conjunct first
 /// and skips the demand on the rows it excludes.
 pub(super) fn keep_demand_order(settings: QuerySettings, demands: bool) -> QuerySettings {
-    if demands {
-        settings
-            .set("allow_reorder_prewhere_conditions", 0u64)
-            .set("short_circuit_function_evaluation_reorder_arguments", 0u64)
+    keep_demand_order_with(settings, demands, true)
+}
+
+/// [`keep_demand_order`], with the PREWHERE order pinned only when
+/// `prewhere` is true: the short-circuit order is pinned for every demand.
+pub(super) fn keep_demand_order_with(
+    settings: QuerySettings,
+    demands: bool,
+    prewhere: bool,
+) -> QuerySettings {
+    if !demands {
+        return settings;
+    }
+    let settings = settings.set("short_circuit_function_evaluation_reorder_arguments", 0u64);
+    if prewhere {
+        settings.set("allow_reorder_prewhere_conditions", 0u64)
     } else {
         settings
     }
