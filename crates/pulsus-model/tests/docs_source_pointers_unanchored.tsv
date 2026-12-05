@@ -1314,7 +1314,6 @@ docs/traceql-schema-migration.md	crates/pulsus-write/tests/trace_ingest_roundtri
 docs/traceql-schema-migration.md	crates/pulsus-write/tests/trace_ingest_roundtrip.rs:291	pinned_to_another_version
 docs/traceql-schema-migration.md	docs/architecture.md:105	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	docs/architecture.md:96	no_name_the_target_file_holds
-docs/traceql-schema-migration.md	docs/schemas.md:1069	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	docs/schemas.md:1131	pinned_to_another_version
 docs/traceql-schema-migration.md	docs/schemas.md:415-482	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	docs/schemas.md:445	no_name_the_target_file_holds
@@ -1322,6 +1321,7 @@ docs/traceql-schema-migration.md	docs/schemas.md:476	no_name_the_target_file_hol
 docs/traceql-schema-migration.md	docs/schemas.md:516	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	docs/schemas.md:540	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	docs/schemas.md:772	no_name_the_target_file_holds
+docs/traceql-schema-migration.md	docs/schemas.md:897	pinned_to_another_version
 docs/traceql-schema-migration.md	docs/schemas.md:951	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	tempodb/encoding/vparquet4/block_traceql.go:128-151	pinned_to_another_version
 docs/traceql-schema-migration.md	tempodb/encoding/vparquet4/block_traceql.go:249-280	pinned_to_another_version

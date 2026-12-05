@@ -2494,7 +2494,7 @@ the migration catalogue is append-only and that the window for in-place amendmen
 > — `docs/architecture.md:105`
 
 > the trace-index scope amendment (issue #54) was the last such amendment window
-> — `docs/schemas.md:1069`
+> — `docs/schemas.md:897 @ 5b415e4e`
 
 > issue #54's scope amendment of migrations 17/18 + `trace_tag_catalog_mv` was the last
 > such amendment window (task-manager ruling on #54) — `crates/pulsus-schema/src/catalog.rs:16-23`
