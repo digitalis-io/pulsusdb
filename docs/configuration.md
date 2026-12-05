@@ -558,9 +558,6 @@ services:
     configs:
       - source: clickhouse-server
         target: /etc/clickhouse-server/config.d/pulsusdb.xml
-    healthcheck:
-      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
-      interval: 5s
 
   # The schema. The binary creates none, so this one-shot service builds it
   # before the server starts: it drops the database and applies
@@ -572,8 +569,9 @@ services:
     environment:
       CLICKHOUSE_SERVER: clickhouse
       PULSUS_RETENTION_DAYS: "7"
+    # `schema.sh` waits for the server to answer before it sends anything.
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
 
   pulsusdb:
     image: ghcr.io/digitalis-io/pulsusdb:latest
@@ -581,7 +579,7 @@ services:
       CLICKHOUSE_SERVER: clickhouse
     ports: [ "3100:3100" ]
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
       schema: { condition: service_completed_successfully }
 
   otel-collector:
@@ -593,14 +591,12 @@ services:
 volumes:
   clickhouse-data:
 
-# `filesystem_isolation` is on by default from ClickHouse 26.11 and stops any
-# command running inside the container, the health check included.
-# Symbolizing `trace_log` makes `SYSTEM FLUSH LOGS` take tens of seconds.
+# From ClickHouse 26.11, symbolizing `trace_log` makes `SYSTEM FLUSH LOGS`
+# take tens of seconds.
 configs:
   clickhouse-server:
     content: |-
       <clickhouse>
-          <filesystem_isolation>disabled</filesystem_isolation>
           <trace_log><symbolize>false</symbolize></trace_log>
       </clickhouse>
 ```
