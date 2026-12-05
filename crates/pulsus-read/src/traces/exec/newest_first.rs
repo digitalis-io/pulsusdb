@@ -336,11 +336,23 @@ mod tests {
             distributed: false,
             skip_unavailable_shards: false,
         };
-        for (q, want) in [
-            ("{ !span.x }", Some("0")),
-            ("{ !span.x } ~ { span.b = true }", Some("0")),
-            ("{ span.a = true }", None),
-            ("{ span.a = true } ~ { span.b = true }", None),
+        // `(q, PREWHERE order, short-circuit order)`. A statement whose
+        // relations all climb (`>>`, `<<`) keeps every refusal with PREWHERE
+        // reordering allowed, so only the short-circuit order is pinned.
+        for (q, prewhere, short_circuit) in [
+            ("{ !span.x }", Some("0"), Some("0")),
+            ("{ !span.x } ~ { span.b = true }", Some("0"), Some("0")),
+            ("{ span.b = true } !> { !span.x }", Some("0"), Some("0")),
+            ("{ !span.x } >> { span.b = true }", None, Some("0")),
+            ("{ span.b = true } &<< { !span.x }", None, Some("0")),
+            (
+                "({ !span.x } >> { span.b = true }) ~ { span.a = true }",
+                Some("0"),
+                Some("0"),
+            ),
+            ("{ span.a = true }", None, None),
+            ("{ span.a = true } ~ { span.b = true }", None, None),
+            ("{ span.a = true } >> { span.b = true }", None, None),
         ] {
             let request = SearchRequest {
                 start_ns: 1_700_000_000_000_000_000,
@@ -361,9 +373,12 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("{q}: {e}"));
             let s = search_statement_settings(&cfg, &stmt);
-            for k in [
-                "allow_reorder_prewhere_conditions",
-                "short_circuit_function_evaluation_reorder_arguments",
+            for (k, want) in [
+                ("allow_reorder_prewhere_conditions", prewhere),
+                (
+                    "short_circuit_function_evaluation_reorder_arguments",
+                    short_circuit,
+                ),
             ] {
                 assert_eq!(s.get(k), want, "{q}: {k}");
             }
