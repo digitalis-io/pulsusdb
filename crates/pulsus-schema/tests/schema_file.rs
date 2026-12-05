@@ -1959,6 +1959,25 @@ fn the_lookup_table_reads_in_256_row_granules() {
     }
 }
 
+/// **Issue #913 part 3: `metric_samples` reads in 2,048-row granules.** A
+/// read of a few series takes at least one granule in every part it
+/// touches; `metric_hist_samples` keeps 8,192.
+#[test]
+fn the_sample_table_reads_in_2048_row_granules() {
+    for ctx in [single(), clustered()] {
+        let samples = create_of(&ctx, "metric_samples");
+        assert!(
+            line_of(&samples, "SETTINGS").contains("index_granularity = 2048,"),
+            "{samples}"
+        );
+        let hist = create_of(&ctx, "metric_hist_samples");
+        assert!(
+            line_of(&hist, "SETTINGS").contains("index_granularity = 8192,"),
+            "{hist}"
+        );
+    }
+}
+
 /// **F7 (issue #623): the sample tables are keyed by the series ID.** No
 /// `metric_name` column, `ORDER BY (fingerprint, unix_milli)`, and their
 /// views project no name.
@@ -2044,7 +2063,7 @@ fn the_exemplar_table_is_a_sample_table_with_two_ids() {
         // Every other setting is `metric_samples`' own.
         assert_eq!(
             line_of(&create, "SETTINGS").replace("index_granularity = 1024,", ""),
-            line_of(&samples, "SETTINGS").replace("index_granularity = 8192,", ""),
+            line_of(&samples, "SETTINGS").replace("index_granularity = 2048,", ""),
         );
     }
     let view = pulsus_schema::mv_projection("metric_exemplars_mv", &single())
@@ -3927,22 +3946,23 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // with issue #830, which adds `profile_settings`, and with issue #831,
     // which adds `profile_adhoc`, its view and its wrapper, with the
     // later-level plan's `ifNull(any(w0), 0)`, with issue #913 part 2,
-    // which gives `metric_labels` 256-row granules, and with issue #931,
-    // which gives the first rollup level its last-sample rows.
+    // which gives `metric_labels` 256-row granules, with issue #931,
+    // which gives the first rollup level its last-sample rows, and with
+    // issue #913 part 3, which gives `metric_samples` 2,048-row granules.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "a9789f2f51b874a529d3952747e4a6f26a9902b4d167d9b000c0ecbe5f273ad8",
+            "607367b688961c5f13f0339dbb402ac962315127002def5789ead308832daa09",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "bcaa94617a7fbbf0da0d3a98e951874f01ec057363595b582f865ca6b6d801be",
+            "58b25fed4c3c766e46b5c588d456824b5432016694ef024e8f5e80ee6a7f1820",
         ),
         (
             "clustered with a storage policy",
@@ -3952,7 +3972,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "40677c85bce10f5859ab82d5ebd46102888bf3dcf61e1d469b118031635a044f",
+            "64c3bee16cf19ca4c0623b23e1724e368bfbe80b5252c2e67095c0e599b25d03",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {

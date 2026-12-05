@@ -1631,7 +1631,7 @@ async fn the_charge_is_one_statements_runs_whatever_the_series_count() {
 ///
 /// The ceiling is on rows read, not memory (issue #624, part 3d): on 26.8
 /// the two statements' memory peaks overlap at every thread count, while
-/// the light statement reads 8,192 rows and the heavy one 100,400 at every
+/// the light statement reads 4,096 rows and the heavy one 100,400 at every
 /// `max_threads` from 1 to 16.
 ///
 /// # What this does NOT prove, and where that is proved instead
@@ -1760,8 +1760,8 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     // described.
     //
     // ```text
-    //   rows read   light (8,192 read)     heavy (100,400 read)
-    //     5,000     refused                refused
+    //   rows read   light (4,096 read)     heavy (100,400 read)
+    //     3,000     refused                refused
     //    50,000     ran                    refused      <- the test runs here
     //   200,000     ran                    ran
     // ```
@@ -1790,7 +1790,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     );
     const ROWS: u64 = 50_000;
     for (rows, light_ok, heavy_ok) in [
-        (5_000u64, false, false),
+        (3_000u64, false, false),
         (ROWS, true, false),
         (200_000, true, true),
     ] {

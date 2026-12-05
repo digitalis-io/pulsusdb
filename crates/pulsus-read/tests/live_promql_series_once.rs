@@ -8,7 +8,8 @@
 //! lookup matching nothing answers empty (L3), and that every query shape
 //! answers its closed form on the cache route and the SQL route (L2), and
 //! that a small metric's statement reads its own label rows, not the granule
-//! around them (L4, part 2).
+//! around them (L4, part 2), and that a read of a few series takes at most
+//! one 2,048-row sample granule from each part it selects (L5, part 3).
 //!
 //! The fixture goes in through `metric_landing`, so the views write every
 //! table as in production, under the writers' own series IDs. Every expected
@@ -752,6 +753,166 @@ async fn a_small_metric_reads_its_own_label_rows() {
             s.query
         );
     }
+
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct LoggedParts {
+    kind: String,
+    query: String,
+    read_rows: u64,
+    parts: u64,
+}
+
+/// **L5 (part 3).** A read of a few series takes at most one 2,048-row
+/// granule from each part it selects. Merges stopped and six landing
+/// blocks, one per minute of samples, so `metric_samples` holds six parts
+/// of 14,012 rows: `f913s_total`'s 3 series, 4 samples each, open every
+/// part, ahead of `f913u_total`'s 14,000. A read of 8,192-row granules
+/// reads 8,192 rows a part for them.
+#[tokio::test]
+async fn a_few_series_read_their_own_sample_rows() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_series_once_l5");
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
+    run_init(&bootstrap, &RenderCtx::for_tests(db, 7))
+        .await
+        .expect("run_init");
+    exec(
+        &bootstrap,
+        &format!("SYSTEM STOP MERGES {db}.metric_samples"),
+    )
+    .await;
+    let client = ChClient::new(test_config(db)).await.expect("connect");
+    let now = server_now_ms(&client).await;
+    let t = now.div_euclid(HOUR) * HOUR - HOUR;
+    // Samples at `T − 360 s + 15 s · (n + 1)`, `n` from 0 to 23, up to `T`.
+    let times: Vec<i64> = (0..24i64)
+        .map(|n| t - 6 * MINUTE + SCRAPE * (n + 1))
+        .collect();
+    let mut buckets: Vec<i64> = times
+        .iter()
+        .map(|x| x.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
+        .collect();
+    buckets.dedup();
+
+    let org: Arc<str> = Arc::from("");
+    let series = |name: &'static str, s: u64| {
+        let (labels, _) = LabelSet::from_normalized(pairs(&[("i", s.to_string())]).into_iter());
+        SeriesRef {
+            metric_name: Arc::from(name),
+            fingerprint: pulsus_model::series_fingerprint(name, &labels),
+            labels,
+        }
+    };
+    let targets: Vec<SeriesRef> = (0..3u64).map(|s| series("f913s_total", s)).collect();
+    let others: Vec<SeriesRef> = (0..14_000u64).map(|s| series("f913u_total", s)).collect();
+    let highest_target = targets
+        .iter()
+        .map(|x| x.fingerprint)
+        .max()
+        .expect("targets");
+    let lowest_other = others.iter().map(|x| x.fingerprint).min().expect("others");
+    assert!(
+        highest_target < lowest_other,
+        "every target ID must sort before every other ID, so the target's rows open each \
+         part: {highest_target:?} against {lowest_other:?}"
+    );
+
+    let mut blocks: Vec<Vec<MetricLandingRow>> = vec![Vec::new(); 6];
+    for one in targets.iter().chain(&others) {
+        for &b in &buckets {
+            blocks[0].push(MetricLandingRow::series(&org, now, one, b, 0));
+        }
+    }
+    for (k, block) in blocks.iter_mut().enumerate() {
+        for (s, one) in targets.iter().enumerate() {
+            for (n, &at) in times.iter().enumerate().skip(4 * k).take(4) {
+                block.push(MetricLandingRow::float_sample(
+                    &org,
+                    now,
+                    &MetricPoint {
+                        metric_name: one.metric_name.clone(),
+                        fingerprint: one.fingerprint,
+                        unix_milli: at,
+                        value: (s + 1) as f64 * n as f64,
+                    },
+                ));
+            }
+        }
+        for one in &others {
+            block.push(MetricLandingRow::float_sample(
+                &org,
+                now,
+                &MetricPoint {
+                    metric_name: one.metric_name.clone(),
+                    fingerprint: one.fingerprint,
+                    unix_milli: times[4 * k],
+                    value: 1.0,
+                },
+            ));
+        }
+    }
+    for (k, block) in blocks.iter().enumerate() {
+        client
+            .insert_block_with(
+                "metric_landing",
+                block,
+                &QuerySettings::landing_insert(&format!("{db}_{k}"), 1_048_576),
+            )
+            .await
+            .expect("the landing insert commits");
+    }
+
+    let c = comment(db, "l5");
+    let warm = engine(db, true, Some(&c)).await;
+    let p = instant(t);
+    assert_answer(
+        "l5",
+        &ask(&warm, "rate(f913s_total[5m])", &p).await,
+        &p,
+        &[
+            (&[("i", "0")][..], 1.0 / 15.0),
+            (&[("i", "1")][..], 2.0 / 15.0),
+            (&[("i", "2")][..], 3.0 / 15.0),
+        ],
+    );
+
+    settle_query_log(&[&bootstrap], &format!("log_comment = '{c}'"), 1).await;
+    let sql = format!(
+        "SELECT toString(type) AS kind, query, toUInt64(read_rows) AS read_rows, \
+         toUInt64(ProfileEvents['SelectedParts']) AS parts FROM system.query_log \
+         WHERE type != 'QueryStart' AND log_comment = '{c}' \
+         ORDER BY query_start_time_microseconds"
+    );
+    let mut stream = bootstrap
+        .query_stream::<LoggedParts>(&sql, &QuerySettings::new())
+        .await
+        .expect("read the query log");
+    let mut statements = Vec::new();
+    while let Some(row) = stream.next().await {
+        statements.push(row.expect("decode"));
+    }
+    assert_eq!(
+        statements.len(),
+        1,
+        "one statement for the request: {statements:#?}"
+    );
+    let s = &statements[0];
+    assert_eq!(s.kind, "QueryFinish", "{s:#?}");
+    assert!(s.query.contains("FROM metric_samples"), "{}", s.query);
+    assert!(s.parts > 0, "{s:#?}");
+    assert!(
+        s.read_rows <= 2_048 * s.parts,
+        "{} rows read over {} parts for 3 series: more than one 2,048-row granule a part\n{}",
+        s.read_rows,
+        s.parts,
+        s.query
+    );
 
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }

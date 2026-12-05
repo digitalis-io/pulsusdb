@@ -85,7 +85,7 @@ CREATE TABLE metric_samples (
 PARTITION BY toDate(fromUnixTimestamp64Milli(unix_milli), 'UTC')
 ORDER BY (org_id, fingerprint, unix_milli)
 TTL toDateTime(least(intDiv(unix_milli, 1000) + ({{retention_days}} * 86400), 4294967295))
-SETTINGS ttl_only_drop_parts = 1,
+SETTINGS ttl_only_drop_parts = 1, index_granularity = 2048,
          primary_key_ratio_of_unique_prefix_values_to_skip_suffix_columns = 1, min_columns_to_activate_adaptive_write_buffer = 1;
 ```
 
@@ -93,6 +93,7 @@ SETTINGS ttl_only_drop_parts = 1,
 - **The series ID leads the key after the tenant** (issue #623). `fingerprint` is the series ID: the top 32 bits of `cityHash64(metric_name)`, then the low 96 bits of the 128-bit hash of `metric_name ++ 0xFF ++` the label buffer (`pulsus_model::series_fingerprint`). One label set under two names is two series, and a metric's series share the name prefix, so they sort together as they did when `metric_name` led the key: reading one metric's IDs reads one key range. Measured: 1,000 IDs of one of 200 metrics, a day merged into one part, read 81,920 sample rows; a uniform hash puts them in about 763 granules, 6.25 million rows. Two names sharing a prefix share their granules; identity is unaffected. Among 100,000 names about one pair is expected to share a 32-bit prefix (298 pairs at 24 bits); two names sharing a prefix each read the other's samples in that range, and no series is merged (issue #635).
 - **Sample tables are read only with an exact ID list and a time range.** Every flexible match — the metric name, regexes, label matchers — runs on the lookup table below, which yields the IDs.
 - **Each series is contiguous** → per-series reads (every PromQL evaluation) are sequential scans of a few granules.
+- **Samples read in 2,048-row granules** (issue #913). A read takes whole granules, at least one in every part that holds its series in its window. How many parts that is depends on how many recent parts are not yet merged: on the deployment measured for issue #913, an instant read of a few series touched 4–15 parts. For merged data, the primary key held in memory, summed over the table's active parts, is estimated at four times its size at 8,192 rows, about 24 bytes a granule.
 - **Daily partitions** on the raw table: retention drops whole partitions (`ttl_only_drop_parts`), and time predicates prune partitions before the index is even consulted.
 - **No string data.** The fetch hot path moves only `(UInt64, Int64, Float64)` columns.
 - **The whole key stays in the in-memory index** (issue #623). At the engine's default ratio of `0.9`, a part where the leading column is nearly unique per granule drops the later key columns from the index it keeps in memory, and a one-series read stops pruning on them: measured on a mixed-volume demo part at ratio 0.912, one series for a day selected 91 marks at the default and 2 with the setting at `1`, same answer. `metric_hist_samples` carries the same setting.
@@ -1236,7 +1237,7 @@ Reader-issued settings: every logs, metrics and trace read sends the answer pins
 
 | Concern | Decision |
 |---------|----------|
-| `index_granularity` | 8192, except 256 on `metric_labels`, 2048 on `spans` and `error_spans`, and 1024 on `metric_exemplars`, the rollup levels, `service_edges` and `traces` |
+| `index_granularity` | 8192, except 256 on `metric_labels`, 2048 on `metric_samples`, `spans` and `error_spans`, and 1024 on `metric_exemplars`, the rollup levels, `service_edges` and `traces` |
 | `PREWHERE` | planner always places the most selective low-cardinality predicate (`metric_name`, `service`, `type_id`) in `PREWHERE`; time predicates in `WHERE` (partitions already prune them) |
 | Partitioning | **daily** for raw sample/span tables (short TTL, whole-part drops); **monthly** for series/index tables; the rollup levels by UTC day of `t_end − 1 ms` |
 | TTL | each table's, in [configuration.md §7](configuration.md); `PULSUS_STORAGE_POLICY` and `PULSUS_COLD_VOLUME` move old parts to a cold volume ([configuration.md §7](configuration.md)) |
