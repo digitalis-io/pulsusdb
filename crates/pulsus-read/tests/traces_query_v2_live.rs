@@ -9673,6 +9673,123 @@ async fn a_bad_value_outside_the_selected_traces_does_not_refuse() {
     );
 }
 
+/// Test 2c at the dispatch: each route sends both demand-order settings as
+/// `0` on every statement it issues for a `q` carrying a `!` demand, and
+/// leaves them unset without one, read back from `system.query_log`. The
+/// rule fixture holds `c` as a boolean only, so `!span.c` is a demand that
+/// never refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_route_sends_demand_order_only_with_a_demand() {
+    skip_unless_live!();
+    #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+    struct Sent {
+        prewhere: String,
+        short_circuit: String,
+    }
+    let base_ns = (now_ns() / 1_000_000_000) * 1_000_000_000;
+    let (db, client) = seed(
+        pulsus_testkit::test_db("pulsus_read_it_ch2611_routes"),
+        &rule_bodies(base_ns),
+        22,
+        "ch2611-routes",
+    )
+    .await;
+    let run = pulsus_testkit::test_ident(&format!("ch2611_routes_{}", now_ns()));
+    let base_s = base_ns / S_NS;
+    let mut wrong = Vec::new();
+    for (filter, want) in [("{ !span.c }", "0"), ("{ span.c = true }", "")] {
+        for route in ["search", "metrics", "tag values", "span names"] {
+            let prefix = format!("{run}_{}_{}", route.replace(' ', "_"), want.len());
+            let engine = engine_of(&db).await.with_statement_prefix(&prefix);
+            let request = pulsus_read::TagValuesRequest {
+                q: Some(filter),
+                start_ns: base_ns - 600 * S_NS,
+                end_ns: base_ns + 120 * S_NS,
+                floor_ns: i64::MIN,
+            };
+            let answered = match route {
+                "search" => {
+                    let plan = plan_of(
+                        &engine,
+                        &parse_query(filter),
+                        (base_ns - 600 * S_NS, base_ns + 120 * S_NS),
+                        20,
+                        20,
+                    );
+                    engine
+                        .search_routed(&plan)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:?}"))
+                }
+                "metrics" => {
+                    let q = format!("{filter} | count_over_time()");
+                    let routed = routed_plan(&engine, &q, base_s - 600, base_s + 120, 60_000);
+                    engine
+                        .metrics_instant_routed(&routed)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:?}"))
+                }
+                "tag values" => engine
+                    .list_tag_values("a", Some("span"), request)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}")),
+                _ => engine
+                    .list_span_name_values(request)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("{e:?}")),
+            };
+            if let Err(e) = answered {
+                wrong.push(format!("{route}, {filter}: {e}"));
+                continue;
+            }
+            let sql = format!(
+                "SELECT Settings['allow_reorder_prewhere_conditions'] AS prewhere, \
+                 Settings['short_circuit_function_evaluation_reorder_arguments'] AS short_circuit \
+                 FROM system.query_log WHERE type = 'QueryFinish' AND query_id LIKE '{prefix}-%'"
+            );
+            let mut sent: Vec<Sent> = Vec::new();
+            for _ in 0..30 {
+                client
+                    .execute(
+                        "SYSTEM FLUSH LOGS",
+                        &QuerySettings::new(),
+                        Idempotency::Idempotent,
+                    )
+                    .await
+                    .expect("flush the logs");
+                let mut stream = client
+                    .query_stream::<Sent>(&sql, &QuerySettings::new())
+                    .await
+                    .expect("read the query log");
+                sent.clear();
+                while let Some(row) = stream.next().await {
+                    sent.push(row.expect("decode a query log row"));
+                }
+                if !sent.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(StdDuration::from_secs(1)).await;
+            }
+            if sent.is_empty() {
+                wrong.push(format!("{route}, {filter}: no statement logged"));
+            }
+            for s in &sent {
+                if s.prewhere != want || s.short_circuit != want {
+                    wrong.push(format!(
+                        "{route}, {filter}: sent {s:?}, want {want:?} for both"
+                    ));
+                }
+            }
+        }
+    }
+    drop_db(&db).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Today's relation rules, one trace each, and the composed operands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_structural_operator_answers_as_today() {
@@ -9720,15 +9837,26 @@ async fn a_refused_condition_under_a_relation_answers_as_today() {
     .await;
     let engine = engine_of(&db).await;
     let mut wrong = Vec::new();
-    for query in [
-        "{ !span.x } > { span.b = true }",
-        "{ span.a = true } < { !span.x }",
-        "{ !span.x } ~ { span.b = true }",
-        "{ !span.x } < { span.b = true }",
-        "({ !span.x } ~ { span.b = true }) > { span.a = true }",
-        "{ span.a = true } > ({ !span.x } || { span.b = true })",
-        "({ span.b = true } > { !span.x }) || { span.a = true }",
-    ] {
+    // Every relation, plain, negated and union, with the demand on either
+    // side, then the compositions.
+    let mut queries = Vec::new();
+    for op in [">", "<", "~", ">>", "<<"] {
+        for form in ["", "!", "&"] {
+            queries.push(format!("{{ !span.x }} {form}{op} {{ span.b = true }}"));
+            queries.push(format!("{{ span.b = true }} {form}{op} {{ !span.x }}"));
+        }
+    }
+    queries.extend(
+        [
+            "{ span.a = true } < { !span.x }",
+            "({ !span.x } ~ { span.b = true }) > { span.a = true }",
+            "{ span.a = true } > ({ !span.x } || { span.b = true })",
+            "({ span.b = true } > { !span.x }) || { span.a = true }",
+        ]
+        .map(String::from),
+    );
+    for query in &queries {
+        let query = query.as_str();
         let plan = plan_of(
             &engine,
             &parse_query(query),

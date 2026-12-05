@@ -3,8 +3,9 @@
 //! or `-keeper` followed by `:` or `@` — is the supported floor,
 //! 26.11.11.13, by tag or by its registry digest. A record of an earlier
 //! measurement names its server in prose ("server 24.8"), never as a
-//! reference. The one exception is the CI leg that proves an older server
-//! is refused, which must be there exactly once.
+//! reference, and a benchmark run's `clickhouse_image` record line names
+//! the image that run measured. The one exception is the CI leg that proves
+//! an older server is refused, which must be there exactly once.
 
 // The image names are written without a tag here, so that this file, which
 // the test reads like any other, holds no pullable reference of its own.
@@ -43,6 +44,12 @@ fn every_server_image_pin_is_the_floor() {
             continue;
         };
         for (n, line) in text.lines().enumerate() {
+            // A benchmark run's record names the image that run measured
+            // (`docs/TraceQL/measure/bench.sh` writes the field); it is a
+            // record of the past, not a recipe to pull from.
+            if line.starts_with("clickhouse_image\t") {
+                continue;
+            }
             let mut rest = line;
             while let Some(at) = rest.find("clickhouse/clickhouse-") {
                 let tail = &rest[at..];
