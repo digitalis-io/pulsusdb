@@ -4151,14 +4151,17 @@ async fn a_filled_request_pushes_only_its_second_read() {
 
 // ------------------------------------------- issue #18 part 2c, T60-T65
 
-/// One logged statement: its text, `read_rows`, the tables it read and
-/// its replica delay setting.
+/// One logged statement: its text, `read_rows`, the tables it read, its
+/// replica delay setting and its query condition cache setting
+/// (`system.query_log` records only a setting the query changed, so `""`
+/// when it was left alone).
 #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct LoggedRead {
     query: String,
     read_rows: u64,
     tables: Vec<String>,
     delay: String,
+    condition_cache: String,
 }
 
 /// Every statement that finished under `comment`, in start order.
@@ -4168,7 +4171,8 @@ async fn logged(admin: &ChClient, comment: &str) -> Vec<LoggedRead> {
         .query_stream::<LoggedRead>(
             &format!(
                 "SELECT query, toUInt64(read_rows) AS read_rows, tables, \
-                        Settings['max_replica_delay_for_distributed_queries'] AS delay \
+                        Settings['max_replica_delay_for_distributed_queries'] AS delay, \
+                        Settings['use_query_condition_cache'] AS condition_cache \
                  FROM system.query_log \
                  WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
                  ORDER BY query_start_time_microseconds"
@@ -4300,9 +4304,21 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
                         .any(|t| t == &format!("{db}.metric_samples"))
             })
             .collect();
+        let (data_figures, fetch_figures) = (
+            b1_figures(&built.admin, &data, &format!("t60-{name}-pushed")).await,
+            b1_figures(&built.admin, &fetches, &format!("t60-{name}-in-process")).await,
+        );
+        // Test 7a: every figure (b1) sums comes from a run with the query
+        // condition cache off, so neither side reuses the other's entries.
+        for f in data_figures.iter().chain(&fetch_figures) {
+            assert_eq!(
+                f.condition_cache, "0",
+                "{name}: (b1) sums a run with the query condition cache on"
+            );
+        }
         let (ron, roff) = (
-            data.iter().map(|r| r.read_rows).sum::<u64>(),
-            fetches.iter().map(|r| r.read_rows).sum::<u64>(),
+            data_figures.iter().map(|f| f.read_rows).sum::<u64>(),
+            fetch_figures.iter().map(|f| f.read_rows).sum::<u64>(),
         );
         eprintln!(
             "T60 {name}: pushed data {ron} rows read over {with} statements; in process {roff} over {} fetches; \
@@ -5691,6 +5707,12 @@ fn ungated(sql: &str) -> String {
 /// The rows `sql` reads, sent on its own under the settings a routed
 /// statement carries, from its `system.query_log` row.
 async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
+    logged_run(admin, sql, what).await.read_rows
+}
+
+/// `sql` sent on its own under the settings a routed statement carries,
+/// with the query condition cache off: its `system.query_log` row.
+async fn logged_run(admin: &ChClient, sql: &str, what: &str) -> LoggedRead {
     // Unique across the tests that run at once over a shared database.
     let comment = format!("t810-gate-{what}-{}", uuid::Uuid::new_v4().simple());
     // The client binds `?`: written `??`, as the dispatcher escapes it.
@@ -5701,6 +5723,10 @@ async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
                 .set("max_memory_usage", 4_294_967_296u64)
                 .set("join_algorithm", "hash")
                 .set("max_bytes_before_external_group_by", 0u64)
+                // The cache off, as `query_log_gates.rs` does: a gate
+                // check subtracts two runs, which are comparable only when
+                // neither is served from the other's cache.
+                .set("use_query_condition_cache", 0u64)
                 .set("log_comment", comment.as_str()),
             Idempotency::Idempotent,
         )
@@ -5708,7 +5734,27 @@ async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
         .unwrap_or_else(|e| panic!("{what}: {e}\nSQL:\n{sql}"));
     let sent = logged(admin, &comment).await;
     assert_eq!(sent.len(), 1, "{what}: one statement");
-    sent[0].read_rows
+    // Test 5a: the two runs a gate check compares are comparable only with
+    // the query condition cache off; on 26.11 the second run of the same
+    // condition otherwise skips granules the first one read.
+    assert_eq!(
+        sent[0].condition_cache, "0",
+        "{what}: the run must carry use_query_condition_cache = 0"
+    );
+    sent[0].clone()
+}
+
+/// The figures (b1) of `a_pushed_node_reads_no_more_than_in_process` sums,
+/// one per counted statement: each statement re-run on its own through
+/// [`logged_run`], with the query condition cache off. The engines' own
+/// runs leave it on, and on ClickHouse 26.11 the in-process run reuses the
+/// pushed run's entries, so their logged rows are not comparable.
+async fn b1_figures(admin: &ChClient, counted: &[&LoggedRead], what: &str) -> Vec<LoggedRead> {
+    let mut out = Vec::new();
+    for (i, r) in counted.iter().enumerate() {
+        out.push(logged_run(admin, &r.query, &format!("{what}-{i}")).await);
+    }
+    out
 }
 
 /// The columns of each table a gate holds back, as the routed statements

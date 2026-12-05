@@ -11,8 +11,8 @@ use pulsus_clickhouse::{ChClient, ChError, QuerySettings, Row};
 
 use crate::error::SchemaError;
 
-/// Parses a ClickHouse `SELECT version()` string (e.g. `26.8.21.10`) and
-/// refuses anything older than 26.8 (docs/schemas.md §8). Pure and
+/// Parses a ClickHouse `SELECT version()` string (e.g. `26.11.11.13`) and
+/// refuses anything older than 26.11 (docs/schemas.md §8). Pure and
 /// injectable (task-manager resolution #3 on issue #5) so refusal messages
 /// are unit-tested without a live server; `run_init` supplies the real
 /// server-reported string.
@@ -26,7 +26,7 @@ pub fn check_version(version: &str) -> Result<(), SchemaError> {
         .next()
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| SchemaError::Version(version.to_string()))?;
-    if (major, minor) < (26, 8) {
+    if (major, minor) < (26, 11) {
         return Err(SchemaError::UnsupportedVersion {
             found: version.to_string(),
         });
@@ -1014,19 +1014,21 @@ mod tests {
 
     #[test]
     fn check_version_accepts_the_minimum_supported_version() {
-        assert!(check_version("26.8.0.1").is_ok());
+        assert!(check_version("26.11.0.1").is_ok());
     }
 
     #[test]
     fn check_version_accepts_newer_versions() {
-        assert!(check_version("26.9.0.0").is_ok());
+        assert!(check_version("26.12.0.0").is_ok());
         assert!(check_version("27.1.0.0").is_ok());
     }
 
     #[test]
     fn check_version_refuses_older_minor_versions() {
-        // 26.3.29.7 is the floor 26.8 replaced (issue #624, part 3d).
-        for v in ["26.7.9.1", "26.3.29.7"] {
+        // 26.8.21.10 is the floor 26.11 replaced: 26.8 to 26.10 return wrong
+        // values from wide parts when a read skips granules. 26.3.29.7 is
+        // the floor before it (issue #624, part 3d).
+        for v in ["26.10.2.103", "26.8.21.10", "26.3.29.7"] {
             let err = check_version(v).unwrap_err();
             assert!(matches!(err, SchemaError::UnsupportedVersion { .. }), "{v}");
             assert!(err.to_string().contains(v), "{v}");

@@ -23,6 +23,15 @@ impl TenantTerm {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// `org_id IN (<tenant>)`, the same tenant as a one-literal set. From
+    /// ClickHouse 26.11 `org_id = ''` is rewritten to `empty(org_id)`,
+    /// which loses the key prefix and with it a read in key order; the set
+    /// form is not rewritten.
+    pub fn ordered(&self) -> String {
+        let literal = self.0.strip_prefix("org_id = ").unwrap_or(&self.0);
+        format!("org_id IN ({literal})")
+    }
 }
 
 impl std::fmt::Display for TenantTerm {
@@ -252,9 +261,17 @@ fn redefined_org_id(sql: &str, toks: &[Token]) -> Option<usize> {
         }
         let prev = i.checked_sub(1).map(|j| &toks[j]);
         let after_dot = prev.is_some_and(|p| p.kind == Tok::Dot);
-        let compared = toks
+        // `org_id IN ('<one literal>')`: the ordered term.
+        let one_literal_set = toks.get(i + 1).is_some_and(|n| word(n, "IN"))
+            && toks.get(i + 2).is_some_and(|n| n.kind == Tok::Open)
+            && toks
+                .get(i + 3)
+                .is_some_and(|n| n.kind == Tok::Quoted && text(n).starts_with('\''))
+            && toks.get(i + 4).is_some_and(|n| n.kind == Tok::Close);
+        let compared = (toks
             .get(i + 1)
             .is_some_and(|n| n.kind == Tok::Other && text(n) == "=")
+            || one_literal_set)
             && !prev.is_some_and(|p| word(p, "AS"));
         let listed = lists.iter().any(|&(open, close)| open < i && i < close);
         (!(after_dot || compared || listed)).then_some(t.start)
@@ -519,13 +536,18 @@ pub fn check(sql: &str, term: &TenantTerm, tables: &[String]) -> Result<(), Stri
             return refused();
         };
         let body = sql[toks[w].end..].trim_start();
-        // Issue #830: the term alone, at the end of its clause.
-        let term_end = sql.len() - body.len() + term.as_str().len();
-        let alone = body.starts_with(term.as_str())
-            && toks
-                .iter()
-                .position(|t| t.start >= term_end)
-                .is_none_or(|k| ends(k, depth));
+        // Issue #830: the term alone, at the end of its clause, in either
+        // form.
+        let ordered = term.ordered();
+        let alone_as = |form: &str| {
+            let term_end = sql.len() - body.len() + form.len();
+            body.starts_with(form)
+                && toks
+                    .iter()
+                    .position(|t| t.start >= term_end)
+                    .is_none_or(|k| ends(k, depth))
+        };
+        let alone = alone_as(term.as_str()) || alone_as(&ordered);
         let leads = |lead: &str| {
             body.strip_prefix(lead)
                 .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
@@ -534,7 +556,8 @@ pub fn check(sql: &str, term: &TenantTerm, tables: &[String]) -> Result<(), Stri
             && body
                 .strip_prefix(MARKER_TERM)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\n', ')']));
-        let scoped = leads(&format!("{term} AND")) || alone || marker;
+        let scoped =
+            leads(&format!("{term} AND")) || leads(&format!("{ordered} AND")) || alone || marker;
         if !scoped {
             return refused();
         }
@@ -577,6 +600,36 @@ mod tests {
         .iter()
         .map(|t| t.to_string())
         .collect()
+    }
+
+    /// Test 3c: the ordered term `org_id IN (<the request's literal>)` scopes
+    /// a read, leading its `WHERE` or alone; another tenant's, two literals
+    /// or a subquery do not.
+    #[test]
+    fn the_ordered_term_scopes_a_read() {
+        let a = term("a");
+        let tables = tables();
+        for sql in [
+            "SELECT 1 FROM spans WHERE org_id IN ('a') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN ('a')",
+        ] {
+            assert_eq!(
+                check(sql, &a, &tables),
+                Ok(()),
+                "accepted, as tenant 'a': {sql}"
+            );
+        }
+        for sql in [
+            "SELECT 1 FROM spans WHERE x",
+            "SELECT 1 FROM spans WHERE org_id IN ('b') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN ('a', 'b') AND x",
+            "SELECT 1 FROM spans WHERE org_id IN (SELECT 'a') AND x",
+        ] {
+            assert!(
+                check(sql, &a, &tables).is_err(),
+                "refused, as tenant 'a': {sql}"
+            );
+        }
     }
 
     /// **T-G (issue #738): the check refuses every unscoped read.** Each

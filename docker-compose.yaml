@@ -16,11 +16,16 @@
 
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8.21.10
+    image: clickhouse/clickhouse-server:26.11.11.13
+    # A password: without one the image lets the passwordless `default`
+    # user connect only from inside its own container. Change it here and in
+    # `CLICKHOUSE_AUTH` below.
+    environment:
+      CLICKHOUSE_PASSWORD: change-me
     volumes: [ clickhouse-data:/var/lib/clickhouse ]
-    healthcheck:
-      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
-      interval: 5s
+    configs:
+      - source: clickhouse-server
+        target: /etc/clickhouse-server/config.d/pulsusdb.xml
 
   # The schema. The binary creates none, so this one-shot service builds it
   # before the server starts: it drops the database and applies
@@ -31,17 +36,20 @@ services:
     entrypoint: [ "/usr/local/share/pulsusdb/schema/schema.sh" ]
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
       PULSUS_RETENTION_DAYS: "7"
+    # `schema.sh` waits for the server to answer before it sends anything.
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
 
   pulsusdb:
     image: ghcr.io/digitalis-io/pulsusdb:latest
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
     ports: [ "3100:3100" ]
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
       schema: { condition: service_completed_successfully }
 
   otel-collector:
@@ -52,3 +60,12 @@ services:
 
 volumes:
   clickhouse-data:
+
+# From ClickHouse 26.11, symbolizing `trace_log` makes `SYSTEM FLUSH LOGS`
+# take tens of seconds.
+configs:
+  clickhouse-server:
+    content: |-
+      <clickhouse>
+          <trace_log><symbolize>false</symbolize></trace_log>
+      </clickhouse>

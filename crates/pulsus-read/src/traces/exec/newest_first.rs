@@ -236,7 +236,12 @@ fn search_statement_settings(config: &TraceReadConfig, stmt: &SearchStatement) -
     } else {
         settings
     };
-    product_mode(settings, config.distributed, stmt.nests_reads())
+    let settings = product_mode(settings, config.distributed, stmt.nests_reads());
+    super::keep_demand_order_with(
+        settings,
+        !stmt.demands().is_empty(),
+        stmt.demands_keep_prewhere_order(),
+    )
 }
 
 /// [`TraceEngine::statement_settings`]'s rule, on its own.
@@ -316,6 +321,71 @@ mod tests {
                 want,
                 "{q}"
             );
+        }
+    }
+
+    /// Test 2c: a search statement keeps demand order only when it
+    /// carries a `!` demand.
+    #[test]
+    fn a_search_statement_keeps_demand_order_only_with_a_demand() {
+        let cfg = TraceReadConfig {
+            spans_table: "spans".to_string(),
+            error_spans_table: "error_spans".to_string(),
+            traces_table: "traces".to_string(),
+            resources_table: "resources".to_string(),
+            scan_budget_rows: 1_000,
+            max_depth: 64,
+            max_series: 1_000,
+            read_max_memory_bytes: 1 << 30,
+            distributed: false,
+            skip_unavailable_shards: false,
+        };
+        // `(q, PREWHERE order, short-circuit order)`. A statement whose
+        // relations all climb (`>>`, `<<`) keeps every refusal with PREWHERE
+        // reordering allowed, so only the short-circuit order is pinned.
+        for (q, prewhere, short_circuit) in [
+            ("{ !span.x }", Some("0"), Some("0")),
+            ("{ !span.x } ~ { span.b = true }", Some("0"), Some("0")),
+            ("{ span.b = true } !> { !span.x }", Some("0"), Some("0")),
+            ("{ !span.x } >> { span.b = true }", None, Some("0")),
+            ("{ span.b = true } &<< { !span.x }", None, Some("0")),
+            (
+                "({ !span.x } >> { span.b = true }) ~ { span.a = true }",
+                Some("0"),
+                Some("0"),
+            ),
+            ("{ span.a = true }", None, None),
+            ("{ span.a = true } ~ { span.b = true }", None, None),
+            ("{ span.a = true } >> { span.b = true }", None, None),
+        ] {
+            let request = SearchRequest {
+                start_ns: 1_700_000_000_000_000_000,
+                end_ns: 1_700_003_600_000_000_000,
+                limit: 20,
+                spss: 3,
+                query: pulsus_traceql::parse(q).expect("parses"),
+            };
+            let stmt = crate::traces::spans::search::plan_statement_sliced(
+                crate::traces::tenant_scope::empty_term(),
+                &request,
+                "spans",
+                "traces",
+                "resources",
+                64,
+                &[],
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+            let s = search_statement_settings(&cfg, &stmt);
+            for (k, want) in [
+                ("allow_reorder_prewhere_conditions", prewhere),
+                (
+                    "short_circuit_function_evaluation_reorder_arguments",
+                    short_circuit,
+                ),
+            ] {
+                assert_eq!(s.get(k), want, "{q}: {k}");
+            }
         }
     }
 

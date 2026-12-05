@@ -379,7 +379,7 @@ Each is printed as `schema.sh: <message>` on standard error, and the script exit
 | 46 | `the server said:` | 1 |
 | 47 | `clickhouse at <server>:<port> did not answer within <wait_seconds>s` | 1 |
 | 48 | `could not read a version from '<version>'` | 1 |
-| 49 | `clickhouse <version> is below the minimum supported version 26.8` | 1 |
+| 49 | `clickhouse <version> is below the minimum supported version 26.11` | 1 |
 | 50 | `cluster '<cluster>' is not defined on <server>:<port>` | 1 |
 | 51 | `only <live> of <want_hosts> hosts in cluster '<cluster>' answered within <wait_seconds>s; ON CLUSTER DDL would fail on the rest` | 1 |
 | 52 | `<policy_what> is defined on <policy_have> of <policy_want> hosts; every server's configuration must carry it (docs/configuration.md §3)` | 1 |
@@ -553,11 +553,16 @@ Durations accept `ms|s|m|h|d|w` (`log_rollup_resolution` without spaces or a lea
 ```yaml
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8.21.10
+    image: clickhouse/clickhouse-server:26.11.11.13
+    # A password: without one the image lets the passwordless `default`
+    # user connect only from inside its own container. Change it here and in
+    # `CLICKHOUSE_AUTH` below.
+    environment:
+      CLICKHOUSE_PASSWORD: change-me
     volumes: [ clickhouse-data:/var/lib/clickhouse ]
-    healthcheck:
-      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
-      interval: 5s
+    configs:
+      - source: clickhouse-server
+        target: /etc/clickhouse-server/config.d/pulsusdb.xml
 
   # The schema. The binary creates none, so this one-shot service builds it
   # before the server starts: it drops the database and applies
@@ -568,17 +573,20 @@ services:
     entrypoint: [ "/usr/local/share/pulsusdb/schema/schema.sh" ]
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
       PULSUS_RETENTION_DAYS: "7"
+    # `schema.sh` waits for the server to answer before it sends anything.
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
 
   pulsusdb:
     image: ghcr.io/digitalis-io/pulsusdb:latest
     environment:
       CLICKHOUSE_SERVER: clickhouse
+      CLICKHOUSE_AUTH: default:change-me
     ports: [ "3100:3100" ]
     depends_on:
-      clickhouse: { condition: service_healthy }
+      clickhouse: { condition: service_started }
       schema: { condition: service_completed_successfully }
 
   otel-collector:
@@ -589,6 +597,15 @@ services:
 
 volumes:
   clickhouse-data:
+
+# From ClickHouse 26.11, symbolizing `trace_log` makes `SYSTEM FLUSH LOGS`
+# take tens of seconds.
+configs:
+  clickhouse-server:
+    content: |-
+      <clickhouse>
+          <trace_log><symbolize>false</symbolize></trace_log>
+      </clickhouse>
 ```
 
 `otel-config.yaml` — the collector receives OTLP from your applications and pushes everything to PulsusDB:
@@ -612,4 +629,4 @@ service:
 
 Query via the PulsusDB API (`/api/logs/v1`, `/api/v1`, `/api/traces/v1`, `/api/profiles/v1`). To use existing dashboards or datasources that speak third-party observability APIs, set `PULSUS_COMPAT_ENDPOINTS=true` and point them at `http://pulsusdb:3100`.
 
-**Minimum supported ClickHouse: 26.8 LTS** (the supported LTS line; servers before 26.3 do not tag an HTTP-200 mid-stream exception, so it cannot be told apart from result text — issue #412). `schema/schema.sh` verifies the server version before it sends anything and refuses an older server; the serving process verifies it again at startup. CI also runs the clustered trace suite on ClickHouse 26.10.2.103.
+**Minimum supported ClickHouse: 26.11** (26.8 to 26.10 return wrong values from wide parts when a read skips granules, so series go missing; servers before 26.3 do not tag an HTTP-200 mid-stream exception, so it cannot be told apart from result text — issue #412). `schema/schema.sh` verifies the server version before it sends anything and refuses an older server; the serving process verifies it again at startup.

@@ -900,6 +900,9 @@ pub struct SearchStatement {
     /// Whether the selector holds a structural operator, whose relations
     /// read `spans` inside a read of `spans` (issue #602 part 2b).
     structural: bool,
+    /// Whether every structural operator climbs (`>>`, `<<`), with no
+    /// direct relation ([`super::structural::only_climbing_relations`]).
+    climbing_only: bool,
     /// Whether a predicate reads a span's child count, whose `(trace_id,
     /// span_id) IN` subquery reads `spans` inside a read of `spans`
     /// (issue #600 part 2).
@@ -957,6 +960,15 @@ impl SearchStatement {
 
     pub fn projection(&self) -> &Projection {
         &self.projection
+    }
+
+    /// Whether a `!` demand needs the conjuncts PREWHERE reads kept in the
+    /// order written. Measured on ClickHouse 26.11: a direct relation (`>`,
+    /// `<`, `~`) or a plain filter loses refusals when PREWHERE reorders; a
+    /// statement whose relations all climb keeps every refusal, and reads
+    /// fewer bytes with the reordering allowed.
+    pub fn demands_keep_prewhere_order(&self) -> bool {
+        !self.climbing_only
     }
 
     /// The messages the statement's `throwIf` demands raise: the server
@@ -1336,6 +1348,7 @@ pub fn compile_search_sliced(
         climb_depth,
         numbered: numbered > 0,
         structural,
+        climbing_only: super::structural::only_climbing_relations(&query.spanset),
         child_counts: filter.predicates().iter().any(|p| p.reads_child_counts()),
         keeps_final: keeps && trace_level.is_none(),
         trace_level: trace_level.is_some(),

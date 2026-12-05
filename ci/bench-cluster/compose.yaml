@@ -16,8 +16,8 @@
 # compose.yaml`'s existing convention. CI uses the runner's docker; local
 # runs use podman.
 #
-# All five images below are 26.8.21.10, pinned by digest. The reason is in
-# `.github/workflows/ci.yml`, above its "Start ClickHouse 26.8" step.
+# All five images below are 26.11.11.13, pinned by digest. The reason is in
+# `.github/workflows/ci.yml`, above its "Start ClickHouse 26.11" step.
 #
 # Bring up:
 #   podman-compose -f ci/bench-cluster/compose.yaml up -d
@@ -47,7 +47,7 @@ networks:
 
 services:
   keeper:
-    image: docker.io/clickhouse/clickhouse-keeper@sha256:112ce72cf0ad4c48b5884159d40c4821914c06e3df3e73da61a5b69398960c63
+    image: docker.io/clickhouse/clickhouse-keeper@sha256:b321d61271eed512bae2b2c88580ff98375e4a6dfe1a0bea728d388406361a3c
     container_name: pulsus-bench-keeper
     networks:
       pulsus-bench:
@@ -63,7 +63,7 @@ services:
       retries: 30
 
   ch-shard1:
-    image: docker.io/clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+    image: docker.io/clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
     container_name: pulsus-bench-shard1
     networks:
       pulsus-bench:
@@ -74,6 +74,7 @@ services:
       - ./config.d/zookeeper.xml:/etc/clickhouse-server/config.d/zookeeper.xml:ro
       - ./config.d/remote_servers.xml:/etc/clickhouse-server/config.d/remote_servers.xml:ro
       - ./users.d/network.xml:/etc/clickhouse-server/users.d/network.xml:ro
+      - ../clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
       - ./shard1/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro
     ports:
       - "18123:8123" # HTTP
@@ -89,7 +90,7 @@ services:
         hard: 262144
 
   ch-shard2:
-    image: docker.io/clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+    image: docker.io/clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
     container_name: pulsus-bench-shard2
     networks:
       pulsus-bench:
@@ -100,6 +101,7 @@ services:
       - ./config.d/zookeeper.xml:/etc/clickhouse-server/config.d/zookeeper.xml:ro
       - ./config.d/remote_servers.xml:/etc/clickhouse-server/config.d/remote_servers.xml:ro
       - ./users.d/network.xml:/etc/clickhouse-server/users.d/network.xml:ro
+      - ../clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
       - ./shard2/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro
     ports:
       - "28123:8123"
@@ -115,7 +117,7 @@ services:
         hard: 262144
 
   ch-shard3:
-    image: docker.io/clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+    image: docker.io/clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
     container_name: pulsus-bench-shard3
     networks:
       pulsus-bench:
@@ -126,6 +128,7 @@ services:
       - ./config.d/zookeeper.xml:/etc/clickhouse-server/config.d/zookeeper.xml:ro
       - ./config.d/remote_servers.xml:/etc/clickhouse-server/config.d/remote_servers.xml:ro
       - ./users.d/network.xml:/etc/clickhouse-server/users.d/network.xml:ro
+      - ../clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
       - ./shard3/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro
     # Host ports below 32768, out of Linux's range for outgoing connection
     # ports (32768-60999 by default), so the runner cannot already hold them.
@@ -143,7 +146,7 @@ services:
         hard: 262144
 
   ch-shard4:
-    image: docker.io/clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+    image: docker.io/clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
     container_name: pulsus-bench-shard4
     networks:
       pulsus-bench:
@@ -154,6 +157,7 @@ services:
       - ./config.d/zookeeper.xml:/etc/clickhouse-server/config.d/zookeeper.xml:ro
       - ./config.d/remote_servers.xml:/etc/clickhouse-server/config.d/remote_servers.xml:ro
       - ./users.d/network.xml:/etc/clickhouse-server/users.d/network.xml:ro
+      - ../clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
       - ./shard4/macros.xml:/etc/clickhouse-server/config.d/macros.xml:ro
     ports:
       - "15123:8123"

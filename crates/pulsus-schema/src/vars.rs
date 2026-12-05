@@ -220,7 +220,7 @@ pub const REFUSALS: &[(&str, &str)] = &[
     ),
     ("could not read a version from '<version>'", "1"),
     (
-        "clickhouse <version> is below the minimum supported version 26.8",
+        "clickhouse <version> is below the minimum supported version 26.11",
         "1",
     ),
     ("cluster '<cluster>' is not defined on <server>:<port>", "1"),

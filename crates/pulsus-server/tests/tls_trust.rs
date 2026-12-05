@@ -62,7 +62,7 @@ fn write_temp(name: &str, contents: &str) -> PathBuf {
 
 /// An HTTPS stand-in: connection 0 presents `first`, every later one
 /// `later`; every request is answered `200`, the script's with the body
-/// `26.8.21.10`.
+/// `26.11.11.13`.
 /// `bodies` holds each request body received, by connection.
 struct Stub {
     port: u16,
@@ -129,7 +129,7 @@ async fn stub(first: Arc<rustls::ServerConfig>, later: Arc<rustls::ServerConfig>
                 // body; the pool's client sends query parameters and reads
                 // a compressed body, which an empty one satisfies.
                 let answer: &[u8] = if String::from_utf8_lossy(&buf).starts_with("POST / ") {
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n26.8.21.10"
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n26.11.11.13"
                 } else {
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 };

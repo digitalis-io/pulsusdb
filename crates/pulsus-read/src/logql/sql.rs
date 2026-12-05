@@ -1640,7 +1640,7 @@ pub fn metric_raw_samples_sliding_with_rx(
     let sm = projection.column_suffix();
     let rx = rx_projection(rx);
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT fingerprint, timestamp_ns, body{sm}{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id IN ({t}) AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in extra_predicates {
         sql.push_str("\n  AND ");
@@ -4133,7 +4133,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4144,7 +4144,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4156,7 +4156,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4167,7 +4167,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4179,7 +4179,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4190,7 +4190,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4202,7 +4202,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4213,7 +4213,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4225,7 +4225,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4236,7 +4236,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4248,7 +4248,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4259,7 +4259,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns > 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4271,7 +4271,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4282,7 +4282,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service = 'checkout'",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -4294,7 +4294,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
             ],
@@ -4305,7 +4305,7 @@ mod tests {
                 r"SELECT fingerprint, timestamp_ns, body, structured_metadata",
                 r"FROM log_samples",
                 r"PREWHERE service IN ('checkout', 'edge', 'ipcase')",
-                r"WHERE org_id = '' AND fingerprint IN ('18374', '99120')",
+                r"WHERE org_id IN ('') AND fingerprint IN ('18374', '99120')",
                 r"  AND timestamp_ns >= 1782906900000000000 AND timestamp_ns <= 1782928800000000000",
                 r"  AND (multiSearchAny(lowerUTF8(body), ['conn_refused']) AND body LIKE '%CONN\\_REFUSED%')",
                 r"ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC",
@@ -5186,6 +5186,28 @@ mod tests {
     /// **T13 (issue #624, part 3a, D6): each raw read adds the `rx` column
     /// only when asked**, right after its column list; without it, the
     /// statement is today's text byte for byte.
+    /// Test 3d: the log scan leads its `WHERE` with `org_id IN (<t>)`, which
+    /// keeps the read in key order.
+    #[test]
+    fn the_log_scan_leads_with_the_ordered_tenant_term() {
+        let f = W0Fixtures::new();
+        let sql = metric_raw_samples_sliding_with_rx(
+            &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            "log_samples",
+            &f.one_service,
+            &f.fingerprints,
+            f.window,
+            ScanLowerBound::Exclusive,
+            &f.one_predicate,
+            ScanProjection::WithStructuredMetadata,
+            None,
+        );
+        assert!(
+            sql.contains("\nWHERE org_id IN ('') AND fingerprint IN ("),
+            "{sql}"
+        );
+    }
+
     #[test]
     fn the_regexp_column_is_added_only_when_asked() {
         use crate::logql::predicate::regexp_captures_column;
@@ -5583,6 +5605,10 @@ mod tests {
     /// statement with (issue #653).
     const TENANT_TERM: &str = "org_id = 'tenant-q'";
 
+    /// The same tenant as a one-literal set, the form a read that must stay
+    /// in key order renders (ClickHouse 26.11).
+    const ORDERED_TENANT_TERM: &str = "org_id IN ('tenant-q')";
+
     /// The `WHERE` (never a `PREWHERE`) at or after byte `from` of `sql`.
     fn next_where(sql: &str, from: usize) -> Option<usize> {
         let mut at = from;
@@ -5601,9 +5627,9 @@ mod tests {
     /// (and its optional `PREWHERE`), with no other `FROM` between.
     fn assert_scoped(name: &str, sql: &str, table: &str) {
         assert_eq!(
-            sql.matches(TENANT_TERM).count(),
+            sql.matches(TENANT_TERM).count() + sql.matches(ORDERED_TENANT_TERM).count(),
             1,
-            "{name}: exactly one `{TENANT_TERM}` in\n{sql}"
+            "{name}: exactly one `{TENANT_TERM}` or `{ORDERED_TENANT_TERM}` in\n{sql}"
         );
         let from = format!("FROM {table}");
         let at = sql.match_indices(&from).map(|(i, _)| i).find(|i| {
@@ -5629,8 +5655,9 @@ mod tests {
             "{name}: only a PREWHERE may stand between `{from}` and its WHERE, found \
              {between:?} in\n{sql}"
         );
+        let conjuncts = &sql[where_at + "WHERE ".len()..];
         assert!(
-            sql[where_at + "WHERE ".len()..].starts_with(TENANT_TERM),
+            conjuncts.starts_with(TENANT_TERM) || conjuncts.starts_with(ORDERED_TENANT_TERM),
             "{name}: the tenant is not the WHERE's first conjunct in\n{sql}"
         );
     }

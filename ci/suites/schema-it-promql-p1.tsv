@@ -36,7 +36,7 @@ logs_api_tenants_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT
 # reinterpretAsUInt64(value). The literals are chosen so serde_json's
 # default parser and str::parse disagree by 1 ULP, so this step fails if
 # the workspace `float_roundtrip` feature is ever dropped.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 metric_ingest_float_roundtrip	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test metric_ingest_float_roundtrip
 # Issue #18 part A: each rollup level's rows equal their aggregates
 # from raw or the level below; run rows, holes, the stage read and its fallback,
@@ -58,7 +58,7 @@ live_metrics_label_index	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_P
 # EXPLAIN indexes=1 series-ID-led PK prune on metric_hist_samples
 # matching the metric_samples gate (issue #623), and a
 # native-histogram row round-trips losslessly for both an exponential and
-# an NHCB sample. Reuses this job's 26.8 container.
+# an NHCB sample. Reuses this job's 26.11 container.
 live_hist_schema	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_hist_schema
 # Issue #549: the grouped instant read against the route that ships
 # today — twelve query/grouping combinations compared bit for bit
@@ -138,7 +138,7 @@ live_discovery_fallback	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PO
 # round-trip incl. an internal zero bucket, and the value_type
 # discriminator mask (a cross-request float+histogram at one series
 # lands both kind-2 landing rows, groupBitOr == 3). Reuses this
-# job's ClickHouse 26.8 container.
+# job's ClickHouse 26.11 container.
 live_metric_hist_writer	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test live_metric_hist_writer
 # Issue #653: two tenants' log rows on one fingerprint; every engine
 # read over a log table answers the asking tenant's own rows.
@@ -150,5 +150,5 @@ live_metric_writer	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19
 # ClickHouse: counter_reset_hint lands 3 and 0 respectively, the
 # stored row decodes to a Gauge FloatHistogram, and the
 # histograms-only series land kind-2 rows carrying value_type = 1.
-# Reuses this job's ClickHouse 26.8 container.
+# Reuses this job's ClickHouse 26.11 container.
 live_remote_write_hist	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test live_remote_write_hist

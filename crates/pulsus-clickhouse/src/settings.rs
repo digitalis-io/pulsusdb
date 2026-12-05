@@ -136,6 +136,7 @@ pub const ANSWER_FAMILIES: [AnswerFamily; 4] = [
                 "distributed_aggregation_memory_efficient",
                 "it changes memory use, not rows",
             ),
+            ("distributed_group_by_top_k", PF2_TOP_K),
         ],
     },
     AnswerFamily {
@@ -155,6 +156,26 @@ pub const ANSWER_FAMILIES: [AnswerFamily; 4] = [
             ("automatic_parallel_replicas_mode", PR_AUTOMATIC),
             (
                 "automatic_parallel_replicas_min_bytes_per_replica",
+                PR_AUTOMATIC,
+            ),
+            (
+                "automatic_parallel_replicas_ignore_thresholds",
+                PR_AUTOMATIC,
+            ),
+            (
+                "automatic_parallel_replicas_max_duplicated_read_ratio",
+                PR_AUTOMATIC,
+            ),
+            (
+                "automatic_parallel_replicas_remember_boundary",
+                PR_AUTOMATIC,
+            ),
+            (
+                "automatic_parallel_replicas_statistics_drift_ratio",
+                PR_AUTOMATIC,
+            ),
+            (
+                "automatic_parallel_replicas_undecided_retry_after_executions",
                 PR_AUTOMATIC,
             ),
             (
@@ -181,6 +202,12 @@ pub const ANSWER_FAMILIES: [AnswerFamily; 4] = [
             ("parallel_replicas_prefer_local_join", PR_TUNE),
             ("parallel_replicas_prefer_local_replica", PR_TUNE),
             ("parallel_replicas_support_projection", PR_TUNE),
+            ("parallel_replicas_allow_merge_tables", PR_TUNE),
+            ("parallel_replicas_for_object_storage_tables", PR_TUNE),
+            (
+                "parallel_replicas_for_queries_with_multiple_tables",
+                PR_TUNE,
+            ),
             ("parallel_replicas_custom_key_filter_type", PR_OBSOLETE),
             (
                 "parallel_replicas_min_number_of_granules_to_enable",
@@ -210,6 +237,8 @@ const PR_SPLIT: &str = "it chooses how replicas split a read; measured, no split
      the pins hold";
 const PR_AUTOMATIC: &str = "automatic mode requires enable_parallel_replicas != 0";
 const PR_TUNE: &str = "it tunes a parallel-replica read and takes effect only while the mode is on";
+const PF2_TOP_K: &str = "an internal parallel-replica setting, sent by the initiator only in \
+     that mode; at 2 it changed no measured answer";
 const PR_OBSOLETE: &str = "obsolete (tier = 'Obsolete'); the server ignores it";
 
 /// An ordered list of `(key, value)` ClickHouse settings, applied to exactly

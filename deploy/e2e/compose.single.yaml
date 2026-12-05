@@ -30,13 +30,8 @@ networks:
 
 services:
   clickhouse:
-    # The official image restricts the passwordless `default` user to
-    # `127.0.0.1`/`::1` whenever neither `CLICKHOUSE_USER` nor
-    # `CLICKHOUSE_PASSWORD` is set, which also blocks `pulsusdb`'s own
-    # container-to-container connection — same fixture, same fix issue #5
-    # already applies for the schema-it CI legs.
-    volumes:
-      - ${PULSUS_E2E_ROOT}/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/network.xml:ro
+    # The base file's credentials, unchanged: this variant tests the
+    # quickstart's own login.
     networks:
       pulsus-e2e-single:
         ipv4_address: 172.29.0.10
@@ -82,13 +77,12 @@ services:
     networks:
       pulsus-e2e-single:
         ipv4_address: 172.29.0.11
-    # Plain start-order form, replacing the base file's
-    # `condition: service_healthy` — the harness polls `/ready` itself
-    # rather than trusting compose's health condition, whose semantics
-    # (and, on older Podman, reliability) differ across implementations
-    # (architect plan edge case). The schema is the one exception: the
-    # binary creates none, so the server has nothing to serve from until
-    # `schema.sh` has finished.
+    # Plain start-order form — the harness polls `/ready` itself rather
+    # than trusting compose's health condition, whose semantics (and, on
+    # older Podman, reliability) differ across implementations (architect
+    # plan edge case). The schema is the one exception: the binary creates
+    # none, so the server has nothing to serve from until `schema.sh` has
+    # finished.
     depends_on:
       clickhouse: { condition: service_started }
       schema: { condition: service_completed_successfully }

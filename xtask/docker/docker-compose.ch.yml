@@ -1,10 +1,10 @@
-# Local ClickHouse 26.8 (docs/schemas.md §8 minimum-supported version) for the
+# Local ClickHouse 26.11 (docs/schemas.md §8 minimum-supported version) for the
 # xtask ch-bench harness. Works with either `docker compose` or
 # `podman-compose` (podman's CLI is docker-compatible). To run the plain
 # scenarios only, a bare container is simpler:
 #
 #   podman run -d --rm --name pulsus-ch-bench \
-#       -p 9000:9000 -p 8123:8123 clickhouse/clickhouse-server:26.8.21.10
+#       -p 9000:9000 -p 8123:8123 clickhouse/clickhouse-server:26.11.11.13
 #
 # For the `tls` scenario, first run `./gen-certs.sh` (writes ./certs/), then
 # bring up the `clickhouse-tls` service below, which mounts the certs and
@@ -13,11 +13,13 @@ version: "3.8"
 
 services:
   clickhouse:
-    image: docker.io/clickhouse/clickhouse-server:26.8.21.10
+    image: docker.io/clickhouse/clickhouse-server:26.11.11.13
     container_name: pulsus-ch-bench
     ports:
       - "9000:9000" # native protocol (klickhouse)
       - "8123:8123" # HTTP interface (clickhouse)
+    volumes:
+      - ../../ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
       interval: 2s
@@ -29,7 +31,7 @@ services:
         hard: 262144
 
   clickhouse-tls:
-    image: docker.io/clickhouse/clickhouse-server:26.8.21.10
+    image: docker.io/clickhouse/clickhouse-server:26.11.11.13
     container_name: pulsus-ch-bench-tls
     profiles: ["tls"]
     ports:
@@ -38,6 +40,7 @@ services:
     volumes:
       - ./certs:/certs:ro
       - ./config.d/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro
+      - ../../ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro
     healthcheck:
       test: ["CMD", "wget", "--no-check-certificate", "--spider", "-q", "https://localhost:8443/ping"]
       interval: 2s

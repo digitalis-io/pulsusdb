@@ -40,7 +40,7 @@ Environment variables always win over the YAML file ([docs/configuration.md](../
 
 ## ClickHouse: bundled vs. external
 
-`clickhouse.enabled: true` (default) renders a bundled ClickHouse — a CI/compose-fixture-parity deployment (mirrors [`deploy/e2e/compose.single.yaml`](../../e2e/compose.single.yaml) and [`ci/clickhouse-cluster/`](../../../ci/clickhouse-cluster/)), **not a hardened, HA production ClickHouse**. It is never passwordless: a random password is generated on install (stable across upgrades — a `lookup`-guarded Secret) and wired into both the bundled server and `pulsusdb`'s `CLICKHOUSE_AUTH`. `clickhouse.image`/`clickhouse.keeperImage` are pinned to a full patch tag (`26.8.21.10`), not a floating `26.8` minor — re-verify the pin is still a published, non-EOL patch before bumping the chart's own default.
+`clickhouse.enabled: true` (default) renders a bundled ClickHouse — a CI/compose-fixture-parity deployment (mirrors [`deploy/e2e/compose.single.yaml`](../../e2e/compose.single.yaml) and [`ci/clickhouse-cluster/`](../../../ci/clickhouse-cluster/)), **not a hardened, HA production ClickHouse**. It is never passwordless: a random password is generated on install (stable across upgrades — a `lookup`-guarded Secret) and wired into both the bundled server and `pulsusdb`'s `CLICKHOUSE_AUTH`. `clickhouse.image`/`clickhouse.keeperImage` are pinned to a full patch tag (`26.11.11.13`), not a floating `26.11` minor — re-verify the pin is still a published, non-EOL patch before bumping the chart's own default.
 
 **Recommended production path: `clickhouse.enabled: false`** — point `pulsusdb.config.clickhouse.server` (+ `port`/`http_port`/`database`) at your own ClickHouse and supply credentials via `clickhouse.auth.existingSecret` (a Secret you manage, holding the password under `clickhouse.auth.existingSecretPasswordKey`, default `password`).
 
@@ -55,7 +55,7 @@ Environment variables always win over the YAML file ([docs/configuration.md](../
 All four images this chart can render support an immutable digest pin, `values.schema.json`-validated:
 
 - `image.digest` (`sha256:<64 hex>`) is preferred over `image.tag` when set — `_helpers.tpl`'s `pulsusdb.image` renders `repository@sha256:...` and silently drops `tag` rather than producing an invalid combined ref.
-- `clickhouse.image`, `clickhouse.keeperImage`, and `otelCollector.image` are single-string refs rendered verbatim; an optional `@sha256:<64 hex>` suffix on any of them is schema-validated (e.g. `--set clickhouse.image=docker.io/clickhouse/clickhouse-server:26.8.21.10@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e`).
+- `clickhouse.image`, `clickhouse.keeperImage`, and `otelCollector.image` are single-string refs rendered verbatim; an optional `@sha256:<64 hex>` suffix on any of them is schema-validated (e.g. `--set clickhouse.image=docker.io/clickhouse/clickhouse-server:26.11.11.13@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3`).
 
 ### Inter-node authentication (cluster mode)
 
@@ -125,8 +125,8 @@ Every name this chart generates stays within its kind's limit up to Helm's own 5
 | `initJob.resources` | object | `{requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "1", memory: 1Gi}}` | The schema Job's resources |
 | `initJob.backoffLimit` | int | `10` | The schema Job's retry limit: how many times a failed run is retried before the Job is marked failed |
 | `clickhouse.enabled` | bool | `true` | `false` => external/production ClickHouse |
-| `clickhouse.image` | string | `docker.io/clickhouse/clickhouse-server:26.8.21.10` | Pinned to a full patch tag; an `@sha256:` suffix is schema-validated |
-| `clickhouse.keeperImage` | string | `docker.io/clickhouse/clickhouse-keeper:26.8.21.10` | As `clickhouse.image`, for Keeper |
+| `clickhouse.image` | string | `docker.io/clickhouse/clickhouse-server:26.11.11.13` | Pinned to a full patch tag; an `@sha256:` suffix is schema-validated |
+| `clickhouse.keeperImage` | string | `docker.io/clickhouse/clickhouse-keeper:26.11.11.13` | As `clickhouse.image`, for Keeper |
 | `clickhouse.shards` | int | `1` | `>= 2` required when `topology: cluster` |
 | `clickhouse.replicasPerShard` | int | `1` | Restricted to `1` — see above |
 | `clickhouse.clusterName` | string | `pulsus_cluster` | |

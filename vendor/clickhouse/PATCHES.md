@@ -31,8 +31,8 @@ gate that proves the patch is still doing its job is
 `pulsus-clickhouse`'s live test
 `a_result_limit_tripped_after_output_has_been_written_carries_its_code`
 **run against ClickHouse 26.3 or newer** — on 24.8 it passed either way. The
-supported floor is 26.8 LTS (issue #376 moved it to 26.3, issue #624 to 26.8),
-and 26.8 is the only version we run, so that gate is live in every CI job and
+supported floor is 26.11 (issue #376 moved it to 26.3, issue #624 to 26.8,
+then 26.11), and 26.11 is the only version we run, so that gate is live in every CI job and
 on every developer machine rather than conditional on which server happened
 to be up.
 
@@ -590,7 +590,8 @@ uncompressed.
   `compress=1`.
 - **Live** (`pulsus-clickhouse/tests/live_clickhouse.rs`):
   `a_user_whose_replies_default_to_zstd_still_connects_queries_and_inserts`.
-  It is a gate only against 26.10 or newer; on 26.8 it passes either way.
+  It is a gate only against 26.10 or newer, which the 26.11 floor makes
+  every run; on 26.8 it passed either way.
 
 **Re-vendor rule (§5):** on any `clickhouse` version bump, check whether
 upstream names the codec on a `compress=1` request. If it does, drop this

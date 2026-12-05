@@ -40,6 +40,25 @@ pub fn holds_structural(spanset: &SpansetExpr) -> bool {
     }
 }
 
+/// Whether `spanset` holds a structural operator and every one climbs
+/// (`>>`, `<<`): no child, parent or sibling relation.
+pub fn only_climbing_relations(spanset: &SpansetExpr) -> bool {
+    fn direct(spanset: &SpansetExpr) -> bool {
+        match spanset {
+            SpansetExpr::Filter(_) => false,
+            SpansetExpr::Binary { lhs, rhs, .. } => direct(lhs) || direct(rhs),
+            SpansetExpr::Structural { op, lhs, rhs, .. } => {
+                matches!(
+                    op,
+                    StructuralOp::Child | StructuralOp::Parent | StructuralOp::Sibling
+                ) || direct(lhs)
+                    || direct(rhs)
+            }
+        }
+    }
+    holds_structural(spanset) && !direct(spanset)
+}
+
 /// The default of `PULSUS_TRACEQL_MAX_DEPTH`: the most parent links one
 /// climb of `>>` or `<<` follows.
 pub const DEFAULT_MAX_DEPTH: u32 = 64;
@@ -340,5 +359,45 @@ fn mirror(op: StructuralOp) -> StructuralOp {
         StructuralOp::Descendant => StructuralOp::Ancestor,
         StructuralOp::Ancestor => StructuralOp::Descendant,
         StructuralOp::Sibling => StructuralOp::Sibling,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Test 2d: the sibling statement carries the `!span.x` demand inline,
+    /// in full, in every read of the rows it checks. The settings that keep
+    /// demand order rely on this rendering.
+    #[test]
+    fn the_sibling_statement_carries_the_inline_demand() {
+        let q = "{ !span.x } ~ { span.b = true }";
+        let request = crate::traces::spans::search::SearchRequest {
+            start_ns: 1_700_000_000_000_000_000,
+            end_ns: 1_700_003_600_000_000_000,
+            limit: 20,
+            spss: 3,
+            query: pulsus_traceql::parse(q).expect("parses"),
+        };
+        let stmt = crate::traces::spans::search::plan_statement_sliced(
+            crate::traces::tenant_scope::empty_term(),
+            &request,
+            "spans",
+            "traces",
+            "resources",
+            64,
+            &[],
+            None,
+        )
+        .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let demand = "(throwIf(dynamicType(attrs.`x`) IN ('String', 'Int64', 'Float64', 'Bool', \
+             'Array(Nullable(String))', 'Array(Nullable(Int64))', 'Array(Nullable(Float64))', \
+             'Array(Nullable(Bool))') AND dynamicType(attrs.`x`) != 'Bool', \
+             'expression (!span.x) expected a boolean') + \
+             toUInt8(coalesce(attrs.`x`.:Bool = false, false))) = 1";
+        assert_eq!(
+            stmt.sql().matches(demand).count(),
+            6,
+            "the demand, six times:\n{}",
+            stmt.sql()
+        );
     }
 }

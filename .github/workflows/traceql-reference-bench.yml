@@ -26,7 +26,8 @@ jobs:
         run: |
           docker run -d --name pulsus-ch-bench --cpus 4 --memory 6g -p 19123:8123 \
             -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/users.d/network.xml:/etc/clickhouse-server/users.d/zz-network.xml:ro \
-            clickhouse/clickhouse-server@sha256:d3fd302416d9523d5d64239d5713d1c16c20ecea2045ac70d7e941b376cb266e
+            -v "$GITHUB_WORKSPACE"/ci/clickhouse-cluster/config.d/server.xml:/etc/clickhouse-server/config.d/server.xml:ro \
+            clickhouse/clickhouse-server@sha256:4c55701c3f26819ccd96bdacee773dac685bd4362d9567c8d9117daaa5979ee3
           ref=$(sed -n 's/^ *image: \([^ ]*:3\.0\.2@sha256:[0-9a-f]*\)$/\1/p' deploy/e2e/compose.single.yaml)
           test -n "$ref"
           docker run -d --name pulsus-ref-bench --cpus 4 --memory 6g -p 13300:3200 -p 14318:4318 \
