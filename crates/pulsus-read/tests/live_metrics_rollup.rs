@@ -4304,9 +4304,18 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
                         .any(|t| t == &format!("{db}.metric_samples"))
             })
             .collect();
+        let (data_figures, fetch_figures) = (b1_figures(&data), b1_figures(&fetches));
+        // Test 7a: every figure (b1) sums comes from a run with the query
+        // condition cache off, so neither side reuses the other's entries.
+        for f in data_figures.iter().chain(&fetch_figures) {
+            assert_eq!(
+                f.condition_cache, "0",
+                "{name}: (b1) sums a run with the query condition cache on"
+            );
+        }
         let (ron, roff) = (
-            data.iter().map(|r| r.read_rows).sum::<u64>(),
-            fetches.iter().map(|r| r.read_rows).sum::<u64>(),
+            data_figures.iter().map(|f| f.read_rows).sum::<u64>(),
+            fetch_figures.iter().map(|f| f.read_rows).sum::<u64>(),
         );
         eprintln!(
             "T60 {name}: pushed data {ron} rows read over {with} statements; in process {roff} over {} fetches; \
@@ -5724,6 +5733,12 @@ async fn rows_read(admin: &ChClient, sql: &str, what: &str) -> u64 {
         "{what}: the run must carry use_query_condition_cache = 0"
     );
     sent[0].read_rows
+}
+
+/// The figures (b1) of `a_pushed_node_reads_no_more_than_in_process` sums,
+/// one per counted statement.
+fn b1_figures(counted: &[&LoggedRead]) -> Vec<LoggedRead> {
+    counted.iter().map(|r| (*r).clone()).collect()
 }
 
 /// The columns of each table a gate holds back, as the routed statements
