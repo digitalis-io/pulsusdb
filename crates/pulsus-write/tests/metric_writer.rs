@@ -231,6 +231,16 @@ fn unique() -> u128 {
         .as_nanos()
 }
 
+/// `WriterConfig::default()` with the landing batch window off, so a case
+/// about one block's own insert keeps meaning one push per insert (issue #913
+/// part 3a batches metrics pushes).
+fn unbatched() -> WriterConfig {
+    WriterConfig {
+        landing_batch_ms: 0,
+        ..WriterConfig::default()
+    }
+}
+
 fn runtime_at(cfg: &WriterConfig, spool: &Path) -> WriterRuntime {
     let mut runtime = WriterRuntime::from_config(cfg);
     runtime.spool_dir = spool.to_path_buf();
@@ -1058,7 +1068,7 @@ async fn a_retry_sleep_never_starts_an_attempt_after_the_drain_deadline() {
         let cfg = WriterConfig {
             metrics_landing_retries: 5,
             metrics_landing_inserters: 1,
-            ..Default::default()
+            ..unbatched()
         };
         let root = spool_root(&format!("drain-in-sleep-{name}"));
         let mut runtime = runtime_at(&cfg, &root);
@@ -1148,7 +1158,7 @@ async fn shutdown_files_an_inflight_block_and_a_queued_block_differently() {
     let cfg = WriterConfig {
         metrics_landing_retries: 0,
         metrics_landing_inserters: 1,
-        ..Default::default()
+        ..unbatched()
     };
     let root = spool_root("shutdown-two");
     let inserter = MockInserter::always(Act::Hang);
@@ -2070,7 +2080,7 @@ async fn a_suppressed_copy_of_an_oversized_push_stores_nothing() {
     let cfg = WriterConfig {
         metrics_landing_inserters: 2,
         metrics_landing_max_rows: 3,
-        ..Default::default()
+        ..unbatched()
     };
     let mut runtime = runtime_at(&cfg, &root);
     // One resident registration, so the eviction below is the only thing that
@@ -2628,7 +2638,7 @@ async fn every_landing_column_is_the_value_its_kind_was_built_from() {
 async fn the_inserter_count_bounds_concurrent_inserts() {
     let cfg = WriterConfig {
         metrics_landing_inserters: 2,
-        ..Default::default()
+        ..unbatched()
     };
     let root = spool_root("inserters");
     let inserter = MockInserter::always(Act::Gate);
@@ -2677,7 +2687,7 @@ async fn the_queue_byte_allowance_is_aggregate_across_pushes() {
         metrics_landing_inserters: 1,
         // Exactly three of the mixed push.
         ingest_queue_bytes: ByteSize(two_blocks * 3),
-        ..Default::default()
+        ..unbatched()
     };
     let root = spool_root("aggregate-bytes");
     let inserter = MockInserter::always(Act::Gate);
@@ -2767,7 +2777,7 @@ async fn a_block_whose_budget_expired_while_queued_never_starts_an_insert() {
         metrics_landing_inserters: 1,
         metrics_landing_retries: 0,
         batch_ms: 5_000,
-        ..Default::default()
+        ..unbatched()
     };
     let root = spool_root("queued-budget");
     // The first call never returns; a later one would return Ok, so a loop
@@ -2847,7 +2857,7 @@ async fn a_block_whose_budget_expired_while_queued_never_starts_an_insert() {
 /// latency, its resends, the in-flight gauge and spool-write failures.
 #[tokio::test]
 async fn the_landing_loop_counts_what_it_did() {
-    let cfg = WriterConfig::default();
+    let cfg = unbatched();
     let root = spool_root("counters");
     let inserter = MockInserter::new(vec![Step::after(Duration::from_millis(5), Act::Ok)]);
     let writer = writer_with(&cfg, &root, inserter.clone());
@@ -3205,7 +3215,7 @@ fn no_tenant() -> pulsus_model::Tenant {
 async fn a_metric_block_queued_when_the_drain_begins_is_sent_inside_the_grace() {
     let root = spool_root("queued-at-drain");
     let inserter = MockInserter::always(Act::Ok);
-    let writer = writer_with(&WriterConfig::default(), &root, inserter.clone());
+    let writer = writer_with(&unbatched(), &root, inserter.clone());
 
     writer
         .admit(
@@ -3795,7 +3805,7 @@ async fn each_block_releases_its_own_charge() {
     let (content, descriptor) = mixed_push_block_charges(2);
     for content_first in [true, false] {
         let root = spool_root("own-charge");
-        let mut runtime = runtime_at(&WriterConfig::default(), &root);
+        let mut runtime = runtime_at(&unbatched(), &root);
         runtime.metrics_landing_inserters = 2;
         let inserter = KindGated::new(vec![Act::Ok]);
         let writer = MetricWriter::with_landing_inserter_and_runtime(
@@ -3918,6 +3928,319 @@ async fn a_descriptor_whose_own_block_failed_goes_with_the_next_push() {
         (before..inserter.call_count()).any(|c| holds_kind(&inserter.rows_of(c), 3)),
         "P2's inserts include the descriptor again"
     );
+    writer.shutdown(Duration::from_secs(2)).await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// -- issue #913 part 3a: metrics pushes are batched -------------------------
+
+/// Records every insert's rows, and refuses (a non-retryable error) every
+/// insert that holds a descriptor row.
+struct DescriptorRefuser {
+    calls: Mutex<Vec<Vec<MetricLandingRow>>>,
+}
+
+impl DescriptorRefuser {
+    fn new() -> Arc<Self> {
+        Arc::new(DescriptorRefuser {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Each insert as its members in row order: `S<name>` for a push's
+    /// samples and registrations, `D<name>` for a descriptor.
+    fn members(&self) -> Vec<Vec<String>> {
+        self.calls
+            .lock()
+            .expect("mutex")
+            .iter()
+            .map(|rows| {
+                let mut out: Vec<String> = Vec::new();
+                for row in rows {
+                    let tag = if row.kind == MetricLandingRow::KIND_METADATA {
+                        format!("D{}", row.metric_name)
+                    } else {
+                        format!("S{}", row.metric_name)
+                    };
+                    if out.last() != Some(&tag) {
+                        out.push(tag);
+                    }
+                }
+                out
+            })
+            .collect()
+    }
+}
+
+impl BlockInserter<MetricLandingRow> for DescriptorRefuser {
+    fn insert<'a>(
+        &'a self,
+        table: &'a str,
+        rows: &'a [MetricLandingRow],
+    ) -> Pin<Box<dyn Future<Output = Result<(), ChError>> + Send + 'a>> {
+        self.insert_with(table, rows, &QUERY_SETTINGS_NONE)
+    }
+
+    fn insert_with<'a>(
+        &'a self,
+        _table: &'a str,
+        rows: &'a [MetricLandingRow],
+        _extra: &'a QuerySettings,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ChError>> + Send + 'a>> {
+        let refused = rows
+            .iter()
+            .any(|r| r.kind == MetricLandingRow::KIND_METADATA);
+        self.calls.lock().expect("mutex").push(rows.to_vec());
+        Box::pin(async move {
+            if refused {
+                Err(ChError::Decode("a descriptor refused".to_string()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// One float sample of a new series `name` at `unix_milli`, and its
+/// descriptor when `descriptor` is set.
+fn named_push(name: &str, fingerprint: u128, unix_milli: i64, descriptor: bool) -> ParsedMetrics {
+    let mut out = batch_for(name, fingerprint, unix_milli, true);
+    if descriptor {
+        out.metadata.push(MetricMetadata {
+            metric_name: Arc::from(name),
+            metric_type: "gauge".to_string(),
+            help: String::new(),
+            unit: String::new(),
+            updated_ns: 1,
+        });
+    }
+    out
+}
+
+/// **3a-U3.** A descriptors insert travels alone. One worker; queued before
+/// it takes one: a descriptors-only push `d0`, then two sync pushes `s1` and
+/// `s2`, each with a sample and a due descriptor, so the queue is D0, S1,
+/// D1, S2, D2. Every insert holding a descriptor is refused. D0 is a batch
+/// of one; S1 and S2 share one insert while D1 waits beside it and is then
+/// sent alone; D2 is the next batch of one; and the two pushes are answered
+/// by their samples.
+#[tokio::test]
+async fn a_descriptor_failure_leaves_the_samples_answer() {
+    let root = spool_root("3a-descriptor-alone");
+    let mut runtime = runtime_at(&WriterConfig::default(), &root);
+    runtime.landing_batch = Duration::from_millis(1_000);
+    runtime.metrics_landing_retries = 0;
+    runtime.metrics_landing_inserters = 1;
+    let inserter = DescriptorRefuser::new();
+    let writer = MetricWriter::with_landing_inserter_and_runtime(
+        inserter.clone(),
+        runtime,
+        BUCKET_MS,
+        MetricWriterTables::metrics_default(),
+    );
+    let ms = epoch_millis();
+    let d0 = ParsedMetrics {
+        metadata: named_push("d0", 10, ms, true).metadata,
+        ..Default::default()
+    };
+    let d0 = writer
+        .admit_flush(&no_tenant(), d0, PushHeaders::default())
+        .expect("d0 admitted");
+    let s1 = writer
+        .admit_flush(
+            &no_tenant(),
+            named_push("s1", 11, ms, true),
+            PushHeaders::default(),
+        )
+        .expect("s1 admitted");
+    let s2 = writer
+        .admit_flush(
+            &no_tenant(),
+            named_push("s2", 12, ms, true),
+            PushHeaders::default(),
+        )
+        .expect("s2 admitted");
+    let answers = tokio::time::timeout(Duration::from_secs(30), async {
+        (d0.await, s1.await, s2.await)
+    })
+    .await
+    .expect("every push is answered");
+    wait_for(|| writer.metrics().queue_bytes == 0).await;
+    let members = inserter.members();
+    assert_eq!(
+        members,
+        vec![
+            vec!["Dd0".to_string()],
+            vec!["Ss1".to_string(), "Ss2".to_string()],
+            vec!["Ds1".to_string()],
+            vec!["Ds2".to_string()],
+        ],
+        "the inserts, in order"
+    );
+    for insert in &members {
+        assert!(
+            insert.iter().all(|m| m.starts_with('D')) || insert.iter().all(|m| m.starts_with('S')),
+            "an insert mixes a descriptor with other rows: {insert:?}"
+        );
+    }
+    assert!(answers.0.is_err(), "d0 is answered by its own insert");
+    assert!(
+        answers.1.is_ok(),
+        "s1 is answered by its samples: {:?}",
+        answers.1
+    );
+    assert!(
+        answers.2.is_ok(),
+        "s2 is answered by its samples: {:?}",
+        answers.2
+    );
+    writer.shutdown(Duration::from_secs(2)).await;
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A push named `name` of one series with one float sample on each UTC day
+/// from `first` to `last`, days counted from 2024-10-04 (day 20,000).
+fn push_over_days(name: &str, fingerprint: u128, first: i64, last: i64) -> ParsedMetrics {
+    let mut out = batch_for(name, fingerprint, 0, true);
+    out.samples = (first..=last)
+        .map(|d| MetricPoint {
+            metric_name: Arc::from(name),
+            fingerprint: Fingerprint::from_raw(fingerprint),
+            unix_milli: (20_000 + d) * 86_400_000,
+            value: 1.0,
+        })
+        .collect();
+    out
+}
+
+/// The metric names of `rows`' sample rows (kind 0), in row order, one entry
+/// per run.
+fn sample_names(rows: &[serde_json::Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for row in rows_of_kind(rows, 0) {
+        let name = row["metric_name"].as_str().expect("a name").to_string();
+        if out.last() != Some(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// One 3a-U4 run on a fresh writer with one worker and a 1 s window: two
+/// pushes admitted together, on days `a` and `b`. Returns each insert's
+/// sample metric names.
+async fn hundred_days_case(tag: &str, a: (i64, i64), b: (i64, i64)) -> Vec<Vec<String>> {
+    let root = spool_root(&format!("3a-hundred-days-{tag}"));
+    let mut runtime = runtime_at(&WriterConfig::default(), &root);
+    runtime.landing_batch = Duration::from_millis(1_000);
+    runtime.metrics_landing_inserters = 1;
+    let inserter = MockInserter::always(Act::Ok);
+    let writer = writer_at(runtime, inserter.clone());
+    let mut waits = Vec::new();
+    for (name, fingerprint, (first, last)) in [("u4_a", 21, a), ("u4_b", 22, b)] {
+        waits.push(
+            writer
+                .admit_flush(
+                    &no_tenant(),
+                    push_over_days(name, fingerprint, first, last),
+                    PushHeaders::default(),
+                )
+                .expect("admitted"),
+        );
+    }
+    for wait in waits {
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("answered")
+            .expect("committed");
+    }
+    let inserts = (0..inserter.call_count())
+        .map(|c| sample_names(&inserter.rows_of(c)))
+        .collect();
+    writer.shutdown(Duration::from_secs(2)).await;
+    std::fs::remove_dir_all(&root).ok();
+    inserts
+}
+
+/// **3a-U4.** A metrics batch closes before its UTC-date span would pass
+/// 100 days: pushes on days 0–59 and 40–100, admitted together, are two
+/// inserts; on days 0–59 and 40–99, one.
+#[tokio::test]
+async fn a_metrics_batch_spans_at_most_one_hundred_days() {
+    let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        hundred_days_case("over", (0, 59), (40, 100)).await,
+        vec![names(&["u4_a"]), names(&["u4_b"])],
+        "days 0-100: two inserts, one push each"
+    );
+    assert_eq!(
+        hundred_days_case("within", (0, 59), (40, 99)).await,
+        vec![names(&["u4_a", "u4_b"])],
+        "days 0-99: one insert"
+    );
+}
+
+/// **3a-U5.** Eight sync pushes `p0`-`p7` of ten samples each, on distinct
+/// series, admitted before any worker takes one, with the default four
+/// workers: four inserts, pairs `[p0, p1]`, `[p2, p3]`, `[p4, p5]` and
+/// `[p6, p7]` in some order, each 20 sample rows and 20 registrations and
+/// nothing else, and every push answered `Ok`.
+#[tokio::test]
+async fn eight_pushes_admitted_together_are_four_pairs() {
+    let root = spool_root("3a-eight-pushes");
+    let mut runtime = runtime_at(&WriterConfig::default(), &root);
+    runtime.landing_batch = Duration::from_millis(1_000);
+    assert_eq!(runtime.metrics_landing_inserters, 4, "the default workers");
+    let inserter = MockInserter::always(Act::Ok);
+    let writer = writer_at(runtime, inserter.clone());
+    let ms = epoch_millis();
+    let names: Vec<String> = (0..8).map(|p| format!("u5_{p}")).collect();
+    let mut waits = Vec::new();
+    for (p, name) in names.iter().enumerate() {
+        let mut batch = ParsedMetrics::default();
+        for j in 0..10u128 {
+            let fingerprint = 1_000 + 10 * p as u128 + j;
+            let one = batch_for(name, fingerprint, ms, true);
+            batch.samples.extend(one.samples);
+            batch.series.extend(one.series);
+        }
+        waits.push(
+            writer
+                .admit_flush(&no_tenant(), batch, PushHeaders::default())
+                .expect("admitted"),
+        );
+    }
+    for wait in waits {
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("answered")
+            .expect("every push is answered Ok");
+    }
+    let calls = inserter.call_count();
+    assert_eq!(calls, 4, "four inserts");
+    let mut pairs = Vec::new();
+    for c in 0..calls {
+        let rows = inserter.rows_of(c);
+        assert_eq!(
+            rows_of_kind(&rows, 0).len(),
+            20,
+            "insert {c}: 20 sample rows"
+        );
+        assert_eq!(
+            rows_of_kind(&rows, 2).len(),
+            20,
+            "insert {c}: 20 registrations"
+        );
+        assert_eq!(rows.len(), 40, "insert {c}: nothing else");
+        pairs.push(sample_names(&rows));
+    }
+    pairs.sort();
+    assert_eq!(
+        pairs,
+        names.chunks(2).map(<[String]>::to_vec).collect::<Vec<_>>(),
+        "four inserts, each a pair of consecutive pushes"
+    );
+    assert_eq!(inserter.tables(), vec![LANDING.to_string(); calls]);
     writer.shutdown(Duration::from_secs(2)).await;
     std::fs::remove_dir_all(&root).ok();
 }

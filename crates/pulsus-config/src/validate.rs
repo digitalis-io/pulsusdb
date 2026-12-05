@@ -448,8 +448,8 @@ pub const PROFILE_LANDING_MAX_ROWS_FLOOR: u64 = 1_000;
 /// See [`PROFILE_LANDING_MAX_ROWS_FLOOR`].
 pub const PROFILE_LANDING_MAX_ROWS_CEILING: u64 = 10_000_000;
 
-/// `writer.landing_batch_ms` — how long a landing worker forms a log or
-/// trace batch (issue #494 part 2). Ten seconds at most: a sync push waits up
+/// `writer.landing_batch_ms` — how long a landing worker forms a log, trace,
+/// profiles or metrics batch (issue #494 part 2). Ten seconds at most: a sync push waits up
 /// to this long before its insert begins, inside its 120 s landing budget.
 pub const LANDING_BATCH_MS_CEILING: u64 = 10_000;
 

@@ -15,20 +15,24 @@
 //! targets a transaction.
 //!
 //! A push's samples, histogram samples and exemplars, with their
-//! registrations, are never spread over two inserts, and an insert never
-//! carries two pushes; only its descriptors go in an insert of their own. A
-//! push over its size ceiling is refused whole
+//! registrations, are never spread over two inserts, and an insert carries
+//! the samples blocks of at most two pushes; a descriptors block is inserted
+//! alone (issue #913). A push over its size ceiling is refused whole
 //! ([`AdmitRefusal::PushTooLarge`]), never split — two inserts of its samples
 //! could commit a prefix, and a prefix is not all-or-nothing.
 //!
-//! **Retry safety** is the `insert_deduplication_token`, derived from the
-//! push's tenant and content ([`metric_landing_token`]) and repeated on every
-//! resend, so a resend — the writer's, or a client's of the same content to
-//! any writer — stores no sample, series or exemplar twice while the tables'
-//! deduplication windows hold it; a resend received in another hour is held a
-//! second time only in `metric_landing`, whose rows no user-facing read
-//! returns. The descriptor block carries a minted token, as every insert of
-//! descriptors did on `main`.
+//! **Retry safety** is the `insert_deduplication_token`, repeated on every
+//! resend of an insert. A batch of one samples block is sent under that
+//! block's own token, derived from the push's tenant and content
+//! ([`metric_landing_token`]), so a resend — the writer's, or a client's of
+//! the same content to any writer that also travels alone — stores no
+//! sample, series or exemplar twice while the tables' deduplication windows
+//! hold it; a resend received in another hour is held a second time only in
+//! `metric_landing`, whose rows no user-facing read returns. A batch of two
+//! is sent under a token minted for it, so the writer's own resend of it
+//! stores nothing twice, and a client's resend of one of its pushes is
+//! stored again (issue #913 part 3a). The descriptor block carries a minted
+//! token, as every insert of descriptors did on `main`.
 //!
 //! **Registration**: `SeriesLru` promotion stays success-only — the LRU is
 //! promoted when the block commits, never at admission — keyed
@@ -84,8 +88,10 @@ use crate::writer::config::WriterRuntime;
 use crate::writer::drain::{AdmissionPass, DrainBoundary};
 use crate::writer::error::WriteError;
 use crate::writer::landing::{
-    LandingBlock, LandingContext, LandingFate, MSG_SHUTDOWN_QUEUED, TerminalCause, landing_charge,
-    mint_landing_token, settle_block, spawn_landing_worker,
+    LandingBlock, LandingContext, LandingFate, METRICS_BATCH_CLOSE_MEMBERS,
+    METRICS_BATCH_CLOSE_ROWS, METRICS_BATCH_MAX_WAIT, METRICS_BATCH_WAIT_GAP, MSG_SHUTDOWN_QUEUED,
+    TerminalCause, day_span, landing_charge, mint_landing_token, settle_block,
+    spawn_landing_worker,
 };
 use crate::writer::metrics::{MetricWriterMetrics, MetricWriterMetricsSnapshot};
 use crate::writer::push_dedup::{self, Admission, ClaimTicket, PushDedup, metric_landing_token};
@@ -465,11 +471,16 @@ impl MetricWriter {
             on_failure: Some(on_failure),
             retries: runtime.metrics_landing_retries,
             max_rows: runtime.metrics_landing_max_rows,
-            // Metrics blocks are never batched (issue #494 part 2): a samples
-            // block's token comes from its content, and a batch under one
-            // token would store a client's resent push again.
-            batch_settings: None,
+            // Metrics blocks are batched in pairs (issue #913 part 3a). A
+            // batch of one keeps its block's own token, so a samples block
+            // that travels alone keeps its content token; a descriptors block
+            // always travels alone.
+            batch_settings: Some(QuerySettings::landing_insert),
             token_rng: Mutex::new(XorShift64::seeded()),
+            close_members: METRICS_BATCH_CLOSE_MEMBERS,
+            close_rows: METRICS_BATCH_CLOSE_ROWS,
+            max_wait: Some(METRICS_BATCH_MAX_WAIT),
+            wait_gap: Some(METRICS_BATCH_WAIT_GAP),
         });
 
         let (landing_tx, landing_rx) = mpsc::unbounded_channel::<LandingBlock<MetricLandingRow>>();
@@ -795,6 +806,8 @@ impl MetricWriter {
                     ClaimTicket::inert(),
                     None,
                     admitted_at,
+                    None,
+                    true,
                 );
             }
             return Ok(Admitted::Suppressed(suppressed));
@@ -870,10 +883,10 @@ impl MetricWriter {
 
         // The push's claim rides the block that answers it: the content
         // block, or the descriptor block of a push with nothing else. It is
-        // replay-safe: the content block's token is derived from its content,
-        // so a retry after an uncertain ending is dropped by the tables that
-        // kept it, and a descriptors-only retry stores at most one more
-        // descriptor row, which no answer counts.
+        // replay-safe: a retry after an uncertain ending stores at most a
+        // second copy of samples, which a read drops, and a descriptors-only
+        // retry stores at most one more descriptor row, which no answer
+        // counts.
         let mut claim = ClaimTicket::new(self.shared.dedup.clone(), true).replay_safe();
         if let Some(g) = guard.as_ref() {
             claim.push(g.key());
@@ -899,6 +912,8 @@ impl MetricWriter {
                 claim,
                 waiter,
                 admitted_at,
+                None,
+                true,
             );
         } else {
             let token = metric_landing_token(tenant, &rows);
@@ -910,6 +925,8 @@ impl MetricWriter {
                 claim,
                 waiter,
                 admitted_at,
+                day_span(days.iter().copied()),
+                false,
             );
             if !descriptor_rows.is_empty() {
                 let token = self.mint_token();
@@ -921,6 +938,8 @@ impl MetricWriter {
                     ClaimTicket::inert(),
                     None,
                     admitted_at,
+                    None,
+                    true,
                 );
             }
         }
@@ -1070,7 +1089,10 @@ impl MetricWriter {
     }
 
     /// Seals one block under `token` — the content token, or a minted one for
-    /// a descriptor block — and hands it to the queue.
+    /// a descriptor block — and hands it to the queue. A samples block carries
+    /// its UTC-date `span`, so a batch stays within [`METRICS_LANDING_DAY_LIMIT`]
+    /// dates; a descriptor block carries none and travels `alone` (issue #913
+    /// part 3a).
     ///
     /// **A block that reaches here after the queue closed is settled by a task
     /// of this admission's own**, through the same ending a worker gives a
@@ -1098,6 +1120,8 @@ impl MetricWriter {
         claim: ClaimTicket,
         waiter: Option<oneshot::Sender<Result<(), WriteError>>>,
         admitted_at: tokio::time::Instant,
+        span: Option<(i64, i64)>,
+        alone: bool,
     ) {
         let block = LandingBlock::seal(
             rows,
@@ -1106,7 +1130,8 @@ impl MetricWriter {
             claim,
             waiter,
             admitted_at,
-            None,
+            span,
+            alone,
         );
         if let Err(closed) = self.shared.landing_tx.send(block) {
             let ctx = self.shared.ctx.clone();
@@ -1117,6 +1142,33 @@ impl MetricWriter {
                 settle_block(&ctx, block, fate, TerminalCause::ShuttingDown).await;
             });
         }
+    }
+
+    /// Test-only (issue #913 part 3a): a writer over `inserter` with
+    /// `workers` landing workers, the landing context it built, and its
+    /// queue's sender, so a worker case runs the context and workers the
+    /// writer runs.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)] // the writer, its context and its sender
+    pub(crate) fn landing_for_test(
+        inserter: Arc<dyn BlockInserter<MetricLandingRow>>,
+        mut runtime: WriterRuntime,
+        workers: u32,
+    ) -> (
+        Self,
+        Arc<LandingContext<MetricLandingRow>>,
+        mpsc::UnboundedSender<LandingBlock<MetricLandingRow>>,
+    ) {
+        runtime.metrics_landing_inserters = workers;
+        let writer = Self::with_landing_inserter_and_runtime(
+            inserter,
+            runtime,
+            pulsus_model::ACTIVITY_BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+        );
+        let ctx = writer.shared.ctx.clone();
+        let tx = writer.shared.landing_tx.clone();
+        (writer, ctx, tx)
     }
 
     /// Re-opens the admission gate after [`Self::shutdown`] has returned, so
@@ -1378,6 +1430,110 @@ mod tests {
         recent_rows(&[&a, &b], |rows| store.commit(rows));
         assert_eq!(store.commit_seconds().snapshot().count, 1);
         assert_eq!(store.series(), 2);
+    }
+
+    /// **3a-U6 (issue #913 part 3a): pushes of tenants A, B and A admitted
+    /// together, one worker: the first insert is the pair [A, B] and is one
+    /// recent-store commit, made once it has committed, holding each push's
+    /// sample under its own tenant; the second is [A] alone, the next
+    /// commit.**
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_landing_batch_of_two_pushes_is_one_store_commit() {
+        use pulsus_recent::promql::{Gathered, PromqlStore, Read, StoreConfig};
+        let now = now_unix_millis();
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 30,
+            started_ms: now - 100_000,
+        }));
+        let inserter = Arc::new(ParkingInserter::new());
+        let root = std::env::temp_dir().join(format!("pulsus-recent-3a-u6-{}", std::process::id()));
+        let mut runtime = WriterRuntime::from_config(&pulsus_config::WriterConfig::default());
+        runtime.spool_dir = root.clone();
+        runtime.landing_batch = Duration::from_millis(1_000);
+        runtime.metrics_landing_inserters = 1;
+        let writer = MetricWriter::with_landing_inserter_runtime_and_recent(
+            inserter.clone(),
+            runtime,
+            BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Some(Arc::clone(&store)),
+        );
+        let tenant = |name: &'static str| {
+            let header = axum::http::HeaderValue::from_static(name);
+            Tenant::from_header(Some(&header), false).expect("a tenant")
+        };
+        let at = now - 1_000;
+        let mut waits = Vec::new();
+        for (name, fingerprint) in [("a", 1), ("b", 2), ("a", 3)] {
+            let batch = ParsedMetrics {
+                samples: vec![sample(fingerprint, at)],
+                series: vec![series_ref(fingerprint)],
+                ..Default::default()
+            };
+            waits.push(
+                writer
+                    .admit_flush(&tenant(name), batch, PushHeaders::default())
+                    .expect("the push is admitted"),
+            );
+        }
+        let ids = [1u128, 2, 3].map(Fingerprint::from_raw);
+        let held = |name: &str| {
+            let mut out = Vec::new();
+            let read = Read {
+                ids: &ids,
+                name_prefix: pulsus_model::series_name_prefix(LONG_NAME),
+                lo: store.complete_since(name, now),
+                hi: now + 10_000,
+            };
+            let gathered = store.gather(
+                name,
+                now,
+                &[read],
+                |_| true,
+                |_, _| std::ops::ControlFlow::Continue(()),
+                |_, fingerprint, _, _| {
+                    out.push(fingerprint);
+                    std::ops::ControlFlow::Continue(())
+                },
+            );
+            assert!(matches!(gathered, Gathered::Done), "{name}: {gathered:?}");
+            out
+        };
+        let commits = || store.commit_seconds().snapshot().count;
+        let entered = || async {
+            tokio::time::timeout(Duration::from_secs(30), inserter.entered.acquire())
+                .await
+                .expect("the insert is called")
+                .expect("the entered semaphore is never closed")
+                .forget();
+        };
+
+        // Call 1.
+        entered().await;
+        assert_eq!(commits(), 0, "nothing is held while call 1 is in flight");
+        inserter.release.add_permits(1);
+        wait_for("call 1's store commit", || commits() >= 1).await;
+        // Call 2.
+        entered().await;
+        assert_eq!(commits(), 1, "call 1 is one store commit");
+        assert_eq!(held("a"), vec![ids[0]], "call 1 holds A's first push");
+        assert_eq!(held("b"), vec![ids[1]], "call 1 holds B's push");
+        inserter.release.add_permits(1);
+        for wait in waits {
+            tokio::time::timeout(Duration::from_secs(30), wait)
+                .await
+                .expect("the push is answered")
+                .expect("the push commits");
+        }
+        assert_eq!(commits(), 2, "call 2 is the next store commit");
+        assert_eq!(
+            held("a"),
+            vec![ids[0], ids[2]],
+            "tenant a holds its two pushes' samples"
+        );
+        assert_eq!(held("b"), vec![ids[1]], "tenant b holds its own");
+        writer.shutdown(Duration::from_secs(5)).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Waits for `done` in real time, naming what never happened. The worker
@@ -1772,6 +1928,7 @@ mod tests {
                 Some(tx),
                 tokio::time::Instant::now(),
                 None,
+                false,
             );
 
             let held = held_bytes(&block);

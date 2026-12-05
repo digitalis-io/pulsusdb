@@ -238,6 +238,10 @@ impl ProfileWriter {
             // when it closes, under a token minted for it.
             batch_settings: Some(QuerySettings::landing_insert),
             token_rng: Mutex::new(XorShift64::seeded()),
+            close_members: 0,
+            close_rows: 0,
+            max_wait: None,
+            wait_gap: None,
         });
 
         let (tx, rx) = mpsc::unbounded_channel::<LandingBlock<ProfileLandingRow>>();
@@ -518,6 +522,7 @@ impl ProfileWriter {
             waiter,
             admitted_at,
             span,
+            false,
         );
         if let Err(closed) = self.shared.tx.send(block) {
             let ctx = self.shared.ctx.clone();

@@ -970,12 +970,13 @@ const LANDING_BANNER: &str = "\
 > `cityHash64(fingerprint)`, so a metrics push's content insert is one block per shard its series
 > select, its descriptor insert one more block on fingerprint `0`'s shard, and all of a series' rows sit
 > on the shard every metrics table's wrapper names. A metrics push's samples, series and exemplars
-> carry an `insert_deduplication_token` derived from its tenant and content; its descriptors go in
-> an insert of their own under a minted token. Every landing insert pins
+> carry an `insert_deduplication_token` derived from its tenant and content when they travel alone in
+> their batch, and a token minted for the batch when they share it with another push's; its
+> descriptors go in an insert of their own under a minted token. Every landing insert pins
 > `distributed_foreground_insert`, `insert_shard_id`, `skip_unavailable_shards`,
 > `prefer_localhost_replica` and `timeout_overflow_mode`. Passages below that say a landing table has
-> no wrapper, that a push is placed by the connection, or that a landing token is minted for a
-> metrics block, are out of date. Current behaviour: `schema/schema.sql`,
+> no wrapper, that a push is placed by the connection, or that every metrics block carries a minted
+> token, are out of date. Current behaviour: `schema/schema.sql`,
 > `QuerySettings::landing_insert` (`crates/pulsus-clickhouse/src/settings.rs`), `metric_landing_token`
 > (`crates/pulsus-write/src/writer/push_dedup.rs`), and `docs/configuration.md`'s
 > connection-spreading section.
@@ -1232,7 +1233,7 @@ const PARTIAL_LOG_PUSH: &str = "**A synchronous log push can be answered `500` a
 
 /// `docs/api.md` §1.0's two metrics paragraphs, after the partial log push
 /// paragraph (issue #494 part 1b).
-const METRICS_PUSH_PARAGRAPHS: &str = r##"**How a metrics push is written.** A metrics push makes zero, one or two inserts into `metric_landing`. Its samples, histogram samples and exemplars, with their series' registrations, are its **samples insert**; descriptors in the request that its writer does not hold as sent in the hour are **due** (a metrics insert of that writer that ends without a commit empties the descriptors and series registrations it holds, and each later insert that commits records the ones it stored), and go in its **descriptors insert**, whether or not the request's points were accepted. A push is first checked against the writer's state and its size: a writer shutting down, or a suppression index or its waiters at their bound, answers `429`; a reused `Idempotency-Key` answers `400`; a push over its size ceiling or over `100` UTC dates answers `413`; each makes no insert. Otherwise:
+const METRICS_PUSH_PARAGRAPHS: &str = r##"**How a metrics push is written.** A metrics push makes zero, one or two inserts into `metric_landing`. Its samples, histogram samples and exemplars, with their series' registrations, are its **samples insert**, which may share its insert with one other push's samples insert (above); descriptors in the request that its writer does not hold as sent in the hour are **due** (a metrics insert of that writer that ends without a commit empties the descriptors and series registrations it holds, and each later insert that commits records the ones it stored), and go in its **descriptors insert**, whether or not the request's points were accepted. A push is first checked against the writer's state and its size: a writer shutting down, or a suppression index or its waiters at their bound, answers `429`; a reused `Idempotency-Key` answers `400`; a push over its size ceiling or over `100` UTC dates answers `413`; each makes no insert. Otherwise:
 
 | the push | inserts | answered by |
 |---|---|---|
@@ -1245,12 +1246,12 @@ const METRICS_PUSH_PARAGRAPHS: &str = r##"**How a metrics push is written.** A m
 | a repeat, with due descriptors, and no room for their insert | none | `429` |
 | any other push whose inserts cannot be reserved in the queue | none | `429` |
 
-A synchronous push is answered as the last column says; one sent with `X-Pulsus-Async: 1` is answered `202` once admitted. On a cluster ClickHouse divides the samples insert into one block per shard its series select, and the descriptors insert is one block on one shard.
+A synchronous push is answered as the last column says. Its writer bounds only the wait for a partner: at most `min(PULSUS_LANDING_BATCH_MS, 300 ms)` from the moment a worker takes its batch's first push, and a descriptors insert taken while a batch waits is sent after that batch. The time a push spends queued before that take, and the inserts themselves, come on top. One sent with `X-Pulsus-Async: 1` is answered `202` once admitted. On a cluster ClickHouse divides the samples insert into one block per shard its series select, and the descriptors insert is one block on one shard.
 
-**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. So the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of the samples insert, a synchronous push is answered `500` and one sent with `X-Pulsus-Async: 1` has already been answered `202` at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires."##;
+**A metrics push has a second guard, in ClickHouse.** Its samples insert's `insert_deduplication_token` is derived from its tenant and the sample, histogram sample and exemplar rows it inserts, every column of them with the receive time set to zero, and never from `Idempotency-Key`. **When the original's and the resend's samples inserts each travel alone in their batch**, the same content sent again, to any writer process, after `PULSUS_INGEST_DEDUP_WINDOW` or with `PULSUS_INGEST_DEDUP=false`, stores no sample, histogram sample, exemplar or series a second time while ClickHouse still remembers the token ([configuration.md](configuration.md), `PULSUS_METRICS_DEDUP_WINDOW`), and two pushes of identical parsed content store their samples, histogram samples, exemplars and series once; their descriptors may be stored twice, and `/api/v1/metadata` shows one. The staging table `metric_landing`, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour a second time until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. If a shard refuses its block of a samples insert, a synchronous push is answered `500` and one sent with `X-Pulsus-Async: 1` has already been answered `202` at admission, and either way the other shards may keep theirs; sending the same push again stores the refused part without storing the kept part twice, within the same limit, only when its samples insert and the original's each travelled alone in their batch. The descriptors insert carries a token minted for it. The writer sends a descriptor about once an hour and after it restarts; a metrics insert of that writer that ends without a commit empties the descriptors it holds, so a later push carrying one sends it again unless an insert that committed in between recorded it; so the stored table may hold a descriptor more than once until ClickHouse merges the copies; `/api/v1/metadata` reports each descriptor once, and a descriptor a client keeps sending never expires. Otherwise a resend the suppression index above does not answer is stored a second time. This includes a push whose samples shared a batch that one shard stored and another refused: sent again to the same writer, it is stored again on the shard that kept it. A second copy changes no query answer, since a read drops equal (timestamp, value) pairs; it does count toward `PULSUS_PROMQL_MAX_SAMPLES`, which a read charges before it drops them."##;
 
 /// `docs/api.md`'s `Idempotency-Key` row, its third cell (issue #494 part 1b).
-const IDEMPOTENCY_KEY_CELL: &str = r##"issue #494, extended to the trace push by issue #586. Namespaces a push's identity in the writer process's suppression index (§1.0), while that index is on and still holds the key — until `PULSUS_INGEST_DEDUP_WINDOW` has passed: two requests with **different** keys are then two pushes whatever they carry, and the same key with the same content is one push. The same key carrying **different** content is then a client error — `400`, and nothing is stored. At another writer process, after the window, or with `PULSUS_INGEST_DEDUP=false`, the key decides nothing. Absent, a push is identified by its own content. Two tenants' identical log, metric, trace or profiles pushes, with or without one key, are two pushes. A metrics push's deduplication token in ClickHouse never reads the key, so a metrics push of the same parsed content stores its samples, series and exemplars once whatever its key (§1.0). Read on every ingest route, `/v1/traces` and the Zipkin receiver included"##;
+const IDEMPOTENCY_KEY_CELL: &str = r##"issue #494, extended to the trace push by issue #586. Namespaces a push's identity in the writer process's suppression index (§1.0), while that index is on and still holds the key — until `PULSUS_INGEST_DEDUP_WINDOW` has passed: two requests with **different** keys are then two pushes whatever they carry, and the same key with the same content is one push. The same key carrying **different** content is then a client error — `400`, and nothing is stored. At another writer process, after the window, or with `PULSUS_INGEST_DEDUP=false`, the key decides nothing. Absent, a push is identified by its own content. Two tenants' identical log, metric, trace or profiles pushes, with or without one key, are two pushes. A metrics push's deduplication token in ClickHouse never reads the key, so when a metrics push and an earlier one of the same parsed content each had their samples insert travel alone in its batch, its samples, series and exemplars are stored once whatever its key, while ClickHouse still remembers the token (§1.0). Read on every ingest route, `/v1/traces` and the Zipkin receiver included"##;
 
 /// `docs/features.md`'s clustering row, its second cell (issue #494 part 1b;
 /// the rollup stages, issue #800).
@@ -1276,7 +1277,7 @@ const USER_DOC_EDITS: &[(&str, Option<&str>, &str)] = &[
     (
         "configuration.md",
         None,
-        r##" A metrics push's token is derived from its tenant and parsed content, so the window also covers a client's resend of the same push, to any PulsusDB process: no sample, series or exemplar is stored twice, and only `metric_landing` itself, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. A push's descriptors carry a token of their own, so `metric_metadata` may hold a descriptor more than once; `/api/v1/metadata` reports it once ([api.md §1.0](api.md))."##,
+        r##" The token of a metrics samples insert that travels alone in its batch is derived from its tenant and parsed content ([api.md §1.0](api.md)), so the window also covers a client's resend of the same push whose samples insert also travels alone, to any PulsusDB process: no sample, series or exemplar is stored twice, and only `metric_landing` itself, whose rows no query returns (its readers are the first rollup level's build, which removes the copies, and the label cache's registration feed, which keeps one entry per series), may hold a resend received in a later hour until `PULSUS_METRICS_LANDING_RETENTION_HOURS` drops it. A push's descriptors carry a token of their own, so `metric_metadata` may hold a descriptor more than once; `/api/v1/metadata` reports it once ([api.md §1.0](api.md))."##,
     ),
     (
         "configuration.md",
@@ -1286,19 +1287,19 @@ const USER_DOC_EDITS: &[(&str, Option<&str>, &str)] = &[
     (
         "configuration.md",
         Some(r##"; `false` restores the doubling"##),
-        r##"; `false` restores the doubling for logs, traces and profiles, while a metrics push keeps the guard in ClickHouse that [api.md §1.0](api.md) describes"##,
+        r##"; `false` restores the doubling for logs, traces and profiles, while a metrics push keeps the guard in ClickHouse that [api.md §1.0](api.md) describes only when its samples insert and the original's each travelled alone in their batch"##,
     ),
     (
         "configuration.md",
         Some(
             r##"A byte-identical push arriving after this has elapsed is a new push and is stored."##,
         ),
-        r##"A content-identical push arriving after this has elapsed is a new push and is stored, a metrics push only if ClickHouse no longer remembers its token ([api.md §1.0](api.md))."##,
+        r##"A content-identical push arriving after this has elapsed is a new push and is stored, a metrics push stored a second time unless its samples insert and the original's each travelled alone and ClickHouse still remembers the token ([api.md §1.0](api.md))."##,
     ),
     (
         "configuration.md",
         Some(r##"the same minted `insert_deduplication_token`"##),
-        r##"the same `insert_deduplication_token` — for a content block derived from the push's tenant and the sample, histogram sample and exemplar rows it inserts, for a descriptor block minted for it —"##,
+        r##"the same `insert_deduplication_token` — derived from the push's tenant and the sample, histogram sample and exemplar rows it inserts for a samples insert that travels alone in its batch, and minted for any other batch and for a descriptor block ([api.md §1.0](api.md)) —"##,
     ),
     (
         "configuration.md",
@@ -1317,17 +1318,17 @@ const USER_DOC_EDITS: &[(&str, Option<&str>, &str)] = &[
     (
         "api.md",
         Some(r##"`PULSUS_INGEST_DEDUP=false` restores the old behaviour."##),
-        r##"`PULSUS_INGEST_DEDUP=false` turns this index off, which restores the old behaviour for logs, traces and profiles; a metrics push keeps the guard in ClickHouse described below."##,
+        r##"`PULSUS_INGEST_DEDUP=false` turns this index off, which restores the old behaviour for logs, traces and profiles; a metrics push keeps the guard in ClickHouse described below only when its samples insert and the original's each travel alone in their batch."##,
     ),
     (
         "api.md",
         Some(r##"stored — it is a new push"##),
-        r##"stored — it is a new push; a metrics push only if ClickHouse no longer remembers its token (below)"##,
+        r##"stored — it is a new push. A metrics push is not stored again only when its samples insert and the original's each travelled alone in their batch and ClickHouse still remembers the token (below)"##,
     ),
     (
         "api.md",
         Some(r##"stored. The index is per process"##),
-        r##"stored, except a metrics push ClickHouse still remembers (below). The index is per process"##,
+        r##"stored, except a metrics push whose samples insert and the original's each travelled alone in their batch while ClickHouse still remembers the token (below). The index is per process"##,
     ),
     (
         "api.md",
@@ -6723,7 +6724,7 @@ fn the_script_the_crate_and_the_parsers_hold_the_documented_boundaries() {
 // -- issue #494 part 2: the batching documents ------------------------------
 
 /// Plan B §7's new `docs/api.md` §1.0 paragraph, generated from the plan.
-const B_API_PARAGRAPH: &str = r##"**How a log, trace or profiles push is written.** A log, trace or profiles push's rows go in one insert into `log_landing`, `trace_landing` or `profile_landing`, which it shares with the other pushes of its signal that its writer gathers into the same **batch**: a batch takes queued pushes for up to `PULSUS_LANDING_BATCH_MS` after a worker takes its first push, which may itself have waited in the queue, and closes sooner when the next push would bring its rows to `PULSUS_LOG_LANDING_MAX_ROWS`, `PULSUS_TRACE_LANDING_MAX_ROWS` or `PULSUS_PROFILE_LANDING_MAX_ROWS`, its estimate above `PULSUS_BATCH_BYTES` or its inclusive UTC-date span above `100` days, at once when one of its pushes would otherwise reach its 120 s landing budget, and at shutdown ([configuration.md](configuration.md)). A push is first checked: a writer shutting down, or a suppression index or its waiters at their bound, answers `429`; a reused `Idempotency-Key` answers `400`, except for a log push some of whose streams fail their label checks, which the suppression index does not see; a push over its size ceiling, or a log or trace push over `100` UTC dates, answers `413` over HTTP, except that a profiles push over its size ceiling answers `400` on the profile push route and on `/ingest`'s folded, lines, trie and tree forms (§1.3, §8.2); over gRPC either is answered `200` with gRPC status `3` (`INVALID_ARGUMENT`, §1.1); each makes no insert. Otherwise:
+const B_API_PARAGRAPH: &str = r##"**How a log, trace, profiles or metrics push is written.** A log, trace or profiles push's rows, and a metrics push's samples insert (below), go in one insert into `log_landing`, `trace_landing`, `profile_landing` or `metric_landing`, which it shares with the other pushes of its signal that its writer gathers into the same **batch**; a metrics push's descriptors insert is never shared. A batch takes queued pushes for up to `PULSUS_LANDING_BATCH_MS` after a worker takes its first push, which may itself have waited in the queue, and closes sooner when the next push would bring its rows to `PULSUS_LOG_LANDING_MAX_ROWS`, `PULSUS_TRACE_LANDING_MAX_ROWS`, `PULSUS_PROFILE_LANDING_MAX_ROWS` or `PULSUS_METRICS_LANDING_MAX_ROWS`, its estimate above `PULSUS_BATCH_BYTES` or its inclusive UTC-date span above `100` days, at once when one of its pushes would otherwise reach its 120 s landing budget, and at shutdown ([configuration.md](configuration.md)). A metrics batch holds at most two pushes and closes once it holds two, or at once when its first push has 8,000 rows or more (samples, histogram samples, exemplars and registrations). It waits for a second push only while its writer has not yet seen a gap between two pushes, or while pushes have been arriving on average 100 ms or more apart, and then for at most `min(PULSUS_LANDING_BATCH_MS, 300 ms)` after a worker takes its first push; otherwise it takes only pushes already queued. A log, trace or profiles push is first checked: a writer shutting down, or a suppression index or its waiters at their bound, answers `429`; a reused `Idempotency-Key` answers `400`, except for a log push some of whose streams fail their label checks, which the suppression index does not see; a push over its size ceiling, or a log or trace push over `100` UTC dates, answers `413` over HTTP, except that a profiles push over its size ceiling answers `400` on the profile push route and on `/ingest`'s folded, lines, trie and tree forms (§1.3, §8.2); over gRPC either is answered `200` with gRPC status `3` (`INVALID_ARGUMENT`, §1.1); each makes no insert. Otherwise:
 
 | the push | inserts | answered by |
 |---|---|---|
@@ -6734,19 +6735,19 @@ const B_API_PARAGRAPH: &str = r##"**How a log, trace or profiles push is written
 | a repeat the writer's suppression index recognises (above) | none | the original push's answer, once the original's batch has settled |
 | a push whose rows cannot be reserved in the queue | none | `429` |
 
-A synchronous push is answered once its batch's insert has settled, up to one window later than it would be alone; one sent with `X-Pulsus-Async: 1` is answered `202` once admitted, but for the partly failing log push above. Every row of a batch carries its first push's receive time, so on a cluster the batch is one block on one shard, and the writer's resend of it, under the batch's token, reaches the same shard. A batch takes its oldest push's 120 s landing deadline, so a push in a batch can end, sent or not, at an older push's deadline. With `PULSUS_LANDING_BATCH_MS=0` every push is its own batch. Metrics pushes are not batched."##;
+A synchronous push is answered once its batch's insert has settled, up to one window later than it would be alone; one sent with `X-Pulsus-Async: 1` is answered `202` once admitted, but for the partly failing log push above. Every row of a batch carries its first push's receive time, so on a cluster a log, trace or profiles batch is one block on one shard, and the writer's resend of it, under the batch's token, reaches the same shard. A batch takes its oldest push's 120 s landing deadline, so a push in a batch can end, sent or not, at an older push's deadline. With `PULSUS_LANDING_BATCH_MS=0` every push is its own batch. A batch holding one metrics samples insert is sent under that insert's own token (below); a larger one under a token minted for it."##;
 
 /// Plan B §7's new `docs/configuration.md` row.
-const B_CONF_ROW: &str = r##"| `PULSUS_LANDING_BATCH_MS` | `1000` | how long a landing worker keeps adding queued log, trace or profiles pushes to the insert it is forming. A batch closes at the first of: this long after its first push was taken; the next push would bring its rows to the signal's `PULSUS_*_LANDING_MAX_ROWS`, its estimate above `PULSUS_BATCH_BYTES`, or its inclusive UTC-date span above `100` days; at once when one of its pushes would otherwise reach its 120 s landing budget; shutdown. Every push of a batch shares its outcome ([api.md §1.0](api.md)). Metrics pushes are not batched. `0` sends every push as its own insert. Accepted range `0..=10000` ms |"##;
+const B_CONF_ROW: &str = r##"| `PULSUS_LANDING_BATCH_MS` | `1000` | how long a landing worker keeps adding queued log, trace, profiles or metrics pushes to the insert it is forming. A batch closes at the first of: this long after its first push was taken; the next push would bring its rows to the signal's `PULSUS_*_LANDING_MAX_ROWS`, its estimate above `PULSUS_BATCH_BYTES`, or its inclusive UTC-date span above `100` days; at once when one of its pushes would otherwise reach its 120 s landing budget; shutdown. Every push of a batch shares its outcome ([api.md §1.0](api.md)). A metrics batch waits for a second push at most `min(this, 300 ms)` after its first push is taken; when it waits at all is in [api.md §1.0](api.md). `0` sends every push as its own insert. Accepted range `0..=10000` ms |"##;
 
 /// Plan B §7's new line in `docs/configuration.md`'s YAML schema.
-const B_YAML_LINE: &str = r##"  landing_batch_ms: 1000         # log, trace and profiles batch window; 0 sends every push alone"##;
+const B_YAML_LINE: &str = r##"  landing_batch_ms: 1000         # log, trace, profiles and metrics batch window; 0 sends every push alone"##;
 
 /// Plan B §7's banner on the design documents.
 const B_BANNER: &str = r##"> **Stale on landing inserts.** Since the batching change (#494, part 2), a landing worker gathers
-> queued log or trace pushes into one insert under one token for up to `PULSUS_LANDING_BATCH_MS`,
-> within the row, byte and 100-date caps and the oldest push's budget, and every push of a batch
-> shares its outcome; metrics pushes are not batched. Passages below that say one push is one insert,
+> queued log, trace, profiles or metrics pushes into one insert under one token for up to
+> `PULSUS_LANDING_BATCH_MS`, within the row, byte and 100-date caps and the oldest push's budget,
+> and every push of a batch shares its outcome. Passages below that say one push is one insert,
 > that nothing waits for a flush trigger, or that a deduplication window counts pushes, are out of
 > date. Current behaviour: `docs/api.md` §1.0 and `crates/pulsus-write/src/writer/landing.rs`."##;
 
