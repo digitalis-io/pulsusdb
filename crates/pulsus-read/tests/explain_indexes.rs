@@ -3196,7 +3196,14 @@ async fn metric_raw_fallback_uses_the_service_fingerprint_timestamp_primary_key(
 
     let raw = explain_raw(&client, &sql).await;
     let usage = index_usage(&raw);
-    assert_eq!(without_skip_blocks(&usage), expected_stage3_prefix());
+    // The sliding scan renders the tenant as `org_id IN (<t>)`, which keeps
+    // the read in key order on ClickHouse 26.11; the planner shows it as a
+    // set, still on the key's first column.
+    let ordered: Vec<String> = expected_stage3_prefix()
+        .into_iter()
+        .map(|l| l.replace("(org_id in ['', ''])", "(org_id in #-element set)"))
+        .collect();
+    assert_eq!(without_skip_blocks(&usage), ordered);
     assert_eq!(
         skip_blocks(&raw),
         expected_stage3_skip_blocks(&["idx_body_words"])

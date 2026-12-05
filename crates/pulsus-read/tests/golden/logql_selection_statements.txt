@@ -75,7 +75,7 @@ SELECT fingerprint, service, labels FROM log_streams WHERE org_id = '' AND finge
 SELECT fingerprint, timestamp_ns, body, structured_metadata
 FROM log_samples
 PREWHERE service IN ('c545a', 'c545b', 'c545c', 'c545d', 'c545e', 'c545f')
-WHERE org_id = '' AND fingerprint IN ('545001', '545002', '545003', '545004', '545005', '545006')
+WHERE org_id IN ('') AND fingerprint IN ('545001', '545002', '545003', '545004', '545005', '545006')
   AND timestamp_ns > 1893455940000000000 AND timestamp_ns <= 1893456000000000000
 ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
 
