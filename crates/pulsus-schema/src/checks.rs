@@ -1014,19 +1014,21 @@ mod tests {
 
     #[test]
     fn check_version_accepts_the_minimum_supported_version() {
-        assert!(check_version("26.8.0.1").is_ok());
+        assert!(check_version("26.11.0.1").is_ok());
     }
 
     #[test]
     fn check_version_accepts_newer_versions() {
-        assert!(check_version("26.9.0.0").is_ok());
+        assert!(check_version("26.12.0.0").is_ok());
         assert!(check_version("27.1.0.0").is_ok());
     }
 
     #[test]
     fn check_version_refuses_older_minor_versions() {
-        // 26.3.29.7 is the floor 26.8 replaced (issue #624, part 3d).
-        for v in ["26.7.9.1", "26.3.29.7"] {
+        // 26.8.21.10 is the floor 26.11 replaced: 26.8 to 26.10 return wrong
+        // values from wide parts when a read skips granules. 26.3.29.7 is
+        // the floor before it (issue #624, part 3d).
+        for v in ["26.10.2.103", "26.8.21.10", "26.3.29.7"] {
             let err = check_version(v).unwrap_err();
             assert!(matches!(err, SchemaError::UnsupportedVersion { .. }), "{v}");
             assert!(err.to_string().contains(v), "{v}");

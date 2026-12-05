@@ -38,7 +38,7 @@ mod tests {
             found: "24.8.14.39".to_string(),
         };
         assert!(err.to_string().contains("24.8.14.39"));
-        assert!(err.to_string().contains(">= 26.8"));
+        assert!(err.to_string().contains(">= 26.11"));
     }
 
     #[test]
