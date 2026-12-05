@@ -384,6 +384,205 @@ async fn registration_rows_for_one_fingerprint_carry_byte_identical_labels() {
     drop_database(&bootstrap, &db).await;
 }
 
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, Copy)]
+struct LogCounts {
+    ended: u64,
+    pending: u64,
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+struct PartRow {
+    lo: u64,
+    hi: u64,
+    distinct: u64,
+    rows: u64,
+}
+
+#[derive(
+    Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord,
+)]
+struct SampleTuple {
+    org_id: String,
+    fingerprint: u64,
+    unix_milli: i64,
+    bits: u64,
+}
+
+/// **3a-L1 (issue #913 part 3a).** With merges stopped on `metric_samples`,
+/// eight sync pushes `p0`-`p7` of ten samples each, on distinct series,
+/// admitted before any worker takes one: four `metric_landing` inserts in
+/// `system.query_log`, four `metric_samples` parts, each holding exactly
+/// the series of pushes `p2k` and `p2k+1` for one `k`, and the stored
+/// samples, counted with their multiplicity, exactly the 80 sent.
+#[tokio::test]
+async fn eight_metric_pushes_admitted_together_are_four_pairs() {
+    skip_unless_live!();
+    let (bootstrap, db, client, writer) =
+        live_writer(pulsus_testkit::test_db("pulsus_write_it_landing_batched")).await;
+    client
+        .execute(
+            &format!("SYSTEM STOP MERGES {db}.metric_samples"),
+            &QuerySettings::new(),
+            Idempotency::Idempotent,
+        )
+        .await
+        .expect("stop merges");
+
+    let ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("post-epoch clock")
+            .as_millis(),
+    )
+    .expect("present-day ms fits in i64")
+        - 60_000;
+    // The run's start on the server's clock: the query log keeps earlier
+    // runs' rows for this database name.
+    let since_us = count(
+        &client,
+        "SELECT toUInt64(toUnixTimestamp64Micro(now64(6))) AS n",
+    )
+    .await;
+    let (labels, _) = LabelSet::from_normalized([("job".to_string(), "checkout".to_string())]);
+    let mut expected = Vec::new();
+    let mut waits = Vec::new();
+    for p in 0..8u64 {
+        let metric_name: Arc<str> = Arc::from(format!("batched_{p}"));
+        let mut batch = ParsedMetrics::default();
+        for j in 0..10u64 {
+            let raw = 5_000 + 10 * p + j;
+            let fingerprint = Fingerprint::from_raw(u128::from(raw));
+            let value = raw as f64 + 0.25;
+            batch.samples.push(MetricPoint {
+                metric_name: metric_name.clone(),
+                fingerprint,
+                unix_milli: ms,
+                value,
+            });
+            batch.series.push(SeriesRef {
+                metric_name: metric_name.clone(),
+                fingerprint,
+                labels: labels.clone(),
+            });
+            expected.push(SampleTuple {
+                org_id: String::new(),
+                fingerprint: raw,
+                unix_milli: ms,
+                bits: value.to_bits(),
+            });
+        }
+        waits.push(
+            writer
+                .admit_flush(&no_tenant(), batch, PushHeaders::default())
+                .expect("queue has room"),
+        );
+    }
+    for wait in waits {
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("flush settles")
+            .expect("commits");
+    }
+    writer.shutdown(Duration::from_secs(5)).await;
+
+    // Every landing insert of the run has its ending row before it is counted.
+    let filter = format!(
+        "current_database = '{db}' AND startsWith(query, 'INSERT INTO `metric_landing`') \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Micro(toInt64({since_us}))"
+    );
+    let settle = format!(
+        "SELECT toUInt64(countIf(e)) AS ended, toUInt64(countIf(s AND NOT e)) AS pending \
+         FROM (SELECT query_id, max(type = 'QueryStart') AS s, \
+                 max(type IN ('QueryFinish', 'ExceptionWhileProcessing', \
+                              'ExceptionBeforeStart')) AS e \
+               FROM system.query_log WHERE {filter} GROUP BY query_id)"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        client
+            .execute(
+                "SYSTEM FLUSH LOGS",
+                &QuerySettings::new(),
+                pulsus_clickhouse::Idempotency::Idempotent,
+            )
+            .await
+            .expect("flush the logs");
+        let mut stream = client
+            .query_stream::<LogCounts>(&settle, &QuerySettings::new())
+            .await
+            .expect("read the query log");
+        let counts = stream.next().await.expect("one row").expect("decode");
+        drop(stream);
+        if counts.ended >= 1 && counts.pending == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the query log did not settle: {counts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let inserts = count(
+        &client,
+        &format!(
+            "SELECT toUInt64(count()) AS n FROM system.query_log \
+             WHERE {filter} AND type = 'QueryFinish'"
+        ),
+    )
+    .await;
+    assert_eq!(
+        inserts, 4,
+        "eight pushes admitted together are four inserts"
+    );
+
+    let mut parts = Vec::new();
+    let sql = format!(
+        "SELECT toUInt64(min(fingerprint)) AS lo, toUInt64(max(fingerprint)) AS hi, \
+                toUInt64(uniqExact(fingerprint)) AS distinct, toUInt64(count()) AS rows \
+         FROM {db}.metric_samples GROUP BY _part ORDER BY lo"
+    );
+    let mut stream = client
+        .query_stream::<PartRow>(&sql, &QuerySettings::new())
+        .await
+        .expect("read the parts");
+    while let Some(row) = stream.next().await {
+        parts.push(row.expect("decode PartRow"));
+    }
+    drop(stream);
+    let want: Vec<PartRow> = (0..4u64)
+        .map(|k| PartRow {
+            lo: 5_000 + 20 * k,
+            hi: 5_000 + 20 * k + 19,
+            distinct: 20,
+            rows: 20,
+        })
+        .collect();
+    assert_eq!(
+        parts, want,
+        "four parts, each exactly the series of pushes p2k and p2k+1"
+    );
+
+    let mut stored = Vec::new();
+    let sql = format!(
+        "SELECT org_id, toUInt64(fingerprint) AS fingerprint, toInt64(unix_milli) AS unix_milli, \
+                reinterpretAsUInt64(value) AS bits \
+         FROM {db}.metric_samples"
+    );
+    let mut stream = client
+        .query_stream::<SampleTuple>(&sql, &QuerySettings::new())
+        .await
+        .expect("read the samples");
+    while let Some(row) = stream.next().await {
+        stored.push(row.expect("decode SampleTuple"));
+    }
+    drop(stream);
+    stored.sort();
+    expected.sort();
+    assert_eq!(stored, expected, "every sample stored once, as sent");
+
+    drop_database(&bootstrap, &db).await;
+}
+
 /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
 #[allow(dead_code)]
 fn no_tenant() -> pulsus_model::Tenant {

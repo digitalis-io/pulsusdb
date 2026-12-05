@@ -694,6 +694,7 @@ impl LogWriter {
             waiter,
             admitted_at,
             span,
+            false,
         );
         if let Err(closed) = self.shared.landing_tx.send(block) {
             let ctx = self.shared.ctx.clone();
@@ -1155,6 +1156,7 @@ mod tests {
                 Some(tx),
                 tokio::time::Instant::now(),
                 None,
+                false,
             );
 
             let held = held_bytes(&block);

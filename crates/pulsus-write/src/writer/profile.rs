@@ -518,6 +518,7 @@ impl ProfileWriter {
             waiter,
             admitted_at,
             span,
+            false,
         );
         if let Err(closed) = self.shared.tx.send(block) {
             let ctx = self.shared.ctx.clone();

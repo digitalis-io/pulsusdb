@@ -86,6 +86,8 @@ static DB_BATCH_POISON: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_write_it_routed_batch_poison");
 static DB_DROP_REPLICA: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_write_it_routed_drop_replica");
+static DB_METRICS_BATCH: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_write_it_routed_metrics_batch");
 
 /// One case at a time: each builds a clustered database through the
 /// cluster's DDL queue, and 1-L6 reads the servers' query logs.
@@ -1145,6 +1147,576 @@ async fn a_split_push_resent_to_another_writer_stores_each_sample_once() {
     drop_db(&nodes, db).await;
     std::fs::remove_dir_all(&root).ok();
     std::fs::remove_dir_all(&other_root).ok();
+}
+
+// -- 3a-L2: a metrics batch on two shards (issue #913 part 3a) -----------
+
+/// Every `UInt64` `sql` answers, as column `n`.
+async fn nums(client: &ChClient, sql: &str) -> Vec<u64> {
+    let mut stream = client
+        .query_stream::<NumRow>(sql, &QuerySettings::new())
+        .await
+        .unwrap_or_else(|e| panic!("query failed: {e}\nSQL:\n{sql}"));
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        out.push(row.unwrap_or_else(|e| panic!("decode: {e}\nSQL:\n{sql}")).n);
+    }
+    out
+}
+
+/// The first `n` fingerprints that select the shard at `index`.
+async fn fingerprints_on(client: &ChClient, index: u64, n: usize) -> Vec<u128> {
+    let found = nums(
+        client,
+        &format!(
+            "SELECT toUInt64(number) AS n FROM numbers(1000) \
+             WHERE cityHash64(toUInt128(number)) % 2 = {index} ORDER BY n LIMIT {n}"
+        ),
+    )
+    .await;
+    assert_eq!(found.len(), n, "{n} fingerprints on shard index {index}");
+    found.into_iter().map(u128::from).collect()
+}
+
+/// One push of the case: its name, and its two series, the first on shard
+/// 1 and the second on shard 2, each one float sample at the case's stamp.
+struct CasePush {
+    name: &'static str,
+    series: [(u128, f64); 2],
+}
+
+impl CasePush {
+    fn parsed(&self, ms: i64) -> ParsedMetrics {
+        metric_push_of(self.name, &self.series, ms)
+    }
+}
+
+/// A `MetricWriter` over `server` alone, with a 1 s batch window, the
+/// suppression index on and no resends: the case's writers A and B.
+async fn batched_metric_writer(server: &Server, db: &str, root: &Path) -> MetricWriter {
+    let mut runtime = runtime(root, 0);
+    runtime.landing_batch = Duration::from_millis(1_000);
+    runtime.ingest_dedup = true;
+    MetricWriter::with_landing_inserter_and_runtime(
+        Arc::new(ChBlockInserter::new(Arc::new(
+            client(&[(server, None)], db).await,
+        ))),
+        runtime,
+        ACTIVITY_BUCKET_MS,
+        MetricWriterTables::landing_for(Some(SUFFIX)),
+    )
+}
+
+/// Admits every push to `writer` before awaiting any answer, so they are
+/// queued before a worker takes the first.
+async fn admit_together(
+    writer: &MetricWriter,
+    tenant: &pulsus_model::Tenant,
+    pushes: &[&CasePush],
+    ms: i64,
+) -> Vec<Result<(), String>> {
+    let waits: Vec<_> = pushes
+        .iter()
+        .map(|p| {
+            writer
+                .admit_flush(tenant, p.parsed(ms), PushHeaders::default())
+                .expect("the queue has room")
+        })
+        .collect();
+    let mut out = Vec::new();
+    for wait in waits {
+        out.push(
+            tokio::time::timeout(Duration::from_secs(60), wait)
+                .await
+                .expect("the push is answered")
+                .map_err(|e| e.to_string()),
+        );
+    }
+    out
+}
+
+/// For each push's two samples, as (copies on shard 1, copies on shard 2)
+/// of the exact (fingerprint, timestamp, value bits).
+async fn sample_copies(nodes: &Nodes, db: &str, push: &CasePush, ms: i64) -> [(u64, u64); 2] {
+    sync_everywhere(nodes, db).await;
+    let mut out = [(0, 0); 2];
+    for (slot, (fingerprint, value)) in push.series.iter().enumerate() {
+        let sql = format!(
+            "SELECT toUInt64(count()) AS n FROM {db}.metric_samples \
+             WHERE fingerprint = toUInt128('{fingerprint}') AND unix_milli = {ms} \
+             AND reinterpretAsUInt64(value) = {}",
+            value.to_bits()
+        );
+        out[slot] = (num(&nodes.s1a, &sql).await, num(&nodes.s2, &sql).await);
+    }
+    out
+}
+
+/// Asserts a push's copies: `on_own` of each sample on the shard its
+/// fingerprint selects, and none on the other.
+async fn assert_copies(
+    nodes: &Nodes,
+    db: &str,
+    what: &str,
+    push: &CasePush,
+    ms: i64,
+    on_own: (u64, u64),
+) {
+    let copies = sample_copies(nodes, db, push, ms).await;
+    assert_eq!(
+        copies,
+        [(on_own.0, 0), (0, on_own.1)],
+        "{what}: {}'s copies, as (shard 1, shard 2) for its shard-1 sample, then its shard-2 sample",
+        push.name
+    );
+}
+
+/// Each `metric_samples` part on `client`, as its fingerprints, sorted as
+/// numbers and joined with commas; the parts sorted as text.
+async fn part_fingerprints(client: &ChClient, db: &str) -> Vec<String> {
+    let mut parts = texts(
+        client,
+        &format!(
+            "SELECT arrayStringConcat(arrayMap(f -> toString(f), arraySort(groupArray(fingerprint))), ',') \
+                    AS s \
+             FROM {db}.metric_samples GROUP BY _part"
+        ),
+    )
+    .await;
+    parts.sort();
+    parts
+}
+
+/// Every sample `metric_samples` on `client` holds, as
+/// `org_id|fingerprint|unix_milli|value bits`, sorted, each copy its own
+/// entry.
+async fn sample_tuples(client: &ChClient, db: &str) -> Vec<String> {
+    texts(
+        client,
+        &format!(
+            "SELECT concat(org_id, '|', toString(fingerprint), '|', toString(unix_milli), '|', \
+                    toString(reinterpretAsUInt64(value))) AS s \
+             FROM {db}.metric_samples ORDER BY s"
+        ),
+    )
+    .await
+}
+
+/// The initial `metric_landing_dist` inserts `client` started since
+/// `since_us`, each settled: their distinct `query_id`s, and how many ended
+/// in `ExceptionWhileProcessing`.
+async fn initial_landing_inserts(client: &ChClient, db: &str, since_us: u64) -> (u64, u64) {
+    let filter = format!(
+        "is_initial_query AND current_database = '{db}' \
+         AND startsWith(query, 'INSERT INTO `metric_landing{SUFFIX}`') \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Micro(toInt64({since_us}))"
+    );
+    settle_query_log(client, &filter, 1).await;
+    let started = num(
+        client,
+        &format!(
+            "SELECT toUInt64(uniqExact(query_id)) AS n FROM system.query_log \
+             WHERE {filter} AND type = 'QueryStart'"
+        ),
+    )
+    .await;
+    let failed = num(
+        client,
+        &format!(
+            "SELECT toUInt64(uniqExact(query_id)) AS n FROM system.query_log \
+             WHERE {filter} AND type = 'ExceptionWhileProcessing'"
+        ),
+    )
+    .await;
+    (started, failed)
+}
+
+/// A metrics reader over the cluster's wrappers, through shard 1.
+async fn cluster_reader(db: &str) -> (Arc<pulsus_read::LabelCache>, pulsus_read::MetricsEngine) {
+    let cache = Arc::new(pulsus_read::LabelCache::new(
+        client(&[(&shard1(), None)], db).await,
+        pulsus_read::LabelCacheConfig {
+            landing_table: format!("metric_landing{SUFFIX}"),
+            feed_overlap_ms: 300_000,
+            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+            db: db.to_string(),
+            series_table: format!("metric_series{SUFFIX}"),
+            labels_table: format!("metric_labels{SUFFIX}"),
+            window_ms: 24 * 3_600_000,
+            cache_max_series: 50_000,
+            ttl: Duration::from_secs(60),
+            staleness_multiplier: 3,
+        },
+    ));
+    let engine = pulsus_read::MetricsEngine::new(
+        client(&[(&shard1(), None)], db).await,
+        Arc::clone(&cache),
+        pulsus_read::MetricsConfig {
+            max_replica_delay_secs: 5,
+            skip_unavailable_shards: false,
+            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+            db: db.to_string(),
+            samples_table: format!("metric_samples{SUFFIX}"),
+            hist_samples_table: format!("metric_hist_samples{SUFFIX}"),
+            series_table: format!("metric_series{SUFFIX}"),
+            labels_table: format!("metric_labels{SUFFIX}"),
+            label_index_table: format!("metric_label_index{SUFFIX}"),
+            label_values_table: "metric_label_values".to_string(),
+            exemplars_table: format!("metric_exemplars{SUFFIX}"),
+            metadata_table: "metric_metadata".to_string(),
+            experimental_functions: false,
+            max_metric_fanout: 1_000,
+            max_cache_scan: 200_000,
+            cache_max_series: 50_000,
+            max_info_series: 100_000,
+            max_samples: 50_000_000,
+            distributed: true,
+            grouped_push: true,
+        },
+    );
+    (cache, engine)
+}
+
+/// Asserts `count_over_time` and `sum_over_time` over 5 m of each of the
+/// push's series, read at `ms + 1 s`, are their one-copy values: one sample,
+/// and its value.
+async fn assert_one_copy_answers(
+    reader: &(Arc<pulsus_read::LabelCache>, pulsus_read::MetricsEngine),
+    tenant: &pulsus_model::Tenant,
+    push: &CasePush,
+    ms: i64,
+) {
+    let (cache, engine) = reader;
+    cache
+        .refresh_tenant(tenant)
+        .await
+        .expect("the label cache refreshes");
+    let params = pulsus_read::MetricQueryParams {
+        start_ms: ms + 1_000,
+        end_ms: ms + 1_000,
+        step_ms: 0,
+    };
+    for (i, (_, value)) in push.series.iter().enumerate() {
+        let name = if i == 0 {
+            push.name.to_string()
+        } else {
+            format!("{}_{i}", push.name)
+        };
+        for (function, want) in [("count_over_time", 1.0), ("sum_over_time", *value)] {
+            let query = format!("{function}({name}[5m])");
+            let expr = pulsus_promql::parser::parse(&query).expect("parse");
+            let (result, _) = engine
+                .query(tenant, &expr, &params)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e}"));
+            let got: Vec<f64> = match result {
+                pulsus_read::QueryResult::Vector(v) => v.iter().map(|s| s.value).collect(),
+                other => panic!("{query}: expected a vector, got {other:?}"),
+            };
+            assert_eq!(got, vec![want], "{query}: its one-copy value");
+        }
+    }
+}
+
+/// A push sent through the writer's remote-write handler: a [`CasePush`]
+/// whose two series carry the `job` labels that place them, the first on
+/// shard 1 and the second on shard 2.
+struct HttpPush {
+    push: CasePush,
+    jobs: [String; 2],
+}
+
+impl HttpPush {
+    /// The push `name` of value `value`: for each of its two series, the
+    /// first `job` label whose fingerprint selects that series' shard, as
+    /// `client` computes it.
+    async fn on_both_shards(client: &ChClient, name: &'static str, value: f64) -> Self {
+        let mut series = [(0u128, value); 2];
+        let mut jobs = [String::new(), String::new()];
+        for (slot, metric) in [name.to_string(), format!("{name}_1")].iter().enumerate() {
+            for i in 0.. {
+                let job = format!("j{i}");
+                let fingerprint = pulsus_model::series_fingerprint(
+                    metric,
+                    &LabelSet::from_verbatim([("job".to_string(), job.clone())]),
+                );
+                let shard = num(
+                    client,
+                    &format!(
+                        "SELECT toUInt64(cityHash64({}) % 2) AS n",
+                        fingerprint.sql_literal()
+                    ),
+                )
+                .await;
+                // The value itself: `Fingerprint` serialises as its decimal.
+                let fingerprint: u128 = serde_json::to_string(&fingerprint)
+                    .expect("serialise")
+                    .parse()
+                    .expect("a decimal");
+                if shard == slot as u64 {
+                    series[slot] = (fingerprint, value + slot as f64 / 4.0);
+                    jobs[slot] = job;
+                    break;
+                }
+            }
+        }
+        HttpPush {
+            push: CasePush { name, series },
+            jobs,
+        }
+    }
+
+    /// The remote-write body: each series one sample at `ms`.
+    fn body(&self, ms: i64) -> Vec<u8> {
+        use prost::Message;
+        use pulsus_write::protocols::remote_write::{Label, Sample, TimeSeries, WriteRequest};
+        let label = |name: &str, value: &str| Label {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let timeseries = self
+            .push
+            .series
+            .iter()
+            .zip(&self.jobs)
+            .enumerate()
+            .map(|(slot, ((_, value), job))| {
+                let metric = if slot == 0 {
+                    self.push.name.to_string()
+                } else {
+                    format!("{}_{slot}", self.push.name)
+                };
+                TimeSeries {
+                    labels: vec![label("__name__", &metric), label("job", job)],
+                    samples: vec![Sample {
+                        value: *value,
+                        timestamp: ms,
+                    }],
+                    histograms: vec![],
+                    exemplars: vec![],
+                }
+            })
+            .collect();
+        let req = WriteRequest {
+            timeseries,
+            metadata: vec![],
+        };
+        snap::raw::Encoder::new()
+            .compress_vec(&req.encode_to_vec())
+            .expect("snappy")
+    }
+}
+
+/// Sends every push to `writer`'s remote-write handler at once, under
+/// tenant `org`, so all are queued before a worker takes the first, and
+/// returns their HTTP statuses.
+async fn post_together(
+    writer: &MetricWriter,
+    org: &str,
+    pushes: &[&HttpPush],
+    ms: i64,
+) -> Vec<u16> {
+    let posts = pushes.iter().map(|p| {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("Content-Encoding", "snappy".parse().expect("a header"));
+        headers.insert(
+            "Content-Type",
+            "application/x-protobuf".parse().expect("a header"),
+        );
+        headers.insert("X-Scope-OrgID", org.parse().expect("a header"));
+        let body = axum::body::Body::from(p.body(ms));
+        async move {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                pulsus_write::ingest_remote_write(writer, headers, body),
+            )
+            .await
+            .expect("the push is answered")
+            .status()
+            .as_u16()
+        }
+    });
+    futures::future::join_all(posts).await
+}
+
+/// **3a-L2.** On two shards, with writers A (over shard 1's server) and B
+/// (over shard 2's), a 1 s window, the suppression index on and no resends:
+/// (a) with merges stopped, four pushes admitted together are two initial
+/// inserts and two `metric_samples` parts on each shard, each part holding
+/// exactly P1 and P2 or P3 and P4, and every sample once on the shard its
+/// fingerprint selects; (b) a push alone at A and again alone at B is stored
+/// once; (c) alone at A then sharing a batch at B, twice, and sharing at A
+/// instead, once, the suppression index answering it; (d) sharing at A then
+/// alone at B, twice; (e) no read answer changes; (f) through A's
+/// remote-write handler, a batch that one shard stores and the other
+/// refuses is answered `500` and, sent again to A, `204`: stored twice on
+/// the shard that kept it, once on the other, and no read answer changes.
+#[tokio::test]
+async fn a_metrics_batch_is_one_block_per_shard_and_a_lone_push_keeps_its_guard() {
+    skip_unless_live!();
+    let _serial = SERIAL.lock().await;
+    let db = DB_METRICS_BATCH.name();
+    build_schema(db);
+    let nodes = Nodes::of(db).await;
+    require_two_shards(&nodes).await;
+    let s1 = fingerprints_on(&nodes.s1a, 0, 13).await;
+    let s2 = fingerprints_on(&nodes.s1a, 1, 13).await;
+    let push = |name: &'static str, i: usize| CasePush {
+        name,
+        series: [(s1[i], 10.0 + i as f64), (s2[i], 100.0 + i as f64)],
+    };
+    let ms = now_ms() - 60_000;
+    let root_a = spool_root("metrics-batch-a");
+    let root_b = spool_root("metrics-batch-b");
+    let a = batched_metric_writer(&shard1(), db, &root_a).await;
+    let b = batched_metric_writer(&shard2(), db, &root_b).await;
+    let none = no_tenant();
+
+    // (a)
+    for (_, server) in nodes.all() {
+        exec(server, &format!("SYSTEM STOP MERGES {db}.metric_samples")).await;
+    }
+    let p_a = [
+        push("l2a_0", 0),
+        push("l2a_1", 1),
+        push("l2a_2", 2),
+        push("l2a_3", 3),
+    ];
+    let since = server_now_us(&nodes.s1a).await;
+    let answers = admit_together(&a, &none, &p_a.iter().collect::<Vec<_>>(), ms).await;
+    assert!(
+        answers.iter().all(Result::is_ok),
+        "(a) answered: {answers:?}"
+    );
+    assert_eq!(
+        initial_landing_inserts(&nodes.s1a, db, since).await,
+        (2, 0),
+        "(a) four pushes admitted together are two initial inserts"
+    );
+    sync_everywhere(&nodes, db).await;
+    for (slot, shard, server) in [(0, "shard 1", &nodes.s1a), (1, "shard 2", &nodes.s2)] {
+        let pair = |i: usize, j: usize| {
+            let mut fps = [p_a[i].series[slot].0, p_a[j].series[slot].0];
+            fps.sort_unstable();
+            format!("{},{}", fps[0], fps[1])
+        };
+        let mut want = vec![pair(0, 1), pair(2, 3)];
+        want.sort();
+        assert_eq!(
+            part_fingerprints(server, db).await,
+            want,
+            "(a) {shard}: two parts, each exactly P1 and P2 or P3 and P4"
+        );
+        let mut want: Vec<String> = p_a
+            .iter()
+            .map(|p| {
+                let (fingerprint, value) = p.series[slot];
+                format!("|{fingerprint}|{ms}|{}", value.to_bits())
+            })
+            .collect();
+        want.sort();
+        assert_eq!(
+            sample_tuples(server, db).await,
+            want,
+            "(a) {shard}: each of its samples once, under the suite's tenant, and no other"
+        );
+    }
+    // A merge the servers queued while stopped would hold every later
+    // `SYSTEM SYNC REPLICA` until it ran.
+    for (_, server) in nodes.all() {
+        exec(server, &format!("SYSTEM START MERGES {db}.metric_samples")).await;
+    }
+
+    // (b)
+    let x_b = push("l2b", 4);
+    assert!(admit_together(&a, &none, &[&x_b], ms).await[0].is_ok());
+    assert!(admit_together(&b, &none, &[&x_b], ms).await[0].is_ok());
+    assert_copies(&nodes, db, "(b) alone at A, alone at B", &x_b, ms, (1, 1)).await;
+
+    // (c)
+    let (x_c, y_c) = (push("l2c", 5), push("l2c_y", 6));
+    assert!(admit_together(&a, &none, &[&x_c], ms).await[0].is_ok());
+    let answers = admit_together(&b, &none, &[&x_c, &y_c], ms).await;
+    assert!(
+        answers.iter().all(Result::is_ok),
+        "(c) answered: {answers:?}"
+    );
+    assert_copies(&nodes, db, "(c) alone at A, shared at B", &x_c, ms, (2, 2)).await;
+    let (x_c2, y_c2) = (push("l2c2", 7), push("l2c2_y", 8));
+    assert!(admit_together(&a, &none, &[&x_c2], ms).await[0].is_ok());
+    let answers = admit_together(&a, &none, &[&x_c2, &y_c2], ms).await;
+    assert!(
+        answers.iter().all(Result::is_ok),
+        "(c) answered: {answers:?}"
+    );
+    assert_copies(&nodes, db, "(c) alone at A, shared at A", &x_c2, ms, (1, 1)).await;
+
+    // (d)
+    let (x_d, y_d) = (push("l2d", 9), push("l2d_y", 10));
+    let answers = admit_together(&a, &none, &[&x_d, &y_d], ms).await;
+    assert!(
+        answers.iter().all(Result::is_ok),
+        "(d) answered: {answers:?}"
+    );
+    assert!(admit_together(&b, &none, &[&x_d], ms).await[0].is_ok());
+    assert_copies(&nodes, db, "(d) shared at A, alone at B", &x_d, ms, (2, 2)).await;
+
+    // (e)
+    let reader = cluster_reader(db).await;
+    assert_one_copy_answers(&reader, &none, &x_c, ms).await;
+    assert_one_copy_answers(&reader, &none, &x_d, ms).await;
+
+    // (f)
+    let tenant = pulsus_model::Tenant::from_header(
+        Some(&axum::http::HeaderValue::from_static("l2f")),
+        false,
+    )
+    .expect("tenant l2f");
+    exec(
+        &nodes.s2,
+        &format!("CREATE TABLE {db}.l2f_seen (org_id String) ENGINE = MergeTree ORDER BY tuple()"),
+    )
+    .await;
+    exec(
+        &nodes.s2,
+        &format!(
+            "CREATE MATERIALIZED VIEW {db}.l2f_mv TO {db}.l2f_seen \
+             AS SELECT org_id FROM {db}.metric_landing \
+             WHERE throwIf(org_id = 'l2f', 'a refused tenant') = 0"
+        ),
+    )
+    .await;
+    let x_f = HttpPush::on_both_shards(&nodes.s1a, "l2f", 11.0).await;
+    let y_f = HttpPush::on_both_shards(&nodes.s1a, "l2f_y", 12.0).await;
+    let since = server_now_us(&nodes.s1a).await;
+    assert_eq!(
+        post_together(&a, "l2f", &[&x_f, &y_f], ms).await,
+        vec![500, 500],
+        "(f) both answered a failure"
+    );
+    assert_eq!(
+        initial_landing_inserts(&nodes.s1a, db, since).await,
+        (1, 1),
+        "(f) X and Y travel in one initial insert, which shard 2 refuses"
+    );
+    assert_copies(&nodes, db, "(f) after the failure", &x_f.push, ms, (1, 0)).await;
+    assert_copies(&nodes, db, "(f) after the failure", &y_f.push, ms, (1, 0)).await;
+    exec(&nodes.s2, &format!("DROP TABLE {db}.l2f_mv SYNC")).await;
+    assert_eq!(
+        post_together(&a, "l2f", &[&x_f, &y_f], ms).await,
+        vec![204, 204],
+        "(f) the retry is answered"
+    );
+    assert_copies(&nodes, db, "(f) after the retry", &x_f.push, ms, (2, 1)).await;
+    assert_copies(&nodes, db, "(f) after the retry", &y_f.push, ms, (2, 1)).await;
+    assert_one_copy_answers(&reader, &tenant, &x_f.push, ms).await;
+    assert_one_copy_answers(&reader, &tenant, &y_f.push, ms).await;
+
+    a.shutdown(Duration::from_secs(10)).await;
+    b.shutdown(Duration::from_secs(10)).await;
+    drop_db(&nodes, db).await;
+    std::fs::remove_dir_all(&root_a).ok();
+    std::fs::remove_dir_all(&root_b).ok();
 }
 
 // -- 1-L4 to 1-L6: where the block goes ---------------------------------

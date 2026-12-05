@@ -36,6 +36,11 @@ zstd.workspace = true
 
 [dev-dependencies]
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
+# Issue #913 part 3a: `live_cluster_landing.rs` reads what a batched push
+# stored through the metrics reader. Dev-only: pulsus-read's normal
+# dependencies contain no pulsus-write, so the graph stays acyclic.
+pulsus-promql = { path = "../pulsus-promql" }
+pulsus-read = { path = "../pulsus-read" }
 # Issue #320: the shared live-gate guard for the environment-gated
 # suites in this crate — with `PULSUS_TEST_CLICKHOUSE` absent they used to
 # exit 0, so a CI wiring regression was silent.

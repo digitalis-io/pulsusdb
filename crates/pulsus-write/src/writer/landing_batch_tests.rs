@@ -88,6 +88,8 @@ impl TestRow for TraceLandingRow {
 impl TestRow for MetricLandingRow {
     const TABLE: &'static str = "metric_landing";
     const REPLAY_SAFE: bool = true;
+    /// Unused: a metrics rig runs the context `MetricWriter` builds
+    /// ([`Rig::metrics`]).
     fn batch_settings() -> Option<fn(&str, u64) -> QuerySettings> {
         None
     }
@@ -245,8 +247,6 @@ struct Opts {
     lapse: Duration,
     backoff: Duration,
     script: Vec<(Outcome, Duration)>,
-    /// A metrics context: no batch settings.
-    metrics: bool,
     park_spool: bool,
     hold_first: bool,
     /// The context's failure hook reports each call on an `entered`
@@ -265,7 +265,6 @@ impl Default for Opts {
             lapse: Duration::ZERO,
             backoff: Duration::ZERO,
             script: Vec::new(),
-            metrics: false,
             park_spool: false,
             hold_first: false,
             failure_gate: false,
@@ -289,6 +288,9 @@ struct Rig<R> {
     /// With [`Opts::failure_gate`]: the failure hook's `entered` receiver and
     /// `release` sender.
     failure_gate: Option<(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>)>,
+    /// A metrics rig's writer, whose own workers and context run the case
+    /// ([`Rig::metrics`]).
+    writer: Option<crate::writer::metric::MetricWriter>,
 }
 
 impl<R: TestRow> Rig<R> {
@@ -349,11 +351,7 @@ impl<R: TestRow> Rig<R> {
             on_failure,
             retries: opts.retries,
             max_rows: opts.max_rows,
-            batch_settings: if opts.metrics {
-                None
-            } else {
-                R::batch_settings()
-            },
+            batch_settings: R::batch_settings(),
             token_rng: std::sync::Mutex::new(XorShift64::from_seed(17)),
         });
         let (tx, rx) = mpsc::unbounded_channel();
@@ -375,6 +373,7 @@ impl<R: TestRow> Rig<R> {
             observers: Vec::new(),
             t0: Instant::now(),
             failure_gate,
+            writer: None,
         }
     }
 
@@ -443,6 +442,7 @@ impl<R: TestRow> Rig<R> {
             Some(wtx),
             self.at(admitted_ms),
             None,
+            false,
         );
         self.tx
             .as_ref()
@@ -461,16 +461,51 @@ impl<R: TestRow> Rig<R> {
         span: Option<(i64, i64)>,
         claim: ClaimTicket,
     ) {
+        self.push_sealed(
+            member,
+            rows,
+            bytes,
+            admitted_ms,
+            span,
+            claim,
+            QuerySettings::new(),
+        );
+    }
+
+    /// [`Self::push`] of a block sealed with `settings`, as a metrics
+    /// samples block is sealed with its content token.
+    fn push_with_settings(&mut self, member: u32, admitted_ms: i64, settings: QuerySettings) {
+        let claim = ClaimTicket::inert().recorded(u64::from(member), self.claims.clone());
+        let claim = if R::REPLAY_SAFE {
+            claim.replay_safe()
+        } else {
+            claim
+        };
+        self.push_sealed(member, 1, 10, admitted_ms, None, claim, settings);
+    }
+
+    #[allow(clippy::too_many_arguments)] // one block's rows, charge, claim and settings
+    fn push_sealed(
+        &mut self,
+        member: u32,
+        rows: u32,
+        bytes: u64,
+        admitted_ms: i64,
+        span: Option<(i64, i64)>,
+        claim: ClaimTicket,
+        settings: QuerySettings,
+    ) {
         let (wtx, wrx) = oneshot::channel();
         self.ctx.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
         let block = LandingBlock::seal(
             (0..rows).map(|i| R::tagged(member, i)).collect(),
             bytes,
-            QuerySettings::new(),
+            settings,
             claim,
             Some(wtx),
             self.at(admitted_ms),
             span,
+            false,
         );
         self.tx
             .as_ref()
@@ -501,6 +536,9 @@ impl<R: TestRow> Rig<R> {
             w.await.expect("a worker");
         }
         drop(self.boundary.take());
+        if let Some(writer) = self.writer.take() {
+            writer.shutdown(Duration::from_secs(5)).await;
+        }
     }
 
     /// Each call as (issued ms, token, members in row order, with one entry
@@ -543,6 +581,82 @@ impl<R: TestRow> Rig<R> {
             .collect();
         out.sort_by_key(|(m, _, _)| *m);
         out
+    }
+}
+
+impl Rig<MetricLandingRow> {
+    /// A rig over the context `MetricWriter` builds, run by the writer's own
+    /// `opts.workers` workers (issue #913 part 3a). The context's spool is
+    /// the writer's, and its commit hook is the writer's, so `hooks` stays
+    /// empty.
+    fn metrics(opts: &Opts) -> Self {
+        let mut runtime = WriterRuntime::from_config(&pulsus_config::WriterConfig {
+            landing_batch_ms: opts.window_ms,
+            ..pulsus_config::WriterConfig::default()
+        });
+        runtime.landing_batch = Duration::from_millis(opts.window_ms);
+        runtime.batch_bytes = opts.batch_bytes;
+        runtime.test_lapse = opts.lapse;
+        runtime.test_backoff = Some(opts.backoff);
+        runtime.spool_dir = std::env::temp_dir().join("pulsus-landing-batch-unused");
+        runtime.metrics_landing_retries = opts.retries;
+        runtime.metrics_landing_max_rows = opts.max_rows;
+        let inserter = Arc::new(ScriptedInserter::new(opts.script.clone()));
+        let (writer, ctx, tx) = crate::writer::metric::MetricWriter::landing_for_test(
+            inserter.clone(),
+            runtime,
+            opts.workers as u32,
+        );
+        Rig {
+            ctx,
+            inserter,
+            gate: Arc::new(SpoolGate::default()),
+            claims: Arc::new(Mutex::new(Vec::new())),
+            answers: Arc::new(Mutex::new(Vec::new())),
+            hooks: Arc::new(Mutex::new(Vec::new())),
+            tx: Some(tx),
+            boundary: None,
+            workers: Vec::new(),
+            observers: Vec::new(),
+            t0: Instant::now(),
+            failure_gate: None,
+            writer: Some(writer),
+        }
+    }
+
+    /// Queues member `member` as a descriptors block: `rows` rows, admitted
+    /// at `admitted_ms`, inserted alone.
+    fn push_alone(&mut self, member: u32, rows: u32, admitted_ms: i64) {
+        let (wtx, wrx) = oneshot::channel();
+        self.ctx.queued_bytes.fetch_add(10, Ordering::AcqRel);
+        let block = LandingBlock::seal(
+            (0..rows)
+                .map(|i| MetricLandingRow::tagged(member, i))
+                .collect(),
+            10,
+            QuerySettings::new(),
+            ClaimTicket::inert(),
+            Some(wtx),
+            self.at(admitted_ms),
+            None,
+            true,
+        );
+        self.tx
+            .as_ref()
+            .expect("the queue is open")
+            .send(block)
+            .unwrap_or_else(|_| panic!("the queue is open"));
+        let answers = self.answers.clone();
+        self.observers.push(tokio::spawn(async move {
+            let answer = match wrx.await {
+                Ok(r) => answer_of(r),
+                Err(_) => panic!("member {member}'s waiter was dropped"),
+            };
+            answers
+                .lock()
+                .expect("answers")
+                .push((member, Instant::now(), answer));
+        }));
     }
 }
 
@@ -605,7 +719,7 @@ async fn window_case(window_ms: u64) -> (i64, Vec<(i64, String, Vec<u32>)>) {
 
 /// **2-U1.** The window runs from the worker's first take, not from the
 /// admission; with window 0 every block is its own insert; and a metrics
-/// context sends every block at once whatever the window.
+/// context batches as a log context does (issue #913 part 3a).
 #[tokio::test(start_paused = true)]
 async fn u1_the_window_runs_from_the_first_take() {
     let (o, inserts) = window_case(1_000).await;
@@ -629,24 +743,214 @@ async fn u1_the_window_runs_from_the_first_take() {
         "window 0: one insert per block: {inserts:?}"
     );
 
+    for (window_ms, want) in [
+        (1_000, vec![(5, vec![1, 2])]),
+        (0, vec![(0, vec![1]), (5, vec![2])]),
+    ] {
+        let opts = Opts {
+            window_ms,
+            ..Opts::default()
+        };
+        let mut rig = Rig::metrics(&opts);
+        rig.push(1, 100, 10, 0, None);
+        rig.until(5).await;
+        rig.push(2, 100, 10, 5, None);
+        rig.finish().await;
+        let inserts = rig.inserts();
+        assert_eq!(
+            inserts
+                .iter()
+                .map(|(at, _, m)| (*at, m.clone()))
+                .collect::<Vec<_>>(),
+            want,
+            "metrics at window {window_ms} ms"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #913 part 3a: metrics batches.
+// ---------------------------------------------------------------------------
+
+/// **3a-U2.** A metrics batch of one block keeps that block's own token; a
+/// batch of two takes a token minted for it, the same on its resend and
+/// another for the next batch. A log batch of one, whose block carries no
+/// settings, takes a minted token.
+#[tokio::test(start_paused = true)]
+async fn a_lone_metrics_block_keeps_its_own_token() {
+    let content = |n: u32| QuerySettings::landing_insert(&format!("content-{n}"), 1_000_000);
     let opts = Opts {
-        window_ms: 1_000,
-        metrics: true,
+        retries: 1,
+        script: vec![
+            (Outcome::Uncertain, Duration::ZERO),
+            (Outcome::Ok, Duration::ZERO),
+        ],
         ..Opts::default()
     };
-    let mut rig = Rig::<MetricLandingRow>::new(&opts);
-    rig.push(1, 1, 10, 0, None);
-    rig.until(5).await;
-    rig.push(2, 1, 10, 5, None);
+    let mut rig = Rig::metrics(&opts);
+    rig.push_with_settings(1, 0, content(1));
+    rig.until(1_000).await;
+    rig.push_with_settings(2, 1_000, content(2));
+    rig.push_with_settings(3, 1_000, content(3));
+    rig.until(2_000).await;
+    rig.push_with_settings(4, 2_000, content(4));
+    rig.push_with_settings(5, 2_000, content(5));
     rig.finish().await;
     let inserts = rig.inserts();
+    let tokens: Vec<&str> = inserts.iter().map(|(_, t, _)| t.as_str()).collect();
     assert_eq!(
-        inserts
-            .iter()
-            .map(|(at, _, m)| (*at, m.clone()))
-            .collect::<Vec<_>>(),
-        vec![(0, vec![1]), (5, vec![2])],
-        "metrics are never batched"
+        tokens.first().copied(),
+        Some("content-1"),
+        "a lone samples block keeps its content token: {inserts:?}"
+    );
+    assert_eq!(
+        memberships(&inserts),
+        vec![
+            vec![1],
+            vec![1],
+            vec![2, 3],
+            vec![2, 3],
+            vec![4, 5],
+            vec![4, 5]
+        ],
+        "each insert and its resend: {inserts:?}"
+    );
+    assert_eq!(tokens[1], "content-1", "its resend carries it too");
+    assert!(
+        !tokens[2].is_empty() && tokens[2] != "content-2" && tokens[2] != "content-3",
+        "a batch of two takes a minted token: {inserts:?}"
+    );
+    assert_eq!(tokens[3], tokens[2], "the batch's resend carries its token");
+    assert_ne!(tokens[4], tokens[2], "the next batch, another token");
+    assert_eq!(tokens[5], tokens[4]);
+
+    let mut rig = Rig::<LogLandingRow>::new(&Opts::default());
+    rig.push(1, 1, 10, 0, None);
+    rig.finish().await;
+    let inserts = rig.inserts();
+    assert_eq!(memberships(&inserts), vec![vec![1]]);
+    assert!(
+        !inserts[0].1.is_empty(),
+        "a lone log block takes a minted token: {inserts:?}"
+    );
+}
+
+/// One 3a-U8 case on a fresh metrics rig: two workers, window `window_ms`,
+/// an insert that completes 10 ms after it is called. Each block is
+/// (admitted ms, rows, inserted alone) and is tagged with its admission ms.
+/// Returns each insert as (called ms, members), having checked that every
+/// waiter is answered exactly 10 ms after its insert is called.
+async fn u8_case(window_ms: u64, blocks: &[(i64, u32, bool)]) -> Vec<(i64, Vec<u32>)> {
+    let opts = Opts {
+        window_ms,
+        workers: 2,
+        script: vec![(Outcome::Ok, Duration::from_millis(10))],
+        ..Opts::default()
+    };
+    let mut rig = Rig::metrics(&opts);
+    for &(at, rows, alone) in blocks {
+        rig.until(at).await;
+        if alone {
+            rig.push_alone(at as u32, rows, at);
+        } else {
+            rig.push(at as u32, rows, 10, at, None);
+        }
+    }
+    rig.finish().await;
+    let inserts: Vec<(i64, Vec<u32>)> = rig
+        .inserts()
+        .into_iter()
+        .map(|(at, _, members)| (at, members))
+        .collect();
+    let mut want: Vec<(u32, i64, Answer)> = inserts
+        .iter()
+        .flat_map(|(at, members)| members.iter().map(move |m| (*m, at + 10, Answer::Ok)))
+        .collect();
+    want.sort_by_key(|(m, _, _)| *m);
+    assert_eq!(
+        rig.answers(),
+        want,
+        "every waiter is answered 10 ms after its insert is called: {inserts:?}"
+    );
+    inserts
+}
+
+/// **3a-U8.** A metrics batch closes at two members, at once when its first
+/// block has 8,000 rows or more, and otherwise at `min(window, 300 ms)`
+/// after its first take; it waits for a partner only while the mean gap
+/// between samples blocks' admissions is unset or at least 100 ms, each gap
+/// moving the mean an eighth of the way. Blocks of 100 rows unless stated,
+/// each tagged with its admission ms.
+#[tokio::test(start_paused = true)]
+async fn a_metrics_batch_closes_at_two_members_a_large_push_or_its_wait() {
+    let samples = |ats: &[i64]| ats.iter().map(|&at| (at, 100, false)).collect::<Vec<_>>();
+    // (a) sparse: a pair at its second take; the next waits its 300 ms.
+    assert_eq!(
+        u8_case(1_000, &samples(&[0, 200, 400])).await,
+        vec![(200, vec![0, 200]), (700, vec![400])],
+        "(a) sparse"
+    );
+    // (b) a first block of 8,000 rows closes at once.
+    assert_eq!(
+        u8_case(1_000, &[(0, 8_000, false)]).await,
+        vec![(0, vec![0])],
+        "(b) large"
+    );
+    // (c) one row fewer waits.
+    assert_eq!(
+        u8_case(1_000, &[(0, 7_999, false)]).await,
+        vec![(300, vec![0])],
+        "(c) just under"
+    );
+    // (d) a shorter window is the wait; window 0 sends at once.
+    assert_eq!(
+        u8_case(200, &samples(&[0])).await,
+        vec![(200, vec![0])],
+        "(d) window 200"
+    );
+    assert_eq!(
+        u8_case(0, &samples(&[0])).await,
+        vec![(0, vec![0])],
+        "(d) window 0"
+    );
+    // (e) a descriptors block taken while the batch waits goes after it,
+    // and does not extend the wait.
+    assert_eq!(
+        u8_case(1_000, &[(0, 100, false), (175, 1, true)]).await,
+        vec![(300, vec![0]), (310, vec![175])],
+        "(e) descriptor"
+    );
+    // (f) dense: at a mean gap of 10 ms nothing waits; one 910 ms gap
+    // lifts the mean to 122.5 ms, and the next block waits.
+    let mut dense: Vec<i64> = (0..10).map(|k| 10 * k).collect();
+    dense.push(1_000);
+    let mut want = vec![(10, vec![0, 10])];
+    want.extend((2..10).map(|k| (10 * k, vec![10 * k as u32])));
+    want.push((1_300, vec![1_000]));
+    assert_eq!(u8_case(1_000, &samples(&dense)).await, want, "(f) dense");
+    // (g) a rising mean just under 100 ms: 20 + 639/8 = 99.875.
+    assert_eq!(
+        u8_case(1_000, &samples(&[0, 20, 679])).await,
+        vec![(20, vec![0, 20]), (679, vec![679])],
+        "(g) rising mean, under"
+    );
+    // (h) a rising mean of exactly 100 ms waits.
+    assert_eq!(
+        u8_case(1_000, &samples(&[0, 20, 680])).await,
+        vec![(20, vec![0, 20]), (980, vec![680])],
+        "(h) rising mean, at"
+    );
+    // (i) a falling mean just under 100 ms: 112 - 97/8 = 99.875.
+    assert_eq!(
+        u8_case(1_000, &samples(&[0, 112, 127])).await,
+        vec![(112, vec![0, 112]), (127, vec![127])],
+        "(i) falling mean, under"
+    );
+    // (j) a falling mean of exactly 100 ms waits.
+    assert_eq!(
+        u8_case(1_000, &samples(&[0, 112, 128])).await,
+        vec![(112, vec![0, 112]), (428, vec![128])],
+        "(j) falling mean, at"
     );
 }
 

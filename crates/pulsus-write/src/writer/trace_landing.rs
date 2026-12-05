@@ -297,6 +297,7 @@ impl TraceLandingPath {
             waiter,
             admitted_at,
             span,
+            false,
         );
         if let Err(closed) = self.tx.send(block) {
             let ctx = self.ctx.clone();

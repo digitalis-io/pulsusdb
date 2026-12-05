@@ -240,7 +240,10 @@ impl<R> LandingBlock<R> {
         waiter: Option<oneshot::Sender<Result<(), WriteError>>>,
         admitted_at: tokio::time::Instant,
         span: Option<(i64, i64)>,
+        alone: bool,
     ) -> Self {
+        // Stub (issue #913 part 3a, tests first): not yet read.
+        let _ = alone;
         LandingBlock {
             rows,
             bytes,
@@ -1017,6 +1020,7 @@ mod tests {
             None,
             tokio::time::Instant::now(),
             None,
+            false,
         ))
         .unwrap_or_else(|_| panic!("the queue is open"));
         let worker = spawn_landing_worker(
