@@ -9,6 +9,8 @@ rust-version.workspace = true
 # `Fingerprint` and `HistogramColumns`: the series id and the stored
 # histogram columns, so a held sample is exactly what ClickHouse holds.
 pulsus-model = { path = "../pulsus-model" }
+# `malloc_usable_size`: a float stream is charged the allocator's block.
+libc = "0.2"
 # The peer calls (`peer.rs`, `wire.rs`): an HTTP/1.1 client with TLS when
 # the API has it, gzip bodies, the summary as JSON, and the CA file loader
 # the ClickHouse client uses.

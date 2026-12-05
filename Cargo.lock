@@ -1917,6 +1917,7 @@ dependencies = [
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "pulsus-clickhouse",
  "pulsus-model",
  "rustls",
