@@ -983,3 +983,98 @@ async fn statements_of_counts_a_failed_statement() {
         "one failed statement"
     );
 }
+
+/// **S11-http** (issue #917 stage 3): B copies the points A kept for a
+/// range query, and evaluates only the points after them; Z, without
+/// `PULSUS_PEERS`, evaluates the whole range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s11_http_a_server_copies_the_points_another_kept() {
+    skip_unless_live!();
+    let a_port: u16 = 31_353;
+    let b_port: u16 = 31_354;
+    let c_port: u16 = 31_355;
+    let a_peer_port: u16 = 31_356;
+    let b_peer_port: u16 = 31_357;
+    let c_peer_port: u16 = 31_358;
+    let z_port: u16 = 31_359;
+    let ports = Ports {
+        api: [a_port, b_port, c_port],
+        peer: [a_peer_port, b_peer_port, c_peer_port],
+        z: z_port,
+    };
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s11_it")).await;
+    let r = rig(db, ports, no_extra());
+    let t0 = now_ms().div_euclid(15_000) * 15_000;
+    let series = f50(t0 - 3_600_000, 720);
+    for w in 0..3 {
+        let part: Vec<FloatSeries> = series
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 == w)
+            .map(|(_, s)| s.clone())
+            .collect();
+        push(r.server(w).port, &remote_write(&part));
+    }
+    settle(&[r.a(), r.server(1), r.server(2), &r.z], 50);
+    let q = "sum by (job) (rate(m[1m]))";
+    let path = format!(
+        "/api/v1/query_range?query={}&start={}&end={}&step=15",
+        encode(q),
+        (t0 - 3_600_000) / 1000,
+        t0 / 1000
+    );
+    let ask = |s: &Server| http(s.port, "GET", &path, &[], b"");
+    let grid = |n: i64| format!("{n} AS grid_n");
+
+    let ra = ask(r.a());
+    assert_eq!(ra.status, 200, "A: {}", ra.body);
+    assert_eq!(ra.header("x-pulsus-read-cache"), Some("miss"), "A");
+    let c1: i64 = ra
+        .header("x-pulsus-read-cache-through")
+        .expect("A kept points")
+        .parse()
+        .expect("milliseconds");
+    let sa = statements_of(&r.db, &query_id(&ra)).await;
+    assert_eq!(sa.len(), 1, "A's statements: {sa:?}");
+    assert!(sa[0].contains(&grid(241)), "A: {}", sa[0]);
+
+    let served_ok = |r: &Rig| {
+        r.a()
+            .metric("pulsus_peer_served_total", &[("result", "ok")])
+    };
+    let ok_before = served_ok(&r);
+    let rb = ask(r.server(1));
+    assert_eq!(rb.status, 200, "B: {}", rb.body);
+    assert_eq!(rb.header("x-pulsus-read-cache"), Some("hit"), "B");
+    assert_eq!(rb.header("x-pulsus-recent"), Some("incomplete"), "B's tail");
+    let sb = statements_of(&r.db, &query_id(&rb)).await;
+    assert_eq!(sb.len(), 1, "B's statements: {sb:?}");
+    assert!(sb[0].contains(&grid((t0 - c1) / 15_000)), "B: {}", sb[0]);
+    assert_eq!(
+        r.server(1).metric("pulsus_read_cache_copies_total", &[]),
+        1,
+        "B copied one entry"
+    );
+    assert_eq!(served_ok(&r), ok_before + 1, "A sent its entry");
+
+    let rz = ask(&r.z);
+    assert_eq!(rz.status, 200, "Z: {}", rz.body);
+    assert_eq!(rz.header("x-pulsus-read-cache"), Some("miss"), "Z");
+    let sz = statements_of(&r.db, &query_id(&rz)).await;
+    assert_eq!(sz.len(), 1, "Z's statements: {sz:?}");
+    assert!(sz[0].contains(&grid(241)), "Z: {}", sz[0]);
+
+    assert!(
+        ra.body == rz.body,
+        "A and Z differ\nA: {}\nZ: {}",
+        ra.body,
+        rz.body
+    );
+    assert!(
+        rb.body == rz.body,
+        "B and Z differ\nB: {}\nZ: {}",
+        rb.body,
+        rz.body
+    );
+    assert_eq!(series_in(&rz.body), 5, "five series");
+}

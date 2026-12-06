@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings};
 use pulsus_model::{STALE_NAN_BITS, Tenant};
+use pulsus_read::metrics::promql_cache_peer::PeerEntries;
 use pulsus_read::metrics::read_cache::{
     self, CacheKey, Header, RangeRequest, ReadCache, ReadCacheConfig, answer_range_on,
 };
@@ -1563,6 +1564,9 @@ struct Node {
     hold: Option<Arc<tokio::sync::Notify>>,
     tls: Option<Arc<rustls::ServerConfig>>,
     server: tokio::task::JoinHandle<()>,
+    /// Issue #917 stage 3: the read cache its listener answers cache calls
+    /// from; empty by default, so every cache call is `404`.
+    read_cache: Arc<std::sync::OnceLock<Arc<ReadCache>>>,
 }
 
 impl Node {
@@ -1599,6 +1603,7 @@ impl Node {
             hold: hold.then(|| Arc::new(tokio::sync::Notify::new())),
             tls: None,
             server: tokio::spawn(async {}),
+            read_cache: Arc::new(std::sync::OnceLock::new()),
         };
         node.serve(peer_limit()).await;
         node
@@ -1634,6 +1639,7 @@ impl Node {
             slots: Arc::clone(&self.slots),
             limit,
             hold: self.hold.clone(),
+            read_cache: Arc::clone(&self.read_cache),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)
             .await
@@ -3970,6 +3976,14 @@ async fn a_regex_past_the_compile_ceiling_is_refused() {
     let q = format!("sum(m{{job=~`{pattern}`}})");
     let rc = h.comment("r");
     let before = outcomes(&h.route);
+    let unsupported = || {
+        h.cache
+            .as_ref()
+            .expect("settled")
+            .metrics()
+            .miss_regex_unsupported_total
+    };
+    let unsupported_before = unsupported();
     let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
     let p = MetricQueryParams {
         start_ms: t,
@@ -3999,6 +4013,11 @@ async fn a_regex_past_the_compile_ceiling_is_refused() {
         "{json}"
     );
     assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    assert_eq!(
+        unsupported() - unsupported_before,
+        1,
+        "pulsus_label_cache_misses_total{{reason=\"regex_unsupported\"}}"
+    );
     let counts = h.statement_counts(std::slice::from_ref(&rc)).await;
     assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
     h.writer.shutdown(Duration::from_secs(5)).await;
@@ -4302,5 +4321,278 @@ async fn s18r_a_narrowed_histogram_accessor_declines() {
             body.text()
         );
     }
+    h.finish().await;
+}
+
+// -- H2s: the read cache shared across servers (issue #917 stage 3) --------
+
+/// **H2s**: H2r's caches, R's asking B and C on a miss, and a read cache
+/// on B and C that their listeners answer from; F-60 pushed spread.
+struct H2s {
+    r: H2r,
+    cache_b: Arc<ReadCache>,
+    cache_c: Arc<ReadCache>,
+    /// F-60's last stamp.
+    t: i64,
+}
+
+async fn h2s(db: &pulsus_testkit::TestDb) -> H2s {
+    let mut c = h2c(db, Opts::default()).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    c.push_spread(&f60(t)).await;
+    c.h.settle().await;
+    let config = ReadCacheConfig {
+        budget_bytes: 64 << 20,
+        tenant_share_pct: 100,
+        clustered: false,
+    };
+    let cache_r = Arc::new(
+        ReadCache::new(config).with_peers(Arc::new(
+            PeerEntries::new(Arc::clone(&c.peers), recent_defaults().0, peer_limit())
+                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        )),
+    );
+    let cache_o = Arc::new(ReadCache::new(config));
+    let cache_b = Arc::new(ReadCache::new(config));
+    let cache_c = Arc::new(ReadCache::new(config));
+    let mut polls = Vec::new();
+    for cache in [&cache_r, &cache_o, &cache_b, &cache_c] {
+        polls.push(read_cache::spawn_poll_loop(
+            Arc::clone(cache),
+            ChClient::new(test_config(&c.h.db)).await.expect("connect"),
+            c.h.db.clone(),
+            None,
+            Arc::new(LevelSlot::new()),
+        ));
+    }
+    let _ = c.b.read_cache.set(Arc::clone(&cache_b));
+    let _ = c.c.read_cache.set(Arc::clone(&cache_c));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ![&cache_r, &cache_o, &cache_b, &cache_c]
+        .iter()
+        .all(|x| x.identity_fresh())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the read caches never read the identity"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    H2s {
+        r: H2r {
+            c,
+            cache_r,
+            cache_o,
+            polls,
+        },
+        cache_b,
+        cache_c,
+        t,
+    }
+}
+
+impl H2s {
+    /// `q` over `p` through B's read cache, on an engine without the
+    /// memory route, under its own comment.
+    async fn fill_b(&self, query: &str, p: MetricQueryParams) -> (read_cache::Answer, String) {
+        let h = &self.r.c.h;
+        let label_cache = h.cache.as_ref().expect("settled");
+        label_cache.refresh().await.expect("refresh");
+        let comment = h.comment("b");
+        let engine = h.engine(false, None, &comment, None, Some(p), None).await;
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let req = RangeRequest {
+            key: self.key(&engine, query, p),
+            query,
+            params: p,
+            facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+            retention_floor_ms: Some(i64::MIN),
+            sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
+        };
+        let a = answer_range_on(&self.cache_b, &engine, &h.tenant, &expr, req)
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        (a, comment)
+    }
+
+    /// The key of `query` over `p` on `engine`, as `run_range_query` builds
+    /// it.
+    fn key(&self, engine: &MetricsEngine, query: &str, p: MetricQueryParams) -> CacheKey {
+        CacheKey::new(
+            self.r.c.h.tenant.clone(),
+            query,
+            &p,
+            engine.lookback_ms(),
+            engine.resolution_ms(&p),
+        )
+        .with_levels_id(engine.levels_id())
+    }
+
+    /// The comments of the last [`H2r::cached_pair`]: R's, then O's.
+    fn last_pair(&self) -> (String, String) {
+        let sent = self.r.c.h.sent.lock().expect("sent");
+        let s = sent.last().expect("a pair was sent");
+        (s.r.clone(), s.o.clone())
+    }
+
+    /// The `grid_n` of each terminal initial statement `comment` sent, in
+    /// start order, read once the query log stops changing.
+    async fn grid_ns(&self, comment: &str) -> Vec<u64> {
+        let h = &self.r.c.h;
+        h.statement_counts(&[comment.to_string()]).await;
+        let rows = h
+            .admin
+            .query_strings(
+                &format!(
+                    "SELECT extract(query, '(\\\\d+) AS grid_n') AS s FROM system.query_log \
+                     WHERE log_comment = '{comment}' AND is_initial_query AND type IN \
+                     ('QueryFinish', 'ExceptionBeforeStart', 'ExceptionWhileProcessing') \
+                     ORDER BY query_start_time_microseconds"
+                ),
+                &QuerySettings::new(),
+            )
+            .await
+            .expect("the query log");
+        rows.iter()
+            .map(|r| {
+                r.parse()
+                    .unwrap_or_else(|_| panic!("{comment}: no grid_n in {r:?}"))
+            })
+            .collect()
+    }
+
+    /// Every cache call A made, by peer and result.
+    fn cache_calls(&self) -> Vec<u64> {
+        let peers = &self.r.c.peers;
+        ["b", "c"]
+            .iter()
+            .flat_map(|p| {
+                CallResult::ALL
+                    .iter()
+                    .map(move |r| peers.calls_total(p, Call::Cache, *r))
+            })
+            .collect()
+    }
+
+    async fn finish(self) {
+        self.r.finish().await;
+    }
+}
+
+/// **S11**: a miss whose entry B keeps is copied from B, and only the points
+/// after it are evaluated, from memory; the next request hits locally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s11_a_miss_copies_another_servers_kept_points() {
+    skip_unless_live!();
+    let h = h2s(&promql_recent_dbs::S11).await;
+    let p = range(h.t - 3_600_000, h.t, 15_000);
+    let calls = |peer: &str, r: CallResult| h.r.c.peers.calls_total(peer, Call::Cache, r);
+    // (0) a key no server keeps.
+    let absent = (
+        calls("b", CallResult::Absent),
+        calls("c", CallResult::Absent),
+    );
+    let c0 =
+        h.r.cached_pair("sum by (job) (rate(m[5m]))", p, None, Expect::Declined(1))
+            .await;
+    assert_eq!(
+        (c0.r.header, c0.o.header),
+        (Header::Miss, Header::Miss),
+        "(0)"
+    );
+    assert_eq!(
+        (
+            calls("b", CallResult::Absent),
+            calls("c", CallResult::Absent)
+        ),
+        (absent.0 + 1, absent.1 + 1),
+        "(0): B and C each answered 404"
+    );
+    assert_eq!(h.r.cache_r.snapshot().copies_total, 0, "(0): no copy");
+    let (r0, _) = h.last_pair();
+    assert_eq!(h.grid_ns(&r0).await, [241], "(0): R's statement");
+    // (1) B fills q1.
+    let (b, bc) = h.fill_b(S10_QUERY, p).await;
+    assert_eq!(b.header, Header::Miss, "(1)");
+    let engine =
+        h.r.c
+            .h
+            .engine(false, None, "s11-key", None, Some(p), None)
+            .await;
+    let key = h.key(&engine, S10_QUERY, p);
+    let c1 = h.cache_b.kept_through(&key).expect("B keeps q1");
+    assert_eq!(b.through_ms, Some(c1), "(1): the kept points' end");
+    assert_eq!(
+        h.r.c
+            .h
+            .statement_counts(std::slice::from_ref(&bc))
+            .await
+            .get(&bc),
+        Some(&1),
+        "(1): B's statements"
+    );
+    // (2) R copies B's entry.
+    let ok_b = calls("b", CallResult::Ok);
+    let c2 =
+        h.r.cached_pair(S10_QUERY, p, None, Expect::ServedExactly(1))
+            .await;
+    assert_eq!(
+        (c2.r.header, c2.o.header),
+        (Header::Hit, Header::Miss),
+        "(2)"
+    );
+    assert_eq!(c2.moved, [("served", 1)], "(2): R's tail from memory");
+    assert_eq!(calls("b", CallResult::Ok), ok_b + 1, "(2): B's entry used");
+    assert_eq!(h.r.cache_r.snapshot().copies_total, 1, "(2): one copy");
+    assert_eq!(
+        h.r.cache_r.lookup(&key).expect("R keeps q1").first_fill_ms,
+        h.cache_b.lookup(&key).expect("B keeps q1").first_fill_ms,
+        "(2): the first fill travels"
+    );
+    // (3) R hits its own copy.
+    let before = h.cache_calls();
+    let c3 =
+        h.r.cached_pair(S10_QUERY, p, None, Expect::ServedExactly(1))
+            .await;
+    assert_eq!(
+        (c3.r.header, c3.o.header),
+        (Header::Hit, Header::Hit),
+        "(3)"
+    );
+    assert_eq!(h.cache_calls(), before, "(3): no cache call");
+    assert_eq!(h.r.cache_r.snapshot().copies_total, 1, "(3): no copy");
+    let _ = &h.cache_c;
+    h.finish().await;
+}
+
+/// **S11b**: a copy whose tail C, stopped, cannot serve: the tail alone
+/// goes to ClickHouse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s11b_a_copy_whose_tail_a_stopped_server_cannot_serve() {
+    skip_unless_live!();
+    let mut h = h2s(&promql_recent_dbs::S11B).await;
+    let p = range(h.t - 3_600_000, h.t, 15_000);
+    let (b, _) = h.fill_b(S10_QUERY, p).await;
+    let c1 = b.through_ms.expect("B keeps q1");
+    h.r.c.c.server.abort();
+    let _ = std::mem::replace(&mut h.r.c.c.server, tokio::spawn(async {})).await;
+    let ok_b = h.r.c.peers.calls_total("b", Call::Cache, CallResult::Ok);
+    let c =
+        h.r.cached_pair(S10_QUERY, p, None, Expect::Declined(1))
+            .await;
+    assert_eq!((c.r.header, c.o.header), (Header::Hit, Header::Miss));
+    assert_eq!(c.moved, [("peers", 1)], "the range outcomes");
+    assert_eq!(
+        h.r.c.peers.calls_total("b", Call::Cache, CallResult::Ok),
+        ok_b + 1,
+        "B's entry used"
+    );
+    let (rc, oc) = h.last_pair();
+    assert_eq!(
+        h.grid_ns(&rc).await,
+        [((h.t - c1) / 15_000) as u64],
+        "R's tail statement"
+    );
+    assert_eq!(h.grid_ns(&oc).await, [241], "O's statement");
     h.finish().await;
 }

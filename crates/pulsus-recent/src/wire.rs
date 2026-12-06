@@ -531,6 +531,57 @@ pub fn gzip(raw: &[u8]) -> Vec<u8> {
 /// [`gunzip`]'s refusal of a body past its limit once unzipped.
 pub const PAST_LIMIT: WireError = WireError("past the limit once unzipped");
 
+/// The working memory a gzip decoder is charged while it runs.
+pub const DECODER_BYTES: u64 = 64 * 1024;
+
+/// `body` gunzipped into one allocation of the size its trailer states.
+/// In this order: [`DECODER_BYTES`] and then the trailer's size (its last 4
+/// bytes, read before any format check) are taken from `reserve`, either
+/// refused being [`PAST_LIMIT`]; the output is allocated once at that size
+/// and filled in place; the decoder and its bytes are dropped. A bad member,
+/// an output of another size, or any of `body` left unread is malformed.
+pub fn gunzip_reserved(
+    body: &[u8],
+    reserve: &crate::peer::Reserve,
+) -> Result<(Vec<u8>, crate::peer::Hold), WireError> {
+    use std::io::Read as _;
+    const BAD: WireError = WireError("not one gzip member of its stated size");
+    let decoder_bytes = reserve.take(DECODER_BYTES).ok_or(PAST_LIMIT)?;
+    let trailer: [u8; 4] = body
+        .len()
+        .checked_sub(4)
+        .and_then(|at| body[at..].try_into().ok())
+        .ok_or(BAD)?;
+    let size = u64::from(u32::from_le_bytes(trailer));
+    let held = reserve.take(size).ok_or(PAST_LIMIT)?;
+    let n = usize::try_from(size).map_err(|_| PAST_LIMIT)?;
+    let mut out = vec![0u8; n];
+    let mut decoder = flate2::bufread::GzDecoder::new(body);
+    let mut filled = 0;
+    while filled < n {
+        match decoder.read(&mut out[filled..]) {
+            Ok(0) => return Err(BAD),
+            Ok(k) => filled += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(BAD),
+        }
+    }
+    // The member ends here, its trailer checked, and nothing follows it.
+    let mut past = [0u8; 1];
+    loop {
+        match decoder.read(&mut past) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(_) | Err(_) => return Err(BAD),
+        }
+    }
+    if !decoder.into_inner().is_empty() {
+        return Err(BAD);
+    }
+    drop(decoder_bytes);
+    Ok((out, held))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test only: the bytes the last [`gunzip`] on this thread unzipped.

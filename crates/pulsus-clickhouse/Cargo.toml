@@ -14,6 +14,8 @@ futures.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-pemfile.workspace = true
+# The pool's sweep timer (`tls.rs`): `hyper::rt::Timer`.
+hyper = "1"
 hyper-rustls.workspace = true
 hyper-util.workspace = true
 webpki-roots.workspace = true

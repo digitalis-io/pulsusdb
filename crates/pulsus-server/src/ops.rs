@@ -136,6 +136,15 @@ async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
     if let Some(route) = &state.recent {
         render_recent_histograms(route, &mut body);
     }
+    // Issue #917 stage 3: each lookup of the other servers' entries.
+    if let Some(cache) = state.read_cache.get() {
+        render_buckets(
+            &mut body,
+            "pulsus_read_cache_peer_lookup_seconds",
+            &cache.lookup_seconds().snapshot(),
+            1e-9,
+        );
+    }
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
@@ -258,6 +267,7 @@ fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache
     metrics::counter!("pulsus_read_cache_evictions_total").absolute(snap.evictions_total);
     metrics::counter!("pulsus_read_cache_clears_total").absolute(snap.clears_total);
     metrics::counter!("pulsus_read_cache_poll_failures_total").absolute(snap.poll_failures_total);
+    metrics::counter!("pulsus_read_cache_copies_total").absolute(snap.copies_total);
 }
 
 /// Issue #917: the memory route's outcomes, instant and range, every one

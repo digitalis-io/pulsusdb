@@ -891,6 +891,9 @@ impl MetricsEngine {
                             let compiled = match snap.compile(&sel.matchers) {
                                 Ok(c) => c,
                                 Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                    // Refused here, so the label cache's
+                                    // own resolution never counts it.
+                                    snap.count_regex_unsupported();
                                     too_large = Some(detail);
                                     return Err(Outcome::Error);
                                 }
@@ -917,6 +920,7 @@ impl MetricsEngine {
                         // The selector reads no series.
                         Ok(false) => (Vec::new(), None, None),
                         Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            snap.count_regex_unsupported();
                             too_large = Some(detail);
                             return Err(Outcome::Error);
                         }

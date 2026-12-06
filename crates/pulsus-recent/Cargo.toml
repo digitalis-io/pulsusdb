@@ -28,3 +28,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
 webpki-roots.workspace = true
+
+[dev-dependencies]
+# The peer tests' answering server serves HTTP/2, as the peer listener does.
+hyper = { version = "1", features = ["server", "http2"] }

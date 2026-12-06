@@ -11,7 +11,7 @@ use futures::stream::FuturesUnordered;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::task::JoinHandle;
 
 use crate::buckets::Buckets;
@@ -22,6 +22,8 @@ pub const SECRET_HEADER: &str = "x-pulsus-peer-secret";
 pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 /// The samples call.
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
+/// The read cache call (issue #917 stage 3).
+pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
 
 /// Issue #917: on a samples answer refused for its size (`413`), the bytes
 /// the asking server would have held with it, when the answering server
@@ -107,20 +109,22 @@ pub enum PeerFailure {
     Decode,
 }
 
-/// The two calls.
+/// The three calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Summary,
     Samples,
+    Cache,
 }
 
 impl Call {
-    pub const ALL: [Call; 2] = [Call::Summary, Call::Samples];
+    pub const ALL: [Call; 3] = [Call::Summary, Call::Samples, Call::Cache];
 
     pub fn label(self) -> &'static str {
         match self {
             Call::Summary => "summary",
             Call::Samples => "samples",
+            Call::Cache => "cache",
         }
     }
 }
@@ -135,10 +139,12 @@ pub enum CallResult {
     Unauthorized,
     Timeout,
     Error,
+    /// A cache call answered `404`, or with an entry the asker cannot use.
+    Absent,
 }
 
 impl CallResult {
-    pub const ALL: [CallResult; 7] = [
+    pub const ALL: [CallResult; 8] = [
         CallResult::Ok,
         CallResult::Incomplete,
         CallResult::OverLimit,
@@ -146,6 +152,7 @@ impl CallResult {
         CallResult::Unauthorized,
         CallResult::Timeout,
         CallResult::Error,
+        CallResult::Absent,
     ];
 
     pub fn label(self) -> &'static str {
@@ -157,6 +164,7 @@ impl CallResult {
             CallResult::Unauthorized => "unauthorized",
             CallResult::Timeout => "timeout",
             CallResult::Error => "error",
+            CallResult::Absent => "absent",
         }
     }
 
@@ -183,16 +191,19 @@ pub enum ServedResult {
     Busy,
     Unauthorized,
     Error,
+    /// A cache call answered `404`.
+    Absent,
 }
 
 impl ServedResult {
-    pub const ALL: [ServedResult; 6] = [
+    pub const ALL: [ServedResult; 7] = [
         ServedResult::Ok,
         ServedResult::Incomplete,
         ServedResult::OverLimit,
         ServedResult::Busy,
         ServedResult::Unauthorized,
         ServedResult::Error,
+        ServedResult::Absent,
     ];
 
     pub fn label(self) -> &'static str {
@@ -203,14 +214,20 @@ impl ServedResult {
             ServedResult::Busy => "busy",
             ServedResult::Unauthorized => "unauthorized",
             ServedResult::Error => "error",
+            ServedResult::Absent => "absent",
         }
     }
 }
 
-/// The TCP keep-alive and the idle time of a pooled connection, as the
-/// ClickHouse client's.
+/// TCP keep-alive on every peer connection: the backstop for a peer that
+/// vanishes when the HTTP/2 pings below cannot run.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// An idle HTTP/2 connection is pinged this often, and closed when a ping
+/// is not answered within the timeout, so a peer that stops answering
+/// without closing is found before a query uses the connection. Idle
+/// connections are otherwise kept for good.
+const H2_PING_EVERY: Duration = Duration::from_secs(10);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a status body may hold.
 const SUMMARY_MAX_BYTES: u64 = 64 * 1024;
 
@@ -228,11 +245,11 @@ struct Other {
 /// The counters a call's future updates after the call returns.
 struct Counters {
     /// Per other peer, per [`Call`], per [`CallResult`].
-    calls: Vec<[[AtomicU64; 7]; 2]>,
+    calls: Vec<[[AtomicU64; 8]; 3]>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     call_seconds: Buckets,
-    served: [AtomicU64; 6],
+    served: [AtomicU64; 7],
     serve_cpu: Buckets,
 }
 
@@ -275,16 +292,31 @@ impl Peers {
             .collect();
         let mut connector = HttpConnector::new();
         connector.set_keepalive(Some(TCP_KEEPALIVE));
+        // HTTP/2 writes a call in more than one frame; with Nagle on, the
+        // second waits for the peer's delayed acknowledgement (about 40 ms).
+        connector.set_nodelay(true);
         connector.enforce_http(false);
         let tls = cfg.tls.clone().unwrap_or_else(|| client_tls(None));
+        // HTTP/2, so concurrent calls to one peer share one connection:
+        // offered by ALPN beside HTTP/1.1 over TLS, so a peer that only
+        // speaks HTTP/1.1 is still reached; by prior knowledge without TLS,
+        // where every listener of this server speaks it.
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config((*tls).clone())
             .https_or_http()
-            .enable_http1()
+            .enable_all_versions()
             .wrap_connector(connector);
-        let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .build(https);
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .pool_idle_timeout(None::<Duration>)
+            .timer(TokioTimer::new())
+            .http2_keep_alive_interval(H2_PING_EVERY)
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true);
+        if cfg.tls.is_none() {
+            builder.http2_only(true);
+        }
+        let client = builder.build(https);
         let counters = Arc::new(Counters {
             calls: others
                 .iter()
@@ -373,7 +405,13 @@ impl Peers {
     /// Every other peer reported this build and peer list within the last
     /// [`READY_AGE_MS`].
     pub fn ready(&self, now_ms: i64) -> bool {
-        self.others.iter().all(|o| {
+        (0..self.others.len()).all(|i| self.ready_one(i, now_ms))
+    }
+
+    /// Other peer `i` reported this build and peer list within the last
+    /// [`READY_AGE_MS`].
+    pub fn ready_one(&self, i: usize, now_ms: i64) -> bool {
+        self.others.get(i).is_some_and(|o| {
             o.compatible.load(Ordering::Relaxed)
                 && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
         })
@@ -491,6 +529,114 @@ impl Peers {
         self.count(peer, Call::Samples, result);
     }
 
+    /// One cache call per index of `ready` in [`Peers::others`], all sent
+    /// at once. Each future yields its peer's index and, on `200`, the
+    /// unzipped entry with the [`Hold`] of its bytes; `404` is `None`. Every
+    /// buffer is taken from `reserve` before it is allocated: the zipped
+    /// body (its `content-length`, refused or absent: over the limit), then
+    /// what [`crate::wire::gunzip_reserved`] takes. Nothing is recorded: the
+    /// caller records each call with [`Peers::record_cache`].
+    #[allow(clippy::type_complexity)]
+    pub fn cache(
+        &self,
+        body: Bytes,
+        reserve: Arc<Reserve>,
+        ready: &[usize],
+    ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Option<(Vec<u8>, Hold)>, PeerFailure>)>>
+    {
+        ready
+            .iter()
+            .filter_map(|&i| self.others.get(i).map(|o| (i, o)))
+            .map(|(i, o)| {
+                let client = self.client.clone();
+                let counters = Arc::clone(&self.counters);
+                let uri = format!("{}{CACHE_PATH}", o.base);
+                let secret = self.secret.clone();
+                let body = body.clone();
+                let reserve = Arc::clone(&reserve);
+                let call: BoxFuture<
+                    'static,
+                    (usize, Result<Option<(Vec<u8>, Hold)>, PeerFailure>),
+                > = Box::pin(async move {
+                    let started = Instant::now();
+                    let observe = || {
+                        counters.call_seconds.observe(
+                            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        )
+                    };
+                    let answer = async {
+                        let sent = body.len() as u64;
+                        let req = http::Request::post(uri)
+                            .header(SECRET_HEADER, secret)
+                            .header(http::header::CONTENT_ENCODING, "gzip")
+                            .body(Full::new(body))
+                            .map_err(|_| PeerFailure::Transport)?;
+                        let resp = client
+                            .request(req)
+                            .await
+                            .map_err(|_| PeerFailure::Transport)?;
+                        // Sent: the peer answered, so it read the body.
+                        counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                        match resp.status().as_u16() {
+                            200 => {}
+                            404 => {
+                                observe();
+                                return Ok(None);
+                            }
+                            401 => return Err(PeerFailure::Unauthorized),
+                            503 => return Err(PeerFailure::Busy),
+                            413 => return Err(PeerFailure::OverLimit { would_hold: None }),
+                            s => return Err(PeerFailure::Status(s)),
+                        }
+                        let len = resp
+                            .headers()
+                            .get(http::header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                            .ok_or(PeerFailure::OverLimit { would_hold: None })?;
+                        let held = reserve
+                            .take(len)
+                            .ok_or(PeerFailure::OverLimit { would_hold: None })?;
+                        let cap = usize::try_from(len)
+                            .map_err(|_| PeerFailure::OverLimit { would_hold: None })?;
+                        let mut zipped = Vec::with_capacity(cap);
+                        let mut stream = resp.into_body();
+                        while let Some(frame) = stream.frame().await {
+                            let frame = frame.map_err(|_| PeerFailure::Transport)?;
+                            if let Ok(data) = frame.into_data() {
+                                if zipped.len() + data.len() > cap {
+                                    return Err(PeerFailure::OverLimit { would_hold: None });
+                                }
+                                zipped.extend_from_slice(&data);
+                            }
+                        }
+                        counters
+                            .bytes_received
+                            .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+                        let unzipped =
+                            crate::wire::gunzip_reserved(&zipped, &reserve).map_err(|e| {
+                                if e == crate::wire::PAST_LIMIT {
+                                    PeerFailure::OverLimit { would_hold: None }
+                                } else {
+                                    PeerFailure::Decode
+                                }
+                            })?;
+                        drop(zipped);
+                        drop(held);
+                        observe();
+                        Ok(Some(unzipped))
+                    };
+                    (i, answer.await)
+                });
+                call
+            })
+            .collect()
+    }
+
+    /// Counts one cache call to `peer` with `result`.
+    pub fn record_cache(&self, peer: usize, result: CallResult) {
+        self.count(peer, Call::Cache, result);
+    }
+
     /// `pulsus_peer_calls_total{peer, call, result}`.
     pub fn calls_total(&self, peer: &str, call: Call, result: CallResult) -> u64 {
         self.others
@@ -530,6 +676,87 @@ impl Peers {
     pub fn serve_cpu(&self) -> &Buckets {
         &self.counters.serve_cpu
     }
+}
+
+/// One ask's share of a pool of bytes: [`Reserve::take`] succeeds only
+/// while both the ask's allowance and the pool's cap hold.
+pub struct Reserve {
+    pool: Arc<AtomicU64>,
+    cap: u64,
+    allowance: u64,
+    mine: Arc<AtomicU64>,
+    /// The most this reserve has held at once.
+    peak: AtomicU64,
+}
+
+impl Reserve {
+    pub fn new(pool: Arc<AtomicU64>, cap: u64, allowance: u64) -> Self {
+        Reserve {
+            pool,
+            cap,
+            allowance,
+            mine: Arc::new(AtomicU64::new(0)),
+            peak: AtomicU64::new(0),
+        }
+    }
+
+    /// The most this reserve has held at once.
+    pub fn peak(&self) -> u64 {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    /// `n` bytes of the allowance and the pool, released when the
+    /// returned [`Hold`] is dropped.
+    pub fn take(&self, n: u64) -> Option<Hold> {
+        let before = self
+            .mine
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
+                m.checked_add(n).filter(|t| *t <= self.allowance)
+            })
+            .ok()?;
+        let pooled = self
+            .pool
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                p.checked_add(n).filter(|t| *t <= self.cap)
+            });
+        if pooled.is_err() {
+            self.mine.fetch_sub(n, Ordering::SeqCst);
+            return None;
+        }
+        self.peak.fetch_max(before + n, Ordering::SeqCst);
+        Some(Hold {
+            pool: Arc::clone(&self.pool),
+            mine: Arc::clone(&self.mine),
+            n,
+        })
+    }
+}
+
+/// Bytes taken from a [`Reserve`], given back when dropped.
+pub struct Hold {
+    pool: Arc<AtomicU64>,
+    mine: Arc<AtomicU64>,
+    n: u64,
+}
+
+impl Hold {
+    /// The bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.n
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.pool.fetch_sub(self.n, Ordering::SeqCst);
+        self.mine.fetch_sub(self.n, Ordering::SeqCst);
+    }
+}
+
+/// TEST SEAM: the bytes `pool` holds now.
+#[doc(hidden)]
+pub fn pool_held(pool: &AtomicU64) -> u64 {
+    pool.load(Ordering::SeqCst)
 }
 
 /// The clock the memory route measures its peer deadline on.
@@ -616,52 +843,46 @@ impl PeerClock for ManualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A server at a free port that answers every request with `status`,
-    /// `headers` and `body`, and the peers of a server `a` that lists it
-    /// as `b`.
+    /// `headers` and `body` over HTTP/2, as a peer listener does, and the
+    /// peers of a server `a` that lists it as `b`.
     async fn answering(status: &str, headers: &str, body: Vec<u8>) -> Arc<Peers> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-            body.len()
-        );
+        let code: u16 = status
+            .split_whitespace()
+            .next()
+            .and_then(|c| c.parse().ok())
+            .expect("a status code");
+        let extra: Vec<(String, String)> = headers
+            .split("\r\n")
+            .filter_map(|h| h.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let head = head.clone();
-                let body = body.clone();
-                tokio::spawn(async move {
-                    // Read the request: its head, then its body.
-                    let mut got = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
+            while let Ok((sock, _)) = listener.accept().await {
+                let (body, extra) = (body.clone(), extra.clone());
+                let service = hyper::service::service_fn(move |_req| {
+                    let (body, extra) = (body.clone(), extra.clone());
+                    async move {
+                        let mut resp = http::Response::builder()
+                            .status(code)
+                            .header(http::header::CONTENT_LENGTH, body.len());
+                        for (k, v) in &extra {
+                            resp = resp.header(k.as_str(), v.as_str());
                         }
-                        got.extend_from_slice(&buf[..n]);
-                        let text = String::from_utf8_lossy(&got);
-                        if let Some(end) = text.find("\r\n\r\n") {
-                            let len = text[..end]
-                                .lines()
-                                .find_map(|l| {
-                                    l.to_ascii_lowercase()
-                                        .strip_prefix("content-length:")
-                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                                })
-                                .unwrap_or(0);
-                            if got.len() >= end + 4 + len {
-                                break;
-                            }
-                        }
+                        Ok::<_, std::convert::Infallible>(
+                            resp.body(Full::new(Bytes::from(body))).expect("a response"),
+                        )
                     }
-                    let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&body).await;
-                    let _ = sock.shutdown().await;
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                        .await;
                 });
             }
         });
