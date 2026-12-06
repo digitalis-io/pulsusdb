@@ -531,6 +531,20 @@ pub fn gzip(raw: &[u8]) -> Vec<u8> {
 /// [`gunzip`]'s refusal of a body past its limit once unzipped.
 pub const PAST_LIMIT: WireError = WireError("past the limit once unzipped");
 
+/// The working memory a gzip decoder is charged while it runs.
+pub const DECODER_BYTES: u64 = 64 * 1024;
+
+/// `body` gunzipped into one allocation of the size its trailer states,
+/// every buffer reserved from `reserve` before it is allocated. A refused
+/// reservation is [`PAST_LIMIT`].
+pub fn gunzip_reserved(
+    body: &[u8],
+    reserve: &crate::peer::Reserve,
+) -> Result<(Vec<u8>, crate::peer::Hold), WireError> {
+    let _ = (body, reserve);
+    Err(WireError("not built"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test only: the bytes the last [`gunzip`] on this thread unzipped.

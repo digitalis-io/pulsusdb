@@ -57,3 +57,5 @@ pub static S16R: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_re
 pub static S17R: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s17r");
 pub static S18R: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s18r");
 pub static S13RL: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s13rl");
+pub static S11: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s11");
+pub static S11B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s11b");

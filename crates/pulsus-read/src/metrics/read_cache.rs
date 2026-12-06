@@ -32,12 +32,15 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use futures::future::BoxFuture;
 use pulsus_clickhouse::{
     Attempt, ChClient, ChError, QuerySettings, Row, replica_connect_timeout_clause,
 };
 use pulsus_model::{FloatHistogram, Tenant};
 use pulsus_promql::plan::RangeSource;
 use pulsus_promql::{AggOp, Annotations, FillValues, PlanExpr, QueryPlan, SelectorSpec, SetOp};
+use pulsus_recent::buckets::Buckets;
+use pulsus_recent::peer::{CALL_SECONDS_BOUNDS_NS, Hold};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
@@ -253,7 +256,7 @@ impl Header {
 }
 
 /// The cache's counters, read by `/metrics`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReadCacheMetrics {
     hits: AtomicU64,
     misses: AtomicU64,
@@ -262,6 +265,49 @@ pub struct ReadCacheMetrics {
     evictions: AtomicU64,
     clears: AtomicU64,
     poll_failures: AtomicU64,
+    /// Issue #917 stage 3: entries copied from another server.
+    copies: AtomicU64,
+    /// Issue #917 stage 3: each lookup attempt on the other servers, in
+    /// nanoseconds.
+    lookup_seconds: Buckets,
+}
+
+impl Default for ReadCacheMetrics {
+    fn default() -> Self {
+        ReadCacheMetrics {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            bypasses: AtomicU64::new(0),
+            bypass_reasons: Default::default(),
+            evictions: AtomicU64::new(0),
+            clears: AtomicU64::new(0),
+            poll_failures: AtomicU64::new(0),
+            copies: AtomicU64::new(0),
+            lookup_seconds: Buckets::new(&CALL_SECONDS_BOUNDS_NS),
+        }
+    }
+}
+
+/// Issue #917 stage 3: asks the other servers for an entry this cache
+/// does not hold.
+pub trait PeerLookup: Send + Sync {
+    /// The entry and the [`Hold`] of its charge, dropped once the cache
+    /// stores or rejects it.
+    fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>>;
+}
+
+/// What a [`PeerLookup`] asks for.
+pub struct PeerAsk<'a> {
+    pub key: &'a CacheKey,
+    /// The request's `start`.
+    pub start_ms: i64,
+    /// This cache's database identity, as [`ReadCache::fresh_identity`]
+    /// returned it.
+    pub identity: &'a [String],
+    /// The most bytes the asker accepts.
+    pub allowance: u64,
+    /// Whether the asker can use a decoded entry.
+    pub accept: &'a (dyn Fn(&Entry) -> bool + Send + Sync),
 }
 
 /// A copy of the counters and gauges, for `/metrics`.
@@ -277,6 +323,8 @@ pub struct ReadCacheSnapshot {
     pub evictions_total: u64,
     pub clears_total: u64,
     pub poll_failures_total: u64,
+    /// Issue #917 stage 3: entries copied from another server.
+    pub copies_total: u64,
 }
 
 /// What one successful poll read, saved together by
@@ -377,6 +425,8 @@ pub struct ReadCache {
     metrics: ReadCacheMetrics,
     poll: RwLock<PollState>,
     clock: Clock,
+    /// Issue #917 stage 3: the other servers asked on a miss.
+    peers: Option<Arc<dyn PeerLookup>>,
     /// TEST SEAM: run between a hit's merge and its store or final
     /// generation read.
     #[cfg(test)]
@@ -416,6 +466,7 @@ impl ReadCache {
             metrics: ReadCacheMetrics::default(),
             poll: RwLock::new(PollState::default()),
             clock: Box::new(wall_clock_ms),
+            peers: None,
             #[cfg(test)]
             after_merge: None,
             #[cfg(test)]
@@ -476,8 +527,19 @@ impl ReadCache {
         self
     }
 
+    /// Issue #917 stage 3: on a miss, `peers` is asked for the entry.
+    pub fn with_peers(mut self, peers: Arc<dyn PeerLookup>) -> Self {
+        self.peers = Some(peers);
+        self
+    }
+
     pub fn config(&self) -> ReadCacheConfig {
         self.config
+    }
+
+    /// The tenant share of the budget: `min(budget × share / 100, budget)`.
+    pub fn share_bytes(&self) -> u64 {
+        0
     }
 
     pub fn now_ms(&self) -> i64 {
@@ -661,7 +723,13 @@ impl ReadCache {
             evictions_total: m.evictions.load(Ordering::Relaxed),
             clears_total: m.clears.load(Ordering::Relaxed),
             poll_failures_total: m.poll_failures.load(Ordering::Relaxed),
+            copies_total: m.copies.load(Ordering::Relaxed),
         }
+    }
+
+    /// `pulsus_read_cache_peer_lookup_seconds`, in nanoseconds.
+    pub fn lookup_seconds(&self) -> &Buckets {
+        &self.metrics.lookup_seconds
     }
 
     // -- the poll's state ---------------------------------------------------
@@ -742,6 +810,12 @@ impl ReadCache {
         self.poll_read()
             .identity_ok_at
             .is_some_and(|t| now - t < IDENTITY_FRESH_MS)
+    }
+
+    /// The database identity, when the last successful identity read
+    /// started under 10 s ago.
+    pub fn fresh_identity(&self) -> Option<Arc<[String]>> {
+        None
     }
 
     /// Alone: true. Clustered: the lag history covers `[V − 10 s, now]` with
@@ -852,7 +926,12 @@ fn kept_range<P>(points: &[(i64, P)], start_ms: i64, c1_ms: i64) -> Range<usize>
 /// result is not a matrix. A float answer's points go in one allocation
 /// every series holds a range of; an answer with a histogram point in that
 /// range keeps each series' points in a vector of its own, at its length.
-fn keep(result: &QueryResult, start_ms: i64, c1_ms: i64, first_fill_ms: i64) -> Option<Entry> {
+pub(crate) fn keep(
+    result: &QueryResult,
+    start_ms: i64,
+    c1_ms: i64,
+    first_fill_ms: i64,
+) -> Option<Entry> {
     let series = match result {
         QueryResult::Matrix(items) => {
             let parts: Vec<(&MatrixSeries, &[(i64, f64)])> = items
@@ -1908,6 +1987,8 @@ mod tests {
     struct Calls {
         full: AtomicUsize,
         tail: AtomicUsize,
+        /// Issue #917 stage 3: each tail evaluation's `start`.
+        tail_starts: Mutex<Vec<i64>>,
     }
 
     type R = Result<Evaluated, ()>;
@@ -1942,6 +2023,7 @@ mod tests {
         };
         let tail = |q: MetricQueryParams| {
             calls.tail.fetch_add(1, Ordering::SeqCst);
+            lock(&calls.tail_starts).push(q.start_ms);
             during_tail();
             async move {
                 if tail_charge > cap {
@@ -3595,5 +3677,184 @@ mod tests {
             "{}",
             identity_sql(None, "db")
         );
+    }
+
+    // --- issue #917 stage 3: an entry copied from another server ------------
+
+    /// A [`PeerLookup`] that counts its asks and returns `entry` when the
+    /// asker accepts it; with `gate`, it signals the first `Notify` when
+    /// asked and waits on the second before it answers.
+    #[derive(Default)]
+    struct StubPeers {
+        entry: Option<Entry>,
+        asks: AtomicUsize,
+        gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    impl PeerLookup for StubPeers {
+        fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>> {
+            Box::pin(async move {
+                self.asks.fetch_add(1, Ordering::SeqCst);
+                if let Some((asked, release)) = &self.gate {
+                    asked.notify_one();
+                    release.notified().await;
+                }
+                let e = self.entry.clone()?;
+                if !(ask.accept)(&e) {
+                    return None;
+                }
+                let hold = pulsus_recent::peer::Reserve::new(
+                    Arc::new(AtomicU64::new(0)),
+                    u64::MAX,
+                    u64::MAX,
+                )
+                .take(0)?;
+                Some((e, hold))
+            })
+        }
+    }
+
+    /// `rig()` asking `peers` on a miss.
+    fn rig_asking(peers: &Arc<StubPeers>) -> Rig {
+        let Rig { cache, clock } = rig();
+        Rig {
+            cache: cache.with_peers(Arc::clone(peers) as Arc<dyn PeerLookup>),
+            clock,
+        }
+    }
+
+    /// Server F's entry for `q` over `p`, filled by a miss.
+    async fn filled_elsewhere(q: &str, p: MetricQueryParams) -> Entry {
+        let f = rig();
+        let calls = Calls::default();
+        let a = run(&f, &calls, request(q, p)).await;
+        assert_eq!(a.outcome, Outcome::Miss, "F fills");
+        (*f.cache.lookup(&key_for(q, &p)).expect("F keeps it")).clone()
+    }
+
+    /// **C1**: a miss with another server's usable entry is a hit on the
+    /// copy: only the tail is evaluated, and the copy keeps its first fill.
+    #[tokio::test]
+    async fn c1_a_miss_copies_another_servers_entry_and_evaluates_its_tail() {
+        let q = "sum(rate(m[1m]))";
+        let probe = rig();
+        let p_f = window(&probe, 1_800_000);
+        let e = filled_elsewhere(q, p_f).await;
+        assert_eq!(e.c1_ms, p_f.end_ms, "c1");
+        let peers = Arc::new(StubPeers {
+            entry: Some(e.clone()),
+            ..StubPeers::default()
+        });
+        let a = rig_asking(&peers);
+        a.advance(60_000);
+        a.refresh_identity();
+        let p_a = params(p_f.start_ms, p_f.end_ms + 15_000, 15_000);
+        let calls = Calls::default();
+        let first = run(&a, &calls, request(q, p_a)).await;
+        assert_eq!(first.outcome, Outcome::Hit, "a hit on the copy");
+        assert_eq!(counts(&calls), (1, 0), "(tail, full)");
+        assert_eq!(
+            *lock(&calls.tail_starts),
+            vec![e.c1_ms + 15_000],
+            "the tail starts one step past the copy"
+        );
+        assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "one ask");
+        let kept = a.cache.lookup(&key_for(q, &p_a)).expect("A keeps it");
+        assert_eq!(
+            kept.first_fill_ms, e.first_fill_ms,
+            "the first fill travels"
+        );
+        assert_eq!(a.cache.snapshot().copies_total, 1, "one copy");
+
+        a.clock
+            .store(e.first_fill_ms + ENTRY_MAX_AGE_MS, Ordering::SeqCst);
+        a.refresh_identity();
+        let second = run(&a, &calls, request(q, p_a)).await;
+        assert_eq!(second.outcome, Outcome::Miss, "the copy's hour is over");
+        assert_eq!(counts(&calls), (1, 1), "(tail, full)");
+    }
+
+    /// **C2**: no ask before the local lookup, and none on a bypass.
+    #[tokio::test]
+    async fn c2_a_local_hit_and_a_bypass_send_no_ask() {
+        let q = "sum(rate(m[1m]))";
+        let peers = Arc::new(StubPeers::default());
+        let r = rig_asking(&peers);
+        let p = window(&r, 1_800_000);
+        let calls = Calls::default();
+        let a = run(&r, &calls, request(q, p)).await;
+        assert_eq!(a.outcome, Outcome::Miss);
+        assert_eq!(
+            (peers.asks.load(Ordering::SeqCst), counts(&calls).1),
+            (1, 1),
+            "(asks, full)"
+        );
+        let a = run(&r, &calls, request(q, p)).await;
+        assert_eq!(a.outcome, Outcome::Hit);
+        assert_eq!(
+            peers.asks.load(Ordering::SeqCst),
+            1,
+            "a local hit asks no one"
+        );
+        let mut req = request(q, p);
+        req.facts.shape_allowed = false;
+        let a = run(&r, &calls, req).await;
+        assert_eq!(a.outcome, Outcome::Bypass(BypassReason::Shape));
+        assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "a bypass asks no one");
+    }
+
+    /// **C3 (a)**: an entry past its hour on the asker is not copied.
+    #[tokio::test]
+    async fn c3a_an_entry_past_its_hour_is_not_copied() {
+        let q = "sum(rate(m[1m]))";
+        let probe = rig();
+        let p = window(&probe, 1_800_000);
+        let e = filled_elsewhere(q, p).await;
+        let peers = Arc::new(StubPeers {
+            entry: Some(Entry {
+                first_fill_ms: probe.now() - ENTRY_MAX_AGE_MS,
+                ..e
+            }),
+            ..StubPeers::default()
+        });
+        let r = rig_asking(&peers);
+        let calls = Calls::default();
+        let a = run(&r, &calls, request(q, p)).await;
+        assert_eq!(a.outcome, Outcome::Miss);
+        assert_eq!(counts(&calls).1, 1, "full");
+        assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked");
+        assert_eq!(r.cache.snapshot().copies_total, 0, "no copy");
+    }
+
+    /// **C3 (b)**: a clear during the ask: the copy is neither stored nor
+    /// served.
+    #[tokio::test]
+    async fn c3b_a_clear_during_the_ask_drops_the_copy() {
+        let q = "sum(rate(m[1m]))";
+        let probe = rig();
+        let p = window(&probe, 1_800_000);
+        let e = filled_elsewhere(q, p).await;
+        let (asked, release) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let peers = Arc::new(StubPeers {
+            entry: Some(e),
+            gate: Some((Arc::clone(&asked), Arc::clone(&release))),
+            ..StubPeers::default()
+        });
+        let r = rig_asking(&peers);
+        let calls = Calls::default();
+        let (a, ()) = tokio::join!(run(&r, &calls, request(q, p)), async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), asked.notified())
+                .await
+                .expect("the ask was sent");
+            r.cache.clear();
+            release.notify_one();
+        });
+        assert_eq!(a.outcome, Outcome::Miss);
+        assert_eq!(counts(&calls).1, 1, "full");
+        assert_eq!(r.cache.snapshot().copies_total, 0, "no copy");
+        assert_eq!(r.cache.kept_through(&key_for(q, &p)), None, "nothing kept");
     }
 }

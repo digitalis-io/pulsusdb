@@ -3,7 +3,7 @@
 //! its recent store holds for a PromQL instant query.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -11,6 +11,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
+use pulsus_read::metrics::read_cache::ReadCache;
 use pulsus_recent::peer::{Peers, SAMPLES_PATH, SECRET_HEADER, SUMMARY_PATH, ServedResult};
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
@@ -34,6 +35,9 @@ pub(crate) struct PeerState {
     /// in production.
     #[doc(hidden)]
     pub hold: Option<Arc<tokio::sync::Notify>>,
+    /// Issue #917 stage 3: the read cache a cache call is answered from,
+    /// set once the reconnect loop builds it.
+    pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
 }
 
 /// The listener: one handler for its two calls, so none of them is a
@@ -239,6 +243,7 @@ mod tests {
             slots: Arc::new(Semaphore::new(1)),
             limit,
             hold: None,
+            read_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -257,5 +262,92 @@ mod tests {
         let resp = router(st.clone()).oneshot(req).await.expect("a response");
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(st.peers.served_total(ServedResult::OverLimit), 1);
+    }
+
+    /// **L1**: a cache call is answered `404` until the read cache exists,
+    /// then with the entry it keeps.
+    #[tokio::test]
+    async fn l1_a_cache_call_is_answered_from_the_read_cache() {
+        use pulsus_read::metrics::exec::ReadMix;
+        use pulsus_read::metrics::promql_cache_peer::{decode_entry, encode_ask};
+        use pulsus_read::metrics::read_cache::{
+            CacheKey, Entry, Points, PollRead, ReadCacheConfig,
+        };
+        use pulsus_recent::peer::{CACHE_PATH, Reserve};
+
+        let st = state(1 << 20);
+        let now = wall_ms();
+        let start = (now - 1_800_000).div_euclid(15_000) * 15_000;
+        let key = CacheKey {
+            tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            query: Arc::from("sum by (job) (rate(m[1m]))"),
+            step_ms: 15_000,
+            phase_ms: 0,
+            lookback_ms: 300_000,
+            resolution_ms: 0,
+            levels_id: 0,
+        };
+        let call = || {
+            let body = wire::gzip(&encode_ask(&key, start, &["db".to_string()], u64::MAX));
+            axum::http::Request::post(CACHE_PATH)
+                .header(SECRET_HEADER, SECRET)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(body))
+                .expect("a request")
+        };
+        let resp = router(st.clone())
+            .oneshot(call())
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "no read cache yet");
+        assert_eq!(st.peers.served_total(ServedResult::Absent), 1);
+
+        let cache = ReadCache::new(ReadCacheConfig {
+            budget_bytes: 1 << 20,
+            tenant_share_pct: 100,
+            clustered: false,
+        });
+        cache.commit_poll(PollRead {
+            lag: None,
+            watermarks: None,
+            shard_watermarks: Vec::new(),
+            identity: (now, vec!["db".to_string()]),
+        });
+        let all: Arc<[(i64, f64)]> = Arc::from(
+            (0..5)
+                .map(|k| (start + 15_000 * k, k as f64 + 0.5))
+                .collect::<Vec<_>>(),
+        );
+        let e = Entry {
+            series: vec![(
+                vec![("job".to_string(), "j0".to_string())],
+                Points::Flat(all, 0..5),
+            )],
+            c0_ms: start,
+            c1_ms: start + 60_000,
+            first_fill_ms: now - 1_000,
+            bytes: 0,
+            reads: ReadMix::Unrouted,
+        };
+        cache.store(key.clone(), e.clone(), cache.generation());
+        assert!(cache.lookup(&key).is_some(), "stored");
+        let _ = st.read_cache.set(Arc::new(cache));
+        let resp = router(st.clone())
+            .oneshot(call())
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let zipped = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        let raw = wire::gunzip(&zipped, 1 << 20).expect("gzip");
+        let reserve = Reserve::new(
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            u64::MAX,
+            u64::MAX,
+        );
+        let (got, _hold) = decode_entry(&raw, &key, &reserve).expect("an entry");
+        assert_eq!(got, e, "the entry sent");
+        assert_eq!(st.peers.served_total(ServedResult::Ok), 1);
     }
 }

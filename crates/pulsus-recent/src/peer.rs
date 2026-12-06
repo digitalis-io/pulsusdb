@@ -22,6 +22,8 @@ pub const SECRET_HEADER: &str = "x-pulsus-peer-secret";
 pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 /// The samples call.
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
+/// The read cache call (issue #917 stage 3).
+pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
 /// How often each other peer's status is read.
 pub const PULL_EVERY: Duration = Duration::from_secs(2);
 /// How long one status call may take.
@@ -97,20 +99,22 @@ pub enum PeerFailure {
     Decode,
 }
 
-/// The two calls.
+/// The three calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Summary,
     Samples,
+    Cache,
 }
 
 impl Call {
-    pub const ALL: [Call; 2] = [Call::Summary, Call::Samples];
+    pub const ALL: [Call; 3] = [Call::Summary, Call::Samples, Call::Cache];
 
     pub fn label(self) -> &'static str {
         match self {
             Call::Summary => "summary",
             Call::Samples => "samples",
+            Call::Cache => "cache",
         }
     }
 }
@@ -125,10 +129,12 @@ pub enum CallResult {
     Unauthorized,
     Timeout,
     Error,
+    /// A cache call answered `404`, or with an entry the asker cannot use.
+    Absent,
 }
 
 impl CallResult {
-    pub const ALL: [CallResult; 7] = [
+    pub const ALL: [CallResult; 8] = [
         CallResult::Ok,
         CallResult::Incomplete,
         CallResult::OverLimit,
@@ -136,6 +142,7 @@ impl CallResult {
         CallResult::Unauthorized,
         CallResult::Timeout,
         CallResult::Error,
+        CallResult::Absent,
     ];
 
     pub fn label(self) -> &'static str {
@@ -147,6 +154,7 @@ impl CallResult {
             CallResult::Unauthorized => "unauthorized",
             CallResult::Timeout => "timeout",
             CallResult::Error => "error",
+            CallResult::Absent => "absent",
         }
     }
 
@@ -173,16 +181,19 @@ pub enum ServedResult {
     Busy,
     Unauthorized,
     Error,
+    /// A cache call answered `404`.
+    Absent,
 }
 
 impl ServedResult {
-    pub const ALL: [ServedResult; 6] = [
+    pub const ALL: [ServedResult; 7] = [
         ServedResult::Ok,
         ServedResult::Incomplete,
         ServedResult::OverLimit,
         ServedResult::Busy,
         ServedResult::Unauthorized,
         ServedResult::Error,
+        ServedResult::Absent,
     ];
 
     pub fn label(self) -> &'static str {
@@ -193,6 +204,7 @@ impl ServedResult {
             ServedResult::Busy => "busy",
             ServedResult::Unauthorized => "unauthorized",
             ServedResult::Error => "error",
+            ServedResult::Absent => "absent",
         }
     }
 }
@@ -218,11 +230,11 @@ struct Other {
 /// The counters a call's future updates after the call returns.
 struct Counters {
     /// Per other peer, per [`Call`], per [`CallResult`].
-    calls: Vec<[[AtomicU64; 7]; 2]>,
+    calls: Vec<[[AtomicU64; 8]; 3]>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     call_seconds: Buckets,
-    served: [AtomicU64; 6],
+    served: [AtomicU64; 7],
     serve_cpu: Buckets,
 }
 
@@ -369,6 +381,13 @@ impl Peers {
         })
     }
 
+    /// Other peer `i` reported this build and peer list within the last
+    /// [`READY_AGE_MS`].
+    pub fn ready_one(&self, i: usize, now_ms: i64) -> bool {
+        let _ = (i, now_ms);
+        false
+    }
+
     /// The other peers' names, in list order; a samples call's index is
     /// its place here.
     pub fn others(&self) -> Vec<&str> {
@@ -459,6 +478,25 @@ impl Peers {
         self.count(peer, Call::Samples, result);
     }
 
+    /// One cache call per index of `ready` in [`Peers::others`], all sent
+    /// at once.
+    #[allow(clippy::type_complexity)]
+    pub fn cache(
+        &self,
+        body: Bytes,
+        reserve: Arc<Reserve>,
+        ready: &[usize],
+    ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Option<(Vec<u8>, Hold)>, PeerFailure>)>>
+    {
+        let _ = (body, reserve, ready);
+        FuturesUnordered::new()
+    }
+
+    /// Counts one cache call to `peer` with `result`.
+    pub fn record_cache(&self, peer: usize, result: CallResult) {
+        let _ = (peer, result);
+    }
+
     /// `pulsus_peer_calls_total{peer, call, result}`.
     pub fn calls_total(&self, peer: &str, call: Call, result: CallResult) -> u64 {
         self.others
@@ -498,6 +536,59 @@ impl Peers {
     pub fn serve_cpu(&self) -> &Buckets {
         &self.counters.serve_cpu
     }
+}
+
+/// One ask's share of a pool of bytes: [`Reserve::take`] succeeds only
+/// while both the ask's allowance and the pool's cap hold.
+pub struct Reserve {
+    pool: Arc<AtomicU64>,
+    cap: u64,
+    allowance: u64,
+    mine: Arc<AtomicU64>,
+}
+
+impl Reserve {
+    pub fn new(pool: Arc<AtomicU64>, cap: u64, allowance: u64) -> Self {
+        Reserve {
+            pool,
+            cap,
+            allowance,
+            mine: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// `n` bytes of the allowance and the pool, released when the
+    /// returned [`Hold`] is dropped.
+    pub fn take(&self, n: u64) -> Option<Hold> {
+        let _ = (n, &self.pool, self.cap, self.allowance, &self.mine);
+        None
+    }
+}
+
+/// Bytes taken from a [`Reserve`], given back when dropped.
+pub struct Hold {
+    pool: Arc<AtomicU64>,
+    mine: Arc<AtomicU64>,
+    n: u64,
+}
+
+impl Hold {
+    /// The bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.n
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = (&self.pool, &self.mine);
+    }
+}
+
+/// TEST SEAM: the bytes `pool` holds now.
+#[doc(hidden)]
+pub fn pool_held(pool: &AtomicU64) -> u64 {
+    pool.load(Ordering::SeqCst)
 }
 
 /// The clock the memory route measures its peer deadline on.
