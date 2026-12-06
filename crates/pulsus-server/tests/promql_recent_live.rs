@@ -886,3 +886,177 @@ async fn s16_a_window_before_the_start_bound_declines() {
     settle(&r.a, &r.z, 50);
     declined(&r, S1_QUERY, t, "incomplete", Some(1)).await;
 }
+
+// -- stage 2: range requests ----------------------------------------------
+
+impl Server {
+    /// A `query_range` request, with `extra` appended and `headers` sent.
+    fn query_range(
+        &self,
+        q: &str,
+        start: i64,
+        end: i64,
+        step_s: u32,
+        extra: &str,
+        headers: &[(&str, &str)],
+    ) -> Resp {
+        let path = format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step={step_s}{extra}",
+            encode(q),
+            secs(start),
+            secs(end)
+        );
+        http(self.port, "GET", &path, headers, b"")
+    }
+
+    /// Every `pulsus_recent_range_requests_total` count, by outcome.
+    fn range_outcomes(&self) -> Vec<(String, u64)> {
+        OUTCOMES
+            .iter()
+            .map(|o| {
+                (
+                    o.to_string(),
+                    self.metric(&format!(
+                        "pulsus_recent_range_requests_total{{outcome=\"{o}\"}}"
+                    )),
+                )
+            })
+            .collect()
+    }
+}
+
+/// The statements one request sent, by its `X-Pulsus-Query-Id`: each
+/// initial statement that ended, in any terminal state, once the query log
+/// stops changing.
+async fn statement_count(db: &str, id: &str) -> usize {
+    let c = client(db).await;
+    let sql = format!(
+        "SELECT toString(count()) AS s FROM (SELECT query_id FROM system.query_log \
+         WHERE log_comment = '{id}' AND is_initial_query AND type IN ('QueryFinish', \
+         'ExceptionBeforeStart', 'ExceptionWhileProcessing') \
+         GROUP BY query_id, query_start_time_microseconds)"
+    );
+    let mut previous: Option<usize> = None;
+    for _ in 0..30 {
+        exec(&c, "SYSTEM FLUSH LOGS").await;
+        let n: usize = c
+            .query_strings(&sql, &QuerySettings::new().set("log_comment", "t917-log"))
+            .await
+            .expect("query_log")
+            .first()
+            .and_then(|v| v.parse().ok())
+            .expect("a count");
+        if previous == Some(n) {
+            return n;
+        }
+        previous = Some(n);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the query log never settled for {id}");
+}
+
+/// **Sr-http**: a range request is offered to the memory route through the
+/// handler: served with no statement and `X-Pulsus-Recent: served`; with
+/// `stats` or explain it is not offered, and says `request`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sr_http_a_range_request_is_served_from_memory() {
+    skip_unless_live!();
+    let a_port: u16 = 31_962;
+    let z_port: u16 = 31_963;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srh_it")).await;
+    let r = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let t = load_f50(&r, &[]);
+    let q = "sum by (job) (rate(m[20s]))";
+    let before = r.a.range_outcomes();
+    let ra = r.a.query_range(q, t - 20_000, t, 5, "", &[]);
+    let after = r.a.range_outcomes();
+    let rz = r.z.query_range(q, t - 20_000, t, 5, "", &[]);
+    assert_eq!(ra.status, 200, "A: {}", ra.body);
+    assert_eq!(rz.status, 200, "Z: {}", rz.body);
+    assert!(ra.body == rz.body, "A: {}\nZ: {}", ra.body, rz.body);
+    assert_eq!(ra.header("x-pulsus-recent"), Some("served"));
+    assert_eq!(ra.header("x-pulsus-read-cache"), Some("bypass"));
+    assert_eq!(moved(&before, &after), [("served".to_string(), 1)]);
+    assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 0, "A");
+    assert_eq!(statement_count(&r.db, &query_id(&rz)).await, 1, "Z");
+    for (extra, headers) in [
+        ("&stats=all", &[][..]),
+        ("", &[("X-Pulsus-Explain", "1")][..]),
+    ] {
+        let before = r.a.range_outcomes();
+        let ra = r.a.query_range(q, t - 20_000, t, 5, extra, headers);
+        let after = r.a.range_outcomes();
+        let rz = r.z.query_range(q, t - 20_000, t, 5, extra, headers);
+        assert_eq!(ra.status, 200, "A {extra} {headers:?}: {}", ra.body);
+        assert_eq!(rz.status, 200, "Z {extra} {headers:?}: {}", rz.body);
+        assert_eq!(
+            ra.header("x-pulsus-recent"),
+            Some("request"),
+            "{extra} {headers:?}"
+        );
+        assert_eq!(
+            moved(&before, &after),
+            [("request".to_string(), 1)],
+            "{extra} {headers:?}"
+        );
+        assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 1, "A");
+        assert_eq!(statement_count(&r.db, &query_id(&rz)).await, 1, "Z");
+    }
+}
+
+/// **Sr-kept**: a range request the read cache answers from kept points
+/// alone evaluates nothing: no `X-Pulsus-Recent`, nothing counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sr_kept_a_fully_kept_answer_counts_nothing() {
+    skip_unless_live!();
+    let a_port: u16 = 31_964;
+    let z_port: u16 = 31_965;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_srk_it")).await;
+    let r = rig(db, a_port, z_port, &[], &[], WAIT_MS);
+    let t0 = load_f50(&r, &[]);
+    wait_until(t0 + 250_000);
+    let first = r.a.query_range("m", t0 - 3_600_000, t0, 60, "", &[]);
+    assert_eq!(first.status, 200, "{}", first.body);
+    let before = r.a.range_outcomes();
+    let ra =
+        r.a.query_range("m", t0 - 3_600_000, t0, 60, "&stats=all", &[]);
+    let after = r.a.range_outcomes();
+    assert_eq!(ra.status, 200, "{}", ra.body);
+    assert_eq!(ra.header("x-pulsus-read-cache"), Some("hit"));
+    assert_eq!(ra.header("x-pulsus-recent"), None);
+    assert_eq!(moved(&before, &after), [], "nothing counted");
+    assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 0);
+}
+
+/// **S14r**: a range evaluation from memory is not refused for
+/// `PULSUS_PROMQL_MAX_SAMPLES`: Z refuses it, A answers it as a server with
+/// the default budget does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s14r_a_range_from_memory_has_no_sample_budget() {
+    skip_unless_live!();
+    let a_port: u16 = 31_966;
+    let z_port: u16 = 31_967;
+    let y_port: u16 = 31_968;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s14r_it")).await;
+    let small = [("PULSUS_PROMQL_MAX_SAMPLES", "10")];
+    let r = rig(db, a_port, z_port, &small, &small, WAIT_MS);
+    let y = Server::spawn(y_port, &r.db, &[]);
+    let t = now_ms();
+    push(r.a.port, &remote_write(&f50(t - 40_000, 8)));
+    settle(&r.a, &r.z, 50);
+    settle(&r.a, &y, 50);
+    let q = "sum_over_time(m[30s])";
+    let before = r.a.range_outcomes();
+    let ra = r.a.query_range(q, t - 10_000, t, 5, "", &[]);
+    let after = r.a.range_outcomes();
+    let rz = r.z.query_range(q, t - 10_000, t, 5, "", &[]);
+    let ry = y.query_range(q, t - 10_000, t, 5, "", &[]);
+    assert_eq!(rz.status, 422, "Z: {}", rz.body);
+    assert_eq!(ry.status, 200, "Y: {}", ry.body);
+    assert_eq!(ra.status, 200, "A: {}", ra.body);
+    assert!(ra.body == ry.body, "A: {}\nY: {}", ra.body, ry.body);
+    assert_eq!(moved(&before, &after), [("served".to_string(), 1)]);
+    assert_eq!(statement_count(&r.db, &query_id(&rz)).await, 1, "Z");
+    assert_eq!(statement_count(&r.db, &query_id(&ry)).await, 1, "Y");
+    assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 0, "A");
+}

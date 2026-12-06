@@ -250,6 +250,34 @@ impl SelectorSpec {
             ),
         }
     }
+
+    /// Issue #917: the window a range evaluation from memory reads, `(lo,
+    /// hi]`. The upper bound is the last grid step (with a governing `@`,
+    /// [`SelectorSpec::fetch_window`]'s), less the offset, plus one
+    /// lookback when `smoothed`; a range selector neither `anchored` nor
+    /// `smoothed` reaches back its range only, every other selector as far
+    /// as [`SelectorSpec::fetch_window`].
+    pub fn memory_window(&self, p: &PlanParams) -> (i64, i64) {
+        let (fetch_lo, fetch_hi) = self.fetch_window(p);
+        let hi = match self.fetch.at_ms {
+            Some(_) => fetch_hi,
+            None => {
+                let last = if p.step_ms > 0 {
+                    p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms
+                } else {
+                    p.end_ms
+                };
+                let upper_extra = if self.smoothed { p.lookback_ms } else { 0 };
+                last - self.fetch.total_offset_ms + upper_extra
+            }
+        };
+        let lo = if self.range_ms.is_some() && !self.anchored && !self.smoothed {
+            fetch_lo + p.lookback_ms
+        } else {
+            fetch_lo
+        };
+        (lo, hi)
+    }
 }
 
 /// What a range-vector function ranges over (issue #83): a bare matrix
@@ -7152,5 +7180,34 @@ mod tests {
         assert!(found("sum_over_time(vector(1)[1h:1s])"));
         assert!(found("info(m)"));
         assert!(found("sum(m) + on() group_left info(m)"));
+    }
+
+    /// Issue #917 (W1): a range evaluation from memory reads each
+    /// selector's window up to the last grid step, not the request's end;
+    /// a range selector neither anchored nor smoothed reaches back its
+    /// range only.
+    #[test]
+    fn memory_window_ends_at_the_last_step() {
+        let s = 1_000_000;
+        let e = s + 8 * 15_000;
+        let p = PlanParams {
+            start_ms: s,
+            end_ms: e + 14_000,
+            step_ms: 15_000,
+            lookback_ms: DEFAULT_LOOKBACK_MS,
+            experimental_functions: true,
+        };
+        let lb = DEFAULT_LOOKBACK_MS;
+        for (q, want) in [
+            ("rate(m[1m])", (s - 60_000, e)),
+            ("m", (s - lb, e)),
+            ("rate(m[1m] anchored)", (s - 60_000 - lb, e)),
+            ("sum_over_time(m[1m] offset 30s)", (s - 90_000, e - 30_000)),
+            ("rate(m[1m] @ 100)", (40_000, 100_000)),
+        ] {
+            let plan = plan(&parse(q).unwrap(), p).unwrap();
+            assert_eq!(plan.selectors.len(), 1, "{q}");
+            assert_eq!(plan.selectors[0].memory_window(&plan.params), want, "{q}");
+        }
     }
 }

@@ -68,7 +68,8 @@ async fn engine_for(
         Some(request) => engine.with_request(request),
         None => engine,
     };
-    // Issue #917: an instant request that may be answered from memory.
+    // Issue #917: an instant request or range evaluation that may be answered
+    // from memory.
     Ok(match &state.recent {
         Some(route) if options.recent => engine.with_recent(Arc::clone(route)),
         _ => engine,
