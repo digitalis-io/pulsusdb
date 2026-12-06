@@ -27,6 +27,7 @@ pub mod histogram_fns;
 pub(crate) mod info;
 pub mod labels;
 pub mod quote;
+mod series_first;
 pub mod staleness;
 pub mod window;
 
@@ -408,6 +409,12 @@ struct EvalCounts {
     finalize_matrix_merge_passes: u64,
     /// Range queries answered by `selector_range` (issue #795).
     direct_selector_ranges: u64,
+    /// Issue #917: aggregate nodes computed series by series before
+    /// stepping ([`series_first::prepare_nodes`]).
+    series_first_nodes: u64,
+    /// Issue #917: range queries whose root range function was answered
+    /// series by series ([`series_first::root_range`]).
+    series_first_roots: u64,
 }
 
 /// [`evaluate`] plus [`EvalCounts`] and the drained [`Annotations`] sink —
@@ -2586,6 +2593,8 @@ fn windowed_range_source(
                 .get_read(*id, tail)
                 .iter()
                 .map(|s| {
+                    #[cfg(test)]
+                    tests::windowed_visits::add(*id);
                     // Issue #155: a series carrying the ST channel windows
                     // sample/ST PAIRS (the stale filter drops the paired
                     // ST too); the overwhelmingly common `None` case takes
@@ -11130,5 +11139,886 @@ mod tests {
             );
             assert!(h1().bytes() > 0, "a histogram holds bytes");
         }
+    }
+
+    // -- issue #917: range aggregations over range functions evaluated
+    //    series by series --
+
+    /// The generated fixture of gate E1 (13,961 series with G3's label
+    /// shape), read from the gate's own program.
+    #[allow(dead_code)]
+    mod e1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/examples/series_first_bench.rs"
+        ));
+    }
+
+    /// Issue #917 Q3: per selector, the series `windowed_range_source` has
+    /// visited on this thread since the last [`windowed_visits::reset`].
+    pub(super) mod windowed_visits {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+
+        thread_local! {
+            static VISITS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+        }
+
+        pub fn add(id: usize) {
+            VISITS.with(|v| *v.borrow_mut().entry(id).or_default() += 1);
+        }
+
+        pub fn reset() {
+            VISITS.with(|v| v.borrow_mut().clear());
+        }
+
+        pub fn get(id: usize) -> u64 {
+            VISITS.with(|v| v.borrow().get(&id).copied().unwrap_or(0))
+        }
+    }
+
+    /// Issue #917: what the series-first route reports to its tests: the
+    /// evaluations it starts after a node's or root's shape passed, and,
+    /// while recording, one event after each charge with the expected
+    /// increment computed here from the structure the route hands over.
+    pub(super) mod sf_probe {
+        use std::cell::{Cell, RefCell};
+
+        use crate::value::{InstantSample, RangeSeries};
+
+        /// One charge of the series-first route.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Kind {
+            Series,
+            Step,
+            Finalize,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub struct Event {
+            pub kind: Kind,
+            /// The bound's held bytes after the charge.
+            pub held: u64,
+            /// What the prepared structures live now hold, recounted.
+            pub prepared: u64,
+            /// The charge this event must have added, where the plan fixes
+            /// it exactly.
+            pub expected: Option<u64>,
+        }
+
+        #[derive(Default)]
+        struct Recorder {
+            events: Vec<Event>,
+            outer_cap: usize,
+        }
+
+        thread_local! {
+            static PREPARATIONS: Cell<u64> = const { Cell::new(0) };
+            static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+        }
+
+        /// A preparation started.
+        pub fn prepared() {
+            PREPARATIONS.with(|c| c.set(c.get() + 1));
+        }
+
+        /// Preparations since the last call; resets the count.
+        pub fn take_preparations() -> u64 {
+            PREPARATIONS.with(|c| c.replace(0))
+        }
+
+        pub fn start() {
+            RECORDER.with(|r| *r.borrow_mut() = Some(Recorder::default()));
+        }
+
+        pub fn stop() -> Vec<Event> {
+            RECORDER.with(|r| r.borrow_mut().take().map(|r| r.events).unwrap_or_default())
+        }
+
+        fn push(kind: Kind, held: u64, prepared: u64, expected: Option<u64>) {
+            RECORDER.with(|r| {
+                if let Some(r) = r.borrow_mut().as_mut() {
+                    r.events.push(Event {
+                        kind,
+                        held,
+                        prepared,
+                        expected,
+                    });
+                }
+            });
+        }
+
+        /// After a series' charge.
+        pub fn on_series(held: u64, prepared: u64) {
+            push(Kind::Series, held, prepared, None);
+        }
+
+        /// After an output step's charge: `outer` holds every step vector
+        /// built so far, the newest last.
+        pub fn on_step(held: u64, prepared: u64, outer: &Vec<Vec<InstantSample>>) {
+            let growth = RECORDER.with(|r| {
+                r.borrow_mut().as_mut().map_or(0, |r| {
+                    let g = outer.capacity() - r.outer_cap;
+                    r.outer_cap = outer.capacity();
+                    g
+                })
+            });
+            let step = outer.last().expect("a step vector");
+            let expected = step.capacity() * std::mem::size_of::<InstantSample>()
+                + step
+                    .iter()
+                    .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
+                    .sum::<usize>()
+                + growth * std::mem::size_of::<Vec<InstantSample>>();
+            push(Kind::Step, held, prepared, Some(expected as u64));
+        }
+
+        /// After the charge for the matrix the finalizer builds from `m`.
+        pub fn on_finalize(held: u64, prepared: u64, m: &[RangeSeries]) {
+            let n = m.len();
+            let expected = n * std::mem::size_of::<RangeSeries>()
+                + m.iter()
+                    .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
+                    .sum::<usize>()
+                + n * (std::mem::size_of::<(super::SeriesIdentity, usize)>() + 1);
+            push(Kind::Finalize, held, prepared, Some(expected as u64));
+        }
+    }
+
+    /// Experimental functions on.
+    fn params_exp(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
+        PlanParams {
+            experimental_functions: true,
+            ..params(start_ms, end_ms, step_ms)
+        }
+    }
+
+    type Routed = Result<(QueryValue, EvalCounts, Annotations), PromqlError>;
+
+    /// A routed result projected for exact comparison: the value to bits
+    /// (labels, name, verdict, per point time, value bits and whether it is
+    /// a histogram), the rendered annotations, or the error's text.
+    fn sf_projection(q: &str, r: &Routed) -> String {
+        match r {
+            Err(e) => format!("error: {e}"),
+            Ok((v, _, a)) => {
+                let rendered = a.as_strings(q, 1_000, 1_000);
+                match v {
+                    QueryValue::Matrix(_) => format!("{:?} {rendered:?}", bits(v)),
+                    other => format!("{other:?} {rendered:?}"),
+                }
+            }
+        }
+    }
+
+    /// `q` through `evaluate` and through the step loop: both answers equal
+    /// (§3.2) and the evaluate route's counts.
+    fn sf_both(q: &str, planned: &QueryPlan, data: &SeriesData) -> (Routed, EvalCounts) {
+        let new = evaluate_counted(planned, data);
+        let old = evaluate_step_loop(planned, data);
+        assert_eq!(
+            sf_projection(q, &new),
+            sf_projection(q, &old),
+            "{q}: evaluate and the step loop"
+        );
+        let counts = new.as_ref().map(|(_, c, _)| *c).unwrap_or_default();
+        (new, counts)
+    }
+
+    /// The float values of a one-series matrix, by step.
+    fn sf_values(r: &Routed) -> Vec<f64> {
+        let Ok((QueryValue::Matrix(m), _, _)) = r else {
+            panic!("a matrix: {r:?}");
+        };
+        assert!(m.len() <= 1, "one series at most: {m:?}");
+        m.first()
+            .map(|s| s.points.iter().map(|p| p.v).collect())
+            .unwrap_or_default()
+    }
+
+    /// **Q1a–Q1c (issue #917)**: a group's members fold in fetch order, and
+    /// the first equal extremum stays. One step, three series.
+    #[test]
+    fn a_prepared_aggregate_folds_in_fetch_order() {
+        let cases: [(&str, [f64; 3], u64); 3] = [
+            (
+                "avg by () (last_over_time(m[1m]))",
+                [9.5, 7.9, 8.4],
+                0x4021_3333_3333_3334,
+            ),
+            (
+                "sum(last_over_time(m[1m]))",
+                [f64::MAX, f64::MAX, -f64::MAX],
+                0x7ff0_0000_0000_0000,
+            ),
+            (
+                "min(last_over_time(m[1m]))",
+                [-0.0, 0.0, 0.0],
+                0x8000_0000_0000_0000,
+            ),
+        ];
+        for (q, values, want) in cases {
+            let series = values
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let job = format!("j{i}");
+                    series(i as u64 + 1, &[("job", job.as_str())], vec![s(60_000, v)])
+                })
+                .collect();
+            let (planned, data) = planned_over(q, params(60_000, 60_000, 1_000), series);
+            let (r, counts) = sf_both(q, &planned, &data);
+            assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+            let got: Vec<u64> = sf_values(&r).iter().map(|v| v.to_bits()).collect();
+            assert_eq!(got, vec![want], "{q}");
+        }
+    }
+
+    /// **Q1d (issue #917)**: a `(group, step)` slot starts at its first
+    /// member's value, not at a seed: a series with a value only at the last
+    /// step counts there alone.
+    #[test]
+    fn a_prepared_slot_starts_at_its_first_member() {
+        let every = |v: f64| (20..=25).map(|k| s(k * 1_000, v)).collect::<Vec<_>>();
+        let series = vec![
+            series(1, &[("job", "a")], every(9.0)),
+            series(2, &[("job", "b")], every(4.0)),
+            series(3, &[("job", "c")], vec![s(25_000, 7.0)]),
+        ];
+        for (q, want) in [
+            (
+                "sum(last_over_time(m[1s]))",
+                [13.0, 13.0, 13.0, 13.0, 13.0, 20.0],
+            ),
+            (
+                "count(last_over_time(m[1s]))",
+                [2.0, 2.0, 2.0, 2.0, 2.0, 3.0],
+            ),
+        ] {
+            let (planned, data) = planned_over(q, params(20_000, 25_000, 1_000), series.clone());
+            let (r, counts) = sf_both(q, &planned, &data);
+            assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+            assert_eq!(sf_values(&r), want, "{q}");
+        }
+    }
+
+    /// Fixture F-Q: 39 series of `m` in groups by `job` and `le`, and one of
+    /// `n`, 30 samples every 15 s, with a counter reset, a NaN, `-0.0`,
+    /// `+Inf`, a stale marker, a gap longer than the range and a repeated
+    /// `(t, bits)`.
+    fn fixture_fq() -> Vec<FetchedSeries> {
+        const LE: [&str; 5] = ["0.1", "0.5", "1", "5", "+Inf"];
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        (0..40u64)
+            .map(|i| {
+                let mut samples: Vec<Sample> = (0..30i64)
+                    .map(|k| {
+                        let v =
+                            (k * (1 + i as i64 % 3)) as f64 + ((i as i64 * k) % 5) as f64 * 0.25;
+                        s(-150_000 + 15_000 * k, v)
+                    })
+                    .collect();
+                match i {
+                    0 => samples.iter_mut().skip(10).for_each(|x| x.v -= 20.0),
+                    1 => samples[12].v = f64::NAN,
+                    2 => samples.iter_mut().skip(16).take(4).for_each(|x| x.v = -0.0),
+                    3 => samples[15].v = f64::INFINITY,
+                    4 => samples[14].v = stale,
+                    5 => {
+                        samples.drain(8..14);
+                    }
+                    6 => {
+                        let d = samples[9].clone();
+                        samples.insert(9, d);
+                    }
+                    _ => {}
+                }
+                let job = format!("job-{}", i % 4);
+                let instance = format!("host-{i}");
+                let le = LE[i as usize % LE.len()];
+                let labels: [(&str, &str); 3] =
+                    [("instance", &instance), ("job", &job), ("le", le)];
+                let name = if i == 39 { "n" } else { "m" };
+                named_series(name, i + 1, &labels, samples)
+            })
+            .collect()
+    }
+
+    /// Every function the series-first route takes.
+    const SF_FUNCTIONS: [&str; 23] = [
+        "rate",
+        "irate",
+        "increase",
+        "delta",
+        "avg_over_time",
+        "min_over_time",
+        "max_over_time",
+        "sum_over_time",
+        "count_over_time",
+        "stddev_over_time",
+        "stdvar_over_time",
+        "last_over_time",
+        "present_over_time",
+        "first_over_time",
+        "mad_over_time",
+        "ts_of_min_over_time",
+        "ts_of_max_over_time",
+        "ts_of_first_over_time",
+        "ts_of_last_over_time",
+        "idelta",
+        "resets",
+        "changes",
+        "deriv",
+    ];
+
+    /// A step vector projected to bits.
+    #[allow(clippy::type_complexity)]
+    fn sf_vector_bits(v: &[InstantSample]) -> Vec<(Labels, Option<String>, bool, i64, u64, bool)> {
+        v.iter()
+            .map(|s| {
+                (
+                    s.labels.clone(),
+                    s.metric_name.clone(),
+                    s.drop_name,
+                    s.t_ms,
+                    s.v.to_bits(),
+                    s.h.is_some(),
+                )
+            })
+            .collect()
+    }
+
+    /// **Q1e (issue #917)**: every eligible function, at the root and under
+    /// each operator and grouping, answers on the series-first route exactly
+    /// as the step loop answers; and each prepared step vector is the
+    /// aggregation of the step loop's input vector at that step.
+    #[test]
+    fn every_eligible_function_answers_as_the_step_loop() {
+        let p = params_exp(0, 300_000, 15_000);
+        let sel = r#"{__name__=~"m|n"}[1m]"#;
+        for f in SF_FUNCTIONS {
+            let q = format!("{f}({sel})");
+            let (planned, data) = planned_over(&q, p, fixture_fq());
+            let (_, counts) = sf_both(&q, &planned, &data);
+            assert_eq!(
+                counts.series_first_roots, 1,
+                "{q}: answered series by series"
+            );
+            for op in ["sum", "avg", "min", "max", "count", "group"] {
+                for grouping in [" by (job)", " by (le)", " without (le)", ""] {
+                    let q = format!("{op}{grouping} ({f}({sel}))");
+                    let (planned, data) = planned_over(&q, p, fixture_fq());
+                    let (_, counts) = sf_both(&q, &planned, &data);
+                    assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+
+                    // Each prepared step vector against `aggregate` over the
+                    // step loop's input vector.
+                    let PlanExpr::Aggregate {
+                        op: agg_op,
+                        expr: input,
+                        grouping: agg_grouping,
+                        expr_pos,
+                        self_pos,
+                        ..
+                    } = &planned.root
+                    else {
+                        panic!("{q}: an aggregate root");
+                    };
+                    let eval_data = EvalData::new(&planned.selectors, &data);
+                    let caches = EvalCaches::default();
+                    let nodes = series_first::prepare_nodes(
+                        &planned.root,
+                        &planned.selectors,
+                        &eval_data,
+                        &planned.params,
+                        &caches,
+                    )
+                    .expect("prepare");
+                    let node = nodes.get(self_pos).unwrap_or_else(|| panic!("{q}: a node"));
+                    let mut t = p.start_ms;
+                    let mut k = 0;
+                    while t <= p.end_ms {
+                        let StepValue::Vector(v) = eval_step(
+                            input,
+                            &planned.selectors,
+                            &eval_data,
+                            t,
+                            p.lookback_ms,
+                            &caches,
+                        )
+                        .expect("step") else {
+                            panic!("{q}: a vector");
+                        };
+                        let mut annos = Annotations::new();
+                        let want = aggregation::aggregate(
+                            *agg_op,
+                            &v,
+                            agg_grouping.as_ref(),
+                            None,
+                            aggregation::AggPos {
+                                expr_pos: *expr_pos,
+                                param_pos: 0,
+                                self_pos: *self_pos,
+                            },
+                            &mut annos,
+                        )
+                        .expect("aggregate");
+                        assert_eq!(
+                            sf_vector_bits(&node.steps[k]),
+                            sf_vector_bits(&want),
+                            "{q}: step {t}"
+                        );
+                        t += p.step_ms;
+                        k += 1;
+                    }
+                    assert_eq!(node.steps.len(), k, "{q}: one vector per step");
+                }
+            }
+        }
+    }
+
+    /// Q2's series: (10 s, 10), (20 s, 20), (25 s, 35).
+    fn q2_series() -> FetchedSeries {
+        series(
+            1,
+            &[],
+            vec![s(10_000, 10.0), s(20_000, 20.0), s(25_000, 35.0)],
+        )
+    }
+
+    /// Q2's grid: seconds 20 to 25, step 1 s.
+    fn q2_params() -> PlanParams {
+        params_exp(20_000, 25_000, 1_000)
+    }
+
+    /// One Q2 case: `q` over `series`, the plan edited by `edit`, data by
+    /// `edit_data`; both routes equal; returns the answer, the counts and
+    /// the preparations started.
+    fn q2_case(
+        q: &str,
+        series: Vec<FetchedSeries>,
+        edit: impl FnOnce(&mut QueryPlan),
+        edit_data: impl FnOnce(&QueryPlan, &mut SeriesData),
+    ) -> (Routed, EvalCounts, u64) {
+        let (mut planned, mut data) = planned_over(q, q2_params(), series);
+        edit(&mut planned);
+        edit_data(&planned, &mut data);
+        sf_probe::take_preparations();
+        let new = evaluate_counted(&planned, &data);
+        let prepared = sf_probe::take_preparations();
+        let old = evaluate_step_loop(&planned, &data);
+        assert_eq!(
+            sf_projection(q, &new),
+            sf_projection(q, &old),
+            "{q}: evaluate and the step loop"
+        );
+        let counts = new.as_ref().map(|(_, c, _)| *c).unwrap_or_default();
+        (new, counts, prepared)
+    }
+
+    fn no_edit(_: &mut QueryPlan) {}
+    fn no_data_edit(_: &QueryPlan, _: &mut SeriesData) {}
+
+    /// The `self_pos` of the root aggregate.
+    fn root_self_pos(planned: &QueryPlan) -> usize {
+        match &planned.root {
+            PlanExpr::Aggregate { self_pos, .. } => *self_pos,
+            other => panic!("an aggregate root: {other:?}"),
+        }
+    }
+
+    /// **Q2 (issue #917)**: each exclusion of §3.1 leaves the node or root to
+    /// the step loop, and the answer is the step loop's.
+    #[test]
+    fn each_exclusion_leaves_the_step_loop_to_answer() {
+        let ones = vec![1.0, 1.0, 1.0, 1.0, 1.0, 3.0];
+        // The eligible control, at the root and under `sum`.
+        for (q, roots, nodes) in [("irate(m[20s])", 1, 0), ("sum(irate(m[20s]))", 0, 1)] {
+            let (r, c, _) = q2_case(q, vec![q2_series()], no_edit, no_data_edit);
+            assert_eq!(sf_values(&r), ones, "{q}");
+            assert_eq!(
+                (c.series_first_roots, c.series_first_nodes),
+                (roots, nodes),
+                "{q}: the control is taken"
+            );
+        }
+        let none = |c: &EvalCounts, q: &str| {
+            assert_eq!(
+                (c.series_first_roots, c.series_first_nodes),
+                (0, 0),
+                "{q}: left to the step loop"
+            );
+        };
+        for q in ["irate(m[20s])", "sum(irate(m[20s]))"] {
+            // Start timestamps.
+            let mut st = q2_series();
+            st.start_ts = Some(vec![1_000, 19_000, 0]);
+            let (r, c, _) = q2_case(q, vec![st], no_edit, no_data_edit);
+            assert_eq!(sf_values(&r)[0], 2.0, "{q}: start timestamps");
+            none(&c, q);
+            // A 5 s fill.
+            let (r, c, prep) = q2_case(
+                q,
+                vec![q2_series()],
+                |p| {
+                    p.selectors[0].fill = Some(crate::plan::SelectorFill {
+                        width_ms: 5_000,
+                        until_ms: 25_000,
+                        tail_range_ms: None,
+                    });
+                },
+                no_data_edit,
+            );
+            assert_eq!(
+                sf_values(&r),
+                vec![1.0, 3.0, 3.0, 3.0, 3.0, 3.0],
+                "{q}: fill"
+            );
+            none(&c, q);
+            assert_eq!(prep, 0, "{q}: fill");
+            // An overlay touching the window.
+            let mut ov = q2_series();
+            ov.raw_overlay = Some(crate::value::RawOverlay {
+                pieces: vec![(0, 30_000)],
+                samples: vec![s(10_000, 10.0), s(20_000, 50.0)],
+            });
+            let (r, c, _) = q2_case(q, vec![ov], no_edit, no_data_edit);
+            assert_eq!(sf_values(&r), vec![4.0; 6], "{q}: overlay");
+            none(&c, q);
+        }
+        // `@`.
+        for q in ["irate(m[20s] @ 20)", "sum(irate(m[20s] @ 20))"] {
+            let (r, c, prep) = q2_case(q, vec![q2_series()], no_edit, no_data_edit);
+            assert_eq!(sf_values(&r), vec![1.0; 6], "{q}");
+            none(&c, q);
+            assert_eq!(prep, 0, "{q}");
+        }
+        // A pushed node.
+        let q = "sum(irate(m[20s]))";
+        let (r, c, prep) = q2_case(q, vec![q2_series()], no_edit, |planned, data| {
+            let steps = (20..=25)
+                .map(|k| {
+                    vec![InstantSample {
+                        labels: Labels::default(),
+                        metric_name: None,
+                        drop_name: true,
+                        t_ms: k * 1_000,
+                        v: 77.0,
+                        h: None,
+                    }]
+                })
+                .collect();
+            data.insert_pushed(
+                root_self_pos(planned),
+                PushedNode {
+                    start_ms: 20_000,
+                    step_ms: 1_000,
+                    steps,
+                    annotations: Annotations::new(),
+                },
+            );
+        });
+        assert_eq!(sf_values(&r), vec![77.0; 6], "{q}: pushed");
+        none(&c, q);
+        assert_eq!(prep, 0, "{q}: pushed");
+        // The range read wider than written.
+        for q in ["increase(m[20s])", "sum(increase(m[20s]))"] {
+            let (r, c, _) = q2_case(q, vec![q2_series()], no_edit, no_data_edit);
+            assert_eq!(sf_values(&r)[0], 20.0, "{q}: unscaled");
+            assert_eq!(c.series_first_roots + c.series_first_nodes, 1, "{q}");
+            let (r, c, prep) = q2_case(
+                q,
+                vec![q2_series()],
+                |p| p.selectors[0].written_range_ms = Some(10_000),
+                no_data_edit,
+            );
+            assert_eq!(sf_values(&r)[0], 10.0, "{q}: scaled");
+            none(&c, q);
+            assert_eq!(prep, 0, "{q}: scaled");
+        }
+        // A lone sample: plain `rate` answers nothing; `anchored` and
+        // `smoothed` six zeros.
+        let lone = || vec![series(1, &[], vec![s(20_000, 20.0)])];
+        let (r, c, _) = q2_case("rate(m[20s])", lone(), no_edit, no_data_edit);
+        assert_eq!(sf_values(&r), Vec::<f64>::new(), "plain rate");
+        assert_eq!(c.series_first_roots, 1, "plain rate is taken");
+        for q in ["rate(m[20s] anchored)", "rate(m[20s] smoothed)"] {
+            let (r, c, prep) = q2_case(q, lone(), no_edit, no_data_edit);
+            assert_eq!(sf_values(&r), vec![0.0; 6], "{q}");
+            none(&c, q);
+            assert_eq!(prep, 0, "{q}");
+        }
+        // A histogram in place of the middle float.
+        let q = "sum(rate(m[1m]))";
+        let mixed = series(
+            1,
+            &[],
+            vec![s(10_000, 10.0), Sample::hist(20_000, h1()), s(25_000, 35.0)],
+        );
+        let (r, c, _) = q2_case(q, vec![mixed], no_edit, no_data_edit);
+        let Ok((QueryValue::Matrix(m), _, a)) = &r else {
+            panic!("{q}: {r:?}");
+        };
+        assert!(m.is_empty(), "{q}: {m:?}");
+        assert_eq!(
+            a.as_strings(q, 10, 10).0,
+            vec![
+                r#"PromQL warning: encountered a mix of histograms and floats for metric name "m" (1:10)"#
+            ],
+            "{q}"
+        );
+        none(&c, q);
+        // Operators with a parameter.
+        let two = || {
+            vec![
+                series(1, &[("job", "a")], vec![s(20_000, 9.0), s(25_000, 9.0)]),
+                series(2, &[("job", "b")], vec![s(20_000, 4.0), s(25_000, 4.0)]),
+            ]
+        };
+        for (q, want) in [
+            ("topk(1, last_over_time(m[20s]))", 9.0),
+            ("quantile(0.5, last_over_time(m[20s]))", 6.5),
+        ] {
+            let (r, c, prep) = q2_case(q, two(), no_edit, no_data_edit);
+            assert_eq!(sf_values(&r), vec![want; 6], "{q}");
+            none(&c, q);
+            assert_eq!(prep, 0, "{q}");
+        }
+        // Two series with one full identity.
+        let (r, c, _) = q2_case(
+            "irate(m[20s])",
+            vec![
+                q2_series(),
+                FetchedSeries {
+                    fingerprint: Fingerprint::from_raw(2),
+                    ..q2_series()
+                },
+            ],
+            no_edit,
+            no_data_edit,
+        );
+        assert_eq!(sf_values(&r).len(), 12, "one series of twelve points");
+        none(&c, "two series with one identity");
+        // Inside a subquery.
+        let q = "max_over_time((sum(rate(m[1m])) * 2)[5s:1s])";
+        let (r, c, prep) = q2_case(q, vec![q2_series()], no_edit, no_data_edit);
+        assert_eq!(
+            sf_values(&r),
+            vec![
+                0.5,
+                0.5333333333333333,
+                0.5666666666666667,
+                0.6000000000000001,
+                0.6333333333333333,
+                1.0416666666666665
+            ],
+            "{q}"
+        );
+        none(&c, q);
+        assert_eq!(prep, 0, "{q}: nothing prepared inside a subquery");
+        // Below `info()`.
+        let q = "info(sum(irate(m[20s])))";
+        let (r, c, prep) = q2_case(q, vec![q2_series()], no_edit, no_data_edit);
+        assert_eq!(sf_values(&r), ones, "{q}");
+        none(&c, q);
+        assert_eq!(prep, 0, "{q}: nothing prepared below info()");
+        // Histogram statistics over float data.
+        let q = "sum(irate(m[20s]))";
+        let (r, c, prep) = q2_case(
+            q,
+            vec![q2_series()],
+            |p| p.selectors[0].histogram_stats = true,
+            no_data_edit,
+        );
+        assert_eq!(sf_values(&r), ones, "{q}: histogram statistics");
+        none(&c, q);
+        assert_eq!(prep, 0, "{q}: histogram statistics");
+    }
+
+    /// Q3's input: 2,000 series per selector `a` (id 0) and `b` (id 1),
+    /// every 15 s.
+    fn q3_planned(q: &str) -> (QueryPlan, SeriesData) {
+        let make = |base: u64| -> Vec<FetchedSeries> {
+            (0..2_000u64)
+                .map(|i| {
+                    let instance = format!("host-{i}");
+                    series(
+                        base + i,
+                        &[("instance", instance.as_str())],
+                        (0..30)
+                            .map(|k| s(-150_000 + 15_000 * k, k as f64))
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
+        let planned = plan(
+            &crate::parser::parse(q).unwrap(),
+            params(0, 300_000, 15_000),
+        )
+        .expect("plan");
+        let mut data = SeriesData::new();
+        data.insert(0, make(0));
+        data.insert(1, make(10_000));
+        (planned, data)
+    }
+
+    /// **Q3 (issue #917)**: the series-first route windows no series per
+    /// step; the step loop windows each at every step; a step-invariant
+    /// branch beside a prepared node is windowed once.
+    #[test]
+    fn the_series_first_route_windows_nothing_per_step() {
+        for (q, root) in [
+            ("rate(a[1m])", true),
+            ("sum_over_time(a[1m])", true),
+            ("sum(rate(a[1m]))", false),
+            ("sum by (instance) (sum_over_time(a[1m]))", false),
+        ] {
+            let (planned, data) = q3_planned(q);
+            windowed_visits::reset();
+            let (_, counts, _) = evaluate_counted(&planned, &data).expect("evaluate");
+            assert_eq!(windowed_visits::get(0), 0, "{q}: series-first windows");
+            let taken = if root {
+                counts.series_first_roots
+            } else {
+                counts.series_first_nodes
+            };
+            assert_eq!(taken, 1, "{q}: taken");
+            windowed_visits::reset();
+            evaluate_step_loop(&planned, &data).expect("step loop");
+            assert_eq!(windowed_visits::get(0), 42_000, "{q}: step loop windows");
+        }
+        let q = "sum(rate(a[1m])) + sum(rate(b[1m] @ 100))";
+        let (planned, data) = q3_planned(q);
+        windowed_visits::reset();
+        let (_, counts, _) = evaluate_counted(&planned, &data).expect("evaluate");
+        assert_eq!(counts.series_first_nodes, 1, "{q}: one node prepared");
+        assert_eq!(windowed_visits::get(0), 0, "{q}: a");
+        assert_eq!(windowed_visits::get(1), 2_000, "{q}: b, once");
+    }
+
+    /// E1's fixture with only its last sample per series.
+    fn e1_one_sample() -> Vec<FetchedSeries> {
+        e1::fixture()
+            .into_iter()
+            .map(|s| FetchedSeries {
+                samples: vec![s.samples.last().expect("a sample").clone()],
+                ..s
+            })
+            .collect()
+    }
+
+    /// **MB1 (a), issue #917**: after every series and every output step,
+    /// the bound holds at least what the prepared structures hold, less one
+    /// series' scratch; each output step and the finalizer's matrix add
+    /// exactly their bytes.
+    #[test]
+    fn the_series_first_route_charges_what_it_holds() {
+        let m = e1::METRIC;
+        let cases: Vec<(String, Vec<FetchedSeries>, bool)> = vec![
+            (
+                format!("sum without (le) (rate({m}[5m]))"),
+                e1::fixture(),
+                true,
+            ),
+            (format!("rate({m}[5m])"), e1::fixture(), false),
+            (format!("rate({m}[5m])"), e1_one_sample(), false),
+        ];
+        for (q, series, node) in cases {
+            let scratch = series
+                .iter()
+                .map(|s| s.samples.len() * std::mem::size_of::<Sample>())
+                .max()
+                .unwrap_or(0) as i64;
+            let n_series = series.len();
+            let (planned, data) = planned_over(&q, e1::range_params(), series);
+            let bound = ByteBound::new(0, u64::MAX);
+            sf_probe::start();
+            let r = evaluate_counted_with(
+                &planned,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+                true,
+            );
+            let events = sf_probe::stop();
+            let (value, counts, _) = r.expect("evaluate");
+            if node {
+                assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+            } else {
+                assert_eq!(
+                    counts.series_first_roots, 1,
+                    "{q}: answered series by series"
+                );
+            }
+            let of = |k: sf_probe::Kind| events.iter().filter(|e| e.kind == k).count();
+            assert_eq!(
+                of(sf_probe::Kind::Series),
+                n_series,
+                "{q}: a charge per series"
+            );
+            if node {
+                assert_eq!(of(sf_probe::Kind::Step), 21, "{q}: a charge per step");
+            }
+            let QueryValue::Matrix(out) = &value else {
+                panic!("{q}: a matrix");
+            };
+            if !node {
+                assert_eq!(
+                    of(sf_probe::Kind::Finalize),
+                    usize::from(!out.is_empty()),
+                    "{q}: the finalizer's charge"
+                );
+            }
+            let mut prev = 0u64;
+            for (i, e) in events.iter().enumerate() {
+                assert!(
+                    e.held as i64 >= e.prepared as i64 - scratch,
+                    "{q}: event {i} ({:?}): held {} B, prepared {} B",
+                    e.kind,
+                    e.held,
+                    e.prepared
+                );
+                if let Some(want) = e.expected {
+                    assert_eq!(e.held - prev, want, "{q}: event {i} ({:?})", e.kind);
+                }
+                prev = e.held;
+            }
+        }
+    }
+
+    /// The bytes the memory route counts for merged series (stage 2's
+    /// `merged_bytes`): the vector's slots by capacity, each series'
+    /// samples, labels and name.
+    #[allow(clippy::ptr_arg)] // the vector's capacity is part of the charge
+    fn merged_bytes_of(series: &Vec<FetchedSeries>) -> u64 {
+        (series.capacity() * std::mem::size_of::<FetchedSeries>()) as u64
+            + series
+                .iter()
+                .map(|s| {
+                    (s.samples.capacity() * std::mem::size_of::<Sample>()) as u64
+                        + p1_label_bytes(&s.labels, s.metric_name.as_ref())
+                })
+                .sum::<u64>()
+    }
+
+    /// **MB1 (b), issue #917**: G3 over E1's fixture completes on the
+    /// series-first route within the 32 MiB default, its merged input
+    /// included.
+    #[test]
+    fn g3_completes_series_first_within_the_default_limit() {
+        let series = e1::fixture();
+        let merged = merged_bytes_of(&series);
+        let (_, g3, _) = e1::QUERIES[0];
+        let (planned, data) = planned_over(g3, e1::range_params(), series);
+        let bound = ByteBound::new(merged, 32 << 20);
+        let r = evaluate_counted_with(
+            &planned,
+            &data,
+            CancelToken::never().with_bound(Arc::clone(&bound)),
+            true,
+        );
+        let (_, counts, _) = r.expect("G3 completes");
+        assert_eq!(counts.series_first_nodes, 1, "G3's aggregate prepared");
+        assert!(!bound.tripped(), "held {} B of 32 MiB", bound.held());
     }
 }

@@ -424,6 +424,17 @@ impl AnswerSink for PeerSink<'_> {
     }
 }
 
+/// Issue #917 (D6): one selector's rows from several sources, each source's
+/// run starting at its `(float, histogram)` offset in `starts`, in the
+/// order of today's sort. Not yet built.
+fn merge_sources(
+    floats: Vec<SampleRow>,
+    hists: Vec<HistSampleRow>,
+    _starts: &[(usize, usize)],
+) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
+    (floats, hists)
+}
+
 /// A peer's failed call, as the request's outcome.
 fn failure_outcome(f: PeerFailure) -> Outcome {
     match f {
@@ -1228,6 +1239,194 @@ mod tests {
             merged_bytes(&series) > limit,
             "{} within {limit}",
             merged_bytes(&series)
+        );
+    }
+
+    /// A float row.
+    fn q5_float(fp: u128, t: i64, v: f64) -> SampleRow {
+        SampleRow {
+            fingerprint: Fingerprint::from_raw(fp),
+            unix_milli: t,
+            value: v,
+        }
+    }
+
+    /// A histogram row whose `count` tells sources apart.
+    fn q5_hist(fp: u128, t: i64, count: u64) -> HistSampleRow {
+        HistSampleRow {
+            fingerprint: Fingerprint::from_raw(fp),
+            unix_milli: t,
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0,
+            count,
+            sum: count as f64,
+            pos_span_offsets: vec![],
+            pos_span_lengths: vec![],
+            pos_bucket_deltas: vec![],
+            neg_span_offsets: vec![],
+            neg_span_lengths: vec![],
+            neg_bucket_deltas: vec![],
+            custom_values: vec![],
+            counter_reset_hint: 0,
+        }
+    }
+
+    /// **Q5 (issue #917, D6)**: three sources whose rows interleave in time
+    /// for one id, with equal `(t, bits)` repeats and equal histogram
+    /// stamps, merge into today's sorted order.
+    #[test]
+    fn the_k_way_merge_equals_the_sort() {
+        // Each source's run is ordered, as each source sends it.
+        let runs: [(Vec<SampleRow>, Vec<HistSampleRow>); 3] = [
+            (
+                vec![
+                    q5_float(1, 10, 1.0),
+                    q5_float(1, 40, 4.0),
+                    q5_float(1, 70, 7.0),
+                    q5_float(3, 10, 0.5),
+                ],
+                vec![q5_hist(2, 10, 1), q5_hist(2, 40, 4)],
+            ),
+            (
+                vec![
+                    q5_float(1, 20, 2.0),
+                    q5_float(1, 40, 4.0),
+                    q5_float(1, 40, -4.0),
+                    q5_float(1, 80, 8.0),
+                    q5_float(2, 5, 9.0),
+                ],
+                vec![q5_hist(2, 20, 2), q5_hist(2, 40, 40)],
+            ),
+            (
+                vec![
+                    q5_float(1, 30, 3.0),
+                    q5_float(1, 70, 7.0),
+                    q5_float(3, 5, 0.25),
+                ],
+                vec![q5_hist(2, 30, 3), q5_hist(2, 40, 400), q5_hist(4, 1, 1)],
+            ),
+        ];
+        let mut floats = Vec::new();
+        let mut hists = Vec::new();
+        let mut starts = Vec::new();
+        for (f, h) in &runs {
+            starts.push((floats.len(), hists.len()));
+            floats.extend(f.iter().copied());
+            hists.extend(h.iter().cloned());
+        }
+        // Today's order.
+        let mut want_f = floats.clone();
+        want_f.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
+        let mut want_h = hists.clone();
+        want_h.sort_by_key(|r| (r.fingerprint, r.unix_milli));
+
+        let (got_f, got_h) = merge_sources(floats, hists, &starts);
+        let key = |r: &SampleRow| (r.fingerprint, r.unix_milli, r.value.to_bits());
+        assert_eq!(
+            got_f.iter().map(key).collect::<Vec<_>>(),
+            want_f.iter().map(key).collect::<Vec<_>>()
+        );
+        let hkey = |r: &HistSampleRow| (r.fingerprint, r.unix_milli, r.count);
+        assert_eq!(
+            got_h.iter().map(hkey).collect::<Vec<_>>(),
+            want_h.iter().map(hkey).collect::<Vec<_>>()
+        );
+    }
+
+    /// Gate E1's fixture, read from its program.
+    #[allow(dead_code)]
+    mod e1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../pulsus-promql/examples/series_first_bench.rs"
+        ));
+    }
+
+    /// G3 over E1's fixture: its plan, its data and the merged input's
+    /// bytes.
+    fn mb1c_input() -> (pulsus_promql::QueryPlan, SeriesData, u64) {
+        let series = e1::fixture();
+        let merged = merged_bytes(&series);
+        let (_, g3, _) = e1::QUERIES[0];
+        let planned = pulsus_promql::plan(
+            &pulsus_promql::parse(g3).expect("parse"),
+            e1::range_params(),
+        )
+        .expect("plan");
+        let mut data = SeriesData::new();
+        data.insert(0, series);
+        (planned, data, merged)
+    }
+
+    /// The result of one evaluation as the memory route holds it, whether
+    /// its bound tripped, the bytes the verdict reads, the bound's held
+    /// bytes and its charges.
+    type Mb1cRun = (
+        Result<(QueryValue, Annotations), ReadError>,
+        bool,
+        u64,
+        u64,
+        u64,
+    );
+
+    /// [`mb1c_input`] evaluated with a bound of `limit` over the merged
+    /// input.
+    fn mb1c_run(input: &(pulsus_promql::QueryPlan, SeriesData, u64), limit: u64) -> Mb1cRun {
+        let (planned, data, merged) = input;
+        let bound = ByteBound::new(*merged, limit);
+        let r = pulsus_promql::evaluate_cancellable(
+            planned,
+            data,
+            pulsus_promql::CancelToken::never().with_bound(Arc::clone(&bound)),
+        )
+        .map_err(ReadError::Promql);
+        let post = match &r {
+            Ok((value, _)) => merged + result_bytes(value),
+            Err(_) => 0,
+        };
+        (r, bound.tripped(), post, bound.held(), bound.charges())
+    }
+
+    /// **MB1 (c), issue #917**: G3 from memory with a limit one byte below
+    /// what its evaluation holds declines `over_limit_eval`, including when
+    /// the trip falls on the prepared node's last output step.
+    #[test]
+    fn g3_one_byte_over_the_limit_declines_over_limit_eval() {
+        let input = mb1c_input();
+        let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, post, _, _) = mb1c_run(&input, held - 1);
+        assert_eq!(
+            eval_verdict(&r, tripped, post, held - 1),
+            Verdict::Declined(Outcome::OverLimitEval),
+            "a limit one byte below the final held"
+        );
+
+        // The charge that ends the prepared node: one per series, then one
+        // per output step.
+        let last_output = (e1::SERIES + 21) as u64;
+        // The largest limit that trips at or before it, by bisection on
+        // the charge that trips.
+        let (mut lo, mut hi) = (0u64, held);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (_, _, _, _, charges) = mb1c_run(&input, mid);
+            if charges <= last_output {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (r, tripped, post, _, charges) = mb1c_run(&input, lo);
+        assert_eq!(
+            charges, last_output,
+            "the trip falls on the last output step"
+        );
+        assert_eq!(
+            eval_verdict(&r, tripped, post, lo),
+            Verdict::Declined(Outcome::OverLimitEval),
+            "a trip on the last output step"
         );
     }
 }
