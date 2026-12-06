@@ -299,7 +299,6 @@ impl Peers {
         let mut builder = Client::builder(TokioExecutor::new());
         builder
             .pool_idle_timeout(None::<Duration>)
-            .pool_timer(TokioTimer::new())
             .timer(TokioTimer::new())
             .http2_keep_alive_interval(H2_PING_EVERY)
             .http2_keep_alive_timeout(H2_PING_TIMEOUT)

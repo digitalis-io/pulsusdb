@@ -85,9 +85,22 @@ pub(crate) async fn bind_and_serve(
         Arc::new(t)
     });
     Ok(tokio::spawn(async move {
+        // No Nagle: an HTTP/2 answer is written as several frames, and a
+        // held frame waits for the asker's delayed acknowledgement.
+        use axum::serve::ListenerExt;
         let served = match tls {
-            Some(tls) => axum::serve(crate::tls::TlsListener::new(listener, tls), app).await,
-            None => axum::serve(listener, app).await,
+            Some(tls) => {
+                let listener = crate::tls::TlsListener::new(listener, tls).tap_io(|io| {
+                    let _ = io.get_ref().0.set_nodelay(true);
+                });
+                axum::serve(listener, app).await
+            }
+            None => {
+                let listener = listener.tap_io(|tcp| {
+                    let _ = tcp.set_nodelay(true);
+                });
+                axum::serve(listener, app).await
+            }
         };
         if let Err(err) = served {
             tracing::error!(error = %err, "the peer listener exited with an error");
@@ -423,13 +436,40 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// One connection through the relay.
+    #[derive(Default)]
+    struct Conn {
+        frozen: AtomicBool,
+        /// What the asker sent on it after the freeze.
+        after_freeze: std::sync::Mutex<Vec<u8>>,
+        /// The asker closed it.
+        closed: AtomicBool,
+    }
+
+    impl Conn {
+        /// The HTTP/2 frame types the asker sent after the freeze, read
+        /// frame by frame from the bytes.
+        fn frame_types_after_freeze(&self) -> Vec<u8> {
+            let b = self.after_freeze.lock().expect("bytes");
+            let (mut at, mut out) = (0usize, Vec::new());
+            while at + 9 <= b.len() {
+                let len = (usize::from(b[at]) << 16)
+                    | (usize::from(b[at + 1]) << 8)
+                    | usize::from(b[at + 2]);
+                out.push(b[at + 3]);
+                at += 9 + len;
+            }
+            out
+        }
+    }
+
     /// A TCP relay in front of a peer listener: it counts the connections
     /// it accepts, and [`Relay::freeze`] makes the ones it holds stop
     /// answering without closing them.
     struct Relay {
         addr: String,
         accepts: Arc<AtomicUsize>,
-        held: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+        held: Arc<std::sync::Mutex<Vec<Arc<Conn>>>>,
     }
 
     impl Relay {
@@ -438,25 +478,42 @@ mod tests {
         }
 
         fn freeze(&self) {
-            for f in self.held.lock().expect("held").iter() {
-                f.store(true, Ordering::SeqCst);
+            for c in self.held.lock().expect("held").iter() {
+                c.frozen.store(true, Ordering::SeqCst);
             }
+        }
+
+        fn first(&self) -> Arc<Conn> {
+            Arc::clone(&self.held.lock().expect("held")[0])
         }
     }
 
-    /// Copies `from` to `to`; once `frozen`, reads and drops.
+    /// Copies `from` to `to`; once frozen, reads and drops, keeping what the
+    /// asker sends.
     async fn pump(
         mut from: tokio::net::tcp::OwnedReadHalf,
         mut to: tokio::net::tcp::OwnedWriteHalf,
-        frozen: Arc<AtomicBool>,
+        conn: Arc<Conn>,
+        from_asker: bool,
     ) {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = match from.read(&mut buf).await {
-                Ok(0) | Err(_) => return,
+                Ok(0) | Err(_) => {
+                    if from_asker {
+                        conn.closed.store(true, Ordering::SeqCst);
+                    }
+                    return;
+                }
                 Ok(n) => n,
             };
-            if frozen.load(Ordering::SeqCst) {
+            if conn.frozen.load(Ordering::SeqCst) {
+                if from_asker {
+                    conn.after_freeze
+                        .lock()
+                        .expect("bytes")
+                        .extend_from_slice(&buf[..n]);
+                }
                 continue;
             }
             if to.write_all(&buf[..n]).await.is_err() {
@@ -469,7 +526,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
         let addr = format!("127.0.0.1:{}", l.local_addr().expect("addr").port());
         let accepts = Arc::new(AtomicUsize::new(0));
-        let held: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
+        let held: Arc<std::sync::Mutex<Vec<Arc<Conn>>>> = Arc::default();
         let (a, h) = (Arc::clone(&accepts), Arc::clone(&held));
         tokio::spawn(async move {
             while let Ok((client, _)) = l.accept().await {
@@ -480,12 +537,12 @@ mod tests {
                 // The relay adds no delay of its own.
                 let _ = client.set_nodelay(true);
                 let _ = server.set_nodelay(true);
-                let frozen = Arc::new(AtomicBool::new(false));
-                h.lock().expect("held").push(Arc::clone(&frozen));
+                let conn = Arc::new(Conn::default());
+                h.lock().expect("held").push(Arc::clone(&conn));
                 let (cr, cw) = client.into_split();
                 let (sr, sw) = server.into_split();
-                tokio::spawn(pump(cr, sw, Arc::clone(&frozen)));
-                tokio::spawn(pump(sr, cw, frozen));
+                tokio::spawn(pump(cr, sw, Arc::clone(&conn), true));
+                tokio::spawn(pump(sr, cw, conn, false));
             }
         });
         Relay {
@@ -560,12 +617,14 @@ mod tests {
         (server, pulsus_recent::peer::client_tls(Some(roots)))
     }
 
-    /// **R1**: two calls to one peer 5 s apart share one connection.
+    /// **R1**: two calls to one peer 16 s apart, longer than a ping and
+    /// its timeout, share one connection: an answering peer's connection is
+    /// kept however long it is idle.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn r1_two_calls_five_seconds_apart_share_one_connection() {
+    async fn r1_two_calls_sixteen_seconds_apart_share_one_connection() {
         let (relay, peers, _server) = listener_and_asker(None).await;
         assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
         assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
         assert_eq!(relay.accepts(), 1, "connections opened");
     }
@@ -599,8 +658,25 @@ mod tests {
     async fn r3_a_silent_connection_is_replaced_within_the_ping_bounds() {
         let (relay, peers, _server) = listener_and_asker(None).await;
         assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        let silent = relay.first();
         relay.freeze();
-        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        // Still open before a ping could have gone unanswered (10 s + 5 s):
+        // it is not dropped for being idle.
+        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        assert!(
+            !silent.closed.load(Ordering::SeqCst),
+            "the silent connection was closed at 9 s, before any ping timed out"
+        );
+        tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+        assert!(
+            silent.closed.load(Ordering::SeqCst),
+            "the silent connection is still open at 16 s"
+        );
+        assert!(
+            silent.frame_types_after_freeze().contains(&0x6),
+            "no PING reached the silent connection: frame types {:?}",
+            silent.frame_types_after_freeze()
+        );
         let next =
             tokio::time::timeout(std::time::Duration::from_millis(200), one_call(&peers)).await;
         assert!(
@@ -641,5 +717,95 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r4_a_call_on_a_warm_connection_is_not_held_back_over_tls() {
         quick_calls(Some(tls_pair())).await;
+    }
+
+    /// **R5**: samples answers from a listener that two askers read at once,
+    /// each on its own connection, are not held back by the answering side's
+    /// TCP stack: an answer of more than one frame would otherwise wait for
+    /// the asker's delayed acknowledgement (about 40 ms).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r5_samples_answers_to_two_askers_at_once_are_not_held_back() {
+        use futures::StreamExt;
+        use pulsus_model::Fingerprint;
+        use pulsus_recent::promql::{Committed, Read, Value};
+        let now = wall_ms();
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 16 << 20,
+            started_ms: 0,
+        }));
+        let ids: Vec<Fingerprint> = (1..=256u128)
+            .map(|j| Fingerprint::from_raw((3u128 << 96) + j))
+            .collect();
+        for tick in 0..16i64 {
+            let batch: Vec<Committed<'_>> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| Committed {
+                    tenant: "t",
+                    received_ms: now,
+                    fingerprint: id,
+                    name_prefix: 3,
+                    unix_milli: now - 15_000 * (15 - tick),
+                    value: Value::Float(((i + 1) as f64 * (tick + 1) as f64).sin().to_bits()),
+                })
+                .collect();
+            store.commit(&batch);
+        }
+        let addr = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            format!("127.0.0.1:{}", l.local_addr().expect("addr").port())
+        };
+        let mut st = state(1 << 20);
+        st.store = store;
+        st.slots = Arc::new(Semaphore::new(16));
+        let _server = bind_and_serve(&addr, None, st)
+            .await
+            .expect("the listener binds");
+        let asker = || {
+            Peers::new(PeerConfig {
+                me: "a".to_string(),
+                peers: vec![
+                    ("a".to_string(), "127.0.0.1:1".to_string()),
+                    ("b".to_string(), addr.clone()),
+                ],
+                secret: SECRET.to_string(),
+                tls: None,
+                build: "test".to_string(),
+            })
+        };
+        let askers = [asker(), asker()];
+        let q = bytes::Bytes::from(wire::gzip(&wire::encode_request(
+            "t",
+            1 << 20,
+            &[Read {
+                ids: &ids,
+                name_prefix: 3,
+                lo: now - 240_000,
+                hi: now,
+            }],
+        )));
+        let call = |p: &Arc<Peers>| {
+            let (p, q) = (Arc::clone(p), q.clone());
+            async move {
+                let at = std::time::Instant::now();
+                let raw = p.samples(q, 1 << 20).next().await.expect("one call").1;
+                assert!(raw.as_ref().is_ok_and(|r| r.len() > 20_000), "an answer");
+                at.elapsed().as_secs_f64() * 1000.0
+            }
+        };
+        // Warm both connections, then read at once.
+        for p in &askers {
+            call(p).await;
+        }
+        let mut ms = Vec::new();
+        for _ in 0..8 {
+            ms.extend(futures::future::join_all(askers.iter().map(&call)).await);
+        }
+        ms.sort_by(f64::total_cmp);
+        assert!(
+            ms[ms.len() / 2] < 35.0,
+            "median samples call {:.1} ms: {ms:.1?}",
+            ms[ms.len() / 2]
+        );
     }
 }
