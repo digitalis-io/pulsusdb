@@ -957,4 +957,74 @@ mod tests {
             })
         );
     }
+
+    /// Every call to another server, status, samples and read cache, carries
+    /// no shared secret: the servers rely on their private network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_call_carries_no_secret() {
+        use futures::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen: Arc<std::sync::Mutex<Vec<(String, Vec<String>)>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                let service = hyper::service::service_fn(move |req: http::Request<_>| {
+                    let names = req.headers().keys().map(|k| k.to_string()).collect();
+                    log.lock()
+                        .expect("the log")
+                        .push((req.uri().path().to_string(), names));
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(404)
+                                .body(Full::new(Bytes::new()))
+                                .expect("a response"),
+                        )
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                        .await;
+                });
+            }
+        });
+        let peers = Peers::new(PeerConfig {
+            me: "a".to_string(),
+            peers: vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), addr.to_string()),
+            ],
+            secret: "peer-secret-01234567".to_string(),
+            tls: None,
+            build: "test".to_string(),
+        });
+        peers.pull_one(0).await;
+        let _ = peers
+            .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20)
+            .next()
+            .await;
+        let reserve = Arc::new(Reserve::new(
+            Arc::new(AtomicU64::new(0)),
+            u64::MAX,
+            u64::MAX,
+        ));
+        let _ = peers
+            .cache(Bytes::from(crate::wire::gzip(b"ask")), reserve, &[0])
+            .next()
+            .await;
+        let seen = seen.lock().expect("the log").clone();
+        let paths: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, [SUMMARY_PATH, SAMPLES_PATH, CACHE_PATH], "the calls");
+        for (path, names) in &seen {
+            assert!(
+                !names.iter().any(|n| n.contains("secret")),
+                "{path} carried a secret header: {names:?}"
+            );
+        }
+    }
 }
