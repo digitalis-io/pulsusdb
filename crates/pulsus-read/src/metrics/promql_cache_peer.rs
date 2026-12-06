@@ -201,8 +201,8 @@ fn floats(p: &Points) -> Option<&[(i64, f64)]> {
 
 /// The raw entry; `None` when a series holds a native histogram point.
 /// Never longer than the entry's [`super::read_cache::charge`].
-pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(encoded_len(e)?);
+pub fn encode_entry(e: &Entry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded_len(e));
     for v in [e.c0_ms, e.c1_ms, e.first_fill_ms] {
         put_i64(&mut out, v);
     }
@@ -214,28 +214,28 @@ pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
             put_bytes(&mut out, k.as_bytes());
             put_bytes(&mut out, v.as_bytes());
         }
-        let points = floats(p)?;
+        let points = floats(p).unwrap_or_default();
         put_u32(&mut out, points.len() as u32);
         for (t, v) in points {
             put_i64(&mut out, *t);
             put_u64(&mut out, v.to_bits());
         }
     }
-    Some(out)
+    out
 }
 
 /// The length of [`encode_entry`]'s output, without encoding; `None` for
 /// an entry with a native histogram point.
-fn encoded_len(e: &Entry) -> Option<usize> {
+fn encoded_len(e: &Entry) -> usize {
     let mut len = 29;
     for (labels, p) in &e.series {
-        len += 8 + 16 * floats(p)?.len();
+        len += 8 + 16 * floats(p).map_or(0, <[_]>::len);
         len += labels
             .iter()
             .map(|(k, v)| 8 + k.len() + v.len())
             .sum::<usize>();
     }
-    Some(len)
+    len
 }
 
 /// The fixed head of a raw entry: `c0`, `c1`, the first fill, the reads and
@@ -386,16 +386,17 @@ pub fn answer_ask(
         return Ok(None);
     }
     // A5: no native histogram point.
-    let Some(len) = encoded_len(&e) else {
+    if e.series.iter().any(|(_, p)| matches!(p, Points::Mixed(_))) {
         return Ok(None);
-    };
+    }
+    let len = encoded_len(&e);
     // Past this server's own limit: refused before it is encoded. Within
     // it, however large: the asking server holds it within its own limit or
     // refuses the request.
     if len as u64 > limit {
         return Err(CopyPastLimit { limit });
     }
-    Ok(encode_entry(&e))
+    Ok(Some(encode_entry(&e)))
 }
 
 /// The other servers, asked as a [`PeerLookup`].
@@ -590,8 +591,34 @@ mod tests {
         Reserve::new(Arc::new(AtomicU64::new(0)), u64::MAX, u64::MAX)
     }
 
-    /// One series' labels and its points, floats by bits.
-    type SeriesBits = (Vec<(String, String)>, Vec<(i64, u64)>);
+    /// One series' labels and its points, floats by bits: a float point is
+    /// `[0, bits]`, a histogram `[1, hint, schema, ...]` with every field.
+    type SeriesBits = (Vec<(String, String)>, Vec<(i64, Vec<u64>)>);
+
+    /// A histogram's every field, its reset hint among them, floats by
+    /// bits.
+    fn hist_bits(h: &pulsus_model::FloatHistogram) -> Vec<u64> {
+        let mut out = vec![
+            1,
+            u64::from(h.counter_reset_hint.as_u8()),
+            h.schema as u32 as u64,
+            h.zero_threshold.to_bits(),
+            h.zero_count.to_bits(),
+            h.count.to_bits(),
+            h.sum.to_bits(),
+        ];
+        for spans in [&h.positive_spans, &h.negative_spans] {
+            out.push(spans.len() as u64);
+            for sp in spans {
+                out.extend([sp.offset as u32 as u64, u64::from(sp.length)]);
+            }
+        }
+        for v in [&h.positive_buckets, &h.negative_buckets, &h.custom_values] {
+            out.push(v.len() as u64);
+            out.extend(v.iter().map(|x| x.to_bits()));
+        }
+        out
+    }
 
     /// Every field but `bytes`, floats by bits.
     #[derive(Debug, PartialEq)]
@@ -609,13 +636,17 @@ mod tests {
                 .series
                 .iter()
                 .map(|(labels, p)| {
-                    let points: Vec<(i64, u64)> = match p {
-                        Points::Float(v) => v.iter().map(|(t, x)| (*t, x.to_bits())).collect(),
-                        Points::Flat(all, r) => all[r.clone()]
+                    let float = |(t, x): &(i64, f64)| (*t, vec![0, x.to_bits()]);
+                    let points: Vec<(i64, Vec<u64>)> = match p {
+                        Points::Float(v) => v.iter().map(float).collect(),
+                        Points::Flat(all, r) => all[r.clone()].iter().map(float).collect(),
+                        Points::Mixed(v) => v
                             .iter()
-                            .map(|(t, x)| (*t, x.to_bits()))
+                            .map(|(t, p)| match p {
+                                HistOrFloat::Float(x) => (*t, vec![0, x.to_bits()]),
+                                HistOrFloat::Hist(h) => (*t, hist_bits(h)),
+                            })
                             .collect(),
-                        Points::Mixed(_) => panic!("a histogram point"),
                     };
                     (labels.clone(), points)
                 })
@@ -657,7 +688,7 @@ mod tests {
             ..three_series(start, 15_000, start + 120_000, start + 7)
         };
         let k = key("t1", 15_000);
-        let raw = encode_entry(&e).expect("an entry with no histogram");
+        let raw = encode_entry(&e);
         assert!(
             raw.len() as u64 <= charge(&k, &e),
             "raw {} past the charge {}",
@@ -791,10 +822,11 @@ mod tests {
         assert!(matches!(mixed.series[0].1, Points::Mixed(_)));
         cache.store(hk.clone(), mixed, cache.generation());
         assert!(cache.lookup(&hk).is_some(), "stored");
-        assert!(
-            some(&ask(s, &["db"], u64::MAX, &hk)).is_none(),
-            "a histogram point (A5)"
-        );
+        // Sent, every histogram field and its reset hint as stored.
+        let got = some(&ask(s, &["db"], u64::MAX, &hk)).expect("an entry with a histogram point");
+        let (d, _h) = decode_entry(&got, &hk, &free_reserve()).expect("decodes");
+        let kept = cache.lookup(&hk).expect("stored");
+        assert_eq!(bits(&d), bits(&kept), "the histogram entry sent");
         // A4, with the identity fresh at each time.
         let at = f + ENTRY_MAX_AGE_MS - 1;
         clock.store(at, Ordering::SeqCst);
@@ -877,7 +909,7 @@ mod tests {
         let k = key("", 15_000);
         let s = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
         let e = three_series(s, 15_000, s + 600_000, now - 1_000);
-        let n = encode_entry(&e).expect("raw").len() as u64;
+        let n = encode_entry(&e).len() as u64;
         cache.store(k.clone(), e, cache.generation());
         let ask = Ask {
             allowance: u64::MAX,
@@ -895,6 +927,128 @@ mod tests {
             answer_ask(&cache, &ask, n).map(|r| r.map(|raw| raw.len() as u64)),
             Ok(Some(n)),
             "at the limit"
+        );
+    }
+
+    /// **A-T2 (b14)**: float, mixed and flat series round trip, every
+    /// histogram field and reset hint kept, the flat points in one
+    /// allocation, the charge reserved exactly, and a body one byte short or
+    /// long refused.
+    #[test]
+    fn e1b_float_mixed_flat_series_round_trip() {
+        use pulsus_model::{CounterResetHint, FloatHistogram, Span};
+        let h1 = FloatHistogram {
+            counter_reset_hint: CounterResetHint::CounterReset,
+            schema: 1,
+            zero_threshold: 0.001,
+            zero_count: 2.0,
+            count: 9.0,
+            sum: -3.25,
+            positive_spans: vec![
+                Span {
+                    offset: -2,
+                    length: 2,
+                },
+                Span {
+                    offset: 1,
+                    length: 1,
+                },
+            ],
+            negative_spans: vec![Span {
+                offset: 0,
+                length: 1,
+            }],
+            positive_buckets: vec![1.0, 2.5, 3.0],
+            negative_buckets: vec![0.5],
+            custom_values: vec![],
+        };
+        let h2 = FloatHistogram {
+            counter_reset_hint: CounterResetHint::Gauge,
+            schema: -53,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count: 4.0,
+            sum: 10.0,
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 3,
+            }],
+            negative_spans: vec![],
+            positive_buckets: vec![1.0, 2.0, 1.0],
+            negative_buckets: vec![],
+            custom_values: vec![0.5, 1.0, 2.5],
+        };
+        let k = key("", 15_000);
+        let label = |v: &str| vec![("job".to_string(), v.to_string())];
+        let e = Entry {
+            series: vec![
+                (
+                    label("float"),
+                    Points::Float(vec![(0, 1.0), (15_000, f64::NAN), (30_000, -0.0)]),
+                ),
+                (
+                    label("mixed"),
+                    Points::Mixed(vec![
+                        (0, HistOrFloat::Float(1.5)),
+                        (15_000, HistOrFloat::Hist(Box::new(h1))),
+                        (30_000, HistOrFloat::Float(-0.0)),
+                        (45_000, HistOrFloat::Hist(Box::new(h2))),
+                    ]),
+                ),
+                (
+                    label("flat"),
+                    Points::Flat(Arc::from(vec![(0, 7.0), (15_000, 8.0)]), 0..2),
+                ),
+            ],
+            c0_ms: 0,
+            c1_ms: 45_000,
+            first_fill_ms: 1,
+            bytes: 0,
+            reads: ReadMix::Unrouted,
+        };
+        let raw = encode_entry(&e);
+        let reserve = free_reserve();
+        let (d, _hold) = decode_entry(&raw, &k, &reserve).expect("decodes");
+        assert_eq!(bits(&d), bits(&e), "every point by bits, every hint");
+        let hints: Vec<CounterResetHint> = match &d.series[1].1 {
+            Points::Mixed(v) => v
+                .iter()
+                .filter_map(|(_, p)| match p {
+                    HistOrFloat::Hist(h) => Some(h.counter_reset_hint),
+                    HistOrFloat::Float(_) => None,
+                })
+                .collect(),
+            other => panic!("series 1 is {other:?}"),
+        };
+        assert_eq!(
+            hints,
+            [CounterResetHint::CounterReset, CounterResetHint::Gauge],
+            "the reset hints"
+        );
+        match (&d.series[0].1, &d.series[2].1) {
+            (Points::Flat(a, ra), Points::Flat(b, rb)) => {
+                assert_eq!((ra.clone(), rb.clone()), (0..3, 3..5), "the ranges");
+                assert!(Arc::ptr_eq(a, b), "one allocation");
+                assert_eq!(a.len(), 5, "of five points");
+            }
+            other => panic!("series 0 and 2 are {other:?}"),
+        }
+        assert_eq!(reserve.peak(), charge(&k, &d), "the charge reserved");
+        assert!(
+            raw.len() as u64 <= charge(&k, &e),
+            "{} raw bytes past the charge {}",
+            raw.len(),
+            charge(&k, &e)
+        );
+        assert!(
+            decode_entry(&raw[..raw.len() - 1], &k, &free_reserve()).is_err(),
+            "one byte short"
+        );
+        let mut long = raw.clone();
+        long.push(0);
+        assert!(
+            decode_entry(&long, &k, &free_reserve()).is_err(),
+            "one byte long"
         );
     }
 
@@ -1177,7 +1331,7 @@ mod tests {
         let start = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
         let aged = three_series(start, 15_000, start + 60_000, now - ENTRY_MAX_AGE_MS);
         let usable = three_series(start, 15_000, start + 90_000, now - 60_000);
-        let zipped = |e: &Entry| wire::gzip(&encode_entry(e).expect("raw"));
+        let zipped = |e: &Entry| wire::gzip(&encode_entry(e));
         let gates: Vec<Arc<Barrier>> = (0..4).map(|_| Arc::new(Barrier::new(2))).collect();
         // Each stub's second reply is held until the test ends: the second
         // ask can only end at its deadline.
@@ -1452,7 +1606,7 @@ mod tests {
                 .map(|g| {
                     reply(
                         200,
-                        wire::gzip(&encode_entry(&e).expect("raw")),
+                        wire::gzip(&encode_entry(&e)),
                         Held::Whole(Arc::clone(g)),
                     )
                 })

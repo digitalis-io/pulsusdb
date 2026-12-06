@@ -291,6 +291,7 @@ pub async fn run(config: Config) -> ExitCode {
             )),
             limit: config.reader.recent_request_limit_bytes.0,
             hold: None,
+            probe: Default::default(),
             read_cache: Arc::clone(&read_cache_slot),
         };
         match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {

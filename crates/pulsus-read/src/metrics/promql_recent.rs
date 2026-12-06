@@ -1171,7 +1171,7 @@ impl MetricsEngine {
             let prefixes: Vec<u32> = reads.iter().map(|r| r.name_prefix).collect();
             let clock = route.clock();
             let sent = clock.now();
-            let mut calls = peers.samples(body, limit);
+            let mut calls = peers.samples(body, limit, now_ms() + PEER_DEADLINE.as_millis() as i64);
             let mut pending = vec![true; calls.len()];
             if let Some(hook) = &self.recent_peer_hook {
                 hook(PeerEvent::Sent);
