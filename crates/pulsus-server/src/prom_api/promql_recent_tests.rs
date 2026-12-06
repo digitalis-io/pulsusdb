@@ -3976,6 +3976,14 @@ async fn a_regex_past_the_compile_ceiling_is_refused() {
     let q = format!("sum(m{{job=~`{pattern}`}})");
     let rc = h.comment("r");
     let before = outcomes(&h.route);
+    let unsupported = || {
+        h.cache
+            .as_ref()
+            .expect("settled")
+            .metrics()
+            .miss_regex_unsupported_total
+    };
+    let unsupported_before = unsupported();
     let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
     let p = MetricQueryParams {
         start_ms: t,
@@ -4005,6 +4013,11 @@ async fn a_regex_past_the_compile_ceiling_is_refused() {
         "{json}"
     );
     assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    assert_eq!(
+        unsupported() - unsupported_before,
+        1,
+        "pulsus_label_cache_misses_total{{reason=\"regex_unsupported\"}}"
+    );
     let counts = h.statement_counts(std::slice::from_ref(&rc)).await;
     assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
     h.writer.shutdown(Duration::from_secs(5)).await;

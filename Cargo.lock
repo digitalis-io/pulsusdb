@@ -1920,6 +1920,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-rustls",
  "hyper-util",
  "libc",
