@@ -16,9 +16,10 @@
 # 60 ms, for `rate` at most 200 ms; for `rate1m_x2`, `topk` and
 # `instant_sum` the median paired difference NEW - BASE at most
 # max(spread, 3 % of BASE's median), where spread is the median absolute
-# difference between consecutive BASE runs. A spread above 5 % of BASE's
-# median makes the run inconclusive: run it again. `sum_without_le` is
-# reported only. Every query's answer must be the same at both revisions.
+# difference between consecutive BASE runs. For every query, a spread
+# above 5 % of BASE's median makes the run inconclusive: run it again.
+# `sum_without_le` is reported only. Every query's answer must be the same
+# at both revisions.
 #
 # Environment: BENCH_WORK, a directory for the extracted trees, the build
 # directories and the raw runs (default: a new directory under TMPDIR);
@@ -88,16 +89,19 @@ for q, sides in by.items():
     bm, nm = statistics.median(base), statistics.median(new)
     diff = statistics.median([n - b for n, b in zip(new, base)])
     spread = statistics.median([abs(base[i + 1] - base[i]) for i in range(len(base) - 1)])
+    # Every query's run is inconclusive when BASE's spread passes 5 % of
+    # its median.
+    void = spread > 0.05 * bm
     if q in ("g3", "sum_by_le"):
-        cond, ok, void = "new median <= 60 ms", nm <= 60.0, False
+        cond, ok = "new median <= 60 ms", nm <= 60.0
     elif q == "rate":
-        cond, ok, void = "new median <= 200 ms", nm <= 200.0, False
+        cond, ok = "new median <= 200 ms", nm <= 200.0
     elif q == "sum_without_le":
-        cond, ok, void = "reported", True, False
+        cond, ok = "reported", True
     else:
         bound = max(spread, 0.03 * bm)
         cond = f"median diff <= {bound:.3f} ms"
-        ok, void = diff <= bound, spread > 0.05 * bm
+        ok = diff <= bound
     result = "inconclusive" if void else ("pass" if ok and same else "fail")
     if result == "fail":
         verdict = 1

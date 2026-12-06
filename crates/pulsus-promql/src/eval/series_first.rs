@@ -120,6 +120,7 @@ fn non_stale(samples: &[Sample]) -> Cow<'_, [Sample]> {
 /// call raises an annotation or answers a histogram: the caller leaves the
 /// node or root to the step loop. Cancellation is checked before each
 /// window, as the step loop checks before each step.
+#[allow(clippy::too_many_arguments)]
 fn series_values(
     func: Func,
     sel: &SelectorSpec,

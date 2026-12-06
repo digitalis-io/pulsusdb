@@ -494,8 +494,8 @@ impl Iterator for MergedRuns<'_> {
 /// this process appends, for each evaluation from memory that reaches step
 /// 12, one line of its phases' milliseconds, tab separated: resolution and
 /// this server's read, the other servers' answers and their check, the
-/// merge, and the evaluation. A seam for the tail gate; unset, nothing is
-/// written.
+/// merge, and the evaluation. A seam for the tail gate; unset, no clock is
+/// read and nothing is written.
 #[doc(hidden)]
 pub const PHASES_ENV: &str = "PULSUS_TEST_RECENT_PHASES";
 
@@ -515,30 +515,26 @@ fn phases_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     .as_ref()
 }
 
-/// The ends of an evaluation's phases, from its start.
-struct PhaseClock {
-    start: std::time::Instant,
-    ends: [f64; 4],
-}
+/// The ends of an evaluation's phases, from its start: `None`, and no
+/// clock read, unless [`PHASES_ENV`] is set.
+struct PhaseClock(Option<(std::time::Instant, [f64; 4])>);
 
 impl PhaseClock {
     fn new() -> Self {
-        PhaseClock {
-            start: std::time::Instant::now(),
-            ends: [0.0; 4],
-        }
+        PhaseClock(phases_file().map(|_| (std::time::Instant::now(), [0.0; 4])))
     }
 
     /// Phase `i` ends now.
     fn end(&mut self, i: usize) {
-        self.ends[i] = self.start.elapsed().as_secs_f64() * 1000.0;
+        if let Some((start, ends)) = &mut self.0 {
+            ends[i] = start.elapsed().as_secs_f64() * 1000.0;
+        }
     }
 
-    /// Appends the phases' lengths to the [`PHASES_ENV`] file, when set.
+    /// Appends the phases' lengths to the [`PHASES_ENV`] file.
     fn write(&self) {
         use std::io::Write as _;
-        if let Some(file) = phases_file() {
-            let e = self.ends;
+        if let (Some((_, e)), Some(file)) = (&self.0, phases_file()) {
             let line = format!(
                 "{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
                 e[0],
