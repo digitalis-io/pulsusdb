@@ -647,6 +647,8 @@ impl H2 {
             end_ms: t,
             step_ms: 0,
         };
+        // As the handler does, for the memory route's warning line.
+        engine.set_query_text(query);
         match engine.query(tenant, &expr, &p).await {
             Ok((result, annotations)) => {
                 let shape = ResponseShape {
@@ -816,11 +818,9 @@ impl H2 {
         let before = counts(&self.route);
         let warned = self.route.warnings_total();
         let expr = pulsus_promql::parse(query).expect("parse");
-        let r = self
-            .engine(true, lookback_ms, &rc, None, None, None)
-            .await
-            .query(&self.tenant, &expr, &p)
-            .await;
+        let engine = self.engine(true, lookback_ms, &rc, None, None, None).await;
+        engine.set_query_text(query);
+        let r = engine.query(&self.tenant, &expr, &p).await;
         let after = counts(&self.route);
         let warnings = self.route.warnings_total() - warned;
         let Err(e) = r else {
@@ -2983,6 +2983,8 @@ impl H2 {
         p: MetricQueryParams,
     ) -> Body {
         let expr = pulsus_promql::parse(query).expect("parse");
+        // As the handler does, for the memory route's warning line.
+        engine.set_query_text(query);
         match engine.query(tenant, &expr, &p).await {
             Ok((result, annotations)) => Body {
                 ok: true,
