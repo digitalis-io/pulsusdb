@@ -5219,12 +5219,12 @@ The image line (`:571`) is shown at today's floor; the source quoted here pinned
   222      fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq> {
 ```
 
-### `crates/pulsus-clickhouse/src/pool.rs`
+### `crates/pulsus-clickhouse/src/tls.rs`
 
-**`:908-908`**
+**`:196-196`**
 
 ```rust
-  908          _ => clickhouse::Client::default(),
+  196      clickhouse::Client::with_http_client(t.client.build(t.connector))
 ```
 
 ### `vendor/clickhouse/Cargo.toml`
