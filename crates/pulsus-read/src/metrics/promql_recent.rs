@@ -465,6 +465,22 @@ fn merge_sources(
     (merged_floats, merged_hists)
 }
 
+/// Step 11 for one selector: its rows from every source, each source's
+/// rows one ordered run starting at its offsets in `sources`, grouped into
+/// series by the read path's rule.
+fn merge_selector(
+    mut floats: Vec<SampleRow>,
+    mut hists: Vec<HistSampleRow>,
+    sources: &[(usize, usize)],
+    labels: &HashMap<Fingerprint, LabelSet>,
+    name: &str,
+) -> Result<Vec<FetchedSeries>, ReadError> {
+    if sources.len() > 1 {
+        (floats, hists) = merge_sources(floats, hists, sources);
+    }
+    super::exec::group_merged_rows(floats, hists, labels, name)
+}
+
 /// The k-way merge of the ordered runs of `n` rows starting at `starts`
 /// (ascending): the row with the least `key` next, the earliest run's on a
 /// tie, each row moved out by `take`.
@@ -1218,14 +1234,8 @@ impl MetricsEngine {
         let per_selector = std::mem::take(&mut rows.rows);
         let sources = std::mem::take(&mut rows.sources);
         drop(rows);
-        for ((sel, (mut floats, mut hists)), sources) in
-            selected.iter().zip(per_selector).zip(sources)
-        {
-            if sources.len() > 1 {
-                (floats, hists) = merge_sources(floats, hists, &sources);
-            }
-            let series = match super::exec::group_merged_rows(floats, hists, &sel.labels, &sel.name)
-            {
+        for ((sel, (floats, hists)), sources) in selected.iter().zip(per_selector).zip(sources) {
+            let series = match merge_selector(floats, hists, &sources, &sel.labels, &sel.name) {
                 Ok(series) => series,
                 Err(_) => return decline(Outcome::Error),
             };
@@ -1406,7 +1416,7 @@ mod tests {
 
     /// **Q5 (issue #917, D6)**: three sources whose rows interleave in time
     /// for one id, with equal `(t, bits)` repeats and equal histogram
-    /// stamps, merge into today's sorted order.
+    /// stamps, group into the series today's sort gives.
     #[test]
     fn the_k_way_merge_equals_the_sort() {
         // Each source's run is ordered, as each source sends it.
@@ -1447,23 +1457,153 @@ mod tests {
             floats.extend(f.iter().copied());
             hists.extend(h.iter().cloned());
         }
-        // Today's order.
+        // Every id has labels, so every id is a series.
+        let labels: HashMap<Fingerprint, LabelSet> = (1..=4u128)
+            .map(|fp| {
+                let set = LabelSet::from_verbatim(vec![("id".to_string(), fp.to_string())]);
+                (Fingerprint::from_raw(fp), set)
+            })
+            .collect();
+        // Today's answer: the rows sorted, then grouped.
         let mut want_f = floats.clone();
         want_f.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
         let mut want_h = hists.clone();
         want_h.sort_by_key(|r| (r.fingerprint, r.unix_milli));
+        let want =
+            super::super::exec::group_merged_rows(want_f, want_h, &labels, "m").expect("group");
+        let got =
+            merge_selector(floats.clone(), hists.clone(), &starts, &labels, "m").expect("merge");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "with histograms");
+        // Floats alone take the float-only grouping.
+        let mut want_f = floats.clone();
+        want_f.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
+        let want =
+            super::super::exec::group_merged_rows(want_f, vec![], &labels, "m").expect("group");
+        let float_starts: Vec<(usize, usize)> = starts.iter().map(|s| (s.0, 0)).collect();
+        let got = merge_selector(floats, vec![], &float_starts, &labels, "m").expect("merge");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "floats alone");
+    }
 
-        let (got_f, got_h) = merge_sources(floats, hists, &starts);
-        let key = |r: &SampleRow| (r.fingerprint, r.unix_milli, r.value.to_bits());
-        assert_eq!(
-            got_f.iter().map(key).collect::<Vec<_>>(),
-            want_f.iter().map(key).collect::<Vec<_>>()
-        );
-        let hkey = |r: &HistSampleRow| (r.fingerprint, r.unix_milli, r.count);
-        assert_eq!(
-            got_h.iter().map(hkey).collect::<Vec<_>>(),
-            want_h.iter().map(hkey).collect::<Vec<_>>()
-        );
+    /// **R1 (issue #917, review round 1)**: merging three sources' rows
+    /// holds no second copy of them, float or histogram. 600,000 float rows,
+    /// as three peers send `sum(rate(m[5m]))` over 10,000 series of 60
+    /// samples, and 30,000 histogram rows. Only every 1,000th id has labels,
+    /// so the series returned are few and a copy of the rows cannot hide
+    /// inside them: beyond its input, the merge may hold the series it
+    /// returns and one series' scratch.
+    #[test]
+    fn the_merge_holds_one_copy_of_the_rows() {
+        let n_series = 10_000u128;
+        for with_hists in [false, true] {
+            let mut labels = HashMap::new();
+            let mut floats = Vec::new();
+            let mut hists = Vec::new();
+            let mut starts = Vec::new();
+            for source in 0..3u128 {
+                starts.push((floats.len(), hists.len()));
+                for i in (source..n_series).step_by(3) {
+                    if i % 1_000 == 0 {
+                        labels.insert(
+                            Fingerprint::from_raw(i),
+                            LabelSet::from_verbatim(vec![("instance".to_string(), i.to_string())]),
+                        );
+                    }
+                    for k in 0..60i64 {
+                        floats.push(q5_float(i, k * 10_000, k as f64));
+                    }
+                    if with_hists {
+                        for k in 0..3i64 {
+                            hists.push(q5_hist(i, k * 10_000 + 5_000, k as u64));
+                        }
+                    }
+                }
+            }
+            let rows = floats.capacity() * size_of::<SampleRow>()
+                + hists.capacity() * size_of::<HistSampleRow>();
+            alloc_meter::watch();
+            let series = merge_selector(floats, hists, &starts, &labels, "m").expect("merge");
+            let peak = alloc_meter::stop();
+            assert_eq!(series.len(), 10, "the labelled ids");
+            let output = merged_bytes(&series) as i64;
+            // One series' scratch: its rows.
+            let scratch = (60 * size_of::<SampleRow>() + 3 * size_of::<HistSampleRow>()) as i64;
+            assert!(
+                peak <= output + scratch,
+                "histograms {with_hists}: the merge's peak {peak} B beyond its input, \
+                 against its output {output} B and one series' scratch {scratch} B \
+                 (the rows are {rows} B)"
+            );
+        }
+    }
+
+    /// Issue #917: the bytes this thread holds beyond what it held when
+    /// watching began, at their most. Per thread: the allocator serves every
+    /// thread of the test binary, and the merge measured runs on the test's
+    /// own.
+    pub(super) mod alloc_meter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Meter;
+
+        thread_local! {
+            static LIVE: Cell<i64> = const { Cell::new(0) };
+            static BASE: Cell<Option<i64>> = const { Cell::new(None) };
+            static PEAK: Cell<i64> = const { Cell::new(0) };
+        }
+
+        fn add(n: i64) {
+            let _ = LIVE.try_with(|c| {
+                let live = c.get() + n;
+                c.set(live);
+                if let Ok(Some(base)) = BASE.try_with(Cell::get) {
+                    let _ = PEAK.try_with(|p| p.set(p.get().max(live - base)));
+                }
+            });
+        }
+
+        // SAFETY: delegates to the system allocator; the only side effect is
+        // thread-local counters, which allocate nothing.
+        unsafe impl GlobalAlloc for Meter {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc_zeroed(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                add(-(layout.size() as i64));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                if !p.is_null() {
+                    add(new_size as i64 - layout.size() as i64);
+                }
+                p
+            }
+        }
+
+        #[global_allocator]
+        static METER: Meter = Meter;
+
+        pub fn watch() {
+            BASE.set(Some(LIVE.get()));
+            PEAK.set(0);
+        }
+
+        pub fn stop() -> i64 {
+            BASE.set(None);
+            PEAK.get()
+        }
     }
 
     /// Gate E1's fixture, read from its program.

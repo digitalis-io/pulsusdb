@@ -10951,7 +10951,7 @@ mod tests {
 
     /// What `label_bytes` counts for a series' labels and name: the pair
     /// slots by capacity, each key's and value's capacity, and the name's.
-    fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
+    pub(super) fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
         (labels.0.capacity() * std::mem::size_of::<(String, String)>()
             + labels
                 .0
@@ -11218,9 +11218,16 @@ mod tests {
     /// while recording, one event after each charge with the expected
     /// increment computed here from the structure the route hands over.
     pub(super) mod sf_probe {
+        use std::borrow::Cow;
         use std::cell::{Cell, RefCell};
+        use std::collections::{HashMap, HashSet};
+        use std::mem::size_of;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-        use crate::value::{InstantSample, RangeSeries};
+        use crate::value::{InstantSample, Labels, PushedNode, RangeSeries};
+
+        use super::super::series_first::Group;
 
         /// One charge of the series-first route.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11228,6 +11235,7 @@ mod tests {
             Series,
             Step,
             Finalize,
+            NodeMap,
         }
 
         #[derive(Debug, Clone, Copy)]
@@ -11240,21 +11248,31 @@ mod tests {
             /// series, every 512th and the last (a recount at every series
             /// is quadratic in the series).
             pub prepared: Option<u64>,
-            /// The charge this event must have added, where the plan fixes
-            /// it exactly.
+            /// The charge this event must have added, computed here from
+            /// the structures the route hands over.
             pub expected: Option<u64>,
         }
 
+        /// The capacities and lengths seen at the previous event.
         #[derive(Default)]
         struct Recorder {
             events: Vec<Event>,
             outer_cap: usize,
             series: usize,
+            map_cap: usize,
+            list_cap: usize,
+            list_len: usize,
+            seen_cap: usize,
+            out_cap: usize,
+            out_len: usize,
+            node_map_cap: usize,
         }
 
         thread_local! {
             static PREPARATIONS: Cell<u64> = const { Cell::new(0) };
             static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+            static WINDOWS: Cell<u64> = const { Cell::new(0) };
+            static CANCEL_AT: RefCell<Option<(u64, Arc<AtomicBool>)>> = const { RefCell::new(None) };
         }
 
         /// A preparation started.
@@ -11265,6 +11283,34 @@ mod tests {
         /// Preparations since the last call; resets the count.
         pub fn take_preparations() -> u64 {
             PREPARATIONS.with(|c| c.replace(0))
+        }
+
+        /// Sets `flag` once the route has evaluated `n` windows; resets the
+        /// window count.
+        pub fn cancel_at(n: u64, flag: Arc<AtomicBool>) {
+            WINDOWS.set(0);
+            CANCEL_AT.with(|c| *c.borrow_mut() = Some((n, flag)));
+        }
+
+        /// The windows evaluated since [`cancel_at`]'s flag was set.
+        pub fn windows_after_cancel() -> u64 {
+            let at = CANCEL_AT
+                .with(|c| c.borrow_mut().take())
+                .map_or(0, |(n, _)| n);
+            WINDOWS.get().saturating_sub(at)
+        }
+
+        /// The route is about to evaluate one window.
+        pub fn window() {
+            let n = WINDOWS.get() + 1;
+            WINDOWS.set(n);
+            CANCEL_AT.with(|c| {
+                if let Some((at, flag)) = c.borrow().as_ref()
+                    && n == *at
+                {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            });
         }
 
         pub fn start() {
@@ -11288,16 +11334,84 @@ mod tests {
             });
         }
 
-        /// After a series' charge; `last` for the selector's last series.
-        pub fn on_series(held: u64, last: bool, prepared: impl FnOnce() -> u64) {
-            let due = RECORDER.with(|r| {
+        /// Whether this series event recounts what is live.
+        fn recount_due(last: bool) -> bool {
+            RECORDER.with(|r| {
                 r.borrow_mut().as_mut().is_some_and(|r| {
                     let i = r.series;
                     r.series += 1;
                     i < 256 || i % 512 == 0 || last
                 })
+            })
+        }
+
+        /// After an aggregate node's series charge: the group map `index`,
+        /// the group list `groups`. Expected: each new group's two key
+        /// copies and slot vector, and the map's and list's growth.
+        pub fn on_node_series(
+            held: u64,
+            last: bool,
+            prepared: impl FnOnce() -> u64,
+            index: &HashMap<(Labels, Option<String>), usize>,
+            groups: &Vec<Group>,
+        ) {
+            let due = recount_due(last);
+            let expected = RECORDER.with(|r| {
+                r.borrow_mut().as_mut().map(|r| {
+                    let entry = size_of::<((Labels, Option<String>), usize)>();
+                    let mut e = super::super::map_table_bytes(index.capacity(), entry)
+                        - super::super::map_table_bytes(r.map_cap, entry)
+                        + (groups.capacity() - r.list_cap) * size_of::<Group>();
+                    for g in &groups[r.list_len..] {
+                        let (key, _) = index
+                            .get_key_value(&(g.labels.clone(), g.name.clone()))
+                            .expect("a new group is in the map");
+                        e += super::p1_label_bytes(&key.0, key.1.as_ref()) as usize
+                            + super::p1_label_bytes(&g.labels, g.name.as_ref()) as usize
+                            + g.slots.capacity()
+                                * size_of::<Option<super::super::aggregation::FloatAcc>>();
+                    }
+                    r.map_cap = index.capacity();
+                    r.list_cap = groups.capacity();
+                    r.list_len = groups.len();
+                    e as u64
+                })
             });
-            push(Kind::Series, held, due.then(prepared), None);
+            push(Kind::Series, held, due.then(prepared), expected);
+        }
+
+        /// After a root's series charge: the identity set `seen`, the owned
+        /// labels of the newest identity, the matrix `out`. Expected: the
+        /// set's growth and owned labels, a new row's points, labels and
+        /// name, and the row vector's growth.
+        pub fn on_root_series(
+            held: u64,
+            last: bool,
+            prepared: impl FnOnce() -> u64,
+            seen: &HashSet<(Option<&str>, Cow<'_, Labels>)>,
+            owned: Option<u64>,
+            out: &Vec<RangeSeries>,
+        ) {
+            let due = recount_due(last);
+            let expected = RECORDER.with(|r| {
+                r.borrow_mut().as_mut().map(|r| {
+                    let entry = size_of::<(Option<&str>, Cow<'_, Labels>)>();
+                    let mut e = super::super::map_table_bytes(seen.capacity(), entry)
+                        - super::super::map_table_bytes(r.seen_cap, entry)
+                        + owned.unwrap_or(0) as usize
+                        + (out.capacity() - r.out_cap) * size_of::<RangeSeries>();
+                    if out.len() > r.out_len {
+                        let row = out.last().expect("a new row");
+                        e += row.points.capacity() * size_of::<crate::value::Point>()
+                            + super::p1_label_bytes(&row.labels, row.metric_name.as_ref()) as usize;
+                    }
+                    r.seen_cap = seen.capacity();
+                    r.out_cap = out.capacity();
+                    r.out_len = out.len();
+                    e as u64
+                })
+            });
+            push(Kind::Series, held, due.then(prepared), expected);
         }
 
         /// After an output step's charge: `outer` holds every step vector
@@ -11311,12 +11425,12 @@ mod tests {
                 })
             });
             let step = outer.last().expect("a step vector");
-            let expected = step.capacity() * std::mem::size_of::<InstantSample>()
+            let expected = step.capacity() * size_of::<InstantSample>()
                 + step
                     .iter()
                     .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
                     .sum::<usize>()
-                + growth * std::mem::size_of::<Vec<InstantSample>>();
+                + growth * size_of::<Vec<InstantSample>>();
             push(Kind::Step, held, Some(prepared), Some(expected as u64));
         }
 
@@ -11327,8 +11441,22 @@ mod tests {
                 + m.iter()
                     .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
                     .sum::<usize>()
-                + n * (std::mem::size_of::<(super::SeriesIdentity, usize)>() + 1);
+                + n * (size_of::<(super::SeriesIdentity, usize)>() + 1);
             push(Kind::Finalize, held, Some(prepared), Some(expected as u64));
+        }
+
+        /// After the charge for the growth of the prepared nodes' map.
+        pub fn on_node_map(held: u64, map: &HashMap<usize, PushedNode>) {
+            let expected = RECORDER.with(|r| {
+                r.borrow_mut().as_mut().map(|r| {
+                    let entry = size_of::<(usize, PushedNode)>();
+                    let e = super::super::map_table_bytes(map.capacity(), entry)
+                        - super::super::map_table_bytes(r.node_map_cap, entry);
+                    r.node_map_cap = map.capacity();
+                    e as u64
+                })
+            });
+            push(Kind::NodeMap, held, None, expected);
         }
     }
 
@@ -12006,6 +12134,11 @@ mod tests {
             if node {
                 assert_eq!(of(sf_probe::Kind::Step), 21, "{q}: a charge per step");
             }
+            assert_eq!(
+                of(sf_probe::Kind::NodeMap),
+                usize::from(node),
+                "{q}: the prepared nodes' map charged"
+            );
             let QueryValue::Matrix(out) = &value else {
                 panic!("{q}: a matrix");
             };
@@ -12049,6 +12182,44 @@ mod tests {
                         + p1_label_bytes(&s.labels, s.metric_name.as_ref())
                 })
                 .sum::<u64>()
+    }
+
+    /// **R3 (issue #917, review round 1)**: a cancel in the middle of a
+    /// series stops the series-first route within one window, and an
+    /// already cancelled range query is `Cancelled` on both routes even with
+    /// no series. The review's weekly moving average: a week at one-minute
+    /// steps over a sample every 15 s, cancelled at the 100th window.
+    #[test]
+    fn a_cancel_stops_the_series_first_route_within_a_window() {
+        let week = named_series(
+            "m",
+            1,
+            &[],
+            (-5_760..40_320)
+                .map(|k| s(k * 15_000, ((k * 71) % 97) as f64))
+                .collect(),
+        );
+        for q in ["avg_over_time(m[1d])", "sum(avg_over_time(m[1d]))"] {
+            let (planned, data) =
+                planned_over(q, params_exp(0, 604_740_000, 60_000), vec![week.clone()]);
+            let flag = Arc::new(AtomicBool::new(false));
+            sf_probe::cancel_at(100, Arc::clone(&flag));
+            let r = evaluate_counted_with(&planned, &data, CancelToken::new(flag), true);
+            let after = sf_probe::windows_after_cancel();
+            assert!(matches!(r, Err(PromqlError::Cancelled)), "{q}: {r:?}");
+            assert!(after <= 1, "{q}: {after} windows after the cancel");
+        }
+        for q in ["rate(m[5m])", "sum(rate(m[5m]))"] {
+            let (planned, data) = planned_over(q, params(0, 300_000, 15_000), vec![]);
+            for allow_direct in [true, false] {
+                let armed = CancelToken::new(Arc::new(AtomicBool::new(true)));
+                let r = evaluate_counted_with(&planned, &data, armed, allow_direct);
+                assert!(
+                    matches!(r, Err(PromqlError::Cancelled)),
+                    "{q}, allow_direct {allow_direct}: {r:?}"
+                );
+            }
+        }
     }
 
     /// **MB1 (b), issue #917**: G3 over E1's fixture completes on the

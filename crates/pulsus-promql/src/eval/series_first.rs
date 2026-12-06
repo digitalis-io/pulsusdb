@@ -144,6 +144,8 @@ fn series_values(
             hi += 1;
         }
         let window = &samples[lo..hi];
+        #[cfg(test)]
+        super::tests::sf_probe::window();
         let value = match func {
             Func::Range(r) => hist_range_fns::eval_range_fn_hist(
                 r,
@@ -295,10 +297,10 @@ fn walk(
 }
 
 /// One group of a prepared node: its key and one slot per step.
-struct Group {
-    labels: Labels,
-    name: Option<String>,
-    slots: Vec<Option<FloatAcc>>,
+pub(super) struct Group {
+    pub(super) labels: Labels,
+    pub(super) name: Option<String>,
+    pub(super) slots: Vec<Option<FloatAcc>>,
 }
 
 /// The group map's entry.
@@ -374,10 +376,12 @@ fn aggregate(
         drop(samples);
         cancel.charge(bytes as u64);
         #[cfg(test)]
-        super::tests::sf_probe::on_series(
+        super::tests::sf_probe::on_node_series(
             held(cancel),
             std::ptr::eq(s, read.last().unwrap()),
             || prepared_bytes(Some(&index), &groups, &Vec::new()),
+            &index,
+            &groups,
         );
         if cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
@@ -537,6 +541,11 @@ pub(super) fn root_range(
             Cow::Owned(l) => held_label_bytes(l, None),
             Cow::Borrowed(_) => 0,
         };
+        #[cfg(test)]
+        let owned_probe = match &identity.1 {
+            Cow::Owned(l) => Some(super::tests::p1_label_bytes(l, None)),
+            Cow::Borrowed(_) => None,
+        };
         let (seen_cap, out_cap) = (seen.capacity(), out.capacity());
         if !seen.insert(identity) {
             return Ok(None);
@@ -573,10 +582,13 @@ pub(super) fn root_range(
         bytes += (out.capacity() - out_cap) * size_of::<RangeSeries>();
         cancel.charge(bytes as u64);
         #[cfg(test)]
-        super::tests::sf_probe::on_series(
+        super::tests::sf_probe::on_root_series(
             held(cancel),
             std::ptr::eq(s, read.last().unwrap()),
             || root_bytes(&seen, &out),
+            &seen,
+            owned_probe,
+            &out,
         );
         if cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
