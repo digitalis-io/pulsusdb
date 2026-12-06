@@ -828,6 +828,7 @@ fn spawn_reconnect_loop(
                                         cache = cache.with_peers(Arc::new(
                                             pulsus_read::metrics::promql_cache_peer::PeerEntries::new(
                                                 Arc::clone(peers),
+                                                config.reader.recent_request_warn_bytes.0,
                                                 config.reader.recent_request_limit_bytes.0,
                                             ),
                                         ));

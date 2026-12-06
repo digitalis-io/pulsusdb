@@ -293,7 +293,24 @@ impl Default for ReadCacheMetrics {
 pub trait PeerLookup: Send + Sync {
     /// The entry and the [`Hold`] of its charge, dropped once the cache
     /// stores or rejects it.
-    fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>>;
+    fn ask<'a>(
+        &'a self,
+        ask: PeerAsk<'a>,
+    ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>>;
+}
+
+/// A copied entry this server could not hold within
+/// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`: the request is refused, `422`, and
+/// not evaluated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyPastLimit {
+    pub limit: u64,
+}
+
+impl From<CopyPastLimit> for ReadError {
+    fn from(e: CopyPastLimit) -> Self {
+        ReadError::RecentMemoryLimit { limit: e.limit }
+    }
 }
 
 /// What a [`PeerLookup`] asks for.
@@ -1491,7 +1508,7 @@ where
             allowance: cache.share_bytes(),
             accept: &accept,
         };
-        let copied = match peers.ask(ask).await {
+        let copied = match peers.ask(ask).await.unwrap_or(None) {
             Some((entry, _hold))
                 if cache.fresh_identity().as_deref() == Some(&*ids)
                     && cache.generation() == gp
@@ -3756,14 +3773,31 @@ mod tests {
     /// asked and waits on the second before it answers.
     #[derive(Default)]
     struct StubPeers {
+        /// Refuses every ask as past the limit.
+        refuse: bool,
         entry: Option<Entry>,
         asks: AtomicUsize,
         gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     impl PeerLookup for StubPeers {
-        fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>> {
+        fn ask<'a>(
+            &'a self,
+            ask: PeerAsk<'a>,
+        ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>> {
             Box::pin(async move {
+                if self.refuse {
+                    self.asks.fetch_add(1, Ordering::SeqCst);
+                    return Err(CopyPastLimit { limit: 7 });
+                }
+                Ok(self.answer(ask).await)
+            })
+        }
+    }
+
+    impl StubPeers {
+        async fn answer(&self, ask: PeerAsk<'_>) -> Option<(Entry, Hold)> {
+            {
                 self.asks.fetch_add(1, Ordering::SeqCst);
                 if let Some((asked, release)) = &self.gate {
                     asked.notify_one();
@@ -3780,7 +3814,7 @@ mod tests {
                 )
                 .take(0)?;
                 Some((e, hold))
-            })
+            }
         }
     }
 
@@ -3926,5 +3960,39 @@ mod tests {
         assert_eq!(counts(&calls).1, 1, "full");
         assert_eq!(r.cache.snapshot().copies_total, 0, "no copy");
         assert_eq!(r.cache.kept_through(&key_for(q, &p)), None, "nothing kept");
+    }
+
+    /// **C4**: a copy past `PULSUS_RECENT_REQUEST_LIMIT_BYTES` refuses the
+    /// request with that error; it is not evaluated.
+    #[tokio::test]
+    async fn c4_a_copy_past_the_limit_refuses_the_request() {
+        let q = "sum(rate(m[1m]))";
+        let peers = Arc::new(StubPeers {
+            refuse: true,
+            ..StubPeers::default()
+        });
+        let r = rig_asking(&peers);
+        let p = window(&r, 1_800_000);
+        let calls = Calls::default();
+        let got = try_run_with(
+            &r,
+            &calls,
+            request(q, p),
+            Annotations::new(),
+            10,
+            Annotations::new(),
+            10,
+            u64::MAX,
+            || {},
+        )
+        .await;
+        assert!(got.is_err(), "refused");
+        assert_eq!(counts(&calls), (0, 0), "(tail, full): nothing evaluated");
+        assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked once");
+        let e: ReadError = CopyPastLimit { limit: 7 }.into();
+        assert!(
+            matches!(e, ReadError::RecentMemoryLimit { limit: 7 }),
+            "the 422 the client gets: {e:?}"
+        );
     }
 }

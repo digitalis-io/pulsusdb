@@ -4348,7 +4348,7 @@ async fn h2s(db: &pulsus_testkit::TestDb) -> H2s {
     };
     let cache_r = Arc::new(
         ReadCache::new(config).with_peers(Arc::new(
-            PeerEntries::new(Arc::clone(&c.peers), peer_limit())
+            PeerEntries::new(Arc::clone(&c.peers), recent_defaults().0, peer_limit())
                 .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
         )),
     );

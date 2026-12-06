@@ -16,7 +16,7 @@
 //! malformed.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
@@ -27,7 +27,8 @@ use pulsus_recent::wire::{self, PAST_LIMIT, WireError};
 use super::exec::ReadMix;
 use super::promql_recent::PEER_DEADLINE;
 use super::read_cache::{
-    CacheKey, ENTRY_MAX_AGE_MS, ENTRY_OVERHEAD_BYTES, Entry, PeerAsk, PeerLookup, Points, ReadCache,
+    CacheKey, CopyPastLimit, ENTRY_MAX_AGE_MS, ENTRY_OVERHEAD_BYTES, Entry, PeerAsk, PeerLookup,
+    Points, ReadCache,
 };
 
 /// A decoded ask.
@@ -350,7 +351,7 @@ pub fn decode_entry(
 
 /// The raw entry `cache` keeps for `ask`, when the asker can use it
 /// (A1-A6); `None` otherwise.
-pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
+pub fn answer_ask(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
     // A1: one generation, and the same database.
     let g1 = cache.generation();
     let ids = cache.fresh_identity()?;
@@ -375,7 +376,7 @@ pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
         return None;
     }
     // A6: the asker can hold it twice and the framing.
-    if e.bytes.saturating_mul(2).saturating_add(FRAMING_BYTES) > ask.allowance.min(limit) {
+    if e.bytes.saturating_mul(2).saturating_add(FRAMING_BYTES) > ask.allowance {
         return None;
     }
     encode_entry(&e)
@@ -384,21 +385,32 @@ pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
 /// The other servers, asked as a [`PeerLookup`].
 pub struct PeerEntries {
     peers: Arc<Peers>,
+    warn: u64,
     limit: u64,
     pool: Arc<AtomicU64>,
+    warnings: AtomicU64,
     clock: Arc<dyn PeerClock>,
 }
 
 impl PeerEntries {
-    /// `limit` is this server's `PULSUS_RECENT_MAX_REQUEST_BYTES`: the pool
-    /// every ask in flight shares.
-    pub fn new(peers: Arc<Peers>, limit: u64) -> Self {
+    /// `warn` and `limit` are this server's
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES` and
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    pub fn new(peers: Arc<Peers>, warn: u64, limit: u64) -> Self {
         PeerEntries {
             peers,
+            warn,
             limit,
             pool: Arc::new(AtomicU64::new(0)),
+            warnings: AtomicU64::new(0),
             clock: Arc::new(TokioClock),
         }
+    }
+
+    /// Asks that held more than `PULSUS_RECENT_REQUEST_WARN_BYTES`.
+    pub fn warnings(&self) -> u64 {
+        let _ = self.warn;
+        self.warnings.load(Ordering::Relaxed)
     }
 
     /// TEST SEAM: the clock the deadline is measured on.
@@ -420,8 +432,17 @@ impl PeerLookup for PeerEntries {
     /// deadline; the first reply that decodes and that `accept` takes wins.
     /// No other reply ends the search, and the calls still running when one
     /// wins are dropped uncounted.
-    fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>> {
-        Box::pin(async move {
+    fn ask<'a>(
+        &'a self,
+        ask: PeerAsk<'a>,
+    ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>> {
+        Box::pin(async move { Ok(self.search(ask).await) })
+    }
+}
+
+impl PeerEntries {
+    async fn search(&self, ask: PeerAsk<'_>) -> Option<(Entry, Hold)> {
+        {
             let now = wall_ms();
             let ready: Vec<usize> = (0..self.peers.others().len())
                 .filter(|&i| self.peers.ready_one(i, now))
@@ -475,7 +496,7 @@ impl PeerLookup for PeerEntries {
                     }
                 }
             }
-        })
+        }
     }
 }
 
@@ -673,7 +694,7 @@ mod tests {
             start_ms,
             identity: ids.iter().map(|i| i.to_string()).collect(),
         };
-        let some = |a: &Ask| answer_ask(&cache, a, u64::MAX);
+        let some = |a: &Ask| answer_ask(&cache, a);
         let got = some(&ask(s, &["db"], u64::MAX, &k)).expect("start = c0");
         let (d, _h) = decode_entry(&got, &k, &free_reserve()).expect("decodes");
         assert_eq!(bits(&d), bits(&e), "the entry sent");
@@ -689,18 +710,11 @@ mod tests {
             some(&ask(s, &["other"], u64::MAX, &k)).is_none(),
             "another identity (A1)"
         );
-        let need = 2 * stored.bytes + 131_072;
+        // However large, the entry is sent: the asking server holds it or
+        // refuses the request.
         assert!(
-            some(&ask(s, &["db"], need, &k)).is_some(),
-            "the allowance at the bound (A6)"
-        );
-        assert!(
-            some(&ask(s, &["db"], need - 1, &k)).is_none(),
-            "one under the bound (A6)"
-        );
-        assert!(
-            answer_ask(&cache, &ask(s, &["db"], u64::MAX, &k), need - 1).is_none(),
-            "the answerer's own limit (A6)"
+            some(&ask(s, &["db"], 1, &k)).is_some(),
+            "an entry past the asker's allowance is still sent"
         );
         assert!(
             some(&ask(s, &["db"], u64::MAX, &key("", 30_000))).is_none(),
@@ -768,7 +782,7 @@ mod tests {
             identity: vec!["db".to_string()],
         };
         assert!(
-            answer_ask(&cache, &ask, u64::MAX).is_some(),
+            answer_ask(&cache, &ask).is_some(),
             "the old database's entry, before the replacement"
         );
         let refill = k.clone();
@@ -782,7 +796,7 @@ mod tests {
                 );
             },
         )));
-        let sent = answer_ask(&cache, &ask, u64::MAX).map(|raw| {
+        let sent = answer_ask(&cache, &ask).map(|raw| {
             decode_entry(&raw, &k, &free_reserve())
                 .expect("decodes")
                 .0
@@ -1103,7 +1117,7 @@ mod tests {
         let (peers, pull) = asker(&stubs).await;
         let clock = ManualClock::new();
         let pe = Arc::new(
-            PeerEntries::new(Arc::clone(&peers), 32 << 20)
+            PeerEntries::new(Arc::clone(&peers), 32 << 20, 32 << 20)
                 .with_clock(Arc::clone(&clock) as Arc<dyn PeerClock>),
         );
         let spawn = || {
@@ -1142,7 +1156,7 @@ mod tests {
             .await
             .expect("the ask ends")
             .expect("the task");
-        let (e, hold) = got.expect("the fourth entry");
+        let (e, hold) = got.expect("not past the limit").expect("the fourth entry");
         assert_eq!(bits(&e), bits(&usable), "the usable entry");
         assert_eq!(n(3, CallResult::Ok), 1, "the fourth counted ok");
         for (i, r) in [CallResult::Absent, CallResult::Busy, CallResult::Absent]
@@ -1152,13 +1166,8 @@ mod tests {
             let total: u64 = CallResult::ALL.iter().map(|x| n(i, *x)).sum();
             assert_eq!((n(i, r), total), (1, 1), "stub {i}");
         }
-        assert_eq!(
-            pool_held(&pe.pool),
-            charge(&k, &e),
-            "the entry's charge held"
-        );
+        assert_eq!(hold.bytes(), charge(&k, &e), "the entry's charge held");
         drop((e, hold));
-        assert_eq!(pool_held(&pe.pool), 0, "released");
         // One call to each server, and no other.
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -1188,7 +1197,7 @@ mod tests {
             .await
             .expect("the ask ends at its deadline")
             .expect("the task");
-        assert!(got.is_none(), "no entry");
+        assert!(matches!(got, Ok(None)), "no entry");
         for i in 0..4 {
             assert_eq!(n(i, CallResult::Timeout), 1, "stub {i} counted timeout");
         }
@@ -1203,89 +1212,70 @@ mod tests {
         pull.abort();
     }
 
-    /// **P2**: every reply an ask receives shares one pool; a reply past it
-    /// is refused, and a finished or aborted ask releases every byte.
+    /// Spawns one ask on `pe` that accepts any entry.
+    fn ask_any(pe: &Arc<PeerEntries>) -> tokio::task::JoinHandle<Result<bool, CopyPastLimit>> {
+        let pe = Arc::clone(pe);
+        tokio::spawn(async move {
+            let k = key("", 15_000);
+            let ids = vec!["db".to_string()];
+            let accept = |_: &Entry| true;
+            pe.ask(PeerAsk {
+                key: &k,
+                start_ms: 0,
+                identity: &ids,
+                allowance: u64::MAX,
+                accept: &accept,
+            })
+            .await
+            .map(|e| e.is_some())
+        })
+    }
+
+    /// **P2**: the replies one ask receives together past
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES` refuse the request at once
+    /// (`422`), without waiting for the others and without a fallback.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn p2_replies_in_flight_share_one_pool() {
+    async fn p2_replies_past_the_limit_refuse_the_request() {
         const N: usize = 256 << 10;
         let limit = (2 * N + N / 2) as u64;
-        let gates: Vec<Arc<Barrier>> = (0..6).map(|_| Arc::new(Barrier::new(2))).collect();
+        let gates: Vec<Arc<Barrier>> = (0..3).map(|_| Arc::new(Barrier::new(2))).collect();
         let stubs: Vec<StubPeer> = (0..3)
             .map(|i| {
-                stub_peer(vec![
-                    reply(200, vec![0u8; N], Held::LastByte(Arc::clone(&gates[i]))),
-                    reply(200, vec![0u8; N], Held::LastByte(Arc::clone(&gates[3 + i]))),
-                ])
+                stub_peer(vec![reply(
+                    200,
+                    vec![0u8; N],
+                    Held::LastByte(Arc::clone(&gates[i])),
+                )])
             })
             .collect();
         let (peers, pull) = asker(&stubs).await;
         let pe = Arc::new(
-            PeerEntries::new(Arc::clone(&peers), limit)
+            PeerEntries::new(Arc::clone(&peers), limit, limit)
                 .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
         );
-        let spawn = || {
-            let pe = Arc::clone(&pe);
-            tokio::spawn(async move {
-                let k = key("", 15_000);
-                let ids = vec!["db".to_string()];
-                let accept = |_: &Entry| true;
-                pe.ask(PeerAsk {
-                    key: &k,
-                    start_ms: 0,
-                    identity: &ids,
-                    allowance: u64::MAX,
-                    accept: &accept,
-                })
-                .await
-                .is_some()
-            })
-        };
-        let over = || {
-            (0..3)
-                .map(|i| peers.calls_total(&format!("s{i}"), Call::Cache, CallResult::OverLimit))
-                .sum::<u64>()
-        };
-        let task = spawn();
-        wait_until("one reply over the limit, two held", || {
-            over() == 1 && pool_held(&pe.pool) == 2 * N as u64
-        })
-        .await;
-        for g in &gates[..3] {
-            pass(g).await;
-        }
+        let task = ask_any(&pe);
         let got = tokio::time::timeout(Duration::from_secs(5), task)
             .await
-            .expect("the ask ends")
+            .expect("the ask ends with two replies still held")
             .expect("the task");
-        assert!(!got, "no entry");
-        assert_eq!(pool_held(&pe.pool), 0, "every byte released");
-        assert_eq!(posts(&stubs), [1, 1, 1], "cache calls each stub received");
-
-        let task = spawn();
-        wait_until("the second ask: one over the limit, two held", || {
-            over() == 2 && pool_held(&pe.pool) == 2 * N as u64
-        })
-        .await;
-        task.abort();
-        let _ = task.await;
-        assert_eq!(
-            pool_held(&pe.pool),
-            0,
-            "the aborted ask released every byte"
-        );
-        for g in &gates[3..] {
+        assert_eq!(got, Err(CopyPastLimit { limit }), "refused past the limit");
+        let over: u64 = (0..3)
+            .map(|i| peers.calls_total(&format!("s{i}"), Call::Cache, CallResult::OverLimit))
+            .sum();
+        assert_eq!(over, 1, "one reply counted over the limit");
+        for g in &gates {
             pass(g).await;
         }
-        assert_eq!(posts(&stubs), [2, 2, 2], "cache calls each stub received");
+        assert_eq!(posts(&stubs), [1, 1, 1], "cache calls each stub received");
         pull.abort();
     }
 
-    /// **P2b**: two asks in flight on one server share its pool: while the
-    /// first holds a body, a second body that would pass the pool is refused.
+    /// **P2b**: asks in flight on one server do not share a pool: two asks
+    /// each hold a reply that together pass one ask's limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn p2b_two_asks_in_flight_share_the_server_pool() {
+    async fn p2b_two_asks_in_flight_do_not_share_a_pool() {
         const N: usize = 256 << 10;
-        let cap = (N + N / 2) as u64;
+        let limit = (N + N / 2) as u64;
         let gates: Vec<Arc<Barrier>> = (0..2).map(|_| Arc::new(Barrier::new(2))).collect();
         let stubs = vec![stub_peer(
             gates
@@ -1295,36 +1285,20 @@ mod tests {
         )];
         let (peers, pull) = asker(&stubs).await;
         let pe = Arc::new(
-            PeerEntries::new(Arc::clone(&peers), cap)
+            PeerEntries::new(Arc::clone(&peers), limit, limit)
                 .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
         );
-        let spawn = || {
-            let pe = Arc::clone(&pe);
-            tokio::spawn(async move {
-                let k = key("", 15_000);
-                let accept = |_: &Entry| true;
-                pe.ask(PeerAsk {
-                    key: &k,
-                    start_ms: 0,
-                    identity: &[],
-                    allowance: cap,
-                    accept: &accept,
-                })
-                .await
-                .is_some()
-            })
-        };
         let over = || peers.calls_total("s0", Call::Cache, CallResult::OverLimit);
-        let first = spawn();
-        wait_until("the first body held", || pool_held(&pe.pool) == N as u64).await;
-        let second = spawn();
-        wait_until("the second body decided", || {
-            over() == 1 || pool_held(&pe.pool) > N as u64
-        })
-        .await;
-        let held = pool_held(&pe.pool);
-        assert!(held <= cap, "held {held} B, past the pool's {cap} B");
-        assert_eq!((held, over()), (N as u64, 1), "(held, refused)");
+        let first = ask_any(&pe);
+        wait_until("the first call", || posts(&stubs) == [1]).await;
+        let second = ask_any(&pe);
+        wait_until("the second call", || posts(&stubs) == [2]).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(over(), 0, "the second reply is held beside the first");
+        assert!(
+            !second.is_finished(),
+            "the second ask still reads its reply"
+        );
         for g in &gates {
             pass(g).await;
         }
@@ -1333,10 +1307,68 @@ mod tests {
                 .await
                 .expect("the ask ends")
                 .expect("the task");
-            assert!(!got, "no entry");
+            assert_eq!(got, Ok(false), "not an entry, and not refused");
         }
-        assert_eq!(pool_held(&pe.pool), 0, "every byte released");
-        assert_eq!(posts(&stubs), [2], "cache calls the stub received");
+        pull.abort();
+    }
+
+    /// **P4**: an ask that holds more than `PULSUS_RECENT_REQUEST_WARN_BYTES`
+    /// still copies its entry, and is warned of once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p4_an_ask_past_the_warning_copies_and_warns_once() {
+        let now = wall_ms();
+        let start = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
+        let e = three_series(start, 15_000, start + 90_000, now - 60_000);
+        let gate = Arc::new(Barrier::new(2));
+        let stubs = vec![stub_peer(vec![reply(
+            200,
+            wire::gzip(&encode_entry(&e).expect("raw")),
+            Held::Whole(Arc::clone(&gate)),
+        )])];
+        let (peers, pull) = asker(&stubs).await;
+        let pe = Arc::new(
+            PeerEntries::new(Arc::clone(&peers), 1, 32 << 20)
+                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        );
+        let task = ask_any(&pe);
+        pass(&gate).await;
+        let got = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the ask ends")
+            .expect("the task");
+        assert_eq!(got, Ok(true), "the entry is copied");
+        assert_eq!(pe.warnings(), 1, "warned once");
+        pull.abort();
+    }
+
+    /// **P5**: a peer's `413` for the ask refuses the request (`422`); it is
+    /// not evaluated elsewhere.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p5_a_peers_refusal_for_size_refuses_the_request() {
+        let gate = Arc::new(Barrier::new(2));
+        let stubs = vec![stub_peer(vec![reply(
+            413,
+            Vec::new(),
+            Held::Whole(Arc::clone(&gate)),
+        )])];
+        let (peers, pull) = asker(&stubs).await;
+        let limit = 32 << 20;
+        let pe = Arc::new(
+            PeerEntries::new(Arc::clone(&peers), limit, limit)
+                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        );
+        let task = ask_any(&pe);
+        pass(&gate).await;
+        let got = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the ask ends")
+            .expect("the task");
+        assert_eq!(got, Err(CopyPastLimit { limit }), "refused");
+        assert_eq!(
+            peers.calls_total("s0", Call::Cache, CallResult::OverLimit),
+            1,
+            "counted over the limit"
+        );
         pull.abort();
     }
 }

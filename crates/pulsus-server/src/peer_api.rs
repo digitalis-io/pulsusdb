@@ -282,7 +282,7 @@ fn cache_answer(state: &PeerState, body: &[u8]) -> CacheBuilt {
     let ask = decode_ask(&raw).map_err(|_| bad)?;
     let absent = (ServedResult::Absent, StatusCode::NOT_FOUND);
     let cache = state.read_cache.get().ok_or(absent)?;
-    let entry = answer_ask(cache, &ask, state.limit).ok_or(absent)?;
+    let entry = answer_ask(cache, &ask).ok_or(absent)?;
     Ok((ServedResult::Ok, wire::gzip(&entry)))
 }
 
@@ -791,5 +791,62 @@ mod tests {
             "TLS: Nagle is on"
         );
         drop(handshake.await);
+    }
+
+    /// **L2**: a cache call that finds every slot taken waits for one, up to
+    /// the asking server's 200 ms deadline, instead of being refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn l2_a_cache_call_waits_for_a_slot_within_the_deadline() {
+        use pulsus_read::metrics::promql_cache_peer::encode_ask;
+        use pulsus_read::metrics::read_cache::CacheKey;
+        use pulsus_recent::peer::CACHE_PATH;
+        let st = state(1 << 20);
+        let key = CacheKey {
+            tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            query: Arc::from("up"),
+            step_ms: 15_000,
+            phase_ms: 0,
+            lookback_ms: 300_000,
+            resolution_ms: 0,
+            levels_id: 0,
+        };
+        let call = || {
+            let body = wire::gzip(&encode_ask(&key, 0, &[], u64::MAX));
+            axum::http::Request::post(CACHE_PATH)
+                .header(SECRET_HEADER, SECRET)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(body))
+                .expect("a request")
+        };
+        // The only slot is taken, and freed 50 ms later.
+        let slot = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
+        let freed = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(slot);
+        });
+        let resp = router(st.clone())
+            .oneshot(call())
+            .await
+            .expect("a response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "answered once the slot is free"
+        );
+        assert_eq!(st.peers.served_total(ServedResult::Busy), 0, "not refused");
+        freed.await.expect("freed");
+        // Taken past the deadline: refused.
+        let _held = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
+        let at = std::time::Instant::now();
+        let resp = router(st.clone())
+            .oneshot(call())
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "busy");
+        assert!(
+            at.elapsed() >= std::time::Duration::from_millis(190),
+            "refused only after the deadline: {:?}",
+            at.elapsed()
+        );
     }
 }
