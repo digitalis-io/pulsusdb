@@ -93,6 +93,7 @@ pub mod grouped_rows;
 pub mod grouped_sql;
 pub mod labels;
 pub mod matcher;
+pub mod promql_cache_peer;
 mod promql_label_index;
 pub mod promql_recent;
 mod re2_authority;

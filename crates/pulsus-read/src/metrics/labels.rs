@@ -1428,6 +1428,15 @@ impl LabelSnapshot<'_> {
         )
     }
 
+    /// Counts a regex this snapshot could not evaluate in process, as
+    /// `pulsus_label_cache_misses_total{reason="regex_unsupported"}`, for a
+    /// caller that refuses the request instead of resolving it here.
+    pub fn count_regex_unsupported(&self) {
+        self.metrics
+            .miss_regex_unsupported_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Issue #917: `matchers` with each regex compiled once, for the
     /// checks one request makes against many series
     /// ([`LabelSnapshot::excluded`]). A pattern the table is full for is

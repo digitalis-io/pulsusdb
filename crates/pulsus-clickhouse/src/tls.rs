@@ -9,12 +9,13 @@
 //! rather than depending on it, since a library crate cannot depend on a
 //! workspace `bin` target.
 
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::error::ChError;
 
@@ -150,10 +151,15 @@ pub(crate) fn verified_ch_client(
     Ok(https_ch_client(tls_config))
 }
 
-/// The plain-HTTP default client's transport settings
-/// (vendor/clickhouse/src/http_client.rs:40-44).
+/// TCP keep-alive on every ClickHouse connection, as the vendored client's
+/// (vendor/clickhouse/src/http_client.rs:40).
 pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long an idle ClickHouse connection is kept for the next statement.
+/// ClickHouse closes an idle HTTP connection after its `keep_alive_timeout`,
+/// 30 s in the server images this repository runs (`system.server_settings`
+/// on 26.8 and 26.11); the client closes first, so it never sends on a
+/// connection the server is closing.
+pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// What `apply_transport` sets. A test can implement it to see both calls.
 pub(crate) trait TransportKnobs {
@@ -177,7 +183,48 @@ impl TransportKnobs for Transport {
     }
     fn set_pool_idle_timeout(&mut self, d: Duration) {
         self.client.pool_idle_timeout(d);
+        // Without a timer an expired connection is only skipped at the next
+        // checkout and stays open; with this one it is closed by the sweep.
+        self.client.pool_timer(SweepTimer(TokioTimer::new()));
     }
+}
+
+/// How often the pool is swept for connections idle past
+/// [`POOL_IDLE_TIMEOUT`], or closed by the server.
+const POOL_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// The pool's timer. The pool sweeps once per idle timeout by default, so a
+/// connection could stay open up to twice that; this timer wakes the sweep
+/// at least every [`POOL_SWEEP_EVERY`], so a connection idle past the
+/// timeout is closed within that of it.
+#[derive(Clone)]
+struct SweepTimer(TokioTimer);
+
+impl hyper::rt::Timer for SweepTimer {
+    fn sleep(&self, d: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.0.sleep(d.min(POOL_SWEEP_EVERY))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.0
+            .sleep_until(deadline.min(Instant::now() + POOL_SWEEP_EVERY))
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, deadline: Instant) {
+        self.0
+            .reset(sleep, deadline.min(Instant::now() + POOL_SWEEP_EVERY));
+    }
+}
+
+/// The one place a plain-HTTP `clickhouse::Client` is built, with the TLS
+/// clients' transport settings.
+pub(crate) fn plain_ch_client() -> clickhouse::Client {
+    let mut t = Transport {
+        connector: HttpConnector::new(),
+        client: HyperClient::builder(TokioExecutor::new()),
+    };
+    apply_transport(&mut t);
+    clickhouse::Client::with_http_client(t.client.build(t.connector))
 }
 
 /// The one place a TLS `clickhouse::Client` is built.

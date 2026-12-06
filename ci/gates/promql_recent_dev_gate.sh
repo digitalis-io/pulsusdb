@@ -178,7 +178,6 @@ def prepare():
     problems = check_hosts(HOSTS)
     if problems:
         raise SystemExit("; ".join(problems))
-    secret = os.urandom(16).hex()
     for i, h in enumerate(HOSTS):
         lst, me = peers_env(i)
         env = os.path.join(CFG[i], "peers.env")
@@ -188,7 +187,7 @@ mkdir -p {UNIT_DIR}/{UNIT[i]}.service.d
 printf '[Service]\\nEnvironmentFile=-{env}\\n' > {UNIT_DIR}/{UNIT[i]}.service.d/917-gate.conf
 cat > {env}.off
 chmod 0600 {env}.off
-{SYSTEMCTL} daemon-reload""", stdin=f"PULSUS_PEERS={lst}\nPULSUS_PEER_SELF={me}\nPULSUS_PEER_SECRET={secret}\n")
+{SYSTEMCTL} daemon-reload""", stdin=f"PULSUS_PEERS={lst}\nPULSUS_PEER_SELF={me}\n")
     log("prepared: peers.env.off on every server, the drop-in loaded")
 
 

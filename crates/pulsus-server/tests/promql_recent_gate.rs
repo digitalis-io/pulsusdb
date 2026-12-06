@@ -88,8 +88,22 @@ fn try_http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Option<Resp> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(300))).ok();
+    try_http_within(port, method, path, headers, body, Duration::from_secs(300))
+}
+
+/// [`try_http`], `None` once `within` has passed since the call.
+fn try_http_within(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    within: Duration,
+) -> Option<Resp> {
+    let deadline = Instant::now() + within;
+    let mut stream =
+        TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), within)
+            .ok()?;
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -97,9 +111,43 @@ fn try_http(
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
     bytes.extend_from_slice(body);
-    stream.write_all(&bytes).ok()?;
+    // Each write gets what is left of the budget, so a reader that drains
+    // slowly cannot stretch the call past it.
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_write_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok();
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return None,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
     let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).ok();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok();
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return None;
+            }
+            Err(_) => break,
+        }
+    }
     let split = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&buf[..split]).to_string();
     let raw = &buf[split + 4..];
@@ -195,9 +243,22 @@ impl Server {
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         let server = Server { child, port };
+        // Every call, the one that answers 200 included, ends within 120 s
+        // of the spawn.
         let deadline = Instant::now() + Duration::from_secs(120);
-        while try_http(port, "GET", "/ready", &[], b"").map(|r| r.status) != Some(200) {
-            assert!(Instant::now() < deadline, "port {port}: /ready never 200");
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("port {port}: /ready not 200 within 120 s"));
+            let ready = try_http_within(port, "GET", "/ready", &[], b"", left).map(|r| r.status)
+                == Some(200);
+            assert!(
+                Instant::now() <= deadline,
+                "port {port}: /ready not 200 within 120 s"
+            );
+            if ready {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         server
@@ -1167,8 +1228,6 @@ async fn the_recent_store_gate() {
 //   the_recent_tail_gate -- --ignored --nocapture
 // ```
 
-/// The shared secret of the tail gate's three servers.
-const TAIL_SECRET: &str = "tail-gate-secret-0123456789";
 /// Load until minute 13, then the first load-only window.
 const TAIL_LOAD_ONLY_S: u64 = 13 * 60;
 const TAIL_QUIET_S: u64 = 60;
@@ -1603,11 +1662,7 @@ async fn the_recent_tail_gate() {
         .iter()
         .zip(api)
         .map(|(name, port)| {
-            let mut env = vec![
-                ("PULSUS_PEERS", list.as_str()),
-                ("PULSUS_PEER_SELF", *name),
-                ("PULSUS_PEER_SECRET", TAIL_SECRET),
-            ];
+            let mut env = vec![("PULSUS_PEERS", list.as_str()), ("PULSUS_PEER_SELF", *name)];
             if *name == "a" {
                 env.push((
                     pulsus_read::metrics::promql_recent::PHASES_ENV,
@@ -2101,4 +2156,1246 @@ async fn the_recent_tail_gate() {
     drop(abc);
     drop(z);
     assert!(pass, "a gate condition failed:\n{verdict}");
+}
+
+// -- issue #917 stage 3: the shared read cache gates ------------------------
+//
+// Both reuse the tail gate's setup: A, B and C with `PULSUS_PEERS`, Z
+// without, the dev labels loaded every 20 s, and a first 60 s load-only
+// window at minute 13.
+//
+// ```text
+// PULSUS_TEST_CLICKHOUSE=1 PULSUS_RECENT_GATE_LABELS=<labels.tsv> \
+//   PULSUS_RECENT_GATE_OUT=<dir> \
+//   cargo test --release -p pulsus-server --test promql_recent_gate \
+//   <the_shared_cache_gate | the_rolling_restart_gate> -- --ignored --nocapture
+// ```
+
+const SHARE_RUNS: usize = 3;
+/// The rolling restart gate: rounds before the first restart, the run's end
+/// and the window of no statement, after the last restart.
+const ROLL_LEAD_S: u64 = 180;
+const ROLL_END_S: u64 = 22 * 60;
+const ROLL_QUIET_FROM_S: u64 = 20 * 60;
+const ROLL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Sets the load thread's stop flag when dropped, so a failure inside the
+/// scope stops the load before the scope joins it.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A series of `/metrics` whose labels include every pair of `labels`;
+/// `0` when absent.
+fn metric_with(body: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
+    body.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.rsplit_once(' '))
+        .find(|(series, _)| {
+            let (n, rest) = series.split_once('{').unwrap_or((series, ""));
+            n == name
+                && labels
+                    .iter()
+                    .all(|(k, v)| rest.contains(&format!("{k}=\"{v}\"")))
+        })
+        .and_then(|(_, v)| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
+}
+
+/// `pulsus_read_cache_peer_lookup_seconds`: its count and the observations
+/// at most 0.01 s.
+fn lookups(body: &str) -> (f64, f64) {
+    let name = "pulsus_read_cache_peer_lookup_seconds";
+    let within = body
+        .lines()
+        .filter_map(|l| l.strip_prefix(&format!("{name}_bucket{{le=\"")))
+        .filter_map(|rest| {
+            let (le, v) = rest.split_once("\"} ")?;
+            Some((le.parse::<f64>().ok()?, v.trim().parse::<f64>().ok()?))
+        })
+        .find(|(le, _)| (le - 0.01).abs() < 1e-9)
+        .map_or(0.0, |(_, v)| v);
+    (metric_in(body, &format!("{name}_count")), within)
+}
+
+/// A server's environment beyond the rig's own.
+type Env = Vec<(String, String)>;
+
+/// `pulsus_read_cache_peer_lookup_seconds_sum`, in seconds.
+fn lookup_sum(body: &str) -> f64 {
+    metric_in(body, "pulsus_read_cache_peer_lookup_seconds_sum")
+}
+
+/// The label cache's committed passes and its fallbacks to SQL over every
+/// reason, and the reasons that have any.
+fn label_cache_state(body: &str) -> (f64, f64, Vec<String>) {
+    let mut misses = 0.0;
+    let mut reasons = Vec::new();
+    for l in body
+        .lines()
+        .filter(|l| l.starts_with("pulsus_label_cache_misses_total{"))
+    {
+        if let Some((series, v)) = l.rsplit_once(' ')
+            && let Ok(v) = v.parse::<f64>()
+        {
+            misses += v;
+            if v > 0.0 {
+                reasons.push(format!("{series}={v}"));
+            }
+        }
+    }
+    (
+        metric_in(body, "pulsus_label_cache_refreshes_total"),
+        misses,
+        reasons,
+    )
+}
+
+/// The tail gate's servers: A, B and C with the peer list, Z without.
+/// Returns them and each of A, B and C's environment.
+fn share_servers(
+    db: &live_db::ScopedDb,
+    api: [u16; 3],
+    peer: [u16; 3],
+    z_port: u16,
+) -> (Vec<Option<Server>>, Server, Vec<Env>) {
+    let list = ["a", "b", "c"]
+        .iter()
+        .zip(peer)
+        .map(|(n, p)| format!("{n}=127.0.0.1:{p}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let envs: Vec<Env> = ["a", "b", "c"]
+        .iter()
+        .map(|name| {
+            vec![
+                ("PULSUS_PEERS".to_string(), list.clone()),
+                ("PULSUS_PEER_SELF".to_string(), name.to_string()),
+            ]
+        })
+        .collect();
+    let abc = envs
+        .iter()
+        .zip(api)
+        .map(|(env, port)| Some(spawn_with(port, db, env)))
+        .collect();
+    let z = Server::spawn(z_port, db, &[]);
+    (abc, z, envs)
+}
+
+fn spawn_with(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Server {
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    Server::spawn(port, db, &env)
+}
+
+/// The newest complete round's stamp, floored to 15 s.
+fn round_stamp(load: &TailLoad) -> i64 {
+    load.complete_stamp
+        .load(Ordering::Relaxed)
+        .div_euclid(15_000)
+        * 15_000
+}
+
+/// One range request of `text`, `(t − 1 h, t]` at 15 s, on `port`, within
+/// `within`; `None` past it.
+fn range_ask(port: u16, text: &str, t: i64, within: Duration) -> (Option<Resp>, f64) {
+    let started = Instant::now();
+    let r = try_http_within(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step=15",
+            encode(text),
+            secs(t - 3_600_000),
+            secs(t)
+        ),
+        &[],
+        b"",
+        within,
+    );
+    (r, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+/// One request of a stage 3 gate.
+#[derive(Clone)]
+struct ShareRec {
+    run: usize,
+    phase: &'static str,
+    server: char,
+    g: usize,
+    t_ms: i64,
+    status: u16,
+    read_cache: String,
+    recent: String,
+    through: bool,
+    annotated: bool,
+    digest: u64,
+    id: String,
+    ms: f64,
+}
+
+fn share_rec(
+    run: usize,
+    phase: &'static str,
+    server: char,
+    g: usize,
+    t: i64,
+    r: Option<Resp>,
+    ms: f64,
+) -> (ShareRec, String) {
+    let Some(r) = r else {
+        return (
+            ShareRec {
+                run,
+                phase,
+                server,
+                g,
+                t_ms: t,
+                status: 0,
+                read_cache: String::new(),
+                recent: String::new(),
+                through: false,
+                annotated: false,
+                digest: 0,
+                id: String::new(),
+                ms,
+            },
+            String::new(),
+        );
+    };
+    let annotated = serde_json::from_str::<serde_json::Value>(&r.body)
+        .is_ok_and(|v| v.get("warnings").is_some() || v.get("infos").is_some());
+    (
+        ShareRec {
+            run,
+            phase,
+            server,
+            g,
+            t_ms: t,
+            status: r.status,
+            read_cache: header_of(&r, "x-pulsus-read-cache").unwrap_or_default(),
+            recent: header_of(&r, "x-pulsus-recent").unwrap_or_default(),
+            through: header_of(&r, "x-pulsus-read-cache-through").is_some(),
+            annotated,
+            digest: digest(&r.body),
+            id: header_of(&r, "x-pulsus-query-id").unwrap_or_default(),
+            ms,
+        },
+        r.body,
+    )
+}
+
+fn write_share_recs(path: &Path, recs: &[ShareRec], stmt: &dyn Fn(&str) -> [u64; 5]) {
+    let mut s = String::from(
+        "run\tphase\tserver\tg\tt_ms\tstatus\tread_cache\trecent\tthrough\tannotated\tdigest\tquery_id\twall_ms\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
+    );
+    for r in recs {
+        let st = stmt(&r.id);
+        writeln!(
+            s,
+            "{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{:.3}\t{}\t{}\t{}\t{}\t{}",
+            r.run,
+            r.phase,
+            r.server,
+            r.g + 1,
+            r.t_ms,
+            r.status,
+            r.read_cache,
+            r.recent,
+            r.through,
+            r.annotated,
+            r.digest,
+            r.id,
+            r.ms,
+            st[0],
+            st[1],
+            st[2],
+            st[3],
+            st[4]
+        )
+        .expect("fmt");
+    }
+    std::fs::write(path, s).expect("write");
+}
+
+/// Each TCP connection to one of `ports` seen established, by sampling the
+/// kernel's table every 250 ms until `stop`: `(remote port, local port)`
+/// and when it was first seen. A connection that opens and closes between
+/// two samples is not seen.
+fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), Instant> {
+    let mut seen = BTreeMap::new();
+    let number_of = |end: &str| {
+        end.rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(out) = Command::new("/usr/bin/ss")
+            .args(["-tnH", "state", "established"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() < 4 {
+                    continue;
+                }
+                let (Some(local), Some(remote)) = (number_of(f[2]), number_of(f[3])) else {
+                    continue;
+                };
+                if ports.contains(&remote) {
+                    seen.entry((remote, local)).or_insert_with(Instant::now);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    seen
+}
+
+/// The CPU seconds of A, B, C and Z now; a stopped server reads 0.
+fn cpu_all(abc: &[Option<Server>], z: &Server) -> Vec<f64> {
+    abc.iter()
+        .map(|s| s.as_ref().map_or(0.0, |s| s.cpu_seconds()))
+        .chain([z.cpu_seconds()])
+        .collect()
+}
+
+/// **The shared cache gate** (§11): a key A filled is copied by B, which
+/// evaluates only the points after it; Z evaluates every request in full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the shared read cache gate before merge, run by hand: about 20 minutes"]
+async fn the_shared_cache_gate() {
+    assert!(
+        pulsus_testkit::live_clickhouse_enabled(),
+        "the gate needs PULSUS_TEST_CLICKHOUSE=1 and a throwaway ClickHouse"
+    );
+    let labels = PathBuf::from(
+        std::env::var("PULSUS_RECENT_GATE_LABELS").expect("PULSUS_RECENT_GATE_LABELS"),
+    );
+    let out =
+        PathBuf::from(std::env::var("PULSUS_RECENT_GATE_OUT").expect("PULSUS_RECENT_GATE_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let series = load_labels(&labels);
+    let ranks = bucket_ranks(&series);
+    eprintln!("[share gate] {} series", series.len());
+
+    let a_port: u16 = 31_976;
+    let b_port: u16 = 31_977;
+    let c_port: u16 = 31_978;
+    let a_peer_port: u16 = 31_979;
+    let b_peer_port: u16 = 31_980;
+    let c_peer_port: u16 = 31_981;
+    let z_port: u16 = 31_982;
+    let api = [a_port, b_port, c_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port];
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_share")).await;
+    let (abc, z, _envs) = share_servers(&db, api, peer, z_port);
+    let srv = |i: usize| abc[i].as_ref().expect("runs");
+
+    let start = Instant::now();
+    let stop = AtomicBool::new(false);
+    let load = TailLoad::default();
+    let mut recs: Vec<ShareRec> = Vec::new();
+    let mut bodies: BTreeMap<(usize, &'static str, char, usize), String> = BTreeMap::new();
+    let mut quiet: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+    // Per run: (B's copy phase, Z's copy phase) as (CPU before, after, s).
+    #[allow(clippy::type_complexity)]
+    let mut copy_cpu: Vec<((Vec<f64>, Vec<f64>, f64), (Vec<f64>, Vec<f64>, f64))> = Vec::new();
+    // Per run: B's copies around its copy phase, and its lookups around
+    // its miss phase.
+    let mut copies: Vec<(f64, f64)> = Vec::new();
+    let mut lookup: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    // Per run: B's lookups around its copy phase, as (count, within 0.01 s,
+    // sum s) before and after.
+    #[allow(clippy::type_complexity)]
+    let mut copy_lookup: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
+    // Per copy on B: (run, g, wall ms, lookup ms, lookups observed).
+    let mut split: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    // Per run: B's instrumented copy phase as (CPU before, after, s).
+    #[allow(clippy::type_complexity)]
+    let mut split_cpu: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
+    let peer_metrics = |s: &Server| {
+        let m = s.metrics();
+        [
+            metric_in(&m, "pulsus_peer_serve_cpu_seconds_sum"),
+            metric_in(&m, "pulsus_peer_bytes_total{direction=\"sent\"}"),
+            metric_in(&m, "pulsus_peer_bytes_total{direction=\"received\"}"),
+            metric_in(&m, "pulsus_peer_call_seconds_sum"),
+            metric_in(&m, "pulsus_peer_call_seconds_count"),
+        ]
+    };
+    let mut peer_before = Vec::new();
+    let mut peer_after = Vec::new();
+    // Connections to ClickHouse and to the peer listeners, the whole gate.
+    let sampling_done = AtomicBool::new(false);
+    let mut conns: BTreeMap<(u16, u16), Instant> = BTreeMap::new();
+    let mut runs_window = (start, start);
+    std::thread::scope(|scope| {
+        let loader = scope.spawn(|| tail_load(api, &series, &ranks, start, &stop, &load));
+        let _stop = StopOnDrop(&stop);
+        let _sampling = StopOnDrop(&sampling_done);
+        let watched: Vec<u16> = [live_db::ch_http_port()].into_iter().chain(peer).collect();
+        let done = &sampling_done;
+        let sampler = scope.spawn(move || sample_connections(&watched, done));
+        sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S));
+        let q0 = cpu_all(&abc, &z);
+        sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S + TAIL_QUIET_S));
+        quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
+        peer_before = (0..3).map(|i| peer_metrics(srv(i))).collect();
+        runs_window.0 = Instant::now();
+        for run in 1..=SHARE_RUNS {
+            eprintln!("[share gate] run {run}");
+            let t = round_stamp(&load);
+            let k = |g: usize| format!("{}{}", G[g], " ".repeat(run));
+            let m = |g: usize| format!("{}{}", G[g], " ".repeat(run + 3));
+            // One request of `text(g)` on `port`, recorded.
+            let one = |phase: &'static str,
+                       server: char,
+                       port: u16,
+                       g: usize,
+                       text: &dyn Fn(usize) -> String,
+                       recs: &mut Vec<ShareRec>,
+                       bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>|
+             -> f64 {
+                let (r, ms) = range_ask(port, &text(g), t, Duration::from_secs(300));
+                let (rec, body) = share_rec(run, phase, server, g, t, r, ms);
+                recs.push(rec);
+                bodies.insert((run, phase, server, g), body);
+                ms
+            };
+            let ask = |phase: &'static str,
+                           server: char,
+                           port: u16,
+                           text: &dyn Fn(usize) -> String,
+                           recs: &mut Vec<ShareRec>,
+                           bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>| {
+                for g in 0..G.len() {
+                    one(phase, server, port, g, text, recs, bodies);
+                }
+            };
+            ask("fill", 'A', api[0], &k, &mut recs, &mut bodies);
+            let c0 = srv(1).metric("pulsus_read_cache_copies_total");
+            let lk = |body: &str| {
+                let (n, w) = lookups(body);
+                (n, w, lookup_sum(body))
+            };
+            let cl0 = lk(&srv(1).metrics());
+            // The judged copy phase: queries only.
+            let (b0, at) = (cpu_all(&abc, &z), Instant::now());
+            ask("copy", 'B', api[1], &k, &mut recs, &mut bodies);
+            let b = (b0, cpu_all(&abc, &z), at.elapsed().as_secs_f64());
+            copy_lookup.push((cl0, lk(&srv(1).metrics())));
+            copies.push((c0, srv(1).metric("pulsus_read_cache_copies_total")));
+            let (z0, at) = (cpu_all(&abc, &z), Instant::now());
+            ask("copy", 'Z', z_port, &k, &mut recs, &mut bodies);
+            copy_cpu.push((b, (z0, cpu_all(&abc, &z), at.elapsed().as_secs_f64())));
+            let l0 = lookups(&srv(1).metrics());
+            ask("miss", 'B', api[1], &m, &mut recs, &mut bodies);
+            lookup.push((l0, lookups(&srv(1).metrics())));
+            ask("miss", 'Z', z_port, &m, &mut recs, &mut bodies);
+            // The split, on keys of its own filled on A: B's copies one by
+            // one, its lookup histogram read around each (16 metrics
+            // requests), giving the lookup's share of each copy and the rest.
+            let sk = |g: usize| format!("{}{}", G[g], " ".repeat(run + 6));
+            ask("split-fill", 'A', api[0], &sk, &mut recs, &mut bodies);
+            let (s0, at) = (cpu_all(&abc, &z), Instant::now());
+            for g in 0..G.len() {
+                let before = lk(&srv(1).metrics());
+                let ms = one("split-copy", 'B', api[1], g, &sk, &mut recs, &mut bodies);
+                let after = lk(&srv(1).metrics());
+                split.push((
+                    run,
+                    g,
+                    ms,
+                    (after.2 - before.2) * 1000.0,
+                    after.0 - before.0,
+                ));
+            }
+            split_cpu.push((s0, cpu_all(&abc, &z), at.elapsed().as_secs_f64()));
+        }
+        peer_after = (0..3).map(|i| peer_metrics(srv(i))).collect();
+        runs_window.1 = Instant::now();
+        let q0 = cpu_all(&abc, &z);
+        std::thread::sleep(Duration::from_secs(TAIL_QUIET_S));
+        quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
+        stop.store(true, Ordering::Relaxed);
+        loader.join().expect("the load thread");
+        sampling_done.store(true, Ordering::Relaxed);
+        conns = sampler.join().expect("the connection sampler");
+    });
+
+    let ids: Vec<String> = recs
+        .iter()
+        .map(|r| r.id.clone())
+        .filter(|i| !i.is_empty())
+        .collect();
+    let log = tail_query_log(db.name(), &ids).await;
+    let stmt = |id: &str| log.get(id).copied().unwrap_or_default();
+    write_share_recs(&out.join("share-requests.tsv"), &recs, &stmt);
+
+    // CPU: the quiet rates, then m_r and z_r per run.
+    let q: Vec<f64> = (0..4)
+        .map(|x| {
+            quiet.iter().map(|(b, e, _)| e[x] - b[x]).sum::<f64>()
+                / quiet.iter().map(|(_, _, s)| s).sum::<f64>()
+        })
+        .collect();
+    let mut cpu = String::from(
+        "run\tb_copy_s\tz_copy_s\tm_r_s\tz_r_s\tz_ch_cpu_s\td_r_s\tsplit_copy_s\tm_r_split_s\td_r_split_s\n",
+    );
+    let mut ds = Vec::new();
+    let mut ds_split = Vec::new();
+    for (i, ((bb, be, bs), (zb, ze, zs))) in copy_cpu.iter().enumerate() {
+        let run = i + 1;
+        let m_r: f64 = (0..3).map(|x| (be[x] - bb[x]) - q[x] * bs).sum();
+        let z_ch: f64 = recs
+            .iter()
+            .filter(|r| r.run == run && r.phase == "copy" && r.server == 'Z')
+            .map(|r| stmt(&r.id)[3] as f64 / 1e6)
+            .sum();
+        let z_r = (ze[3] - zb[3]) - q[3] * zs + z_ch;
+        let d = m_r - z_r;
+        // The same, over the instrumented copies on their own keys.
+        let (sb, se, ss) = &split_cpu[i];
+        let m_s: f64 = (0..3).map(|x| (se[x] - sb[x]) - q[x] * ss).sum();
+        let d_s = m_s - z_r;
+        writeln!(
+            cpu,
+            "{run}\t{bs:.3}\t{zs:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.6}\t{d:.6}\t{ss:.3}\t{m_s:.6}\t{d_s:.6}"
+        )
+        .expect("fmt");
+        ds.push(d);
+        ds_split.push(d_s);
+    }
+    writeln!(
+        cpu,
+        "quiet_rate\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t-\t-",
+        q[0], q[1], q[2], q[3]
+    )
+    .expect("fmt");
+    std::fs::write(out.join("share-cpu.tsv"), cpu).expect("write");
+
+    // Reported: Z's per-G statement costs, A's serve CPU, the peer bytes.
+    let mut per_g =
+        String::from("g\tz_median_rows\tz_median_bytes\tz_median_cpu_ms\tz_median_wall_ms\n");
+    for g in 0..G.len() {
+        let zr: Vec<&ShareRec> = recs
+            .iter()
+            .filter(|r| r.server == 'Z' && r.g == g)
+            .collect();
+        writeln!(
+            per_g,
+            "G{}\t{}\t{}\t{:.3}\t{}",
+            g + 1,
+            median(zr.iter().map(|r| stmt(&r.id)[1] as f64).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[2] as f64).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[3] as f64 / 1000.0).collect()),
+            median(zr.iter().map(|r| stmt(&r.id)[4] as f64).collect()),
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("share-per-query.tsv"), per_g).expect("write");
+    let mut s = String::from("run\tg\twall_ms\tlookup_ms\trest_ms\tlookups\n");
+    for (run, g, wall, lk, n) in &split {
+        writeln!(
+            s,
+            "{run}\tG{}\t{wall:.3}\t{lk:.3}\t{:.3}\t{n}",
+            g + 1,
+            wall - lk
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("share-copy-split.tsv"), s).expect("write");
+    let mut s = String::from("run\tphase\tlookups\twithin_0.01s\tsum_s\n");
+    for (i, ((c0, w0, s0), (c1, w1, s1))) in copy_lookup.iter().enumerate() {
+        writeln!(
+            s,
+            "{}\tcopy\t{}\t{}\t{:.6}",
+            i + 1,
+            c1 - c0,
+            w1 - w0,
+            s1 - s0
+        )
+        .expect("fmt");
+    }
+    for (i, ((c0, w0), (c1, w1))) in lookup.iter().enumerate() {
+        writeln!(s, "{}\tmiss\t{}\t{}\t-", i + 1, c1 - c0, w1 - w0).expect("fmt");
+    }
+    std::fs::write(out.join("share-lookup-phases.tsv"), s).expect("write");
+    let mut peers = String::from("server\tserve_cpu_s\tbytes_sent\tbytes_received\n");
+    for (i, n) in ["A", "B", "C"].iter().enumerate() {
+        let (b, e) = (&peer_before[i], &peer_after[i]);
+        writeln!(
+            peers,
+            "{n}\t{:.6}\t{}\t{}",
+            e[0] - b[0],
+            e[1] - b[1],
+            e[2] - b[2]
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("share-peers.tsv"), peers).expect("write");
+    // Reported: connections opened, and the peer calls' mean time.
+    let clickhouse = live_db::ch_http_port();
+    let count = |to_peer: bool, from: Instant, to: Instant| {
+        conns
+            .iter()
+            .filter(|((remote, _), at)| {
+                (*remote != clickhouse) == to_peer && **at >= from && **at <= to
+            })
+            .count()
+    };
+    let end = Instant::now();
+    let mut c = String::from("to\twhole_gate\truns_window\n");
+    writeln!(
+        c,
+        "clickhouse\t{}\t{}",
+        count(false, start, end),
+        count(false, runs_window.0, runs_window.1)
+    )
+    .expect("fmt");
+    writeln!(
+        c,
+        "peers\t{}\t{}",
+        count(true, start, end),
+        count(true, runs_window.0, runs_window.1)
+    )
+    .expect("fmt");
+    let (sum, n): (f64, f64) = (0..3)
+        .map(|i| {
+            (
+                peer_after[i][3] - peer_before[i][3],
+                peer_after[i][4] - peer_before[i][4],
+            )
+        })
+        .fold((0.0, 0.0), |(s, k), (a, b)| (s + a, k + b));
+    writeln!(
+        c,
+        "peer_call_mean_ms\t-\t{:.3} over {n} calls",
+        if n > 0.0 { sum / n * 1000.0 } else { f64::NAN }
+    )
+    .expect("fmt");
+    std::fs::write(out.join("share-connections.tsv"), &c).expect("write");
+    eprintln!("{c}");
+
+    // The verdict.
+    let mut verdict = String::from("condition\tfigure\tpass\n");
+    let mut pass = true;
+    let mut judge = |what: &str, figure: String, ok: bool| {
+        writeln!(verdict, "{what}\t{figure}\t{ok}").expect("fmt");
+        pass &= ok;
+    };
+    let of = |phase: &str, server: char| -> Vec<&ShareRec> {
+        recs.iter()
+            .filter(|r| r.phase == phase && r.server == server)
+            .collect()
+    };
+    let label = |r: &ShareRec| {
+        format!(
+            "run{} {} {} G{}: {} {} {} {}",
+            r.run,
+            r.phase,
+            r.server,
+            r.g + 1,
+            r.status,
+            r.read_cache,
+            r.recent,
+            stmt(&r.id)[0]
+        )
+    };
+    let fills = of("fill", 'A');
+    let bad: Vec<String> = fills
+        .iter()
+        .filter(|r| {
+            !(r.status == 200
+                && r.read_cache == "miss"
+                && r.through
+                && !r.annotated
+                && stmt(&r.id)[0] == 1)
+        })
+        .map(|r| label(r))
+        .collect();
+    judge(
+        "U0: every fill on A 200, miss, a through header, no annotation, 1 statement",
+        format!("{} fills; bad: {bad:?}", fills.len()),
+        bad.is_empty() && fills.len() == SHARE_RUNS * G.len(),
+    );
+    let copies_b = of("copy", 'B');
+    let bad_b: Vec<String> = copies_b
+        .iter()
+        .filter(|r| {
+            !(r.status == 200
+                && r.read_cache == "hit"
+                && r.recent == "served"
+                && stmt(&r.id)[0] == 0)
+        })
+        .map(|r| label(r))
+        .collect();
+    let bad_full: Vec<String> = of("copy", 'Z')
+        .into_iter()
+        .chain(of("miss", 'Z'))
+        .chain(of("miss", 'B'))
+        .filter(|r| !(r.status == 200 && stmt(&r.id)[0] == TAIL_N_G[r.g]))
+        .map(label)
+        .collect();
+    let copied: Vec<f64> = copies.iter().map(|(b, a)| a - b).collect();
+    judge(
+        "U1: every copy on B 200, hit, served, 0 statements, copies +8 a run; every other n_G statements",
+        format!(
+            "{} copies; bad B: {bad_b:?}; copies per run {copied:?}; bad full: {bad_full:?}",
+            copies_b.len()
+        ),
+        bad_b.is_empty()
+            && copies_b.len() == SHARE_RUNS * G.len()
+            && copied.iter().all(|c| *c == G.len() as f64)
+            && bad_full.is_empty(),
+    );
+    let mut differ = Vec::new();
+    for run in 1..=SHARE_RUNS {
+        for phase in ["copy", "miss"] {
+            for g in 0..G.len() {
+                let b = bodies.get(&(run, phase, 'B', g));
+                let zb = bodies.get(&(run, phase, 'Z', g));
+                if b.is_none() || b != zb || b.is_some_and(|b| b.is_empty()) {
+                    differ.push(format!("run{run} {phase} G{}", g + 1));
+                }
+            }
+        }
+    }
+    judge(
+        "U2: B's body = Z's body, every copy and miss",
+        format!("differ: {differ:?}"),
+        differ.is_empty(),
+    );
+    let md = median(ds.clone());
+    judge(
+        "U3: median over runs of d_r = m_r - z_r < 0 (B's copies, queries only)",
+        format!("d {ds:.6?} (median {md:.6} s)"),
+        md < 0.0,
+    );
+    let added: Vec<(f64, f64)> = lookup
+        .iter()
+        .map(|((c0, w0), (c1, w1))| (c1 - c0, w1 - w0))
+        .collect();
+    let fast = added.iter().filter(|(_, w)| *w == G.len() as f64).count();
+    judge(
+        "U4: each miss phase adds 8 lookups; all 8 within 0.01 s in 2 of 3 runs",
+        format!("(added, within 0.01 s) per run: {added:?}"),
+        added.iter().all(|(c, _)| *c == G.len() as f64) && fast >= 2,
+    );
+    let split_copies: Vec<String> = recs
+        .iter()
+        .filter(|r| r.phase == "split-copy")
+        .filter(|r| !(r.status == 200 && r.read_cache == "hit" && stmt(&r.id)[0] == 0))
+        .map(label)
+        .collect();
+    writeln!(
+        verdict,
+        "REPORTED: d_r over the instrumented copies (16 metrics requests on B in each run)\td {ds_split:.6?} (median {:.6} s); split copies not hit with 0 statements: {split_copies:?}\t-",
+        median(ds_split.clone())
+    )
+    .expect("fmt");
+    std::fs::write(out.join("share-verdict.tsv"), &verdict).expect("write");
+    eprintln!("{verdict}");
+    drop(abc);
+    drop(z);
+    assert!(pass, "a gate condition failed:\n{verdict}");
+}
+
+/// One round of a server in the rolling restart gate.
+struct RollRound {
+    server: usize,
+    eligible: bool,
+    at_ms: i64,
+    copies: (f64, f64),
+    lookups: (f64, f64),
+    hits: usize,
+}
+
+/// One request of the rolling restart gate and its pair on Z.
+struct RollRec {
+    server: usize,
+    eligible: bool,
+    at_ms: i64,
+    rec: ShareRec,
+    z: ShareRec,
+    /// Around the server's request: its label cache's committed passes and
+    /// SQL fallbacks moved by these, and the fallback reasons after it.
+    passes_moved: f64,
+    misses_moved: f64,
+    miss_reasons: Vec<String>,
+    /// Around the server's request: the samples and cache calls it made,
+    /// by peer and result, moved by these.
+    peer_calls_moved: Vec<String>,
+}
+
+/// `pulsus_peer_calls_total` of the samples and cache calls, by label set.
+fn query_peer_calls(body: &str) -> BTreeMap<String, f64> {
+    body.lines()
+        .filter(|l| l.starts_with("pulsus_peer_calls_total{") && !l.contains("call=\"summary\""))
+        .filter_map(|l| {
+            let (series, v) = l.rsplit_once(' ')?;
+            Some((series.to_string(), v.parse::<f64>().ok()?))
+        })
+        .collect()
+}
+
+/// One round of server `i`: G1-G8 at the newest complete round, each also
+/// sent to Z, every request within 10 s.
+fn roll_round(
+    i: usize,
+    eligible: bool,
+    api: [u16; 3],
+    z_port: u16,
+    load: &TailLoad,
+    recs: &Mutex<Vec<RollRec>>,
+    rounds: &Mutex<Vec<RollRound>>,
+) {
+    let t = round_stamp(load);
+    let at_ms = now_ms();
+    let read = |port: u16| {
+        try_http_within(port, "GET", "/metrics", &[], b"", ROLL_TIMEOUT).map_or((0.0, 0.0), |r| {
+            (
+                metric_in(&r.body, "pulsus_read_cache_copies_total"),
+                lookups(&r.body).0,
+            )
+        })
+    };
+    let (c0, l0) = read(api[i]);
+    let mut hits = 0;
+    let labels = || {
+        try_http_within(api[i], "GET", "/metrics", &[], b"", ROLL_TIMEOUT)
+            .map_or(((0.0, 0.0, Vec::new()), BTreeMap::new()), |r| {
+                (label_cache_state(&r.body), query_peer_calls(&r.body))
+            })
+    };
+    for (g, text) in G.iter().enumerate() {
+        let ((p0, m0, _), calls0) = labels();
+        let (r, ms) = range_ask(api[i], text, t, ROLL_TIMEOUT);
+        let ((p1, m1, miss_reasons), calls1) = labels();
+        let peer_calls_moved: Vec<String> = calls1
+            .iter()
+            .filter_map(|(k, v)| {
+                let d = v - calls0.get(k).copied().unwrap_or(0.0);
+                (d != 0.0).then(|| format!("{k} +{d}"))
+            })
+            .collect();
+        let (rec, _) = share_rec(0, "round", ['A', 'B', 'C'][i], g, t, r, ms);
+        let (r, ms) = range_ask(z_port, text, t, ROLL_TIMEOUT);
+        let (z, _) = share_rec(0, "round", 'Z', g, t, r, ms);
+        hits += usize::from(rec.read_cache == "hit");
+        recs.lock().expect("recs").push(RollRec {
+            server: i,
+            eligible,
+            at_ms,
+            rec,
+            z,
+            passes_moved: p1 - p0,
+            misses_moved: m1 - m0,
+            miss_reasons,
+            peer_calls_moved,
+        });
+    }
+    let (c1, l1) = read(api[i]);
+    rounds.lock().expect("rounds").push(RollRound {
+        server: i,
+        eligible,
+        at_ms,
+        copies: (c0, c1),
+        lookups: (l0, l1),
+        hits,
+    });
+}
+
+/// **The rolling restart gate** (§11.1): A, B and C refresh G1-G8 every
+/// 15 s and are restarted in turn; each restarted server copies the eight
+/// entries, then hits its own copies, and every answer equals Z's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the rolling restart gate before merge, run by hand on the release build: about 39 minutes"]
+async fn the_rolling_restart_gate() {
+    assert!(
+        pulsus_testkit::live_clickhouse_enabled(),
+        "the gate needs PULSUS_TEST_CLICKHOUSE=1 and a throwaway ClickHouse"
+    );
+    let labels = PathBuf::from(
+        std::env::var("PULSUS_RECENT_GATE_LABELS").expect("PULSUS_RECENT_GATE_LABELS"),
+    );
+    let out =
+        PathBuf::from(std::env::var("PULSUS_RECENT_GATE_OUT").expect("PULSUS_RECENT_GATE_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let series = load_labels(&labels);
+    let ranks = bucket_ranks(&series);
+    eprintln!("[roll gate] {} series", series.len());
+
+    let a_port: u16 = 31_990;
+    let b_port: u16 = 31_991;
+    let c_port: u16 = 31_992;
+    let a_peer_port: u16 = 31_993;
+    let b_peer_port: u16 = 31_994;
+    let c_peer_port: u16 = 31_995;
+    let z_port: u16 = 31_996;
+    let api = [a_port, b_port, c_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port];
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_roll")).await;
+    let (mut abc, z, envs) = share_servers(&db, api, peer, z_port);
+
+    let start = Instant::now();
+    let stop = AtomicBool::new(false);
+    let stop_rounds = AtomicBool::new(false);
+    let load = TailLoad::default();
+    let recs: Mutex<Vec<RollRec>> = Mutex::new(Vec::new());
+    let rounds: Mutex<Vec<RollRound>> = Mutex::new(Vec::new());
+    let paused: [AtomicBool; 3] = std::array::from_fn(|_| AtomicBool::new(false));
+    let in_round: [Mutex<()>; 3] = std::array::from_fn(|_| Mutex::new(()));
+    let mut restarts: Vec<(usize, i64)> = Vec::new();
+    // Every server's peer call counters before each restart and at the end.
+    let mut peer_calls = String::new();
+    let mut last_restart_ms = 0i64;
+    let mut failure: Option<String> = None;
+    std::thread::scope(|scope| {
+        let loader = scope.spawn(|| tail_load(api, &series, &ranks, start, &stop, &load));
+        let _stop = StopOnDrop(&stop);
+        let _stop_rounds = StopOnDrop(&stop_rounds);
+        sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S + TAIL_QUIET_S));
+        eprintln!("[roll gate] rounds");
+        let rounds_from = Instant::now();
+        let tickers: Vec<_> = (0..3)
+            .map(|i| {
+                let (load, recs, rounds) = (&load, &recs, &rounds);
+                let (paused, in_round, stop_rounds) = (&paused[i], &in_round[i], &stop_rounds);
+                scope.spawn(move || {
+                    let mut n = 0u32;
+                    while !stop_rounds.load(Ordering::Relaxed) {
+                        sleep_until(rounds_from + Duration::from_secs(TAIL_ROUND_S) * n);
+                        n += 1;
+                        if stop_rounds.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if paused.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        let _round = in_round.lock().expect("round");
+                        if paused.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        roll_round(i, false, api, z_port, load, recs, rounds);
+                    }
+                })
+            })
+            .collect();
+        sleep_until(rounds_from + Duration::from_secs(ROLL_LEAD_S));
+        for i in 0..3 {
+            eprintln!("[roll gate] restart {}", ['A', 'B', 'C'][i]);
+            paused[i].store(true, Ordering::SeqCst);
+            let _round = in_round[i].lock().expect("round");
+            // Its peer calls so far, which the stop would lose.
+            if let Some(server) = &abc[i] {
+                for line in server.metrics().lines().filter(|l| {
+                    l.starts_with("pulsus_peer_calls_total{")
+                        || l.starts_with("pulsus_peer_call_seconds")
+                }) {
+                    writeln!(
+                        peer_calls,
+                        "{}\tbefore its restart\t{line}",
+                        ['A', 'B', 'C'][i]
+                    )
+                    .expect("fmt");
+                }
+            }
+            abc[i] = None;
+            let at = now_ms();
+            let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                spawn_with(api[i], &db, &envs[i])
+            }));
+            let Ok(server) = ready else {
+                failure = Some(format!(
+                    "{}: /ready not 200 within 120 s",
+                    ['A', 'B', 'C'][i]
+                ));
+                break;
+            };
+            let ready_ms = now_ms();
+            abc[i] = Some(server);
+            restarts.push((i, at));
+            let others: Vec<&str> = ["a", "b", "c"]
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, n)| *n)
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let eligible = loop {
+                let m = abc[i].as_ref().expect("runs").metrics();
+                let summaries = others.iter().all(|p| {
+                    metric_with(
+                        &m,
+                        "pulsus_peer_calls_total",
+                        &[("peer", p), ("call", "summary"), ("result", "ok")],
+                    ) >= 1.0
+                });
+                if summaries && now_ms() - ready_ms >= 10_000 {
+                    break true;
+                }
+                if Instant::now() > deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            if !eligible {
+                failure = Some(format!(
+                    "{}: never eligible within 60 s",
+                    ['A', 'B', 'C'][i]
+                ));
+                break;
+            }
+            roll_round(i, true, api, z_port, &load, &recs, &rounds);
+            paused[i].store(false, Ordering::SeqCst);
+            // The recorded restart instant: the stop, before the new start.
+            last_restart_ms = at;
+        }
+        if failure.is_none() {
+            let until = Instant::now()
+                + Duration::from_millis(
+                    (last_restart_ms + ROLL_END_S as i64 * 1000 - now_ms()).max(0) as u64,
+                );
+            sleep_until(until);
+        }
+        stop_rounds.store(true, Ordering::Relaxed);
+        for t in tickers {
+            t.join().expect("a round thread");
+        }
+        stop.store(true, Ordering::Relaxed);
+        loader.join().expect("the load thread");
+    });
+
+    // Reported: every peer call each server made, by call and result, and
+    // their times, as each server counts them at the end of the run.
+    for (i, server) in abc.iter().enumerate() {
+        let Some(server) = server else { continue };
+        for line in server.metrics().lines().filter(|l| {
+            l.starts_with("pulsus_peer_calls_total{") || l.starts_with("pulsus_peer_call_seconds")
+        }) {
+            writeln!(peer_calls, "{}\tat the end\t{line}", ['A', 'B', 'C'][i]).expect("fmt");
+        }
+    }
+    std::fs::write(out.join("roll-peer-calls.tsv"), peer_calls).expect("write");
+    let recs = recs.into_inner().expect("recs");
+    let rounds = rounds.into_inner().expect("rounds");
+    let ids: Vec<String> = recs
+        .iter()
+        .flat_map(|r| [r.rec.id.clone(), r.z.id.clone()])
+        .filter(|i| !i.is_empty())
+        .collect();
+    let log = tail_query_log(db.name(), &ids).await;
+    let stmt = |id: &str| log.get(id).copied().unwrap_or_default();
+    let flat: Vec<ShareRec> = recs
+        .iter()
+        .flat_map(|r| {
+            let phase = if r.eligible { "eligible" } else { "round" };
+            [
+                ShareRec {
+                    phase,
+                    ..r.rec.clone()
+                },
+                ShareRec {
+                    phase,
+                    ..r.z.clone()
+                },
+            ]
+        })
+        .collect();
+    write_share_recs(&out.join("roll-requests.tsv"), &flat, &stmt);
+    let mut s = String::from(
+        "server\teligible\tat_ms\tcopies_before\tcopies_after\tlookups_before\tlookups_after\thits\n",
+    );
+    for r in &rounds {
+        writeln!(
+            s,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            ['A', 'B', 'C'][r.server],
+            r.eligible,
+            r.at_ms,
+            r.copies.0,
+            r.copies.1,
+            r.lookups.0,
+            r.lookups.1,
+            r.hits
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("roll-rounds.tsv"), s).expect("write");
+
+    let mut verdict = String::from("condition\tfigure\tpass\n");
+    let mut pass = true;
+    let mut judge = |what: &str, figure: String, ok: bool| {
+        writeln!(verdict, "{what}\t{figure}\t{ok}").expect("fmt");
+        pass &= ok;
+    };
+    judge(
+        "harness: every restart ready and eligible",
+        format!("{failure:?}; restarts {restarts:?}"),
+        failure.is_none() && restarts.len() == 3,
+    );
+    let bad: Vec<String> = recs
+        .iter()
+        .filter(|r| {
+            !(r.rec.status == 200
+                && r.z.status == 200
+                && r.rec.ms <= 10_000.0
+                && r.z.ms <= 10_000.0
+                && r.rec.digest == r.z.digest)
+        })
+        .map(|r| {
+            format!(
+                "{} G{} at {}: {} {:.0} ms, Z {} {:.0} ms, equal {}",
+                r.rec.server,
+                r.rec.g + 1,
+                r.at_ms,
+                r.rec.status,
+                r.rec.ms,
+                r.z.status,
+                r.z.ms,
+                r.rec.digest == r.z.digest
+            )
+        })
+        .collect();
+    judge(
+        "X1: every request 200 within 10 s, body = Z's",
+        format!(
+            "{} pairs ({} requests); bad pairs: {bad:?}",
+            recs.len(),
+            2 * recs.len()
+        ),
+        bad.is_empty() && !recs.is_empty(),
+    );
+    let mut x2 = Vec::new();
+    let mut x2_ok = restarts.len() == 3;
+    for (i, _) in &restarts {
+        let elig = rounds.iter().find(|r| r.server == *i && r.eligible);
+        let next = elig.and_then(|e| {
+            rounds
+                .iter()
+                .find(|r| r.server == *i && !r.eligible && r.at_ms > e.at_ms)
+        });
+        let copied = elig.map(|e| e.copies.1 - e.copies.0);
+        let then = next.map(|n| (n.hits, n.copies.1 - n.copies.0, n.lookups.1 - n.lookups.0));
+        let ok = copied == Some(G.len() as f64) && then == Some((G.len(), 0.0, 0.0));
+        x2_ok &= ok;
+        x2.push(format!(
+            "{}: copies {copied:?}; next round (hits, copies, lookups) {then:?}",
+            ['A', 'B', 'C'][*i]
+        ));
+    }
+    // From the recorded instant of the last restart.
+    let quiet_from = last_restart_ms + ROLL_QUIET_FROM_S as i64 * 1000;
+    let evidence = |r: &RollRec| {
+        format!(
+            "{} G{} round at {} (t {}): {} {}, {} statement(s); label passes during it {}, SQL fallbacks during it {}; peer calls during it {:?}",
+            ['A', 'B', 'C'][r.server],
+            r.rec.g + 1,
+            r.at_ms,
+            r.rec.t_ms,
+            r.rec.read_cache,
+            r.rec.recent,
+            stmt(&r.rec.id)[0],
+            r.passes_moved,
+            r.misses_moved,
+            r.peer_calls_moved
+        )
+    };
+    let late: Vec<&RollRec> = recs
+        .iter()
+        .filter(|r| !r.eligible && r.at_ms >= quiet_from)
+        .collect();
+    let sent: Vec<String> = late
+        .iter()
+        .filter(|r| stmt(&r.rec.id)[0] != 0)
+        .map(|r| evidence(r))
+        .collect();
+    judge(
+        "X2: each restarted server copies 8, then hits 8 with no copy or lookup; from 20 min after the last restart, 0 statements",
+        format!(
+            "{x2:?}; {} late refreshes; with statements: {sent:?}",
+            late.len()
+        ),
+        x2_ok && !late.is_empty() && sent.is_empty(),
+    );
+    // Every refresh on A, B and C whose memory route ended other than
+    // `served` or `incomplete`, and what its label cache did around it.
+    let other: Vec<String> = recs
+        .iter()
+        .filter(|r| !matches!(r.rec.recent.as_str(), "served" | "incomplete" | ""))
+        .map(evidence)
+        .collect();
+    writeln!(
+        verdict,
+        "REPORTED: refreshes on A, B, C declined other than served or incomplete\t{other:?}\t-"
+    )
+    .expect("fmt");
+    let mut s = String::from(
+        "server\teligible\tround_at_ms\tt_ms\tg\tread_cache\trecent\tstatements\tlabel_passes_during\tsql_fallbacks_during\tfallback_reasons\tpeer_calls_during\n",
+    );
+    for r in &recs {
+        writeln!(
+            s,
+            "{}\t{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            ['A', 'B', 'C'][r.server],
+            r.eligible,
+            r.at_ms,
+            r.rec.t_ms,
+            r.rec.g + 1,
+            r.rec.read_cache,
+            r.rec.recent,
+            stmt(&r.rec.id)[0],
+            r.passes_moved,
+            r.misses_moved,
+            r.miss_reasons.join(" "),
+            r.peer_calls_moved.join(" ")
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("roll-label-evidence.tsv"), s).expect("write");
+    std::fs::write(out.join("roll-verdict.tsv"), &verdict).expect("write");
+    eprintln!("{verdict}");
+    drop(abc);
+    drop(z);
+    assert!(pass, "a gate condition failed:\n{verdict}");
+}
+
+/// The gates' HTTP helper keeps its whole budget while it uploads: a
+/// reader that drains slowly cannot hold a call past its time.
+#[test]
+fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let to = l.local_addr().expect("its address").port();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().expect("a connection");
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    // 32 MiB: about 2 s to drain at this pace, far past the budget.
+    let body = vec![1u8; 32 << 20];
+    let budget = Duration::from_millis(80);
+    let started = Instant::now();
+    let got = try_http_within(to, "POST", "/", &[], &body, budget);
+    let took = started.elapsed();
+    assert!(
+        got.is_none(),
+        "no response from a reader that never answers"
+    );
+    assert!(
+        took < budget * 5,
+        "the call took {} ms against its {} ms budget",
+        took.as_millis(),
+        budget.as_millis()
+    );
+    reader.join().expect("the reader");
 }

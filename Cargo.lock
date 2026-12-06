@@ -1753,6 +1753,7 @@ dependencies = [
  "clickhouse",
  "clickhouse-types",
  "futures",
+ "hyper",
  "hyper-rustls",
  "hyper-util",
  "pulsus-config",
@@ -1869,6 +1870,7 @@ name = "pulsus-read"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "bytes",
  "chrono",
  "chrono-tz",
  "clickhouse",
@@ -1876,6 +1878,9 @@ dependencies = [
  "futures",
  "hashbrown 0.15.5",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "opentelemetry-proto",
  "proc-macro2",
  "prost",
@@ -1915,6 +1920,7 @@ dependencies = [
  "futures",
  "http",
  "http-body-util",
+ "hyper",
  "hyper-rustls",
  "hyper-util",
  "libc",

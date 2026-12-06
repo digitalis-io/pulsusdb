@@ -45,7 +45,6 @@
 #read_spread: all                 # all | zone (zone: read requests go to this node's zone first, as writes do)
 #peers: []                        # PULSUS_PEERS: name=host:port entries, the same list on every server
 #peer_self: null                  # PULSUS_PEER_SELF: this server's name in peers
-#peer_secret: null                # PULSUS_PEER_SECRET: secret: prefer the env file
 #peer_listen: null                # PULSUS_PEER_LISTEN: unset, this server's peers entry
 #peer_tls_ca_file: null           # PULSUS_PEER_TLS_CA_FILE: the CA other servers' certificates chain to
 #exp_histogram_mode: classic      # classic | native | dual (OTLP exp-histogram storage; M7-A4)
