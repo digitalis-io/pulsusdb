@@ -3068,6 +3068,18 @@ async fn the_rolling_restart_gate() {
         loader.join().expect("the load thread");
     });
 
+    // Reported: every peer call each server made, by call and result, and
+    // their times, as each server counts them at the end of the run.
+    let mut peer_calls = String::new();
+    for (i, server) in abc.iter().enumerate() {
+        let Some(server) = server else { continue };
+        for line in server.metrics().lines().filter(|l| {
+            l.starts_with("pulsus_peer_calls_total{") || l.starts_with("pulsus_peer_call_seconds")
+        }) {
+            writeln!(peer_calls, "{}\t{line}", ['A', 'B', 'C'][i]).expect("fmt");
+        }
+    }
+    std::fs::write(out.join("roll-peer-calls.tsv"), peer_calls).expect("write");
     let recs = recs.into_inner().expect("recs");
     let rounds = rounds.into_inner().expect("rounds");
     let ids: Vec<String> = recs
