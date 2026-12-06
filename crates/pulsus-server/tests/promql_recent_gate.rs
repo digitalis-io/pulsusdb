@@ -2132,6 +2132,9 @@ fn lookups(body: &str) -> (f64, f64) {
     (metric_in(body, &format!("{name}_count")), within)
 }
 
+/// A server's environment beyond the rig's own.
+type Env = Vec<(String, String)>;
+
 /// The tail gate's servers: A, B and C with the peer list, Z without.
 /// Returns them and each of A, B and C's environment.
 fn share_servers(
@@ -2139,14 +2142,14 @@ fn share_servers(
     api: [u16; 3],
     peer: [u16; 3],
     z_port: u16,
-) -> (Vec<Option<Server>>, Server, Vec<Vec<(String, String)>>) {
+) -> (Vec<Option<Server>>, Server, Vec<Env>) {
     let list = ["a", "b", "c"]
         .iter()
         .zip(peer)
         .map(|(n, p)| format!("{n}=127.0.0.1:{p}"))
         .collect::<Vec<_>>()
         .join(",");
-    let envs: Vec<Vec<(String, String)>> = ["a", "b", "c"]
+    let envs: Vec<Env> = ["a", "b", "c"]
         .iter()
         .map(|name| {
             vec![
@@ -2536,7 +2539,7 @@ async fn the_shared_cache_gate() {
         .chain(of("miss", 'Z'))
         .chain(of("miss", 'B'))
         .filter(|r| !(r.status == 200 && stmt(&r.id)[0] == TAIL_N_G[r.g]))
-        .map(|r| label(r))
+        .map(label)
         .collect();
     let copied: Vec<f64> = copies.iter().map(|(b, a)| a - b).collect();
     judge(
@@ -2632,10 +2635,10 @@ fn roll_round(
     };
     let (c0, l0) = read(api[i]);
     let mut hits = 0;
-    for g in 0..G.len() {
-        let (r, ms) = range_ask(api[i], G[g], t, ROLL_TIMEOUT);
+    for (g, text) in G.iter().enumerate() {
+        let (r, ms) = range_ask(api[i], text, t, ROLL_TIMEOUT);
         let (rec, _) = share_rec(0, "round", ['A', 'B', 'C'][i], g, t, r, ms);
-        let (r, ms) = range_ask(z_port, G[g], t, ROLL_TIMEOUT);
+        let (r, ms) = range_ask(z_port, text, t, ROLL_TIMEOUT);
         let (z, _) = share_rec(0, "round", 'Z', g, t, r, ms);
         hits += usize::from(rec.read_cache == "hit");
         recs.lock().expect("recs").push(RollRec {

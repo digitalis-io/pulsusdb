@@ -18,11 +18,17 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use pulsus_recent::peer::{Hold, PeerClock, Peers, Reserve, TokioClock};
-use pulsus_recent::wire::WireError;
+use pulsus_model::Tenant;
+use pulsus_recent::peer::{Bytes, CallResult, Hold, PeerClock, Peers, Reserve, TokioClock};
+use pulsus_recent::wire::{self, PAST_LIMIT, WireError};
 
-use super::read_cache::{CacheKey, Entry, PeerAsk, PeerLookup, ReadCache};
+use super::exec::ReadMix;
+use super::promql_recent::PEER_DEADLINE;
+use super::read_cache::{
+    CacheKey, ENTRY_MAX_AGE_MS, ENTRY_OVERHEAD_BYTES, Entry, PeerAsk, PeerLookup, Points, ReadCache,
+};
 
 /// A decoded ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,39 +40,345 @@ pub struct Ask {
     pub identity: Vec<String>,
 }
 
-/// The raw ask for `key` from `start_ms`.
-pub fn encode_ask(key: &CacheKey, start_ms: i64, identity: &[String], allowance: u64) -> Vec<u8> {
-    let _ = (key, start_ms, identity, allowance);
-    Vec::new()
+const CUT: WireError = WireError("the body ends early");
+const LEFT: WireError = WireError("bytes left after the body");
+const NOT_UTF8: WireError = WireError("a string is not UTF-8");
+
+/// The extra bytes [`answer_ask`]'s size check (A6) allows: the decoder's
+/// working memory and gzip's framing.
+const FRAMING_BYTES: u64 = 131_072;
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
-/// A raw ask decoded.
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    put_u32(out, b.len() as u32);
+    out.extend_from_slice(b);
+}
+
+/// Reads a body front to back; nothing it returns is a copy.
+struct Cursor<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+        if n > self.rest.len() {
+            return Err(CUT);
+        }
+        let (head, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        self.take(N)?.try_into().map_err(|_| CUT)
+    }
+
+    fn u8(&mut self) -> Result<u8, WireError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, WireError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, WireError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn i64(&mut self) -> Result<i64, WireError> {
+        Ok(i64::from_le_bytes(self.array()?))
+    }
+
+    fn count(&mut self) -> Result<usize, WireError> {
+        Ok(self.u32()? as usize)
+    }
+
+    fn str(&mut self) -> Result<&'a str, WireError> {
+        let n = self.count()?;
+        std::str::from_utf8(self.take(n)?).map_err(|_| NOT_UTF8)
+    }
+
+    fn end(&self) -> Result<(), WireError> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(LEFT)
+        }
+    }
+}
+
+/// The raw ask for `key` from `start_ms`.
+pub fn encode_ask(key: &CacheKey, start_ms: i64, identity: &[String], allowance: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        64 + key.tenant.as_str().len()
+            + key.query.len()
+            + identity.iter().map(|i| 4 + i.len()).sum::<usize>(),
+    );
+    put_u64(&mut out, allowance);
+    put_bytes(&mut out, key.tenant.as_str().as_bytes());
+    put_bytes(&mut out, key.query.as_bytes());
+    for v in [
+        key.step_ms,
+        key.phase_ms,
+        key.lookback_ms,
+        key.resolution_ms,
+    ] {
+        put_i64(&mut out, v);
+    }
+    put_u64(&mut out, key.levels_id);
+    put_i64(&mut out, start_ms);
+    put_u32(&mut out, identity.len() as u32);
+    for id in identity {
+        put_bytes(&mut out, id.as_bytes());
+    }
+    out
+}
+
+/// A raw ask decoded; its tenant is read as the request header would be.
 pub fn decode_ask(raw: &[u8]) -> Result<Ask, WireError> {
-    let _ = raw;
-    Err(WireError("not built"))
+    let mut c = Cursor { rest: raw };
+    let allowance = c.u64()?;
+    let tenant = c.str()?;
+    let tenant = if tenant.is_empty() {
+        Tenant::from_header(None, false)
+    } else {
+        let value = http::HeaderValue::from_str(tenant).map_err(|_| WireError("not a tenant"))?;
+        Tenant::from_header(Some(&value), false)
+    }
+    .map_err(|_| WireError("not a tenant"))?;
+    let query = c.str()?;
+    let (step_ms, phase_ms, lookback_ms, resolution_ms) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);
+    let levels_id = c.u64()?;
+    let start_ms = c.i64()?;
+    let n = c.count()?;
+    let mut identity = Vec::with_capacity(n.min(c.rest.len() / 4));
+    for _ in 0..n {
+        identity.push(c.str()?.to_owned());
+    }
+    c.end()?;
+    Ok(Ask {
+        allowance,
+        key: CacheKey {
+            tenant,
+            query: Arc::from(query),
+            step_ms,
+            phase_ms,
+            lookback_ms,
+            resolution_ms,
+            levels_id,
+        },
+        start_ms,
+        identity,
+    })
+}
+
+fn reads_code(r: ReadMix) -> u8 {
+    match r {
+        ReadMix::AllRouted => 0,
+        ReadMix::Mixed => 1,
+        ReadMix::Unrouted => 2,
+    }
+}
+
+/// A series' float points; `None` for a native histogram's.
+fn floats(p: &Points) -> Option<&[(i64, f64)]> {
+    match p {
+        Points::Float(v) => Some(v),
+        Points::Flat(all, r) => all.get(r.clone()),
+        Points::Mixed(_) => None,
+    }
 }
 
 /// The raw entry; `None` when a series holds a native histogram point.
+/// Never longer than the entry's [`super::read_cache::charge`].
 pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
-    let _ = e;
-    None
+    let mut len = 29;
+    for (labels, p) in &e.series {
+        len += 8 + 16 * floats(p)?.len();
+        len += labels
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>();
+    }
+    let mut out = Vec::with_capacity(len);
+    for v in [e.c0_ms, e.c1_ms, e.first_fill_ms] {
+        put_i64(&mut out, v);
+    }
+    out.push(reads_code(e.reads));
+    put_u32(&mut out, e.series.len() as u32);
+    for (labels, p) in &e.series {
+        put_u32(&mut out, labels.len() as u32);
+        for (k, v) in labels {
+            put_bytes(&mut out, k.as_bytes());
+            put_bytes(&mut out, v.as_bytes());
+        }
+        let points = floats(p)?;
+        put_u32(&mut out, points.len() as u32);
+        for (t, v) in points {
+            put_i64(&mut out, *t);
+            put_u64(&mut out, v.to_bits());
+        }
+    }
+    Some(out)
 }
 
-/// A raw entry decoded under `key`, its charge taken from `reserve` before
-/// it is built. A refused reservation is [`pulsus_recent::wire::PAST_LIMIT`].
+/// The fixed head of a raw entry: `c0`, `c1`, the first fill, the reads and
+/// the series count.
+fn entry_head(c: &mut Cursor<'_>) -> Result<(i64, i64, i64, ReadMix, usize), WireError> {
+    let (c0, c1, first) = (c.i64()?, c.i64()?, c.i64()?);
+    let reads = match c.u8()? {
+        0 => ReadMix::AllRouted,
+        1 => ReadMix::Mixed,
+        2 => ReadMix::Unrouted,
+        _ => return Err(WireError("not a read mix")),
+    };
+    Ok((c0, c1, first, reads, c.count()?))
+}
+
+/// Skips a series' labels; returns their count and their key and value
+/// bytes.
+fn skip_labels(c: &mut Cursor<'_>) -> Result<(usize, usize), WireError> {
+    let n = c.count()?;
+    let mut bytes = 0;
+    for _ in 0..n {
+        bytes += c.str()?.len() + c.str()?.len();
+    }
+    Ok((n, bytes))
+}
+
+/// A series' point count and its points' bytes.
+fn points_of<'a>(c: &mut Cursor<'a>) -> Result<(usize, &'a [u8]), WireError> {
+    let n = c.count()?;
+    let bytes = n.checked_mul(16).ok_or(CUT)?;
+    Ok((n, c.take(bytes)?))
+}
+
+/// A raw entry decoded under `key`. The counts and lengths are read once
+/// without allocating, the entry's [`super::read_cache::charge`] is taken
+/// from `reserve` (refused: [`PAST_LIMIT`]), and then the entry is built in
+/// its final allocations: every point written straight into one shared
+/// allocation, each series holding its range of it. `bytes` is 0: the store
+/// charges it.
 pub fn decode_entry(
     raw: &[u8],
     key: &CacheKey,
     reserve: &Reserve,
 ) -> Result<(Entry, Hold), WireError> {
-    let _ = (raw, key, reserve);
-    Err(WireError("not built"))
+    use std::mem::size_of;
+    // Pass 1: the shape and the charge, nothing allocated.
+    let mut c = Cursor { rest: raw };
+    let (c0_ms, c1_ms, first_fill_ms, reads, n_series) = entry_head(&mut c)?;
+    let mut charged = size_of::<CacheKey>() + key.query.len() + key.tenant.as_str().len();
+    charged += size_of::<Entry>() + ENTRY_OVERHEAD_BYTES as usize;
+    let mut total = 0usize;
+    let mut at_start = 0usize;
+    for _ in 0..n_series {
+        let (labels, label_bytes) = skip_labels(&mut c)?;
+        charged += size_of::<(Vec<(String, String)>, Points)>();
+        charged += labels * size_of::<(String, String)>() + label_bytes;
+        let (n, _) = points_of(&mut c)?;
+        // The shared allocation is charged on each series whose range
+        // starts it, as `charge` counts it.
+        if total == 0 {
+            at_start += 1;
+        }
+        total += n;
+    }
+    c.end()?;
+    charged += at_start * (total * size_of::<(i64, f64)>() + 16);
+    let hold = reserve.take(charged as u64).ok_or(PAST_LIMIT)?;
+
+    // Pass 2: the labels, and every point in place.
+    let mut all = Arc::<[(i64, f64)]>::new_uninit_slice(total);
+    let slots = Arc::get_mut(&mut all).expect("a new allocation");
+    let mut series: Vec<(Vec<(String, String)>, Points)> = Vec::with_capacity(n_series);
+    let mut c = Cursor { rest: raw };
+    entry_head(&mut c)?;
+    let mut at = 0usize;
+    for _ in 0..n_series {
+        let n = c.count()?;
+        let mut labels = Vec::with_capacity(n);
+        for _ in 0..n {
+            labels.push((c.str()?.to_owned(), c.str()?.to_owned()));
+        }
+        let (n, bytes) = points_of(&mut c)?;
+        for (slot, p) in slots[at..at + n].iter_mut().zip(bytes.chunks_exact(16)) {
+            let t = i64::from_le_bytes(p[..8].try_into().map_err(|_| CUT)?);
+            let v = u64::from_le_bytes(p[8..].try_into().map_err(|_| CUT)?);
+            slot.write((t, f64::from_bits(v)));
+        }
+        at += n;
+        series.push((labels, Points::Float(Vec::new())));
+    }
+    // SAFETY: pass 1 read `total` as the sum of every series' point count,
+    // and pass 2 wrote each of the `total` slots once, in order.
+    let all: Arc<[(i64, f64)]> = unsafe { all.assume_init() };
+
+    // Pass 3: each series' range of the points.
+    let mut c = Cursor { rest: raw };
+    entry_head(&mut c)?;
+    let mut at = 0usize;
+    for (_, points) in series.iter_mut() {
+        skip_labels(&mut c)?;
+        let (n, _) = points_of(&mut c)?;
+        *points = Points::Flat(Arc::clone(&all), at..at + n);
+        at += n;
+    }
+    Ok((
+        Entry {
+            series,
+            c0_ms,
+            c1_ms,
+            first_fill_ms,
+            bytes: 0,
+            reads,
+        },
+        hold,
+    ))
 }
 
-/// The raw entry `cache` keeps for `ask`, when the asker can use it.
+/// The raw entry `cache` keeps for `ask`, when the asker can use it
+/// (A1-A6); `None` otherwise.
 pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
-    let _ = (cache, ask, limit);
-    None
+    // A1: one generation, and the same database.
+    let g1 = cache.generation();
+    let ids = cache.fresh_identity()?;
+    if *ids != *ask.identity {
+        return None;
+    }
+    // A2: the entry, from that generation.
+    let (e, g2) = cache.lookup_at(&ask.key)?;
+    if g2 != g1 {
+        return None;
+    }
+    // A3: the request starts inside it.
+    if !(e.c0_ms <= ask.start_ms && ask.start_ms <= e.c1_ms) {
+        return None;
+    }
+    // A4: under an hour since its first fill.
+    if cache.now_ms() - e.first_fill_ms >= ENTRY_MAX_AGE_MS {
+        return None;
+    }
+    // A5: no native histogram point.
+    if e.series.iter().any(|(_, p)| matches!(p, Points::Mixed(_))) {
+        return None;
+    }
+    // A6: the asker can hold it twice and the framing.
+    if e.bytes.saturating_mul(2).saturating_add(FRAMING_BYTES) > ask.allowance.min(limit) {
+        return None;
+    }
+    encode_entry(&e)
 }
 
 /// The other servers, asked as a [`PeerLookup`].
@@ -97,10 +409,73 @@ impl PeerEntries {
     }
 }
 
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 impl PeerLookup for PeerEntries {
+    /// Every other server ready by its last status, asked at once under one
+    /// deadline; the first reply that decodes and that `accept` takes wins.
+    /// No other reply ends the search, and the calls still running when one
+    /// wins are dropped uncounted.
     fn ask<'a>(&'a self, ask: PeerAsk<'a>) -> BoxFuture<'a, Option<(Entry, Hold)>> {
-        let _ = (ask, &self.peers, self.limit, &self.pool, &self.clock);
-        Box::pin(async { None })
+        Box::pin(async move {
+            let now = wall_ms();
+            let ready: Vec<usize> = (0..self.peers.others().len())
+                .filter(|&i| self.peers.ready_one(i, now))
+                .collect();
+            if ready.is_empty() {
+                return None;
+            }
+            let allowance = self.limit.min(ask.allowance);
+            let reserve = Arc::new(Reserve::new(Arc::clone(&self.pool), self.limit, allowance));
+            let body = Bytes::from(wire::gzip(&encode_ask(
+                ask.key,
+                ask.start_ms,
+                ask.identity,
+                allowance,
+            )));
+            let sent = self.clock.now();
+            let mut calls = self.peers.cache(body, Arc::clone(&reserve), &ready);
+            let mut pending = ready;
+            let mut deadline = self.clock.sleep_until(sent + PEER_DEADLINE);
+            loop {
+                tokio::select! {
+                    biased;
+                    next = calls.next() => {
+                        let (peer, reply) = next?;
+                        pending.retain(|p| *p != peer);
+                        let result = match reply {
+                            Err(f) => CallResult::of_failure(f),
+                            Ok(None) => CallResult::Absent,
+                            Ok(Some((raw, raw_hold))) => {
+                                let decoded = decode_entry(&raw, ask.key, &reserve);
+                                drop(raw);
+                                drop(raw_hold);
+                                match decoded {
+                                    Ok((e, hold)) if (ask.accept)(&e) => {
+                                        self.peers.record_cache(peer, CallResult::Ok);
+                                        return Some((e, hold));
+                                    }
+                                    Ok(_) => CallResult::Absent,
+                                    Err(e) if e == PAST_LIMIT => CallResult::OverLimit,
+                                    Err(_) => CallResult::Error,
+                                }
+                            }
+                        };
+                        self.peers.record_cache(peer, result);
+                    }
+                    () = &mut deadline => {
+                        for peer in pending {
+                            self.peers.record_cache(peer, CallResult::Timeout);
+                        }
+                        return None;
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -112,11 +487,7 @@ mod tests {
     use std::sync::{Barrier, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use pulsus_model::Tenant;
-    use pulsus_recent::peer::{
-        CACHE_PATH, Call, CallResult, ManualClock, PeerConfig, SUMMARY_PATH, pool_held,
-    };
-    use pulsus_recent::wire;
+    use pulsus_recent::peer::{CACHE_PATH, Call, ManualClock, PeerConfig, SUMMARY_PATH, pool_held};
 
     use super::*;
     use crate::logql::{HistMatrixSeries, HistOrFloat, MatrixSeries, QueryResult};
@@ -149,10 +520,13 @@ mod tests {
         Reserve::new(Arc::new(AtomicU64::new(0)), u64::MAX, u64::MAX)
     }
 
+    /// One series' labels and its points, floats by bits.
+    type SeriesBits = (Vec<(String, String)>, Vec<(i64, u64)>);
+
     /// Every field but `bytes`, floats by bits.
     #[derive(Debug, PartialEq)]
     struct EntryBits {
-        series: Vec<(Vec<(String, String)>, Vec<(i64, u64)>)>,
+        series: Vec<SeriesBits>,
         c0: i64,
         c1: i64,
         first_fill: i64,

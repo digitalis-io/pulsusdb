@@ -23,8 +23,8 @@
 //! (`pulsus_server::allocator`) an evicted answer that was its own mapping
 //! goes back to the system; one served from heap space stays unless glibc trims it.
 //!
-//! A plain in-memory, byte-weighted LRU: no new crate, nothing on disk,
-//! nothing shared between nodes.
+//! A plain in-memory, byte-weighted LRU: no new crate, nothing on disk; an
+//! entry can be copied from another server (issue #917).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -539,7 +539,8 @@ impl ReadCache {
 
     /// The tenant share of the budget: `min(budget × share / 100, budget)`.
     pub fn share_bytes(&self) -> u64 {
-        0
+        let budget = self.config.budget_bytes;
+        (budget.saturating_mul(u64::from(self.config.tenant_share_pct)) / 100).min(budget)
     }
 
     pub fn now_ms(&self) -> i64 {
@@ -815,7 +816,11 @@ impl ReadCache {
     /// The database identity, when the last successful identity read
     /// started under 10 s ago.
     pub fn fresh_identity(&self) -> Option<Arc<[String]>> {
-        None
+        let now = self.now_ms();
+        let poll = self.poll_read();
+        poll.identity_ok_at
+            .filter(|t| now - t < IDENTITY_FRESH_MS)
+            .and(poll.identity.clone())
     }
 
     /// Alone: true. Clustered: the lag history covers `[V − 10 s, now]` with
@@ -1445,6 +1450,50 @@ where
             return hit(cache, &req, &e, eg, tail_p, tail, attempt_ok, v).await;
         }
         g = cache.generation();
+    }
+
+    // Issue #917 stage 3: no usable entry here; another server's, copied.
+    if let Some(peers) = cache.peers.as_deref()
+        && let Some(ids) = cache.fresh_identity()
+    {
+        let started = std::time::Instant::now();
+        let gp = cache.generation();
+        let accept = |e: &Entry| {
+            e.c0_ms <= p.start_ms
+                && p.start_ms <= e.c1_ms
+                && cache.now_ms() - e.first_fill_ms < ENTRY_MAX_AGE_MS
+        };
+        let ask = PeerAsk {
+            key: &req.key,
+            start_ms: p.start_ms,
+            identity: &ids[..],
+            allowance: cache.share_bytes(),
+            accept: &accept,
+        };
+        let copied = match peers.ask(ask).await {
+            Some((entry, _hold))
+                if cache.fresh_identity().as_deref() == Some(&*ids)
+                    && cache.generation() == gp
+                    && cache.store(req.key.clone(), entry.clone(), gp) != StoreOutcome::Stale =>
+            {
+                Some(entry)
+            }
+            // No copy, or one refused here after the ask counted it `ok`.
+            _ => None,
+        };
+        cache
+            .metrics
+            .lookup_seconds
+            .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        if let Some(entry) = copied {
+            cache.metrics.copies.fetch_add(1, Ordering::Relaxed);
+            let tail_p = MetricQueryParams {
+                start_ms: entry.c1_ms + p.step_ms,
+                end_ms: p.end_ms,
+                step_ms: p.step_ms,
+            };
+            return hit(cache, &req, &entry, gp, tail_p, tail, attempt_ok, v).await;
+        }
     }
 
     let (result, annotations, full_facts) = full(p).await?;

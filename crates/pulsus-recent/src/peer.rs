@@ -375,17 +375,16 @@ impl Peers {
     /// Every other peer reported this build and peer list within the last
     /// [`READY_AGE_MS`].
     pub fn ready(&self, now_ms: i64) -> bool {
-        self.others.iter().all(|o| {
-            o.compatible.load(Ordering::Relaxed)
-                && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
-        })
+        (0..self.others.len()).all(|i| self.ready_one(i, now_ms))
     }
 
     /// Other peer `i` reported this build and peer list within the last
     /// [`READY_AGE_MS`].
     pub fn ready_one(&self, i: usize, now_ms: i64) -> bool {
-        let _ = (i, now_ms);
-        false
+        self.others.get(i).is_some_and(|o| {
+            o.compatible.load(Ordering::Relaxed)
+                && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
+        })
     }
 
     /// The other peers' names, in list order; a samples call's index is
@@ -479,7 +478,12 @@ impl Peers {
     }
 
     /// One cache call per index of `ready` in [`Peers::others`], all sent
-    /// at once.
+    /// at once. Each future yields its peer's index and, on `200`, the
+    /// unzipped entry with the [`Hold`] of its bytes; `404` is `None`. Every
+    /// buffer is taken from `reserve` before it is allocated: the zipped
+    /// body (its `content-length`, refused or absent: over the limit), then
+    /// what [`crate::wire::gunzip_reserved`] takes. Nothing is recorded: the
+    /// caller records each call with [`Peers::record_cache`].
     #[allow(clippy::type_complexity)]
     pub fn cache(
         &self,
@@ -488,13 +492,94 @@ impl Peers {
         ready: &[usize],
     ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Option<(Vec<u8>, Hold)>, PeerFailure>)>>
     {
-        let _ = (body, reserve, ready);
-        FuturesUnordered::new()
+        ready
+            .iter()
+            .filter_map(|&i| self.others.get(i).map(|o| (i, o)))
+            .map(|(i, o)| {
+                let client = self.client.clone();
+                let counters = Arc::clone(&self.counters);
+                let uri = format!("{}{CACHE_PATH}", o.base);
+                let secret = self.secret.clone();
+                let body = body.clone();
+                let reserve = Arc::clone(&reserve);
+                let call: BoxFuture<
+                    'static,
+                    (usize, Result<Option<(Vec<u8>, Hold)>, PeerFailure>),
+                > = Box::pin(async move {
+                    let started = Instant::now();
+                    let observe = || {
+                        counters.call_seconds.observe(
+                            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        )
+                    };
+                    let answer = async {
+                        let sent = body.len() as u64;
+                        let req = http::Request::post(uri)
+                            .header(SECRET_HEADER, secret)
+                            .header(http::header::CONTENT_ENCODING, "gzip")
+                            .body(Full::new(body))
+                            .map_err(|_| PeerFailure::Transport)?;
+                        let resp = client
+                            .request(req)
+                            .await
+                            .map_err(|_| PeerFailure::Transport)?;
+                        // Sent: the peer answered, so it read the body.
+                        counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+                        match resp.status().as_u16() {
+                            200 => {}
+                            404 => {
+                                observe();
+                                return Ok(None);
+                            }
+                            401 => return Err(PeerFailure::Unauthorized),
+                            503 => return Err(PeerFailure::Busy),
+                            413 => return Err(PeerFailure::OverLimit),
+                            s => return Err(PeerFailure::Status(s)),
+                        }
+                        let len = resp
+                            .headers()
+                            .get(http::header::CONTENT_LENGTH)
+                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                            .ok_or(PeerFailure::OverLimit)?;
+                        let held = reserve.take(len).ok_or(PeerFailure::OverLimit)?;
+                        let cap = usize::try_from(len).map_err(|_| PeerFailure::OverLimit)?;
+                        let mut zipped = Vec::with_capacity(cap);
+                        let mut stream = resp.into_body();
+                        while let Some(frame) = stream.frame().await {
+                            let frame = frame.map_err(|_| PeerFailure::Transport)?;
+                            if let Ok(data) = frame.into_data() {
+                                if zipped.len() + data.len() > cap {
+                                    return Err(PeerFailure::OverLimit);
+                                }
+                                zipped.extend_from_slice(&data);
+                            }
+                        }
+                        counters
+                            .bytes_received
+                            .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+                        let unzipped =
+                            crate::wire::gunzip_reserved(&zipped, &reserve).map_err(|e| {
+                                if e == crate::wire::PAST_LIMIT {
+                                    PeerFailure::OverLimit
+                                } else {
+                                    PeerFailure::Decode
+                                }
+                            })?;
+                        drop(zipped);
+                        drop(held);
+                        observe();
+                        Ok(Some(unzipped))
+                    };
+                    (i, answer.await)
+                });
+                call
+            })
+            .collect()
     }
 
     /// Counts one cache call to `peer` with `result`.
     pub fn record_cache(&self, peer: usize, result: CallResult) {
-        let _ = (peer, result);
+        self.count(peer, Call::Cache, result);
     }
 
     /// `pulsus_peer_calls_total{peer, call, result}`.
@@ -560,8 +645,25 @@ impl Reserve {
     /// `n` bytes of the allowance and the pool, released when the
     /// returned [`Hold`] is dropped.
     pub fn take(&self, n: u64) -> Option<Hold> {
-        let _ = (n, &self.pool, self.cap, self.allowance, &self.mine);
-        None
+        self.mine
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
+                m.checked_add(n).filter(|t| *t <= self.allowance)
+            })
+            .ok()?;
+        let pooled = self
+            .pool
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |p| {
+                p.checked_add(n).filter(|t| *t <= self.cap)
+            });
+        if pooled.is_err() {
+            self.mine.fetch_sub(n, Ordering::SeqCst);
+            return None;
+        }
+        Some(Hold {
+            pool: Arc::clone(&self.pool),
+            mine: Arc::clone(&self.mine),
+            n,
+        })
     }
 }
 
@@ -581,7 +683,8 @@ impl Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        let _ = (&self.pool, &self.mine);
+        self.pool.fetch_sub(self.n, Ordering::SeqCst);
+        self.mine.fetch_sub(self.n, Ordering::SeqCst);
     }
 }
 

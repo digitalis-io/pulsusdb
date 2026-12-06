@@ -196,6 +196,7 @@ pub async fn run(config: Config) -> ExitCode {
             rollup_levels: rollup_levels_tx,
             rollup_slot: Arc::clone(&rollup_levels_slot),
             read_cache_slot: Arc::clone(&read_cache_slot),
+            peers: peers.clone(),
         },
         REQUIRED_SERVER_NAMES,
     );
@@ -289,7 +290,7 @@ pub async fn run(config: Config) -> ExitCode {
             )),
             limit: config.reader.recent_max_request_bytes.0,
             hold: None,
-            read_cache: Arc::new(OnceLock::new()),
+            read_cache: Arc::clone(&read_cache_slot),
         };
         match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
             Ok(handle) => recent_tasks.push(handle),
@@ -633,6 +634,9 @@ struct BackgroundHandoff {
     rollup_slot: Arc<pulsus_read::metrics::rollup::LevelSlot>,
     /// Issue #778: the read cache's slot, set beside the level loop.
     read_cache_slot: Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    /// Issue #917 stage 3: the other servers the read cache asks on a miss,
+    /// when `PULSUS_PEERS` names any.
+    peers: Option<Arc<Peers>>,
 }
 
 /// Background task: repeatedly checks the server's preconditions and then
@@ -657,6 +661,7 @@ fn spawn_reconnect_loop(
         rollup_levels: rollup_levels_tx,
         rollup_slot,
         read_cache_slot,
+        peers,
     } = handoff;
     tokio::spawn(async move {
         let mut backoff = INITIAL_BACKOFF;
@@ -810,13 +815,23 @@ fn spawn_reconnect_loop(
                                 .with_consistency(consistency_from(&config))
                                 {
                                     use pulsus_read::metrics::read_cache;
-                                    let cache = Arc::new(read_cache::ReadCache::new(
-                                        read_cache::ReadCacheConfig {
+                                    let mut cache =
+                                        read_cache::ReadCache::new(read_cache::ReadCacheConfig {
                                             budget_bytes: config.reader.read_cache_bytes.0,
                                             tenant_share_pct: config.reader.read_cache_tenant_share,
                                             clustered: config.cluster.is_some(),
-                                        },
-                                    ));
+                                        });
+                                    // Issue #917 stage 3: a miss asks the
+                                    // other servers for their entry.
+                                    if let Some(peers) = &peers {
+                                        cache = cache.with_peers(Arc::new(
+                                            pulsus_read::metrics::promql_cache_peer::PeerEntries::new(
+                                                Arc::clone(peers),
+                                                config.reader.recent_max_request_bytes.0,
+                                            ),
+                                        ));
+                                    }
+                                    let cache = Arc::new(cache);
                                     let _ = read_cache_slot.set(Arc::clone(&cache));
                                     // Detached: it holds no connection
                                     // between polls and ends with the
@@ -1179,6 +1194,7 @@ mod tests {
                 rollup_levels: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
+                peers: None,
             },
             MADE_UP,
         );
@@ -1220,6 +1236,7 @@ mod tests {
                 rollup_levels: oneshot::channel().0,
                 rollup_slot: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
                 read_cache_slot: Arc::new(OnceLock::new()),
+                peers: None,
             },
             REQUIRED_SERVER_NAMES,
         );

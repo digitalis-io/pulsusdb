@@ -79,13 +79,15 @@ tracing.workspace = true
 pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }
 # Issue #831: an ad hoc upload's id is a UUIDv7.
 uuid = { version = "1", features = ["v7"] }
+# Issue #917 stage 3: a peer's cache ask names its tenant, read as the
+# request header is (`Tenant::from_header`).
+http.workspace = true
 
 [dev-dependencies]
 # Issue #828: the pprof tests encode and decode the built profile.
 prost.workspace = true
 # Issue #831: the ad hoc fixtures are gzipped pprof files.
 flate2.workspace = true
-http.workspace = true
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #320: the shared live-gate guard for the environment-gated
 # suites in this crate — with `PULSUS_TEST_CLICKHOUSE` absent they used to

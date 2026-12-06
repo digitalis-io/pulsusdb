@@ -1,6 +1,7 @@
 //! Issue #917: where this server answers the other servers of
-//! `PULSUS_PEERS`, on `PULSUS_PEER_LISTEN`: its status, and the samples
-//! its recent store holds for a PromQL instant query.
+//! `PULSUS_PEERS`, on `PULSUS_PEER_LISTEN`: its status, the samples its
+//! recent store holds for a PromQL query, and the points its read cache
+//! keeps for a range query.
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -12,7 +13,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
 use pulsus_read::metrics::read_cache::ReadCache;
-use pulsus_recent::peer::{Peers, SAMPLES_PATH, SECRET_HEADER, SUMMARY_PATH, ServedResult};
+use pulsus_recent::peer::{
+    CACHE_PATH, Peers, SAMPLES_PATH, SECRET_HEADER, SUMMARY_PATH, ServedResult,
+};
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
 use tokio::net::TcpListener;
@@ -40,7 +43,7 @@ pub(crate) struct PeerState {
     pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
 }
 
-/// The listener: one handler for its two calls, so none of them is a
+/// The listener: one handler for its three calls, so none of them is a
 /// route of the API's router. Every call must carry the shared secret.
 pub(crate) fn router(state: PeerState) -> axum::Router {
     axum::Router::new()
@@ -49,13 +52,14 @@ pub(crate) fn router(state: PeerState) -> axum::Router {
         .with_state(state)
 }
 
-/// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`; anything else
-/// is `404`.
+/// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`,
+/// `POST /peer/v1/promql/cache`; anything else is `404`.
 async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     match (method, path.as_str()) {
         (axum::http::Method::GET, SUMMARY_PATH) => summary(&state),
         (axum::http::Method::POST, SAMPLES_PATH) => samples(state, req.into_body()).await,
+        (axum::http::Method::POST, CACHE_PATH) => cache(state, req.into_body()).await,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -174,6 +178,62 @@ async fn samples(state: PeerState, body: Body) -> Response {
 }
 
 type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
+
+/// Issue #917 stage 3: the points the read cache keeps under the ask's key,
+/// when the asking server can use them; otherwise `404`.
+async fn cache(state: PeerState, body: Body) -> Response {
+    let Ok(permit) = Arc::clone(&state.slots).try_acquire_owned() else {
+        state.peers.served(ServedResult::Busy);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match Limited::new(body, state.limit as usize).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            state.peers.served(ServedResult::OverLimit);
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    let st = state.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let cpu = thread_cpu_ns();
+        let built = cache_answer(&st, &body);
+        st.peers
+            .serve_cpu()
+            .observe(thread_cpu_ns().saturating_sub(cpu));
+        built
+    })
+    .await;
+    let (result, response) = match built {
+        Ok(Ok((result, body))) => (result, gzipped(body)),
+        Ok(Err((result, status))) => (result, status.into_response()),
+        Err(_) => (
+            ServedResult::Error,
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ),
+    };
+    state.peers.served(result);
+    response
+}
+
+/// One cache answer, gzipped: the ask decoded, then answered from the read
+/// cache.
+fn cache_answer(state: &PeerState, body: &[u8]) -> Built {
+    use pulsus_read::metrics::promql_cache_peer::{answer_ask, decode_ask};
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let raw = wire::gunzip(body, state.limit).map_err(|e| {
+        if e == wire::PAST_LIMIT {
+            (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE)
+        } else {
+            bad
+        }
+    })?;
+    let ask = decode_ask(&raw).map_err(|_| bad)?;
+    let absent = (ServedResult::Absent, StatusCode::NOT_FOUND);
+    let cache = state.read_cache.get().ok_or(absent)?;
+    let entry = answer_ask(cache, &ask, state.limit).ok_or(absent)?;
+    Ok((ServedResult::Ok, wire::gzip(&entry)))
+}
 
 /// One samples answer, gzipped: decoded, gathered under the store's lock
 /// and encoded as the gather visits.

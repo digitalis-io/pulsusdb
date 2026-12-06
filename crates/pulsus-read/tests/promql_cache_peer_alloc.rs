@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicU64;
 use pulsus_model::Tenant;
 use pulsus_read::metrics::exec::ReadMix;
 use pulsus_read::metrics::promql_cache_peer::{decode_entry, encode_entry};
-use pulsus_read::metrics::read_cache::{CacheKey, Entry, Points, charge};
+use pulsus_read::metrics::read_cache::{CacheKey, Entry, Points, charge, shrink_entry};
 use pulsus_recent::peer::{Reserve, pool_held};
 use pulsus_recent::wire::{DECODER_BYTES, gunzip_reserved, gzip};
 
@@ -100,7 +100,8 @@ fn key() -> CacheKey {
     }
 }
 
-/// 3,072 series of 241 points, in one allocation as the cache keeps them.
+/// 3,072 series of 241 points, their points in one allocation, as the
+/// cache keeps them.
 fn entry() -> Entry {
     let start = 1_700_000_000_000i64;
     let mut all = Vec::with_capacity(SERIES * POINTS);
@@ -119,7 +120,7 @@ fn entry() -> Entry {
         ));
     }
     let all: Arc<[(i64, f64)]> = Arc::from(all);
-    Entry {
+    let mut e = Entry {
         series: series
             .into_iter()
             .map(|(l, r)| (l, Points::Flat(Arc::clone(&all), r)))
@@ -129,7 +130,10 @@ fn entry() -> Entry {
         first_fill_ms: start + 3_600_000,
         bytes: 0,
         reads: ReadMix::Unrouted,
-    }
+    };
+    // As the cache keeps it: every string and vector at its length.
+    shrink_entry(&mut e);
+    e
 }
 
 fn reserve(a: u64) -> (Arc<AtomicU64>, Reserve) {
