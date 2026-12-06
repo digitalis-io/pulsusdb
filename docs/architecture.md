@@ -283,7 +283,7 @@ WHERE org_id = <tenant>
   AND first_seen <= <now>
 ```
 
-and kept current every `PULSUS_CACHE_TTL` (default 60s) from the series registrations `metric_landing` received since the last pass, applied in place:
+and kept current every `PULSUS_CACHE_TTL` (default 60s) from the series registrations `metric_landing` received since 30 s before the last pass, and those received in the slice one overlap behind, from the last pass's start to this one's, applied in place:
 
 ```sql
 SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels
@@ -291,9 +291,11 @@ FROM metric_landing
 WHERE kind = 2
   AND org_id = <tenant>
   AND received_ms >= <the last pass's start - overlap>
+  AND (if(kind = 2, received_ms, 0) >= <the last pass's start - 30 s>
+    OR (if(kind = 2, received_ms, 0) >= <the last pass's start - overlap> AND if(kind = 2, received_ms, 0) < <this pass's start - overlap>))
 ```
 
-The overlap is `PULSUS_QUERY_TIMEOUT` + 180 s, the bound on how late a registration becomes readable. Every cache statement reads every shard and refuses a replica 30 s or more behind, whatever `PULSUS_SKIP_UNAVAILABLE_SHARDS` says; a pass that cannot fails and is tried again at the next interval, and a watermark older than 50 minutes builds again. A series leaves when its newest registration falls behind the window's hour edge, once an hour. A pass that fails part-way leaves the rows it applied, each a registration the store holds, and the recency anchor moves only when a pass completes.
+The overlap is `PULSUS_QUERY_TIMEOUT` + 180 s, the bound on how late a registration becomes readable. A registration readable within 30 s of receipt reaches the cache on the next pass; one readable later reaches it on the pass whose slice holds it, one overlap after receipt. `metric_landing`'s key carries `if(kind = 2, received_ms, 0)`, so the statement reads only the granules of the two ranges. Every cache statement reads every shard and refuses a replica 30 s or more behind, whatever `PULSUS_SKIP_UNAVAILABLE_SHARDS` says; a pass that cannot fails and is tried again at the next interval, and a watermark older than 50 minutes builds again. A series leaves when its newest registration falls behind the window's hour edge, once an hour. A pass that fails part-way leaves the rows it applied, each a registration the store holds, and the recency anchor moves only when a pass completes.
 
 - Matcher evaluation (with a compiled-regex cache) happens against this index; results are sorted fingerprint vectors.
 - **Time-awareness (correctness rule):** the cache may only answer a query whose data window lies within the cache window — a series alive last week but silent today is *absent from the cache*, and answering from it would return false empties. Historical queries always resolve via a time-bounded read of `metric_series`, the matchers selecting IDs from the label index where the read has no metric name and a label matcher that does not match the empty string (issue #635), and from `metric_labels` otherwise: the window bounds the `day` column and gives each day's `hours` mask the window's hours, exact to the hour the writer registers a series in (exact SQL in [schemas.md §2.1](schemas.md)) — so a mid-hour window still finds a series active in that hour, and a series first seen after the window is excluded. The cache is a fast path for the recent window, never the source of truth.

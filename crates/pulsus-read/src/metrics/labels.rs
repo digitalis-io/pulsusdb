@@ -90,6 +90,7 @@ pub struct LabelCacheConfig {
     /// How far before its watermark a feed starts reading (issue #880):
     /// `CLAIM_INSERT_BOUND + PULSUS_QUERY_TIMEOUT + 60 s`, the bound on how
     /// late a registration becomes readable after the writer stamps it.
+    /// Also how far behind the pass a feed's settled slice runs (issue #913).
     pub feed_overlap_ms: i64,
 }
 

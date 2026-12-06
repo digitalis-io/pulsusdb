@@ -2,8 +2,9 @@
 //! pass per tenant, every `PULSUS_CACHE_TTL`. A cold tenant's first pass
 //! builds its [`super::promql_label_index::LabelIndex`] from
 //! `metric_labels` ([`super::sql::label_index_build_query`]); every pass
-//! after reads only the series registrations `metric_landing` received
-//! since the last one, less an overlap ([`super::sql::label_index_feed_query`]),
+//! after reads the series registrations `metric_landing` received since
+//! [`FEED_FRESH_MS`] before the last one, and the slice one overlap behind
+//! that moved past since then ([`super::sql::label_index_feed_query`]),
 //! and applies them in place. Rows are streamed and applied in batches of
 //! [`APPLY_BATCH_ROWS`], so a pass never holds its whole answer.
 //!
@@ -56,13 +57,21 @@ pub(crate) const APPLY_BATCH_ROWS: usize = 1_024;
 /// statement; a shard with no fresher replica fails the pass.
 pub(crate) const CACHE_MAX_REPLICA_DELAY_SECS: u64 = 30;
 
+/// How far before its watermark a feed's fresh range starts: the
+/// receive-to-readable time a normal insert stays within.
+pub(crate) const FEED_FRESH_MS: i64 = CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000;
+
 /// Which statement a pass sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassKind {
     /// Every series registered in `[lower_bound_ms, now]`, from
     /// `metric_labels`.
     Build { lower_bound_ms: i64 },
-    /// The registrations `metric_landing` received from `from_ms` on.
+    /// The registrations `metric_landing` received in the fresh range
+    /// `[fresh_from_ms, ∞)` or the settled slice `[from_ms,
+    /// settled_to_ms)`: from the watermark less [`FEED_FRESH_MS`] on, and
+    /// the watermark less the overlap up to this pass's start less the
+    /// overlap. `from_ms` is the lower of the two starts.
     Feed {
         from_ms: i64,
         fresh_from_ms: i64,
@@ -76,8 +85,8 @@ pub(crate) fn lower_bound_ms(now_ms: i64, window_ms: i64) -> i64 {
 }
 
 /// The pass's decision: a cold tenant builds, and so does one whose
-/// watermark is more than [`FEED_MAX_AGE_MS`] old; any other feeds from its
-/// watermark less the overlap.
+/// watermark is more than [`FEED_MAX_AGE_MS`] old; any other feeds its fresh
+/// range and its settled slice ([`PassKind::Feed`]).
 pub(crate) fn pass_kind(
     generation: u64,
     watermark_ms: i64,
@@ -92,8 +101,8 @@ pub(crate) fn pass_kind(
     } else {
         PassKind::Feed {
             from_ms: watermark_ms - overlap_ms,
-            fresh_from_ms: 0,
-            settled_to_ms: 0,
+            fresh_from_ms: watermark_ms - FEED_FRESH_MS,
+            settled_to_ms: now_ms - overlap_ms,
         }
     }
 }

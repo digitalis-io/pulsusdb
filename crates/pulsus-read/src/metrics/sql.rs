@@ -128,22 +128,27 @@ pub fn label_index_build_query(
 }
 
 /// The label cache's feed (issue #880, `super::refresh`): the series
-/// registrations — `metric_landing`'s kind-2 rows — received from
-/// `from_ms` on. The landing table is partitioned by `received_ms`'s hour,
-/// so the bound prunes every older part.
+/// registrations — `metric_landing`'s kind-2 rows — received in the fresh
+/// range `[fresh_from_ms, ∞)` or the settled slice `[from_ms,
+/// settled_to_ms)` (issue #913). The landing table is partitioned by
+/// `received_ms`'s hour, so `received_ms >= from_ms` prunes every older
+/// part. The two ranges name `if(kind = 2, received_ms, 0)`, the landing
+/// key's own element, so the primary key reads only their granules.
 pub fn label_index_feed_query(
     tenant: &Tenant,
     landing_table: &str,
     from_ms: i64,
-    _fresh_from_ms: i64,
-    _settled_to_ms: i64,
+    fresh_from_ms: i64,
+    settled_to_ms: i64,
 ) -> String {
     format!(
         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
          FROM {landing_table}\n\
          WHERE kind = 2\n\
          \x20 AND org_id = {}\n\
-         \x20 AND received_ms >= {from_ms}",
+         \x20 AND received_ms >= {from_ms}\n\
+         \x20 AND (if(kind = 2, received_ms, 0) >= {fresh_from_ms}\n\
+         \x20   OR (if(kind = 2, received_ms, 0) >= {from_ms} AND if(kind = 2, received_ms, 0) < {settled_to_ms}))",
         tenant.sql_literal()
     )
 }
