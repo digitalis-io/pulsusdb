@@ -2359,6 +2359,39 @@ fn write_share_recs(path: &Path, recs: &[ShareRec], stmt: &dyn Fn(&str) -> [u64;
     std::fs::write(path, s).expect("write");
 }
 
+/// Each TCP connection to one of `ports` seen established, by sampling the
+/// kernel's table every 250 ms until `stop`: `(remote port, local port)`
+/// and when it was first seen. A connection that opens and closes between
+/// two samples is not seen.
+fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), Instant> {
+    let mut seen = BTreeMap::new();
+    let port_of = |end: &str| {
+        end.rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+    };
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(out) = Command::new("/usr/bin/ss")
+            .args(["-tnH", "state", "established"])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() < 4 {
+                    continue;
+                }
+                let (Some(local), Some(remote)) = (port_of(f[2]), port_of(f[3])) else {
+                    continue;
+                };
+                if ports.contains(&remote) {
+                    seen.entry((remote, local)).or_insert_with(Instant::now);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    seen
+}
+
 /// The CPU seconds of A, B, C and Z now; a stopped server reads 0.
 fn cpu_all(abc: &[Option<Server>], z: &Server) -> Vec<f64> {
     abc.iter()
@@ -2427,18 +2460,29 @@ async fn the_shared_cache_gate() {
             metric_in(&m, "pulsus_peer_serve_cpu_seconds_sum"),
             metric_in(&m, "pulsus_peer_bytes_total{direction=\"sent\"}"),
             metric_in(&m, "pulsus_peer_bytes_total{direction=\"received\"}"),
+            metric_in(&m, "pulsus_peer_call_seconds_sum"),
+            metric_in(&m, "pulsus_peer_call_seconds_count"),
         ]
     };
     let mut peer_before = Vec::new();
     let mut peer_after = Vec::new();
+    // Connections to ClickHouse and to the peer listeners, the whole gate.
+    let sampling_done = AtomicBool::new(false);
+    let mut conns: BTreeMap<(u16, u16), Instant> = BTreeMap::new();
+    let mut runs_window = (start, start);
     std::thread::scope(|scope| {
         let loader = scope.spawn(|| tail_load(api, &series, &ranks, start, &stop, &load));
         let _stop = StopOnDrop(&stop);
+        let _sampling = StopOnDrop(&sampling_done);
+        let watched: Vec<u16> = [live_db::ch_http_port()].into_iter().chain(peer).collect();
+        let done = &sampling_done;
+        let sampler = scope.spawn(move || sample_connections(&watched, done));
         sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S));
         let q0 = cpu_all(&abc, &z);
         sleep_until(start + Duration::from_secs(TAIL_LOAD_ONLY_S + TAIL_QUIET_S));
         quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
         peer_before = (0..3).map(|i| peer_metrics(srv(i))).collect();
+        runs_window.0 = Instant::now();
         for run in 1..=SHARE_RUNS {
             eprintln!("[share gate] run {run}");
             let t = round_stamp(&load);
@@ -2510,11 +2554,14 @@ async fn the_shared_cache_gate() {
             split_cpu.push((s0, cpu_all(&abc, &z), at.elapsed().as_secs_f64()));
         }
         peer_after = (0..3).map(|i| peer_metrics(srv(i))).collect();
+        runs_window.1 = Instant::now();
         let q0 = cpu_all(&abc, &z);
         std::thread::sleep(Duration::from_secs(TAIL_QUIET_S));
         quiet.push((q0, cpu_all(&abc, &z), TAIL_QUIET_S as f64));
         stop.store(true, Ordering::Relaxed);
         loader.join().expect("the load thread");
+        sampling_done.store(true, Ordering::Relaxed);
+        conns = sampler.join().expect("the connection sampler");
     });
 
     let ids: Vec<String> = recs
@@ -2628,6 +2675,48 @@ async fn the_shared_cache_gate() {
         .expect("fmt");
     }
     std::fs::write(out.join("share-peers.tsv"), peers).expect("write");
+    // Reported: connections opened, and the peer calls' mean time.
+    let ch_port = live_db::ch_http_port();
+    let count = |to_peer: bool, from: Instant, to: Instant| {
+        conns
+            .iter()
+            .filter(|((remote, _), at)| {
+                (*remote != ch_port) == to_peer && **at >= from && **at <= to
+            })
+            .count()
+    };
+    let end = Instant::now();
+    let mut c = String::from("to\twhole_gate\truns_window\n");
+    writeln!(
+        c,
+        "clickhouse\t{}\t{}",
+        count(false, start, end),
+        count(false, runs_window.0, runs_window.1)
+    )
+    .expect("fmt");
+    writeln!(
+        c,
+        "peers\t{}\t{}",
+        count(true, start, end),
+        count(true, runs_window.0, runs_window.1)
+    )
+    .expect("fmt");
+    let (sum, n): (f64, f64) = (0..3)
+        .map(|i| {
+            (
+                peer_after[i][3] - peer_before[i][3],
+                peer_after[i][4] - peer_before[i][4],
+            )
+        })
+        .fold((0.0, 0.0), |(s, k), (a, b)| (s + a, k + b));
+    writeln!(
+        c,
+        "peer_call_mean_ms\t-\t{:.3} over {n} calls",
+        if n > 0.0 { sum / n * 1000.0 } else { f64::NAN }
+    )
+    .expect("fmt");
+    std::fs::write(out.join("share-connections.tsv"), &c).expect("write");
+    eprintln!("{c}");
 
     // The verdict.
     let mut verdict = String::from("condition\tfigure\tpass\n");
