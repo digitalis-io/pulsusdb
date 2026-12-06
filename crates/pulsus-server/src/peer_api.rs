@@ -27,7 +27,7 @@ pub(crate) struct PeerState {
     pub peers: Arc<Peers>,
     /// `PULSUS_PEER_MAX_CONCURRENT`.
     pub slots: Arc<Semaphore>,
-    /// This server's `PULSUS_RECENT_MAX_REQUEST_BYTES`: the most a request
+    /// This server's `PULSUS_RECENT_REQUEST_LIMIT_BYTES`: the most a request
     /// body or an answer may hold.
     pub limit: u64,
     /// TEST SEAM: a samples answer waits for it before it is built. `None`

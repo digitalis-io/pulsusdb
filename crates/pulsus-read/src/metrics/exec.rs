@@ -570,6 +570,9 @@ pub struct MetricsEngine {
     /// Issue #917: how the memory route ended for this engine's instant
     /// request or range evaluation, set when the route counts it.
     pub(super) recent_outcome: std::sync::Arc<std::sync::OnceLock<super::promql_recent::Outcome>>,
+    /// Issue #917: the request's query text, for the memory route's
+    /// warning log line; set by the handler.
+    query_text: std::sync::Arc<std::sync::OnceLock<String>>,
     /// Issue #917: the evaluations this engine ran.
     evaluations: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
@@ -670,6 +673,7 @@ impl MetricsEngine {
             recent_check_hook: None,
             recent_peer_hook: None,
             recent_outcome: std::sync::Arc::new(std::sync::OnceLock::new()),
+            query_text: std::sync::Arc::new(std::sync::OnceLock::new()),
             evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
@@ -715,6 +719,12 @@ impl MetricsEngine {
     ) -> Self {
         self.recent_peer_hook = Some(hook);
         self
+    }
+
+    /// Issue #917: the request's query text, which the memory route's
+    /// warning log line names. The first call sets it.
+    pub fn set_query_text(&self, query: &str) {
+        let _ = self.query_text.set(query.to_string());
     }
 
     /// Issue #917: how the memory route ended for this engine's instant
@@ -957,8 +967,15 @@ impl MetricsEngine {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if explain.is_none()
             && let Some(route) = &self.recent
-            && let Some((result, annotations, plan_facts)) =
-                self.recent_eval(route, tenant, expr, p).await?
+            && let Some((result, annotations, plan_facts)) = self
+                .recent_eval(
+                    route,
+                    tenant,
+                    expr,
+                    p,
+                    self.query_text.get().map_or("", String::as_str),
+                )
+                .await?
         {
             if let Some(f) = facts {
                 *f = QueryFacts {

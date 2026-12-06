@@ -2228,10 +2228,12 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
         .with_clock(ManualClock::new()),
     );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
+    // B refuses by the allowance it was sent: A never counted past its own
+    // threshold, so no warning.
     let warned =
         h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, b_bytes / 2)
             .await;
-    assert_eq!(warned, 1, "one warning");
+    assert_eq!(warned, 0, "A never passed its threshold");
     assert_eq!(
         h.b.peers.served_total(ServedResult::OverLimit),
         before + 1,

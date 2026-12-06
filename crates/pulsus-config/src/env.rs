@@ -130,7 +130,8 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_READ_CACHE_BYTES",
     "PULSUS_READ_CACHE_TENANT_SHARE",
     "PULSUS_RECENT_METRICS_BYTES",
-    "PULSUS_RECENT_MAX_REQUEST_BYTES",
+    "PULSUS_RECENT_REQUEST_WARN_BYTES",
+    "PULSUS_RECENT_REQUEST_LIMIT_BYTES",
     "PULSUS_RECENT_MAX_CONCURRENT",
     "PULSUS_PEER_MAX_CONCURRENT",
     "PULSUS_RULER_ENABLED",
@@ -608,9 +609,12 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_RECENT_METRICS_BYTES") {
         cfg.reader.recent_metrics_bytes = parse_size("PULSUS_RECENT_METRICS_BYTES", &v)?;
     }
-    if let Some(v) = read("PULSUS_RECENT_MAX_REQUEST_BYTES") {
-        cfg.reader.recent_request_warn_bytes = parse_size("PULSUS_RECENT_MAX_REQUEST_BYTES", &v)?;
-        cfg.reader.recent_request_limit_bytes = cfg.reader.recent_request_warn_bytes;
+    if let Some(v) = read("PULSUS_RECENT_REQUEST_WARN_BYTES") {
+        cfg.reader.recent_request_warn_bytes = parse_size("PULSUS_RECENT_REQUEST_WARN_BYTES", &v)?;
+    }
+    if let Some(v) = read("PULSUS_RECENT_REQUEST_LIMIT_BYTES") {
+        cfg.reader.recent_request_limit_bytes =
+            parse_size("PULSUS_RECENT_REQUEST_LIMIT_BYTES", &v)?;
     }
     if let Some(v) = read("PULSUS_RECENT_MAX_CONCURRENT") {
         cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &v)?;

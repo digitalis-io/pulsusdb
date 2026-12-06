@@ -57,14 +57,8 @@ pub enum Outcome {
     Incomplete,
     /// Every memory-route slot is taken.
     Busy,
-    /// The gathered samples passed the request limit.
-    OverLimitGather,
-    /// The merged series passed it.
-    OverLimitMerge,
-    /// The merged series and the result passed it.
-    OverLimitEval,
-    /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES` and was
-    /// refused.
+    /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, or a listed
+    /// server refused its answer for the size, and was answered `422`.
     OverLimit,
     /// Planning or evaluation failed.
     Error,
@@ -72,7 +66,7 @@ pub enum Outcome {
 
 impl Outcome {
     /// Every outcome, in the order of [`Outcome::label`].
-    pub const ALL: [Outcome; 13] = [
+    pub const ALL: [Outcome; 10] = [
         Outcome::Served,
         Outcome::Request,
         Outcome::Peers,
@@ -81,15 +75,12 @@ impl Outcome {
         Outcome::Resolution,
         Outcome::Incomplete,
         Outcome::Busy,
-        Outcome::OverLimitGather,
-        Outcome::OverLimitMerge,
-        Outcome::OverLimitEval,
         Outcome::OverLimit,
         Outcome::Error,
     ];
 
     /// The number of outcomes.
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 10;
 
     /// The `outcome` label.
     pub fn label(self) -> &'static str {
@@ -102,9 +93,6 @@ impl Outcome {
             Outcome::Resolution => "resolution",
             Outcome::Incomplete => "incomplete",
             Outcome::Busy => "busy",
-            Outcome::OverLimitGather => "over_limit_gather",
-            Outcome::OverLimitMerge => "over_limit_merge",
-            Outcome::OverLimitEval => "over_limit_eval",
             Outcome::OverLimit => "over_limit",
             Outcome::Error => "error",
         }
@@ -368,6 +356,9 @@ struct PeerSink<'a> {
     limit: u64,
     /// The answer was refused by rule H.
     hist_refused: bool,
+    /// What the caller would have held with this answer, when that passed
+    /// the limit and the answer was refused for it.
+    over: Option<u64>,
 }
 
 impl AnswerSink for PeerSink<'_> {
@@ -393,7 +384,9 @@ impl AnswerSink for PeerSink<'_> {
                     + c.unrequested * size_of::<Fingerprint>()
             })
             .sum();
-        if self.rows.counted() + adds as u64 > self.limit {
+        let would_hold = self.rows.counted() + adds as u64;
+        if would_hold > self.limit {
+            self.over = Some(would_hold);
             return false;
         }
         self.unrequested = counts
@@ -576,7 +569,7 @@ impl PhaseClock {
 /// A peer's failed call, as the request's outcome.
 fn failure_outcome(f: PeerFailure) -> Outcome {
     match f {
-        PeerFailure::OverLimit => Outcome::OverLimitGather,
+        PeerFailure::OverLimit => Outcome::OverLimit,
         _ => Outcome::Peers,
     }
 }
@@ -690,15 +683,27 @@ fn resolved_label_bytes(ls: &LabelSet) -> u64 {
 
 /// One `pulsus_recent_request_bytes` observation per request that reached
 /// the gather's prediction: the largest bytes it predicted or counted,
-/// recorded however the request ends.
+/// recorded however the request ends. A request that counted more than
+/// `PULSUS_RECENT_REQUEST_WARN_BYTES` at any check is logged once, as a
+/// warning, and counted in `pulsus_recent_request_warnings_total`.
 struct RequestBytes<'a> {
     route: &'a RecentRoute,
     bytes: Option<u64>,
+    /// The first count past the warning threshold.
+    crossed: Option<u64>,
+    tenant: &'a Tenant,
+    query: &'a str,
+    step_ms: i64,
+    /// How the request ended, once it has.
+    ended: &'a std::sync::OnceLock<Outcome>,
 }
 
 impl RequestBytes<'_> {
     fn saw(&mut self, bytes: u64) {
         self.bytes = Some(self.bytes.map_or(bytes, |b| b.max(bytes)));
+        if self.crossed.is_none() && bytes > self.route.warn_bytes {
+            self.crossed = Some(bytes);
+        }
     }
 }
 
@@ -706,6 +711,18 @@ impl Drop for RequestBytes<'_> {
     fn drop(&mut self) {
         if let Some(b) = self.bytes {
             self.route.request_bytes.observe(b);
+        }
+        if let Some(crossed) = self.crossed {
+            self.route.warnings.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                tenant = self.tenant.as_str(),
+                query = self.query,
+                step_ms = self.step_ms,
+                held_at_crossing = crossed,
+                peak_bytes = self.bytes.unwrap_or(crossed),
+                outcome = self.ended.get().map_or("unfinished", |o| o.label()),
+                "memory request past the warning threshold"
+            );
         }
     }
 }
@@ -730,14 +747,12 @@ pub(crate) enum Verdict {
 
 /// The verdict on an evaluation: its result, and whether its byte bound
 /// tripped.
+/// A result that exists is served, its bound tripped or not.
 pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> Verdict {
     match result {
-        Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => {
-            Verdict::Declined(Outcome::OverLimitEval)
-        }
+        Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => Verdict::Refused,
         Err(ReadError::Promql(PromqlError::Cancelled)) => Verdict::Gone,
         Err(_) => Verdict::Declined(Outcome::Error),
-        Ok(_) if tripped => Verdict::Declined(Outcome::OverLimitEval),
         Ok(_) => Verdict::Served,
     }
 }
@@ -755,6 +770,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         expr: &Expr,
         p: &MetricQueryParams,
+        query: &str,
     ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
         let mut phases = PhaseClock::new();
         let kind = if p.step_ms == 0 {
@@ -762,10 +778,19 @@ impl MetricsEngine {
         } else {
             Kind::Range
         };
+        let limit = route.limit_bytes();
+        let ended = std::sync::OnceLock::new();
+        // An outcome other than `over_limit` declines, and today's path
+        // answers; `over_limit` is answered `422`, never by ClickHouse.
         let decline = |outcome: Outcome| {
             route.count_kind(kind, outcome);
             let _ = self.recent_outcome.set(outcome);
-            Ok(None)
+            let _ = ended.set(outcome);
+            if outcome == Outcome::OverLimit {
+                Err(ReadError::RecentMemoryLimit { limit })
+            } else {
+                Ok(None)
+            }
         };
         // 0: the plan, with the engine's own parameters.
         let plan = match pulsus_promql::plan(
@@ -825,8 +850,15 @@ impl MetricsEngine {
         {
             return decline(Outcome::Peers);
         }
-        let limit = route.limit_bytes();
-        let mut observed = RequestBytes { route, bytes: None };
+        let mut observed = RequestBytes {
+            route,
+            bytes: None,
+            crossed: None,
+            tenant,
+            query,
+            step_ms: p.step_ms,
+            ended: &ended,
+        };
         // 5 (Q1), guard 1: every selector names one metric and the label
         // cache lists its series. The guard ends with this call.
         let resolved = self.resolver.with_snapshot(tenant, |snap| {
@@ -1075,10 +1107,10 @@ impl MetricsEngine {
                     Gathered::Declined if uncovered => return Err(Outcome::Resolution),
                     Gathered::Declined if hist_refused => return Err(Outcome::Shape),
                     Gathered::Declined | Gathered::Stopped => {
-                        return Err(Outcome::OverLimitGather);
+                        return Err(Outcome::OverLimit);
                     }
                     Gathered::Done if counted > limit => {
-                        return Err(Outcome::OverLimitGather);
+                        return Err(Outcome::OverLimit);
                     }
                     Gathered::Done => {}
                 }
@@ -1130,6 +1162,7 @@ impl MetricsEngine {
                             unrequested: Vec::new(),
                             limit,
                             hist_refused: false,
+                            over: None,
                         };
                         match wire::decode_answer(&raw, &prefixes, &mut sink) {
                             Ok(AnswerStatus::Complete) => {
@@ -1143,10 +1176,13 @@ impl MetricsEngine {
                             }
                             Ok(AnswerStatus::Declined) => {
                                 peers.record(peer, CallResult::Ok);
+                                if let Some(would_hold) = sink.over {
+                                    observed.saw(would_hold);
+                                }
                                 return decline(if sink.hist_refused {
                                     Outcome::Shape
                                 } else {
-                                    Outcome::OverLimitGather
+                                    Outcome::OverLimit
                                 });
                             }
                             Err(_) => {
@@ -1159,7 +1195,7 @@ impl MetricsEngine {
                         route.note_held(counted);
                         observed.saw(counted);
                         if counted > limit {
-                            return decline(Outcome::OverLimitGather);
+                            return decline(Outcome::OverLimit);
                         }
                     }
                     () = &mut deadline => {
@@ -1195,7 +1231,7 @@ impl MetricsEngine {
                 + slot_bytes;
             observed.saw(merged_pred);
             if merged_pred > limit {
-                return decline(Outcome::OverLimitGather);
+                return decline(Outcome::OverLimit);
             }
             let section = self.resolver.with_snapshot(tenant, |snap| {
                 if snap.mark().passes != mark.passes {
@@ -1238,7 +1274,7 @@ impl MetricsEngine {
         drop(selected);
         observed.saw(merged);
         if merged > limit {
-            return decline(Outcome::OverLimitMerge);
+            return decline(Outcome::OverLimit);
         }
         phases.end(2);
         // 12: evaluated as today's path evaluates, the slot held until the
@@ -1273,6 +1309,9 @@ impl MetricsEngine {
         };
         phases.end(3);
         phases.write();
+        if let Some(crossed) = bound.crossed_at() {
+            observed.saw(crossed);
+        }
         observed.saw(bound.held());
         route.note_bound(&bound);
         // The merged series and the result.
@@ -1282,17 +1321,15 @@ impl MetricsEngine {
         };
         observed.saw(evaluated_bytes);
         match eval_verdict(&evaluated, bound.tripped()) {
-            Verdict::Served if evaluated_bytes > limit => {
-                return decline(Outcome::OverLimitEval);
-            }
             Verdict::Served => {}
             Verdict::Declined(outcome) => return decline(outcome),
-            Verdict::Refused => return decline(Outcome::OverLimitEval),
+            Verdict::Refused => return decline(Outcome::OverLimit),
             Verdict::Gone => return Err(ReadError::Promql(PromqlError::Cancelled)),
         }
         let (value, annotations) = evaluated?;
         route.count_kind(kind, Outcome::Served);
         let _ = self.recent_outcome.set(Outcome::Served);
+        let _ = ended.set(Outcome::Served);
         Ok(Some((
             super::exec::value_to_query_result(value),
             annotations,

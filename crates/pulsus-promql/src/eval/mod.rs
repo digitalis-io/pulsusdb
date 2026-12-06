@@ -216,25 +216,32 @@ enum Held {
 }
 
 /// Issue #917: the bytes a range evaluation from memory holds, counted
-/// against a limit. It starts at what the caller already holds; each range
-/// step adds what it allocated, and once the count passes the limit the
-/// evaluation stops at the next step's cancellation check.
+/// against a warning threshold and a limit. It starts at what the caller
+/// already holds; each range step adds what it allocated. The first count
+/// past the threshold is recorded and the evaluation carries on; once the
+/// count passes the limit the evaluation stops at the next step's
+/// cancellation check.
 #[derive(Debug)]
 pub struct ByteBound {
+    warn: u64,
     limit: u64,
     held: AtomicU64,
     tripped: AtomicBool,
     charges: AtomicU64,
+    /// The first count past `warn`; `u64::MAX` until then.
+    crossed: AtomicU64,
 }
 
 impl ByteBound {
-    /// A bound holding `base` bytes against `limit`, warning past `warn`.
-    pub fn new(base: u64, _warn: u64, limit: u64) -> Arc<Self> {
+    /// A bound holding `base` bytes, warning past `warn`, against `limit`.
+    pub fn new(base: u64, warn: u64, limit: u64) -> Arc<Self> {
         Arc::new(ByteBound {
+            warn,
             limit,
             held: AtomicU64::new(base),
             tripped: AtomicBool::new(base > limit),
             charges: AtomicU64::new(0),
+            crossed: AtomicU64::new(if base > warn { base } else { u64::MAX }),
         })
     }
 
@@ -248,9 +255,10 @@ impl ByteBound {
         self.tripped.load(Ordering::Relaxed)
     }
 
-    /// The bytes held when the count first passed the warning threshold.
+    /// The count when it first passed the warning threshold.
     pub fn crossed_at(&self) -> Option<u64> {
-        None
+        let c = self.crossed.load(Ordering::Relaxed);
+        (c != u64::MAX).then_some(c)
     }
 
     /// The steps charged.
@@ -258,11 +266,16 @@ impl ByteBound {
         self.charges.load(Ordering::Relaxed)
     }
 
-    /// One step's charge: `bytes` more held, and tripped once the count
-    /// passes the limit.
+    /// One step's charge: `bytes` more held; the first count past the
+    /// threshold recorded, and tripped once the count passes the limit.
     fn charge(&self, bytes: u64) {
         self.charges.fetch_add(1, Ordering::Relaxed);
         let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if held > self.warn {
+            let _ =
+                self.crossed
+                    .compare_exchange(u64::MAX, held, Ordering::Relaxed, Ordering::Relaxed);
+        }
         if held > self.limit {
             self.tripped.store(true, Ordering::Relaxed);
         }

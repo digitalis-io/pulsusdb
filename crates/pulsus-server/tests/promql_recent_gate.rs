@@ -365,7 +365,9 @@ fn chunks(series: &[Series]) -> Vec<Vec<pulsus_write::protocols::remote_write::T
 const I2_ROUNDS: u64 = 75;
 const I2_REQUESTS: usize = 600;
 const LOAD_LIMIT: f64 = 4.0;
-const MIB32: &str = "33554432";
+/// The `pulsus_recent_request_bytes` bucket at the default
+/// `PULSUS_RECENT_REQUEST_WARN_BYTES`, 128 MiB.
+const WARN_BUCKET: &str = "134217728";
 
 /// The ClickHouse container's CPU seconds so far, from its cgroup.
 fn ch_cpu_seconds() -> f64 {
@@ -461,7 +463,7 @@ struct Pair {
     served_moved: f64,
     other_moved: f64,
     bytes_observations: f64,
-    bytes_within_32mib: f64,
+    bytes_within_warn: f64,
     a_id: String,
     z_id: String,
     a_ms: f64,
@@ -638,7 +640,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
         let t = last_stamp;
         let served = "pulsus_recent_requests_total{outcome=\"served\"}";
         let count = "pulsus_recent_request_bytes_count";
-        let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{MIB32}\"}}");
+        let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{WARN_BUCKET}\"}}");
         for (qi, q) in G.iter().enumerate() {
             for _ in 0..PAIRS {
                 let before = a.metrics();
@@ -653,7 +655,7 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
                     served_moved: metric_in(&after, served) - metric_in(&before, served),
                     other_moved: other_outcomes(&after) - other_outcomes(&before),
                     bytes_observations: metric_in(&after, count) - metric_in(&before, count),
-                    bytes_within_32mib: metric_in(&after, &within) - metric_in(&before, &within),
+                    bytes_within_warn: metric_in(&after, &within) - metric_in(&before, &within),
                     a_id: query_id(&ra),
                     z_id: query_id(&rz),
                     a_ms,
@@ -807,7 +809,7 @@ async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
         .collect();
     let log = query_log(db.name(), &ids).await;
     let mut s = String::from(
-        "g\ttime_ms\ta_ok\tz_ok\tsame_body\ta_served_moved\ta_other_moved\ta_bytes_observations\ta_bytes_within_32mib\ta_statements\tz_statements\tz_read_rows\tz_read_bytes\tz_cpu_us\ta_ms\tz_ms\n",
+        "g\ttime_ms\ta_ok\tz_ok\tsame_body\ta_served_moved\ta_other_moved\ta_bytes_observations\ta_bytes_within_warn\ta_statements\tz_statements\tz_read_rows\tz_read_bytes\tz_cpu_us\ta_ms\tz_ms\n",
     );
     for x in &p.pairs {
         let a = log.get(&x.a_id).copied().unwrap_or_default();
@@ -823,7 +825,7 @@ async fn write_phase(p: &Phase, db: &live_db::ScopedDb, out: &Path) {
             x.served_moved,
             x.other_moved,
             x.bytes_observations,
-            x.bytes_within_32mib,
+            x.bytes_within_warn,
             a.0,
             z.0,
             z.1,
@@ -1133,7 +1135,7 @@ async fn the_recent_store_gate() {
     );
     judge(
         &mut verdict,
-        "P: every A request one request-bytes observation, at most 32 MiB".to_string(),
+        "P: every A request one request-bytes observation, at most 128 MiB".to_string(),
         tally(&bytes_bad),
         bytes_ok,
     );
@@ -1376,10 +1378,10 @@ struct TailRec {
     id: String,
     ms: f64,
     load1: f64,
-    /// A only: around the request, the byte observations, the ≤ 32 MiB
+    /// A only: around the request, the byte observations, the ≤ 128 MiB
     /// bucket and the range `served` count moved by these.
     bytes_observations: f64,
-    bytes_within_32mib: f64,
+    bytes_within_warn: f64,
     served_moved: f64,
     /// A only (E3): the phases of the evaluation from memory the request
     /// made, in ms: resolution and A's read, the other servers' answers,
@@ -1446,7 +1448,7 @@ fn tail_ask(
     out: &Path,
     recs: &mut Vec<TailRec>,
 ) -> String {
-    let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{MIB32}\"}}");
+    let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{WARN_BUCKET}\"}}");
     let before = a.then(|| server.metrics());
     let phases_before = if a { phase_lines(out).len() } else { 0 };
     let (r, ms) = tail_query(server.port, g, t);
@@ -1490,7 +1492,7 @@ fn tail_ask(
         ms,
         load1: load_average(),
         bytes_observations: delta("pulsus_recent_request_bytes_count"),
-        bytes_within_32mib: delta(&within),
+        bytes_within_warn: delta(&within),
         served_moved: delta(TAIL_SERVED),
         phases,
     });
@@ -1752,7 +1754,7 @@ async fn the_recent_tail_gate() {
     }
     std::fs::write(out.join("tail-pushes.tsv"), s).expect("write");
     let mut s = String::from(
-        "run\tround\tg\tside\tt_ms\tstatus\tread_cache\tthrough\trecent\tannotated\tdigest\tquery_id\twall_ms\tload1\tbytes_observations\tbytes_within_32mib\tserved_moved\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
+        "run\tround\tg\tside\tt_ms\tstatus\tread_cache\tthrough\trecent\tannotated\tdigest\tquery_id\twall_ms\tload1\tbytes_observations\tbytes_within_warn\tserved_moved\tstatements\tread_rows\tread_bytes\tch_cpu_us\tch_wall_ms\n",
     );
     for r in &recs {
         let st = stmt(&r.id);
@@ -1774,7 +1776,7 @@ async fn the_recent_tail_gate() {
             r.ms,
             r.load1,
             r.bytes_observations,
-            r.bytes_within_32mib,
+            r.bytes_within_warn,
             r.served_moved,
             st[0],
             st[1],
@@ -2066,7 +2068,7 @@ async fn the_recent_tail_gate() {
     }
     let bad_t5: Vec<String> = refreshed
         .iter()
-        .filter(|r| r.side == 'A' && !(r.bytes_observations == 1.0 && r.bytes_within_32mib == 1.0))
+        .filter(|r| r.side == 'A' && !(r.bytes_observations == 1.0 && r.bytes_within_warn == 1.0))
         .map(|r| format!("run{} round{} G{}", r.run, r.round, r.g + 1))
         .collect();
     let served: f64 = refreshed
@@ -2075,7 +2077,7 @@ async fn the_recent_tail_gate() {
         .map(|r| r.served_moved)
         .sum();
     judge(
-        "T5: each A refresh one byte observation at most 32 MiB; range served +240",
+        "T5: each A refresh one byte observation at most 128 MiB; range served +240",
         format!("bad: {bad_t5:?}; served +{served}"),
         bad_t5.is_empty() && served == (TAIL_RUNS * TAIL_ROUNDS * G.len()) as f64,
     );
