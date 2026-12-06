@@ -58,6 +58,9 @@ use crate::value::{
 struct EvalData<'a> {
     base: &'a SeriesData,
     stats: HashMap<SelectorId, Vec<FetchedSeries>>,
+    /// Issue #917: aggregate nodes this process computed series by series
+    /// before stepping ([`series_first::prepare_nodes`]), by `self_pos`.
+    local: HashMap<usize, PushedNode>,
 }
 
 impl<'a> EvalData<'a> {
@@ -84,7 +87,11 @@ impl<'a> EvalData<'a> {
                 );
             }
         }
-        EvalData { base: data, stats }
+        EvalData {
+            base: data,
+            stats,
+            local: HashMap::new(),
+        }
     }
 
     fn get(&self, id: SelectorId) -> &[FetchedSeries] {
@@ -106,9 +113,12 @@ impl<'a> EvalData<'a> {
 
     /// Issue #579: the database's answer for the `Aggregate` node at
     /// `self_pos`, if the fetch layer pushed it; issue #18 part 2b: that of
-    /// the read the step at `t_ms` belongs to.
+    /// the read the step at `t_ms` belongs to. Issue #917: else this
+    /// process's own, computed before stepping.
     fn pushed(&self, self_pos: usize, t_ms: i64) -> Option<&PushedNode> {
-        self.base.pushed(self_pos, t_ms)
+        self.base
+            .pushed(self_pos, t_ms)
+            .or_else(|| self.local.get(&self_pos))
     }
 }
 
@@ -453,7 +463,7 @@ fn evaluate_counted_with(
     // Issue #125: build the per-flagged-selector stats-reduced view ONCE,
     // before any stepping. Unflagged selectors (and every query with no
     // `histogram_stats` flag at all) borrow `data` untouched.
-    let eval_data = EvalData::new(&plan.selectors, data);
+    let mut eval_data = EvalData::new(&plan.selectors, data);
     let data = &eval_data;
 
     // Issue #154: a top-level matrix selector of an INSTANT query
@@ -564,6 +574,32 @@ fn evaluate_counted_with(
         )?;
         return Ok((value, counts, caches.annotations.take()));
     }
+
+    // Issue #917 (D2): a root range function over a plain selector, one
+    // series at a time over every step.
+    if allow_direct
+        && caches.step_invariant_marked.is_empty()
+        && let Some(out) =
+            series_first::root_range(&plan.root, &plan.selectors, data, p, &caches.cancel)?
+    {
+        counts.series_first_roots += 1;
+        flush_ratio_warnings(&caches);
+        counts.step_invariant_evals = caches.step_invariant_evals.get();
+        let value = finalize_metadata_labels(
+            QueryValue::Matrix(out),
+            &mut counts.finalize_matrix_merge_passes,
+        )?;
+        return Ok((value, counts, caches.annotations.take()));
+    }
+
+    // Issue #917 (D1): every eligible aggregate node, computed for the whole
+    // grid before stepping; the step loop reads it as a pushed node.
+    if allow_direct {
+        let nodes = series_first::prepare_nodes(&plan.root, &plan.selectors, data, p, &caches)?;
+        counts.series_first_nodes += nodes.len() as u64;
+        eval_data.local = nodes;
+    }
+    let data = &eval_data;
 
     // Issue #68 (plan v3 Δ5, superseding the #37 `Labels`-only key): the
     // range accumulator keys on the FULL upstream series identity
@@ -11199,8 +11235,11 @@ mod tests {
             pub kind: Kind,
             /// The bound's held bytes after the charge.
             pub held: u64,
-            /// What the prepared structures live now hold, recounted.
-            pub prepared: u64,
+            /// What the prepared structures live now hold, recounted: at
+            /// every output step and the finalizer, and at the first 256
+            /// series, every 512th and the last (a recount at every series
+            /// is quadratic in the series).
+            pub prepared: Option<u64>,
             /// The charge this event must have added, where the plan fixes
             /// it exactly.
             pub expected: Option<u64>,
@@ -11210,6 +11249,7 @@ mod tests {
         struct Recorder {
             events: Vec<Event>,
             outer_cap: usize,
+            series: usize,
         }
 
         thread_local! {
@@ -11235,7 +11275,7 @@ mod tests {
             RECORDER.with(|r| r.borrow_mut().take().map(|r| r.events).unwrap_or_default())
         }
 
-        fn push(kind: Kind, held: u64, prepared: u64, expected: Option<u64>) {
+        fn push(kind: Kind, held: u64, prepared: Option<u64>, expected: Option<u64>) {
             RECORDER.with(|r| {
                 if let Some(r) = r.borrow_mut().as_mut() {
                     r.events.push(Event {
@@ -11248,9 +11288,16 @@ mod tests {
             });
         }
 
-        /// After a series' charge.
-        pub fn on_series(held: u64, prepared: u64) {
-            push(Kind::Series, held, prepared, None);
+        /// After a series' charge; `last` for the selector's last series.
+        pub fn on_series(held: u64, last: bool, prepared: impl FnOnce() -> u64) {
+            let due = RECORDER.with(|r| {
+                r.borrow_mut().as_mut().is_some_and(|r| {
+                    let i = r.series;
+                    r.series += 1;
+                    i < 256 || i % 512 == 0 || last
+                })
+            });
+            push(Kind::Series, held, due.then(prepared), None);
         }
 
         /// After an output step's charge: `outer` holds every step vector
@@ -11270,18 +11317,18 @@ mod tests {
                     .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
                     .sum::<usize>()
                 + growth * std::mem::size_of::<Vec<InstantSample>>();
-            push(Kind::Step, held, prepared, Some(expected as u64));
+            push(Kind::Step, held, Some(prepared), Some(expected as u64));
         }
 
         /// After the charge for the matrix the finalizer builds from `m`.
         pub fn on_finalize(held: u64, prepared: u64, m: &[RangeSeries]) {
             let n = m.len();
-            let expected = n * std::mem::size_of::<RangeSeries>()
+            let expected = std::mem::size_of_val(m)
                 + m.iter()
                     .map(|s| super::p1_label_bytes(&s.labels, s.metric_name.as_ref()) as usize)
                     .sum::<usize>()
                 + n * (std::mem::size_of::<(super::SeriesIdentity, usize)>() + 1);
-            push(Kind::Finalize, held, prepared, Some(expected as u64));
+            push(Kind::Finalize, held, Some(prepared), Some(expected as u64));
         }
     }
 
@@ -11970,14 +12017,17 @@ mod tests {
                 );
             }
             let mut prev = 0u64;
+            let recounted = events.iter().filter(|e| e.prepared.is_some()).count();
+            assert!(recounted >= 256, "{q}: {recounted} recounts");
             for (i, e) in events.iter().enumerate() {
-                assert!(
-                    e.held as i64 >= e.prepared as i64 - scratch,
-                    "{q}: event {i} ({:?}): held {} B, prepared {} B",
-                    e.kind,
-                    e.held,
-                    e.prepared
-                );
+                if let Some(prepared) = e.prepared {
+                    assert!(
+                        e.held as i64 >= prepared as i64 - scratch,
+                        "{q}: event {i} ({:?}): held {} B, prepared {prepared} B",
+                        e.kind,
+                        e.held,
+                    );
+                }
                 if let Some(want) = e.expected {
                     assert_eq!(e.held - prev, want, "{q}: event {i} ({:?})", e.kind);
                 }

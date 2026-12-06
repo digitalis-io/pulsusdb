@@ -118,7 +118,7 @@ apart, §6), all joined by `UNION ALL` into one statement. Each part returns:
 
 `crates/pulsus-read/src/costql/exec.rs` turns each leaf's rows into a `PushedNode`
 (`crates/pulsus-promql/src/value.rs:349`) installed at the leaf's position, read by the evaluator's `pushed`
-(`crates/pulsus-promql/src/eval/mod.rs:4076`) for an aggregation and by the new `CostInput` arm for a series
+(`crates/pulsus-promql/src/eval/mod.rs:4121`) for an aggregation and by the new `CostInput` arm for a series
 leaf. The amount is multiplied by the overlap before the division: both are `Decimal(…, 0)`, and dividing
 them first would truncate the share.
 
