@@ -29,8 +29,8 @@ use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
-use super::labels::LabelledResolution;
-use super::matcher::{DataWindow, LabelMatcher};
+use super::labels::{CompiledMatchers, FallbackReason, LabelledResolution};
+use super::matcher::DataWindow;
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 use crate::logql::exec::QueryResult;
@@ -57,19 +57,16 @@ pub enum Outcome {
     Incomplete,
     /// Every memory-route slot is taken.
     Busy,
-    /// The gathered samples passed the request limit.
-    OverLimitGather,
-    /// The merged series passed it.
-    OverLimitMerge,
-    /// The merged series and the result passed it.
-    OverLimitEval,
+    /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, or a listed
+    /// server refused its answer for the size, and was answered `422`.
+    OverLimit,
     /// Planning or evaluation failed.
     Error,
 }
 
 impl Outcome {
     /// Every outcome, in the order of [`Outcome::label`].
-    pub const ALL: [Outcome; 12] = [
+    pub const ALL: [Outcome; 10] = [
         Outcome::Served,
         Outcome::Request,
         Outcome::Peers,
@@ -78,14 +75,12 @@ impl Outcome {
         Outcome::Resolution,
         Outcome::Incomplete,
         Outcome::Busy,
-        Outcome::OverLimitGather,
-        Outcome::OverLimitMerge,
-        Outcome::OverLimitEval,
+        Outcome::OverLimit,
         Outcome::Error,
     ];
 
     /// The number of outcomes.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 10;
 
     /// The `outcome` label.
     pub fn label(self) -> &'static str {
@@ -98,9 +93,7 @@ impl Outcome {
             Outcome::Resolution => "resolution",
             Outcome::Incomplete => "incomplete",
             Outcome::Busy => "busy",
-            Outcome::OverLimitGather => "over_limit_gather",
-            Outcome::OverLimitMerge => "over_limit_merge",
-            Outcome::OverLimitEval => "over_limit_eval",
+            Outcome::OverLimit => "over_limit",
             Outcome::Error => "error",
         }
     }
@@ -116,8 +109,12 @@ pub struct RecentRoute {
     pub store: Arc<PromqlStore>,
     /// `PULSUS_RECENT_MAX_CONCURRENT`.
     slots: Arc<tokio::sync::Semaphore>,
-    /// `PULSUS_RECENT_MAX_REQUEST_BYTES`.
-    max_request_bytes: u64,
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES`.
+    warn_bytes: u64,
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    limit_bytes: u64,
+    /// `pulsus_recent_request_warnings_total`.
+    warnings: AtomicU64,
     /// The other servers `PULSUS_PEERS` lists; `None` on a single server.
     peers: Option<Arc<Peers>>,
     /// The clock the peer deadline is measured on.
@@ -139,13 +136,16 @@ impl RecentRoute {
     pub fn new(
         store: Arc<PromqlStore>,
         max_concurrent: usize,
-        max_request_bytes: u64,
+        warn_bytes: u64,
+        limit_bytes: u64,
         peers: Option<Arc<Peers>>,
     ) -> Self {
         RecentRoute {
             store,
             slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
-            max_request_bytes,
+            warn_bytes,
+            limit_bytes,
+            warnings: AtomicU64::new(0),
             peers,
             clock: Arc::new(TokioClock),
             outcomes: Default::default(),
@@ -218,8 +218,20 @@ impl RecentRoute {
             (bound.held(), bound.charges());
     }
 
-    pub(crate) fn max_request_bytes(&self) -> u64 {
-        self.max_request_bytes
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES`.
+    pub fn warn_bytes(&self) -> u64 {
+        self.warn_bytes
+    }
+
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    /// `pulsus_recent_request_warnings_total`: requests that passed the
+    /// warning threshold.
+    pub fn warnings_total(&self) -> u64 {
+        self.warnings.load(Ordering::Relaxed)
     }
 
     /// TEST SEAM: the peer deadline is measured on `clock`.
@@ -272,7 +284,9 @@ fn rows_bytes(c: &GatherCounts) -> u64 {
 struct Selected<'p> {
     id: SelectorId,
     name: String,
-    matchers: &'p [LabelMatcher],
+    /// The selector's matchers, each regex compiled once for the request;
+    /// `None` when the selector reads no series.
+    compiled: Option<CompiledMatchers<'p>>,
     ids: Vec<Fingerprint>,
     labels: HashMap<Fingerprint, LabelSet>,
     lo: i64,
@@ -291,8 +305,9 @@ struct Selected<'p> {
 struct Rows {
     /// Per selector, its float and histogram rows.
     rows: Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>,
-    /// Per selector, the sources that added a row.
-    sources: Vec<u32>,
+    /// Per selector, per source that added a row, where its float and
+    /// histogram rows start: each source's rows are one run in order.
+    sources: Vec<Vec<(usize, usize)>>,
     /// Per source, per read, the ids it holds under the read's name prefix
     /// that were not asked for.
     unrequested: Vec<Vec<Vec<Fingerprint>>>,
@@ -343,6 +358,9 @@ struct PeerSink<'a> {
     limit: u64,
     /// The answer was refused by rule H.
     hist_refused: bool,
+    /// What the caller would have held with this answer, when that passed
+    /// the limit and the answer was refused for it.
+    over: Option<u64>,
 }
 
 impl AnswerSink for PeerSink<'_> {
@@ -368,7 +386,9 @@ impl AnswerSink for PeerSink<'_> {
                     + c.unrequested * size_of::<Fingerprint>()
             })
             .sum();
-        if self.rows.counted() + adds as u64 > self.limit {
+        let would_hold = self.rows.counted() + adds as u64;
+        if would_hold > self.limit {
+            self.over = Some(would_hold);
             return false;
         }
         self.unrequested = counts
@@ -381,7 +401,7 @@ impl AnswerSink for PeerSink<'_> {
             floats.reserve_exact(c.floats);
             hists.reserve_exact(c.hists);
             if c.floats + c.hists > 0 {
-                self.rows.sources[sel] += 1;
+                self.rows.sources[sel].push((floats.len(), hists.len()));
             }
             self.rows.floats_total += c.floats;
             self.rows.hists_total += c.hists;
@@ -424,10 +444,134 @@ impl AnswerSink for PeerSink<'_> {
     }
 }
 
+/// Step 11 for one selector: its rows from every source, each source's
+/// rows one ordered run starting at its `(float, histogram)` offsets in
+/// `sources`, grouped into series by the read path's rule. Several
+/// sources' runs are merged as they are read (issue #917, D6): the rows are
+/// never copied or sorted, and the series are the ones sorting them gave.
+fn merge_selector(
+    floats: Vec<SampleRow>,
+    hists: Vec<HistSampleRow>,
+    sources: &[(usize, usize)],
+    labels: &HashMap<Fingerprint, LabelSet>,
+    name: &str,
+) -> Result<Vec<FetchedSeries>, ReadError> {
+    if sources.len() <= 1 {
+        return super::exec::group_merged_rows(floats, hists, labels, name);
+    }
+    let float_starts: Vec<usize> = sources.iter().map(|s| s.0).collect();
+    if hists.is_empty() {
+        let merged = MergedRuns::new(&floats, &float_starts);
+        return Ok(super::exec::group_rows(merged, labels, name));
+    }
+    let hist_starts: Vec<usize> = sources.iter().map(|s| s.1).collect();
+    super::exec::group_merged_runs(&floats, &float_starts, &hists, &hist_starts, labels, name)
+}
+
+/// Float rows of several ordered runs, in `(fingerprint, unix_milli, value
+/// bits)` order, the earliest run's first on a tie.
+struct MergedRuns<'a> {
+    rows: &'a [SampleRow],
+    /// Per run with rows left, its next row and its end.
+    runs: Vec<(usize, usize)>,
+}
+
+impl<'a> MergedRuns<'a> {
+    fn new(rows: &'a [SampleRow], starts: &[usize]) -> Self {
+        let runs = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(rows.len())))
+            .filter(|(a, b)| a < b)
+            .collect();
+        MergedRuns { rows, runs }
+    }
+}
+
+impl Iterator for MergedRuns<'_> {
+    type Item = SampleRow;
+
+    fn next(&mut self) -> Option<SampleRow> {
+        let key = |r: &SampleRow| (r.fingerprint, r.unix_milli, r.value.to_bits());
+        let mut best = 0;
+        for j in 1..self.runs.len() {
+            if key(&self.rows[self.runs[j].0]) < key(&self.rows[self.runs[best].0]) {
+                best = j;
+            }
+        }
+        let (at, end) = self.runs.get_mut(best)?;
+        let row = self.rows[*at];
+        *at += 1;
+        if at == end {
+            self.runs.remove(best);
+        }
+        Some(row)
+    }
+}
+
+/// Issue #917 (gate E3): the environment variable naming a file to which
+/// this process appends, for each evaluation from memory that reaches step
+/// 12, one line of its phases' milliseconds, tab separated: resolution and
+/// this server's read, the other servers' answers and their check, the
+/// merge, and the evaluation. A seam for the tail gate; unset, no clock is
+/// read and nothing is written.
+#[doc(hidden)]
+pub const PHASES_ENV: &str = "PULSUS_TEST_RECENT_PHASES";
+
+/// The open [`PHASES_ENV`] file, when set.
+fn phases_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os(PHASES_ENV)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// The ends of an evaluation's phases, from its start: `None`, and no
+/// clock read, unless [`PHASES_ENV`] is set.
+struct PhaseClock(Option<(std::time::Instant, [f64; 4])>);
+
+impl PhaseClock {
+    fn new() -> Self {
+        PhaseClock(phases_file().map(|_| (std::time::Instant::now(), [0.0; 4])))
+    }
+
+    /// Phase `i` ends now.
+    fn end(&mut self, i: usize) {
+        if let Some((start, ends)) = &mut self.0 {
+            ends[i] = start.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
+
+    /// Appends the phases' lengths to the [`PHASES_ENV`] file.
+    fn write(&self) {
+        use std::io::Write as _;
+        if let (Some((_, e)), Some(file)) = (&self.0, phases_file()) {
+            let line = format!(
+                "{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+                e[0],
+                e[1] - e[0],
+                e[2] - e[1],
+                e[3] - e[2]
+            );
+            if let Ok(mut f) = file.lock() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
 /// A peer's failed call, as the request's outcome.
 fn failure_outcome(f: PeerFailure) -> Outcome {
     match f {
-        PeerFailure::OverLimit => Outcome::OverLimitGather,
+        PeerFailure::OverLimit { .. } => Outcome::OverLimit,
         _ => Outcome::Peers,
     }
 }
@@ -541,15 +685,27 @@ fn resolved_label_bytes(ls: &LabelSet) -> u64 {
 
 /// One `pulsus_recent_request_bytes` observation per request that reached
 /// the gather's prediction: the largest bytes it predicted or counted,
-/// recorded however the request ends.
+/// recorded however the request ends. A request that counted more than
+/// `PULSUS_RECENT_REQUEST_WARN_BYTES` at any check is logged once, as a
+/// warning, and counted in `pulsus_recent_request_warnings_total`.
 struct RequestBytes<'a> {
     route: &'a RecentRoute,
     bytes: Option<u64>,
+    /// The first count past the warning threshold.
+    crossed: Option<u64>,
+    tenant: &'a Tenant,
+    query: &'a str,
+    step_ms: i64,
+    /// How the request ended, once it has.
+    ended: &'a std::sync::OnceLock<Outcome>,
 }
 
 impl RequestBytes<'_> {
     fn saw(&mut self, bytes: u64) {
         self.bytes = Some(self.bytes.map_or(bytes, |b| b.max(bytes)));
+        if self.crossed.is_none() && bytes > self.route.warn_bytes {
+            self.crossed = Some(bytes);
+        }
     }
 }
 
@@ -557,6 +713,18 @@ impl Drop for RequestBytes<'_> {
     fn drop(&mut self) {
         if let Some(b) = self.bytes {
             self.route.request_bytes.observe(b);
+        }
+        if let Some(crossed) = self.crossed {
+            self.route.warnings.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                tenant = self.tenant.as_str(),
+                query = self.query,
+                step_ms = self.step_ms,
+                held_at_crossing = crossed,
+                peak_bytes = self.bytes.unwrap_or(crossed),
+                outcome = self.ended.get().map_or("unfinished", |o| o.label()),
+                "memory request past the warning threshold"
+            );
         }
     }
 }
@@ -573,25 +741,20 @@ pub(crate) enum Kind {
 pub(crate) enum Verdict {
     Served,
     Declined(Outcome),
+    /// It passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES` before it finished.
+    Refused,
     /// The client is gone.
     Gone,
 }
 
-/// The verdict on an evaluation: its result, whether its byte bound
-/// tripped, and the merged series' and result's bytes against `limit`.
-pub(crate) fn eval_verdict<T>(
-    result: &Result<T, ReadError>,
-    tripped: bool,
-    post_bytes: u64,
-    limit: u64,
-) -> Verdict {
+/// The verdict on an evaluation: its result, and whether its byte bound
+/// tripped.
+/// A result that exists is served, its bound tripped or not.
+pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> Verdict {
     match result {
-        Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => {
-            Verdict::Declined(Outcome::OverLimitEval)
-        }
+        Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => Verdict::Refused,
         Err(ReadError::Promql(PromqlError::Cancelled)) => Verdict::Gone,
         Err(_) => Verdict::Declined(Outcome::Error),
-        Ok(_) if tripped || post_bytes > limit => Verdict::Declined(Outcome::OverLimitEval),
         Ok(_) => Verdict::Served,
     }
 }
@@ -609,16 +772,27 @@ impl MetricsEngine {
         tenant: &Tenant,
         expr: &Expr,
         p: &MetricQueryParams,
+        query: &str,
     ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
+        let mut phases = PhaseClock::new();
         let kind = if p.step_ms == 0 {
             Kind::Instant
         } else {
             Kind::Range
         };
+        let limit = route.limit_bytes();
+        let ended = std::sync::OnceLock::new();
+        // An outcome other than `over_limit` declines, and today's path
+        // answers; `over_limit` is answered `422`, never by ClickHouse.
         let decline = |outcome: Outcome| {
             route.count_kind(kind, outcome);
             let _ = self.recent_outcome.set(outcome);
-            Ok(None)
+            let _ = ended.set(outcome);
+            if outcome == Outcome::OverLimit {
+                Err(ReadError::RecentMemoryLimit { limit })
+            } else {
+                Ok(None)
+            }
         };
         // 0: the plan, with the engine's own parameters.
         let plan = match pulsus_promql::plan(
@@ -678,10 +852,20 @@ impl MetricsEngine {
         {
             return decline(Outcome::Peers);
         }
-        let limit = route.max_request_bytes();
-        let mut observed = RequestBytes { route, bytes: None };
+        let mut observed = RequestBytes {
+            route,
+            bytes: None,
+            crossed: None,
+            tenant,
+            query,
+            step_ms: p.step_ms,
+            ended: &ended,
+        };
         // 5 (Q1), guard 1: every selector names one metric and the label
         // cache lists its series. The guard ends with this call.
+        // A matcher pattern past the regex compile ceiling: no server can
+        // evaluate it in memory, and it is refused to the client.
+        let mut too_large: Option<String> = None;
         let resolved = self.resolver.with_snapshot(tenant, |snap| {
             let mut selected = Vec::with_capacity(plan.selectors.len());
             for sel in &plan.selectors {
@@ -697,25 +881,45 @@ impl MetricsEngine {
                         (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
                     }
                 };
-                let (pairs, name_prefix) =
+                // Each regex compiled once for the request, before
+                // resolution: resolution and the check of the other
+                // servers' ids below both use it, and a pattern past the
+                // compile ceiling is refused though no series reaches it.
+                let (pairs, name_prefix, compiled) =
                     match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                        Ok(true) => match snap.resolve_labelled(
-                            name,
-                            &sel.matchers,
-                            DataWindow {
-                                start_ms: lo,
-                                end_ms: hi,
-                            },
-                        ) {
-                            LabelledResolution::Series(pairs) => {
-                                (pairs, Some(pulsus_model::series_name_prefix(name)))
+                        Ok(true) => {
+                            let compiled = match snap.compile(&sel.matchers) {
+                                Ok(c) => c,
+                                Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                    too_large = Some(detail);
+                                    return Err(Outcome::Error);
+                                }
+                                Err(_) => return Err(Outcome::Resolution),
+                            };
+                            match snap.resolve_compiled(
+                                name,
+                                &compiled,
+                                DataWindow {
+                                    start_ms: lo,
+                                    end_ms: hi,
+                                },
+                            ) {
+                                LabelledResolution::Series(pairs) => (
+                                    pairs,
+                                    Some(pulsus_model::series_name_prefix(name)),
+                                    Some(compiled),
+                                ),
+                                LabelledResolution::SqlFallback { .. } => {
+                                    return Err(Outcome::Resolution);
+                                }
                             }
-                            LabelledResolution::SqlFallback { .. } => {
-                                return Err(Outcome::Resolution);
-                            }
-                        },
+                        }
                         // The selector reads no series.
-                        Ok(false) => (Vec::new(), None),
+                        Ok(false) => (Vec::new(), None, None),
+                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            too_large = Some(detail);
+                            return Err(Outcome::Error);
+                        }
                         Err(_) => return Err(Outcome::Resolution),
                     };
                 let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
@@ -723,7 +927,7 @@ impl MetricsEngine {
                 selected.push(Selected {
                     id: sel.id,
                     name: name.to_string(),
-                    matchers: &sel.matchers,
+                    compiled,
                     ids,
                     labels: pairs.into_iter().collect(),
                     lo: read_lo,
@@ -740,6 +944,14 @@ impl MetricsEngine {
             }
             Ok((selected, mark))
         });
+        if let Some(detail) = too_large {
+            route.count_kind(kind, Outcome::Error);
+            let _ = self.recent_outcome.set(Outcome::Error);
+            let _ = ended.set(Outcome::Error);
+            return Err(ReadError::Promql(PromqlError::InvalidRegexMatcher {
+                detail,
+            }));
+        }
         let (selected, mark) = match resolved {
             Ok(resolved) => resolved,
             Err(outcome) => return decline(outcome),
@@ -793,7 +1005,7 @@ impl MetricsEngine {
             .sum();
         let mut rows = Rows {
             rows: selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
-            sources: vec![0; selected.len()],
+            sources: vec![Vec::new(); selected.len()],
             unrequested: Vec::new(),
             hist_heap: 0,
             floats_total: 0,
@@ -887,7 +1099,7 @@ impl MetricsEngine {
                             floats.reserve_exact(c.floats[i]);
                             hists.reserve_exact(c.hists[i]);
                             if c.floats[i] + c.hists[i] > 0 {
-                                rows.sources[sel] += 1;
+                                rows.sources[sel].push((floats.len(), hists.len()));
                             }
                         }
                         true
@@ -928,10 +1140,10 @@ impl MetricsEngine {
                     Gathered::Declined if uncovered => return Err(Outcome::Resolution),
                     Gathered::Declined if hist_refused => return Err(Outcome::Shape),
                     Gathered::Declined | Gathered::Stopped => {
-                        return Err(Outcome::OverLimitGather);
+                        return Err(Outcome::OverLimit);
                     }
                     Gathered::Done if counted > limit => {
-                        return Err(Outcome::OverLimitGather);
+                        return Err(Outcome::OverLimit);
                     }
                     Gathered::Done => {}
                 }
@@ -941,6 +1153,7 @@ impl MetricsEngine {
                 return decline(outcome);
             }
         }
+        phases.end(0);
         // 8: every other listed server's samples, under one deadline from
         // the send; the first failure declines, and the rest are dropped.
         if let Some(peers) = route.peers()
@@ -972,6 +1185,14 @@ impl MetricsEngine {
                             Ok(raw) => raw,
                             Err(f) => {
                                 peers.record(peer, CallResult::of_failure(f));
+                                // A refusal that counted what this server would
+                                // hold with the answer: that count, as a check.
+                                if let PeerFailure::OverLimit {
+                                    would_hold: Some(would_hold),
+                                } = f
+                                {
+                                    observed.saw(rows.counted().saturating_add(would_hold));
+                                }
                                 return decline(failure_outcome(f));
                             }
                         };
@@ -982,6 +1203,7 @@ impl MetricsEngine {
                             unrequested: Vec::new(),
                             limit,
                             hist_refused: false,
+                            over: None,
                         };
                         match wire::decode_answer(&raw, &prefixes, &mut sink) {
                             Ok(AnswerStatus::Complete) => {
@@ -995,10 +1217,13 @@ impl MetricsEngine {
                             }
                             Ok(AnswerStatus::Declined) => {
                                 peers.record(peer, CallResult::Ok);
+                                if let Some(would_hold) = sink.over {
+                                    observed.saw(would_hold);
+                                }
                                 return decline(if sink.hist_refused {
                                     Outcome::Shape
                                 } else {
-                                    Outcome::OverLimitGather
+                                    Outcome::OverLimit
                                 });
                             }
                             Err(_) => {
@@ -1011,7 +1236,7 @@ impl MetricsEngine {
                         route.note_held(counted);
                         observed.saw(counted);
                         if counted > limit {
-                            return decline(Outcome::OverLimitGather);
+                            return decline(Outcome::OverLimit);
                         }
                     }
                     () = &mut deadline => {
@@ -1047,7 +1272,7 @@ impl MetricsEngine {
                 + slot_bytes;
             observed.saw(merged_pred);
             if merged_pred > limit {
-                return decline(Outcome::OverLimitGather);
+                return decline(Outcome::OverLimit);
             }
             let section = self.resolver.with_snapshot(tenant, |snap| {
                 if snap.mark().passes != mark.passes {
@@ -1057,7 +1282,10 @@ impl MetricsEngine {
                 for source in &rows.unrequested {
                     for (i, ids) in source.iter().enumerate() {
                         let sel = &selected[of_read[i]];
-                        if !snap.excluded(&sel.name, sel.matchers, ids) {
+                        let Some(compiled) = &sel.compiled else {
+                            return Err(Outcome::Resolution);
+                        };
+                        if !snap.excluded(&sel.name, compiled, ids) {
                             return Err(Outcome::Resolution);
                         }
                     }
@@ -1069,23 +1297,18 @@ impl MetricsEngine {
             }
         }
         drop(reads);
+        phases.end(1);
         // 11: merged per selector by the read path's own rule; rows from
-        // more than one source are put in order first.
+        // more than one source are put in order first, by merging each
+        // source's ordered run (issue #917, D6).
         let mut data = SeriesData::new();
         let mut merged: u64 = 0;
         route.note_held(rows.counted());
         let per_selector = std::mem::take(&mut rows.rows);
         let sources = std::mem::take(&mut rows.sources);
         drop(rows);
-        for ((sel, (mut floats, mut hists)), sources) in
-            selected.iter().zip(per_selector).zip(sources)
-        {
-            if sources > 1 {
-                floats.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
-                hists.sort_by_key(|r| (r.fingerprint, r.unix_milli));
-            }
-            let series = match super::exec::group_merged_rows(floats, hists, &sel.labels, &sel.name)
-            {
+        for ((sel, (floats, hists)), sources) in selected.iter().zip(per_selector).zip(sources) {
+            let series = match merge_selector(floats, hists, &sources, &sel.labels, &sel.name) {
                 Ok(series) => series,
                 Err(_) => return decline(Outcome::Error),
             };
@@ -1095,14 +1318,15 @@ impl MetricsEngine {
         drop(selected);
         observed.saw(merged);
         if merged > limit {
-            return decline(Outcome::OverLimitMerge);
+            return decline(Outcome::OverLimit);
         }
+        phases.end(2);
         // 12: evaluated as today's path evaluates, the slot held until the
         // evaluation returns. Each range step adds what it allocated to the
         // merged series' bytes, and the evaluation stops at the next step
         // once they pass the limit.
         let plan_facts = super::exec::plan_facts_of(&plan);
-        let bound = ByteBound::new(merged, limit);
+        let bound = ByteBound::new(merged, route.warn_bytes(), limit);
         let hook = self.recent_eval_hook.clone();
         let evaluated = {
             let bound = Arc::clone(&bound);
@@ -1127,6 +1351,11 @@ impl MetricsEngine {
             )
             .await
         };
+        phases.end(3);
+        phases.write();
+        if let Some(crossed) = bound.crossed_at() {
+            observed.saw(crossed);
+        }
         observed.saw(bound.held());
         route.note_bound(&bound);
         // The merged series and the result.
@@ -1135,14 +1364,16 @@ impl MetricsEngine {
             Err(_) => 0,
         };
         observed.saw(evaluated_bytes);
-        match eval_verdict(&evaluated, bound.tripped(), evaluated_bytes, limit) {
+        match eval_verdict(&evaluated, bound.tripped()) {
             Verdict::Served => {}
             Verdict::Declined(outcome) => return decline(outcome),
+            Verdict::Refused => return decline(Outcome::OverLimit),
             Verdict::Gone => return Err(ReadError::Promql(PromqlError::Cancelled)),
         }
         let (value, annotations) = evaluated?;
         route.count_kind(kind, Outcome::Served);
         let _ = self.recent_outcome.set(Outcome::Served);
+        let _ = ended.set(Outcome::Served);
         Ok(Some((
             super::exec::value_to_query_result(value),
             annotations,
@@ -1155,39 +1386,43 @@ impl MetricsEngine {
 mod tests {
     use super::*;
 
-    /// **V1**: a bound tripped on the last step declines though the
-    /// result's own count fits; a cancel without it is the client gone.
+    /// **V1** (addendum r2): an evaluation stopped by the bound is
+    /// refused; one that finished is served, its bound tripped or not; a
+    /// cancel without the bound is the client gone.
     #[test]
-    fn the_verdict_reads_the_bound_and_the_count() {
+    fn the_verdict_reads_the_bound() {
         let ok: Result<(), ReadError> = Ok(());
         let cancelled: Result<(), ReadError> = Err(ReadError::Promql(PromqlError::Cancelled));
-        let limit = 1_000;
+        let failed: Result<(), ReadError> = Err(ReadError::Promql(PromqlError::Unsupported {
+            construct: "x".into(),
+        }));
+        assert_eq!(eval_verdict(&cancelled, true), Verdict::Refused);
+        assert_eq!(eval_verdict(&cancelled, false), Verdict::Gone);
         assert_eq!(
-            eval_verdict(&ok, true, 10, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
+            eval_verdict(&failed, false),
+            Verdict::Declined(Outcome::Error)
         );
         assert_eq!(
-            eval_verdict(&cancelled, true, 0, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
+            eval_verdict(&ok, true),
+            Verdict::Served,
+            "a result that exists"
         );
-        assert_eq!(eval_verdict(&cancelled, false, 0, limit), Verdict::Gone);
-        assert_eq!(
-            eval_verdict(&ok, false, limit + 1, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
-        );
-        assert_eq!(eval_verdict(&ok, false, limit, limit), Verdict::Served);
+        assert_eq!(eval_verdict(&ok, false), Verdict::Served);
     }
 
-    /// The merged series' charge holds the vector's own slots: 46,000
-    /// one-sample series with seven labels each hold more than the 32 MiB
-    /// default, so the route declines them.
+    /// The merged series' charge holds the vector's own slots: one-sample
+    /// series with seven labels each, 46,000 for every 32 MiB of the
+    /// default `PULSUS_RECENT_REQUEST_WARN_BYTES`, hold more than it.
     #[test]
     fn the_merge_charge_holds_the_vectors_slots() {
-        let limit: u64 = 32 << 20;
+        let warn = pulsus_config::ReaderConfig::default()
+            .recent_request_warn_bytes
+            .0;
+        let n = 46_000 * warn / (32 << 20);
         let name = "workload_load";
         let mut rows = Vec::new();
         let mut labels = HashMap::new();
-        for i in 0..46_000 {
+        for i in 0..n {
             let pod = format!("worker-{i}");
             let set = LabelSet::from_verbatim(
                 [
@@ -1225,9 +1460,321 @@ mod tests {
             .sum();
         assert_eq!(merged_bytes(&series), inner + slots);
         assert!(
-            merged_bytes(&series) > limit,
-            "{} within {limit}",
+            merged_bytes(&series) > warn,
+            "{} within {warn}",
             merged_bytes(&series)
+        );
+    }
+
+    /// A float row.
+    fn q5_float(fp: u128, t: i64, v: f64) -> SampleRow {
+        SampleRow {
+            fingerprint: Fingerprint::from_raw(fp),
+            unix_milli: t,
+            value: v,
+        }
+    }
+
+    /// A histogram row whose `count` tells sources apart.
+    fn q5_hist(fp: u128, t: i64, count: u64) -> HistSampleRow {
+        HistSampleRow {
+            fingerprint: Fingerprint::from_raw(fp),
+            unix_milli: t,
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0,
+            count,
+            sum: count as f64,
+            pos_span_offsets: vec![],
+            pos_span_lengths: vec![],
+            pos_bucket_deltas: vec![],
+            neg_span_offsets: vec![],
+            neg_span_lengths: vec![],
+            neg_bucket_deltas: vec![],
+            custom_values: vec![],
+            counter_reset_hint: 0,
+        }
+    }
+
+    /// **Q5 (issue #917, D6)**: three sources whose rows interleave in time
+    /// for one id, with equal `(t, bits)` repeats and equal histogram
+    /// stamps, group into the series today's sort gives.
+    #[test]
+    fn the_k_way_merge_equals_the_sort() {
+        // Each source's run is ordered, as each source sends it.
+        let runs: [(Vec<SampleRow>, Vec<HistSampleRow>); 3] = [
+            (
+                vec![
+                    q5_float(1, 10, 1.0),
+                    q5_float(1, 40, 4.0),
+                    q5_float(1, 70, 7.0),
+                    q5_float(3, 10, 0.5),
+                ],
+                vec![q5_hist(2, 10, 1), q5_hist(2, 40, 4)],
+            ),
+            (
+                vec![
+                    q5_float(1, 20, 2.0),
+                    q5_float(1, 40, 4.0),
+                    q5_float(1, 40, -4.0),
+                    q5_float(1, 80, 8.0),
+                    q5_float(2, 5, 9.0),
+                ],
+                vec![q5_hist(2, 20, 2), q5_hist(2, 40, 40)],
+            ),
+            (
+                vec![
+                    q5_float(1, 30, 3.0),
+                    q5_float(1, 70, 7.0),
+                    q5_float(3, 5, 0.25),
+                ],
+                vec![q5_hist(2, 30, 3), q5_hist(2, 40, 400), q5_hist(4, 1, 1)],
+            ),
+        ];
+        let mut floats = Vec::new();
+        let mut hists = Vec::new();
+        let mut starts = Vec::new();
+        for (f, h) in &runs {
+            starts.push((floats.len(), hists.len()));
+            floats.extend(f.iter().copied());
+            hists.extend(h.iter().cloned());
+        }
+        // Every id has labels, so every id is a series.
+        let labels: HashMap<Fingerprint, LabelSet> = (1..=4u128)
+            .map(|fp| {
+                let set = LabelSet::from_verbatim(vec![("id".to_string(), fp.to_string())]);
+                (Fingerprint::from_raw(fp), set)
+            })
+            .collect();
+        // Today's answer: the rows sorted, then grouped.
+        let mut want_f = floats.clone();
+        want_f.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
+        let mut want_h = hists.clone();
+        want_h.sort_by_key(|r| (r.fingerprint, r.unix_milli));
+        let want =
+            super::super::exec::group_merged_rows(want_f, want_h, &labels, "m").expect("group");
+        let got =
+            merge_selector(floats.clone(), hists.clone(), &starts, &labels, "m").expect("merge");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "with histograms");
+        // Floats alone take the float-only grouping.
+        let mut want_f = floats.clone();
+        want_f.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
+        let want =
+            super::super::exec::group_merged_rows(want_f, vec![], &labels, "m").expect("group");
+        let float_starts: Vec<(usize, usize)> = starts.iter().map(|s| (s.0, 0)).collect();
+        let got = merge_selector(floats, vec![], &float_starts, &labels, "m").expect("merge");
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "floats alone");
+    }
+
+    /// **R1 (issue #917, review round 1)**: merging three sources' rows
+    /// holds no second copy of them, float or histogram. 600,000 float rows,
+    /// as three peers send `sum(rate(m[5m]))` over 10,000 series of 60
+    /// samples, and 30,000 histogram rows. Only every 1,000th id has labels,
+    /// so the series returned are few and a copy of the rows cannot hide
+    /// inside them: beyond its input, the merge may hold the series it
+    /// returns, one series' scratch and a few bookkeeping entries per
+    /// source.
+    #[test]
+    fn the_merge_holds_one_copy_of_the_rows() {
+        let n_series = 10_000u128;
+        for with_hists in [false, true] {
+            let mut labels = HashMap::new();
+            let mut floats = Vec::new();
+            let mut hists = Vec::new();
+            let mut starts = Vec::new();
+            for source in 0..3u128 {
+                starts.push((floats.len(), hists.len()));
+                for i in (source..n_series).step_by(3) {
+                    if i % 1_000 == 0 {
+                        labels.insert(
+                            Fingerprint::from_raw(i),
+                            LabelSet::from_verbatim(vec![("instance".to_string(), i.to_string())]),
+                        );
+                    }
+                    for k in 0..60i64 {
+                        floats.push(q5_float(i, k * 10_000, k as f64));
+                    }
+                    if with_hists {
+                        for k in 0..3i64 {
+                            hists.push(q5_hist(i, k * 10_000 + 5_000, k as u64));
+                        }
+                    }
+                }
+            }
+            let rows = floats.capacity() * size_of::<SampleRow>()
+                + hists.capacity() * size_of::<HistSampleRow>();
+            alloc_meter::watch();
+            let series = merge_selector(floats, hists, &starts, &labels, "m").expect("merge");
+            let peak = alloc_meter::stop();
+            assert_eq!(series.len(), 10, "the labelled ids");
+            let output = merged_bytes(&series) as i64;
+            // One series' scratch: its rows, and 1 KiB for the runs' and
+            // offsets' bookkeeping, a few entries per source.
+            let scratch =
+                (60 * size_of::<SampleRow>() + 3 * size_of::<HistSampleRow>()) as i64 + 1_024;
+            assert!(
+                peak <= output + scratch,
+                "histograms {with_hists}: the merge's peak {peak} B beyond its input, \
+                 against its output {output} B and one series' scratch {scratch} B \
+                 (the rows are {rows} B)"
+            );
+        }
+    }
+
+    /// Issue #917: the bytes this thread holds beyond what it held when
+    /// watching began, at their most. Per thread: the allocator serves every
+    /// thread of the test binary, and the merge measured runs on the test's
+    /// own.
+    pub(super) mod alloc_meter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Meter;
+
+        thread_local! {
+            static LIVE: Cell<i64> = const { Cell::new(0) };
+            static BASE: Cell<Option<i64>> = const { Cell::new(None) };
+            static PEAK: Cell<i64> = const { Cell::new(0) };
+        }
+
+        fn add(n: i64) {
+            let _ = LIVE.try_with(|c| {
+                let live = c.get() + n;
+                c.set(live);
+                if let Ok(Some(base)) = BASE.try_with(Cell::get) {
+                    let _ = PEAK.try_with(|p| p.set(p.get().max(live - base)));
+                }
+            });
+        }
+
+        // SAFETY: delegates to the system allocator; the only side effect is
+        // thread-local counters, which allocate nothing.
+        unsafe impl GlobalAlloc for Meter {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc_zeroed(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                add(-(layout.size() as i64));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                if !p.is_null() {
+                    add(new_size as i64 - layout.size() as i64);
+                }
+                p
+            }
+        }
+
+        #[global_allocator]
+        static METER: Meter = Meter;
+
+        pub fn watch() {
+            BASE.set(Some(LIVE.get()));
+            PEAK.set(0);
+        }
+
+        pub fn stop() -> i64 {
+            BASE.set(None);
+            PEAK.get()
+        }
+    }
+
+    /// Gate E1's fixture, read from its program.
+    #[allow(dead_code)]
+    mod e1 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../pulsus-promql/examples/series_first_bench.rs"
+        ));
+    }
+
+    /// G3 over E1's fixture: its plan, its data and the merged input's
+    /// bytes.
+    fn mb1c_input() -> (pulsus_promql::QueryPlan, SeriesData, u64) {
+        mb1c_input_of(e1::QUERIES[0].1)
+    }
+
+    /// `q` over E1's fixture: its plan, its data and the merged input's
+    /// bytes.
+    fn mb1c_input_of(q: &str) -> (pulsus_promql::QueryPlan, SeriesData, u64) {
+        let series = e1::fixture();
+        let merged = merged_bytes(&series);
+        let planned =
+            pulsus_promql::plan(&pulsus_promql::parse(q).expect("parse"), e1::range_params())
+                .expect("plan");
+        let mut data = SeriesData::new();
+        data.insert(0, series);
+        (planned, data, merged)
+    }
+
+    /// The result of one evaluation as the memory route holds it, whether
+    /// its bound tripped, the bytes the verdict reads, the bound's held
+    /// bytes and its charges.
+    type Mb1cRun = (
+        Result<(QueryValue, Annotations), ReadError>,
+        bool,
+        u64,
+        u64,
+        u64,
+    );
+
+    /// [`mb1c_input`] evaluated with a bound of `limit` over the merged
+    /// input.
+    fn mb1c_run(input: &(pulsus_promql::QueryPlan, SeriesData, u64), limit: u64) -> Mb1cRun {
+        let (planned, data, merged) = input;
+        let bound = ByteBound::new(*merged, limit, limit);
+        let r = pulsus_promql::evaluate_cancellable(
+            planned,
+            data,
+            pulsus_promql::CancelToken::never().with_bound(Arc::clone(&bound)),
+        )
+        .map_err(ReadError::Promql);
+        let post = match &r {
+            Ok((value, _)) => merged + result_bytes(value),
+            Err(_) => 0,
+        };
+        (r, bound.tripped(), post, bound.held(), bound.charges())
+    }
+
+    /// **MB1 (c)** (addendum r2): a root `rate` whose last charge, the
+    /// finalizer's matrix, passes a limit one byte below what it holds has
+    /// its answer and is served; G3 at the same margin is stopped mid-run,
+    /// since its last steps add no bytes and a check follows the trip, and
+    /// is refused. Both through E1's fixture.
+    #[test]
+    fn a_finished_answer_is_served_and_a_stopped_one_refused() {
+        let input = mb1c_input_of(e1::QUERIES[2].1);
+        let (want, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        assert!(tripped, "root rate: tripped");
+        assert_eq!(eval_verdict(&r, tripped), Verdict::Served, "root rate");
+        assert_eq!(
+            format!("{:?}", r.map(|(v, _)| v)),
+            format!("{:?}", want.map(|(v, _)| v)),
+            "root rate: the unbounded answer"
+        );
+
+        let input = mb1c_input();
+        let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        assert_eq!(
+            eval_verdict(&r, tripped),
+            Verdict::Refused,
+            "G3, a mid-run trip"
         );
     }
 }

@@ -304,7 +304,8 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         // (that is the LogQL parse/matcher arm) and NOT a 5xx.
         ReadError::QueryTooBroad(_)
         | ReadError::NamelessSelectorUnresolvable { .. }
-        | ReadError::HistogramResultUnsupported => {
+        | ReadError::HistogramResultUnsupported
+        | ReadError::RecentMemoryLimit { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, "execution", e.to_string())
         }
     }

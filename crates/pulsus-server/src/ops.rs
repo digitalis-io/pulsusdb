@@ -271,7 +271,8 @@ fn record_read_cache_metrics(cache: &pulsus_read::metrics::read_cache::ReadCache
 }
 
 /// Issue #917: the memory route's outcomes, instant and range, every one
-/// from the first scrape, and the recent store's size and evictions.
+/// from the first scrape, its requests past the warning threshold, and the
+/// recent store's size and evictions.
 fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
     for outcome in pulsus_read::Outcome::ALL {
         metrics::counter!("pulsus_recent_requests_total", "outcome" => outcome.label())
@@ -282,6 +283,7 @@ fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
     metrics::gauge!("pulsus_recent_bytes").set(route.store.bytes() as f64);
     metrics::gauge!("pulsus_recent_series").set(route.store.series() as f64);
     metrics::counter!("pulsus_recent_evictions_total").absolute(route.store.evictions_total());
+    metrics::counter!("pulsus_recent_request_warnings_total").absolute(route.warnings_total());
     if let Some(peers) = route.peers() {
         record_peer_metrics(peers);
     }

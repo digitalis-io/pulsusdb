@@ -24,6 +24,11 @@ pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
 /// The read cache call (issue #917 stage 3).
 pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
+
+/// Issue #917: on a samples answer refused for its size (`413`), the bytes
+/// the asking server would have held with it, when the answering server
+/// counted them.
+pub const WOULD_HOLD_HEADER: &str = "x-pulsus-peer-would-hold";
 /// How often each other peer's status is read.
 pub const PULL_EVERY: Duration = Duration::from_secs(2);
 /// How long one status call may take.
@@ -93,7 +98,12 @@ pub struct PeerConfig {
 pub enum PeerFailure {
     Unauthorized,
     Busy,
-    OverLimit,
+    /// The answer was refused for its size, or was past the limit:
+    /// `would_hold` is what the asking server would have held with it, when
+    /// the answering server counted it.
+    OverLimit {
+        would_hold: Option<u64>,
+    },
     Status(u16),
     Transport,
     Decode,
@@ -163,7 +173,7 @@ impl CallResult {
         match f {
             PeerFailure::Unauthorized => CallResult::Unauthorized,
             PeerFailure::Busy => CallResult::Busy,
-            PeerFailure::OverLimit => CallResult::OverLimit,
+            PeerFailure::OverLimit { .. } => CallResult::OverLimit,
             PeerFailure::Status(_) | PeerFailure::Transport | PeerFailure::Decode => {
                 CallResult::Error
             }
@@ -467,19 +477,41 @@ impl Peers {
                                 200 => {}
                                 401 => return Err(PeerFailure::Unauthorized),
                                 503 => return Err(PeerFailure::Busy),
-                                413 => return Err(PeerFailure::OverLimit),
+                                413 => {
+                                    let would_hold = resp
+                                        .headers()
+                                        .get(WOULD_HOLD_HEADER)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|v| v.parse().ok());
+                                    return Err(PeerFailure::OverLimit { would_hold });
+                                }
                                 s => return Err(PeerFailure::Status(s)),
                             }
+                            // An answer past the limit is over it, zipped or
+                            // not; only a failed read is a transport failure.
                             let zipped = Limited::new(resp.into_body(), limit as usize)
                                 .collect()
                                 .await
-                                .map_err(|_| PeerFailure::Transport)?
+                                .map_err(|e| {
+                                    if e.downcast_ref::<http_body_util::LengthLimitError>()
+                                        .is_some()
+                                    {
+                                        PeerFailure::OverLimit { would_hold: None }
+                                    } else {
+                                        PeerFailure::Transport
+                                    }
+                                })?
                                 .to_bytes();
                             counters
                                 .bytes_received
                                 .fetch_add(zipped.len() as u64, Ordering::Relaxed);
-                            let raw = crate::wire::gunzip(&zipped, limit)
-                                .map_err(|_| PeerFailure::Decode)?;
+                            let raw = crate::wire::gunzip(&zipped, limit).map_err(|e| {
+                                if e == crate::wire::PAST_LIMIT {
+                                    PeerFailure::OverLimit { would_hold: None }
+                                } else {
+                                    PeerFailure::Decode
+                                }
+                            })?;
                             counters.call_seconds.observe(
                                 u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
@@ -553,23 +585,26 @@ impl Peers {
                             }
                             401 => return Err(PeerFailure::Unauthorized),
                             503 => return Err(PeerFailure::Busy),
-                            413 => return Err(PeerFailure::OverLimit),
+                            413 => return Err(PeerFailure::OverLimit { would_hold: None }),
                             s => return Err(PeerFailure::Status(s)),
                         }
                         let len = resp
                             .headers()
                             .get(http::header::CONTENT_LENGTH)
                             .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                            .ok_or(PeerFailure::OverLimit)?;
-                        let held = reserve.take(len).ok_or(PeerFailure::OverLimit)?;
-                        let cap = usize::try_from(len).map_err(|_| PeerFailure::OverLimit)?;
+                            .ok_or(PeerFailure::OverLimit { would_hold: None })?;
+                        let held = reserve
+                            .take(len)
+                            .ok_or(PeerFailure::OverLimit { would_hold: None })?;
+                        let cap = usize::try_from(len)
+                            .map_err(|_| PeerFailure::OverLimit { would_hold: None })?;
                         let mut zipped = Vec::with_capacity(cap);
                         let mut stream = resp.into_body();
                         while let Some(frame) = stream.frame().await {
                             let frame = frame.map_err(|_| PeerFailure::Transport)?;
                             if let Ok(data) = frame.into_data() {
                                 if zipped.len() + data.len() > cap {
-                                    return Err(PeerFailure::OverLimit);
+                                    return Err(PeerFailure::OverLimit { would_hold: None });
                                 }
                                 zipped.extend_from_slice(&data);
                             }
@@ -580,7 +615,7 @@ impl Peers {
                         let unzipped =
                             crate::wire::gunzip_reserved(&zipped, &reserve).map_err(|e| {
                                 if e == crate::wire::PAST_LIMIT {
-                                    PeerFailure::OverLimit
+                                    PeerFailure::OverLimit { would_hold: None }
                                 } else {
                                     PeerFailure::Decode
                                 }
@@ -792,5 +827,130 @@ impl PeerClock for ManualClock {
         Box::pin(async move {
             let _ = rx.await;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server at a free port that answers every request with `status`,
+    /// `headers` and `body`, and the peers of a server `a` that lists it
+    /// as `b`.
+    async fn answering(status: &str, headers: &str, body: Vec<u8>) -> Arc<Peers> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
+            body.len()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let head = head.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    // Read the request: its head, then its body.
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got);
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if got.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        Peers::new(PeerConfig {
+            me: "a".to_string(),
+            peers: vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), addr.to_string()),
+            ],
+            secret: "peer-secret-01234567".to_string(),
+            tls: None,
+            build: "test".to_string(),
+        })
+    }
+
+    /// The one call's outcome, asking with `limit`.
+    async fn call(peers: &Peers, limit: u64) -> Result<Bytes, PeerFailure> {
+        use futures::StreamExt;
+        let mut calls = peers.samples(Bytes::from(crate::wire::gzip(b"ask")), limit);
+        calls.next().await.expect("one call").1
+    }
+
+    /// **Review round 2**: an answer past the asking server's limit, zipped
+    /// or once unzipped, is over the limit, never a transport or decoding
+    /// failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_past_the_limit_is_over_the_limit() {
+        // Zipped, 64 KiB of noise against a 4 KiB limit.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let noise: Vec<u8> = (0..65_536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        assert!(
+            crate::wire::gzip(&noise).len() > 4_096,
+            "the zipped answer is past it"
+        );
+        let peers = answering("200 OK", "", crate::wire::gzip(&noise)).await;
+        let r = call(&peers, 4_096).await;
+        assert_eq!(
+            r.err(),
+            Some(PeerFailure::OverLimit { would_hold: None }),
+            "zipped"
+        );
+        // Unzipped: 1 MiB of zeros zips small.
+        let zipped = crate::wire::gzip(&vec![0u8; 1 << 20]);
+        assert!(zipped.len() < 4_096, "the zipped answer fits");
+        let peers = answering("200 OK", "", zipped).await;
+        let r = call(&peers, 4_096).await;
+        assert_eq!(
+            r.err(),
+            Some(PeerFailure::OverLimit { would_hold: None }),
+            "unzipped"
+        );
+    }
+
+    /// **Review round 2**: a `413` carrying what the asking server would
+    /// have held passes it on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_carries_what_the_asker_would_hold() {
+        let header = format!("{WOULD_HOLD_HEADER}: 38400\r\n");
+        let peers = answering("413 Payload Too Large", &header, Vec::new()).await;
+        let r = call(&peers, 1 << 20).await;
+        assert_eq!(
+            r.err(),
+            Some(PeerFailure::OverLimit {
+                would_hold: Some(38_400)
+            })
+        );
     }
 }

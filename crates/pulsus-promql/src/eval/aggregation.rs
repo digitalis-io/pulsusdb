@@ -164,7 +164,13 @@ fn ignored_in_aggregation_name(op: AggOp) -> &'static str {
     }
 }
 
-struct Acc {
+/// Issue #917 (D3): the float half of an aggregation group's state, and the
+/// one fold and readout of `sum`, `avg`, `min`, `max`, `count`, `group`,
+/// `stddev` and `stdvar` over float members. [`aggregate_reduce`] and the
+/// series-first route (`eval::series_first`) both call it, so the two
+/// routes cannot fold differently.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatAcc {
     kahan: KahanSum,
     /// Running minimum. Seeded `NaN` — "no member yet" — and replaced by
     /// every later member while it is still `NaN`, which is the pin's own
@@ -175,9 +181,169 @@ struct Acc {
     /// former `+Inf`/`-Inf` seeds were returned verbatim as the answer
     /// for a group whose float members are all `NaN`.
     min: f64,
-    /// Running maximum; see [`Acc::min`] for the shared extremum rule.
+    /// Running maximum; see [`FloatAcc::min`] for the shared extremum rule.
     max: f64,
+    /// Members folded; the histogram `avg` arms read it too.
     count: f64,
+    /// Welford running mean/M2 for `stddev`/`stdvar` (issue #69, M6-06 —
+    /// upstream `aggregation()`'s own recurrence, run for EVERY sample
+    /// including the first; that exact form is load-bearing for the
+    /// vendored edge cases: single finite → `m2 = v·(v−v) = 0`, single
+    /// `±Inf` → `m2 = Inf·(Inf−Inf) = NaN`, all-equal → exactly `0.0`).
+    mean: f64,
+    m2: f64,
+    /// Issue #154: `avg`'s FLOAT channel — the pin's `floatValue`/
+    /// `floatMean`/`floatKahanC`/`floatIncrementalMean`
+    /// (engine.go:3783-3800 at 40af9c2, finalized :3893-3897): direct
+    /// mean (running Kahan sum seeded with the FIRST member's raw value,
+    /// group init :3604) as long as the running sum stays finite; on
+    /// overflow, switch to the incremental-mean recurrence for the rest
+    /// of the group (`aggregators.test:651-657`'s ±`big` cases — the old
+    /// shared `KahanSum` direct mean returned ±Inf there). `Sum` keeps
+    /// the pre-existing `kahan` field (a zero-seeded sum is the pin's
+    /// own SUM shape).
+    avg_sum: f64,
+    avg_mean: f64,
+    avg_kahan_c: f64,
+    avg_incremental_mean: bool,
+}
+
+impl FloatAcc {
+    pub(crate) fn fresh() -> Self {
+        FloatAcc {
+            kahan: KahanSum::new(),
+            min: f64::NAN,
+            max: f64::NAN,
+            count: 0.0,
+            mean: 0.0,
+            m2: 0.0,
+            avg_sum: 0.0,
+            avg_mean: 0.0,
+            avg_kahan_c: 0.0,
+            avg_incremental_mean: false,
+        }
+    }
+
+    /// Folds one float member `v` into the group under `op`; `first` is
+    /// whether it is the group's first member.
+    pub(crate) fn fold(&mut self, op: AggOp, v: f64, first: bool) {
+        match op {
+            AggOp::Sum => self.kahan.add(v),
+            // Issue #154: the pin's AVG float step (engine.go:3783-3800
+            // at 40af9c2). Group init seeds `floatValue` with the first
+            // member's RAW value (:3604, no compensation); later members
+            // fold via `kahansum.Inc` while the running sum stays finite;
+            // the first overflow switches this group to the
+            // incremental-mean recurrence (`q = (n-1)/n`), which then
+            // absorbs the current member too (upstream falls through
+            // after the switch — no skip).
+            AggOp::Avg => {
+                self.count += 1.0;
+                if first {
+                    self.avg_sum = v;
+                } else {
+                    if !self.avg_incremental_mean {
+                        let (new_sum, new_c) =
+                            crate::math::kahan_inc(v, self.avg_sum, self.avg_kahan_c);
+                        if !new_sum.is_infinite() {
+                            self.avg_sum = new_sum;
+                            self.avg_kahan_c = new_c;
+                        } else {
+                            self.avg_incremental_mean = true;
+                            self.avg_mean = self.avg_sum / (self.count - 1.0);
+                            self.avg_kahan_c /= self.count - 1.0;
+                        }
+                    }
+                    if self.avg_incremental_mean {
+                        let q = (self.count - 1.0) / self.count;
+                        let (mean, c) = crate::math::kahan_inc(
+                            v / self.count,
+                            q * self.avg_mean,
+                            q * self.avg_kahan_c,
+                        );
+                        self.avg_mean = mean;
+                        self.avg_kahan_c = c;
+                    }
+                }
+            }
+            // Issue #551: the pin's own replacement rule
+            // (engine.go:3812-3828 at 40af9c2). A `NaN` accumulator
+            // means "no member yet", so it is replaced by whatever
+            // arrives; a `NaN` member never displaces a number.
+            //
+            // The old wrong answer came from the SEED, not from this
+            // arm. With `+Inf`/`-Inf` seeded, an all-`NaN` group
+            // never replaced the seed and the seed was returned as
+            // the group's answer. Over a `NaN` seed, `f64::min`/
+            // `f64::max` answer every case these tests cover
+            // identically — measured: all four issue-#551 tests are
+            // green with the old helpers and the new seeds.
+            //
+            // The explicit comparisons are kept on those methods'
+            // documented contract, not on a measured difference:
+            // they return EITHER operand when the two compare equal,
+            // where strict `<`/`>` keeps the first member. No test in
+            // this tree tells the two forms apart. What IS pinned, by
+            // `min_and_max_of_a_signed_zero_tie_keep_the_first_members_bits`,
+            // is the tie behaviour itself — `-0.0` arriving before
+            // `+0.0` answers `-0.0` — which loosening these to
+            // `<=`/`>=` would break.
+            AggOp::Min | AggOp::Max => {
+                if self.min > v || self.min.is_nan() {
+                    self.min = v;
+                }
+                if self.max < v || self.max.is_nan() {
+                    self.max = v;
+                }
+                self.count += 1.0;
+            }
+            AggOp::Stddev | AggOp::Stdvar => {
+                self.count += 1.0;
+                // Welford: count is incremented BEFORE the mean update
+                // divides by it (the recurrence's own definition).
+                let d = v - self.mean;
+                self.mean += d / self.count;
+                self.m2 += d * (v - self.mean);
+            }
+            AggOp::Count => self.count += 1.0,
+            AggOp::Group => {}
+            AggOp::Topk | AggOp::Bottomk | AggOp::Quantile | AggOp::LimitK | AggOp::LimitRatio => {
+                unreachable!("handled by aggregate_topk/aggregate_limit/aggregate_quantile")
+            }
+        }
+    }
+
+    /// The group's float answer under `op`.
+    pub(crate) fn value(&self, op: AggOp) -> f64 {
+        match op {
+            AggOp::Sum => self.kahan.value(),
+            // Issue #154: the pin's AVG float readout (engine.go:
+            // 3893-3897): incremental → `floatMean + floatKahanC`;
+            // direct → sum and compensation divided SEPARATELY
+            // (`floatValue/groupCount + floatKahanC/groupCount`,
+            // never `(sum+c)/n` — the sum alone may sit at the edge
+            // of the float range).
+            AggOp::Avg if self.avg_incremental_mean => self.avg_mean + self.avg_kahan_c,
+            AggOp::Avg => self.avg_sum / self.count + self.avg_kahan_c / self.count,
+            AggOp::Min => self.min,
+            AggOp::Max => self.max,
+            AggOp::Count => self.count,
+            AggOp::Group => 1.0,
+            // Population variance (upstream divides by count, not
+            // count−1): a single sample yields exactly 0 (or NaN via
+            // the Inf/NaN m2 edge, see `FloatAcc::mean`'s doc).
+            AggOp::Stddev => (self.m2 / self.count).sqrt(),
+            AggOp::Stdvar => self.m2 / self.count,
+            AggOp::Topk | AggOp::Bottomk => unreachable!("handled by aggregate_topk"),
+            AggOp::LimitK | AggOp::LimitRatio => unreachable!("handled by aggregate_limit"),
+            AggOp::Quantile => unreachable!("handled by aggregate_quantile"),
+        }
+    }
+}
+
+struct Acc {
+    /// The float half of the group's state (issue #917, D3).
+    f: FloatAcc,
     /// Issue #86 (M6-08d): the group's delayed name-removal verdict — the
     /// OR of every member's `drop_name` (upstream `groupedAggregation.
     /// dropName`, "True if any sample in this group has DropName set",
@@ -187,13 +353,6 @@ struct Acc {
     /// retained name mid-tree but drops it terminally iff any member was
     /// drop-marked (`name_label_dropping.test`'s OR-propagation cases).
     drop_name: bool,
-    /// Welford running mean/M2 for `stddev`/`stdvar` (issue #69, M6-06 —
-    /// upstream `aggregation()`'s own recurrence, run for EVERY sample
-    /// including the first; that exact form is load-bearing for the
-    /// vendored edge cases: single finite → `m2 = v·(v−v) = 0`, single
-    /// `±Inf` → `m2 = Inf·(Inf−Inf) = NaN`, all-equal → exactly `0.0`).
-    mean: f64,
-    m2: f64,
     t_ms: i64,
 
     // --- M7-A5b-iii: native-histogram `sum`/`avg`/`min`/`max`/`stddev`/
@@ -220,20 +379,6 @@ struct Acc {
     /// `KahanAdd`, mirroring the pin's `nil`; every scalar AND bucket
     /// carries its own Neumaier remainder, `float_histogram_kahan.rs`).
     hist_kahan_c: Option<FloatHistogram>,
-    /// Issue #154: `avg`'s FLOAT channel — the pin's `floatValue`/
-    /// `floatMean`/`floatKahanC`/`floatIncrementalMean`
-    /// (engine.go:3783-3800 at 40af9c2, finalized :3893-3897): direct
-    /// mean (running Kahan sum seeded with the FIRST member's raw value,
-    /// group init :3604) as long as the running sum stays finite; on
-    /// overflow, switch to the incremental-mean recurrence for the rest
-    /// of the group (`aggregators.test:651-657`'s ±`big` cases — the old
-    /// shared `KahanSum` direct mean returned ±Inf there). `Sum` keeps
-    /// the pre-existing `kahan` field (a zero-seeded sum is the pin's
-    /// own SUM shape).
-    avg_sum: f64,
-    avg_mean: f64,
-    avg_kahan_c: f64,
-    avg_incremental_mean: bool,
     /// Issue #125: upstream's `counterResetSeen`/`notCounterResetSeen`
     /// (`groupedAggregation`, `engine.go:3577-3578`) — tracked over INPUT
     /// sample hints (group init `:3619-3621`, SUM fold `:3681-3683`, AVG
@@ -248,13 +393,8 @@ struct Acc {
 impl Acc {
     fn fresh(t_ms: i64) -> Self {
         Acc {
-            kahan: KahanSum::new(),
-            min: f64::NAN,
-            max: f64::NAN,
-            count: 0.0,
+            f: FloatAcc::fresh(),
             drop_name: false,
-            mean: 0.0,
-            m2: 0.0,
             t_ms,
             seen: true,
             has_float: false,
@@ -264,10 +404,6 @@ impl Acc {
             hist_mean: None,
             hist_incremental_mean: false,
             hist_kahan_c: None,
-            avg_sum: 0.0,
-            avg_mean: 0.0,
-            avg_kahan_c: 0.0,
-            avg_incremental_mean: false,
             counter_reset_seen: false,
             not_counter_reset_seen: false,
         }
@@ -352,7 +488,7 @@ fn fold_histogram_into_sum(
 /// `avg`'s histogram step (upstream's `AVG` case's histogram arm,
 /// `engine.go:3719-3762`): direct-mean Kahan accumulation with a switch to
 /// incremental-mean once the running sum overflows (`HasOverflow`), and
-/// the incremental-mean update every step thereafter. `acc.count` is the
+/// the incremental-mean update every step thereafter. `acc.f.count` is the
 /// group's `groupCount` — the caller increments it BEFORE calling this
 /// (upstream's `group.groupCount++` precedes the `h != nil` branch,
 /// unconditionally, for every avg sample regardless of type).
@@ -400,22 +536,22 @@ fn fold_histogram_into_avg(
         // `engine.go:3746-3748` — full `Div`, buckets included).
         acc.hist_incremental_mean = true;
         let mut mean = current;
-        mean.div(acc.count - 1.0);
+        mean.div(acc.f.count - 1.0);
         acc.hist_mean = Some(mean);
         if let Some(c) = acc.hist_kahan_c.as_mut() {
-            c.div(acc.count - 1.0);
+            c.div(acc.f.count - 1.0);
         }
     }
     // Incremental-mean update (both freshly-switched and already-
     // incremental paths share this tail — upstream has no `break` between
     // them, `engine.go:3743-3762`). `kahanC.Mul(q)` is a full-histogram
     // scale, guarded on presence like the pin's `!= nil`.
-    let q = (acc.count - 1.0) / acc.count;
+    let q = (acc.f.count - 1.0) / acc.f.count;
     if let Some(c) = acc.hist_kahan_c.as_mut() {
         c.mul(q);
     }
     let mut to_add = h.clone();
-    to_add.div(acc.count);
+    to_add.div(acc.f.count);
     let mut scaled_mean = acc
         .hist_mean
         .clone()
@@ -501,7 +637,7 @@ fn aggregate_reduce(
                 }
             }
             (AggOp::Avg, Some(h)) => {
-                acc.count += 1.0;
+                acc.f.count += 1.0;
                 acc.has_histogram = true;
                 if is_first {
                     acc.hist_value = Some((**h).clone());
@@ -519,47 +655,10 @@ fn aggregate_reduce(
                     );
                 }
             }
-            (AggOp::Sum, None) => {
+            // Issue #917 (D3): every float arm is `FloatAcc::fold`.
+            (AggOp::Sum | AggOp::Avg, None) => {
                 acc.has_float = true;
-                acc.kahan.add(s.v);
-            }
-            // Issue #154: the pin's AVG float step (engine.go:3783-3800
-            // at 40af9c2). Group init seeds `floatValue` with the first
-            // member's RAW value (:3604, no compensation); later members
-            // fold via `kahansum.Inc` while the running sum stays finite;
-            // the first overflow switches this group to the
-            // incremental-mean recurrence (`q = (n-1)/n`), which then
-            // absorbs the current member too (upstream falls through
-            // after the switch — no skip).
-            (AggOp::Avg, None) => {
-                acc.has_float = true;
-                acc.count += 1.0;
-                if is_first {
-                    acc.avg_sum = s.v;
-                } else {
-                    if !acc.avg_incremental_mean {
-                        let (new_sum, new_c) =
-                            crate::math::kahan_inc(s.v, acc.avg_sum, acc.avg_kahan_c);
-                        if !new_sum.is_infinite() {
-                            acc.avg_sum = new_sum;
-                            acc.avg_kahan_c = new_c;
-                        } else {
-                            acc.avg_incremental_mean = true;
-                            acc.avg_mean = acc.avg_sum / (acc.count - 1.0);
-                            acc.avg_kahan_c /= acc.count - 1.0;
-                        }
-                    }
-                    if acc.avg_incremental_mean {
-                        let q = (acc.count - 1.0) / acc.count;
-                        let (mean, c) = crate::math::kahan_inc(
-                            s.v / acc.count,
-                            q * acc.avg_mean,
-                            q * acc.avg_kahan_c,
-                        );
-                        acc.avg_mean = mean;
-                        acc.avg_kahan_c = c;
-                    }
-                }
+                acc.f.fold(op, s.v, is_first);
             }
             (AggOp::Min | AggOp::Max, Some(_)) => {
                 annos.info_at(
@@ -574,37 +673,7 @@ fn aggregate_reduce(
                 // Else: the group already stabilized on an earlier float
                 // member — this histogram is simply skipped.
             }
-            (AggOp::Min | AggOp::Max, None) => {
-                // Issue #551: the pin's own replacement rule
-                // (engine.go:3812-3828 at 40af9c2). A `NaN` accumulator
-                // means "no member yet", so it is replaced by whatever
-                // arrives; a `NaN` member never displaces a number.
-                //
-                // The old wrong answer came from the SEED, not from this
-                // arm. With `+Inf`/`-Inf` seeded, an all-`NaN` group
-                // never replaced the seed and the seed was returned as
-                // the group's answer. Over a `NaN` seed, `f64::min`/
-                // `f64::max` answer every case these tests cover
-                // identically — measured: all four issue-#551 tests are
-                // green with the old helpers and the new seeds.
-                //
-                // The explicit comparisons are kept on those methods'
-                // documented contract, not on a measured difference:
-                // they return EITHER operand when the two compare equal,
-                // where strict `<`/`>` keeps the first member. No test in
-                // this tree tells the two forms apart. What IS pinned, by
-                // `min_and_max_of_a_signed_zero_tie_keep_the_first_members_bits`,
-                // is the tie behaviour itself — `-0.0` arriving before
-                // `+0.0` answers `-0.0` — which loosening these to
-                // `<=`/`>=` would break.
-                if acc.min > s.v || acc.min.is_nan() {
-                    acc.min = s.v;
-                }
-                if acc.max < s.v || acc.max.is_nan() {
-                    acc.max = s.v;
-                }
-                acc.count += 1.0;
-            }
+            (AggOp::Min | AggOp::Max, None) => acc.f.fold(op, s.v, is_first),
             (AggOp::Stddev | AggOp::Stdvar, Some(_)) => {
                 annos.info_at(
                     pos,
@@ -616,18 +685,9 @@ fn aggregate_reduce(
                     acc.seen = false;
                 }
             }
-            (AggOp::Stddev | AggOp::Stdvar, None) => {
-                acc.count += 1.0;
-                // Welford: count is incremented BEFORE the mean update
-                // divides by it (the recurrence's own definition).
-                let d = s.v - acc.mean;
-                acc.mean += d / acc.count;
-                acc.m2 += d * (s.v - acc.mean);
+            (AggOp::Stddev | AggOp::Stdvar, None) | (AggOp::Count | AggOp::Group, _) => {
+                acc.f.fold(op, s.v, is_first);
             }
-            (AggOp::Count, _) => {
-                acc.count += 1.0;
-            }
-            (AggOp::Group, _) => {}
             _ => unreachable!("handled by aggregate_topk/aggregate_limit/aggregate_quantile"),
         }
     }
@@ -673,7 +733,6 @@ fn aggregate_reduce(
                     result.compact();
                     (0.0, Some(Box::new(result)))
                 }
-                AggOp::Sum => (acc.kahan.value(), None),
                 // The pin's AVG output arm (`engine.go:3869-3891`):
                 // incremental → `histogramMean.Add(kahanC)`; direct →
                 // `histogramValue.Div(groupCount)` then
@@ -692,10 +751,10 @@ fn aggregate_reduce(
                         let mut result = acc.hist_value.expect(
                             "has_histogram implies hist_value is Some for a stabilized group",
                         );
-                        result.div(acc.count);
+                        result.div(acc.f.count);
                         match acc.hist_kahan_c {
                             Some(mut c) => {
-                                c.div(acc.count);
+                                c.div(acc.f.count);
                                 flush_compensation(result, &c)
                             }
                             None => result,
@@ -704,26 +763,8 @@ fn aggregate_reduce(
                     result.compact();
                     (0.0, Some(Box::new(result)))
                 }
-                // Issue #154: the pin's AVG float readout (engine.go:
-                // 3893-3897): incremental → `floatMean + floatKahanC`;
-                // direct → sum and compensation divided SEPARATELY
-                // (`floatValue/groupCount + floatKahanC/groupCount`,
-                // never `(sum+c)/n` — the sum alone may sit at the edge
-                // of the float range).
-                AggOp::Avg if acc.avg_incremental_mean => (acc.avg_mean + acc.avg_kahan_c, None),
-                AggOp::Avg => (acc.avg_sum / acc.count + acc.avg_kahan_c / acc.count, None),
-                AggOp::Min => (acc.min, None),
-                AggOp::Max => (acc.max, None),
-                AggOp::Count => (acc.count, None),
-                AggOp::Group => (1.0, None),
-                // Population variance (upstream divides by count, not
-                // count−1): a single sample yields exactly 0 (or NaN via
-                // the Inf/NaN m2 edge, see `Acc::mean`'s doc).
-                AggOp::Stddev => ((acc.m2 / acc.count).sqrt(), None),
-                AggOp::Stdvar => (acc.m2 / acc.count, None),
-                AggOp::Topk | AggOp::Bottomk => unreachable!("handled by aggregate_topk"),
-                AggOp::LimitK | AggOp::LimitRatio => unreachable!("handled by aggregate_limit"),
-                AggOp::Quantile => unreachable!("handled by aggregate_quantile"),
+                // Issue #917 (D3): every float readout is `FloatAcc::value`.
+                _ => (acc.f.value(op), None),
             };
             // Issue #37: every `aggregate_reduce` op **computes** a new
             // value (a sum/avg/min/max/count/group/stddev/stdvar over a

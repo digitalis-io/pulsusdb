@@ -1061,7 +1061,7 @@ rather than suspected.
 
 Our other two languages rewrite a user pattern into the Rust `regex` crate's dialect before
 compiling it, so that the crate reads it the way RE2 does — `pulsus_re2::re2_pattern_to_rust`,
-applied at `crates/pulsus-read/src/metrics/labels.rs:242` and `:590`,
+applied at `crates/pulsus-read/src/metrics/labels.rs:285` and `:635`,
 `crates/pulsus-read/src/metrics/re2_authority.rs:89` and `crates/pulsus-read/src/logql/plan.rs:174`.
 **The TraceQL path applies it nowhere.** `git grep -n re2_pattern_to_rust -- crates/pulsus-read/src/traces/ crates/pulsus-traceql/src/`
 returns no line; `search_plan.rs:958` compiles the **raw** pattern with
@@ -1664,7 +1664,7 @@ The rule §3.1 states for TraceQL is not a TraceQL rule: **for every payload the
 rejects, the rejection governs and the disposition below is unreachable.** `ReadError::PipelineInvalid`
 maps to **`400`** with `Content-Type: text/plain; charset=utf-8` and `X-Content-Type-Options: nosniff`
 (`crates/pulsus-server/src/logs_api/error.rs:212`, `:147-157`); the body is the bare reason
-(`crates/pulsus-read/src/logql/error.rs:758-759`).
+(`crates/pulsus-read/src/logql/error.rs:763-764`).
 
 **How this table is derived, because the previous one was transcribed and missed two rejections a
 user can reach today.** The enumeration is over a literal scope: **every `ReadError::` construction

@@ -1267,11 +1267,18 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
     }
     // Issue #917: the peer list and the recent store.
     validate_peers(cfg)?;
-    if cfg.reader.recent_max_request_bytes.0 == 0 {
+    if cfg.reader.recent_request_warn_bytes.0 == 0 {
         return Err(value_err(
-            "reader.recent_max_request_bytes",
+            "reader.recent_request_warn_bytes",
             "must be at least 1",
             ">= 1",
+        ));
+    }
+    if cfg.reader.recent_request_limit_bytes.0 < cfg.reader.recent_request_warn_bytes.0 {
+        return Err(value_err(
+            "reader.recent_request_limit_bytes",
+            "must be at least reader.recent_request_warn_bytes",
+            ">= reader.recent_request_warn_bytes",
         ));
     }
     if cfg.reader.peer_max_concurrent == 0 {

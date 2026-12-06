@@ -133,7 +133,8 @@ clickhouse:
   #read_cache_bytes: 256MiB
   #read_cache_tenant_share: 50
   #recent_metrics_bytes: 256MiB
-  #recent_max_request_bytes: 32MiB
+  #recent_request_warn_bytes: 128MiB
+  #recent_request_limit_bytes: 1GiB
   #recent_max_concurrent: 4
   #peer_max_concurrent: 16
   #profiles_max_query_length: 24h

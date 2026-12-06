@@ -694,6 +694,11 @@ pub enum ReadError {
     #[error("promql: {0}")]
     Promql(#[from] pulsus_promql::PromqlError),
 
+    /// Issue #917: a request answered from memory needed more than
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    #[error("query needs more than {limit} bytes of memory (PULSUS_RECENT_REQUEST_LIMIT_BYTES)")]
+    RecentMemoryLimit { limit: u64 },
+
     /// The selector has no matcher that fails to match the empty string
     /// (issue #793).
     #[error(

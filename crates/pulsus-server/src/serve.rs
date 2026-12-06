@@ -168,7 +168,8 @@ pub async fn run(config: Config) -> ExitCode {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
             config.reader.recent_max_concurrent,
-            config.reader.recent_max_request_bytes.0,
+            config.reader.recent_request_warn_bytes.0,
+            config.reader.recent_request_limit_bytes.0,
             peers.clone(),
         ))
     });
@@ -288,7 +289,7 @@ pub async fn run(config: Config) -> ExitCode {
             slots: Arc::new(tokio::sync::Semaphore::new(
                 config.reader.peer_max_concurrent,
             )),
-            limit: config.reader.recent_max_request_bytes.0,
+            limit: config.reader.recent_request_limit_bytes.0,
             hold: None,
             read_cache: Arc::clone(&read_cache_slot),
         };
@@ -827,7 +828,7 @@ fn spawn_reconnect_loop(
                                         cache = cache.with_peers(Arc::new(
                                             pulsus_read::metrics::promql_cache_peer::PeerEntries::new(
                                                 Arc::clone(peers),
-                                                config.reader.recent_max_request_bytes.0,
+                                                config.reader.recent_request_limit_bytes.0,
                                             ),
                                         ));
                                     }

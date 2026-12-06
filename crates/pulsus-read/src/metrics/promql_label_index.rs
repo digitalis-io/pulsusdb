@@ -19,7 +19,7 @@ use std::sync::Arc;
 use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, LabelSet};
 use regex::Regex;
 
-use super::labels::{FallbackReason, RegexCache};
+use super::labels::{FallbackReason, RegexSource};
 use super::matcher::{LabelMatcher, MatchOp};
 
 /// TEST SEAM (issue #917): every call of [`LabelIndex::matches_one`], the
@@ -465,37 +465,37 @@ impl LabelIndex {
 
     /// Whether `matchers` select series `id`, as [`Self::select_from`]
     /// decides it over a list holding only `id`, with no list built.
-    /// `Err` names a regex that cannot be evaluated in process.
+    /// `regexes[i]` is matcher `i`'s pattern, compiled once by the caller
+    /// for every id it checks; `None` for an equality matcher.
     pub(crate) fn matches_one(
         &self,
         id: SeriesId,
         matchers: &[LabelMatcher],
-        regex_cache: &RegexCache,
-    ) -> Result<bool, FallbackReason> {
+        regexes: &[Option<std::sync::Arc<Regex>>],
+    ) -> bool {
         MATCHER_EVALUATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        for m in matchers {
+        for (m, re) in matchers.iter().zip(regexes) {
             let stored = self.value_of(id, self.symbols.lookup(&m.key));
-            let ok = match m.op {
-                MatchOp::Eq | MatchOp::Neq => {
+            let ok = match (m.op, re) {
+                (MatchOp::Eq | MatchOp::Neq, _) => {
                     let equal = match stored {
                         Some(s) => Some(s) == self.symbols.lookup(&m.value),
                         None => m.value.is_empty(),
                     };
                     equal == (m.op == MatchOp::Eq)
                 }
-                MatchOp::Re | MatchOp::Nre => {
-                    let Some(re) = regex_cache.compiled(&m.value) else {
-                        return Err(FallbackReason::RegexUnsupported { key: m.key.clone() });
-                    };
+                (MatchOp::Re | MatchOp::Nre, Some(re)) => {
                     let text = stored.map_or("", |s| self.symbols.get(s));
                     re.is_match(text) == (m.op == MatchOp::Re)
                 }
+                // The caller compiled every regex matcher.
+                (MatchOp::Re | MatchOp::Nre, None) => return false,
             };
             if !ok {
-                return Ok(false);
+                return false;
             }
         }
-        Ok(true)
+        true
     }
 
     /// Calls `f` with every series of `metric_name` whose id is below
@@ -534,7 +534,7 @@ impl LabelIndex {
         &self,
         metric_name: &str,
         matchers: &[LabelMatcher],
-        regex_cache: &RegexCache,
+        regex_cache: &dyn RegexSource,
     ) -> Result<Vec<SeriesId>, FallbackReason> {
         let Some(metric) = self.symbols.lookup(metric_name) else {
             return Ok(Vec::new());
@@ -550,7 +550,7 @@ impl LabelIndex {
         &self,
         base: &[SeriesId],
         matchers: &[LabelMatcher],
-        regex_cache: &RegexCache,
+        regex_cache: &dyn RegexSource,
     ) -> Result<Vec<SeriesId>, FallbackReason> {
         let mut lists: Vec<&[SeriesId]> = vec![base];
         let mut residual: Vec<Residual<'_>> = Vec::new();
@@ -607,11 +607,9 @@ impl LabelIndex {
                             None => {
                                 if r.compiled.is_none() {
                                     match regex_cache.compiled(&r.matcher.value) {
-                                        Some(re) => r.compiled = Some(re),
-                                        None => {
-                                            failed = Some(FallbackReason::RegexUnsupported {
-                                                key: r.matcher.key.clone(),
-                                            });
+                                        Ok(re) => r.compiled = Some(re),
+                                        Err(u) => {
+                                            failed = Some(u.reason(&r.matcher.key));
                                             return false;
                                         }
                                     }
@@ -756,6 +754,7 @@ impl LabelIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::labels::RegexCache;
 
     const H: i64 = ACTIVITY_BUCKET_MS;
 
