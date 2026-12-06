@@ -291,8 +291,9 @@ struct Selected<'p> {
 struct Rows {
     /// Per selector, its float and histogram rows.
     rows: Vec<(Vec<SampleRow>, Vec<HistSampleRow>)>,
-    /// Per selector, the sources that added a row.
-    sources: Vec<u32>,
+    /// Per selector, per source that added a row, where its float and
+    /// histogram rows start: each source's rows are one run in order.
+    sources: Vec<Vec<(usize, usize)>>,
     /// Per source, per read, the ids it holds under the read's name prefix
     /// that were not asked for.
     unrequested: Vec<Vec<Vec<Fingerprint>>>,
@@ -381,7 +382,7 @@ impl AnswerSink for PeerSink<'_> {
             floats.reserve_exact(c.floats);
             hists.reserve_exact(c.hists);
             if c.floats + c.hists > 0 {
-                self.rows.sources[sel] += 1;
+                self.rows.sources[sel].push((floats.len(), hists.len()));
             }
             self.rows.floats_total += c.floats;
             self.rows.hists_total += c.hists;
@@ -425,14 +426,139 @@ impl AnswerSink for PeerSink<'_> {
 }
 
 /// Issue #917 (D6): one selector's rows from several sources, each source's
-/// run starting at its `(float, histogram)` offset in `starts`, in the
-/// order of today's sort. Not yet built.
+/// rows one run in order starting at its `(float, histogram)` offset in
+/// `starts`, merged into the order of the sort they replace: floats by
+/// `(fingerprint, unix_milli, value bits)`, histograms by `(fingerprint,
+/// unix_milli)` with equal keys in source order, as a stable sort leaves
+/// them.
 fn merge_sources(
     floats: Vec<SampleRow>,
     hists: Vec<HistSampleRow>,
-    _starts: &[(usize, usize)],
+    starts: &[(usize, usize)],
 ) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
-    (floats, hists)
+    let float_starts: Vec<usize> = starts.iter().map(|s| s.0).collect();
+    let hist_starts: Vec<usize> = starts.iter().map(|s| s.1).collect();
+    let merged_floats = merge_runs(
+        floats.len(),
+        &float_starts,
+        |i| {
+            let r = &floats[i];
+            (r.fingerprint, r.unix_milli, r.value.to_bits())
+        },
+        |i| floats[i],
+    );
+    drop(floats);
+    let mut slots: Vec<Option<HistSampleRow>> = hists.into_iter().map(Some).collect();
+    let keys: Vec<(Fingerprint, i64)> = slots
+        .iter()
+        .map(|r| {
+            let r = r.as_ref().expect("every row is present");
+            (r.fingerprint, r.unix_milli)
+        })
+        .collect();
+    let merged_hists = merge_runs(
+        slots.len(),
+        &hist_starts,
+        |i| keys[i],
+        |i| slots[i].take().expect("each row is taken once"),
+    );
+    (merged_floats, merged_hists)
+}
+
+/// The k-way merge of the ordered runs of `n` rows starting at `starts`
+/// (ascending): the row with the least `key` next, the earliest run's on a
+/// tie, each row moved out by `take`.
+fn merge_runs<T, K: Ord>(
+    n: usize,
+    starts: &[usize],
+    key: impl Fn(usize) -> K,
+    mut take: impl FnMut(usize) -> T,
+) -> Vec<T> {
+    // Per run, its next row and its end.
+    let mut runs: Vec<(usize, usize)> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(n)))
+        .filter(|(a, b)| a < b)
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    while !runs.is_empty() {
+        let mut best = 0;
+        for j in 1..runs.len() {
+            if key(runs[j].0) < key(runs[best].0) {
+                best = j;
+            }
+        }
+        out.push(take(runs[best].0));
+        runs[best].0 += 1;
+        if runs[best].0 == runs[best].1 {
+            runs.remove(best);
+        }
+    }
+    out
+}
+
+/// Issue #917 (gate E3): the environment variable naming a file to which
+/// this process appends, for each evaluation from memory that reaches step
+/// 12, one line of its phases' milliseconds, tab separated: resolution and
+/// this server's read, the other servers' answers and their check, the
+/// merge, and the evaluation. A seam for the tail gate; unset, nothing is
+/// written.
+#[doc(hidden)]
+pub const PHASES_ENV: &str = "PULSUS_TEST_RECENT_PHASES";
+
+/// The open [`PHASES_ENV`] file, when set.
+fn phases_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os(PHASES_ENV)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// The ends of an evaluation's phases, from its start.
+struct PhaseClock {
+    start: std::time::Instant,
+    ends: [f64; 4],
+}
+
+impl PhaseClock {
+    fn new() -> Self {
+        PhaseClock {
+            start: std::time::Instant::now(),
+            ends: [0.0; 4],
+        }
+    }
+
+    /// Phase `i` ends now.
+    fn end(&mut self, i: usize) {
+        self.ends[i] = self.start.elapsed().as_secs_f64() * 1000.0;
+    }
+
+    /// Appends the phases' lengths to the [`PHASES_ENV`] file, when set.
+    fn write(&self) {
+        use std::io::Write as _;
+        if let Some(file) = phases_file() {
+            let e = self.ends;
+            let line = format!(
+                "{:.3}\t{:.3}\t{:.3}\t{:.3}\n",
+                e[0],
+                e[1] - e[0],
+                e[2] - e[1],
+                e[3] - e[2]
+            );
+            if let Ok(mut f) = file.lock() {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
 }
 
 /// A peer's failed call, as the request's outcome.
@@ -621,6 +747,7 @@ impl MetricsEngine {
         expr: &Expr,
         p: &MetricQueryParams,
     ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
+        let mut phases = PhaseClock::new();
         let kind = if p.step_ms == 0 {
             Kind::Instant
         } else {
@@ -804,7 +931,7 @@ impl MetricsEngine {
             .sum();
         let mut rows = Rows {
             rows: selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
-            sources: vec![0; selected.len()],
+            sources: vec![Vec::new(); selected.len()],
             unrequested: Vec::new(),
             hist_heap: 0,
             floats_total: 0,
@@ -898,7 +1025,7 @@ impl MetricsEngine {
                             floats.reserve_exact(c.floats[i]);
                             hists.reserve_exact(c.hists[i]);
                             if c.floats[i] + c.hists[i] > 0 {
-                                rows.sources[sel] += 1;
+                                rows.sources[sel].push((floats.len(), hists.len()));
                             }
                         }
                         true
@@ -952,6 +1079,7 @@ impl MetricsEngine {
                 return decline(outcome);
             }
         }
+        phases.end(0);
         // 8: every other listed server's samples, under one deadline from
         // the send; the first failure declines, and the rest are dropped.
         if let Some(peers) = route.peers()
@@ -1080,8 +1208,10 @@ impl MetricsEngine {
             }
         }
         drop(reads);
+        phases.end(1);
         // 11: merged per selector by the read path's own rule; rows from
-        // more than one source are put in order first.
+        // more than one source are put in order first, by merging each
+        // source's ordered run (issue #917, D6).
         let mut data = SeriesData::new();
         let mut merged: u64 = 0;
         route.note_held(rows.counted());
@@ -1091,9 +1221,8 @@ impl MetricsEngine {
         for ((sel, (mut floats, mut hists)), sources) in
             selected.iter().zip(per_selector).zip(sources)
         {
-            if sources > 1 {
-                floats.sort_unstable_by_key(|r| (r.fingerprint, r.unix_milli, r.value.to_bits()));
-                hists.sort_by_key(|r| (r.fingerprint, r.unix_milli));
+            if sources.len() > 1 {
+                (floats, hists) = merge_sources(floats, hists, &sources);
             }
             let series = match super::exec::group_merged_rows(floats, hists, &sel.labels, &sel.name)
             {
@@ -1108,6 +1237,7 @@ impl MetricsEngine {
         if merged > limit {
             return decline(Outcome::OverLimitMerge);
         }
+        phases.end(2);
         // 12: evaluated as today's path evaluates, the slot held until the
         // evaluation returns. Each range step adds what it allocated to the
         // merged series' bytes, and the evaluation stops at the next step
@@ -1138,6 +1268,8 @@ impl MetricsEngine {
             )
             .await
         };
+        phases.end(3);
+        phases.write();
         observed.saw(bound.held());
         route.note_bound(&bound);
         // The merged series and the result.
