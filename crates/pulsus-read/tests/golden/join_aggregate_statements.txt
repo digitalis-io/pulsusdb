@@ -78,32 +78,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -156,7 +151,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -261,32 +255,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -339,7 +328,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -419,32 +407,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -497,7 +480,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -576,32 +558,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -654,7 +631,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -724,32 +700,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0., toInt64(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0., toInt64(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0., toInt64(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0., toInt64(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0., toInt64(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0., toInt64(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y, tp, yp) -> (t, toUInt32(j), y, tp, yp), ts, arrayEnumerate(ts), ys, arrayPushFront(arrayPopBack(ts), toInt64(0)), arrayPushFront(arrayPopBack(ys), 0.)) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y, tp, yp) -> (t, toUInt32(j), y, tp, yp), ts, arrayEnumerate(ts), ys, arrayPushFront(arrayPopBack(ts), toInt64(0)), arrayPushFront(arrayPopBack(ys), 0.)) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
                       SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
                       FROM metric_samples
                       WHERE org_id = '' AND unix_milli > 1793300100000 AND unix_milli <= 1793386800000 AND fingerprint IN (
@@ -765,7 +736,6 @@ WHERE day BETWEEN '2026-10-29' AND '2026-10-30'
 )
                         AND reinterpretAsUInt64(value) != 9218868437227405314
                       GROUP BY fingerprint
-                    )
                   )
                 )
               )
@@ -837,32 +807,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -905,7 +870,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -953,32 +917,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 SELECT fingerprint, arm, raw FROM (
 SELECT fingerprint, toUInt8(0) AS arm,
   arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != 9218868437227405314, arrayFlatten(arrayMap((x, i, c) ->
@@ -1031,7 +990,6 @@ GROUP BY fingerprint
 )
 )
 WHERE notEmpty(raw)
-                    )
                   )
                 )
               )
@@ -1101,32 +1059,27 @@ FROM (
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint, arm, rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0., toInt64(0), 0.), range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0., toInt64(0), 0.), range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint, arm, rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e, toUInt32(0), 0., toInt64(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - 300000, toUInt32(0), 0., toInt64(0), 0.), ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - 300000) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint, arm, pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint, arm, pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), (toInt64(-9223372036854775808), toUInt32(0), 0., toInt64(0), 0.)))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), (toInt64(-9223372036854775808), toUInt32(0), 0., toInt64(0), 0.)))) AS pts_f
+              SELECT fingerprint, arm,
+                arrayMap((t, j, y, tp, yp) -> (t, toUInt32(j), y, tp, yp), ts, arrayEnumerate(ts), ys, arrayPushFront(arrayPopBack(ts), toInt64(0)), arrayPushFront(arrayPopBack(ys), 0.)) AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint, arm,
-                  arrayMap((t, j, y, tp, yp) -> (t, toUInt32(j), y, tp, yp), ts, arrayEnumerate(ts), ys, arrayPushFront(arrayPopBack(ts), toInt64(0)), arrayPushFront(arrayPopBack(ys), 0.)) AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint, arm,
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint, arm, raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint, arm, raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
                       SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
                       FROM metric_samples
                       WHERE org_id = '' AND unix_milli > 1793300100000 AND unix_milli <= 1793386800000 AND fingerprint IN (
@@ -1142,7 +1095,6 @@ WHERE day BETWEEN '2026-10-29' AND '2026-10-30'
 )
                         AND reinterpretAsUInt64(value) != 9218868437227405314
                       GROUP BY fingerprint
-                    )
                   )
                 )
               )
