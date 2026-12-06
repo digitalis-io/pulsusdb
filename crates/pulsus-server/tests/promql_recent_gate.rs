@@ -104,7 +104,6 @@ fn try_http_within(
     let mut stream =
         TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), within)
             .ok()?;
-    stream.set_write_timeout(Some(within)).ok();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -112,7 +111,21 @@ fn try_http_within(
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     let mut bytes = req.into_bytes();
     bytes.extend_from_slice(body);
-    stream.write_all(&bytes).ok()?;
+    // Each write gets what is left of the budget, so a reader that drains
+    // slowly cannot stretch the call past it.
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_write_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok();
+        match stream.write(&bytes[sent..]) {
+            Ok(0) => return None,
+            Ok(n) => sent += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
     let mut buf = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -2405,6 +2418,9 @@ async fn the_shared_cache_gate() {
     let mut copy_lookup: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
     // Per copy on B: (run, g, wall ms, lookup ms, lookups observed).
     let mut split: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    // Per run: B's instrumented copy phase as (CPU before, after, s).
+    #[allow(clippy::type_complexity)]
+    let mut split_cpu: Vec<(Vec<f64>, Vec<f64>, f64)> = Vec::new();
     let peer_metrics = |s: &Server| {
         let m = s.metrics();
         [
@@ -2460,21 +2476,9 @@ async fn the_shared_cache_gate() {
                 (n, w, lookup_sum(body))
             };
             let cl0 = lk(&srv(1).metrics());
+            // The judged copy phase: queries only.
             let (b0, at) = (cpu_all(&abc, &z), Instant::now());
-            // B's copies one by one, its lookup histogram read around each:
-            // the lookup's share of the copy, and the rest (the tail).
-            for g in 0..G.len() {
-                let before = lk(&srv(1).metrics());
-                let ms = one("copy", 'B', api[1], g, &k, &mut recs, &mut bodies);
-                let after = lk(&srv(1).metrics());
-                split.push((
-                    run,
-                    g,
-                    ms,
-                    (after.2 - before.2) * 1000.0,
-                    after.0 - before.0,
-                ));
-            }
+            ask("copy", 'B', api[1], &k, &mut recs, &mut bodies);
             let b = (b0, cpu_all(&abc, &z), at.elapsed().as_secs_f64());
             copy_lookup.push((cl0, lk(&srv(1).metrics())));
             copies.push((c0, srv(1).metric("pulsus_read_cache_copies_total")));
@@ -2485,6 +2489,25 @@ async fn the_shared_cache_gate() {
             ask("miss", 'B', api[1], &m, &mut recs, &mut bodies);
             lookup.push((l0, lookups(&srv(1).metrics())));
             ask("miss", 'Z', z_port, &m, &mut recs, &mut bodies);
+            // The split, on keys of its own filled on A: B's copies one by
+            // one, its lookup histogram read around each (16 metrics
+            // requests), giving the lookup's share of each copy and the rest.
+            let sk = |g: usize| format!("{}{}", G[g], " ".repeat(run + 6));
+            ask("split-fill", 'A', api[0], &sk, &mut recs, &mut bodies);
+            let (s0, at) = (cpu_all(&abc, &z), Instant::now());
+            for g in 0..G.len() {
+                let before = lk(&srv(1).metrics());
+                let ms = one("split-copy", 'B', api[1], g, &sk, &mut recs, &mut bodies);
+                let after = lk(&srv(1).metrics());
+                split.push((
+                    run,
+                    g,
+                    ms,
+                    (after.2 - before.2) * 1000.0,
+                    after.0 - before.0,
+                ));
+            }
+            split_cpu.push((s0, cpu_all(&abc, &z), at.elapsed().as_secs_f64()));
         }
         peer_after = (0..3).map(|i| peer_metrics(srv(i))).collect();
         let q0 = cpu_all(&abc, &z);
@@ -2510,8 +2533,11 @@ async fn the_shared_cache_gate() {
                 / quiet.iter().map(|(_, _, s)| s).sum::<f64>()
         })
         .collect();
-    let mut cpu = String::from("run\tb_copy_s\tz_copy_s\tm_r_s\tz_r_s\tz_ch_cpu_s\td_r_s\n");
+    let mut cpu = String::from(
+        "run\tb_copy_s\tz_copy_s\tm_r_s\tz_r_s\tz_ch_cpu_s\td_r_s\tsplit_copy_s\tm_r_split_s\td_r_split_s\n",
+    );
     let mut ds = Vec::new();
+    let mut ds_split = Vec::new();
     for (i, ((bb, be, bs), (zb, ze, zs))) in copy_cpu.iter().enumerate() {
         let run = i + 1;
         let m_r: f64 = (0..3).map(|x| (be[x] - bb[x]) - q[x] * bs).sum();
@@ -2522,12 +2548,17 @@ async fn the_shared_cache_gate() {
             .sum();
         let z_r = (ze[3] - zb[3]) - q[3] * zs + z_ch;
         let d = m_r - z_r;
+        // The same, over the instrumented copies on their own keys.
+        let (sb, se, ss) = &split_cpu[i];
+        let m_s: f64 = (0..3).map(|x| (se[x] - sb[x]) - q[x] * ss).sum();
+        let d_s = m_s - z_r;
         writeln!(
             cpu,
-            "{run}\t{bs:.3}\t{zs:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.6}\t{d:.6}"
+            "{run}\t{bs:.3}\t{zs:.3}\t{m_r:.6}\t{z_r:.6}\t{z_ch:.6}\t{d:.6}\t{ss:.3}\t{m_s:.6}\t{d_s:.6}"
         )
         .expect("fmt");
         ds.push(d);
+        ds_split.push(d_s);
     }
     writeln!(
         cpu,
@@ -2689,7 +2720,7 @@ async fn the_shared_cache_gate() {
     );
     let md = median(ds.clone());
     judge(
-        "U3: median over runs of d_r = m_r - z_r < 0",
+        "U3: median over runs of d_r = m_r - z_r < 0 (B's copies, queries only)",
         format!("d {ds:.6?} (median {md:.6} s)"),
         md < 0.0,
     );
@@ -2703,6 +2734,18 @@ async fn the_shared_cache_gate() {
         format!("(added, within 0.01 s) per run: {added:?}"),
         added.iter().all(|(c, _)| *c == G.len() as f64) && fast >= 2,
     );
+    let split_copies: Vec<String> = recs
+        .iter()
+        .filter(|r| r.phase == "split-copy")
+        .filter(|r| !(r.status == 200 && r.read_cache == "hit" && stmt(&r.id)[0] == 0))
+        .map(label)
+        .collect();
+    writeln!(
+        verdict,
+        "REPORTED: d_r over the instrumented copies (16 metrics requests on B in each run)\td {ds_split:.6?} (median {:.6} s); split copies not hit with 0 statements: {split_copies:?}\t-",
+        median(ds_split.clone())
+    )
+    .expect("fmt");
     std::fs::write(out.join("share-verdict.tsv"), &verdict).expect("write");
     eprintln!("{verdict}");
     drop(abc);
@@ -3115,4 +3158,38 @@ async fn the_rolling_restart_gate() {
     drop(abc);
     drop(z);
     assert!(pass, "a gate condition failed:\n{verdict}");
+}
+
+/// The gates' HTTP helper keeps its whole budget while it uploads: a
+/// reader that drains slowly cannot hold a call past its time.
+#[test]
+fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+    let port = l.local_addr().expect("its address").port();
+    let reader = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().expect("a connection");
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let body = vec![1u8; 8 << 20];
+    let budget = Duration::from_millis(80);
+    let started = Instant::now();
+    let got = try_http_within(port, "POST", "/", &[], &body, budget);
+    let took = started.elapsed();
+    assert!(
+        got.is_none(),
+        "no response from a reader that never answers"
+    );
+    assert!(
+        took < budget + Duration::from_millis(40),
+        "the call took {} ms against its {} ms budget",
+        took.as_millis(),
+        budget.as_millis()
+    );
+    reader.join().expect("the reader");
 }
