@@ -285,11 +285,9 @@ pub fn grouped_fetch(
 /// dedup        the same without an exact repeat of the sample before
 /// samples      pts: (time, index, value[, previous time, previous value])
 ///              rs: (index, previous value) of every reset
-/// runs         pts_l / pts_f: each sample carries the last / first sample
-///              of its equal-time run
-/// merge        lasts / firsts: per step, the last sample at or before its
-///              end and the first after its start, by one sort of the
-///              samples with the step boundaries and a fill
+/// buckets      c / d: each sample's count of step ends and of window
+///              starts before it; lasts / firsts: each sample over the
+///              steps it is the last / first of
 /// windows      sts: (first, last, result, step) for each step with two
 ///              or more samples in its window
 /// series-step  part 1's arithmetic over first, last and result
@@ -405,23 +403,23 @@ ORDER BY gid, gi"
 /// steps, `sts`: one `(first, last, result, step)` per grid index with two
 /// or more points in its window. `gather` returns `fingerprint[, arm], raw`;
 /// `carry` is the columns carried beside `fingerprint` (part 4's ` arm,`);
-/// `range` is the window width as SQL. The text is part 3's, so the shape-A
-/// statement over raw renders byte for byte as it did.
+/// `range` is the window width as SQL.
+///
+/// Issue #913 part 5: each step's first and last sample by where the
+/// sample falls on the regular grid, with no sort.
 fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -> String {
     // `irate` reads the last sample and the one before it, so each sample
     // carries its predecessor's time and value (`0`, `0.` for the first);
     // `rate` and `increase` need neither.
-    let (pts, none, marker_tail) = if matches!(func, PushedRangeFn::Irate) {
+    let (pts, marker_tail) = if matches!(func, PushedRangeFn::Irate) {
         (
             "arrayMap((t, j, y, tp, yp) -> (t, toUInt32(j), y, tp, yp), ts, arrayEnumerate(ts), ys, \
              arrayPushFront(arrayPopBack(ts), toInt64(0)), arrayPushFront(arrayPopBack(ys), 0.))",
-            "(toInt64(-9223372036854775808), toUInt32(0), 0., toInt64(0), 0.)",
             ", toUInt32(0), 0., toInt64(0), 0.)",
         )
     } else {
         (
             "arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys)",
-            "(toInt64(-9223372036854775808), toUInt32(0), 0.)",
             ", toUInt32(0), 0.)",
         )
     };
@@ -435,34 +433,28 @@ fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -
             range(grid_n))) AS sts
         FROM (
           SELECT fingerprint,{carry} rs,
-            arrayFilter((x, b) -> b, arrayFill((x, b) -> NOT b, m_l, arrayMap(x -> x.2 = 0, m_l)), arrayMap(x -> x.2 = 0, m_l)) AS lasts,
-            arrayFilter((x, b) -> b, arrayReverseFill((x, b) -> NOT b, m_f, arrayMap(x -> x.2 = 0, m_f)), arrayMap(x -> x.2 = 0, m_f)) AS firsts
+            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step{marker_tail}, range(c[1])),
+                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,
+            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),
+                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - {range}{marker_tail}, range(d[-1], grid_n))) AS firsts
           FROM (
-            SELECT fingerprint,{carry} rs,
-              arraySort((x, k) -> k, arrayConcat(pts_l, arrayMap(e -> (e{marker_tail}, ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> e * 2 + 1, ends))) AS m_l,
-              arraySort((x, k) -> k, arrayConcat(pts_f, arrayMap(e -> (e - {range}{marker_tail}, ends)),
-                        arrayConcat(arrayMap(x -> x.1 * 2, pts), arrayMap(e -> (e - {range}) * 2 + 1, ends))) AS m_f
+            SELECT fingerprint,{carry} pts, rs,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,
+              arrayMap(x -> toUInt32(if(x.1 <= grid_start - {range}, 0, least(intDiv(x.1 - (grid_start - {range}) + grid_step - 1, grid_step), grid_n))), pts) AS d
             FROM (
-              SELECT fingerprint,{carry} pts, rs,
-                arrayMap(g -> grid_start + toInt64(g) * grid_step, range(grid_n)) AS ends,
-                arrayReverseFill((x, b) -> b, pts, arrayMap((x, n) -> x.1 != n.1, pts, arrayPushBack(arrayPopFront(pts), {none}))) AS pts_l,
-                arrayFill((x, b) -> b, pts, arrayMap((x, p) -> x.1 != p.1, pts, arrayPushFront(arrayPopBack(pts), {none}))) AS pts_f
+              SELECT fingerprint,{carry}
+                {pts} AS pts,
+                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
               FROM (
                 SELECT fingerprint,{carry}
-                  {pts} AS pts,
-                  arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
-                                                      ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs
+                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
+                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
                 FROM (
-                  SELECT fingerprint,{carry}
-                    arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,
-                    arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys
+                  SELECT fingerprint,{carry} raw,
+                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
                   FROM (
-                    SELECT fingerprint,{carry} raw,
-                      arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep
-                    FROM (
 {gather}
-                    )
                   )
                 )
               )
@@ -1808,6 +1800,34 @@ mod tests {
             "reinterpretAsUInt64(value) != {}",
             pulsus_model::STALE_NAN_BITS
         )));
+    }
+
+    /// Issue #913 part 5 (U1): the windows stage places each sample over
+    /// the steps it is the last and the first of by where it falls on the
+    /// grid — two bucket arrays and two flattens — with no sort and no
+    /// fill, for every carry and every range function.
+    #[test]
+    fn the_windows_stage_places_steps_without_sorting() {
+        for carry in ["", " arm,", " arm, built,"] {
+            for func in [
+                PushedRangeFn::Rate,
+                PushedRangeFn::Irate,
+                PushedRangeFn::Increase,
+            ] {
+                let s = series_windows("  SELECT 1", carry, "range_ms", func);
+                let at = format!("carry {carry:?}, {func:?}");
+                for unwanted in ["arraySort(", "arrayFill(", "arrayReverseFill(", "* 2"] {
+                    assert!(!s.contains(unwanted), "{at}: `{unwanted}` in {s}");
+                }
+                assert_eq!(
+                    s.matches("arrayWithConstant(z - a, x)").count(),
+                    2,
+                    "{at}: {s}"
+                );
+                assert_eq!(s.matches(") AS c,").count(), 1, "{at}: {s}");
+                assert_eq!(s.matches(") AS d").count(), 1, "{at}: {s}");
+            }
+        }
     }
 
     /// T7: the three grouping forms of the group key, as text.
