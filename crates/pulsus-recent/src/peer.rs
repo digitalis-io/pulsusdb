@@ -16,8 +16,6 @@ use tokio::task::JoinHandle;
 
 use crate::buckets::Buckets;
 
-/// The header every peer call carries the shared secret in.
-pub const SECRET_HEADER: &str = "x-pulsus-peer-secret";
 /// The status call.
 pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 /// The samples call.
@@ -86,7 +84,6 @@ pub struct PeerConfig {
     pub me: String,
     /// Every entry, `(name, host:port)`, in list order.
     pub peers: Vec<(String, String)>,
-    pub secret: String,
     /// `Some` when this server's API has TLS: the calls use `https`.
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// `<version> (<git sha>)`.
@@ -96,7 +93,6 @@ pub struct PeerConfig {
 /// Why a samples call gave no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerFailure {
-    Unauthorized,
     Busy,
     /// The answer was refused for its size, or was past the limit:
     /// `would_hold` is what the asking server would have held with it, when
@@ -136,7 +132,6 @@ pub enum CallResult {
     Incomplete,
     OverLimit,
     Busy,
-    Unauthorized,
     Timeout,
     Error,
     /// A cache call answered `404`, or with an entry the asker cannot use.
@@ -144,12 +139,11 @@ pub enum CallResult {
 }
 
 impl CallResult {
-    pub const ALL: [CallResult; 8] = [
+    pub const ALL: [CallResult; 7] = [
         CallResult::Ok,
         CallResult::Incomplete,
         CallResult::OverLimit,
         CallResult::Busy,
-        CallResult::Unauthorized,
         CallResult::Timeout,
         CallResult::Error,
         CallResult::Absent,
@@ -161,7 +155,6 @@ impl CallResult {
             CallResult::Incomplete => "incomplete",
             CallResult::OverLimit => "over_limit",
             CallResult::Busy => "busy",
-            CallResult::Unauthorized => "unauthorized",
             CallResult::Timeout => "timeout",
             CallResult::Error => "error",
             CallResult::Absent => "absent",
@@ -171,7 +164,6 @@ impl CallResult {
     /// A failed samples call's result.
     pub fn of_failure(f: PeerFailure) -> Self {
         match f {
-            PeerFailure::Unauthorized => CallResult::Unauthorized,
             PeerFailure::Busy => CallResult::Busy,
             PeerFailure::OverLimit { .. } => CallResult::OverLimit,
             PeerFailure::Status(_) | PeerFailure::Transport | PeerFailure::Decode => {
@@ -189,19 +181,17 @@ pub enum ServedResult {
     Incomplete,
     OverLimit,
     Busy,
-    Unauthorized,
     Error,
     /// A cache call answered `404`.
     Absent,
 }
 
 impl ServedResult {
-    pub const ALL: [ServedResult; 7] = [
+    pub const ALL: [ServedResult; 6] = [
         ServedResult::Ok,
         ServedResult::Incomplete,
         ServedResult::OverLimit,
         ServedResult::Busy,
-        ServedResult::Unauthorized,
         ServedResult::Error,
         ServedResult::Absent,
     ];
@@ -212,7 +202,6 @@ impl ServedResult {
             ServedResult::Incomplete => "incomplete",
             ServedResult::OverLimit => "over_limit",
             ServedResult::Busy => "busy",
-            ServedResult::Unauthorized => "unauthorized",
             ServedResult::Error => "error",
             ServedResult::Absent => "absent",
         }
@@ -258,7 +247,6 @@ struct Counters {
 pub struct Peers {
     others: Vec<Other>,
     client: HttpClient,
-    secret: String,
     summary: Vec<u8>,
     counters: Arc<Counters>,
 }
@@ -332,7 +320,6 @@ impl Peers {
             summary: summary_of(&cfg.build, &cfg.peers).into_bytes(),
             others,
             client,
-            secret: cfg.secret,
             counters,
         })
     }
@@ -355,7 +342,6 @@ impl Peers {
         let other = &self.others[i];
         let call = async {
             let req = http::Request::get(format!("{}{SUMMARY_PATH}", other.base))
-                .header(SECRET_HEADER, &self.secret)
                 .body(Full::new(Bytes::new()))
                 .map_err(|_| CallResult::Error)?;
             let resp = self
@@ -365,7 +351,6 @@ impl Peers {
                 .map_err(|_| CallResult::Error)?;
             match resp.status().as_u16() {
                 200 => {}
-                401 => return Err(CallResult::Unauthorized),
                 503 => return Err(CallResult::Busy),
                 _ => return Err(CallResult::Error),
             }
@@ -428,17 +413,6 @@ impl Peers {
         self.summary.clone()
     }
 
-    /// `presented` is the shared secret, compared in constant time.
-    pub fn secret_matches(&self, presented: &[u8]) -> bool {
-        let secret = self.secret.as_bytes();
-        presented.len() == secret.len()
-            && presented
-                .iter()
-                .zip(secret)
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
-    }
-
     /// One samples call per other peer, all sent at once, each answer read
     /// to at most `limit` bytes and gunzipped. Each future yields its
     /// peer's index in [`Peers::others`]. Nothing is recorded: the caller
@@ -455,7 +429,6 @@ impl Peers {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
                 let uri = format!("{}{SAMPLES_PATH}", o.base);
-                let secret = self.secret.clone();
                 let body = body.clone();
                 let call: BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)> =
                     Box::pin(async move {
@@ -463,7 +436,6 @@ impl Peers {
                         let answer = async {
                             let sent = body.len() as u64;
                             let req = http::Request::post(uri)
-                                .header(SECRET_HEADER, secret)
                                 .header(http::header::CONTENT_ENCODING, "gzip")
                                 .body(Full::new(body))
                                 .map_err(|_| PeerFailure::Transport)?;
@@ -475,7 +447,6 @@ impl Peers {
                             counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
                             match resp.status().as_u16() {
                                 200 => {}
-                                401 => return Err(PeerFailure::Unauthorized),
                                 503 => return Err(PeerFailure::Busy),
                                 413 => {
                                     let would_hold = resp
@@ -551,7 +522,6 @@ impl Peers {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
                 let uri = format!("{}{CACHE_PATH}", o.base);
-                let secret = self.secret.clone();
                 let body = body.clone();
                 let reserve = Arc::clone(&reserve);
                 let call: BoxFuture<
@@ -567,7 +537,6 @@ impl Peers {
                     let answer = async {
                         let sent = body.len() as u64;
                         let req = http::Request::post(uri)
-                            .header(SECRET_HEADER, secret)
                             .header(http::header::CONTENT_ENCODING, "gzip")
                             .body(Full::new(body))
                             .map_err(|_| PeerFailure::Transport)?;
@@ -583,7 +552,6 @@ impl Peers {
                                 observe();
                                 return Ok(None);
                             }
-                            401 => return Err(PeerFailure::Unauthorized),
                             503 => return Err(PeerFailure::Busy),
                             413 => return Err(PeerFailure::OverLimit { would_hold: None }),
                             s => return Err(PeerFailure::Status(s)),
@@ -892,7 +860,6 @@ mod tests {
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), addr.to_string()),
             ],
-            secret: "peer-secret-01234567".to_string(),
             tls: None,
             build: "test".to_string(),
         })
@@ -956,5 +923,76 @@ mod tests {
                 would_hold: Some(38_400)
             })
         );
+    }
+
+    /// Every call to another server, status, samples and read cache, carries
+    /// no shared secret: the servers rely on their private network.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_call_carries_no_secret() {
+        use futures::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Each call's path and header names.
+        type Seen = Vec<(String, Vec<String>)>;
+        let seen: Arc<std::sync::Mutex<Seen>> = Arc::default();
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let log = Arc::clone(&log);
+                let service = hyper::service::service_fn(move |req: http::Request<_>| {
+                    let names = req.headers().keys().map(|k| k.to_string()).collect();
+                    log.lock()
+                        .expect("the log")
+                        .push((req.uri().path().to_string(), names));
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(404)
+                                .body(Full::new(Bytes::new()))
+                                .expect("a response"),
+                        )
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                        .await;
+                });
+            }
+        });
+        let peers = Peers::new(PeerConfig {
+            me: "a".to_string(),
+            peers: vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), addr.to_string()),
+            ],
+            tls: None,
+            build: "test".to_string(),
+        });
+        peers.pull_one(0).await;
+        let _ = peers
+            .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20)
+            .next()
+            .await;
+        let reserve = Arc::new(Reserve::new(
+            Arc::new(AtomicU64::new(0)),
+            u64::MAX,
+            u64::MAX,
+        ));
+        let _ = peers
+            .cache(Bytes::from(crate::wire::gzip(b"ask")), reserve, &[0])
+            .next()
+            .await;
+        let seen = seen.lock().expect("the log").clone();
+        let paths: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, [SUMMARY_PATH, SAMPLES_PATH, CACHE_PATH], "the calls");
+        for (path, names) in &seen {
+            assert!(
+                !names.iter().any(|n| n.contains("secret")),
+                "{path} carried a secret header: {names:?}"
+            );
+        }
     }
 }

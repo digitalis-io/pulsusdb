@@ -230,11 +230,6 @@ const ROWS: &[Row] = &[
         check: |c| c.peer_self.as_deref() == Some("b"),
     },
     Row {
-        var: "PULSUS_PEER_SECRET",
-        value: "row-peer-secret-0123",
-        check: |c| c.peer_secret.as_ref().map(|s| s.expose()) == Some("row-peer-secret-0123"),
-    },
-    Row {
         var: "PULSUS_PEER_LISTEN",
         value: "row-host:9300",
         check: |c| c.peer_listen.as_deref() == Some("row-host:9300"),
@@ -816,7 +811,6 @@ const NO_LITERAL_DEFAULT: &[(&str, &str)] = &[
     ("PULSUS_CLUSTER", "unset"),
     ("PULSUS_PEERS", "unset"),
     ("PULSUS_PEER_LISTEN", "this server's `PULSUS_PEERS` entry"),
-    ("PULSUS_PEER_SECRET", "unset"),
     ("PULSUS_PEER_SELF", "unset"),
     ("PULSUS_PEER_TLS_CA_FILE", "unset"),
     ("PULSUS_STORAGE_POLICY", "unset"),

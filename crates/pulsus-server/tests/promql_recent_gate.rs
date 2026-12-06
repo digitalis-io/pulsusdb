@@ -1228,8 +1228,6 @@ async fn the_recent_store_gate() {
 //   the_recent_tail_gate -- --ignored --nocapture
 // ```
 
-/// The shared secret of the tail gate's three servers.
-const TAIL_SECRET: &str = "tail-gate-secret-0123456789";
 /// Load until minute 13, then the first load-only window.
 const TAIL_LOAD_ONLY_S: u64 = 13 * 60;
 const TAIL_QUIET_S: u64 = 60;
@@ -1664,11 +1662,7 @@ async fn the_recent_tail_gate() {
         .iter()
         .zip(api)
         .map(|(name, port)| {
-            let mut env = vec![
-                ("PULSUS_PEERS", list.as_str()),
-                ("PULSUS_PEER_SELF", *name),
-                ("PULSUS_PEER_SECRET", TAIL_SECRET),
-            ];
+            let mut env = vec![("PULSUS_PEERS", list.as_str()), ("PULSUS_PEER_SELF", *name)];
             if *name == "a" {
                 env.push((
                     pulsus_read::metrics::promql_recent::PHASES_ENV,
@@ -2177,8 +2171,6 @@ async fn the_recent_tail_gate() {
 //   <the_shared_cache_gate | the_rolling_restart_gate> -- --ignored --nocapture
 // ```
 
-/// The shared secret of the stage 3 gates' three servers.
-const SHARE_SECRET: &str = "share-gate-secret-0123456789";
 const SHARE_RUNS: usize = 3;
 /// The rolling restart gate: rounds before the first restart, the run's end
 /// and the window of no statement, after the last restart.
@@ -2283,7 +2275,6 @@ fn share_servers(
             vec![
                 ("PULSUS_PEERS".to_string(), list.clone()),
                 ("PULSUS_PEER_SELF".to_string(), name.to_string()),
-                ("PULSUS_PEER_SECRET".to_string(), SHARE_SECRET.to_string()),
             ]
         })
         .collect();

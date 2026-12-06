@@ -83,14 +83,10 @@ fn is_host_port(addr: &str) -> bool {
         .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p >= 1))
 }
 
-/// The shortest `peer_secret` accepted.
-const PEER_SECRET_MIN_BYTES: usize = 16;
-
 /// Issue #917: `peers` is a list of `name=host:port` entries, each name
 /// `[a-z0-9-]{1,63}` and named once, each port 1 to 65535; `peer_self` is
-/// set exactly when `peers` is, and names one of them. A list naming a
-/// server besides `peer_self` needs `peer_secret`, at least 16 bytes;
-/// `peer_listen`, when set, is `host:port`.
+/// set exactly when `peers` is, and names one of them; `peer_listen`,
+/// when set, is `host:port`.
 fn validate_peers(cfg: &Config) -> Result<(), ConfigError> {
     if let Some(listen) = &cfg.peer_listen
         && !is_host_port(listen)
@@ -101,25 +97,7 @@ fn validate_peers(cfg: &Config) -> Result<(), ConfigError> {
             "host:port",
         ));
     }
-    validate_peer_list(cfg)?;
-    if cfg.peers.len() > 1 {
-        let len = cfg.peer_secret.as_ref().map_or(0, |s| s.expose().len());
-        if len < PEER_SECRET_MIN_BYTES {
-            return Err(value_err(
-                "peer_secret",
-                &format!(
-                    "is {} when peers names another server",
-                    if len == 0 {
-                        "unset".to_string()
-                    } else {
-                        format!("{len} bytes")
-                    }
-                ),
-                "at least 16 bytes",
-            ));
-        }
-    }
-    Ok(())
+    validate_peer_list(cfg)
 }
 
 /// [`validate_peers`]' list and self.

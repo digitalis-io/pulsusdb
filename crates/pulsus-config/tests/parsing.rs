@@ -538,12 +538,8 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
         other => panic!("{vars:?}: expected an error, got {other:?}"),
     };
 
-    let c = load(&[
-        ("PULSUS_PEERS", "a=h:1,b=h:2"),
-        ("PULSUS_PEER_SELF", "b"),
-        ("PULSUS_PEER_SECRET", "0123456789abcdef"),
-    ])
-    .expect("two peers, this one b");
+    let c = load(&[("PULSUS_PEERS", "a=h:1,b=h:2"), ("PULSUS_PEER_SELF", "b")])
+        .expect("two peers, this one b");
     assert_eq!(c.peers, ["a=h:1", "b=h:2"]);
     assert_eq!(c.peer_self.as_deref(), Some("b"));
 
@@ -603,11 +599,11 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
     assert_eq!(off.reader.recent_metrics_bytes, ByteSize(0));
 }
 
-/// **C2 (issue #917):** a list naming another server needs a secret of at
-/// least 16 bytes; the listen address and the answer slots are checked;
-/// the defaults are the documented ones.
+/// **C2 (issue #917):** a list naming another server needs no secret:
+/// the servers rely on their private network. The listen address and the
+/// answer slots are checked; the defaults are the documented ones.
 #[test]
-fn the_peer_secret_listen_address_and_answer_slots_validate() {
+fn the_peer_list_listen_address_and_answer_slots_validate() {
     use pulsus_config::ConfigError;
     let _guard = support::lock_env();
     let load = |vars: &[(&str, &str)]| {
@@ -626,38 +622,26 @@ fn the_peer_secret_listen_address_and_answer_slots_validate() {
     };
     let peers = ("PULSUS_PEERS", "a=h:1,b=h:2");
     let me = ("PULSUS_PEER_SELF", "a");
-    let secret = ("PULSUS_PEER_SECRET", "0123456789abcdef");
 
-    assert_eq!(field_of(&[peers, me]), "peer_secret", "no secret");
+    let c = load(&[peers, me]).expect("a list naming another server, and no secret");
+    assert_eq!(c.peers.len(), 2);
     assert_eq!(
-        field_of(&[peers, me, ("PULSUS_PEER_SECRET", "0123456789abcde")]),
-        "peer_secret",
-        "15 bytes"
-    );
-    let c = load(&[peers, me, secret]).expect("16 bytes");
-    assert_eq!(
-        c.peer_secret.as_ref().map(|s| s.expose()),
-        Some("0123456789abcdef")
-    );
-    assert_eq!(
-        field_of(&[peers, me, secret, ("PULSUS_PEER_LISTEN", "h")]),
+        field_of(&[peers, me, ("PULSUS_PEER_LISTEN", "h")]),
         "peer_listen",
         "no port"
     );
-    let c = load(&[peers, me, secret, ("PULSUS_PEER_LISTEN", "0.0.0.0:9300")])
-        .expect("a listen address");
+    let c = load(&[peers, me, ("PULSUS_PEER_LISTEN", "0.0.0.0:9300")]).expect("a listen address");
     assert_eq!(c.peer_listen.as_deref(), Some("0.0.0.0:9300"));
     assert_eq!(
-        field_of(&[peers, me, secret, ("PULSUS_PEER_MAX_CONCURRENT", "0")]),
+        field_of(&[peers, me, ("PULSUS_PEER_MAX_CONCURRENT", "0")]),
         "reader.peer_max_concurrent"
     );
-    let c = load(&[peers, me, secret, ("PULSUS_PEER_TLS_CA_FILE", "ca.pem")])
+    let c = load(&[peers, me, ("PULSUS_PEER_TLS_CA_FILE", "ca.pem")])
         .expect("a CA file is read at startup");
     assert_eq!(c.peer_tls_ca_file.as_deref(), Some("ca.pem"));
-    load(&[("PULSUS_PEERS", "a=h:1"), me]).expect("a list of this server alone needs no secret");
+    load(&[("PULSUS_PEERS", "a=h:1"), me]).expect("a list of this server alone");
 
     let d = load(&[]).expect("the defaults");
-    assert_eq!(d.peer_secret, None);
     assert_eq!(d.peer_listen, None);
     assert_eq!(d.peer_tls_ca_file, None);
     assert_eq!(d.reader.peer_max_concurrent, 16);
