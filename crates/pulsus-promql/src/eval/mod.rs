@@ -34,7 +34,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::annotations::Annotations;
 use crate::error::PromqlError;
@@ -204,26 +204,93 @@ enum Held {
     Scalar(f64),
 }
 
+/// Issue #917: the bytes a range evaluation from memory holds, counted
+/// against a limit. It starts at what the caller already holds; each range
+/// step adds what it allocated, and once the count passes the limit the
+/// evaluation stops at the next step's cancellation check.
+#[derive(Debug)]
+pub struct ByteBound {
+    limit: u64,
+    held: AtomicU64,
+    tripped: AtomicBool,
+    charges: AtomicU64,
+}
+
+impl ByteBound {
+    /// A bound holding `base` bytes against `limit`.
+    pub fn new(base: u64, limit: u64) -> Arc<Self> {
+        Arc::new(ByteBound {
+            limit,
+            held: AtomicU64::new(base),
+            tripped: AtomicBool::new(base > limit),
+            charges: AtomicU64::new(0),
+        })
+    }
+
+    /// The bytes counted so far.
+    pub fn held(&self) -> u64 {
+        self.held.load(Ordering::Relaxed)
+    }
+
+    /// The count passed the limit.
+    pub fn tripped(&self) -> bool {
+        self.tripped.load(Ordering::Relaxed)
+    }
+
+    /// The steps charged.
+    pub fn charges(&self) -> u64 {
+        self.charges.load(Ordering::Relaxed)
+    }
+
+    /// One step's charge: `bytes` more held, and tripped once the count
+    /// passes the limit.
+    fn charge(&self, bytes: u64) {
+        self.charges.fetch_add(1, Ordering::Relaxed);
+        let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if held > self.limit {
+            self.tripped.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Cooperative cancellation, checked at eval-loop checkpoints (issue #93):
 /// once per range step, once per subquery inner-grid point, and before the
 /// single instant `eval_step`. `None` (via [`CancelToken::never`]) means
 /// "never cancelled" — the shape [`evaluate`] uses, so every existing
 /// caller (corpus, benches, count-gates) observes byte-identical behavior.
 /// Carried by value on [`EvalCaches`], not a borrow: the flag is a fresh
-/// per-call `Arc` owned by the read path, cheap to clone.
+/// per-call `Arc` owned by the read path, cheap to clone. Issue #917: a
+/// token may also carry a [`ByteBound`], which each range step charges and
+/// which cancels once tripped.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Option<Arc<AtomicBool>>);
+pub struct CancelToken {
+    flag: Option<Arc<AtomicBool>>,
+    bound: Option<Arc<ByteBound>>,
+}
 
 impl CancelToken {
     /// Wraps a caller-owned flag: the read path sets it when the awaiting
     /// request future is dropped (client disconnect / timeout).
     pub fn new(flag: Arc<AtomicBool>) -> Self {
-        Self(Some(flag))
+        Self {
+            flag: Some(flag),
+            bound: None,
+        }
     }
 
     /// A token that never fires — [`evaluate`]'s wrapper shape.
     pub const fn never() -> Self {
-        Self(None)
+        Self {
+            flag: None,
+            bound: None,
+        }
+    }
+
+    /// Issue #917: this token, also charging every range step to `bound`
+    /// and cancelling once it is tripped.
+    pub fn with_bound(mut self, bound: Arc<ByteBound>) -> Self {
+        self.bound = Some(bound);
+        self
     }
 
     /// `Relaxed` is sufficient: per-location atomic coherence guarantees
@@ -233,8 +300,49 @@ impl CancelToken {
     /// `false` without touching an atomic.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.0.as_deref().is_some_and(|f| f.load(Ordering::Relaxed))
+        self.flag
+            .as_deref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+            || self.bound.as_deref().is_some_and(ByteBound::tripped)
     }
+
+    /// Issue #917: charges one step's `bytes`; nothing without a bound.
+    fn charge(&self, bytes: u64) {
+        if let Some(b) = &self.bound {
+            b.charge(bytes);
+            #[cfg(test)]
+            tests::alloc_meter::step_end(b.held());
+        }
+    }
+}
+
+/// Issue #917: the bytes a hash map's table holds at `capacity` entries of
+/// `slot` bytes: its buckets (the capacity is seven eighths of them, or one
+/// fewer below eight), one control byte each and one 16-byte group of
+/// control bytes more, the slots rounded up to that group's alignment.
+fn map_table_bytes(capacity: usize, slot: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = if capacity < 8 {
+        capacity + 1
+    } else {
+        capacity / 7 * 8
+    };
+    (buckets * slot).next_multiple_of(16) + buckets + 16
+}
+
+/// Issue #917: what a series' labels and name hold, as the memory route
+/// counts them: the pair slots by capacity, each key's and value's
+/// capacity, and the name's.
+fn held_label_bytes(labels: &Labels, name: Option<&String>) -> usize {
+    labels.0.capacity() * std::mem::size_of::<(String, String)>()
+        + labels
+            .0
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()
+        + name.map_or(0, String::capacity)
 }
 
 /// Evaluates `plan` against `data` — pure, no I/O. Returns the value
@@ -505,6 +613,9 @@ fn evaluate_counted_with(
         if caches.cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
+        // Issue #917: what this step allocates, by capacity, charged at its
+        // end.
+        let mut step_bytes = 0usize;
         let tau = match fill {
             Some(f) if t <= f.until_ms => -(-t).div_euclid(f.width_ms) * f.width_ms,
             _ => t,
@@ -514,16 +625,23 @@ fn evaluate_counted_with(
                 Held::Vector(rows) => {
                     saw_vector = true;
                     for (i, v, h) in rows {
+                        if let Some(h) = h {
+                            step_bytes += h.bytes();
+                        }
+                        let cap = acc[*i].1.capacity();
                         acc[*i].1.push(Point {
                             t_ms: t,
                             v: *v,
                             h: h.clone(),
                         });
+                        step_bytes += (acc[*i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                 }
                 Held::Scalar(v) => {
                     saw_scalar = true;
+                    let cap = scalar_points.capacity();
                     scalar_points.push(Point::float(t, *v));
+                    step_bytes += (scalar_points.capacity() - cap) * std::mem::size_of::<Point>();
                 }
             },
             _ => match eval_step(
@@ -538,26 +656,42 @@ fn evaluate_counted_with(
                     saw_vector = true;
                     let mut rows = Vec::new();
                     for s in v {
+                        let (index_cap, acc_cap) = (index.capacity(), acc.capacity());
+                        let mut inserted = None;
                         let i = match index.entry((s.metric_name, s.labels)) {
                             Entry::Occupied(e) => *e.get(),
                             // First step wins (the latch): later steps only
                             // append points.
                             Entry::Vacant(e) => {
+                                inserted = Some(held_label_bytes(&e.key().1, e.key().0.as_ref()));
                                 acc.push((s.drop_name, Vec::new()));
                                 *e.insert(acc.len() - 1)
                             }
                         };
+                        if let Some(labels) = inserted {
+                            let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
+                            step_bytes += (acc.capacity() - acc_cap)
+                                * std::mem::size_of::<(bool, Vec<Point>)>()
+                                + map_table_bytes(index.capacity(), slot)
+                                - map_table_bytes(index_cap, slot)
+                                + labels;
+                        }
                         if fill.is_some() {
                             rows.push((i, s.v, s.h.clone()));
+                        }
+                        if let Some(h) = &s.h {
+                            step_bytes += h.bytes();
                         }
                         // M7-A5a: the histogram channel rides the range
                         // materialization step point (the second selection
                         // site) verbatim; float steps carry `h: None`.
+                        let cap = acc[i].1.capacity();
                         acc[i].1.push(Point {
                             t_ms: t,
                             v: s.v,
                             h: s.h,
                         });
+                        step_bytes += (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
                     }
                     if fill.is_some() {
                         held = Some((tau, Held::Vector(rows)));
@@ -565,7 +699,9 @@ fn evaluate_counted_with(
                 }
                 StepValue::Scalar(v) => {
                     saw_scalar = true;
+                    let cap = scalar_points.capacity();
                     scalar_points.push(Point::float(t, v));
+                    step_bytes += (scalar_points.capacity() - cap) * std::mem::size_of::<Point>();
                     if fill.is_some() {
                         held = Some((tau, Held::Scalar(v)));
                     }
@@ -580,6 +716,7 @@ fn evaluate_counted_with(
                 }
             },
         }
+        caches.cancel.charge(step_bytes as u64);
         t += p.step_ms;
     }
 
@@ -2331,8 +2468,14 @@ fn selector_range(
         let (eff_t, _, tail) = window_end(sel, tau);
         let read = data.get_read(sel.id, tail);
         let slot = &mut slots[usize::from(tail)];
+        // Issue #917: what this step allocates, by capacity, charged at its
+        // end.
+        let mut step_bytes = 0usize;
         if slot.len() != read.len() {
+            let cap = slot.capacity();
             *slot = vec![None; read.len()];
+            step_bytes +=
+                slot.capacity().saturating_sub(cap) * std::mem::size_of::<Option<usize>>();
         }
         for (k, series) in read.iter().enumerate() {
             let Some(sample) = staleness::instant_value(&series.samples, eff_t, p.lookback_ms)
@@ -2343,7 +2486,10 @@ fn selector_range(
                 Some(i) => i,
                 None => {
                     let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                    let (index_cap, out_cap) = (index.capacity(), out.capacity());
+                    let mut created = false;
                     let i = *index.entry((name, &series.labels)).or_insert_with(|| {
+                        created = true;
                         out.push(RangeSeries {
                             labels: series.labels.clone(),
                             metric_name: name.map(str::to_owned),
@@ -2352,16 +2498,30 @@ fn selector_range(
                         });
                         out.len() - 1
                     });
+                    if created {
+                        let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
+                        step_bytes += (out.capacity() - out_cap)
+                            * std::mem::size_of::<RangeSeries>()
+                            + map_table_bytes(index.capacity(), entry)
+                            - map_table_bytes(index_cap, entry)
+                            + held_label_bytes(&out[i].labels, out[i].metric_name.as_ref());
+                    }
                     slot[k] = Some(i);
                     i
                 }
             };
+            if let Some(h) = &sample.h {
+                step_bytes += h.bytes();
+            }
+            let cap = out[i].points.capacity();
             out[i].points.push(Point {
                 t_ms: t,
                 v: sample.v,
                 h: sample.h,
             });
+            step_bytes += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
         }
+        cancel.charge(step_bytes as u64);
         t += p.step_ms;
     }
     out.sort_by(|a, b| (&a.labels, &a.metric_name).cmp(&(&b.labels, &b.metric_name)));
@@ -10613,6 +10773,362 @@ mod tests {
             };
             assert_eq!(m.len(), 1, "{route}: one series: {m:?}");
             assert_eq!(m[0].points, want, "{route}: points");
+        }
+    }
+
+    // -- issue #917: the per-step byte check (P1) --
+
+    /// Issue #917: a count of the bytes this thread has allocated and not
+    /// freed, and, while watched, the most the evaluation held at a step's
+    /// end beyond what its byte bound was charged. Per thread: a
+    /// `#[global_allocator]` serves every thread of the test binary, and the
+    /// evaluation measured runs on the test's own thread. `const`-initialised
+    /// and written through `try_with`, so the allocator never re-enters
+    /// itself and allocates nothing during thread teardown.
+    pub(super) mod alloc_meter {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        struct Meter;
+
+        thread_local! {
+            static LIVE: Cell<i64> = const { Cell::new(0) };
+            /// The live bytes and the bound's held bytes when watching began.
+            static WATCH: Cell<Option<(i64, u64)>> = const { Cell::new(None) };
+            static WORST: Cell<i64> = const { Cell::new(i64::MIN) };
+        }
+
+        fn add(n: i64) {
+            let _ = LIVE.try_with(|c| c.set(c.get() + n));
+        }
+
+        // SAFETY: delegates to the system allocator; the only side effect is
+        // a thread-local counter, which allocates nothing.
+        unsafe impl GlobalAlloc for Meter {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                let p = unsafe { System.alloc_zeroed(layout) };
+                if !p.is_null() {
+                    add(layout.size() as i64);
+                }
+                p
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                add(-(layout.size() as i64));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+                let p = unsafe { System.realloc(ptr, layout, new_size) };
+                if !p.is_null() {
+                    add(new_size as i64 - layout.size() as i64);
+                }
+                p
+            }
+        }
+
+        #[global_allocator]
+        static METER: Meter = Meter;
+
+        /// Starts watching, with the bound holding `held`.
+        pub fn watch(held: u64) {
+            WATCH.set(Some((LIVE.get(), held)));
+            WORST.set(i64::MIN);
+        }
+
+        /// Stops watching; the most allocated beyond the charge at any step
+        /// end.
+        pub fn stop() -> i64 {
+            WATCH.set(None);
+            WORST.get()
+        }
+
+        /// A step's end, its bound holding `held`.
+        pub fn step_end(held: u64) {
+            if let Ok(Some((live0, held0))) = WATCH.try_with(Cell::get) {
+                let live = LIVE.try_with(Cell::get).unwrap_or(live0);
+                let excess = (live - live0) - (held as i64 - held0 as i64);
+                let _ = WORST.try_with(|w| w.set(w.get().max(excess)));
+            }
+        }
+    }
+
+    /// **Issue #917**: at every step's end, what the evaluation has
+    /// allocated and not freed, counted by the allocator, is within what its
+    /// byte bound was charged (and a few KiB made before the first step):
+    /// 14,300 series over 21 steps, through `selector_range` (`m`) and the
+    /// step loop (`m * 1`).
+    #[test]
+    fn the_charge_covers_what_each_step_holds() {
+        const SLACK: i64 = 16 << 10;
+        let p = params(0, 300_000, 15_000);
+        let series: Vec<FetchedSeries> = (0..14_300u64)
+            .map(|i| {
+                let instance = format!("host-{i}");
+                series(
+                    i,
+                    &[
+                        ("instance", instance.as_str()),
+                        ("job", "service"),
+                        ("zone", "west"),
+                        ("cluster", "primary"),
+                    ],
+                    (0..30)
+                        .map(|k| s(-280_000 + k * 20_000, k as f64))
+                        .collect(),
+                )
+            })
+            .collect();
+        for q in ["m", "m * 1"] {
+            let (plan, data) = planned_over(q, p, series.clone());
+            let bound = ByteBound::new(0, u64::MAX);
+            alloc_meter::watch(bound.held());
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            let worst = alloc_meter::stop();
+            assert!(r.is_ok(), "{q}");
+            assert_eq!(bound.charges(), 21, "{q}: every step charged");
+            assert!(
+                worst <= SLACK,
+                "{q}: a step's end held {worst} B more than its charge of {} B",
+                bound.held()
+            );
+        }
+    }
+
+    /// What `label_bytes` counts for a series' labels and name: the pair
+    /// slots by capacity, each key's and value's capacity, and the name's.
+    fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
+        (labels.0.capacity() * std::mem::size_of::<(String, String)>()
+            + labels
+                .0
+                .iter()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum::<usize>()
+            + name.map_or(0, String::capacity)) as u64
+    }
+
+    /// P1's input: two float series of 20 samples every 5 s from 100 s, and
+    /// one native-histogram series with one sample at the tenth step.
+    fn p1_input(q: &str) -> (QueryPlan, SeriesData) {
+        let floats = |fp: u64, job: &str| {
+            series(
+                fp,
+                &[("job", job)],
+                (0..20)
+                    .map(|j| s(100_000 + 5_000 * j, (fp * 10 + j as u64) as f64))
+                    .collect(),
+            )
+        };
+        planned_over(
+            q,
+            params(100_000, 190_000, 10_000),
+            vec![
+                floats(1, "a"),
+                floats(2, "b"),
+                series(3, &[("job", "h")], vec![Sample::hist(190_000, h1())]),
+            ],
+        )
+    }
+
+    /// `C_k` for the step loop: the charge through each step, from the
+    /// capacities of vectors and a map built here exactly as the loop
+    /// builds them.
+    fn p1_step_loop_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
+        let p = plan.params;
+        let eval_data = EvalData::new(&plan.selectors, data);
+        let caches = EvalCaches::default();
+        let mut index: HashMap<SeriesIdentity, usize> = HashMap::new();
+        let mut acc: Vec<(bool, Vec<Point>)> = Vec::new();
+        let (mut total, mut out) = (0u64, Vec::new());
+        let mut t = p.start_ms;
+        while t <= p.end_ms {
+            let mut step = 0usize;
+            let StepValue::Vector(v) = eval_step(
+                &plan.root,
+                &plan.selectors,
+                &eval_data,
+                t,
+                p.lookback_ms,
+                &caches,
+            )
+            .expect("a step") else {
+                panic!("a vector step");
+            };
+            for smp in v {
+                let key = (smp.metric_name, smp.labels);
+                let i = match index.get(&key) {
+                    Some(i) => *i,
+                    None => {
+                        let labels = p1_label_bytes(&key.1, key.0.as_ref()) as usize;
+                        let acc_cap = acc.capacity();
+                        acc.push((smp.drop_name, Vec::new()));
+                        step +=
+                            (acc.capacity() - acc_cap) * std::mem::size_of::<(bool, Vec<Point>)>();
+                        let cap = index.capacity();
+                        index.insert(key, acc.len() - 1);
+                        let slot = std::mem::size_of::<(SeriesIdentity, usize)>();
+                        step += map_table_bytes(index.capacity(), slot)
+                            - map_table_bytes(cap, slot)
+                            + labels;
+                        acc.len() - 1
+                    }
+                };
+                if let Some(h) = &smp.h {
+                    step += h.bytes();
+                }
+                let cap = acc[i].1.capacity();
+                acc[i].1.push(Point {
+                    t_ms: t,
+                    v: smp.v,
+                    h: smp.h,
+                });
+                step += (acc[i].1.capacity() - cap) * std::mem::size_of::<Point>();
+            }
+            total += step as u64;
+            out.push(total);
+            t += p.step_ms;
+        }
+        out
+    }
+
+    /// `C_k` for `selector_range`, built the same way.
+    fn p1_selector_range_charges(plan: &QueryPlan, data: &SeriesData) -> Vec<u64> {
+        let p = plan.params;
+        let sel = &plan.selectors[0];
+        let eval_data = EvalData::new(&plan.selectors, data);
+        let read = eval_data.get_read(sel.id, false);
+        let mut index: HashMap<(Option<&str>, &Labels), usize> = HashMap::new();
+        let mut out: Vec<RangeSeries> = Vec::new();
+        let (mut total, mut charges) = (0u64, Vec::new());
+        let mut t = p.start_ms;
+        while t <= p.end_ms {
+            // The per-series slots, made at the first step.
+            let mut step = if t == p.start_ms {
+                read.len() * std::mem::size_of::<Option<usize>>()
+            } else {
+                0
+            };
+            for series in read {
+                let Some(sample) = staleness::instant_value(&series.samples, t, p.lookback_ms)
+                else {
+                    continue;
+                };
+                let name = series.metric_name.as_deref().or(sel.metric_name.as_deref());
+                let i = match index.get(&(name, &series.labels)) {
+                    Some(i) => *i,
+                    None => {
+                        let out_cap = out.capacity();
+                        out.push(RangeSeries {
+                            labels: series.labels.clone(),
+                            metric_name: name.map(str::to_owned),
+                            drop_name: false,
+                            points: Vec::new(),
+                        });
+                        step += (out.capacity() - out_cap) * std::mem::size_of::<RangeSeries>();
+                        let last = out.last().expect("pushed");
+                        step += p1_label_bytes(&last.labels, last.metric_name.as_ref()) as usize;
+                        let cap = index.capacity();
+                        index.insert((name, &series.labels), out.len() - 1);
+                        let entry = std::mem::size_of::<((Option<&str>, &Labels), usize)>();
+                        step +=
+                            map_table_bytes(index.capacity(), entry) - map_table_bytes(cap, entry);
+                        out.len() - 1
+                    }
+                };
+                if let Some(h) = &sample.h {
+                    step += h.bytes();
+                }
+                let cap = out[i].points.capacity();
+                out[i].points.push(Point {
+                    t_ms: t,
+                    v: sample.v,
+                    h: sample.h,
+                });
+                step += (out[i].points.capacity() - cap) * std::mem::size_of::<Point>();
+            }
+            total += step as u64;
+            charges.push(total);
+            t += p.step_ms;
+        }
+        charges
+    }
+
+    /// **P1 (issue #917)**: each range step charges what it allocated, by
+    /// capacity, to the token's bound; the evaluation stops at the first
+    /// step after the count passes the limit, and a crossing on the last
+    /// step still marks the bound tripped.
+    #[test]
+    fn each_range_step_charges_what_it_allocated() {
+        for (q, charges) in [
+            (
+                "m * 1",
+                p1_step_loop_charges as fn(&QueryPlan, &SeriesData) -> Vec<u64>,
+            ),
+            ("m", p1_selector_range_charges),
+        ] {
+            let (plan, data) = p1_input(q);
+            let c = charges(&plan, &data);
+            assert_eq!(c.len(), 10, "{q}: ten steps");
+            assert!(
+                c[9] > c[8],
+                "{q}: the histogram raises the tenth step's charge"
+            );
+
+            // L = C_3: stops at the first step past it.
+            let limit = c[2];
+            let k = c
+                .iter()
+                .position(|&x| x > limit)
+                .expect("a later step passes C_3")
+                + 1;
+            assert!(k < 10, "{q}: the crossing is before the last step");
+            let bound = ByteBound::new(0, limit);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            assert!(matches!(r, Err(PromqlError::Cancelled)), "{q}: {r:?}");
+            assert!(bound.tripped(), "{q}: tripped");
+            assert_eq!(bound.charges(), k as u64, "{q}: steps charged");
+            assert_eq!(bound.held(), c[k - 1], "{q}: bytes held at the stop");
+
+            // L = C_10 - 1: a crossing on the last step.
+            let bound = ByteBound::new(0, c[9] - 1);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            assert!(r.is_ok(), "{q}: {r:?}");
+            assert!(bound.tripped(), "{q}: tripped on the last step");
+            assert_eq!(bound.charges(), 10, "{q}: every step charged");
+
+            // No limit: every step's bytes, each histogram once.
+            let bound = ByteBound::new(0, u64::MAX);
+            let r = evaluate_cancellable(
+                &plan,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            );
+            let today = super::evaluate(&plan, &data);
+            assert!(!bound.tripped(), "{q}");
+            assert_eq!(bound.held(), c[9], "{q}: every step's bytes");
+            assert_eq!(
+                format!("{r:?}"),
+                format!("{today:?}"),
+                "{q}: a bound leaves the answer unchanged"
+            );
+            assert!(h1().bytes() > 0, "a histogram holds bytes");
         }
     }
 }

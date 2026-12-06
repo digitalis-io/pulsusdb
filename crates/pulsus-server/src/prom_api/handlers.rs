@@ -353,6 +353,7 @@ async fn run_query(
 ) -> Result<Response, ApiError> {
     // Issue #917: an instant request on a server with a memory route that
     // may not use it is counted here; one that may is counted by the route.
+    // A range request is counted once its engine evaluated.
     if !recent
         && query_params.step_ms == 0
         && let Some(route) = &state.recent
@@ -376,7 +377,7 @@ async fn run_query(
         stats_requested: opts.stats_requested,
     };
     let explain = opts.explain;
-    let (result, annotations, plan_explain, outcome) =
+    let (result, annotations, plan_explain, outcome, evaluated) =
         with_engine(state, engine_options, |engine| async move {
             if explain {
                 let (result, annotations, plan_explain) =
@@ -386,29 +387,67 @@ async fn run_query(
                     annotations,
                     Some(plan_explain),
                     engine.recent_outcome(),
+                    engine.evaluated(),
                 ))
             } else {
                 let (result, annotations) = engine.query(tenant, expr, query_params).await?;
-                Ok((result, annotations, None, engine.recent_outcome()))
+                Ok((
+                    result,
+                    annotations,
+                    None,
+                    engine.recent_outcome(),
+                    engine.evaluated(),
+                ))
             }
         })
         .await?;
-    let mut res =
-        encode::query_response_annotated(result, plan_explain, at_ms, query, annotations, shape);
-    // Issue #917: how the memory route ended, on an instant query that
-    // reads a selector, on a server with a route.
-    if query_params.step_ms == 0 && state.recent.is_some() {
-        let outcome = outcome.or_else(|| {
-            (!recent && reads_a_selector(expr)).then_some(pulsus_read::Outcome::Request)
-        });
-        if let Some(o) = outcome {
-            res.headers_mut().insert(
-                axum::http::HeaderName::from_static("x-pulsus-recent"),
-                axum::http::HeaderValue::from_static(o.label()),
-            );
-        }
+    if query_params.step_ms > 0 {
+        count_range_request(state, recent, evaluated);
     }
-    Ok(res)
+    let res =
+        encode::query_response_annotated(result, plan_explain, at_ms, query, annotations, shape);
+    Ok(with_recent_header(
+        state, res, outcome, recent, expr, evaluated,
+    ))
+}
+
+/// Issue #917: a range request on a server with a memory route that may not
+/// use it, whose engine evaluated, is counted `request`; one that may is
+/// counted by the route, and one answered from kept points alone is not
+/// counted.
+fn count_range_request(state: &AppState, recent: bool, evaluated: bool) {
+    if !recent
+        && evaluated
+        && let Some(route) = &state.recent
+    {
+        route.count_range(pulsus_read::Outcome::Request);
+    }
+}
+
+/// Issue #917: `X-Pulsus-Recent`, on a server with a memory route: how the
+/// route ended, or `request` when the request may not use it, its engine
+/// evaluated and the query reads a selector; absent otherwise.
+fn with_recent_header(
+    state: &AppState,
+    mut res: Response,
+    outcome: Option<pulsus_read::Outcome>,
+    recent: bool,
+    expr: &Expr,
+    evaluated: bool,
+) -> Response {
+    if state.recent.is_none() {
+        return res;
+    }
+    let outcome = outcome.or_else(|| {
+        (!recent && evaluated && reads_a_selector(expr)).then_some(pulsus_read::Outcome::Request)
+    });
+    if let Some(o) = outcome {
+        res.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-pulsus-recent"),
+            axum::http::HeaderValue::from_static(o.label()),
+        );
+    }
+    res
 }
 
 /// Issue #917: `expr` holds a vector selector. The parser caps the depth,
@@ -480,7 +519,7 @@ async fn run_range_query(
                 p,
                 opts,
                 at_ms,
-                false,
+                !opts.explain && !opts.stats_requested,
             )
             .await?;
             return Ok(with_read_cache_headers(
@@ -493,12 +532,13 @@ async fn run_range_query(
     // Issue #803: the read cache runs inside the request's attempt, on the
     // attempt's one engine; the answer is encoded after the request is
     // accepted.
+    let recent = !opts.stats_requested;
     let engine_options = EngineOptions {
         lookback_ms,
         request: Some(*p),
-        recent: false,
+        recent,
     };
-    let answer = with_engine(state, engine_options, |engine| {
+    let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
         async move {
             let facts = engine.plan_facts(expr, p)?;
@@ -524,10 +564,12 @@ async fn run_range_query(
                     .get()
                     .and_then(|c| c.sweep_time_ms(tenant)),
             };
-            Ok(read_cache::answer_range_on(&cache, &engine, tenant, expr, req).await?)
+            let answer = read_cache::answer_range_on(&cache, &engine, tenant, expr, req).await?;
+            Ok((answer, engine.recent_outcome(), engine.evaluated()))
         }
     })
     .await?;
+    count_range_request(state, recent, evaluated);
     let shape = encode::ResponseShape {
         ordered: false,
         limit: opts.limit,
@@ -541,6 +583,7 @@ async fn run_range_query(
         answer.annotations,
         shape,
     );
+    let res = with_recent_header(state, res, outcome, recent, expr, evaluated);
     Ok(with_read_cache_headers(
         res,
         answer.header,

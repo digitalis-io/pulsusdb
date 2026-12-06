@@ -545,12 +545,12 @@ pub struct MetricsEngine {
     /// Issue #810 (D14): the whole request this engine's evaluations
     /// belong to. A read cache tail is routed by its span; its histogram
     /// count and raw read (D9) are the tail's own (addendum r6).
-    request: Option<MetricQueryParams>,
+    pub(super) request: Option<MetricQueryParams>,
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
     after_resolution: Option<AfterResolution>,
-    /// Issue #917: the memory route for instant queries; `None` sends every
-    /// query to ClickHouse.
+    /// Issue #917: the memory route for instant queries and range
+    /// evaluations; `None` sends every query to ClickHouse.
     recent: Option<std::sync::Arc<super::promql_recent::RecentRoute>>,
     /// TEST SEAM (issue #917): called around the memory route's evaluation.
     /// `None` in production.
@@ -568,8 +568,10 @@ pub struct MetricsEngine {
     /// production.
     pub(super) recent_peer_hook: Option<std::sync::Arc<dyn Fn(PeerEvent) + Send + Sync>>,
     /// Issue #917: how the memory route ended for this engine's instant
-    /// request, set when the route counts it.
+    /// request or range evaluation, set when the route counts it.
     pub(super) recent_outcome: std::sync::Arc<std::sync::OnceLock<super::promql_recent::Outcome>>,
+    /// Issue #917: the evaluations this engine ran.
+    evaluations: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
     /// reports whatever the reads met.
     #[cfg(test)]
@@ -668,13 +670,14 @@ impl MetricsEngine {
             recent_check_hook: None,
             recent_peer_hook: None,
             recent_outcome: std::sync::Arc::new(std::sync::OnceLock::new()),
+            evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
         }
     }
 
-    /// Issue #917: instant queries this engine runs try the memory route
-    /// first.
+    /// Issue #917: instant queries and range evaluations this engine runs
+    /// try the memory route first.
     pub fn with_recent(mut self, route: std::sync::Arc<super::promql_recent::RecentRoute>) -> Self {
         self.recent = Some(route);
         self
@@ -715,9 +718,14 @@ impl MetricsEngine {
     }
 
     /// Issue #917: how the memory route ended for this engine's instant
-    /// request; `None` when it did not count one.
+    /// request or range evaluation; `None` when it did not count one.
     pub fn recent_outcome(&self) -> Option<super::promql_recent::Outcome> {
         self.recent_outcome.get().copied()
+    }
+
+    /// Issue #917: this engine ran an evaluation.
+    pub fn evaluated(&self) -> bool {
+        self.evaluations.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
     /// TEST SEAM (issue #917): `hook` runs on the blocking pool around the
@@ -942,16 +950,25 @@ impl MetricsEngine {
         mut explain: Option<&mut PlanExplain>,
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
-        // Issue #917: an instant query is answered from this server's memory
-        // when it can be, with no statement; a declined one takes the path
-        // below unchanged.
-        if p.step_ms == 0
-            && explain.is_none()
-            && facts.is_none()
+        // Issue #917: an instant query or a range evaluation is answered
+        // from memory when it can be, with no statement; a declined one takes
+        // the path below unchanged.
+        self.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if explain.is_none()
             && let Some(route) = &self.recent
-            && let Some(answer) = self.recent_instant(route, tenant, expr, p).await?
+            && let Some((result, annotations, plan_facts)) =
+                self.recent_eval(route, tenant, expr, p).await?
         {
-            return Ok(answer);
+            if let Some(f) = facts {
+                *f = QueryFacts {
+                    charged_samples: 0,
+                    plan: plan_facts,
+                    reads: ReadMix::Unrouted,
+                    raw: false,
+                };
+            }
+            return Ok((result, annotations));
         }
         let budget = SampleBudget::new(self.config.max_samples);
         let levels = self
@@ -4532,7 +4549,7 @@ fn instant_push_declined(explain: Option<&mut PlanExplain>, reason: super::group
 /// level a selector may read; each selector reads the widest level at most
 /// that whose buckets end at its window edges (`rollup::route`). Issue
 /// #810 (D5): an instant query by its smallest selector range.
-fn request_grid_routing(
+pub(super) fn request_grid_routing(
     plan: &pulsus_promql::QueryPlan,
     p: &MetricQueryParams,
     levels: Option<std::sync::Arc<super::rollup::Levels>>,
@@ -6228,7 +6245,7 @@ fn vector_to_query_result(vector: Vec<InstantSample>) -> QueryResult {
 /// output stays byte-identical (AC5) and no path emits `0.0` for a
 /// histogram.
 /// Issue #778: [`PlanFacts`] of a planned query.
-fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
+pub(super) fn plan_facts_of(plan: &pulsus_promql::QueryPlan) -> PlanFacts {
     let oldest_input_ms = plan
         .selectors
         .iter()

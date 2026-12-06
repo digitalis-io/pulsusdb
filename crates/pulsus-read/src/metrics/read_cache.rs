@@ -987,13 +987,7 @@ pub fn charge(key: &CacheKey, entry: &Entry) -> u64 {
 }
 
 pub(crate) fn histogram_bytes(h: &FloatHistogram) -> usize {
-    use std::mem::size_of;
-    size_of::<FloatHistogram>()
-        + h.positive_spans.capacity() * size_of::<pulsus_model::Span>()
-        + h.negative_spans.capacity() * size_of::<pulsus_model::Span>()
-        + h.positive_buckets.capacity() * size_of::<f64>()
-        + h.negative_buckets.capacity() * size_of::<f64>()
-        + h.custom_values.capacity() * size_of::<f64>()
+    h.bytes()
 }
 
 /// A tail series' points.

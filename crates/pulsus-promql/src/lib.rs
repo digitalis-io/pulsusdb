@@ -26,7 +26,7 @@ pub mod value;
 pub use annotations::{Annotation, AnnotationKind, Annotations, ForcedMonotonicityDetail};
 pub use error::PromqlError;
 pub use eval::aggregation::group_key_of;
-pub use eval::{CancelToken, evaluate, evaluate_cancellable};
+pub use eval::{ByteBound, CancelToken, evaluate, evaluate_cancellable};
 pub use limits::MAX_EXPR_DEPTH;
 pub use math::KahanSum;
 pub use parser::{parse, parse_metric_selector};
