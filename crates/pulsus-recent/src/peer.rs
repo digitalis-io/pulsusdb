@@ -668,9 +668,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_past_the_limit_is_over_the_limit() {
         // Zipped, 64 KiB of noise against a 4 KiB limit.
-        let noise: Vec<u8> = (0..65_536u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let noise: Vec<u8> = (0..65_536)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
             .collect();
+        assert!(
+            crate::wire::gzip(&noise).len() > 4_096,
+            "the zipped answer is past it"
+        );
         let peers = answering("200 OK", "", crate::wire::gzip(&noise)).await;
         let r = call(&peers, 4_096).await;
         assert_eq!(
