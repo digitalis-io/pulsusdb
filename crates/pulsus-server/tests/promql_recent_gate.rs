@@ -2330,9 +2330,15 @@ async fn the_shared_cache_gate() {
     let ranks = bucket_ranks(&series);
     eprintln!("[share gate] {} series", series.len());
 
-    let api = [31_976, 31_977, 31_978];
-    let peer = [31_979, 31_980, 31_981];
+    let a_port: u16 = 31_976;
+    let b_port: u16 = 31_977;
+    let c_port: u16 = 31_978;
+    let a_peer_port: u16 = 31_979;
+    let b_peer_port: u16 = 31_980;
+    let c_peer_port: u16 = 31_981;
     let z_port: u16 = 31_982;
+    let api = [a_port, b_port, c_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port];
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_share")).await;
     let (abc, z, _envs) = share_servers(&db, api, peer, z_port);
     let srv = |i: usize| abc[i].as_ref().expect("runs");
@@ -2680,9 +2686,15 @@ async fn the_rolling_restart_gate() {
     let ranks = bucket_ranks(&series);
     eprintln!("[roll gate] {} series", series.len());
 
-    let api = [31_983, 31_984, 31_985];
-    let peer = [31_986, 31_987, 31_988];
+    let a_port: u16 = 31_983;
+    let b_port: u16 = 31_984;
+    let c_port: u16 = 31_985;
+    let a_peer_port: u16 = 31_986;
+    let b_peer_port: u16 = 31_987;
+    let c_peer_port: u16 = 31_988;
     let z_port: u16 = 31_989;
+    let api = [a_port, b_port, c_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port];
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_roll")).await;
     let (mut abc, z, envs) = share_servers(&db, api, peer, z_port);
 
