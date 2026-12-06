@@ -603,9 +603,14 @@ const ROWS: &[Row] = &[
         check: |c| c.reader.recent_metrics_bytes == ByteSize(64 * 1024 * 1024),
     },
     Row {
-        var: "PULSUS_RECENT_MAX_REQUEST_BYTES",
+        var: "PULSUS_RECENT_REQUEST_WARN_BYTES",
         value: "1MiB",
-        check: |c| c.reader.recent_max_request_bytes == ByteSize(1024 * 1024),
+        check: |c| c.reader.recent_request_warn_bytes == ByteSize(1024 * 1024),
+    },
+    Row {
+        var: "PULSUS_RECENT_REQUEST_LIMIT_BYTES",
+        value: "2GiB",
+        check: |c| c.reader.recent_request_limit_bytes == ByteSize(2 * 1024 * 1024 * 1024),
     },
     Row {
         var: "PULSUS_RECENT_MAX_CONCURRENT",

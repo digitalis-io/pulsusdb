@@ -574,8 +574,16 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
         "reader.recent_max_concurrent"
     );
     assert_eq!(
-        field_of(&[("PULSUS_RECENT_MAX_REQUEST_BYTES", "0")]),
-        "reader.recent_max_request_bytes"
+        field_of(&[("PULSUS_RECENT_REQUEST_WARN_BYTES", "0")]),
+        "reader.recent_request_warn_bytes"
+    );
+    assert_eq!(
+        field_of(&[
+            ("PULSUS_RECENT_REQUEST_WARN_BYTES", "2MiB"),
+            ("PULSUS_RECENT_REQUEST_LIMIT_BYTES", "1MiB"),
+        ]),
+        "reader.recent_request_limit_bytes",
+        "a limit below the warning threshold"
     );
 
     let d = load(&[]).expect("the defaults");
@@ -583,8 +591,12 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
     assert_eq!(d.peer_self, None);
     assert_eq!(d.reader.recent_metrics_bytes, ByteSize(256 * 1024 * 1024));
     assert_eq!(
-        d.reader.recent_max_request_bytes,
-        ByteSize(32 * 1024 * 1024)
+        d.reader.recent_request_warn_bytes,
+        ByteSize(128 * 1024 * 1024)
+    );
+    assert_eq!(
+        d.reader.recent_request_limit_bytes,
+        ByteSize(1024 * 1024 * 1024)
     );
     assert_eq!(d.reader.recent_max_concurrent, 4);
     let off = load(&[("PULSUS_RECENT_METRICS_BYTES", "0")]).expect("0 turns the store off");

@@ -164,7 +164,7 @@ async fn one_series_of_an_18000_series_metric_is_answered_within_the_limit() {
         SERIES as u64,
         "the store holds every series"
     );
-    let route = Arc::new(RecentRoute::new(Arc::clone(&store), 4, LIMIT, None));
+    let route = Arc::new(RecentRoute::new(Arc::clone(&store), 4, LIMIT, LIMIT, None));
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),

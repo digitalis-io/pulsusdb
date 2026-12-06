@@ -244,7 +244,7 @@ impl Server {
     }
 }
 
-const OUTCOMES: [&str; 12] = [
+const OUTCOMES: [&str; 10] = [
     "served",
     "request",
     "peers",
@@ -253,9 +253,7 @@ const OUTCOMES: [&str; 12] = [
     "resolution",
     "incomplete",
     "busy",
-    "over_limit_gather",
-    "over_limit_merge",
-    "over_limit_eval",
+    "over_limit",
     "error",
 ];
 
@@ -555,6 +553,42 @@ async fn served(r: &Rig, q: &str, t: i64, extra: &str) -> String {
     assert_pair(r, q, t, extra, "served", Some(0), None).await
 }
 
+/// `pulsus_recent_request_warnings_total`.
+const WARNINGS: &str = "pulsus_recent_request_warnings_total";
+
+/// **refused(q, limit)** (addendum r2): A answers `422 execution` with the
+/// memory-limit message and sends no statement; Z answers; `over_limit`
+/// +1 and one warning on A.
+async fn refused(r: &Rig, q: &str, t: i64, limit: u64) {
+    let before = r.a.outcomes();
+    let warned = r.a.metric(WARNINGS);
+    let ra = r.a.query(q, t, "");
+    let after = r.a.outcomes();
+    let rz = r.z.query(q, t, "");
+    assert_eq!(ra.status, 422, "{q}: A {}", ra.body);
+    assert_eq!(rz.status, 200, "{q}: Z {}", rz.body);
+    let body: serde_json::Value = serde_json::from_str(&ra.body).expect("a JSON body");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "status": "error",
+            "errorType": "execution",
+            "error": format!(
+                "query needs more than {limit} bytes of memory (PULSUS_RECENT_REQUEST_LIMIT_BYTES)"
+            ),
+        }),
+        "{q}: A's body"
+    );
+    assert_eq!(
+        moved(&before, &after),
+        [("over_limit".to_string(), 1)],
+        "{q}: A's outcomes"
+    );
+    assert_eq!(r.a.metric(WARNINGS), warned + 1, "{q}: one warning");
+    let aa = statements_of(&r.db, &query_id(&ra)).await.len();
+    assert_eq!(aa, 0, "{q}: A's statements");
+}
+
 /// **declined(q, outcome, n)**; `n` `None` is Z's own count.
 async fn declined(r: &Rig, q: &str, t: i64, outcome: &str, n: Option<usize>) -> String {
     assert_pair(r, q, t, "", outcome, n, n).await
@@ -770,10 +804,11 @@ async fn s12_a_query_a_level_serves_declines() {
     assert!(sa[0].contains("metric_samples_60s"), "{}", sa[0]);
 }
 
-/// **S13a**: past the request limit after gathering, the request declines
-/// (`over_limit_gather`).
+/// **S13a** (addendum r2): past the request limit after gathering, the
+/// request is answered `422 execution`, with no statement and one
+/// warning; Z answers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s13a_past_the_limit_after_gathering_declines() {
+async fn s13a_past_the_limit_after_gathering_is_refused() {
     skip_unless_live!();
     let a_port: u16 = 31_944;
     let z_port: u16 = 31_945;
@@ -782,18 +817,21 @@ async fn s13a_past_the_limit_after_gathering_declines() {
         db,
         a_port,
         z_port,
-        &[("PULSUS_RECENT_MAX_REQUEST_BYTES", "1")],
+        &[
+            ("PULSUS_RECENT_REQUEST_WARN_BYTES", "1"),
+            ("PULSUS_RECENT_REQUEST_LIMIT_BYTES", "1"),
+        ],
         &[],
         WAIT_MS,
     );
     let t = load_f50(&r, &[]);
-    declined(&r, S1_QUERY, t, "over_limit_gather", Some(1)).await;
+    refused(&r, S1_QUERY, t, 1).await;
 }
 
-/// **S13f**: a result past the limit declines (`over_limit_eval`) though
-/// what was gathered and merged fit.
+/// **S13f** (addendum r2): a result past the warning threshold is served
+/// from memory, with one warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s13f_a_result_past_the_limit_declines() {
+async fn s13f_a_result_past_the_threshold_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_946;
     let z_port: u16 = 31_947;
@@ -802,7 +840,7 @@ async fn s13f_a_result_past_the_limit_declines() {
         db,
         a_port,
         z_port,
-        &[("PULSUS_RECENT_MAX_REQUEST_BYTES", "65536")],
+        &[("PULSUS_RECENT_REQUEST_WARN_BYTES", "65536")],
         &[],
         WAIT_MS,
     );
@@ -811,7 +849,9 @@ async fn s13f_a_result_past_the_limit_declines() {
         "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
         "x".repeat(4_000)
     );
-    declined(&r, &q, t, "over_limit_eval", Some(1)).await;
+    let warned = r.a.metric(WARNINGS);
+    served(&r, &q, t, "").await;
+    assert_eq!(r.a.metric(WARNINGS), warned + 1, "one warning");
 }
 
 /// **S13g**: the default limit admits what S13a's refuses.

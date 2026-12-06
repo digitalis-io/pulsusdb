@@ -439,6 +439,16 @@ struct Sent {
     expect: Expect,
 }
 
+/// The defaults of `PULSUS_RECENT_REQUEST_WARN_BYTES` and
+/// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+fn recent_defaults() -> (u64, u64) {
+    let r = pulsus_config::ReaderConfig::default();
+    (
+        r.recent_request_warn_bytes.0,
+        r.recent_request_limit_bytes.0,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
     /// R 0, O at least 1.
@@ -451,6 +461,8 @@ enum Expect {
     DeclinedAsO,
     /// R 0, O exactly `n`.
     ServedExactly(u64),
+    /// R refused with 0 statements, O at least 1.
+    Refused,
 }
 
 async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
@@ -467,7 +479,14 @@ async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
         MetricWriterTables::metrics_default(),
         Arc::clone(&store),
     );
-    let route = Arc::new(RecentRoute::new(Arc::clone(&store), slots, 16 << 20, None));
+    let (warn, limit) = recent_defaults();
+    let route = Arc::new(RecentRoute::new(
+        Arc::clone(&store),
+        slots,
+        warn,
+        limit,
+        None,
+    ));
     H2 {
         db,
         bootstrap,
@@ -764,6 +783,72 @@ impl H2 {
         assert_eq!(moved, [(outcome.label(), 1)], "{query}: the outcomes moved");
     }
 
+    /// **refused(q, limit)** (addendum r2): R answers `422 execution` with
+    /// the memory-limit message and sends nothing; O, the database control,
+    /// answers; `over_limit` +1 and nothing else moved. Returns the warnings
+    /// R's request counted.
+    async fn refused(&self, query: &str, t: i64, lookback_ms: Option<i64>, limit: u64) -> u64 {
+        let (rc, oc) = (self.comment("r"), self.comment("o"));
+        let before = outcomes(&self.route);
+        let warned = self.route.warnings_total();
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let p = MetricQueryParams {
+            start_ms: t,
+            end_ms: t,
+            step_ms: 0,
+        };
+        let r = self
+            .engine(true, lookback_ms, &rc, None, None, None)
+            .await
+            .query(&self.tenant, &expr, &p)
+            .await;
+        let after = outcomes(&self.route);
+        let warnings = self.route.warnings_total() - warned;
+        let Err(e) = r else {
+            panic!("{query}: R answered");
+        };
+        let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        assert_eq!(status.as_u16(), 422, "{query}: R's status");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "error",
+                "errorType": "execution",
+                "error": format!(
+                    "query needs more than {limit} bytes of memory \
+                     (PULSUS_RECENT_REQUEST_LIMIT_BYTES)"
+                ),
+            }),
+            "{query}: R's body"
+        );
+        assert_eq!(
+            moved(&before, &after),
+            [("over_limit", 1)],
+            "{query}: the outcomes moved"
+        );
+        let o = Self::ask(
+            &self.engine(false, lookback_ms, &oc, None, None, None).await,
+            &self.tenant,
+            query,
+            t,
+            None,
+        )
+        .await;
+        assert!(o.ok, "{query}: O failed: {}", o.text());
+        self.sent.lock().expect("sent").push(Sent {
+            query: query.to_string(),
+            r: rc,
+            o: oc,
+            expect: Expect::Refused,
+        });
+        warnings
+    }
+
     /// The statements each comment sent, read once the query log stops
     /// changing.
     async fn statement_counts(&self, comments: &[String]) -> HashMap<String, u64> {
@@ -852,6 +937,10 @@ impl H2 {
                 Expect::ServedExactly(want) => {
                     assert_eq!(r, 0, "{}: R sent {r} statements", s.query);
                     assert_eq!(o, want, "{}: O's statements", s.query);
+                }
+                Expect::Refused => {
+                    assert_eq!(r, 0, "{}: R sent {r} statements", s.query);
+                    assert!(o >= 1, "{}: O sent none", s.query);
                 }
             }
         }
@@ -1302,13 +1391,20 @@ async fn s17_a_series_newer_than_the_cache_pass_declines() {
 
 /// The merged series' vector counts against the request limit: 513
 /// one-sample series at a 256 KiB limit hold about 340 KB once merged,
-/// so the request declines before copying.
+/// so the request is refused before copying.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s18_the_merged_vector_counts_against_the_limit() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S18, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, None));
+    let limit = 256 * 1024;
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        limit,
+        limit,
+        None,
+    ));
     let samples: Vec<Push> = (0..513)
         .map(|i| Push {
             metric: "probe_load".into(),
@@ -1324,14 +1420,8 @@ async fn s18_the_merged_vector_counts_against_the_limit() {
         .collect();
     h.push(&samples).await;
     h.settle().await;
-    h.declined(
-        "count(probe_load)",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        None,
-    )
-    .await;
+    let warned = h.refused("count(probe_load)", t, LOOKBACK_15S, limit).await;
+    assert_eq!(warned, 1, "one warning");
     h.finish().await;
 }
 
@@ -1441,8 +1531,10 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
 
 /// The shared secret of every H2c server: 20 bytes.
 const SECRET: &str = "peer-secret-01234567";
-/// The listeners' limit, and R's.
-const PEER_LIMIT: u64 = 32 << 20;
+/// The listeners' limit: the default `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+fn peer_limit() -> u64 {
+    recent_defaults().1
+}
 
 /// A server of H2c besides A: its store and writer, and its listener.
 struct Node {
@@ -1492,7 +1584,7 @@ impl Node {
             tls: None,
             server: tokio::spawn(async {}),
         };
-        node.serve(PEER_LIMIT).await;
+        node.serve(peer_limit()).await;
         node
     }
 
@@ -1513,7 +1605,7 @@ impl Node {
         std::mem::replace(&mut self.writer, writer)
             .shutdown(Duration::from_secs(5))
             .await;
-        self.serve(PEER_LIMIT).await;
+        self.serve(peer_limit()).await;
     }
 
     /// (Re)binds the listener with `limit`.
@@ -1589,8 +1681,8 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     if tls_server.is_some() {
         b.tls = tls_server.clone();
         c.tls = tls_server;
-        b.serve(PEER_LIMIT).await;
-        c.serve(PEER_LIMIT).await;
+        b.serve(peer_limit()).await;
+        c.serve(peer_limit()).await;
     }
     let peers = Peers::new(PeerConfig {
         me: "a".to_string(),
@@ -1611,10 +1703,12 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     let clock = opts
         .clock
         .unwrap_or_else(|| ManualClock::new() as Arc<dyn PeerClock>);
+    let (warn, limit) = recent_defaults();
     let route = RecentRoute::new(
         Arc::clone(&h.store),
         4,
-        PEER_LIMIT,
+        warn,
+        limit,
         Some(Arc::clone(&peers)),
     )
     .with_clock(clock);
@@ -2008,9 +2102,10 @@ fn counting_hook() -> (Arc<AtomicU64>, Arc<dyn Fn() + Send + Sync>) {
 }
 
 /// **S13b**: the caller counts each peer's answer as it decodes it; two
-/// answers together past the limit decline before its own store is read.
+/// answers together past the limit are refused before its own store is
+/// read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
+async fn s13b_two_answers_past_the_limit_are_refused_before_the_local_read() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2c(&promql_recent_dbs::S13B, Opts::default()).await;
@@ -2054,8 +2149,14 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         "the merged prediction fits: {merged_pred} of {limit}"
     );
     h.h.route = Arc::new(
-        RecentRoute::new(Arc::clone(&h.h.store), 4, limit, Some(Arc::clone(&h.peers)))
-            .with_clock(ManualClock::new()),
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            limit,
+            limit,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
     );
     let (calls, hook) = counting_hook();
     h.h.check_hook = Some(hook);
@@ -2066,14 +2167,10 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         served(&h.b, ServedResult::OverLimit),
         served(&h.c, ServedResult::OverLimit),
     ];
-    h.h.declined(
-        "sum(sum_over_time(w[10m]))",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        Some(1),
-    )
-    .await;
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, limit)
+            .await;
+    assert_eq!(warned, 1, "one warning");
     h.h.check_hook = None;
     assert_eq!(
         [
@@ -2119,25 +2216,22 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
     let ids = h.ids_of("w");
     let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, t - 600_000, t));
     assert_eq!(b_bytes, 1_200 * 32, "B holds every sample of w");
-    assert!(b_bytes < PEER_LIMIT, "within B's own limit");
+    assert!(b_bytes < peer_limit(), "within B's own limit");
     h.h.route = Arc::new(
         RecentRoute::new(
             Arc::clone(&h.h.store),
             4,
+            b_bytes / 2,
             b_bytes / 2,
             Some(Arc::clone(&h.peers)),
         )
         .with_clock(ManualClock::new()),
     );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    h.h.declined(
-        "sum(sum_over_time(w[10m]))",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        Some(1),
-    )
-    .await;
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, b_bytes / 2)
+            .await;
+    assert_eq!(warned, 1, "one warning");
     assert_eq!(
         h.b.peers.served_total(ServedResult::OverLimit),
         before + 1,
@@ -2147,7 +2241,7 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
 }
 
 /// **S13f**: a peer refuses an answer past its own limit, though within
-/// the caller's allowance.
+/// the caller's allowance; the caller answers `422`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s13f_a_peer_refuses_past_its_own_limit() {
     skip_unless_live!();
@@ -2161,8 +2255,11 @@ async fn s13f_a_peer_refuses_past_its_own_limit() {
     assert!(b_bytes > 0, "B holds samples of m");
     h.b.serve(b_bytes / 2).await;
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
-        .await;
+    // A's own count stays far below its threshold: no warning.
+    let warned =
+        h.h.refused(S1_QUERY, t, LOOKBACK_15S, recent_defaults().1)
+            .await;
+    assert_eq!(warned, 0, "A never passed its threshold");
     assert_eq!(h.b.peers.served_total(ServedResult::OverLimit), before + 1);
     h.finish().await;
 }
@@ -2407,10 +2504,12 @@ async fn s26_the_peer_calls_use_tls() {
     })
     .await;
     assert_eq!(public.calls_total("b", Call::Summary, CallResult::Ok), 0);
+    let (warn, limit) = recent_defaults();
     h.h.route = Arc::new(RecentRoute::new(
         Arc::clone(&h.h.store),
         4,
-        PEER_LIMIT,
+        warn,
+        limit,
         Some(Arc::clone(&public)),
     ));
     h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Peers, Some(1))
@@ -2487,7 +2586,8 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S28, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 32 << 20, None));
+    let (warn, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, warn, limit, None));
     let wide: Vec<Push> = (0..18_000)
         .map(|i| Push {
             metric: "wide".to_string(),
@@ -3570,59 +3670,48 @@ async fn s12r_a_tail_of_a_level_request_declines() {
     h.finish().await;
 }
 
-/// The phases an evaluation hook saw.
-fn after_hook() -> (Arc<Mutex<Vec<EvalPhase>>>, RecentEvalHook) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let hook: RecentEvalHook = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |phase| seen.lock().expect("seen").push(phase))
-    };
-    (seen, hook)
-}
-
-/// **S13r**: a range evaluation whose first step passes the limit stops at
-/// the second step's check and declines (`over_limit_eval`).
+/// **S13r** (addendum r2): a range evaluation whose first step passes the
+/// warning threshold carries on and is served from memory, with one
+/// warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13r_a_range_evaluation_stops_at_the_step_past_the_limit() {
+async fn s13r_a_range_evaluation_past_the_threshold_is_served() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S13R, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 65_536, None));
+    let (_, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        65_536,
+        limit,
+        None,
+    ));
     h.push(&f50(t)).await;
     h.settle().await;
-    let (seen, hook) = after_hook();
     let q = format!(
         "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
         "x".repeat(4_000)
     );
-    h.declined_range(
+    let warned = h.route.warnings_total();
+    h.served_range(
         &q,
         range(t - 30_000, t, 1_000),
         LOOKBACK_15S,
-        RangeOpts {
-            eval_hook: Some(hook),
-            ..RangeOpts::default()
-        },
-        Outcome::OverLimitEval,
+        RangeOpts::default(),
         1,
     )
     .await;
-    assert_eq!(
-        seen.lock().expect("seen").last(),
-        Some(&EvalPhase::After { cancelled: true }),
-        "the evaluation stopped"
-    );
-    assert_eq!(h.route.last_bound().1, 1, "one step charged");
+    assert_eq!(h.route.warnings_total(), warned + 1, "one warning");
+    assert_eq!(h.route.last_bound().1, 31, "every step charged");
     h.finish().await;
 }
 
-/// **S13r, last step**: a crossing on the last step declines
-/// (`over_limit_eval`) though the merged series and the result fit: `m`
-/// over 17 steps is served at the default limit, then asked again with the
-/// limit one byte below what that evaluation held, so only the last step's
-/// charge passes it.
+/// **S13r, last step** (addendum r2): a crossing of the warning threshold
+/// on the last step is served: `m` over 17 steps is served at the default
+/// settings, then asked again with the threshold one byte below what that
+/// evaluation held, so only the last step's charge passes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13r_a_crossing_on_the_last_step_declines() {
+async fn s13r_a_crossing_on_the_last_step_is_served() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S13RL, 4, now_ms() - 3_600_000).await;
@@ -3633,21 +3722,61 @@ async fn s13r_a_crossing_on_the_last_step_declines() {
         .await;
     let (held, charges) = h.route.last_bound();
     assert_eq!(charges, 17, "seventeen steps charged");
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, held - 1, None));
-    h.declined_range(
-        "m",
-        p,
-        LOOKBACK_15S,
-        RangeOpts::default(),
-        Outcome::OverLimitEval,
-        1,
-    )
-    .await;
+    let (_, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        held - 1,
+        limit,
+        None,
+    ));
+    h.served_range("m", p, LOOKBACK_15S, RangeOpts::default(), 1)
+        .await;
+    assert_eq!(h.route.warnings_total(), 1, "one warning");
     assert_eq!(
         h.route.last_bound(),
         (held, 17),
-        "every step evaluated, the last one past the limit"
+        "every step evaluated, the last one past the threshold"
     );
+    h.finish().await;
+}
+
+/// **T-R1** (addendum r1, kept by r2): `sum by (instance)` over 6,000
+/// instances spread over three servers, a range of 21 steps, is served
+/// from memory at the default settings, with no warning. It used to pass a
+/// 32 MiB limit on the series-first route and go to the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_sum_over_6000_instances_is_served_from_memory() {
+    skip_unless_live!();
+    let mut h = h2c(&promql_recent_dbs::TR1, Opts::default()).await;
+    let t = now_ms() - 1_000;
+    for peer in 0..3 {
+        let rows: Vec<Push> = (peer..6_000)
+            .step_by(3)
+            .map(|i| Push {
+                metric: "m".into(),
+                labels: vec![("instance".into(), i.to_string())],
+                floats: (0..30)
+                    .map(|k| (t - (29 - k) * 15_000, (k as f64).to_bits()))
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        h.push_to(peer, &rows).await;
+    }
+    h.h.settle().await;
+    let warned = h.h.route.warnings_total();
+    let (_, moved) =
+        h.h.pair_range(
+            "sum by (instance) (rate(m[5m]))",
+            range(t - 300_000, t, 15_000),
+            LOOKBACK_15S,
+            RangeOpts::default(),
+            Expect::ServedExactly(1),
+        )
+        .await;
+    assert_eq!(moved, [("served", 1)], "the range outcomes moved");
+    assert_eq!(h.h.route.warnings_total(), warned, "no warning");
     h.finish().await;
 }
 

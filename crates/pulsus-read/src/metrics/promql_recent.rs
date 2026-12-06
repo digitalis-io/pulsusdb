@@ -63,13 +63,16 @@ pub enum Outcome {
     OverLimitMerge,
     /// The merged series and the result passed it.
     OverLimitEval,
+    /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES` and was
+    /// refused.
+    OverLimit,
     /// Planning or evaluation failed.
     Error,
 }
 
 impl Outcome {
     /// Every outcome, in the order of [`Outcome::label`].
-    pub const ALL: [Outcome; 12] = [
+    pub const ALL: [Outcome; 13] = [
         Outcome::Served,
         Outcome::Request,
         Outcome::Peers,
@@ -81,11 +84,12 @@ impl Outcome {
         Outcome::OverLimitGather,
         Outcome::OverLimitMerge,
         Outcome::OverLimitEval,
+        Outcome::OverLimit,
         Outcome::Error,
     ];
 
     /// The number of outcomes.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
     /// The `outcome` label.
     pub fn label(self) -> &'static str {
@@ -101,6 +105,7 @@ impl Outcome {
             Outcome::OverLimitGather => "over_limit_gather",
             Outcome::OverLimitMerge => "over_limit_merge",
             Outcome::OverLimitEval => "over_limit_eval",
+            Outcome::OverLimit => "over_limit",
             Outcome::Error => "error",
         }
     }
@@ -116,8 +121,12 @@ pub struct RecentRoute {
     pub store: Arc<PromqlStore>,
     /// `PULSUS_RECENT_MAX_CONCURRENT`.
     slots: Arc<tokio::sync::Semaphore>,
-    /// `PULSUS_RECENT_MAX_REQUEST_BYTES`.
-    max_request_bytes: u64,
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES`.
+    warn_bytes: u64,
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    limit_bytes: u64,
+    /// `pulsus_recent_request_warnings_total`.
+    warnings: AtomicU64,
     /// The other servers `PULSUS_PEERS` lists; `None` on a single server.
     peers: Option<Arc<Peers>>,
     /// The clock the peer deadline is measured on.
@@ -139,13 +148,16 @@ impl RecentRoute {
     pub fn new(
         store: Arc<PromqlStore>,
         max_concurrent: usize,
-        max_request_bytes: u64,
+        warn_bytes: u64,
+        limit_bytes: u64,
         peers: Option<Arc<Peers>>,
     ) -> Self {
         RecentRoute {
             store,
             slots: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
-            max_request_bytes,
+            warn_bytes,
+            limit_bytes,
+            warnings: AtomicU64::new(0),
             peers,
             clock: Arc::new(TokioClock),
             outcomes: Default::default(),
@@ -218,8 +230,20 @@ impl RecentRoute {
             (bound.held(), bound.charges());
     }
 
-    pub(crate) fn max_request_bytes(&self) -> u64 {
-        self.max_request_bytes
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES`.
+    pub fn warn_bytes(&self) -> u64 {
+        self.warn_bytes
+    }
+
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    pub fn limit_bytes(&self) -> u64 {
+        self.limit_bytes
+    }
+
+    /// `pulsus_recent_request_warnings_total`: requests that passed the
+    /// warning threshold.
+    pub fn warnings_total(&self) -> u64 {
+        self.warnings.load(Ordering::Relaxed)
     }
 
     /// TEST SEAM: the peer deadline is measured on `clock`.
@@ -698,25 +722,22 @@ pub(crate) enum Kind {
 pub(crate) enum Verdict {
     Served,
     Declined(Outcome),
+    /// It passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES` before it finished.
+    Refused,
     /// The client is gone.
     Gone,
 }
 
-/// The verdict on an evaluation: its result, whether its byte bound
-/// tripped, and the merged series' and result's bytes against `limit`.
-pub(crate) fn eval_verdict<T>(
-    result: &Result<T, ReadError>,
-    tripped: bool,
-    post_bytes: u64,
-    limit: u64,
-) -> Verdict {
+/// The verdict on an evaluation: its result, and whether its byte bound
+/// tripped.
+pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> Verdict {
     match result {
         Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => {
             Verdict::Declined(Outcome::OverLimitEval)
         }
         Err(ReadError::Promql(PromqlError::Cancelled)) => Verdict::Gone,
         Err(_) => Verdict::Declined(Outcome::Error),
-        Ok(_) if tripped || post_bytes > limit => Verdict::Declined(Outcome::OverLimitEval),
+        Ok(_) if tripped => Verdict::Declined(Outcome::OverLimitEval),
         Ok(_) => Verdict::Served,
     }
 }
@@ -804,7 +825,7 @@ impl MetricsEngine {
         {
             return decline(Outcome::Peers);
         }
-        let limit = route.max_request_bytes();
+        let limit = route.limit_bytes();
         let mut observed = RequestBytes { route, bytes: None };
         // 5 (Q1), guard 1: every selector names one metric and the label
         // cache lists its series. The guard ends with this call.
@@ -1225,7 +1246,7 @@ impl MetricsEngine {
         // merged series' bytes, and the evaluation stops at the next step
         // once they pass the limit.
         let plan_facts = super::exec::plan_facts_of(&plan);
-        let bound = ByteBound::new(merged, limit);
+        let bound = ByteBound::new(merged, route.warn_bytes(), limit);
         let hook = self.recent_eval_hook.clone();
         let evaluated = {
             let bound = Arc::clone(&bound);
@@ -1260,9 +1281,13 @@ impl MetricsEngine {
             Err(_) => 0,
         };
         observed.saw(evaluated_bytes);
-        match eval_verdict(&evaluated, bound.tripped(), evaluated_bytes, limit) {
+        match eval_verdict(&evaluated, bound.tripped()) {
+            Verdict::Served if evaluated_bytes > limit => {
+                return decline(Outcome::OverLimitEval);
+            }
             Verdict::Served => {}
             Verdict::Declined(outcome) => return decline(outcome),
+            Verdict::Refused => return decline(Outcome::OverLimitEval),
             Verdict::Gone => return Err(ReadError::Promql(PromqlError::Cancelled)),
         }
         let (value, annotations) = evaluated?;
@@ -1280,39 +1305,43 @@ impl MetricsEngine {
 mod tests {
     use super::*;
 
-    /// **V1**: a bound tripped on the last step declines though the
-    /// result's own count fits; a cancel without it is the client gone.
+    /// **V1** (addendum r2): an evaluation stopped by the bound is
+    /// refused; one that finished is served, its bound tripped or not; a
+    /// cancel without the bound is the client gone.
     #[test]
-    fn the_verdict_reads_the_bound_and_the_count() {
+    fn the_verdict_reads_the_bound() {
         let ok: Result<(), ReadError> = Ok(());
         let cancelled: Result<(), ReadError> = Err(ReadError::Promql(PromqlError::Cancelled));
-        let limit = 1_000;
+        let failed: Result<(), ReadError> = Err(ReadError::Promql(PromqlError::Unsupported {
+            construct: "x".into(),
+        }));
+        assert_eq!(eval_verdict(&cancelled, true), Verdict::Refused);
+        assert_eq!(eval_verdict(&cancelled, false), Verdict::Gone);
         assert_eq!(
-            eval_verdict(&ok, true, 10, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
+            eval_verdict(&failed, false),
+            Verdict::Declined(Outcome::Error)
         );
         assert_eq!(
-            eval_verdict(&cancelled, true, 0, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
+            eval_verdict(&ok, true),
+            Verdict::Served,
+            "a result that exists"
         );
-        assert_eq!(eval_verdict(&cancelled, false, 0, limit), Verdict::Gone);
-        assert_eq!(
-            eval_verdict(&ok, false, limit + 1, limit),
-            Verdict::Declined(Outcome::OverLimitEval)
-        );
-        assert_eq!(eval_verdict(&ok, false, limit, limit), Verdict::Served);
+        assert_eq!(eval_verdict(&ok, false), Verdict::Served);
     }
 
-    /// The merged series' charge holds the vector's own slots: 46,000
-    /// one-sample series with seven labels each hold more than the 32 MiB
-    /// default, so the route declines them.
+    /// The merged series' charge holds the vector's own slots: one-sample
+    /// series with seven labels each, 46,000 for every 32 MiB of the
+    /// default `PULSUS_RECENT_REQUEST_WARN_BYTES`, hold more than it.
     #[test]
     fn the_merge_charge_holds_the_vectors_slots() {
-        let limit: u64 = 32 << 20;
+        let warn = pulsus_config::ReaderConfig::default()
+            .recent_request_warn_bytes
+            .0;
+        let n = 46_000 * warn / (32 << 20);
         let name = "workload_load";
         let mut rows = Vec::new();
         let mut labels = HashMap::new();
-        for i in 0..46_000 {
+        for i in 0..n {
             let pod = format!("worker-{i}");
             let set = LabelSet::from_verbatim(
                 [
@@ -1350,8 +1379,8 @@ mod tests {
             .sum();
         assert_eq!(merged_bytes(&series), inner + slots);
         assert!(
-            merged_bytes(&series) > limit,
-            "{} within {limit}",
+            merged_bytes(&series) > warn,
+            "{} within {warn}",
             merged_bytes(&series)
         );
     }
@@ -1624,7 +1653,7 @@ mod tests {
     /// input.
     fn mb1c_run(input: &(pulsus_promql::QueryPlan, SeriesData, u64), limit: u64) -> Mb1cRun {
         let (planned, data, merged) = input;
-        let bound = ByteBound::new(*merged, limit);
+        let bound = ByteBound::new(*merged, limit, limit);
         let r = pulsus_promql::evaluate_cancellable(
             planned,
             data,
@@ -1638,60 +1667,33 @@ mod tests {
         (r, bound.tripped(), post, bound.held(), bound.charges())
     }
 
-    /// **MB1 (c), issue #917**: G3 from memory with a limit one byte below
-    /// what its evaluation holds declines `over_limit_eval`, including when
-    /// the trip falls on the prepared node's last output step.
+    /// **MB1 (c)** (addendum r2): a root `rate` whose last charge, the
+    /// finalizer's matrix, passes a limit one byte below what it holds has
+    /// its answer and is served; G3 at the same margin is stopped mid-run,
+    /// since its last steps add no bytes and a check follows the trip, and
+    /// is refused. Both through E1's fixture.
     #[test]
-    fn g3_one_byte_over_the_limit_declines_over_limit_eval() {
+    fn a_finished_answer_is_served_and_a_stopped_one_refused() {
+        let input = mb1c_input_of(e1::QUERIES[2].1);
+        let (want, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        assert!(tripped, "root rate: tripped");
+        assert_eq!(eval_verdict(&r, tripped), Verdict::Served, "root rate");
+        assert_eq!(
+            format!("{:?}", r.map(|(v, _)| v)),
+            format!("{:?}", want.map(|(v, _)| v)),
+            "root rate: the unbounded answer"
+        );
+
         let input = mb1c_input();
         let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
         assert!(!tripped);
-        let (r, tripped, post, _, _) = mb1c_run(&input, held - 1);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
         assert_eq!(
-            eval_verdict(&r, tripped, post, held - 1),
-            Verdict::Declined(Outcome::OverLimitEval),
-            "a limit one byte below the final held"
-        );
-
-        // The charge that ends the prepared node: one per series, then one
-        // per output step.
-        let last_output = (e1::SERIES + 21) as u64;
-        // The largest limit that trips at or before it, by bisection on
-        // the charge that trips.
-        let (mut lo, mut hi) = (0u64, held);
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            let (_, _, _, _, charges) = mb1c_run(&input, mid);
-            if charges <= last_output {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let (r, tripped, post, _, charges) = mb1c_run(&input, lo);
-        assert_eq!(
-            charges, last_output,
-            "the trip falls on the last output step"
-        );
-        assert_eq!(
-            eval_verdict(&r, tripped, post, lo),
-            Verdict::Declined(Outcome::OverLimitEval),
-            "a trip on the last output step"
-        );
-
-        // G3's last charges are the step loop's, and its last step adds no
-        // bytes, so a trip there is always followed by a check. The root
-        // `rate`'s last charge, the finalizer's matrix, has none after it:
-        // the evaluation returns its answer with the bound tripped.
-        let input = mb1c_input_of(e1::QUERIES[2].1);
-        let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
-        assert!(!tripped);
-        let (r, tripped, post, _, _) = mb1c_run(&input, held - 1);
-        assert!(r.is_ok() && tripped, "an answer with the bound tripped");
-        assert_eq!(
-            eval_verdict(&r, tripped, post, held - 1),
-            Verdict::Declined(Outcome::OverLimitEval),
-            "a root rate tripped on its last charge"
+            eval_verdict(&r, tripped),
+            Verdict::Refused,
+            "G3, a mid-run trip"
         );
     }
 }

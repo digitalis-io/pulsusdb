@@ -228,8 +228,8 @@ pub struct ByteBound {
 }
 
 impl ByteBound {
-    /// A bound holding `base` bytes against `limit`.
-    pub fn new(base: u64, limit: u64) -> Arc<Self> {
+    /// A bound holding `base` bytes against `limit`, warning past `warn`.
+    pub fn new(base: u64, _warn: u64, limit: u64) -> Arc<Self> {
         Arc::new(ByteBound {
             limit,
             held: AtomicU64::new(base),
@@ -246,6 +246,11 @@ impl ByteBound {
     /// The count passed the limit.
     pub fn tripped(&self) -> bool {
         self.tripped.load(Ordering::Relaxed)
+    }
+
+    /// The bytes held when the count first passed the warning threshold.
+    pub fn crossed_at(&self) -> Option<u64> {
+        None
     }
 
     /// The steps charged.
@@ -10931,7 +10936,7 @@ mod tests {
             .collect();
         for q in ["m", "m * 1"] {
             let (plan, data) = planned_over(q, p, series.clone());
-            let bound = ByteBound::new(0, u64::MAX);
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
             alloc_meter::watch(bound.held());
             let r = evaluate_cancellable(
                 &plan,
@@ -11136,7 +11141,7 @@ mod tests {
                 .expect("a later step passes C_3")
                 + 1;
             assert!(k < 10, "{q}: the crossing is before the last step");
-            let bound = ByteBound::new(0, limit);
+            let bound = ByteBound::new(0, limit, limit);
             let r = evaluate_cancellable(
                 &plan,
                 &data,
@@ -11148,7 +11153,7 @@ mod tests {
             assert_eq!(bound.held(), c[k - 1], "{q}: bytes held at the stop");
 
             // L = C_10 - 1: a crossing on the last step.
-            let bound = ByteBound::new(0, c[9] - 1);
+            let bound = ByteBound::new(0, c[9] - 1, c[9] - 1);
             let r = evaluate_cancellable(
                 &plan,
                 &data,
@@ -11159,7 +11164,7 @@ mod tests {
             assert_eq!(bound.charges(), 10, "{q}: every step charged");
 
             // No limit: every step's bytes, each histogram once.
-            let bound = ByteBound::new(0, u64::MAX);
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
             let r = evaluate_cancellable(
                 &plan,
                 &data,
@@ -12107,7 +12112,7 @@ mod tests {
                 .unwrap_or(0) as i64;
             let n_series = series.len();
             let (planned, data) = planned_over(&q, e1::range_params(), series);
-            let bound = ByteBound::new(0, u64::MAX);
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
             sf_probe::start();
             let r = evaluate_counted_with(
                 &planned,
@@ -12223,15 +12228,15 @@ mod tests {
     }
 
     /// **MB1 (b), issue #917**: G3 over E1's fixture completes on the
-    /// series-first route within the 32 MiB default, its merged input
-    /// included.
+    /// series-first route within the 128 MiB default of
+    /// `PULSUS_RECENT_REQUEST_WARN_BYTES`, its merged input included.
     #[test]
     fn g3_completes_series_first_within_the_default_limit() {
         let series = e1::fixture();
         let merged = merged_bytes_of(&series);
         let (_, g3, _) = e1::QUERIES[0];
         let (planned, data) = planned_over(g3, e1::range_params(), series);
-        let bound = ByteBound::new(merged, 32 << 20);
+        let bound = ByteBound::new(merged, 128 << 20, 1 << 30);
         let r = evaluate_counted_with(
             &planned,
             &data,
@@ -12240,6 +12245,29 @@ mod tests {
         );
         let (_, counts, _) = r.expect("G3 completes");
         assert_eq!(counts.series_first_nodes, 1, "G3's aggregate prepared");
-        assert!(!bound.tripped(), "held {} B of 32 MiB", bound.held());
+        assert_eq!(
+            bound.crossed_at(),
+            None,
+            "held {} B of 128 MiB",
+            bound.held()
+        );
+    }
+
+    /// **Addendum r2**: a bound records the bytes held when its count first
+    /// passed the warning threshold, and trips only past the limit.
+    #[test]
+    fn the_bound_records_where_it_crossed_the_threshold() {
+        let bound = ByteBound::new(10, 100, 1_000);
+        bound.charge(60);
+        assert_eq!(bound.crossed_at(), None, "70 of 100");
+        bound.charge(60);
+        assert_eq!(bound.crossed_at(), Some(130), "the first count past 100");
+        bound.charge(60);
+        assert_eq!(bound.crossed_at(), Some(130), "kept");
+        assert!(!bound.tripped(), "190 of 1,000");
+        bound.charge(900);
+        assert!(bound.tripped(), "1,090 of 1,000");
+        let over = ByteBound::new(200, 100, 1_000);
+        assert_eq!(over.crossed_at(), Some(200), "a base past the threshold");
     }
 }

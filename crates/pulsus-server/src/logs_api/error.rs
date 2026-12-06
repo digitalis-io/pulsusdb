@@ -232,7 +232,8 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         ) => (StatusCode::BAD_REQUEST, reason.to_string()),
         ReadError::QueryTooBroad(_)
         | ReadError::NamelessSelectorUnresolvable { .. }
-        | ReadError::HistogramResultUnsupported => {
+        | ReadError::HistogramResultUnsupported
+        | ReadError::RecentMemoryLimit { .. } => {
             (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
         }
         // M7-A5a: a histogram-decode failure is a metrics-only data-

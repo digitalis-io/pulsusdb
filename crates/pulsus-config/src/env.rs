@@ -609,7 +609,8 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
         cfg.reader.recent_metrics_bytes = parse_size("PULSUS_RECENT_METRICS_BYTES", &v)?;
     }
     if let Some(v) = read("PULSUS_RECENT_MAX_REQUEST_BYTES") {
-        cfg.reader.recent_max_request_bytes = parse_size("PULSUS_RECENT_MAX_REQUEST_BYTES", &v)?;
+        cfg.reader.recent_request_warn_bytes = parse_size("PULSUS_RECENT_MAX_REQUEST_BYTES", &v)?;
+        cfg.reader.recent_request_limit_bytes = cfg.reader.recent_request_warn_bytes;
     }
     if let Some(v) = read("PULSUS_RECENT_MAX_CONCURRENT") {
         cfg.reader.recent_max_concurrent = parse_int("PULSUS_RECENT_MAX_CONCURRENT", &v)?;

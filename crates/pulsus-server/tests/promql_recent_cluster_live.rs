@@ -251,7 +251,7 @@ impl Server {
     }
 }
 
-const OUTCOMES: [&str; 12] = [
+const OUTCOMES: [&str; 10] = [
     "served",
     "request",
     "peers",
@@ -260,9 +260,7 @@ const OUTCOMES: [&str; 12] = [
     "resolution",
     "incomplete",
     "busy",
-    "over_limit_gather",
-    "over_limit_merge",
-    "over_limit_eval",
+    "over_limit",
     "error",
 ];
 

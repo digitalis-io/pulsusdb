@@ -1267,7 +1267,7 @@ pub fn validate(cfg: &Config) -> Result<(), ConfigError> {
     }
     // Issue #917: the peer list and the recent store.
     validate_peers(cfg)?;
-    if cfg.reader.recent_max_request_bytes.0 == 0 {
+    if cfg.reader.recent_request_warn_bytes.0 == 0 {
         return Err(value_err(
             "reader.recent_max_request_bytes",
             "must be at least 1",
