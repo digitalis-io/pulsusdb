@@ -3,6 +3,11 @@
 //! only crate that resolves/fetches and then calls into this one
 //! (`plan` -> `evaluate`).
 
+// Issue #917: the evaluator's tests read gate E1's fixture from its
+// example program, which names this crate.
+#[cfg(test)]
+extern crate self as pulsus_promql;
+
 pub mod annotations;
 pub mod error;
 pub mod eval;

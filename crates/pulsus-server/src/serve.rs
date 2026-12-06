@@ -168,7 +168,8 @@ pub async fn run(config: Config) -> ExitCode {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
             config.reader.recent_max_concurrent,
-            config.reader.recent_max_request_bytes.0,
+            config.reader.recent_request_warn_bytes.0,
+            config.reader.recent_request_limit_bytes.0,
             peers.clone(),
         ))
     });
@@ -287,7 +288,7 @@ pub async fn run(config: Config) -> ExitCode {
             slots: Arc::new(tokio::sync::Semaphore::new(
                 config.reader.peer_max_concurrent,
             )),
-            limit: config.reader.recent_max_request_bytes.0,
+            limit: config.reader.recent_request_limit_bytes.0,
             hold: None,
         };
         match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {

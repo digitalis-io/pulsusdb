@@ -27,7 +27,7 @@ pub(crate) struct PeerState {
     pub peers: Arc<Peers>,
     /// `PULSUS_PEER_MAX_CONCURRENT`.
     pub slots: Arc<Semaphore>,
-    /// This server's `PULSUS_RECENT_MAX_REQUEST_BYTES`: the most a request
+    /// This server's `PULSUS_RECENT_REQUEST_LIMIT_BYTES`: the most a request
     /// body or an answer may hold.
     pub limit: u64,
     /// TEST SEAM: a samples answer waits for it before it is built. `None`
@@ -159,7 +159,20 @@ async fn samples(state: PeerState, body: Body) -> Response {
     .await;
     let (result, response) = match built {
         Ok(Ok((result, body))) => (result, gzipped(body)),
-        Ok(Err((result, status))) => (result, status.into_response()),
+        Ok(Err((result, status, None))) => (result, status.into_response()),
+        // A refusal for the size says what the asking server would have
+        // held, so it can record a crossing of its own threshold.
+        Ok(Err((result, status, Some(would_hold)))) => (
+            result,
+            (
+                status,
+                [(
+                    pulsus_recent::peer::WOULD_HOLD_HEADER,
+                    would_hold.to_string(),
+                )],
+            )
+                .into_response(),
+        ),
         Err(_) => (
             ServedResult::Error,
             StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -169,15 +182,17 @@ async fn samples(state: PeerState, body: Body) -> Response {
     response
 }
 
-type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
+/// An answer, or a refusal with what the asking server would have held
+/// when that was counted.
+type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode, Option<u64>)>;
 
 /// One samples answer, gzipped: decoded, gathered under the store's lock
 /// and encoded as the gather visits.
 fn answer(state: &PeerState, body: &[u8]) -> Built {
-    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST, None);
     let raw = wire::gunzip(body, state.limit).map_err(|e| {
         if e == wire::PAST_LIMIT {
-            (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE)
+            (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE, None)
         } else {
             bad
         }
@@ -186,12 +201,15 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
     let reads = req.reads();
     let cap = req.allowance.min(state.limit);
     let enc = RefCell::new(wire::AnswerEncoder::new());
+    let over = std::cell::Cell::new(None);
     let gathered = state.store.gather(
         &req.tenant,
         wall_ms(),
         &reads,
         |c| {
-            if pulsus_read::gather_bytes(c) > cap {
+            let bytes = pulsus_read::gather_bytes(c);
+            if bytes > cap {
+                over.set(Some(bytes));
                 return false;
             }
             enc.borrow_mut().counts(c);
@@ -206,8 +224,12 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
             ServedResult::Incomplete,
             wire::gzip(&wire::incomplete_answer()),
         )),
-        Gathered::Declined => Err((ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE)),
-        Gathered::Stopped => Err((ServedResult::Error, StatusCode::INTERNAL_SERVER_ERROR)),
+        Gathered::Declined => Err((
+            ServedResult::OverLimit,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            over.get(),
+        )),
+        Gathered::Stopped => Err((ServedResult::Error, StatusCode::INTERNAL_SERVER_ERROR, None)),
     }
 }
 

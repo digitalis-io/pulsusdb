@@ -708,10 +708,13 @@ pub struct ReaderConfig {
     /// Issue #917: memory for the metric samples this server committed in
     /// the last 15 minutes; `0` turns the store off.
     pub recent_metrics_bytes: ByteSize,
-    /// Issue #917: the most one memory-answered request may hold — the
-    /// samples it gathered, the series built from them and the result.
-    /// >= 1.
-    pub recent_max_request_bytes: ByteSize,
+    /// Issue #917: the bytes one memory-answered request may hold — the
+    /// samples it gathered, the series built from them and the result —
+    /// before it is logged as a warning; it is still answered. >= 1.
+    pub recent_request_warn_bytes: ByteSize,
+    /// Issue #917: the most one memory-answered request may hold; past it
+    /// the request is refused. >= `recent_request_warn_bytes`.
+    pub recent_request_limit_bytes: ByteSize,
     /// Issue #917: memory-answered requests at once. >= 1.
     pub recent_max_concurrent: usize,
     /// Issue #917: answers to other servers' samples calls this server
@@ -779,7 +782,8 @@ impl Default for ReaderConfig {
             read_cache_bytes: ByteSize(256 * 1024 * 1024),
             read_cache_tenant_share: 50,
             recent_metrics_bytes: ByteSize(256 * 1024 * 1024),
-            recent_max_request_bytes: ByteSize(32 * 1024 * 1024),
+            recent_request_warn_bytes: ByteSize(128 * 1024 * 1024),
+            recent_request_limit_bytes: ByteSize(1024 * 1024 * 1024),
             recent_max_concurrent: 4,
             peer_max_concurrent: 16,
             profiles_max_query_length: HumanDuration(Duration::from_secs(24 * 3_600)),

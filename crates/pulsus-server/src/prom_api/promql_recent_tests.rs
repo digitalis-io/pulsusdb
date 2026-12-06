@@ -439,6 +439,16 @@ struct Sent {
     expect: Expect,
 }
 
+/// The defaults of `PULSUS_RECENT_REQUEST_WARN_BYTES` and
+/// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+fn recent_defaults() -> (u64, u64) {
+    let r = pulsus_config::ReaderConfig::default();
+    (
+        r.recent_request_warn_bytes.0,
+        r.recent_request_limit_bytes.0,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Expect {
     /// R 0, O at least 1.
@@ -451,6 +461,8 @@ enum Expect {
     DeclinedAsO,
     /// R 0, O exactly `n`.
     ServedExactly(u64),
+    /// R refused with 0 statements, O at least 1.
+    Refused,
 }
 
 async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
@@ -467,7 +479,14 @@ async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
         MetricWriterTables::metrics_default(),
         Arc::clone(&store),
     );
-    let route = Arc::new(RecentRoute::new(Arc::clone(&store), slots, 16 << 20, None));
+    let (warn, limit) = recent_defaults();
+    let route = Arc::new(RecentRoute::new(
+        Arc::clone(&store),
+        slots,
+        warn,
+        limit,
+        None,
+    ));
     H2 {
         db,
         bootstrap,
@@ -628,6 +647,8 @@ impl H2 {
             end_ms: t,
             step_ms: 0,
         };
+        // As the handler does, for the memory route's warning line.
+        engine.set_query_text(query);
         match engine.query(tenant, &expr, &p).await {
             Ok((result, annotations)) => {
                 let shape = ResponseShape {
@@ -764,6 +785,86 @@ impl H2 {
         assert_eq!(moved, [(outcome.label(), 1)], "{query}: the outcomes moved");
     }
 
+    /// **refused(q, limit)** (addendum r2): R answers `422 execution` with
+    /// the memory-limit message and sends nothing; O, the database control,
+    /// answers; `over_limit` +1 and nothing else moved. Returns the warnings
+    /// R's request counted.
+    async fn refused(&self, query: &str, t: i64, lookback_ms: Option<i64>, limit: u64) -> u64 {
+        let p = MetricQueryParams {
+            start_ms: t,
+            end_ms: t,
+            step_ms: 0,
+        };
+        self.refused_at(query, p, lookback_ms, limit).await
+    }
+
+    /// [`H2::refused`] for an instant or range request over `p`: a range
+    /// request moves the range outcomes.
+    async fn refused_at(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        limit: u64,
+    ) -> u64 {
+        let counts = |route: &RecentRoute| {
+            if p.step_ms == 0 {
+                outcomes(route)
+            } else {
+                range_outcomes(route)
+            }
+        };
+        let (rc, oc) = (self.comment("r"), self.comment("o"));
+        let before = counts(&self.route);
+        let warned = self.route.warnings_total();
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let engine = self.engine(true, lookback_ms, &rc, None, None, None).await;
+        engine.set_query_text(query);
+        let r = engine.query(&self.tenant, &expr, &p).await;
+        let after = counts(&self.route);
+        let warnings = self.route.warnings_total() - warned;
+        let Err(e) = r else {
+            panic!("{query}: R answered");
+        };
+        let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        assert_eq!(status.as_u16(), 422, "{query}: R's status");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "status": "error",
+                "errorType": "execution",
+                "error": format!(
+                    "query needs more than {limit} bytes of memory \
+                     (PULSUS_RECENT_REQUEST_LIMIT_BYTES)"
+                ),
+            }),
+            "{query}: R's body"
+        );
+        assert_eq!(
+            moved(&before, &after),
+            [("over_limit", 1)],
+            "{query}: the outcomes moved"
+        );
+        let o = self
+            .engine(false, lookback_ms, &oc, None, None, None)
+            .await
+            .query(&self.tenant, &expr, &p)
+            .await;
+        assert!(o.is_ok(), "{query}: O failed: {o:?}");
+        self.sent.lock().expect("sent").push(Sent {
+            query: query.to_string(),
+            r: rc,
+            o: oc,
+            expect: Expect::Refused,
+        });
+        warnings
+    }
+
     /// The statements each comment sent, read once the query log stops
     /// changing.
     async fn statement_counts(&self, comments: &[String]) -> HashMap<String, u64> {
@@ -852,6 +953,10 @@ impl H2 {
                 Expect::ServedExactly(want) => {
                     assert_eq!(r, 0, "{}: R sent {r} statements", s.query);
                     assert_eq!(o, want, "{}: O's statements", s.query);
+                }
+                Expect::Refused => {
+                    assert_eq!(r, 0, "{}: R sent {r} statements", s.query);
+                    assert!(o >= 1, "{}: O sent none", s.query);
                 }
             }
         }
@@ -1302,13 +1407,20 @@ async fn s17_a_series_newer_than_the_cache_pass_declines() {
 
 /// The merged series' vector counts against the request limit: 513
 /// one-sample series at a 256 KiB limit hold about 340 KB once merged,
-/// so the request declines before copying.
+/// so the request is refused before copying.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s18_the_merged_vector_counts_against_the_limit() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S18, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 256 * 1024, None));
+    let limit = 256 * 1024;
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        limit,
+        limit,
+        None,
+    ));
     let samples: Vec<Push> = (0..513)
         .map(|i| Push {
             metric: "probe_load".into(),
@@ -1324,14 +1436,8 @@ async fn s18_the_merged_vector_counts_against_the_limit() {
         .collect();
     h.push(&samples).await;
     h.settle().await;
-    h.declined(
-        "count(probe_load)",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        None,
-    )
-    .await;
+    let warned = h.refused("count(probe_load)", t, LOOKBACK_15S, limit).await;
+    assert_eq!(warned, 1, "one warning");
     h.finish().await;
 }
 
@@ -1441,8 +1547,10 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
 
 /// The shared secret of every H2c server: 20 bytes.
 const SECRET: &str = "peer-secret-01234567";
-/// The listeners' limit, and R's.
-const PEER_LIMIT: u64 = 32 << 20;
+/// The listeners' limit: the default `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+fn peer_limit() -> u64 {
+    recent_defaults().1
+}
 
 /// A server of H2c besides A: its store and writer, and its listener.
 struct Node {
@@ -1492,7 +1600,7 @@ impl Node {
             tls: None,
             server: tokio::spawn(async {}),
         };
-        node.serve(PEER_LIMIT).await;
+        node.serve(peer_limit()).await;
         node
     }
 
@@ -1513,7 +1621,7 @@ impl Node {
         std::mem::replace(&mut self.writer, writer)
             .shutdown(Duration::from_secs(5))
             .await;
-        self.serve(PEER_LIMIT).await;
+        self.serve(peer_limit()).await;
     }
 
     /// (Re)binds the listener with `limit`.
@@ -1589,8 +1697,8 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     if tls_server.is_some() {
         b.tls = tls_server.clone();
         c.tls = tls_server;
-        b.serve(PEER_LIMIT).await;
-        c.serve(PEER_LIMIT).await;
+        b.serve(peer_limit()).await;
+        c.serve(peer_limit()).await;
     }
     let peers = Peers::new(PeerConfig {
         me: "a".to_string(),
@@ -1611,10 +1719,12 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     let clock = opts
         .clock
         .unwrap_or_else(|| ManualClock::new() as Arc<dyn PeerClock>);
+    let (warn, limit) = recent_defaults();
     let route = RecentRoute::new(
         Arc::clone(&h.store),
         4,
-        PEER_LIMIT,
+        warn,
+        limit,
         Some(Arc::clone(&peers)),
     )
     .with_clock(clock);
@@ -2008,9 +2118,10 @@ fn counting_hook() -> (Arc<AtomicU64>, Arc<dyn Fn() + Send + Sync>) {
 }
 
 /// **S13b**: the caller counts each peer's answer as it decodes it; two
-/// answers together past the limit decline before its own store is read.
+/// answers together past the limit are refused before its own store is
+/// read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
+async fn s13b_two_answers_past_the_limit_are_refused_before_the_local_read() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2c(&promql_recent_dbs::S13B, Opts::default()).await;
@@ -2054,8 +2165,14 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         "the merged prediction fits: {merged_pred} of {limit}"
     );
     h.h.route = Arc::new(
-        RecentRoute::new(Arc::clone(&h.h.store), 4, limit, Some(Arc::clone(&h.peers)))
-            .with_clock(ManualClock::new()),
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            limit,
+            limit,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
     );
     let (calls, hook) = counting_hook();
     h.h.check_hook = Some(hook);
@@ -2066,14 +2183,10 @@ async fn s13b_two_answers_past_the_limit_decline_before_the_local_read() {
         served(&h.b, ServedResult::OverLimit),
         served(&h.c, ServedResult::OverLimit),
     ];
-    h.h.declined(
-        "sum(sum_over_time(w[10m]))",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        Some(1),
-    )
-    .await;
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, limit)
+            .await;
+    assert_eq!(warned, 1, "one warning");
     h.h.check_hook = None;
     assert_eq!(
         [
@@ -2119,25 +2232,24 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
     let ids = h.ids_of("w");
     let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, t - 600_000, t));
     assert_eq!(b_bytes, 1_200 * 32, "B holds every sample of w");
-    assert!(b_bytes < PEER_LIMIT, "within B's own limit");
+    assert!(b_bytes < peer_limit(), "within B's own limit");
     h.h.route = Arc::new(
         RecentRoute::new(
             Arc::clone(&h.h.store),
             4,
+            b_bytes / 2,
             b_bytes / 2,
             Some(Arc::clone(&h.peers)),
         )
         .with_clock(ManualClock::new()),
     );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    h.h.declined(
-        "sum(sum_over_time(w[10m]))",
-        t,
-        LOOKBACK_15S,
-        Outcome::OverLimitGather,
-        Some(1),
-    )
-    .await;
+    // B counted what A would hold, past A's threshold, and says so with
+    // its refusal: one warning on A.
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, b_bytes / 2)
+            .await;
+    assert_eq!(warned, 1, "one warning");
     assert_eq!(
         h.b.peers.served_total(ServedResult::OverLimit),
         before + 1,
@@ -2147,7 +2259,7 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
 }
 
 /// **S13f**: a peer refuses an answer past its own limit, though within
-/// the caller's allowance.
+/// the caller's allowance; the caller answers `422`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s13f_a_peer_refuses_past_its_own_limit() {
     skip_unless_live!();
@@ -2161,8 +2273,11 @@ async fn s13f_a_peer_refuses_past_its_own_limit() {
     assert!(b_bytes > 0, "B holds samples of m");
     h.b.serve(b_bytes / 2).await;
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::OverLimitGather, Some(1))
-        .await;
+    // A's own count stays far below its threshold: no warning.
+    let warned =
+        h.h.refused(S1_QUERY, t, LOOKBACK_15S, recent_defaults().1)
+            .await;
+    assert_eq!(warned, 0, "A never passed its threshold");
     assert_eq!(h.b.peers.served_total(ServedResult::OverLimit), before + 1);
     h.finish().await;
 }
@@ -2407,10 +2522,12 @@ async fn s26_the_peer_calls_use_tls() {
     })
     .await;
     assert_eq!(public.calls_total("b", Call::Summary, CallResult::Ok), 0);
+    let (warn, limit) = recent_defaults();
     h.h.route = Arc::new(RecentRoute::new(
         Arc::clone(&h.h.store),
         4,
-        PEER_LIMIT,
+        warn,
+        limit,
         Some(Arc::clone(&public)),
     ));
     h.h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Peers, Some(1))
@@ -2487,7 +2604,8 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S28, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 32 << 20, None));
+    let (warn, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, warn, limit, None));
     let wide: Vec<Push> = (0..18_000)
         .map(|i| Push {
             metric: "wide".to_string(),
@@ -2865,6 +2983,8 @@ impl H2 {
         p: MetricQueryParams,
     ) -> Body {
         let expr = pulsus_promql::parse(query).expect("parse");
+        // As the handler does, for the memory route's warning line.
+        engine.set_query_text(query);
         match engine.query(tenant, &expr, &p).await {
             Ok((result, annotations)) => Body {
                 ok: true,
@@ -3570,59 +3690,139 @@ async fn s12r_a_tail_of_a_level_request_declines() {
     h.finish().await;
 }
 
-/// The phases an evaluation hook saw.
-fn after_hook() -> (Arc<Mutex<Vec<EvalPhase>>>, RecentEvalHook) {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let hook: RecentEvalHook = {
-        let seen = Arc::clone(&seen);
-        Arc::new(move |phase| seen.lock().expect("seen").push(phase))
-    };
-    (seen, hook)
+/// Issue #917: the memory route's warning events, each event's fields by
+/// name, captured from the futures run with [`warning_capture`]'s
+/// dispatch.
+#[derive(Clone, Default)]
+struct WarningEvents(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+/// One event's fields.
+#[derive(Default)]
+struct EventFields(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for EventFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        self.0.insert(f.name().to_string(), format!("{v:?}"));
+    }
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
+    fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
+    fn record_i64(&mut self, f: &tracing::field::Field, v: i64) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
 }
 
-/// **S13r**: a range evaluation whose first step passes the limit stops at
-/// the second step's check and declines (`over_limit_eval`).
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        fields
+            .0
+            .insert("level".to_string(), event.metadata().level().to_string());
+        if fields.0.get("message").map(String::as_str)
+            == Some("memory request past the warning threshold")
+        {
+            self.0.lock().expect("events").push(fields.0);
+        }
+    }
+}
+
+/// A dispatch that records the memory route's warning events.
+fn warning_capture() -> (WarningEvents, tracing::Dispatch) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let events = WarningEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+    (events, dispatch)
+}
+
+/// The one warning event recorded: its fields, asserted to name the
+/// tenant, the query and the step, a crossing past `warn`, a peak at least
+/// the crossing, and `outcome`. Returns the crossing and the peak.
+fn one_warning(
+    events: &WarningEvents,
+    tenant: &Tenant,
+    query: &str,
+    step_ms: i64,
+    warn: u64,
+    outcome: &str,
+) -> (u64, u64) {
+    let got = events.0.lock().expect("events").clone();
+    assert_eq!(got.len(), 1, "{query}: one warning event: {got:?}");
+    let f = &got[0];
+    assert_eq!(f.get("level").map(String::as_str), Some("WARN"), "level");
+    assert_eq!(
+        f.get("tenant").map(String::as_str),
+        Some(tenant.as_str()),
+        "tenant"
+    );
+    assert_eq!(f.get("query").map(String::as_str), Some(query), "query");
+    assert_eq!(f.get("step_ms"), Some(&step_ms.to_string()), "step");
+    assert_eq!(
+        f.get("outcome").map(String::as_str),
+        Some(outcome),
+        "outcome"
+    );
+    let num = |k: &str| -> u64 {
+        f.get(k)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{k} in {f:?}"))
+    };
+    let (crossed, peak) = (num("held_at_crossing"), num("peak_bytes"));
+    assert!(crossed > warn, "crossed at {crossed}, threshold {warn}");
+    assert!(peak >= crossed, "peak {peak} below the crossing {crossed}");
+    (crossed, peak)
+}
+
+/// **S13r** (addendum r2): a range evaluation whose first step passes the
+/// warning threshold carries on and is served from memory, with one
+/// warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13r_a_range_evaluation_stops_at_the_step_past_the_limit() {
+async fn s13r_a_range_evaluation_past_the_threshold_is_served() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S13R, 4, now_ms() - 3_600_000).await;
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, 65_536, None));
+    let (_, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        65_536,
+        limit,
+        None,
+    ));
     h.push(&f50(t)).await;
     h.settle().await;
-    let (seen, hook) = after_hook();
     let q = format!(
         "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
         "x".repeat(4_000)
     );
-    h.declined_range(
-        &q,
-        range(t - 30_000, t, 1_000),
-        LOOKBACK_15S,
-        RangeOpts {
-            eval_hook: Some(hook),
-            ..RangeOpts::default()
-        },
-        Outcome::OverLimitEval,
-        1,
+    let warned = h.route.warnings_total();
+    let (events, dispatch) = warning_capture();
+    tracing::instrument::WithSubscriber::with_subscriber(
+        h.served_range(
+            &q,
+            range(t - 30_000, t, 1_000),
+            LOOKBACK_15S,
+            RangeOpts::default(),
+            1,
+        ),
+        dispatch,
     )
     .await;
-    assert_eq!(
-        seen.lock().expect("seen").last(),
-        Some(&EvalPhase::After { cancelled: true }),
-        "the evaluation stopped"
-    );
-    assert_eq!(h.route.last_bound().1, 1, "one step charged");
+    assert_eq!(h.route.warnings_total(), warned + 1, "one warning");
+    one_warning(&events, &h.tenant, &q, 1_000, 65_536, "served");
+    assert_eq!(h.route.last_bound().1, 31, "every step charged");
     h.finish().await;
 }
 
-/// **S13r, last step**: a crossing on the last step declines
-/// (`over_limit_eval`) though the merged series and the result fit: `m`
-/// over 17 steps is served at the default limit, then asked again with the
-/// limit one byte below what that evaluation held, so only the last step's
-/// charge passes it.
+/// **S13r, last step** (addendum r2): a crossing of the warning threshold
+/// on the last step is served: `m` over 17 steps is served at the default
+/// settings, then asked again with the threshold one byte below what that
+/// evaluation held, so only the last step's charge passes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13r_a_crossing_on_the_last_step_declines() {
+async fn s13r_a_crossing_on_the_last_step_is_served() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S13RL, 4, now_ms() - 3_600_000).await;
@@ -3633,21 +3833,354 @@ async fn s13r_a_crossing_on_the_last_step_declines() {
         .await;
     let (held, charges) = h.route.last_bound();
     assert_eq!(charges, 17, "seventeen steps charged");
-    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 4, held - 1, None));
-    h.declined_range(
-        "m",
-        p,
-        LOOKBACK_15S,
-        RangeOpts::default(),
-        Outcome::OverLimitEval,
-        1,
+    let (_, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        held - 1,
+        limit,
+        None,
+    ));
+    let (events, dispatch) = warning_capture();
+    tracing::instrument::WithSubscriber::with_subscriber(
+        h.served_range("m", p, LOOKBACK_15S, RangeOpts::default(), 1),
+        dispatch,
     )
     .await;
+    assert_eq!(h.route.warnings_total(), 1, "one warning");
+    let (crossed, _) = one_warning(&events, &h.tenant, "m", 1_000, held - 1, "served");
+    assert_eq!(crossed, held, "the crossing is the last step's count");
     assert_eq!(
         h.route.last_bound(),
         (held, 17),
-        "every step evaluated, the last one past the limit"
+        "every step evaluated, the last one past the threshold"
     );
+    h.finish().await;
+}
+
+/// **T-R1** (addendum r1, kept by r2): `sum by (instance)` over 6,000
+/// instances spread over three servers, a range of 21 steps, is served
+/// from memory at the default settings, with no warning. It used to pass a
+/// 32 MiB limit on the series-first route and go to the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grouped_sum_over_6000_instances_is_served_from_memory() {
+    skip_unless_live!();
+    let mut h = h2c(&promql_recent_dbs::TR1, Opts::default()).await;
+    let t = now_ms() - 1_000;
+    for peer in 0..3 {
+        let rows: Vec<Push> = (peer..6_000)
+            .step_by(3)
+            .map(|i| Push {
+                metric: "m".into(),
+                labels: vec![("instance".into(), i.to_string())],
+                floats: (0..30)
+                    .map(|k| (t - (29 - k) * 15_000, (k as f64).to_bits()))
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        h.push_to(peer, &rows).await;
+    }
+    h.h.settle().await;
+    let warned = h.h.route.warnings_total();
+    let (_, moved) =
+        h.h.pair_range(
+            "sum by (instance) (rate(m[5m]))",
+            range(t - 300_000, t, 15_000),
+            LOOKBACK_15S,
+            RangeOpts::default(),
+            Expect::ServedExactly(1),
+        )
+        .await;
+    assert_eq!(moved, [("served", 1)], "the range outcomes moved");
+    assert_eq!(h.h.route.warnings_total(), warned, "no warning");
+    h.finish().await;
+}
+
+/// **S13r, refused** (review round 2): a range evaluation stopped by the
+/// limit is answered `422` with no statement, not sent to the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13r_a_range_evaluation_past_the_limit_is_refused() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S13RX, 4, now_ms() - 3_600_000).await;
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        65_536,
+        65_536,
+        None,
+    ));
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let q = format!(
+        "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
+        "x".repeat(4_000)
+    );
+    let warned = h
+        .refused_at(&q, range(t - 30_000, t, 1_000), LOOKBACK_15S, 65_536)
+        .await;
+    assert_eq!(warned, 1, "one warning");
+    h.finish().await;
+}
+
+/// **Review round 2**: with every slot of the compiled-regex table taken,
+/// a new pattern is compiled for the request without being kept, and the
+/// query is answered from memory: a one-slot table, two patterns, each
+/// served with no statement, as the database answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_regex_table_still_answers_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RXFULL, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let cache = Arc::new(
+        LabelCache::new(
+            ChClient::new(test_config(&h.h.db)).await.expect("connect"),
+            cache_config(&h.h.db),
+        )
+        .with_regex_capacity(1),
+    );
+    cache.refresh().await.expect("refresh");
+    h.h.cache = Some(cache);
+    for q in [r#"sum(m{job=~"j[01]"})"#, r#"sum(m{job=~"j[12]"})"#] {
+        let (_, moved) =
+            h.h.pair(q, t, LOOKBACK_15S, None, Expect::ServedExactly(1))
+                .await;
+        assert_eq!(moved, [("served", 1)], "{q}: the outcomes moved");
+    }
+    h.finish().await;
+}
+
+/// **Review round 2**: a matcher pattern past the regex compile ceiling is
+/// refused to the client, `400` `bad_data`, with no statement: memory
+/// cannot evaluate it and it is not sent to the database. The pattern is
+/// one the parser compiles and only this server's estimate refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_regex_past_the_compile_ceiling_is_refused() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::RXBIG, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
+        .collect::<Vec<_>>()
+        .join("|");
+    let q = format!("sum(m{{job=~`{pattern}`}})");
+    let rc = h.comment("r");
+    let before = outcomes(&h.route);
+    let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let r = h
+        .engine(true, LOOKBACK_15S, &rc, None, None, None)
+        .await
+        .query(&h.tenant, &expr, &p)
+        .await;
+    let after = outcomes(&h.route);
+    let Err(e) = r else {
+        panic!("answered");
+    };
+    let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+    assert_eq!(res.status().as_u16(), 400, "the status");
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("the body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+    assert_eq!(json["errorType"], "bad_data", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("expression too large")),
+        "{json}"
+    );
+    assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    let counts = h.statement_counts(std::slice::from_ref(&rc)).await;
+    assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
+}
+
+/// **Review round 3**: a refusal for the size counts the asking server's
+/// own rows with the peer's: half of `w` on A and half on B, B refusing by
+/// its own limit, and A's threshold between B's count and the two
+/// together. One warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_refusal_counts_the_askers_rows_with_the_peers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RCOMB, Opts::default()).await;
+    let w: Vec<Push> = (0..10)
+        .map(|i| Push {
+            metric: "w".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let (even, odd): (Vec<_>, Vec<_>) = w.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    h.push_to(0, &even.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.push_to(1, &odd.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.h.settle().await;
+    let ids = h.ids_of("w");
+    let (lo, hi) = (t - 600_000, t);
+    let a_rows = gather_bytes(&h.counts_of(&h.h.store, "w", &ids, lo, hi));
+    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, lo, hi));
+    assert!(
+        a_rows > 0 && b_bytes > 0,
+        "both hold rows: {a_rows}, {b_bytes}"
+    );
+    h.b.serve(b_bytes / 2).await;
+    let warn = b_bytes + a_rows / 2;
+    let (_, limit) = recent_defaults();
+    h.h.route = Arc::new(
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            warn,
+            limit,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
+    );
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, limit)
+            .await;
+    assert_eq!(
+        warned, 1,
+        "B's {b_bytes} and A's {a_rows} together pass {warn}"
+    );
+    h.finish().await;
+}
+
+/// The three servers of the full-table case: 12,000 series of `m`, one
+/// sample each, labels `instance` and `job` (ten values), spread over the
+/// servers by instance.
+async fn full_table_case(db: &pulsus_testkit::TestDb) -> (H2c, i64) {
+    let mut h = h2c(db, Opts::default()).await;
+    let t = anchor();
+    for peer in 0..3 {
+        let rows: Vec<Push> = (peer..12_000)
+            .step_by(3)
+            .map(|i| Push {
+                metric: "m".into(),
+                labels: vec![
+                    ("instance".into(), i.to_string()),
+                    ("job".into(), format!("j{}", i % 10)),
+                ],
+                floats: vec![(t, 1.0f64.to_bits())],
+                ..Default::default()
+            })
+            .collect();
+        h.push_to(peer, &rows).await;
+    }
+    h.h.settle().await;
+    (h, t)
+}
+
+/// **Review round 3**: with the regex table full, a pattern the table does
+/// not keep is compiled once per request, though every id another server
+/// holds under the metric is checked against it, and the request takes
+/// about as long as one with a kept pattern. One slot, kept by `j[01]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
+    skip_unless_live!();
+    let (mut h, t) = full_table_case(&promql_recent_dbs::RXONCE).await;
+    let cache = Arc::new(
+        LabelCache::new(
+            ChClient::new(test_config(&h.h.db)).await.expect("connect"),
+            cache_config(&h.h.db),
+        )
+        .with_regex_capacity(1),
+    );
+    cache.refresh().await.expect("refresh");
+    h.h.cache = Some(cache);
+    let mut times: HashMap<&str, Vec<f64>> = HashMap::new();
+    for round in 0..3 {
+        for pattern in ["j[01]", "j[12]"] {
+            let q = format!(r#"sum(m{{job=~"{pattern}"}})"#);
+            let rc = h.h.comment("r");
+            let e = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
+            let compiles = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed);
+            let checks = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
+            let started = Instant::now();
+            let body = H2::ask(&e, &h.h.tenant, &q, t, None).await;
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let compiled = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed) - compiles;
+            let checked =
+                pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - checks;
+            assert!(body.ok, "{q}: {}", body.text());
+            assert_eq!(
+                e.recent_outcome(),
+                Some(Outcome::Served),
+                "{q}: from memory"
+            );
+            assert!(checked > 0, "{q}: the other servers' ids were checked");
+            let want = u64::from(pattern == "j[12]" || round == 0);
+            assert_eq!(compiled, want, "{q}, round {round}: compiles");
+            eprintln!("{q} round {round}: {ms:.3} ms, {checked} checks, {compiled} compiles");
+            times.entry(pattern).or_default().push(ms);
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let kept = median(times.get_mut("j[01]").expect("kept"));
+    let unkept = median(times.get_mut("j[12]").expect("not kept"));
+    assert!(
+        unkept <= kept * 2.0 + 50.0,
+        "not kept {unkept:.3} ms against kept {kept:.3} ms"
+    );
+    h.h.served("sum(m)", t, LOOKBACK_15S).await;
+    h.finish().await;
+}
+
+/// **Review round 3**: a pattern past the regex compile ceiling is refused
+/// to the client though an equality matcher leaves no series to test it
+/// on, and the other servers' ids are then checked against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_regex_past_the_ceiling_is_refused_with_no_series_selected() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RXCOV, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
+        .collect::<Vec<_>>()
+        .join("|");
+    let q = format!("sum(m{{job=~`{pattern}`,instance=\"absent\"}})");
+    let rc = h.h.comment("r");
+    let before = outcomes(&h.h.route);
+    let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let r =
+        h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+            .await
+            .query(&h.h.tenant, &expr, &p)
+            .await;
+    let after = outcomes(&h.h.route);
+    let Err(e) = r else {
+        panic!("answered");
+    };
+    let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+    assert_eq!(res.status().as_u16(), 400, "the status");
+    assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    let counts = h.h.statement_counts(std::slice::from_ref(&rc)).await;
+    assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
+    h.h.served("sum(m)", t, LOOKBACK_15S).await;
     h.finish().await;
 }
 

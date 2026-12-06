@@ -373,9 +373,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // rejection, never a server fault — the too-broad class docs/api.md
         // §4.2/§4.3/§4.4 documents on 422. Pinned by
         // `a_metrics_engine_decline_maps_to_422_not_500`.
-        ReadError::NamelessSelectorUnresolvable { .. } | ReadError::HistogramResultUnsupported => {
-            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string())
-        }
+        ReadError::NamelessSelectorUnresolvable { .. }
+        | ReadError::HistogramResultUnsupported
+        | ReadError::RecentMemoryLimit { .. } => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         // A malformed query is the client's error (issue #240).
         // `Display` is transparent, so `e.to_string()` is the body,
         // undecorated — pinned by

@@ -379,6 +379,7 @@ async fn run_query(
     let explain = opts.explain;
     let (result, annotations, plan_explain, outcome, evaluated) =
         with_engine(state, engine_options, |engine| async move {
+            engine.set_query_text(query);
             if explain {
                 let (result, annotations, plan_explain) =
                     engine.query_explained(tenant, expr, query_params).await?;
@@ -541,6 +542,7 @@ async fn run_range_query(
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
         async move {
+            engine.set_query_text(query);
             let facts = engine.plan_facts(expr, p)?;
             let key = read_cache::CacheKey::new(
                 tenant.clone(),
