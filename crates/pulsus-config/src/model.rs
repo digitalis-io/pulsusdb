@@ -125,11 +125,6 @@ pub struct Config {
     /// `PULSUS_PEER_SELF` (issue #917): this server's name in `peers`.
     /// Required when `peers` is set; set without it is an error.
     pub peer_self: Option<String>,
-    /// `PULSUS_PEER_SECRET` (issue #917): sent with every call to another
-    /// server in `peers` and required on every call this server answers.
-    /// Required, at least 16 bytes, when `peers` names a server besides
-    /// `peer_self`.
-    pub peer_secret: Option<Secret>,
     /// `PULSUS_PEER_LISTEN` (issue #917): `host:port` where this server
     /// answers the other servers' calls; unset, this server's own `peers`
     /// entry.
@@ -195,7 +190,6 @@ impl Default for Config {
             read_spread: ReadSpread::default(),
             peers: Vec::new(),
             peer_self: None,
-            peer_secret: None,
             peer_listen: None,
             peer_tls_ca_file: None,
             exp_histogram_mode: ExpHistogramMode::default(),

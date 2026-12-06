@@ -1,8 +1,8 @@
 //! Issue #917 part 2 (H3): instant queries answered from the memory of
 //! every server `PULSUS_PEERS` lists, through the binary. Three `pulsusdb`
 //! processes in mode `all` over one database, **A**, **B** and **C**, each
-//! with the same three-entry `PULSUS_PEERS`, its own `PULSUS_PEER_SELF` and
-//! the shared `PULSUS_PEER_SECRET`; and **Z** without `PULSUS_PEERS`, which
+//! with the same three-entry `PULSUS_PEERS` and its own `PULSUS_PEER_SELF`;
+//! and **Z** without `PULSUS_PEERS`, which
 //! answers from ClickHouse. Each request goes to A then Z at one fixed
 //! `time`, the bodies are compared byte for byte, A's
 //! `pulsus_recent_requests_total` says which outcome it took, and each
@@ -159,9 +159,6 @@ fn secs(ms: i64) -> String {
 }
 
 // -- servers --------------------------------------------------------------
-
-/// The shared secret of A, B and C.
-const SECRET: &str = "0123456789abcdef0123";
 
 struct Server {
     child: Child,
@@ -453,7 +450,7 @@ impl Rig {
     }
 
     /// Server `i`'s environment: the three-entry peer list, its own name,
-    /// the secret, then `extra`.
+    /// then `extra`.
     fn env(ports: &Ports, i: usize, extra: &[(String, String)]) -> Vec<(String, String)> {
         let list = (0..3)
             .map(|j| format!("{}=127.0.0.1:{}", NAMES[j], ports.peer[j]))
@@ -462,7 +459,6 @@ impl Rig {
         let mut env = vec![
             ("PULSUS_PEERS".to_string(), list),
             ("PULSUS_PEER_SELF".to_string(), NAMES[i].to_string()),
-            ("PULSUS_PEER_SECRET".to_string(), SECRET.to_string()),
         ];
         for (k, v) in extra {
             env.retain(|(ek, _)| ek != k);
@@ -882,48 +878,6 @@ async fn s8_a_restarted_server_vouches_only_after_its_start() {
     let t = now_ms();
     push(r.a().port, &remote_write(&f50(t - 40_000, 8)));
     served(&r, S1_QUERY, t).await;
-}
-
-/// **S24**: a server with another secret is not ready, and a samples call
-/// without the secret is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s24_a_server_with_another_secret_is_refused() {
-    skip_unless_live!();
-    let a_port: u16 = 31_338;
-    let b_port: u16 = 31_339;
-    let c_port: u16 = 31_340;
-    let a_peer_port: u16 = 31_341;
-    let b_peer_port: u16 = 31_342;
-    let c_peer_port: u16 = 31_343;
-    let z_port: u16 = 31_344;
-    let ports = Ports {
-        api: [a_port, b_port, c_port],
-        peer: [a_peer_port, b_peer_port, c_peer_port],
-        z: z_port,
-    };
-    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_s24_it")).await;
-    let other = vec![(
-        "PULSUS_PEER_SECRET".to_string(),
-        "another-secret-0123456".to_string(),
-    )];
-    let r = rig(db, ports, [Vec::new(), Vec::new(), other]);
-    let t = now_ms();
-    load_thirds(&r, t);
-    declined(&r, S1_QUERY, t, "peers", Some(1)).await;
-    assert!(
-        r.a().metric(
-            "pulsus_peer_calls_total",
-            &[
-                ("peer", "c"),
-                ("call", "summary"),
-                ("result", "unauthorized")
-            ],
-        ) >= 1,
-        "C refused A's status calls"
-    );
-    let c_listener = r.ports.peer[2];
-    let resp = http(c_listener, "POST", "/peer/v1/promql/samples", &[], b"");
-    assert_eq!(resp.status, 401, "{}", resp.body);
 }
 
 /// **S25**: a server whose peer list differs is not asked.

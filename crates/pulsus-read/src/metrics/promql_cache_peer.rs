@@ -1130,7 +1130,6 @@ mod tests {
         let peers = Peers::new(PeerConfig {
             me: "a".to_string(),
             peers: list,
-            secret: "stub-secret-0123456789".to_string(),
             tls: None,
             build: "test".to_string(),
         });

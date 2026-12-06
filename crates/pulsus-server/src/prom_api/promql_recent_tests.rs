@@ -1546,8 +1546,6 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
 
 // -- H2c: three servers in process (part 2) ---------------------------------
 
-/// The shared secret of every H2c server: 20 bytes.
-const SECRET: &str = "peer-secret-01234567";
 /// The listeners' limit: the default `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
 fn peer_limit() -> u64 {
     recent_defaults().1
@@ -1693,7 +1691,6 @@ async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     let cfg = |build: &str| PeerConfig {
         me: String::new(),
         peers: list.clone(),
-        secret: SECRET.to_string(),
         tls: None,
         build: build.to_string(),
     };
@@ -2518,7 +2515,6 @@ async fn s26_the_peer_calls_use_tls() {
     let public = Peers::new(PeerConfig {
         me: "a".to_string(),
         peers: peer_list(&h.b.addr, &h.c.addr),
-        secret: SECRET.to_string(),
         tls: Some(client_tls(None)),
         build: "test".to_string(),
     });

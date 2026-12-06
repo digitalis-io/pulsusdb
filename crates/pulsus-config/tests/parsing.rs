@@ -538,12 +538,8 @@ fn the_peer_list_and_the_recent_store_settings_parse_and_validate() {
         other => panic!("{vars:?}: expected an error, got {other:?}"),
     };
 
-    let c = load(&[
-        ("PULSUS_PEERS", "a=h:1,b=h:2"),
-        ("PULSUS_PEER_SELF", "b"),
-        ("PULSUS_PEER_SECRET", "0123456789abcdef"),
-    ])
-    .expect("two peers, this one b");
+    let c = load(&[("PULSUS_PEERS", "a=h:1,b=h:2"), ("PULSUS_PEER_SELF", "b")])
+        .expect("two peers, this one b");
     assert_eq!(c.peers, ["a=h:1", "b=h:2"]);
     assert_eq!(c.peer_self.as_deref(), Some("b"));
 
