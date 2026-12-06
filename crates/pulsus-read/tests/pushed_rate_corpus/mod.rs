@@ -416,6 +416,88 @@ pub fn equal_time_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     (first, second)
 }
 
+// ------------------------------------------------ issue #913 part 5
+
+pub const WINDOW_EDGE_METRIC: &str = "edge_total";
+
+/// L2: ten counters (`s`) over the two hours to `t_end`, whose samples
+/// sit on and beside the step ends and window starts. `k` counts from 0
+/// at `t_end - 2 h`:
+///
+/// ```text
+///   s 0   every 15 s, 1.5k; every sample written again by the second insert
+///   s 1   every 15 s, k; every 4th also k + 0.5 at the same millisecond,
+///         written by the second insert
+///   s 2   every 15 s, k mod 3
+///   s 3   every 15 s, 2k; NaN every 11th
+///   s 4   one sample, 5, at t_end - 30 min
+///   s 5   every 30 s, k: on every step end and window start that is a
+///         multiple of 30 s
+///   s 6   at 7 s·k + (7919k mod 3000) ms, k; none in every third
+///         7-minute block
+///   s 7   every 15 s, -0.5k; -0. every 5th
+///   s 8   every 15 s, k; +Inf at k = 200
+///   s 9   every 60 s, 3k; a stale marker 1 ms after the 71st
+/// ```
+///
+/// The two vectors are the two inserts.
+pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
+    let lo = t_end - 7_200_000;
+    let stale = f64::from_bits(STALE_NAN_BITS);
+    let mut first: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 10];
+    let mut second: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 10];
+    for k in 0..=7_200_000 / SCRAPE_MS {
+        let ts = lo + k * SCRAPE_MS;
+        let kf = k as f64;
+        first[0].push((ts, 1.5 * kf));
+        second[0].push((ts, 1.5 * kf));
+        first[1].push((ts, kf));
+        if k % 4 == 0 {
+            second[1].push((ts, kf + 0.5));
+        }
+        first[2].push((ts, (k % 3) as f64));
+        first[3].push((ts, if k % 11 == 0 { f64::NAN } else { 2.0 * kf }));
+        first[7].push((ts, if k % 5 == 0 { -0.0 } else { -0.5 * kf }));
+        first[8].push((ts, if k == 200 { f64::INFINITY } else { kf }));
+    }
+    first[4].push((t_end - 1_800_000, 5.0));
+    for k in 0..=7_200_000 / 30_000 {
+        first[5].push((lo + k * 30_000, k as f64));
+    }
+    for k in 0..=7_200_000 / 7_000 {
+        let ts = lo + k * 7_000 + (7_919 * k) % 3_000;
+        if (k / 60) % 3 != 2 && ts <= t_end {
+            first[6].push((ts, k as f64));
+        }
+    }
+    for k in 0..=7_200_000 / 60_000 {
+        let ts = lo + k * 60_000;
+        first[9].push((ts, 3.0 * k as f64));
+        if k == 70 {
+            first[9].push((ts + 1, stale));
+        }
+    }
+    let series = |i: usize, samples: Vec<(i64, f64)>| SeedSeries {
+        fp: 0x5796_0000_0000_0000_0000_0000_0000_0000 | i as u128,
+        metric: WINDOW_EDGE_METRIC.to_string(),
+        labels: vec![("s".to_string(), i.to_string())],
+        samples,
+        hist: Vec::new(),
+    };
+    let first = first
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| series(i, v))
+        .collect();
+    let second = second
+        .into_iter()
+        .enumerate()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(i, v)| series(i, v))
+        .collect();
+    (first, second)
+}
+
 /// Inserts `fx`'s float samples alone, as one more part.
 pub async fn seed_samples(client: &ChClient, fx: &[SeedSeries]) {
     let samples: Vec<SeedSampleRow> = fx

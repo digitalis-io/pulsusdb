@@ -1810,6 +1810,34 @@ mod tests {
         )));
     }
 
+    /// Issue #913 part 5 (U1): the windows stage places each sample over
+    /// the steps it is the last and the first of by where it falls on the
+    /// grid — two bucket arrays and two flattens — with no sort and no
+    /// fill, for every carry and every range function.
+    #[test]
+    fn the_windows_stage_places_steps_without_sorting() {
+        for carry in ["", " arm,", " arm, built,"] {
+            for func in [
+                PushedRangeFn::Rate,
+                PushedRangeFn::Irate,
+                PushedRangeFn::Increase,
+            ] {
+                let s = series_windows("  SELECT 1", carry, "range_ms", func);
+                let at = format!("carry {carry:?}, {func:?}");
+                for unwanted in ["arraySort(", "arrayFill(", "arrayReverseFill(", "* 2"] {
+                    assert!(!s.contains(unwanted), "{at}: `{unwanted}` in {s}");
+                }
+                assert_eq!(
+                    s.matches("arrayWithConstant(z - a, x)").count(),
+                    2,
+                    "{at}: {s}"
+                );
+                assert_eq!(s.matches(") AS c,").count(), 1, "{at}: {s}");
+                assert_eq!(s.matches(") AS d").count(), 1, "{at}: {s}");
+            }
+        }
+    }
+
     /// T7: the three grouping forms of the group key, as text.
     #[test]
     fn the_group_key_expression_renders_each_grouping_form() {

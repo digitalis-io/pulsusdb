@@ -32,9 +32,10 @@ use pulsus_clickhouse::ChClient;
 use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
     CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
-    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, anchor, cache_config, cpu_corpus, edge_corpus,
-    engine_config, equal_time_corpus, harness, harness_sql, histogram_corpora, pushed_declines,
-    pushed_statements, sample_edge_corpus, scale_corpus_sql, seed_samples, test_config,
+    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, WINDOW_EDGE_METRIC, anchor, cache_config, cpu_corpus,
+    edge_corpus, engine_config, equal_time_corpus, harness, harness_sql, histogram_corpora,
+    pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql, seed_samples,
+    test_config, window_edge_corpus,
 };
 
 fn should_run() -> bool {
@@ -555,9 +556,10 @@ async fn multi_name_declines_keep_todays_route() {
 // ------------------------------------------------ issue #579 part 3
 
 /// T10's first half: every pushed statement is part 3's form — the
-/// samples gathered per series into arrays, merged with the step
-/// boundaries, summed by running sums — and holds no window function and
-/// no per-element Kahan fold.
+/// samples gathered per series into arrays, placed over the steps by
+/// where each falls on the grid (issue #913 part 5), summed by running
+/// sums — and holds no window function, no per-element Kahan fold and no
+/// sort of the samples with the step boundaries.
 fn assert_by_id_shape(query: &str, r: &Routed) {
     let statements = pushed_statements(r);
     assert!(
@@ -568,12 +570,16 @@ fn assert_by_id_shape(query: &str, r: &Routed) {
     for s in statements {
         for want in [
             "arraySort(arrayZip(groupArray(unix_milli)",
-            "arrayReverseFill(",
+            "arrayWithConstant(z - a, x)",
             "arrayCumSum(",
         ] {
             assert!(s.contains(want), "{query}: no `{want}` in {s}");
         }
-        for unwanted in ["WINDOW w", "arrayFold((acc, x) -> (acc.1 + x"] {
+        for unwanted in [
+            "WINDOW w",
+            "arrayFold((acc, x) -> (acc.1 + x",
+            "arraySort((x, k) -> k",
+        ] {
             assert!(!s.contains(unwanted), "{query}: `{unwanted}` in {s}");
         }
     }
@@ -840,6 +846,115 @@ async fn equal_time_instant_min_max_agree() {
             assert_eq!(a.annotations, b.annotations, "{q}: run {run}");
         }
     }
+    h.finish().await;
+}
+
+// ------------------------------------------------ issue #913 part 5
+
+/// L2: the window edges. `window_edge_corpus` puts samples on and beside
+/// the step ends and window starts, so a step placed one bucket off
+/// changes an answer.
+///
+/// (a) Every grid, range function and aggregation: the statement is
+/// part 5's, and push on and off answer identically. (b) `s="5"` has a
+/// sample every 30 s rising by 1, so a `[2m]` window holds 4 samples 90 s
+/// apart with 30 s of edges, `3 × 120 / 90 / 120`: `rate` is 1/30 at
+/// every step, whether or not the step ends on a sample. (c) A `[30s]`
+/// window ending on an `s="5"` sample holds that sample alone: no series.
+/// (d) `s="4"`'s one sample answers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_window_edges_answer_identically() {
+    skip_unless_live!();
+    let t = anchor();
+    let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p5_l2");
+    let (first, second) = window_edge_corpus(t);
+    let h = harness(&db, t, &first).await;
+    seed_samples(&h.admin, &second).await;
+    let e = t - 60_000;
+    let range = |span_ms: i64, step_ms: i64| MetricQueryParams {
+        start_ms: e - span_ms,
+        end_ms: e,
+        step_ms,
+    };
+    let hour = |step_ms: i64| range(3_600_000, step_ms);
+    let grids = [
+        (hour(30_000), "2m"),
+        (hour(45_000), "2m"),
+        (hour(60_000), "30s"),
+        (hour(7_000), "1m"),
+        (hour(15_000), "5m"),
+        (hour(600_000), "10m"),
+        (hour(30_000), "90s"),
+        (hour(30_000), "1h"),
+        (range(600_000, 1_000), "1m"),
+        (range(0, 0), "2m"),
+    ];
+    let mut n = 0;
+    for (p, r) in &grids {
+        for func in ["rate", "irate", "increase"] {
+            for agg in ["sum by (s)", "max", "avg"] {
+                let q = format!("{agg} ({func}({WINDOW_EDGE_METRIC}[{r}]))");
+                let (a, b) = h.both(&q, p).await;
+                assert_by_id_shape(&q, &a);
+                assert_eq!(
+                    a.answer, b.answer,
+                    "{q} at step {}: the pushed answer differs from the unpushed one",
+                    p.step_ms
+                );
+                assert_eq!(a.annotations, b.annotations, "{q}: the annotations differ");
+                if agg == "sum by (s)" {
+                    assert!(
+                        !a.answer.iter().any(|l| l.contains(r#"("s", "4")"#)),
+                        "{q} at step {}: s=4 has one sample: {:?}",
+                        p.step_ms,
+                        a.answer
+                    );
+                }
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, 90, "every grid, function and aggregation was compared");
+
+    let q = format!(r#"sum by (s) (rate({WINDOW_EDGE_METRIC}{{s="5"}}[2m]))"#);
+    for step_ms in [30_000, 45_000, 7_000] {
+        let p = hour(step_ms);
+        let a = h.agree(&q, &p).await;
+        assert_by_id_shape(&q, &a);
+        assert_eq!(a.answer.len(), 1, "{q} at step {step_ms}: {:?}", a.answer);
+        let (_, points) = a.answer[0].rsplit_once(' ').expect("labels and points");
+        let points: Vec<(i64, f64)> = points
+            .split(',')
+            .map(|pt| {
+                let (ts, bits) = pt.split_once(':').expect("time:bits");
+                (
+                    ts.parse().expect("time"),
+                    f64::from_bits(u64::from_str_radix(bits, 16).expect("bits")),
+                )
+            })
+            .collect();
+        let steps = (p.end_ms - p.start_ms) / step_ms + 1;
+        assert_eq!(
+            points.len() as i64,
+            steps,
+            "{q} at step {step_ms}: a point at every step"
+        );
+        for (ts, v) in points {
+            assert!(
+                ((v - 1.0 / 30.0) * 30.0).abs() <= 1e-12,
+                "{q} at step {step_ms}, {ts}: {v} is not 1/30"
+            );
+        }
+    }
+
+    let q = format!(r#"sum by (s) (rate({WINDOW_EDGE_METRIC}{{s="5"}}[30s]))"#);
+    let a = h.agree(&q, &hour(60_000)).await;
+    assert_by_id_shape(&q, &a);
+    assert!(
+        a.answer.is_empty(),
+        "{q} at step 60000: one sample in every window: {:?}",
+        a.answer
+    );
     h.finish().await;
 }
 
