@@ -737,6 +737,14 @@ impl Drop for RequestBytes<'_> {
     }
 }
 
+/// How one attempt's check ended short of the answer.
+enum Step {
+    /// The attempt's listing is stale: resolve and read once more.
+    Again,
+    /// Decline with the outcome.
+    Decline(Outcome),
+}
+
 /// What the route asks of: an instant request, or one range evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -885,450 +893,487 @@ impl MetricsEngine {
             step_ms: p.step_ms,
             ended: &ended,
         };
-        // 5 (Q1), guard 1: every selector names one metric and the label
-        // cache lists its series. The guard ends with this call.
-        // A matcher pattern past the regex compile ceiling: no server can
-        // evaluate it in memory, and it is refused to the client.
-        let mut refused: Option<ReadError> = None;
-        let resolved = self.resolver.with_snapshot(tenant, |snap| {
-            let mut selected = Vec::with_capacity(plan.selectors.len());
-            for sel in &plan.selectors {
-                let Some(name) = sel.metric_name.as_deref() else {
-                    return Err(Outcome::Resolution);
-                };
-                let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
-                // A range evaluation reads each selector's required window.
-                let (read_lo, read_hi, hist_rule) = match kind {
-                    Kind::Instant => (lo, hi, false),
-                    Kind::Range => {
-                        let (w_lo, w_hi) = sel.memory_window(&plan.params);
-                        (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
-                    }
-                };
-                // Each regex compiled once for the request, before
-                // resolution: resolution and the check of the other
-                // servers' ids below both use it, and a pattern past the
-                // compile ceiling is refused though no series reaches it.
-                let (pairs, name_prefix, compiled) =
-                    match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                        Ok(true) => {
-                            let compiled = match snap.compile(&sel.matchers) {
-                                Ok(c) => c,
-                                Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                                    // Refused here, so the label cache's
-                                    // own resolution never counts it.
-                                    snap.count_regex_unsupported();
-                                    refused = Some(too_large(detail));
-                                    return Err(Outcome::Error);
-                                }
-                                Err(_) => return Err(Outcome::Resolution),
-                            };
-                            match snap.resolve_compiled(
-                                name,
-                                &compiled,
-                                DataWindow {
-                                    start_ms: lo,
-                                    end_ms: hi,
-                                },
-                            ) {
-                                LabelledResolution::Series(pairs) => {
-                                    // The read path's `info()` cap, refused
-                                    // as it refuses it, before any read.
-                                    if sel.info_family
-                                        && let Some(reason) = super::exec::info_cardinality_bound(
-                                            pairs.len(),
-                                            self.config.max_info_series,
-                                        )
-                                    {
-                                        refused = Some(ReadError::QueryTooBroad(reason));
+        // Resolution through step 10 runs at most twice: a label pass or an
+        // age-out that leaves the first attempt's listing stale resolves and
+        // reads once more, under the first send's deadline. Nothing from the
+        // first attempt is reused.
+        let mut first_send: Option<std::time::Instant> = None;
+        let mut again = false;
+        let (selected, mut rows) = 'attempt: loop {
+            // 5 (Q1), guard 1: every selector names one metric and the label
+            // cache lists its series. The guard ends with this call.
+            // A matcher pattern past the regex compile ceiling: no server can
+            // evaluate it in memory, and it is refused to the client.
+            let mut refused: Option<ReadError> = None;
+            let resolved = self.resolver.with_snapshot(tenant, |snap| {
+                let mut selected = Vec::with_capacity(plan.selectors.len());
+                for sel in &plan.selectors {
+                    let Some(name) = sel.metric_name.as_deref() else {
+                        return Err(Outcome::Resolution);
+                    };
+                    let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
+                    // A range evaluation reads each selector's required window.
+                    let (read_lo, read_hi, hist_rule) = match kind {
+                        Kind::Instant => (lo, hi, false),
+                        Kind::Range => {
+                            let (w_lo, w_hi) = sel.memory_window(&plan.params);
+                            (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
+                        }
+                    };
+                    // Each regex compiled once for the request, before
+                    // resolution: resolution and the check of the other
+                    // servers' ids below both use it, and a pattern past the
+                    // compile ceiling is refused though no series reaches it.
+                    let (pairs, name_prefix, compiled) =
+                        match super::labels::concrete_name_matches(&sel.name_matchers, name) {
+                            Ok(true) => {
+                                let compiled = match snap.compile(&sel.matchers) {
+                                    Ok(c) => c,
+                                    Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                        // Refused here, so the label cache's
+                                        // own resolution never counts it.
+                                        snap.count_regex_unsupported();
+                                        refused = Some(too_large(detail));
                                         return Err(Outcome::Error);
                                     }
-                                    (
-                                        pairs,
-                                        Some(pulsus_model::series_name_prefix(name)),
-                                        Some(compiled),
-                                    )
-                                }
-                                LabelledResolution::SqlFallback { .. } => {
-                                    return Err(Outcome::Resolution);
+                                    Err(_) => return Err(Outcome::Resolution),
+                                };
+                                match snap.resolve_compiled(
+                                    name,
+                                    &compiled,
+                                    DataWindow {
+                                        start_ms: lo,
+                                        end_ms: hi,
+                                    },
+                                ) {
+                                    LabelledResolution::Series(pairs) => {
+                                        // The read path's `info()` cap, refused
+                                        // as it refuses it, before any read.
+                                        if sel.info_family
+                                            && let Some(reason) =
+                                                super::exec::info_cardinality_bound(
+                                                    pairs.len(),
+                                                    self.config.max_info_series,
+                                                )
+                                        {
+                                            refused = Some(ReadError::QueryTooBroad(reason));
+                                            return Err(Outcome::Error);
+                                        }
+                                        (
+                                            pairs,
+                                            Some(pulsus_model::series_name_prefix(name)),
+                                            Some(compiled),
+                                        )
+                                    }
+                                    LabelledResolution::SqlFallback { .. } => {
+                                        return Err(Outcome::Resolution);
+                                    }
                                 }
                             }
-                        }
-                        // The selector reads no series.
-                        Ok(false) => (Vec::new(), None, None),
-                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                            snap.count_regex_unsupported();
-                            refused = Some(too_large(detail));
-                            return Err(Outcome::Error);
-                        }
-                        Err(_) => return Err(Outcome::Resolution),
-                    };
-                let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
-                ids.sort_unstable();
-                selected.push(Selected {
-                    id: sel.id,
-                    name: name.to_string(),
-                    compiled,
-                    ids,
-                    labels: pairs.into_iter().collect(),
-                    lo: read_lo,
-                    hi: read_hi,
-                    hist_rule,
-                    name_prefix,
-                });
+                            // The selector reads no series.
+                            Ok(false) => (Vec::new(), None, None),
+                            Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                snap.count_regex_unsupported();
+                                refused = Some(too_large(detail));
+                                return Err(Outcome::Error);
+                            }
+                            Err(_) => return Err(Outcome::Resolution),
+                        };
+                    let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
+                    ids.sort_unstable();
+                    selected.push(Selected {
+                        id: sel.id,
+                        name: name.to_string(),
+                        compiled,
+                        ids,
+                        labels: pairs.into_iter().collect(),
+                        lo: read_lo,
+                        hi: read_hi,
+                        hist_rule,
+                        name_prefix,
+                    });
+                }
+                // Where the resolving snapshot is, so guard 2 can tell the
+                // series it listed from the ones listed since.
+                let mark = snap.mark();
+                if let Some(hook) = &self.recent_resolution_hook {
+                    hook();
+                }
+                Ok((selected, mark))
+            });
+            if let Some(e) = refused {
+                return fail(e);
             }
-            // Where the resolving snapshot is, so guard 2 can tell the
-            // series it listed from the ones listed since.
-            let mark = snap.mark();
-            if let Some(hook) = &self.recent_resolution_hook {
+            let (selected, mark) = match resolved {
+                Ok(resolved) => resolved,
+                Err(outcome) => return decline(outcome),
+            };
+            // The reads: every selector that reads a series.
+            let of_read: Vec<usize> = (0..selected.len())
+                .filter(|&i| selected[i].name_prefix.is_some())
+                .collect();
+            let reads: Vec<Read<'_>> = of_read
+                .iter()
+                .map(|&i| {
+                    let s = &selected[i];
+                    Read {
+                        ids: &s.ids,
+                        name_prefix: s.name_prefix.unwrap_or(0),
+                        lo: s.lo,
+                        hi: s.hi,
+                    }
+                })
+                .collect();
+            let hist_rule: Vec<bool> = of_read.iter().map(|&i| selected[i].hist_rule).collect();
+            let now = now_ms();
+            // 6 (Q3): this server's bound.
+            let bound = route.store.complete_since(tenant.as_str(), now);
+            if reads.iter().any(|r| r.lo < bound) {
+                return decline(Outcome::Incomplete);
+            }
+            // The labels and names the merged series will carry, counted as
+            // after the merge; and the slots the merged vectors will take:
+            // `group_merged_rows` grows its vector by doubling from four, and
+            // holds at most one series per resolved id.
+            let label_bytes: u64 = selected
+                .iter()
+                .map(|sel| {
+                    sel.labels
+                        .values()
+                        .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
+                        .sum::<u64>()
+                })
+                .sum();
+            let slot_bytes: u64 = selected
+                .iter()
+                .map(|sel| match sel.labels.len() {
+                    0 => 0,
+                    n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
+                })
+                .sum();
+            let mut rows = Rows {
+                rows: selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
+                sources: vec![Vec::new(); selected.len()],
+                unrequested: Vec::new(),
+                hist_heap: 0,
+                floats_total: 0,
+                hists_total: 0,
+                peak: Arc::clone(&route.held_peak),
+            };
+            // On a server listing only itself, the test seam runs between the
+            // resolution and this server's read; with other servers, after their
+            // answers.
+            if route.peers().is_none()
+                && let Some(hook) = &self.recent_check_hook
+            {
                 hook();
             }
-            Ok((selected, mark))
-        });
-        if let Some(e) = refused {
-            return fail(e);
-        }
-        let (selected, mark) = match resolved {
-            Ok(resolved) => resolved,
-            Err(outcome) => return decline(outcome),
-        };
-        // The reads: every selector that reads a series.
-        let of_read: Vec<usize> = (0..selected.len())
-            .filter(|&i| selected[i].name_prefix.is_some())
-            .collect();
-        let reads: Vec<Read<'_>> = of_read
-            .iter()
-            .map(|&i| {
-                let s = &selected[i];
-                Read {
-                    ids: &s.ids,
-                    name_prefix: s.name_prefix.unwrap_or(0),
-                    lo: s.lo,
-                    hi: s.hi,
+            // 9, this server's own samples, read now, as the peer calls go out:
+            // one label snapshot right after resolution, no await between. Every
+            // series it holds under a selector's name prefix must be one the
+            // resolving snapshot listed. The rows are held, and charged, while
+            // the peers answer.
+            if !reads.is_empty() {
+                let section = self.resolver.with_snapshot(tenant, |snap| {
+                    // The listing below stays the one that resolved the selectors
+                    // until an age-out renumbers the series: other passes only
+                    // append, and the walk counts what they appended as unlisted.
+                    if snap.mark().age_outs != mark.age_outs {
+                        return Err(Step::Again);
+                    }
+                    let walks: Vec<_> = of_read
+                        .iter()
+                        .map(|&i| {
+                            let name = selected[i].name.as_str();
+                            move |f: &mut dyn FnMut(Fingerprint)| {
+                                snap.for_each_listed_at(name, mark, f)
+                            }
+                        })
+                        .collect();
+                    let listed: Vec<&pulsus_recent::promql::Walk<'_>> = walks
+                        .iter()
+                        .map(|w| w as &pulsus_recent::promql::Walk<'_>)
+                        .collect();
+                    let cell = std::cell::RefCell::new(&mut rows);
+                    let mut predicted: Option<u64> = None;
+                    let mut last: Option<(usize, Fingerprint)> = None;
+                    let mut uncovered = false;
+                    let mut hist_refused = false;
+                    let gathered = route.store.gather_listed(
+                        tenant.as_str(),
+                        now,
+                        &reads,
+                        &listed,
+                        // 9: the bytes predicted from the counts; over the limit,
+                        // nothing is copied. Otherwise the vectors are sized once.
+                        // The unrequested ids are never copied, so not charged.
+                        |c: &GatherCounts| {
+                            // 10, this server: every series it holds under a
+                            // selector's name prefix is one the resolving
+                            // snapshot listed (part 1's coverage walk, a lookup
+                            // per listed series); listed and not resolved means
+                            // not selected.
+                            if c.unlisted.iter().any(|&n| n > 0) {
+                                uncovered = true;
+                                return false;
+                            }
+                            // Rule H: a native histogram for a narrowed read under
+                            // a histogram accessor.
+                            if c.hists
+                                .iter()
+                                .zip(&hist_rule)
+                                .any(|(&n, &rule)| rule && n > 0)
+                            {
+                                hist_refused = true;
+                                return false;
+                            }
+                            let mut guard = cell.borrow_mut();
+                            let rows: &mut Rows = &mut guard;
+                            let nf: usize = c.floats.iter().sum();
+                            let nh: usize = c.hists.iter().sum();
+                            // The merged series of this server's rows; the
+                            // peers' rows join the prediction once they arrive.
+                            let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
+                                + c.hist_heap_bytes
+                                + label_bytes
+                                + slot_bytes;
+                            let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
+                            predicted = Some(p);
+                            if p > limit {
+                                return false;
+                            }
+                            rows.floats_total += nf;
+                            rows.hists_total += nh;
+                            for (i, &sel) in of_read.iter().enumerate() {
+                                let (floats, hists) = &mut rows.rows[sel];
+                                floats.reserve_exact(c.floats[i]);
+                                hists.reserve_exact(c.hists[i]);
+                                if c.floats[i] + c.hists[i] > 0 {
+                                    rows.sources[sel].push((floats.len(), hists.len()));
+                                }
+                            }
+                            true
+                        },
+                        |i, fp, t, v| {
+                            let mut guard = cell.borrow_mut();
+                            let rows: &mut Rows = &mut guard;
+                            // After each id: past the limit, stop.
+                            if last != Some((i, fp)) {
+                                if rows.counted() > limit {
+                                    return ControlFlow::Break(());
+                                }
+                                last = Some((i, fp));
+                            }
+                            let (floats, hists) = &mut rows.rows[of_read[i]];
+                            match v {
+                                Value::Float(bits) => floats.push(SampleRow {
+                                    fingerprint: fp,
+                                    unix_milli: t,
+                                    value: f64::from_bits(bits),
+                                }),
+                                Value::Hist(c) => {
+                                    let row = hist_row(fp, t, c);
+                                    rows.hist_heap += hist_row_heap(&row);
+                                    hists.push(row);
+                                }
+                            }
+                            ControlFlow::Continue(())
+                        },
+                    );
+                    let counted = rows.counted();
+                    route.note_held(counted);
+                    if let Some(p) = predicted {
+                        observed.saw(p.max(counted));
+                    }
+                    match gathered {
+                        Gathered::Incomplete => return Err(Step::Decline(Outcome::Incomplete)),
+                        // A series the resolving snapshot did not list: stale
+                        // when a pass has committed since, and the second
+                        // attempt's listing holds it; otherwise not listed yet
+                        // (a8).
+                        Gathered::Declined if uncovered => {
+                            return Err(if snap.mark().passes != mark.passes {
+                                Step::Again
+                            } else {
+                                Step::Decline(Outcome::Resolution)
+                            });
+                        }
+                        Gathered::Declined if hist_refused => {
+                            return Err(Step::Decline(Outcome::Shape));
+                        }
+                        Gathered::Declined | Gathered::Stopped => {
+                            return Err(Step::Decline(Outcome::OverLimit));
+                        }
+                        Gathered::Done if counted > limit => {
+                            return Err(Step::Decline(Outcome::OverLimit));
+                        }
+                        Gathered::Done => {}
+                    }
+                    Ok(())
+                });
+                match section {
+                    Ok(()) => {}
+                    Err(Step::Decline(outcome)) => return decline(outcome),
+                    Err(Step::Again) if again => return decline(Outcome::Resolution),
+                    Err(Step::Again) => {
+                        again = true;
+                        continue 'attempt;
+                    }
                 }
-            })
-            .collect();
-        let hist_rule: Vec<bool> = of_read.iter().map(|&i| selected[i].hist_rule).collect();
-        let now = now_ms();
-        // 6 (Q3): this server's bound.
-        let bound = route.store.complete_since(tenant.as_str(), now);
-        if reads.iter().any(|r| r.lo < bound) {
-            return decline(Outcome::Incomplete);
-        }
-        // The labels and names the merged series will carry, counted as
-        // after the merge; and the slots the merged vectors will take:
-        // `group_merged_rows` grows its vector by doubling from four, and
-        // holds at most one series per resolved id.
-        let label_bytes: u64 = selected
-            .iter()
-            .map(|sel| {
-                sel.labels
-                    .values()
-                    .map(|ls| resolved_label_bytes(ls) + sel.name.len() as u64)
-                    .sum::<u64>()
-            })
-            .sum();
-        let slot_bytes: u64 = selected
-            .iter()
-            .map(|sel| match sel.labels.len() {
-                0 => 0,
-                n => (n.next_power_of_two().max(4) * size_of::<FetchedSeries>()) as u64,
-            })
-            .sum();
-        let mut rows = Rows {
-            rows: selected.iter().map(|_| (Vec::new(), Vec::new())).collect(),
-            sources: vec![Vec::new(); selected.len()],
-            unrequested: Vec::new(),
-            hist_heap: 0,
-            floats_total: 0,
-            hists_total: 0,
-            peak: Arc::clone(&route.held_peak),
-        };
-        // On a server listing only itself, the test seam runs between the
-        // resolution and this server's read; with other servers, after their
-        // answers.
-        if route.peers().is_none()
-            && let Some(hook) = &self.recent_check_hook
-        {
-            hook();
-        }
-        // 9, this server's own samples, read now, as the peer calls go out:
-        // one label snapshot right after resolution, no await between. Every
-        // series it holds under a selector's name prefix must be one the
-        // resolving snapshot listed. The rows are held, and charged, while
-        // the peers answer.
-        if !reads.is_empty() {
-            let section = self.resolver.with_snapshot(tenant, |snap| {
-                // The listing below stays the one that resolved the selectors
-                // until an age-out renumbers the series: other passes only
-                // append, and the walk counts what they appended as unlisted.
-                if snap.mark().age_outs != mark.age_outs {
-                    return Err(Outcome::Resolution);
-                }
-                let walks: Vec<_> = of_read
-                    .iter()
-                    .map(|&i| {
-                        let name = selected[i].name.as_str();
-                        move |f: &mut dyn FnMut(Fingerprint)| snap.for_each_listed_at(name, mark, f)
-                    })
-                    .collect();
-                let listed: Vec<&pulsus_recent::promql::Walk<'_>> = walks
-                    .iter()
-                    .map(|w| w as &pulsus_recent::promql::Walk<'_>)
-                    .collect();
-                let cell = std::cell::RefCell::new(&mut rows);
-                let mut predicted: Option<u64> = None;
-                let mut last: Option<(usize, Fingerprint)> = None;
-                let mut uncovered = false;
-                let mut hist_refused = false;
-                let gathered = route.store.gather_listed(
+            }
+            phases.end(0);
+            // 8: every other listed server's samples, under one deadline from
+            // the send; the first failure declines, and the rest are dropped.
+            if let Some(peers) = route.peers()
+                && !reads.is_empty()
+            {
+                let body = Bytes::from(wire::gzip(&wire::encode_request(
                     tenant.as_str(),
-                    now,
+                    limit,
                     &reads,
-                    &listed,
-                    // 9: the bytes predicted from the counts; over the limit,
-                    // nothing is copied. Otherwise the vectors are sized once.
-                    // The unrequested ids are never copied, so not charged.
-                    |c: &GatherCounts| {
-                        // 10, this server: every series it holds under a
-                        // selector's name prefix is one the resolving
-                        // snapshot listed (part 1's coverage walk, a lookup
-                        // per listed series); listed and not resolved means
-                        // not selected.
-                        if c.unlisted.iter().any(|&n| n > 0) {
-                            uncovered = true;
-                            return false;
-                        }
-                        // Rule H: a native histogram for a narrowed read under
-                        // a histogram accessor.
-                        if c.hists
-                            .iter()
-                            .zip(&hist_rule)
-                            .any(|(&n, &rule)| rule && n > 0)
-                        {
-                            hist_refused = true;
-                            return false;
-                        }
-                        let mut guard = cell.borrow_mut();
-                        let rows: &mut Rows = &mut guard;
-                        let nf: usize = c.floats.iter().sum();
-                        let nh: usize = c.hists.iter().sum();
-                        // The merged series of this server's rows; the
-                        // peers' rows join the prediction once they arrive.
-                        let merged_pred = ((nf + nh) * size_of::<Sample>()) as u64
-                            + c.hist_heap_bytes
-                            + label_bytes
-                            + slot_bytes;
-                        let p = (rows.counted() + rows_bytes(c)).max(merged_pred);
-                        predicted = Some(p);
-                        if p > limit {
-                            return false;
-                        }
-                        rows.floats_total += nf;
-                        rows.hists_total += nh;
-                        for (i, &sel) in of_read.iter().enumerate() {
-                            let (floats, hists) = &mut rows.rows[sel];
-                            floats.reserve_exact(c.floats[i]);
-                            hists.reserve_exact(c.hists[i]);
-                            if c.floats[i] + c.hists[i] > 0 {
-                                rows.sources[sel].push((floats.len(), hists.len()));
-                            }
-                        }
-                        true
-                    },
-                    |i, fp, t, v| {
-                        let mut guard = cell.borrow_mut();
-                        let rows: &mut Rows = &mut guard;
-                        // After each id: past the limit, stop.
-                        if last != Some((i, fp)) {
-                            if rows.counted() > limit {
-                                return ControlFlow::Break(());
-                            }
-                            last = Some((i, fp));
-                        }
-                        let (floats, hists) = &mut rows.rows[of_read[i]];
-                        match v {
-                            Value::Float(bits) => floats.push(SampleRow {
-                                fingerprint: fp,
-                                unix_milli: t,
-                                value: f64::from_bits(bits),
-                            }),
-                            Value::Hist(c) => {
-                                let row = hist_row(fp, t, c);
-                                rows.hist_heap += hist_row_heap(&row);
-                                hists.push(row);
-                            }
-                        }
-                        ControlFlow::Continue(())
-                    },
-                );
-                let counted = rows.counted();
-                route.note_held(counted);
-                if let Some(p) = predicted {
-                    observed.saw(p.max(counted));
+                )));
+                let prefixes: Vec<u32> = reads.iter().map(|r| r.name_prefix).collect();
+                let clock = route.clock();
+                let sent = *first_send.get_or_insert_with(|| clock.now());
+                let mut calls = peers.samples(body, limit);
+                let mut pending = vec![true; calls.len()];
+                if let Some(hook) = &self.recent_peer_hook {
+                    hook(PeerEvent::Sent);
                 }
-                match gathered {
-                    Gathered::Incomplete => return Err(Outcome::Incomplete),
-                    Gathered::Declined if uncovered => return Err(Outcome::Resolution),
-                    Gathered::Declined if hist_refused => return Err(Outcome::Shape),
-                    Gathered::Declined | Gathered::Stopped => {
-                        return Err(Outcome::OverLimit);
-                    }
-                    Gathered::Done if counted > limit => {
-                        return Err(Outcome::OverLimit);
-                    }
-                    Gathered::Done => {}
-                }
-                Ok(())
-            });
-            if let Err(outcome) = section {
-                return decline(outcome);
-            }
-        }
-        phases.end(0);
-        // 8: every other listed server's samples, under one deadline from
-        // the send; the first failure declines, and the rest are dropped.
-        if let Some(peers) = route.peers()
-            && !reads.is_empty()
-        {
-            let body = Bytes::from(wire::gzip(&wire::encode_request(
-                tenant.as_str(),
-                limit,
-                &reads,
-            )));
-            let prefixes: Vec<u32> = reads.iter().map(|r| r.name_prefix).collect();
-            let clock = route.clock();
-            let sent = clock.now();
-            let mut calls = peers.samples(body, limit);
-            let mut pending = vec![true; calls.len()];
-            if let Some(hook) = &self.recent_peer_hook {
-                hook(PeerEvent::Sent);
-            }
-            let mut deadline = clock.sleep_until(sent + PEER_DEADLINE);
-            loop {
-                tokio::select! {
-                    biased;
-                    next = calls.next() => {
-                        let Some((peer, answer)) = next else {
-                            break;
-                        };
-                        pending[peer] = false;
-                        let raw = match answer {
-                            Ok(raw) => raw,
-                            Err(f) => {
-                                peers.record(peer, CallResult::of_failure(f));
-                                // A refusal that counted what this server would
-                                // hold with the answer: that count, as a check.
-                                if let PeerFailure::OverLimit {
-                                    would_hold: Some(would_hold),
-                                } = f
-                                {
-                                    observed.saw(rows.counted().saturating_add(would_hold));
+                let mut deadline = clock.sleep_until(sent + PEER_DEADLINE);
+                loop {
+                    tokio::select! {
+                        biased;
+                        next = calls.next() => {
+                            let Some((peer, answer)) = next else {
+                                break;
+                            };
+                            pending[peer] = false;
+                            let raw = match answer {
+                                Ok(raw) => raw,
+                                Err(f) => {
+                                    peers.record(peer, CallResult::of_failure(f));
+                                    // A refusal that counted what this server would
+                                    // hold with the answer: that count, as a check.
+                                    if let PeerFailure::OverLimit {
+                                        would_hold: Some(would_hold),
+                                    } = f
+                                    {
+                                        observed.saw(rows.counted().saturating_add(would_hold));
+                                    }
+                                    return decline(failure_outcome(f));
                                 }
-                                return decline(failure_outcome(f));
-                            }
-                        };
-                        let mut sink = PeerSink {
-                            rows: &mut rows,
-                            of_read: &of_read,
-                            hist_rule: &hist_rule,
-                            unrequested: Vec::new(),
-                            limit,
-                            hist_refused: false,
-                            over: None,
-                        };
-                        match wire::decode_answer(&raw, &prefixes, &mut sink) {
-                            Ok(AnswerStatus::Complete) => {
-                                let unrequested = sink.unrequested;
-                                rows.unrequested.push(unrequested);
-                                peers.record(peer, CallResult::Ok);
-                            }
-                            Ok(AnswerStatus::Incomplete) => {
-                                peers.record(peer, CallResult::Incomplete);
-                                return decline(Outcome::Incomplete);
-                            }
-                            Ok(AnswerStatus::Declined) => {
-                                peers.record(peer, CallResult::Ok);
-                                if let Some(would_hold) = sink.over {
-                                    observed.saw(would_hold);
+                            };
+                            let mut sink = PeerSink {
+                                rows: &mut rows,
+                                of_read: &of_read,
+                                hist_rule: &hist_rule,
+                                unrequested: Vec::new(),
+                                limit,
+                                hist_refused: false,
+                                over: None,
+                            };
+                            match wire::decode_answer(&raw, &prefixes, &mut sink) {
+                                Ok(AnswerStatus::Complete) => {
+                                    let unrequested = sink.unrequested;
+                                    rows.unrequested.push(unrequested);
+                                    peers.record(peer, CallResult::Ok);
                                 }
-                                return decline(if sink.hist_refused {
-                                    Outcome::Shape
-                                } else {
-                                    Outcome::OverLimit
-                                });
+                                Ok(AnswerStatus::Incomplete) => {
+                                    peers.record(peer, CallResult::Incomplete);
+                                    return decline(Outcome::Incomplete);
+                                }
+                                Ok(AnswerStatus::Declined) => {
+                                    peers.record(peer, CallResult::Ok);
+                                    if let Some(would_hold) = sink.over {
+                                        observed.saw(would_hold);
+                                    }
+                                    return decline(if sink.hist_refused {
+                                        Outcome::Shape
+                                    } else {
+                                        Outcome::OverLimit
+                                    });
+                                }
+                                Err(_) => {
+                                    peers.record(peer, CallResult::Error);
+                                    return decline(Outcome::Peers);
+                                }
                             }
-                            Err(_) => {
-                                peers.record(peer, CallResult::Error);
-                                return decline(Outcome::Peers);
+                            // After each answer, what the caller holds.
+                            let counted = rows.counted();
+                            route.note_held(counted);
+                            observed.saw(counted);
+                            if counted > limit {
+                                return decline(Outcome::OverLimit);
                             }
                         }
-                        // After each answer, what the caller holds.
-                        let counted = rows.counted();
-                        route.note_held(counted);
-                        observed.saw(counted);
-                        if counted > limit {
-                            return decline(Outcome::OverLimit);
-                        }
-                    }
-                    () = &mut deadline => {
-                        for (peer, waiting) in pending.iter().enumerate() {
-                            if *waiting {
-                                peers.record(peer, CallResult::Timeout);
+                        () = &mut deadline => {
+                            for (peer, waiting) in pending.iter().enumerate() {
+                                if *waiting {
+                                    peers.record(peer, CallResult::Timeout);
+                                }
                             }
-                        }
-                        if let Some(hook) = &self.recent_peer_hook {
-                            hook(PeerEvent::Abandoned);
-                        }
-                        return decline(Outcome::Peers);
-                    }
-                }
-            }
-        }
-        if route.peers().is_some()
-            && let Some(hook) = &self.recent_check_hook
-        {
-            hook();
-        }
-        // 10, after every peer answered: when other servers answered, any
-        // label pass committed since resolution declines, since a server
-        // that replied before the pass may have committed what the pass
-        // listed and its reply cannot show it; and every id a peer holds
-        // under a selector's prefix and was not asked for is listed and not
-        // selected.
-        if route.peers().is_some() && !reads.is_empty() {
-            // The merged series of every source's rows.
-            let merged_pred = ((rows.floats_total + rows.hists_total) * size_of::<Sample>()) as u64
-                + rows.hist_heap
-                + label_bytes
-                + slot_bytes;
-            observed.saw(merged_pred);
-            if merged_pred > limit {
-                return decline(Outcome::OverLimit);
-            }
-            let section = self.resolver.with_snapshot(tenant, |snap| {
-                if snap.mark().passes != mark.passes {
-                    return Err(Outcome::Resolution);
-                }
-                // 10, every peer: the same check over the ids each sent.
-                for source in &rows.unrequested {
-                    for (i, ids) in source.iter().enumerate() {
-                        let sel = &selected[of_read[i]];
-                        let Some(compiled) = &sel.compiled else {
-                            return Err(Outcome::Resolution);
-                        };
-                        if !snap.excluded(&sel.name, compiled, ids) {
-                            return Err(Outcome::Resolution);
+                            if let Some(hook) = &self.recent_peer_hook {
+                                hook(PeerEvent::Abandoned);
+                            }
+                            return decline(Outcome::Peers);
                         }
                     }
                 }
-                Ok(())
-            });
-            if let Err(outcome) = section {
-                return decline(outcome);
             }
-        }
-        drop(reads);
+            if route.peers().is_some()
+                && let Some(hook) = &self.recent_check_hook
+            {
+                hook();
+            }
+            // 10, after every peer answered: when other servers answered, any
+            // label pass committed since resolution declines, since a server
+            // that replied before the pass may have committed what the pass
+            // listed and its reply cannot show it; and every id a peer holds
+            // under a selector's prefix and was not asked for is listed and not
+            // selected.
+            if route.peers().is_some() && !reads.is_empty() {
+                // The merged series of every source's rows.
+                let merged_pred = ((rows.floats_total + rows.hists_total) * size_of::<Sample>())
+                    as u64
+                    + rows.hist_heap
+                    + label_bytes
+                    + slot_bytes;
+                observed.saw(merged_pred);
+                if merged_pred > limit {
+                    return decline(Outcome::OverLimit);
+                }
+                let section = self.resolver.with_snapshot(tenant, |snap| {
+                    if snap.mark().passes != mark.passes {
+                        return Err(Step::Again);
+                    }
+                    // 10, every peer: the same check over the ids each sent.
+                    for source in &rows.unrequested {
+                        for (i, ids) in source.iter().enumerate() {
+                            let sel = &selected[of_read[i]];
+                            let Some(compiled) = &sel.compiled else {
+                                return Err(Step::Decline(Outcome::Resolution));
+                            };
+                            if !snap.excluded(&sel.name, compiled, ids) {
+                                return Err(Step::Decline(Outcome::Resolution));
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                match section {
+                    Ok(()) => {}
+                    Err(Step::Decline(outcome)) => return decline(outcome),
+                    Err(Step::Again) if again => return decline(Outcome::Resolution),
+                    Err(Step::Again) => {
+                        again = true;
+                        continue 'attempt;
+                    }
+                }
+            }
+            drop(reads);
+            break 'attempt (selected, rows);
+        };
         phases.end(1);
         // 11: merged per selector by the read path's own rule; rows from
         // more than one source are put in order first, by merging each
