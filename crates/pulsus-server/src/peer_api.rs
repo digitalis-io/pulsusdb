@@ -85,27 +85,40 @@ pub(crate) async fn bind_and_serve(
         Arc::new(t)
     });
     Ok(tokio::spawn(async move {
-        // No Nagle: an HTTP/2 answer is written as several frames, and a
-        // held frame waits for the asker's delayed acknowledgement.
-        use axum::serve::ListenerExt;
         let served = match tls {
-            Some(tls) => {
-                let listener = crate::tls::TlsListener::new(listener, tls).tap_io(|io| {
-                    let _ = io.get_ref().0.set_nodelay(true);
-                });
-                axum::serve(listener, app).await
-            }
-            None => {
-                let listener = listener.tap_io(|tcp| {
-                    let _ = tcp.set_nodelay(true);
-                });
-                axum::serve(listener, app).await
-            }
+            Some(tls) => axum::serve(no_nagle_tls(listener, tls), app).await,
+            None => axum::serve(no_nagle(listener), app).await,
         };
         if let Err(err) = served {
             tracing::error!(error = %err, "the peer listener exited with an error");
         }
     }))
+}
+
+/// `listener`, every accepted connection without Nagle: an HTTP/2 answer is
+/// written as several frames, and a held frame waits for the asking
+/// server's delayed acknowledgement (about 40 ms).
+fn no_nagle(
+    listener: TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    use axum::serve::ListenerExt;
+    listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+    })
+}
+
+/// [`no_nagle`] over TLS.
+fn no_nagle_tls(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+) -> impl axum::serve::Listener<
+    Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    Addr = std::net::SocketAddr,
+> {
+    use axum::serve::ListenerExt;
+    crate::tls::TlsListener::new(listener, tls).tap_io(|io| {
+        let _ = io.get_ref().0.set_nodelay(true);
+    })
 }
 
 /// A call without the shared secret is refused.
@@ -719,93 +732,39 @@ mod tests {
         quick_calls(Some(tls_pair())).await;
     }
 
-    /// **R5**: samples answers from a listener that two askers read at once,
-    /// each on its own connection, are not held back by the answering side's
-    /// TCP stack: an answer of more than one frame would otherwise wait for
-    /// the asker's delayed acknowledgement (about 40 ms).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn r5_samples_answers_to_two_askers_at_once_are_not_held_back() {
-        use futures::StreamExt;
-        use pulsus_model::Fingerprint;
-        use pulsus_recent::promql::{Committed, Read, Value};
-        let now = wall_ms();
-        let store = Arc::new(PromqlStore::new(StoreConfig {
-            budget_bytes: 16 << 20,
-            started_ms: 0,
-        }));
-        let ids: Vec<Fingerprint> = (1..=256u128)
-            .map(|j| Fingerprint::from_raw((3u128 << 96) + j))
-            .collect();
-        for tick in 0..16i64 {
-            let batch: Vec<Committed<'_>> = ids
-                .iter()
-                .enumerate()
-                .map(|(i, &id)| Committed {
-                    tenant: "t",
-                    received_ms: now,
-                    fingerprint: id,
-                    name_prefix: 3,
-                    unix_milli: now - 15_000 * (15 - tick),
-                    value: Value::Float(((i + 1) as f64 * (tick + 1) as f64).sin().to_bits()),
-                })
-                .collect();
-            store.commit(&batch);
-        }
-        let addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
-            format!("127.0.0.1:{}", l.local_addr().expect("addr").port())
-        };
-        let mut st = state(1 << 20);
-        st.store = store;
-        st.slots = Arc::new(Semaphore::new(16));
-        let _server = bind_and_serve(&addr, None, st)
-            .await
-            .expect("the listener binds");
-        let asker = || {
-            Peers::new(PeerConfig {
-                me: "a".to_string(),
-                peers: vec![
-                    ("a".to_string(), "127.0.0.1:1".to_string()),
-                    ("b".to_string(), addr.clone()),
-                ],
-                secret: SECRET.to_string(),
-                tls: None,
-                build: "test".to_string(),
-            })
-        };
-        let askers = [asker(), asker()];
-        let q = bytes::Bytes::from(wire::gzip(&wire::encode_request(
-            "t",
-            1 << 20,
-            &[Read {
-                ids: &ids,
-                name_prefix: 3,
-                lo: now - 240_000,
-                hi: now,
-            }],
-        )));
-        let call = |p: &Arc<Peers>| {
-            let (p, q) = (Arc::clone(p), q.clone());
-            async move {
-                let at = std::time::Instant::now();
-                let raw = p.samples(q, 1 << 20).next().await.expect("one call").1;
-                assert!(raw.as_ref().is_ok_and(|r| r.len() > 20_000), "an answer");
-                at.elapsed().as_secs_f64() * 1000.0
-            }
-        };
-        // Warm both connections, then read at once.
-        for p in &askers {
-            call(p).await;
-        }
-        let mut ms = Vec::new();
-        for _ in 0..8 {
-            ms.extend(futures::future::join_all(askers.iter().map(&call)).await);
-        }
-        ms.sort_by(f64::total_cmp);
+    /// **R5**: every connection the peer listener accepts, plain or over
+    /// TLS, has Nagle off. With it on, a samples answer of several HTTP/2
+    /// frames to askers reading at once waited for their delayed
+    /// acknowledgement: 56 ms a call against 16 ms in a debug build here.
+    /// That wait comes and goes with the timing of the acknowledgements, so
+    /// this checks the socket option itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r5_the_peer_listener_accepts_with_nagle_off() {
+        use axum::serve::Listener;
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let at = l.local_addr().expect("addr");
+        let mut plain = no_nagle(l);
+        let _client = tokio::net::TcpStream::connect(at).await.expect("connects");
+        let (io, _) = plain.accept().await;
+        assert!(io.nodelay().expect("the option"), "plain: Nagle is on");
+
+        let (server, client) = tls_pair();
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let at = l.local_addr().expect("addr");
+        let mut tls = no_nagle_tls(l, server);
+        let handshake = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(at).await.expect("connects");
+            let name = rustls_pki_types::ServerName::try_from("localhost").expect("a name");
+            tokio_rustls::TlsConnector::from(client)
+                .connect(name, tcp)
+                .await
+                .expect("a handshake")
+        });
+        let (io, _) = tls.accept().await;
         assert!(
-            ms[ms.len() / 2] < 35.0,
-            "median samples call {:.1} ms: {ms:.1?}",
-            ms[ms.len() / 2]
+            io.get_ref().0.nodelay().expect("the option"),
+            "TLS: Nagle is on"
         );
+        drop(handshake.await);
     }
 }
