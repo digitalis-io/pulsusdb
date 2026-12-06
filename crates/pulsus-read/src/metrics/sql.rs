@@ -131,7 +131,13 @@ pub fn label_index_build_query(
 /// registrations — `metric_landing`'s kind-2 rows — received from
 /// `from_ms` on. The landing table is partitioned by `received_ms`'s hour,
 /// so the bound prunes every older part.
-pub fn label_index_feed_query(tenant: &Tenant, landing_table: &str, from_ms: i64) -> String {
+pub fn label_index_feed_query(
+    tenant: &Tenant,
+    landing_table: &str,
+    from_ms: i64,
+    _fresh_from_ms: i64,
+    _settled_to_ms: i64,
+) -> String {
     format!(
         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
          FROM {landing_table}\n\
@@ -2046,7 +2052,7 @@ mod tests {
             s2,
             by_names,
             label_index_build_query(&no_tenant(), "metric_labels", 0, 1),
-            label_index_feed_query(&no_tenant(), "metric_landing", 0),
+            label_index_feed_query(&no_tenant(), "metric_landing", 0, 0, 0),
         ] {
             assert!(!sql.contains("JOIN"), "{sql}");
         }
@@ -2395,14 +2401,18 @@ WHERE org_id = 'tenant-q'
                     label_index_feed_query(
                         &tenant,
                         &format!("metric_landing{dist}"),
-                        1_788_823_620_000,
+                        1_788_823_320_000,
+                        1_788_823_590_000,
+                        1_788_823_380_000,
                     ),
                     format!(
                         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
                          FROM metric_landing{dist}\n\
                          WHERE kind = 2\n\
                          \x20 AND org_id = {org}\n\
-                         \x20 AND received_ms >= 1788823620000"
+                         \x20 AND received_ms >= 1788823320000\n\
+                         \x20 AND (if(kind = 2, received_ms, 0) >= 1788823590000\n\
+                         \x20   OR (if(kind = 2, received_ms, 0) >= 1788823320000 AND if(kind = 2, received_ms, 0) < 1788823380000))"
                     )
                 );
             }

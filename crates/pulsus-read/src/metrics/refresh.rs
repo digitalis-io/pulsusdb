@@ -63,7 +63,11 @@ pub(crate) enum PassKind {
     /// `metric_labels`.
     Build { lower_bound_ms: i64 },
     /// The registrations `metric_landing` received from `from_ms` on.
-    Feed { from_ms: i64 },
+    Feed {
+        from_ms: i64,
+        fresh_from_ms: i64,
+        settled_to_ms: i64,
+    },
 }
 
 /// `floor_to_activity_bucket(now - window)`: the edge a pass covers from.
@@ -88,6 +92,8 @@ pub(crate) fn pass_kind(
     } else {
         PassKind::Feed {
             from_ms: watermark_ms - overlap_ms,
+            fresh_from_ms: 0,
+            settled_to_ms: 0,
         }
     }
 }
@@ -194,9 +200,17 @@ pub(crate) async fn pass_tenant(
             lower_bound_ms,
             now_ms,
         ),
-        PassKind::Feed { from_ms } => {
-            super::sql::label_index_feed_query(tenant, &config.landing_table, from_ms)
-        }
+        PassKind::Feed {
+            from_ms,
+            fresh_from_ms,
+            settled_to_ms,
+        } => super::sql::label_index_feed_query(
+            tenant,
+            &config.landing_table,
+            from_ms,
+            fresh_from_ms,
+            settled_to_ms,
+        ),
     };
     let build = matches!(kind, PassKind::Build { .. });
     let settings = sweep_settings(config.read_max_memory_bytes);
@@ -338,8 +352,86 @@ mod tests {
         assert_eq!(
             pass_kind(1, now - 3_000_000, now, 300_000, window),
             PassKind::Feed {
-                from_ms: now - 3_300_000
+                from_ms: now - 3_300_000,
+                fresh_from_ms: now - 3_030_000,
+                settled_to_ms: now - 300_000,
             }
+        );
+    }
+
+    /// **U2 (issue #913 part 4).** Over a run of passes with one failure,
+    /// the settled slices of the committed feeds tile the receipt line with
+    /// no gap and no overlap, each feed's fresh range starts 30 s before its
+    /// watermark, and no receipt instant is in more than two fresh ranges.
+    #[test]
+    fn feed_settled_slices_tile_and_fresh_ranges_cover() {
+        let overlap = 300_000;
+        let window = 86_400_000;
+        // (pass start, committed)
+        let passes = [
+            (60_000, true),
+            (120_000, true),
+            (150_000, false),
+            (200_000, true),
+            (260_000, true),
+            (330_000, true),
+            (900_000, true),
+            (960_000, true),
+        ];
+        // The build at 0 is the first committed pass.
+        let mut watermark = 0;
+        // (watermark, start, fresh_from_ms, settled_from, settled_to)
+        let mut feeds = Vec::new();
+        for (now, committed) in passes {
+            let kind = pass_kind(1, watermark, now, overlap, window);
+            let PassKind::Feed {
+                from_ms,
+                fresh_from_ms,
+                settled_to_ms,
+            } = kind
+            else {
+                panic!("the pass at {now} feeds: {kind:?}");
+            };
+            assert_eq!(from_ms, watermark - overlap, "the pass at {now}");
+            if committed {
+                feeds.push((watermark, now, fresh_from_ms, from_ms, settled_to_ms));
+                watermark = now;
+            }
+        }
+        for t in (-300_000..660_000).step_by(1_000) {
+            let settled = feeds.iter().filter(|f| f.3 <= t && t < f.4).count();
+            assert_eq!(settled, 1, "receipt {t} is in one settled slice: {feeds:?}");
+        }
+        for &(w, now, fresh_from_ms, _, _) in &feeds {
+            for t in (w - 30_000..now).step_by(1_000) {
+                assert!(
+                    fresh_from_ms <= t,
+                    "receipt {t} is in the fresh range of the feed at {now}"
+                );
+            }
+        }
+        for t in (0..260_000).step_by(1_000) {
+            let fresh = feeds.iter().filter(|f| f.2 <= t && t < f.1).count();
+            assert!(
+                fresh <= 2,
+                "receipt {t} is in {fresh} fresh ranges: {feeds:?}"
+            );
+        }
+    }
+
+    /// **U5 (issue #913 part 4).** The fresh range starts the replica
+    /// guard's delay before the watermark.
+    #[test]
+    fn the_fresh_range_starts_the_replica_guards_delay_before_the_watermark() {
+        let w = 1_788_823_620_000;
+        let PassKind::Feed { fresh_from_ms, .. } = pass_kind(1, w, w + 60_000, 300_000, 86_400_000)
+        else {
+            panic!("a feed");
+        };
+        assert_eq!(fresh_from_ms, w - 30_000);
+        assert_eq!(
+            fresh_from_ms,
+            w - CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000
         );
     }
 

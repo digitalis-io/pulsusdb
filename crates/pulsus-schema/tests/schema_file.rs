@@ -3522,7 +3522,7 @@ fn the_rollup_levels_render_from_one_template() {
             let landing = create_of(&ctx, "metric_landing");
             assert_eq!(
                 line_of(&landing, "ORDER BY "),
-                "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, metric_name, fingerprint, unix_milli)",
+                "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, received_ms, 0), metric_name, fingerprint, unix_milli)",
                 "{what}: metric_landing is keyed by the 5-minute block"
             );
         }
