@@ -357,6 +357,12 @@ pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
     if *ids != *ask.identity {
         return None;
     }
+    #[cfg(test)]
+    tests::AFTER_IDENTITY.with(|hook| {
+        if let Some(run) = hook.take() {
+            run(cache);
+        }
+    });
     // A2: the entry, from that generation.
     let (e, g2) = cache.lookup_at(&ask.key)?;
     if g2 != g1 {
@@ -495,6 +501,15 @@ mod tests {
     use crate::metrics::read_cache::{
         ENTRY_MAX_AGE_MS, Points, PollRead, ReadCacheConfig, charge, keep,
     };
+
+    /// A database-replacing hook in this thread's next `answer_ask`, run
+    /// between its identity check and its lookup.
+    type Replace = Box<dyn FnOnce(&ReadCache)>;
+
+    thread_local! {
+        pub(super) static AFTER_IDENTITY: std::cell::Cell<Option<Replace>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     fn tenant(t: &str) -> Tenant {
         if t.is_empty() {
@@ -748,6 +763,56 @@ mod tests {
         );
     }
 
+    /// **E2 (A1, A2)**: the database is replaced, and the same key filled
+    /// again, between the identity check and the lookup: the new database's
+    /// entry is not sent to an asker of the old one.
+    #[test]
+    fn e2b_an_entry_of_a_replaced_database_is_not_sent() {
+        let (cache, clock) = answering_cache();
+        let now = clock.load(Ordering::SeqCst);
+        let k = key("", 15_000);
+        let s = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
+        cache.store(
+            k.clone(),
+            three_series(s, 15_000, s + 30_000, now - 1_000),
+            cache.generation(),
+        );
+        let ask = Ask {
+            allowance: u64::MAX,
+            key: k.clone(),
+            start_ms: s,
+            identity: vec!["db".to_string()],
+        };
+        assert!(
+            answer_ask(&cache, &ask, u64::MAX).is_some(),
+            "the old database's entry, before the replacement"
+        );
+        let refill = k.clone();
+        AFTER_IDENTITY.set(Some(Box::new(move |cache: &ReadCache| {
+            commit_identity(cache, now, "replacement");
+            cache.store(
+                refill,
+                three_series(s, 15_000, s + 60_000, now - 1_000),
+                cache.generation(),
+            );
+        })));
+        let sent = answer_ask(&cache, &ask, u64::MAX).map(|raw| {
+            decode_entry(&raw, &k, &free_reserve())
+                .expect("decodes")
+                .0
+                .c1_ms
+                - s
+        });
+        assert_eq!(
+            sent, None,
+            "an asker of the old database got the replacement's entry (its end offset, ms)"
+        );
+        assert!(
+            cache.lookup(&k).is_some(),
+            "the replacement's entry is stored"
+        );
+    }
+
     fn hist() -> pulsus_model::FloatHistogram {
         pulsus_model::NativeHistogram {
             counter_reset_hint: pulsus_model::CounterResetHint::Unknown,
@@ -823,6 +888,8 @@ mod tests {
     struct StubPeer {
         addr: String,
         summary: Arc<OnceLock<Vec<u8>>>,
+        /// The cache calls it received.
+        posts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     fn read_request(s: &mut TcpStream) -> Option<(String, String)> {
@@ -854,10 +921,13 @@ mod tests {
         let summary: Arc<OnceLock<Vec<u8>>> = Arc::new(OnceLock::new());
         let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
         let s2 = Arc::clone(&summary);
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p2 = Arc::clone(&posts);
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let Ok(mut conn) = conn else { continue };
-                let (summary, script) = (Arc::clone(&s2), Arc::clone(&script));
+                let (summary, script, posts) =
+                    (Arc::clone(&s2), Arc::clone(&script), Arc::clone(&p2));
                 std::thread::spawn(move || {
                     let Some((method, path)) = read_request(&mut conn) else {
                         return;
@@ -880,6 +950,7 @@ mod tests {
                         );
                         return;
                     }
+                    posts.fetch_add(1, Ordering::SeqCst);
                     let Some(r) = script.lock().expect("script").pop_front() else {
                         let _ = conn.write_all(
                             b"HTTP/1.1 500 Internal\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
@@ -910,7 +981,18 @@ mod tests {
                 });
             }
         });
-        StubPeer { addr, summary }
+        StubPeer {
+            addr,
+            summary,
+            posts,
+        }
+    }
+
+    fn posts(stubs: &[StubPeer]) -> Vec<usize> {
+        stubs
+            .iter()
+            .map(|s| s.posts.load(Ordering::SeqCst))
+            .collect()
     }
 
     /// The asker `a` with `stubs` as its other peers, its status pull
@@ -973,34 +1055,32 @@ mod tests {
         let usable = three_series(start, 15_000, start + 90_000, now - 60_000);
         let zipped = |e: &Entry| wire::gzip(&encode_entry(e).expect("raw"));
         let gates: Vec<Arc<Barrier>> = (0..4).map(|_| Arc::new(Barrier::new(2))).collect();
-        let stubs = vec![
-            stub_peer(vec![reply(
-                404,
-                Vec::new(),
-                Held::Whole(Arc::clone(&gates[0])),
-            )]),
-            stub_peer(vec![reply(
-                503,
-                Vec::new(),
-                Held::Whole(Arc::clone(&gates[1])),
-            )]),
-            stub_peer(vec![reply(
-                200,
-                zipped(&aged),
-                Held::Whole(Arc::clone(&gates[2])),
-            )]),
-            stub_peer(vec![reply(
-                200,
-                zipped(&usable),
-                Held::Whole(Arc::clone(&gates[3])),
-            )]),
+        // Each stub's second reply is held until the test ends: the second
+        // ask can only end at its deadline.
+        let later: Vec<Arc<Barrier>> = (0..4).map(|_| Arc::new(Barrier::new(2))).collect();
+        let first = [
+            (404, Vec::new()),
+            (503, Vec::new()),
+            (200, zipped(&aged)),
+            (200, zipped(&usable)),
         ];
+        let stubs: Vec<StubPeer> = first
+            .into_iter()
+            .enumerate()
+            .map(|(i, (status, body))| {
+                stub_peer(vec![
+                    reply(status, body, Held::Whole(Arc::clone(&gates[i]))),
+                    reply(404, Vec::new(), Held::Whole(Arc::clone(&later[i]))),
+                ])
+            })
+            .collect();
         let (peers, pull) = asker(&stubs).await;
+        let clock = ManualClock::new();
         let pe = Arc::new(
             PeerEntries::new(Arc::clone(&peers), 32 << 20)
-                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+                .with_clock(Arc::clone(&clock) as Arc<dyn PeerClock>),
         );
-        let task = {
+        let spawn = || {
             let (pe, k) = (Arc::clone(&pe), k.clone());
             tokio::spawn(async move {
                 let ids = vec!["db".to_string()];
@@ -1019,6 +1099,7 @@ mod tests {
                 .await
             })
         };
+        let task = spawn();
         let n = |i: usize, r: CallResult| peers.calls_total(&format!("s{i}"), Call::Cache, r);
         for (i, want) in [CallResult::Absent, CallResult::Busy, CallResult::Absent]
             .into_iter()
@@ -1052,6 +1133,47 @@ mod tests {
         );
         drop((e, hold));
         assert_eq!(pool_held(&pe.pool), 0, "released");
+        // One call to each server, and no other.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            posts(&stubs),
+            [1, 1, 1, 1],
+            "cache calls each stub received"
+        );
+
+        // The deadline: 200 ms on the asker's clock from the send, every
+        // reply still pending.
+        let task = spawn();
+        wait_until("the second ask's deadline", || clock.deadlines().len() == 2).await;
+        assert_eq!(
+            clock.deadlines()[1] - clock.now(),
+            Duration::from_millis(200),
+            "the deadline from the send"
+        );
+        wait_until("the second ask reached every stub", || {
+            posts(&stubs) == [2, 2, 2, 2]
+        })
+        .await;
+        clock.advance(Duration::from_millis(199));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "ended before its deadline");
+        clock.advance(Duration::from_millis(1));
+        let got = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the ask ends at its deadline")
+            .expect("the task");
+        assert!(got.is_none(), "no entry");
+        for i in 0..4 {
+            assert_eq!(n(i, CallResult::Timeout), 1, "stub {i} counted timeout");
+        }
+        assert_eq!(
+            posts(&stubs),
+            [2, 2, 2, 2],
+            "cache calls each stub received"
+        );
+        for g in &later {
+            pass(g).await;
+        }
         pull.abort();
     }
 
@@ -1111,6 +1233,7 @@ mod tests {
             .expect("the task");
         assert!(!got, "no entry");
         assert_eq!(pool_held(&pe.pool), 0, "every byte released");
+        assert_eq!(posts(&stubs), [1, 1, 1], "cache calls each stub received");
 
         let task = spawn();
         wait_until("the second ask: one over the limit, two held", || {
@@ -1127,6 +1250,67 @@ mod tests {
         for g in &gates[3..] {
             pass(g).await;
         }
+        assert_eq!(posts(&stubs), [2, 2, 2], "cache calls each stub received");
+        pull.abort();
+    }
+
+    /// **P2b**: two asks in flight on one server share its pool: while the
+    /// first holds a body, a second body that would pass the pool is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn p2b_two_asks_in_flight_share_the_server_pool() {
+        const N: usize = 256 << 10;
+        let cap = (N + N / 2) as u64;
+        let gates: Vec<Arc<Barrier>> = (0..2).map(|_| Arc::new(Barrier::new(2))).collect();
+        let stubs = vec![stub_peer(
+            gates
+                .iter()
+                .map(|g| reply(200, vec![0u8; N], Held::LastByte(Arc::clone(g))))
+                .collect(),
+        )];
+        let (peers, pull) = asker(&stubs).await;
+        let pe = Arc::new(
+            PeerEntries::new(Arc::clone(&peers), cap)
+                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        );
+        let spawn = || {
+            let pe = Arc::clone(&pe);
+            tokio::spawn(async move {
+                let k = key("", 15_000);
+                let accept = |_: &Entry| true;
+                pe.ask(PeerAsk {
+                    key: &k,
+                    start_ms: 0,
+                    identity: &[],
+                    allowance: cap,
+                    accept: &accept,
+                })
+                .await
+                .is_some()
+            })
+        };
+        let over = || peers.calls_total("s0", Call::Cache, CallResult::OverLimit);
+        let first = spawn();
+        wait_until("the first body held", || pool_held(&pe.pool) == N as u64).await;
+        let second = spawn();
+        wait_until("the second body decided", || {
+            over() == 1 || pool_held(&pe.pool) > N as u64
+        })
+        .await;
+        let held = pool_held(&pe.pool);
+        assert!(held <= cap, "held {held} B, past the pool's {cap} B");
+        assert_eq!((held, over()), (N as u64, 1), "(held, refused)");
+        for g in &gates {
+            pass(g).await;
+        }
+        for task in [first, second] {
+            let got = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the ask ends")
+                .expect("the task");
+            assert!(!got, "no entry");
+        }
+        assert_eq!(pool_held(&pe.pool), 0, "every byte released");
+        assert_eq!(posts(&stubs), [2], "cache calls the stub received");
         pull.abort();
     }
 }
