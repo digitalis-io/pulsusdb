@@ -150,10 +150,15 @@ pub(crate) fn verified_ch_client(
     Ok(https_ch_client(tls_config))
 }
 
-/// The plain-HTTP default client's transport settings
-/// (vendor/clickhouse/src/http_client.rs:40-44).
+/// TCP keep-alive on every ClickHouse connection, as the vendored client's
+/// (vendor/clickhouse/src/http_client.rs:40).
 pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long an idle ClickHouse connection is kept for the next statement.
+/// ClickHouse closes an idle HTTP connection after its `keep_alive_timeout`,
+/// 30 s in the server images this repository runs (`system.server_settings`
+/// on 26.8 and 26.11); the client closes first, so it never sends on a
+/// connection the server is closing.
+pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// What `apply_transport` sets. A test can implement it to see both calls.
 pub(crate) trait TransportKnobs {
@@ -180,9 +185,15 @@ impl TransportKnobs for Transport {
     }
 }
 
-/// The plain-HTTP `clickhouse::Client`.
+/// The one place a plain-HTTP `clickhouse::Client` is built, with the TLS
+/// clients' transport settings.
 pub(crate) fn plain_ch_client() -> clickhouse::Client {
-    clickhouse::Client::default()
+    let mut t = Transport {
+        connector: HttpConnector::new(),
+        client: HyperClient::builder(TokioExecutor::new()),
+    };
+    apply_transport(&mut t);
+    clickhouse::Client::with_http_client(t.client.build(t.connector))
 }
 
 /// The one place a TLS `clickhouse::Client` is built.

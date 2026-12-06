@@ -11,7 +11,7 @@ use futures::stream::FuturesUnordered;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::task::JoinHandle;
 
 use crate::buckets::Buckets;
@@ -209,10 +209,15 @@ impl ServedResult {
     }
 }
 
-/// The TCP keep-alive and the idle time of a pooled connection, as the
-/// ClickHouse client's.
+/// TCP keep-alive on every peer connection: the backstop for a peer that
+/// vanishes when the HTTP/2 pings below cannot run.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// An idle HTTP/2 connection is pinged this often, and closed when a ping
+/// is not answered within the timeout, so a peer that stops answering
+/// without closing is found before a query uses the connection. Idle
+/// connections are otherwise kept for good.
+const H2_PING_EVERY: Duration = Duration::from_secs(10);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a status body may hold.
 const SUMMARY_MAX_BYTES: u64 = 64 * 1024;
 
@@ -279,14 +284,27 @@ impl Peers {
         connector.set_keepalive(Some(TCP_KEEPALIVE));
         connector.enforce_http(false);
         let tls = cfg.tls.clone().unwrap_or_else(|| client_tls(None));
+        // HTTP/2, so concurrent calls to one peer share one connection:
+        // offered by ALPN beside HTTP/1.1 over TLS, so a peer that only
+        // speaks HTTP/1.1 is still reached; by prior knowledge without TLS,
+        // where every listener of this server speaks it.
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config((*tls).clone())
             .https_or_http()
-            .enable_http1()
+            .enable_all_versions()
             .wrap_connector(connector);
-        let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .build(https);
+        let mut builder = Client::builder(TokioExecutor::new());
+        builder
+            .pool_idle_timeout(None::<Duration>)
+            .pool_timer(TokioTimer::new())
+            .timer(TokioTimer::new())
+            .http2_keep_alive_interval(H2_PING_EVERY)
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true);
+        if cfg.tls.is_none() {
+            builder.http2_only(true);
+        }
+        let client = builder.build(https);
         let counters = Arc::new(Counters {
             calls: others
                 .iter()

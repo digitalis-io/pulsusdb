@@ -77,6 +77,13 @@ pub(crate) async fn bind_and_serve(
             source,
         })?;
     let app = router(state);
+    // The asking servers' calls run over HTTP/2: over TLS this listener
+    // prefers `h2` in ALPN, and still offers HTTP/1.1.
+    let tls = tls.map(|t| {
+        let mut t = (*t).clone();
+        t.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(t)
+    });
     Ok(tokio::spawn(async move {
         let served = match tls {
             Some(tls) => axum::serve(crate::tls::TlsListener::new(listener, tls), app).await,

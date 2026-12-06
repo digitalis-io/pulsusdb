@@ -57,7 +57,7 @@ metrics-exporter-prometheus = { version = "0.16", default-features = false }
 clickhouse = { version = "0.15", features = ["futures03"] }
 rustls = { version = "0.23", features = ["ring"] }
 rustls-pki-types = "1"
-hyper-rustls = { version = "0.27", features = ["ring", "http1"] }
+hyper-rustls = { version = "0.27", features = ["ring", "http1", "http2"] }
 webpki-roots = "1"
 # Inbound TLS termination on the HTTP listener (issue #174): tokio-rustls
 # wraps accepted TCP streams, rustls-pemfile loads the operator-supplied
@@ -66,7 +66,7 @@ webpki-roots = "1"
 # workspace entries for `pulsus-server`.
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
-hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
 
 # Winners of the M0 pulsus-model hashing spike (issue #4). `xxhash-rust`
 # (metric fingerprints, `xxh64` feature) is unambiguous — there is no
