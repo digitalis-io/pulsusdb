@@ -372,9 +372,9 @@ async fn skip_verify_accepts_any_certificate_and_overrides_the_ca_file() {
     assert!(served(s.clone()), "{s:?}");
 }
 
-/// Two queries 100 ms apart share one connection; a third after 2.5 s idle
-/// opens a second.
-async fn drops_a_connection_idle_past_two_seconds(
+/// Two queries 100 ms apart share one connection, and a third after 2.5 s
+/// idle still does: an idle connection is kept for 25 s.
+async fn keeps_a_connection_idle_for_two_and_a_half_seconds(
     client: clickhouse::Client,
     count: Arc<AtomicUsize>,
 ) {
@@ -389,29 +389,29 @@ async fn drops_a_connection_idle_past_two_seconds(
     assert!(q3.is_ok(), "{q3:?}");
     assert_eq!(
         count.load(Ordering::SeqCst),
-        2,
-        "a connection idle past 2 s is not reused"
+        1,
+        "a connection idle 2.5 s is reused"
     );
 }
 
 #[tokio::test]
-async fn verified_client_drops_a_connection_idle_past_two_seconds() {
+async fn verified_client_keeps_a_connection_idle_for_two_and_a_half_seconds() {
     let a = Pki::new();
     let (port, count) = keepalive_server(a.leaf(&LOOP)).await;
     let client = tls::verified_ch_client(a.roots())
         .unwrap()
         .with_url(format!("https://{}:{port}", *LOOP));
-    drops_a_connection_idle_past_two_seconds(client, count).await;
+    keeps_a_connection_idle_for_two_and_a_half_seconds(client, count).await;
 }
 
 #[tokio::test]
-async fn skip_verify_client_drops_a_connection_idle_past_two_seconds() {
+async fn skip_verify_client_keeps_a_connection_idle_for_two_and_a_half_seconds() {
     let a = Pki::new();
     let (port, count) = keepalive_server(a.leaf(&LOOP)).await;
     let client = tls::skip_verify_ch_client()
         .unwrap()
         .with_url(format!("https://{}:{port}", *LOOP));
-    drops_a_connection_idle_past_two_seconds(client, count).await;
+    keeps_a_connection_idle_for_two_and_a_half_seconds(client, count).await;
 }
 
 #[derive(Default)]
@@ -433,7 +433,45 @@ impl TransportKnobs for Recorder {
 async fn apply_transport_sets_keepalive_and_idle_timeout() {
     let mut r = Recorder::default();
     tls::apply_transport(&mut r);
-    // Literals copied from vendor/clickhouse/src/http_client.rs:40 and :44.
+    // TCP keep-alive as the vendored client's; idle connections closed at
+    // 25 s, before the server's own 30 s `keep_alive_timeout`.
     assert_eq!(r.keepalive, Some(Duration::from_secs(60)));
-    assert_eq!(r.idle, Some(Duration::from_secs(2)));
+    assert_eq!(r.idle, Some(Duration::from_secs(25)));
+}
+
+/// A plain-HTTP stub answering every request with an empty `200` on the
+/// same connection; returns its port and the connections it accepted.
+async fn plain_keepalive_server() -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind((LOOP.as_str(), 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                while read_request(&mut stream, &mut buf).await.is_some() {
+                    if stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, count)
+}
+
+#[tokio::test]
+async fn plain_client_keeps_a_connection_idle_for_two_and_a_half_seconds() {
+    let (port, count) = plain_keepalive_server().await;
+    let client = tls::plain_ch_client().with_url(format!("http://{}:{port}", *LOOP));
+    keeps_a_connection_idle_for_two_and_a_half_seconds(client, count).await;
 }

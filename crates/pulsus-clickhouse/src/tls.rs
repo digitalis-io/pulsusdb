@@ -180,6 +180,11 @@ impl TransportKnobs for Transport {
     }
 }
 
+/// The plain-HTTP `clickhouse::Client`.
+pub(crate) fn plain_ch_client() -> clickhouse::Client {
+    clickhouse::Client::default()
+}
+
 /// The one place a TLS `clickhouse::Client` is built.
 pub(crate) fn https_ch_client(tls_config: rustls::ClientConfig) -> clickhouse::Client {
     let mut t = Transport {

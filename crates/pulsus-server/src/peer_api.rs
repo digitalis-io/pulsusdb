@@ -410,4 +410,194 @@ mod tests {
         assert_eq!(got, e, "the entry sent");
         assert_eq!(st.peers.served_total(ServedResult::Ok), 1);
     }
+
+    // -- the peer client's connections (issue #917 stage 3) ----------------
+
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A TCP relay in front of a peer listener: it counts the connections
+    /// it accepts, and [`Relay::freeze`] makes the ones it holds stop
+    /// answering without closing them.
+    struct Relay {
+        addr: String,
+        accepts: Arc<AtomicUsize>,
+        held: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>>,
+    }
+
+    impl Relay {
+        fn accepts(&self) -> usize {
+            self.accepts.load(Ordering::SeqCst)
+        }
+
+        fn freeze(&self) {
+            for f in self.held.lock().expect("held").iter() {
+                f.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Copies `from` to `to`; once `frozen`, reads and drops.
+    async fn pump(
+        mut from: tokio::net::tcp::OwnedReadHalf,
+        mut to: tokio::net::tcp::OwnedWriteHalf,
+        frozen: Arc<AtomicBool>,
+    ) {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = match from.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            };
+            if frozen.load(Ordering::SeqCst) {
+                continue;
+            }
+            if to.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn relay(backend: String) -> Relay {
+        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = format!("127.0.0.1:{}", l.local_addr().expect("addr").port());
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let held: Arc<std::sync::Mutex<Vec<Arc<AtomicBool>>>> = Arc::default();
+        let (a, h) = (Arc::clone(&accepts), Arc::clone(&held));
+        tokio::spawn(async move {
+            while let Ok((client, _)) = l.accept().await {
+                a.fetch_add(1, Ordering::SeqCst);
+                let Ok(server) = tokio::net::TcpStream::connect(&backend).await else {
+                    continue;
+                };
+                let frozen = Arc::new(AtomicBool::new(false));
+                h.lock().expect("held").push(Arc::clone(&frozen));
+                let (cr, cw) = client.into_split();
+                let (sr, sw) = server.into_split();
+                tokio::spawn(pump(cr, sw, Arc::clone(&frozen)));
+                tokio::spawn(pump(sr, cw, frozen));
+            }
+        });
+        Relay {
+            addr,
+            accepts,
+            held,
+        }
+    }
+
+    /// A peer listener with no read cache (every cache call `404`), behind
+    /// a relay; and an asker whose one other peer is the relay.
+    async fn listener_and_asker(
+        tls: Option<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)>,
+    ) -> (Relay, Arc<Peers>, JoinHandle<()>) {
+        let backend = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            format!("127.0.0.1:{}", l.local_addr().expect("addr").port())
+        };
+        // Room for every call at once: these tests count connections.
+        let mut st = state(1 << 20);
+        st.slots = Arc::new(Semaphore::new(16));
+        let server = bind_and_serve(&backend, tls.as_ref().map(|(s, _)| Arc::clone(s)), st)
+            .await
+            .expect("the listener binds");
+        let r = relay(backend).await;
+        let peers = Peers::new(PeerConfig {
+            me: "a".to_string(),
+            peers: vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), r.addr.clone()),
+            ],
+            secret: SECRET.to_string(),
+            tls: tls.map(|(_, c)| c),
+            build: "test".to_string(),
+        });
+        (r, peers, server)
+    }
+
+    /// One cache call to the relay's peer.
+    async fn one_call(
+        peers: &Peers,
+    ) -> Result<Option<(Vec<u8>, pulsus_recent::peer::Hold)>, pulsus_recent::peer::PeerFailure>
+    {
+        use futures::StreamExt;
+        use pulsus_read::metrics::promql_cache_peer::encode_ask;
+        use pulsus_read::metrics::read_cache::CacheKey;
+        let key = CacheKey {
+            tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            query: Arc::from("up"),
+            step_ms: 15_000,
+            phase_ms: 0,
+            lookback_ms: 300_000,
+            resolution_ms: 0,
+            levels_id: 0,
+        };
+        let body = bytes::Bytes::from(wire::gzip(&encode_ask(&key, 0, &[], u64::MAX)));
+        let reserve = Arc::new(pulsus_recent::peer::Reserve::new(
+            Arc::new(AtomicU64::new(0)),
+            u64::MAX,
+            u64::MAX,
+        ));
+        let mut calls = peers.cache(body, reserve, &[0]);
+        calls.next().await.expect("one call").1
+    }
+
+    fn tls_pair() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let (server, pem) = crate::tls::test_server_config();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut pem.as_bytes()) {
+            roots.add(cert.expect("a certificate")).expect("a root");
+        }
+        (server, pulsus_recent::peer::client_tls(Some(roots)))
+    }
+
+    /// **R1**: two calls to one peer 5 s apart share one connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r1_two_calls_five_seconds_apart_share_one_connection() {
+        let (relay, peers, _server) = listener_and_asker(None).await;
+        assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        assert_eq!(relay.accepts(), 1, "connections opened");
+    }
+
+    async fn four_at_once(tls: Option<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)>) {
+        let (relay, peers, _server) = listener_and_asker(tls).await;
+        // The first call opens the connection; four then run on it at once.
+        assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        let got = futures::future::join_all((0..4).map(|_| one_call(&peers))).await;
+        assert!(got.iter().all(|r| matches!(r, Ok(None))), "four 404s");
+        assert_eq!(relay.accepts(), 1, "connections opened");
+    }
+
+    /// **R2**: four concurrent calls to one peer run over one HTTP/2
+    /// connection, plain (prior knowledge) and over TLS (ALPN `h2`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r2_four_concurrent_calls_share_one_connection() {
+        four_at_once(None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r2_four_concurrent_calls_share_one_connection_over_tls() {
+        four_at_once(Some(tls_pair())).await;
+    }
+
+    /// **R3**: a connection whose peer stops answering without closing it
+    /// is replaced within the ping interval plus its timeout (10 s + 5 s):
+    /// the next call opens a fresh connection and answers well inside the
+    /// 200 ms deadline instead of waiting on the silent one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r3_a_silent_connection_is_replaced_within_the_ping_bounds() {
+        let (relay, peers, _server) = listener_and_asker(None).await;
+        assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        relay.freeze();
+        tokio::time::sleep(std::time::Duration::from_secs(16)).await;
+        let next =
+            tokio::time::timeout(std::time::Duration::from_millis(200), one_call(&peers)).await;
+        assert!(
+            matches!(next, Ok(Ok(None))),
+            "the call after the silent connection waited past 200 ms or failed: {:?}",
+            next.as_ref().map(|r| r.as_ref().map(|o| o.is_some()))
+        );
+        assert_eq!(relay.accepts(), 2, "a fresh connection");
+    }
 }
