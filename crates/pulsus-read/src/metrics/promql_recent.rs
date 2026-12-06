@@ -1478,14 +1478,17 @@ mod tests {
     /// G3 over E1's fixture: its plan, its data and the merged input's
     /// bytes.
     fn mb1c_input() -> (pulsus_promql::QueryPlan, SeriesData, u64) {
+        mb1c_input_of(e1::QUERIES[0].1)
+    }
+
+    /// `q` over E1's fixture: its plan, its data and the merged input's
+    /// bytes.
+    fn mb1c_input_of(q: &str) -> (pulsus_promql::QueryPlan, SeriesData, u64) {
         let series = e1::fixture();
         let merged = merged_bytes(&series);
-        let (_, g3, _) = e1::QUERIES[0];
-        let planned = pulsus_promql::plan(
-            &pulsus_promql::parse(g3).expect("parse"),
-            e1::range_params(),
-        )
-        .expect("plan");
+        let planned =
+            pulsus_promql::plan(&pulsus_promql::parse(q).expect("parse"), e1::range_params())
+                .expect("plan");
         let mut data = SeriesData::new();
         data.insert(0, series);
         (planned, data, merged)
@@ -1559,6 +1562,21 @@ mod tests {
             eval_verdict(&r, tripped, post, lo),
             Verdict::Declined(Outcome::OverLimitEval),
             "a trip on the last output step"
+        );
+
+        // G3's last charges are the step loop's, and its last step adds no
+        // bytes, so a trip there is always followed by a check. The root
+        // `rate`'s last charge, the finalizer's matrix, has none after it:
+        // the evaluation returns its answer with the bound tripped.
+        let input = mb1c_input_of(e1::QUERIES[2].1);
+        let (_, tripped, _, held, _) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, post, _, _) = mb1c_run(&input, held - 1);
+        assert!(r.is_ok() && tripped, "an answer with the bound tripped");
+        assert_eq!(
+            eval_verdict(&r, tripped, post, held - 1),
+            Verdict::Declined(Outcome::OverLimitEval),
+            "a root rate tripped on its last charge"
         );
     }
 }
