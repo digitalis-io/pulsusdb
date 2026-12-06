@@ -187,14 +187,12 @@ struct PassRow {
     result_rows: u64,
 }
 
-/// A fresh database with the schema, for one test.
-async fn fresh_db(bootstrap: &ChClient, name: &str) -> String {
-    let db = pulsus_testkit::test_db(name);
+/// `db`, dropped and given the schema, for one test.
+async fn fresh_db(bootstrap: &ChClient, db: &str) {
     execute(bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
-    run_init(bootstrap, &RenderCtx::for_tests(&db, 7))
+    run_init(bootstrap, &RenderCtx::for_tests(db, 7))
         .await
         .expect("run_init");
-    db
 }
 
 /// One registration received at `received_ms`, at the current hour's bucket.
@@ -241,7 +239,8 @@ async fn a_pass_returns_a_registration_in_its_fresh_range_and_once_more_in_its_s
     let bootstrap = ChClient::new(test_config("default"))
         .await
         .expect("connect (bootstrap)");
-    let db = &fresh_db(&bootstrap, "pulsus_read_it_promql_label_feed_slices").await;
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_label_feed_slices");
+    fresh_db(&bootstrap, db).await;
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let started = now_ms();
     let cache = LabelCache::new(
@@ -342,7 +341,8 @@ async fn a_feed_reads_only_the_key_range_of_its_receipts() {
     let bootstrap = ChClient::new(test_config("default"))
         .await
         .expect("connect (bootstrap)");
-    let db = &fresh_db(&bootstrap, "pulsus_read_it_promql_label_feed_range").await;
+    let db = &pulsus_testkit::test_db("pulsus_read_it_promql_label_feed_range");
+    fresh_db(&bootstrap, db).await;
     let client = ChClient::new(test_config(db)).await.expect("connect");
     let now = now_ms();
     let h = (now - 7_200_000) - (now - 7_200_000).rem_euclid(3_600_000);
