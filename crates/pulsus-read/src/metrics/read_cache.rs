@@ -313,6 +313,12 @@ impl From<CopyPastLimit> for ReadError {
     }
 }
 
+/// The tests' evaluations fail with `()`.
+#[cfg(test)]
+impl From<CopyPastLimit> for () {
+    fn from(_: CopyPastLimit) -> Self {}
+}
+
 /// What a [`PeerLookup`] asks for.
 pub struct PeerAsk<'a> {
     pub key: &'a CacheKey,
@@ -1431,6 +1437,7 @@ where
     FF: Future<Output = Result<Evaluated, E>>,
     T: FnOnce(MetricQueryParams) -> TF,
     TF: Future<Output = Result<Evaluated, E>>,
+    E: From<CopyPastLimit>,
 {
     let g0 = cache.generation();
     // The generation the miss path stores under: `g0`, or the one read
@@ -1508,7 +1515,18 @@ where
             allowance: cache.share_bytes(),
             accept: &accept,
         };
-        let copied = match peers.ask(ask).await.unwrap_or(None) {
+        let asked = peers.ask(ask).await;
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(past) => {
+                cache
+                    .metrics
+                    .lookup_seconds
+                    .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                return Err(E::from(past));
+            }
+        };
+        let copied = match asked {
             Some((entry, _hold))
                 if cache.fresh_identity().as_deref() == Some(&*ids)
                     && cache.generation() == gp

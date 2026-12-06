@@ -685,6 +685,8 @@ pub struct Reserve {
     cap: u64,
     allowance: u64,
     mine: Arc<AtomicU64>,
+    /// The most this reserve has held at once.
+    peak: AtomicU64,
 }
 
 impl Reserve {
@@ -694,13 +696,20 @@ impl Reserve {
             cap,
             allowance,
             mine: Arc::new(AtomicU64::new(0)),
+            peak: AtomicU64::new(0),
         }
+    }
+
+    /// The most this reserve has held at once.
+    pub fn peak(&self) -> u64 {
+        self.peak.load(Ordering::SeqCst)
     }
 
     /// `n` bytes of the allowance and the pool, released when the
     /// returned [`Hold`] is dropped.
     pub fn take(&self, n: u64) -> Option<Hold> {
-        self.mine
+        let before = self
+            .mine
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |m| {
                 m.checked_add(n).filter(|t| *t <= self.allowance)
             })
@@ -714,6 +723,7 @@ impl Reserve {
             self.mine.fetch_sub(n, Ordering::SeqCst);
             return None;
         }
+        self.peak.fetch_max(before + n, Ordering::SeqCst);
         Some(Hold {
             pool: Arc::clone(&self.pool),
             mine: Arc::clone(&self.mine),

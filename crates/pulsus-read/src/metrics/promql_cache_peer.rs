@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use pulsus_model::Tenant;
-use pulsus_recent::peer::{Bytes, CallResult, Hold, PeerClock, Peers, Reserve, TokioClock};
+use pulsus_recent::peer::{
+    Bytes, CallResult, Hold, PeerClock, PeerFailure, Peers, Reserve, TokioClock,
+};
 use pulsus_recent::wire::{self, PAST_LIMIT, WireError};
 
 use super::exec::ReadMix;
@@ -44,10 +46,6 @@ pub struct Ask {
 const CUT: WireError = WireError("the body ends early");
 const LEFT: WireError = WireError("bytes left after the body");
 const NOT_UTF8: WireError = WireError("a string is not UTF-8");
-
-/// The extra bytes [`answer_ask`]'s size check (A6) allows: the decoder's
-/// working memory and gzip's framing.
-const FRAMING_BYTES: u64 = 131_072;
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -350,7 +348,7 @@ pub fn decode_entry(
 }
 
 /// The raw entry `cache` keeps for `ask`, when the asker can use it
-/// (A1-A6); `None` otherwise.
+/// (A1-A5); `None` otherwise.
 pub fn answer_ask(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
     // A1: one generation, and the same database.
     let g1 = cache.generation();
@@ -375,10 +373,8 @@ pub fn answer_ask(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
     if e.series.iter().any(|(_, p)| matches!(p, Points::Mixed(_))) {
         return None;
     }
-    // A6: the asker can hold it twice and the framing.
-    if e.bytes.saturating_mul(2).saturating_add(FRAMING_BYTES) > ask.allowance {
-        return None;
-    }
+    // However large it is: the asking server holds it within its own limit
+    // or refuses the request.
     encode_entry(&e)
 }
 
@@ -387,7 +383,6 @@ pub struct PeerEntries {
     peers: Arc<Peers>,
     warn: u64,
     limit: u64,
-    pool: Arc<AtomicU64>,
     warnings: AtomicU64,
     clock: Arc<dyn PeerClock>,
 }
@@ -401,7 +396,6 @@ impl PeerEntries {
             peers,
             warn,
             limit,
-            pool: Arc::new(AtomicU64::new(0)),
             warnings: AtomicU64::new(0),
             clock: Arc::new(TokioClock),
         }
@@ -409,7 +403,6 @@ impl PeerEntries {
 
     /// Asks that held more than `PULSUS_RECENT_REQUEST_WARN_BYTES`.
     pub fn warnings(&self) -> u64 {
-        let _ = self.warn;
         self.warnings.load(Ordering::Relaxed)
     }
 
@@ -436,52 +429,89 @@ impl PeerLookup for PeerEntries {
         &'a self,
         ask: PeerAsk<'a>,
     ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>> {
-        Box::pin(async move { Ok(self.search(ask).await) })
+        Box::pin(async move {
+            // Every buffer of this ask counted on its own, within this
+            // server's limit; no pool is shared with other asks.
+            let reserve = Arc::new(Reserve::new(
+                Arc::new(AtomicU64::new(0)),
+                u64::MAX,
+                self.limit,
+            ));
+            let key = ask.key;
+            let found = self.search(ask, &reserve).await;
+            let peak = reserve.peak();
+            if peak > self.warn {
+                self.warnings.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    tenant = key.tenant.as_str(),
+                    query = key.query.as_ref(),
+                    step_ms = key.step_ms,
+                    peak_bytes = peak,
+                    warn_bytes = self.warn,
+                    "read cache copy past the warning threshold"
+                );
+            }
+            found
+        })
     }
 }
 
 impl PeerEntries {
-    async fn search(&self, ask: PeerAsk<'_>) -> Option<(Entry, Hold)> {
+    async fn search(
+        &self,
+        ask: PeerAsk<'_>,
+        reserve: &Arc<Reserve>,
+    ) -> Result<Option<(Entry, Hold)>, CopyPastLimit> {
+        let past = CopyPastLimit { limit: self.limit };
         {
             let now = wall_ms();
             let ready: Vec<usize> = (0..self.peers.others().len())
                 .filter(|&i| self.peers.ready_one(i, now))
                 .collect();
             if ready.is_empty() {
-                return None;
+                return Ok(None);
             }
-            let allowance = self.limit.min(ask.allowance);
-            let reserve = Arc::new(Reserve::new(Arc::clone(&self.pool), self.limit, allowance));
             let body = Bytes::from(wire::gzip(&encode_ask(
                 ask.key,
                 ask.start_ms,
                 ask.identity,
-                allowance,
+                self.limit,
             )));
             let sent = self.clock.now();
-            let mut calls = self.peers.cache(body, Arc::clone(&reserve), &ready);
+            let mut calls = self.peers.cache(body, Arc::clone(reserve), &ready);
             let mut pending = ready;
             let mut deadline = self.clock.sleep_until(sent + PEER_DEADLINE);
             loop {
                 tokio::select! {
                     biased;
                     next = calls.next() => {
-                        let (peer, reply) = next?;
+                        let Some((peer, reply)) = next else {
+                            return Ok(None);
+                        };
                         pending.retain(|p| *p != peer);
                         let result = match reply {
+                            // Past this server's limit, or the peer's: the
+                            // request is refused, not evaluated elsewhere.
+                            Err(PeerFailure::OverLimit { .. }) => {
+                                self.peers.record_cache(peer, CallResult::OverLimit);
+                                return Err(past);
+                            }
                             Err(f) => CallResult::of_failure(f),
                             Ok(None) => CallResult::Absent,
                             Ok(Some((raw, raw_hold))) => {
-                                let decoded = decode_entry(&raw, ask.key, &reserve);
+                                let decoded = decode_entry(&raw, ask.key, reserve);
                                 drop(raw);
                                 drop(raw_hold);
                                 match decoded {
                                     Ok((e, hold)) if (ask.accept)(&e) => {
                                         self.peers.record_cache(peer, CallResult::Ok);
-                                        return Some((e, hold));
+                                        return Ok(Some((e, hold)));
                                     }
                                     Ok(_) => CallResult::Absent,
-                                    Err(e) if e == PAST_LIMIT => CallResult::OverLimit,
+                                    Err(e) if e == PAST_LIMIT => {
+                                        self.peers.record_cache(peer, CallResult::OverLimit);
+                                        return Err(past);
+                                    }
                                     Err(_) => CallResult::Error,
                                 }
                             }
@@ -492,7 +522,7 @@ impl PeerEntries {
                         for peer in pending {
                             self.peers.record_cache(peer, CallResult::Timeout);
                         }
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
@@ -687,7 +717,7 @@ mod tests {
         assert_eq!((e.c0_ms, e.c1_ms), (s, c1));
         let g = cache.generation();
         cache.store(k.clone(), e.clone(), g);
-        let stored = cache.lookup(&k).expect("stored");
+        assert!(cache.lookup(&k).is_some(), "stored");
         let ask = |start_ms: i64, ids: &[&str], allowance: u64, k: &CacheKey| Ask {
             allowance,
             key: k.clone(),

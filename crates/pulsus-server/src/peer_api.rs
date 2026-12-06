@@ -230,7 +230,14 @@ type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode, Option<u
 /// Issue #917 stage 3: the points the read cache keeps under the ask's key,
 /// when the asking server can use them; otherwise `404`.
 async fn cache(state: PeerState, body: Body) -> Response {
-    let Ok(permit) = Arc::clone(&state.slots).try_acquire_owned() else {
+    // A call that finds every slot taken waits for one up to the asking
+    // server's deadline, past which it no longer waits for this answer.
+    let slot = tokio::time::timeout(
+        pulsus_read::metrics::promql_recent::PEER_DEADLINE,
+        Arc::clone(&state.slots).acquire_owned(),
+    )
+    .await;
+    let Ok(Ok(permit)) = slot else {
         state.peers.served(ServedResult::Busy);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
