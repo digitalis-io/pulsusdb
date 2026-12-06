@@ -973,4 +973,25 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(st.peers.served_total(ServedResult::OverLimit), 1);
     }
+
+    /// Every route answers a call that carries no secret: the servers rely
+    /// on their private network.
+    #[tokio::test]
+    async fn the_listener_answers_without_a_secret() {
+        use pulsus_recent::peer::CACHE_PATH;
+        let st = state(1 << 20);
+        let get = axum::http::Request::get(SUMMARY_PATH)
+            .body(Body::empty())
+            .expect("a request");
+        let resp = router(st.clone()).oneshot(get).await.expect("a response");
+        assert_eq!(resp.status(), StatusCode::OK, "status");
+        for path in [SAMPLES_PATH, CACHE_PATH] {
+            let post = axum::http::Request::post(path)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(wire::gzip(b"not an ask")))
+                .expect("a request");
+            let resp = router(st.clone()).oneshot(post).await.expect("a response");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}: answered");
+        }
+    }
 }
