@@ -430,6 +430,8 @@ struct H2 {
     sent: Mutex<Vec<Sent>>,
     /// The check hook R's engines carry, when set.
     check_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The configuration R's and O's engines are built with.
+    config: pulsus_read::MetricsConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +470,7 @@ enum Expect {
 
 async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
     let db = db.name().to_string();
+    let config = engine_config(&db, true);
     let (bootstrap, admin) = fresh_database(&db).await;
     let store = Arc::new(PromqlStore::new(StoreConfig {
         budget_bytes: 256 << 20,
@@ -501,6 +504,7 @@ async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
         run: now_ms(),
         sent: Mutex::new(Vec::new()),
         check_hook: None,
+        config,
     }
 }
 
@@ -610,7 +614,7 @@ impl H2 {
         let mut e = MetricsEngine::new(
             ChClient::new(test_config(&self.db)).await.expect("connect"),
             Arc::clone(self.cache.as_ref().expect("settled")),
-            engine_config(&self.db, true),
+            self.config.clone(),
         )
         .with_query_log_comment(comment);
         if let Some(ms) = lookback_ms {
@@ -864,6 +868,65 @@ impl H2 {
             expect: Expect::Refused,
         });
         warnings
+    }
+
+    /// **failed(q, p)** (issue #917, b13): R and O both fail, and the client
+    /// receives the same `4xx` and the same JSON body from each; `error` +1
+    /// and nothing else moved; the statements are checked as `expect` says.
+    /// Returns R's JSON body.
+    async fn failed(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        expect: Expect,
+    ) -> serde_json::Value {
+        let (rc, oc) = (self.comment("r"), self.comment("o"));
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let before = outcomes(&self.route);
+        let engine = self.engine(true, lookback_ms, &rc, None, None, None).await;
+        engine.set_query_text(query);
+        let r = engine.query(&self.tenant, &expr, &p).await;
+        let after = outcomes(&self.route);
+        let o = self
+            .engine(false, lookback_ms, &oc, None, None, None)
+            .await
+            .query(&self.tenant, &expr, &p)
+            .await;
+        let as_client = |e: pulsus_read::ReadError| async move {
+            let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("the body");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+            (status, json)
+        };
+        let Err(r) = r else {
+            panic!("{query}: R answered");
+        };
+        let Err(o) = o else {
+            panic!("{query}: O answered");
+        };
+        let (rs, rj) = as_client(r).await;
+        let (os, oj) = as_client(o).await;
+        assert_eq!(rs, os, "{query}: R's status and O's");
+        assert!(rs.is_client_error(), "{query}: R's status {rs}");
+        assert_eq!(rj, oj, "{query}: R's body and O's");
+        assert_eq!(rj["status"], "error", "{query}: R's body {rj}");
+        assert_eq!(rj["errorType"], oj["errorType"], "{query}: the error type");
+        assert_eq!(
+            moved(&before, &after),
+            [("error", 1)],
+            "{query}: the outcomes moved"
+        );
+        self.sent.lock().expect("sent").push(Sent {
+            query: query.to_string(),
+            r: rc,
+            o: oc,
+            expect,
+        });
+        rj
     }
 
     /// The statements each comment sent, read once the query log stops
@@ -1274,10 +1337,11 @@ async fn wait_for(what: &str, done: impl Fn() -> bool) {
 
 const S1_QUERY: &str = "sum by (job) (rate(m[30s]))";
 
-/// **S13c**: with every slot taken, a request declines (`busy`) and is
-/// answered by ClickHouse; the four holding the slots are served.
+/// **S13c** (b5): with every slot taken, a fifth request waits for one,
+/// moving no outcome while it waits, and is served once the held
+/// evaluations return; all five are served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s13c_a_request_with_no_slot_free_declines() {
+async fn s13c_a_request_with_no_slot_free_waits_and_is_served() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S13C, 4, now_ms() - 3_600_000).await;
@@ -1286,24 +1350,27 @@ async fn s13c_a_request_with_no_slot_free_declines() {
     let h = Arc::new(h);
     let gate = Arc::new(Gate::default());
     let before = outcomes(&h.route);
-    let mut held = Vec::new();
-    for _ in 0..4 {
+    let request = |hook: Option<RecentEvalHook>| {
         let h = Arc::clone(&h);
-        let hook = gate.hook();
-        held.push(tokio::spawn(async move {
+        tokio::spawn(async move {
             let rc = h.comment("r");
-            let e = h
-                .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
-                .await;
+            let e = h.engine(true, LOOKBACK_15S, &rc, hook, None, None).await;
             (rc, H2::ask(&e, &h.tenant, S1_QUERY, t, None).await)
-        }));
-    }
+        })
+    };
+    let mut held: Vec<_> = (0..4).map(|_| request(Some(gate.hook()))).collect();
     wait_for("every slot taken", || h.route.free_slots() == 0).await;
     gate.wait_until("four evaluations held", |s| s.before == 4)
         .await;
-    h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Busy, Some(1))
-        .await;
+    let fifth = request(None);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (ended, waiting) = (fifth.is_finished(), moved(&before, &outcomes(&h.route)));
+    // Released before asserting, so a failure does not leave the held
+    // evaluations blocking the runtime's shutdown.
     gate.release();
+    assert!(!ended, "the fifth request ended while every slot was taken");
+    assert_eq!(waiting, [], "no outcome moved while the fifth waits");
+    held.push(fifth);
     let oc = h.comment("o");
     let o = H2::ask(
         &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
@@ -1314,10 +1381,13 @@ async fn s13c_a_request_with_no_slot_free_declines() {
     )
     .await;
     for task in held {
-        let (rc, r) = task.await.expect("the request");
+        let (rc, r) = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the request ended")
+            .expect("the request");
         assert!(
             r == o,
-            "a held request's answer\nR: {}\nO: {}",
+            "a request's answer\nR: {}\nO: {}",
             r.text(),
             o.text()
         );
@@ -1330,10 +1400,32 @@ async fn s13c_a_request_with_no_slot_free_declines() {
     }
     assert_eq!(
         moved(&before, &outcomes(&h.route)),
-        [("served", 4), ("busy", 1)],
-        "four served, one busy"
+        [("served", 5)],
+        "all five served"
     );
     let h = Arc::try_unwrap(h).ok().expect("one owner");
+    h.finish().await;
+}
+
+/// **S13g** (b5): a window below the store's bound declines (`incomplete`)
+/// before the request waits for a slot: on a route with no slot at all,
+/// the request still ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13g_a_window_below_the_bound_declines_without_waiting() {
+    skip_unless_live!();
+    let t = anchor();
+    // The store vouches from its start plus 60 s, which is in the future.
+    let mut h = h2(&promql_recent_dbs::S13GB, 4, now_ms() - 30_000).await;
+    let (warn, limit) = recent_defaults();
+    h.route = Arc::new(RecentRoute::new(Arc::clone(&h.store), 0, warn, limit, None));
+    h.push(&f50(t)).await;
+    h.settle().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.declined(S1_QUERY, t, LOOKBACK_15S, Outcome::Incomplete, Some(1)),
+    )
+    .await
+    .expect("the request ended without a slot");
     h.finish().await;
 }
 
@@ -1481,11 +1573,11 @@ async fn s19_a_pass_over_a_lagging_feed_declines() {
     h.finish().await;
 }
 
-/// A pass that runs while the route reads cannot vouch for the list the
-/// route resolved: the route resolves and checks against one snapshot,
-/// and declines. The pass itself must succeed.
+/// **S20** (b7): a pass that commits while the route reads lists a series
+/// the resolving snapshot did not: the route resolves and reads once more,
+/// and the request is served with the new series.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
+async fn s20_a_pass_during_resolution_is_re_resolved() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2(&promql_recent_dbs::S20, 4, now_ms() - 3_600_000).await;
@@ -1495,27 +1587,42 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     let q = "count(rate(m[30s]))";
     h.served(q, t, LOOKBACK_15S).await;
     h.push(&series[2..3]).await;
-    // After resolution, a full pass starts; the hook gives it 200 ms and
-    // keeps its handle.
+    // On its first call the resolution hook starts a full pass; the check
+    // hook, on its first call, waits for the pass to end.
     let cache = Arc::clone(h.cache.as_ref().expect("settled"));
-    let pass: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<_>>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let pass: Arc<Mutex<Option<std::sync::mpsc::Receiver<_>>>> = Arc::new(Mutex::new(None));
+    let started = Arc::new(AtomicU64::new(0));
     let rt = tokio::runtime::Handle::current();
-    let hook: Arc<dyn Fn() + Send + Sync> = {
-        let pass = Arc::clone(&pass);
+    let resolution_hook: Arc<dyn Fn() + Send + Sync> = {
+        let (pass, started) = (Arc::clone(&pass), Arc::clone(&started));
         Arc::new(move || {
+            if started.fetch_add(1, Ordering::Relaxed) > 0 {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
             let cache = Arc::clone(&cache);
-            let handle = rt.spawn(async move { cache.refresh().await });
-            *pass.lock().expect("pass") = Some(handle);
-            std::thread::sleep(Duration::from_millis(200));
+            rt.spawn(async move {
+                let _ = tx.send(cache.refresh().await);
+            });
+            *pass.lock().expect("pass") = Some(rx);
         })
     };
+    h.check_hook = Some({
+        let pass = Arc::clone(&pass);
+        Arc::new(move || {
+            if let Some(rx) = pass.lock().expect("pass").take() {
+                rx.recv_timeout(Duration::from_secs(30))
+                    .expect("the pass ended")
+                    .expect("the pass succeeded");
+            }
+        })
+    });
     let (rc, oc) = (h.comment("r"), h.comment("o"));
     let before = outcomes(&h.route);
     let r = H2::ask(
         &h.engine(true, LOOKBACK_15S, &rc, None, None, None)
             .await
-            .with_recent_resolution_hook(hook),
+            .with_recent_resolution_hook(resolution_hook),
         &h.tenant,
         q,
         t,
@@ -1523,12 +1630,8 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     )
     .await;
     let after = outcomes(&h.route);
-    let handle = pass.lock().expect("pass").take().expect("the hook ran");
-    tokio::time::timeout(Duration::from_secs(30), handle)
-        .await
-        .expect("the pass ended")
-        .expect("the pass ran")
-        .expect("the pass succeeded");
+    h.check_hook = None;
+    assert_eq!(started.load(Ordering::Relaxed), 2, "resolved twice");
     let o = H2::ask(
         &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
         &h.tenant,
@@ -1538,9 +1641,13 @@ async fn s20_a_pass_during_resolution_cannot_vouch_for_the_old_list() {
     )
     .await;
     assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
-    assert_eq!(moved(&before, &after), [("resolution", 1)]);
-    // The pass lists the new series; the next request is served.
-    h.served(q, t, LOOKBACK_15S).await;
+    assert_eq!(moved(&before, &after), [("served", 1)]);
+    h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::Served,
+    });
     h.finish().await;
 }
 
@@ -1610,9 +1717,14 @@ impl Node {
     /// A restart: a new store (started now) and writer take the old ones'
     /// place, and the listener is bound again on the same address.
     async fn restart(&mut self) {
+        self.restart_at(now_ms()).await;
+    }
+
+    /// [`Node::restart`] with the new store started at `started_ms`.
+    async fn restart_at(&mut self, started_ms: i64) {
         self.store = Arc::new(PromqlStore::new(StoreConfig {
             budget_bytes: 256 << 20,
-            started_ms: now_ms(),
+            started_ms,
         }));
         let writer = MetricWriter::new_with_recent(
             Arc::new(ChClient::new(test_config(&self.db)).await.expect("connect")),
@@ -2781,14 +2893,13 @@ async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
     h.finish().await;
 }
 
-/// **S30**: on a clustered request, B replies, then B commits a new
+/// **S30** (b7): on a clustered request, B replies, then B commits a new
 /// matching series, a label-cache pass lists it, A commits a newer sample,
-/// and only then does C reply and A read its own memory. B's reply predates
-/// both commits while A's read follows them: no single moment holds that
-/// sum. The pass committed between the selector's resolution and A's read,
-/// so the request declines and ClickHouse answers.
+/// and only then does C reply. B's reply predates both commits, so the
+/// request resolves again, reads A's memory again and asks B and C again:
+/// it is served, and holds all three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
+async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
     skip_unless_live!();
     let t = anchor();
     let mut h = h2c(
@@ -2827,7 +2938,13 @@ async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
         .await
         .expect("a pass");
     h.push_to(0, &[r5("a", t - 5_000, 2.0)]).await;
-    h.c.hold.as_ref().expect("C is held").notify_one();
+    // C's first call, then its second: a held call waits for one permit.
+    let c_ok = |h: &H2c| h.peers.calls_total("c", Call::Samples, CallResult::Ok);
+    let c_before = c_ok(&h);
+    let hold = Arc::clone(h.c.hold.as_ref().expect("C is held"));
+    hold.notify_one();
+    wait_for("C's first reply", || c_ok(&h) > c_before).await;
+    hold.notify_one();
     let r = tokio::time::timeout(Duration::from_secs(30), request)
         .await
         .expect("the request ended")
@@ -2847,12 +2964,12 @@ async fn s30_a_pass_after_a_peer_replied_declines_a_clustered_request() {
         "the database holds 13"
     );
     assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
-    assert_eq!(moved(&before, &after), [("resolution", 1)]);
+    assert_eq!(moved(&before, &after), [("served", 1)]);
     h.h.sent.lock().expect("sent").push(Sent {
         query: q.to_string(),
         r: rc,
         o: oc,
-        expect: Expect::DeclinedAsO,
+        expect: Expect::Served,
     });
     h.finish().await;
 }
@@ -3183,7 +3300,7 @@ fn s0r_d_cases() -> Vec<RangeCase> {
 }
 
 /// E1-E29 (E30, a range vector, is refused by both routes), and a
-/// subquery, which declines (`shape`). O's statements: none for E29; two
+/// subquery, which is served (b10). O's statements: none for E29; two
 /// for E26 and E27, which read two selectors
 /// (`live_metrics_plan_parts.rs:671`); one for every other but E24.
 ///
@@ -3207,10 +3324,7 @@ fn s0r_e_cases() -> Vec<RangeCase> {
                 _ => case(*q, LOOKBACK_15S, 1),
             })
             .collect();
-    out.push(RangeCase {
-        declined: Some(Outcome::Shape),
-        ..case("max_over_time(sum(m)[30s:5s])", LOOKBACK_15S, 1)
-    });
+    out.push(case("max_over_time(sum(m)[30s:5s])", LOOKBACK_15S, 1));
     out
 }
 
@@ -4590,5 +4704,201 @@ async fn s11b_a_copy_whose_tail_a_stopped_server_cannot_serve() {
         "R's tail statement"
     );
     assert_eq!(h.grid_ns(&oc).await, [241], "O's statement");
+    h.finish().await;
+}
+
+// -- #917 follow-ups, part B ----------------------------------------------
+
+/// The instant request at `t`.
+fn instant(t: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    }
+}
+
+/// **S33** (b13): an evaluation error is returned from memory, as
+/// ClickHouse returns it, with no statement; a plan error likewise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s33_an_evaluation_error_is_returned_without_a_statement() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S33, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    // 50 series a side, one empty match group: many-to-many.
+    h.failed("m + on() m", instant(t), LOOKBACK_15S, Expect::Refused)
+        .await;
+    // `info()` plans only with the experimental functions on.
+    let expr = pulsus_promql::parse("info(mi)").expect("parse");
+    assert!(
+        pulsus_promql::plan(
+            &expr,
+            instant(t).plan_params(h.config.experimental_functions, 15_000)
+        )
+        .is_err(),
+        "info(mi) does not plan"
+    );
+    h.failed("info(mi)", instant(t), LOOKBACK_15S, Expect::Declined(0))
+        .await;
+    h.finish().await;
+}
+
+/// `metric{pairs}` with value `v` at F-50's stamps.
+fn at_f50_stamps(t: i64, metric: &str, pairs: &[(&str, &str)], v: f64) -> Push {
+    Push {
+        metric: metric.to_string(),
+        labels: lbl(pairs),
+        floats: (0..=8)
+            .map(|k| (t - 40_000 + 5_000 * k, v.to_bits()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// **S34** (b10): a subquery and `info()` are served from memory; an
+/// `info()` past `PULSUS_PROMQL_MAX_INFO_SERIES` is refused as ClickHouse
+/// refuses it, with no statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s34_a_subquery_and_info_are_served_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S34, 4, now_ms() - 3_600_000).await;
+    h.config.experimental_functions = true;
+    let mut fx = f50(t);
+    fx.extend([
+        at_f50_stamps(t, "mi", &[("job", "j0"), ("instance", "h0")], 1.0),
+        at_f50_stamps(t, "mi", &[("job", "j1"), ("instance", "h1")], 2.0),
+        at_f50_stamps(
+            t,
+            "target_info",
+            &[("job", "j0"), ("instance", "h0"), ("team", "a")],
+            1.0,
+        ),
+        at_f50_stamps(
+            t,
+            "target_info",
+            &[("job", "j1"), ("instance", "h1"), ("team", "b")],
+            1.0,
+        ),
+    ]);
+    h.push(&fx).await;
+    h.settle().await;
+    h.served("max_over_time(sum(m)[30s:5s])", t, LOOKBACK_15S)
+        .await;
+    let body = h.served("info(mi)", t, LOOKBACK_15S).await;
+    let v: serde_json::Value = serde_json::from_slice(&body.bytes).expect("a JSON body");
+    let teams: Vec<&str> = v["data"]["result"]
+        .as_array()
+        .expect("a result array")
+        .iter()
+        .map(|s| s["metric"]["team"].as_str().expect("a team"))
+        .collect();
+    assert_eq!(teams.len(), 2, "info(mi): {}", body.text());
+    h.config.max_info_series = 1;
+    h.failed("info(mi)", instant(t), LOOKBACK_15S, Expect::Declined(0))
+        .await;
+    h.finish().await;
+}
+
+/// **S16s** (b10): a subquery widens the window it reads; one reaching
+/// below a store's bound declines (`incomplete`), on this server and on
+/// another, where the plain selector is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s16s_a_widened_window_below_a_bound_declines() {
+    skip_unless_live!();
+    let t = anchor();
+    let wide = "max_over_time(sum(m)[2m:15s])";
+    // (a) This server's bound is `t - 60 s`: `m` reads from `t - 15 s`, the
+    // subquery from `t - 135 s`.
+    let mut h = h2(&promql_recent_dbs::S16S, 4, t - 120_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    h.served("m", t, LOOKBACK_15S).await;
+    h.declined(wide, t, LOOKBACK_15S, Outcome::Incomplete, None)
+        .await;
+    h.finish().await;
+    // (b) C's bound is `t - 60 s`.
+    let mut h = h2c(&promql_recent_dbs::S16SC, Opts::default()).await;
+    h.c.restart_at(t - 120_000).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    h.h.served("m", t, LOOKBACK_15S).await;
+    h.h.declined(wide, t, LOOKBACK_15S, Outcome::Incomplete, None)
+        .await;
+    h.finish().await;
+}
+
+/// **S36** (b7): an age-out committed while the route reads renumbers the
+/// series it resolved: the route resolves and reads once more, and is
+/// served with what the pass listed; an age-out in every attempt declines
+/// (`resolution`) after the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s36_an_age_out_mid_request_is_re_resolved_once() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S36, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let cache = Arc::clone(h.cache.as_ref().expect("settled"));
+    // A second writer over the same store, for the hook.
+    let extra = Arc::new(MetricWriter::new_with_recent(
+        Arc::new(ChClient::new(test_config(&h.db)).await.expect("connect")),
+        &pulsus_config::WriterConfig::default(),
+        pulsus_model::ACTIVITY_BUCKET_MS,
+        MetricWriterTables::metrics_default(),
+        Arc::clone(&h.store),
+    ));
+    let rt = tokio::runtime::Handle::current();
+    // (a) On its first call: a new series, a pass that lists it, and an
+    // age-out.
+    let calls = Arc::new(AtomicU64::new(0));
+    h.check_hook = Some({
+        let (cache, extra, tenant, calls, rt) = (
+            Arc::clone(&cache),
+            Arc::clone(&extra),
+            h.tenant.clone(),
+            Arc::clone(&calls),
+            rt.clone(),
+        );
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::Relaxed) > 0 {
+                return;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (cache2, extra, tenant2) = (Arc::clone(&cache), Arc::clone(&extra), tenant.clone());
+            rt.spawn(async move {
+                let new = at_f50_stamps(t, "m", &[("job", "j0"), ("i", "50")], 1.0);
+                push_via(&extra, &tenant2, &[new]).await;
+                let _ = tx.send(cache2.refresh().await);
+            });
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("the pass ended")
+                .expect("the pass succeeded");
+            cache.count_age_out_for_test(&tenant);
+        })
+    });
+    let body = h.served("count(m)", t, LOOKBACK_15S).await;
+    let v: serde_json::Value = serde_json::from_slice(&body.bytes).expect("a JSON body");
+    assert_eq!(v["data"]["result"][0]["value"][1], "51", "{}", body.text());
+    // (b) An age-out on every call.
+    let calls = Arc::new(AtomicU64::new(0));
+    h.check_hook = Some({
+        let (cache, tenant, calls) = (Arc::clone(&cache), h.tenant.clone(), Arc::clone(&calls));
+        Arc::new(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            cache.count_age_out_for_test(&tenant);
+        })
+    });
+    h.declined("count(m)", t, LOOKBACK_15S, Outcome::Resolution, None)
+        .await;
+    assert_eq!(calls.load(Ordering::Relaxed), 2, "the check hook ran twice");
+    h.check_hook = None;
+    Arc::try_unwrap(extra)
+        .ok()
+        .expect("one owner")
+        .shutdown(Duration::from_secs(5))
+        .await;
     h.finish().await;
 }

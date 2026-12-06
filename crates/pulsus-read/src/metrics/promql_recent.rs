@@ -1414,6 +1414,44 @@ mod tests {
         assert_eq!(eval_verdict(&ok, false), Verdict::Served);
     }
 
+    /// **B-T1c** (issue #917, b13): a histogram row that does not decode is
+    /// the same error from the memory route's merge as from the read path's,
+    /// so the route returns it as ClickHouse would.
+    #[test]
+    fn a_merge_error_is_the_read_paths() {
+        let fp = Fingerprint::from_raw(7);
+        let row = || HistSampleRow {
+            fingerprint: fp,
+            unix_milli: 1_000,
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0,
+            count: 1,
+            sum: 1.0,
+            // Arrays of different lengths, as the model's decoder test
+            // damages them.
+            pos_span_offsets: vec![0, 1],
+            pos_span_lengths: vec![1],
+            pos_bucket_deltas: vec![1],
+            neg_span_offsets: Vec::new(),
+            neg_span_lengths: Vec::new(),
+            neg_bucket_deltas: Vec::new(),
+            custom_values: Vec::new(),
+            counter_reset_hint: 0,
+        };
+        let mut labels = HashMap::new();
+        labels.insert(
+            fp,
+            LabelSet::from_verbatim(vec![("job".to_string(), "a".to_string())]),
+        );
+        let route = merge_selector(Vec::new(), vec![row()], &[(0, 0)], &labels, "h");
+        let read = super::super::exec::group_merged_rows(Vec::new(), vec![row()], &labels, "h");
+        let (Err(route), Err(read)) = (route, read) else {
+            panic!("both merges fail");
+        };
+        assert_eq!(format!("{route:?}"), format!("{read:?}"));
+    }
+
     /// The merged series' charge holds the vector's own slots: one-sample
     /// series with seven labels each, 46,000 for every 32 MiB of the
     /// default `PULSUS_RECENT_REQUEST_WARN_BYTES`, hold more than it.

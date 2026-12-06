@@ -1385,6 +1385,15 @@ impl LabelCache {
         let index = slot.read_index();
         (index.generation, index.sweep_time_ms, index.watermark_ms)
     }
+
+    /// TEST SEAM (issue #917, b7): counts one age-out on `tenant`'s index,
+    /// as a pass that renumbers its series does, without renumbering.
+    #[doc(hidden)]
+    pub fn count_age_out_for_test(&self, tenant: &Tenant) {
+        let slot = self.tenant_cache(tenant);
+        let mut index = slot.write_index();
+        index.renumbered = index.renumbered.saturating_add(1);
+    }
 }
 
 /// Issue #917: where a label snapshot is: the passes and the age-outs its
