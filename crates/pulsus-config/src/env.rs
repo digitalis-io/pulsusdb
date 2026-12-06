@@ -57,7 +57,6 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_READ_SPREAD",
     "PULSUS_PEERS",
     "PULSUS_PEER_SELF",
-    "PULSUS_PEER_SECRET",
     "PULSUS_PEER_LISTEN",
     "PULSUS_PEER_TLS_CA_FILE",
     "PULSUS_BATCH_BYTES",
@@ -386,9 +385,6 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     }
     if let Some(v) = read("PULSUS_PEER_SELF") {
         cfg.peer_self = Some(v);
-    }
-    if let Some(v) = read("PULSUS_PEER_SECRET") {
-        cfg.peer_secret = Some(Secret::new(v));
     }
     if let Some(v) = read("PULSUS_PEER_LISTEN") {
         cfg.peer_listen = Some(v);

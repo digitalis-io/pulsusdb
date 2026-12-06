@@ -9,13 +9,10 @@ use std::sync::{Arc, OnceLock};
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
 use pulsus_read::metrics::read_cache::ReadCache;
-use pulsus_recent::peer::{
-    CACHE_PATH, Peers, SAMPLES_PATH, SECRET_HEADER, SUMMARY_PATH, ServedResult,
-};
+use pulsus_recent::peer::{CACHE_PATH, Peers, SAMPLES_PATH, SUMMARY_PATH, ServedResult};
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
 use tokio::net::TcpListener;
@@ -44,12 +41,10 @@ pub(crate) struct PeerState {
 }
 
 /// The listener: one handler for its three calls, so none of them is a
-/// route of the API's router. Every call must carry the shared secret.
+/// route of the API's router. No call is authenticated: the servers rely
+/// on their private network.
 pub(crate) fn router(state: PeerState) -> axum::Router {
-    axum::Router::new()
-        .fallback(dispatch)
-        .layer(axum::middleware::from_fn_with_state(state.clone(), secret))
-        .with_state(state)
+    axum::Router::new().fallback(dispatch).with_state(state)
 }
 
 /// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`,
@@ -119,19 +114,6 @@ fn no_nagle_tls(
     crate::tls::TlsListener::new(listener, tls).tap_io(|io| {
         let _ = io.get_ref().0.set_nodelay(true);
     })
-}
-
-/// A call without the shared secret is refused.
-async fn secret(State(state): State<PeerState>, req: Request, next: Next) -> Response {
-    let presented = req
-        .headers()
-        .get(SECRET_HEADER)
-        .is_some_and(|v| state.peers.secret_matches(v.as_bytes()));
-    if !presented {
-        state.peers.served(ServedResult::Unauthorized);
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    next.run(req).await
 }
 
 fn gzipped(body: Vec<u8>) -> Response {
@@ -349,8 +331,6 @@ mod tests {
     use pulsus_recent::promql::StoreConfig;
     use tower::ServiceExt;
 
-    const SECRET: &str = "peer-secret-01234567";
-
     fn state(limit: u64) -> PeerState {
         PeerState {
             store: Arc::new(PromqlStore::new(StoreConfig {
@@ -363,7 +343,6 @@ mod tests {
                     ("a".to_string(), "127.0.0.1:1".to_string()),
                     ("b".to_string(), "127.0.0.1:2".to_string()),
                 ],
-                secret: SECRET.to_string(),
                 tls: None,
                 build: "test".to_string(),
             }),
@@ -382,7 +361,6 @@ mod tests {
         let body = wire::gzip(&vec![0u8; 1 << 20]);
         assert!((body.len() as u64) < st.limit, "the zipped body fits");
         let req = axum::http::Request::post(SAMPLES_PATH)
-            .header(SECRET_HEADER, SECRET)
             .header(header::CONTENT_ENCODING, "gzip")
             .body(Body::from(body))
             .expect("a request");
@@ -417,7 +395,6 @@ mod tests {
         let call = || {
             let body = wire::gzip(&encode_ask(&key, start, &["db".to_string()], u64::MAX));
             axum::http::Request::post(CACHE_PATH)
-                .header(SECRET_HEADER, SECRET)
                 .header(header::CONTENT_ENCODING, "gzip")
                 .body(Body::from(body))
                 .expect("a request")
@@ -621,7 +598,6 @@ mod tests {
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), r.addr.clone()),
             ],
-            secret: SECRET.to_string(),
             tls: tls.map(|(_, c)| c),
             build: "test".to_string(),
         });
@@ -876,7 +852,6 @@ mod tests {
         let call = || {
             let body = wire::gzip(&encode_ask(&key, 0, &[], u64::MAX));
             axum::http::Request::post(CACHE_PATH)
-                .header(SECRET_HEADER, SECRET)
                 .header(header::CONTENT_ENCODING, "gzip")
                 .body(Body::from(body))
                 .expect("a request")
@@ -965,7 +940,6 @@ mod tests {
         );
         assert!(st.read_cache.set(cache).is_ok());
         let req = axum::http::Request::post(CACHE_PATH)
-            .header(SECRET_HEADER, SECRET)
             .header(header::CONTENT_ENCODING, "gzip")
             .body(Body::from(wire::gzip(&encode_ask(&key, 0, &ids, 1 << 20))))
             .expect("a request");

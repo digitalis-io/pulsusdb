@@ -506,11 +506,6 @@ fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerCon
             .filter_map(|e| e.split_once('='))
             .map(|(n, a)| (n.to_string(), a.to_string()))
             .collect(),
-        secret: config
-            .peer_secret
-            .as_ref()
-            .map(|s| s.expose().to_string())
-            .unwrap_or_default(),
         tls,
         build: concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")").to_string(),
     }

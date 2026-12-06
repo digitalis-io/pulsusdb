@@ -3782,7 +3782,7 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/peer_api.rs",
         function: "router",
-        body: "axum::Router::new().fallback(dispatch).layer(axum::middleware::from_fn_with_state(state.clone(), secret)).with_state(state)",
+        body: "axum::Router::new().fallback(dispatch).with_state(state)",
     },
     // Re-pinned for issue #803 (both fetch handlers): the fetch is one read
     // request through `with_engine`, which builds the prefixed engine.
