@@ -60,7 +60,8 @@ pub enum Outcome {
     /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, or a listed
     /// server refused its answer for the size, and was answered `422`.
     OverLimit,
-    /// Planning or evaluation failed.
+    /// Planning, the merge or the evaluation failed, or the read path's
+    /// own refusal applies; the error is returned with no statement.
     Error,
 }
 
@@ -740,7 +741,8 @@ pub(crate) enum Kind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Served,
-    Declined(Outcome),
+    /// The evaluation failed: its error is the answer.
+    Failed,
     /// It passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES` before it finished.
     Refused,
     /// The client is gone.
@@ -754,7 +756,7 @@ pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> V
     match result {
         Err(ReadError::Promql(PromqlError::Cancelled)) if tripped => Verdict::Refused,
         Err(ReadError::Promql(PromqlError::Cancelled)) => Verdict::Gone,
-        Err(_) => Verdict::Declined(Outcome::Error),
+        Err(_) => Verdict::Failed,
         Ok(_) => Verdict::Served,
     }
 }
@@ -764,8 +766,9 @@ impl MetricsEngine {
     /// server's and every other listed server's — or declined.
     /// `Ok(Some(..))` is the answer and its plan facts, and no statement was
     /// sent; `Ok(None)` declines, counted with its outcome under its kind
-    /// except for a plan with no selector; `Err` only when the client is
-    /// gone.
+    /// except for a plan with no selector; `Err` is the answer too, with no
+    /// statement sent: a refusal, a plan, merge or evaluation error, or the
+    /// client gone.
     pub(super) async fn recent_eval(
         &self,
         route: &Arc<RecentRoute>,
@@ -794,13 +797,22 @@ impl MetricsEngine {
                 Ok(None)
             }
         };
+        // A plan, merge or evaluation error, or a refusal the read path
+        // makes too: returned as ClickHouse would return it, with no
+        // statement.
+        let fail = |e: ReadError| {
+            route.count_kind(kind, Outcome::Error);
+            let _ = self.recent_outcome.set(Outcome::Error);
+            let _ = ended.set(Outcome::Error);
+            Err(e)
+        };
         // 0: the plan, with the engine's own parameters.
         let plan = match pulsus_promql::plan(
             expr,
             p.plan_params(self.config.experimental_functions, self.lookback_ms),
         ) {
             Ok(plan) => plan,
-            Err(_) => return decline(Outcome::Error),
+            Err(e) => return fail(e.into()),
         };
         // 0b: nothing to read; today's path sends nothing either.
         if plan.selectors.is_empty() {
@@ -949,10 +961,7 @@ impl MetricsEngine {
             Ok((selected, mark))
         });
         if let Some(detail) = too_large {
-            route.count_kind(kind, Outcome::Error);
-            let _ = self.recent_outcome.set(Outcome::Error);
-            let _ = ended.set(Outcome::Error);
-            return Err(ReadError::Promql(PromqlError::InvalidRegexMatcher {
+            return fail(ReadError::Promql(PromqlError::InvalidRegexMatcher {
                 detail,
             }));
         }
@@ -1314,7 +1323,7 @@ impl MetricsEngine {
         for ((sel, (floats, hists)), sources) in selected.iter().zip(per_selector).zip(sources) {
             let series = match merge_selector(floats, hists, &sources, &sel.labels, &sel.name) {
                 Ok(series) => series,
-                Err(_) => return decline(Outcome::Error),
+                Err(e) => return fail(e),
             };
             merged += merged_bytes(&series);
             data.insert(sel.id, series);
@@ -1370,7 +1379,7 @@ impl MetricsEngine {
         observed.saw(evaluated_bytes);
         match eval_verdict(&evaluated, bound.tripped()) {
             Verdict::Served => {}
-            Verdict::Declined(outcome) => return decline(outcome),
+            Verdict::Failed => return fail(evaluated.unwrap_err()),
             Verdict::Refused => return decline(Outcome::OverLimit),
             Verdict::Gone => return Err(ReadError::Promql(PromqlError::Cancelled)),
         }
@@ -1402,10 +1411,7 @@ mod tests {
         }));
         assert_eq!(eval_verdict(&cancelled, true), Verdict::Refused);
         assert_eq!(eval_verdict(&cancelled, false), Verdict::Gone);
-        assert_eq!(
-            eval_verdict(&failed, false),
-            Verdict::Declined(Outcome::Error)
-        );
+        assert_eq!(eval_verdict(&failed, false), Verdict::Failed);
         assert_eq!(
             eval_verdict(&ok, true),
             Verdict::Served,
