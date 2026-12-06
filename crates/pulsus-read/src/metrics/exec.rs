@@ -5995,8 +5995,8 @@ fn merge_series_with<F: FloatPoint, H: HistPoint>(
 /// **A fingerprint with no label row of its own yields no series** (issue
 /// #623): its rows are skipped, never answered with an empty label set,
 /// which would merge distinct series into one.
-fn group_rows(
-    rows: Vec<SampleRow>,
+pub(super) fn group_rows(
+    rows: impl IntoIterator<Item = SampleRow>,
     labels_by_fp: &HashMap<Fingerprint, LabelSet>,
     metric_name: &str,
 ) -> Vec<FetchedSeries> {
@@ -6138,6 +6138,95 @@ pub(super) fn group_merged_rows(
             fingerprint: next_fp,
             metric_name: Some(metric_name.to_string()),
             labels: to_promql_labels(&labels),
+            samples,
+            start_ts: None,
+            raw_overlay: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Issue #917: [`group_merged_rows`] over rows from several sources, each
+/// source's float and histogram rows one run in `(fingerprint,
+/// unix_milli)` order starting at its offset in `float_starts` and
+/// `hist_starts`, without putting the rows in one order first. Each
+/// fingerprint's rows are gathered from every run into scratch reused from
+/// series to series, floats ordered by `(unix_milli, value bits)` and
+/// histograms by `unix_milli` with equal stamps in source order: the order
+/// sorting all the rows gave. So the series are [`group_merged_rows`]'s
+/// over those sorted rows, and no second copy of the rows is held.
+pub(super) fn group_merged_runs(
+    float: &[SampleRow],
+    float_starts: &[usize],
+    hist: &[HistSampleRow],
+    hist_starts: &[usize],
+    labels_by_fp: &HashMap<Fingerprint, LabelSet>,
+    metric_name: &str,
+) -> Result<Vec<FetchedSeries>, ReadError> {
+    // Per run, its next row and its end.
+    let runs = |starts: &[usize], n: usize| -> Vec<(usize, usize)> {
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(n)))
+            .filter(|(a, b)| a < b)
+            .collect()
+    };
+    let mut float_runs = runs(float_starts, float.len());
+    let mut hist_runs = runs(hist_starts, hist.len());
+    let mut run = RunDedup::default();
+    let mut out: Vec<FetchedSeries> = Vec::new();
+    let mut fs: Vec<SampleRow> = Vec::new();
+    let mut hs: Vec<HistSampleRow> = Vec::new();
+    loop {
+        let next_fp = float_runs
+            .iter()
+            .filter(|(c, e)| c < e)
+            .map(|&(c, _)| float[c].fingerprint)
+            .chain(
+                hist_runs
+                    .iter()
+                    .filter(|(c, e)| c < e)
+                    .map(|&(c, _)| hist[c].fingerprint),
+            )
+            .min();
+        let Some(fp) = next_fp else {
+            break;
+        };
+        // This fingerprint's rows in each run, which are contiguous.
+        let take = |runs: &mut Vec<(usize, usize)>, at: &dyn Fn(usize) -> Fingerprint| {
+            let mut spans = Vec::with_capacity(runs.len());
+            for (c, e) in runs.iter_mut() {
+                let from = *c;
+                while *c < *e && at(*c) == fp {
+                    *c += 1;
+                }
+                spans.push((from, *c));
+            }
+            spans
+        };
+        let float_spans = take(&mut float_runs, &|i| float[i].fingerprint);
+        let hist_spans = take(&mut hist_runs, &|i| hist[i].fingerprint);
+        let Some(labels) = labels_by_fp.get(&fp) else {
+            continue;
+        };
+        fs.clear();
+        hs.clear();
+        fs.reserve_exact(float_spans.iter().map(|(a, b)| b - a).sum());
+        hs.reserve_exact(hist_spans.iter().map(|(a, b)| b - a).sum());
+        for &(a, b) in &float_spans {
+            fs.extend_from_slice(&float[a..b]);
+        }
+        for &(a, b) in &hist_spans {
+            hs.extend(hist[a..b].iter().cloned());
+        }
+        fs.sort_unstable_by_key(|r| (r.unix_milli, r.value.to_bits()));
+        hs.sort_by_key(|r| r.unix_milli);
+        let samples = merge_series_with(&fs, &hs, &mut run)?;
+        out.push(FetchedSeries {
+            fingerprint: fp,
+            metric_name: Some(metric_name.to_string()),
+            labels: to_promql_labels(labels),
             samples,
             start_ts: None,
             raw_overlay: None,

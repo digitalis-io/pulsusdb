@@ -425,93 +425,69 @@ impl AnswerSink for PeerSink<'_> {
     }
 }
 
-/// Issue #917 (D6): one selector's rows from several sources, each source's
-/// rows one run in order starting at its `(float, histogram)` offset in
-/// `starts`, merged into the order of the sort they replace: floats by
-/// `(fingerprint, unix_milli, value bits)`, histograms by `(fingerprint,
-/// unix_milli)` with equal keys in source order, as a stable sort leaves
-/// them.
-fn merge_sources(
+/// Step 11 for one selector: its rows from every source, each source's
+/// rows one ordered run starting at its `(float, histogram)` offsets in
+/// `sources`, grouped into series by the read path's rule. Several
+/// sources' runs are merged as they are read (issue #917, D6): the rows are
+/// never copied or sorted, and the series are the ones sorting them gave.
+fn merge_selector(
     floats: Vec<SampleRow>,
     hists: Vec<HistSampleRow>,
-    starts: &[(usize, usize)],
-) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
-    let float_starts: Vec<usize> = starts.iter().map(|s| s.0).collect();
-    let hist_starts: Vec<usize> = starts.iter().map(|s| s.1).collect();
-    let merged_floats = merge_runs(
-        floats.len(),
-        &float_starts,
-        |i| {
-            let r = &floats[i];
-            (r.fingerprint, r.unix_milli, r.value.to_bits())
-        },
-        |i| floats[i],
-    );
-    drop(floats);
-    let mut slots: Vec<Option<HistSampleRow>> = hists.into_iter().map(Some).collect();
-    let keys: Vec<(Fingerprint, i64)> = slots
-        .iter()
-        .map(|r| {
-            let r = r.as_ref().expect("every row is present");
-            (r.fingerprint, r.unix_milli)
-        })
-        .collect();
-    let merged_hists = merge_runs(
-        slots.len(),
-        &hist_starts,
-        |i| keys[i],
-        |i| slots[i].take().expect("each row is taken once"),
-    );
-    (merged_floats, merged_hists)
-}
-
-/// Step 11 for one selector: its rows from every source, each source's
-/// rows one ordered run starting at its offsets in `sources`, grouped into
-/// series by the read path's rule.
-fn merge_selector(
-    mut floats: Vec<SampleRow>,
-    mut hists: Vec<HistSampleRow>,
     sources: &[(usize, usize)],
     labels: &HashMap<Fingerprint, LabelSet>,
     name: &str,
 ) -> Result<Vec<FetchedSeries>, ReadError> {
-    if sources.len() > 1 {
-        (floats, hists) = merge_sources(floats, hists, sources);
+    if sources.len() <= 1 {
+        return super::exec::group_merged_rows(floats, hists, labels, name);
     }
-    super::exec::group_merged_rows(floats, hists, labels, name)
+    let float_starts: Vec<usize> = sources.iter().map(|s| s.0).collect();
+    if hists.is_empty() {
+        let merged = MergedRuns::new(&floats, &float_starts);
+        return Ok(super::exec::group_rows(merged, labels, name));
+    }
+    let hist_starts: Vec<usize> = sources.iter().map(|s| s.1).collect();
+    super::exec::group_merged_runs(&floats, &float_starts, &hists, &hist_starts, labels, name)
 }
 
-/// The k-way merge of the ordered runs of `n` rows starting at `starts`
-/// (ascending): the row with the least `key` next, the earliest run's on a
-/// tie, each row moved out by `take`.
-fn merge_runs<T, K: Ord>(
-    n: usize,
-    starts: &[usize],
-    key: impl Fn(usize) -> K,
-    mut take: impl FnMut(usize) -> T,
-) -> Vec<T> {
-    // Per run, its next row and its end.
-    let mut runs: Vec<(usize, usize)> = starts
-        .iter()
-        .enumerate()
-        .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(n)))
-        .filter(|(a, b)| a < b)
-        .collect();
-    let mut out = Vec::with_capacity(n);
-    while !runs.is_empty() {
+/// Float rows of several ordered runs, in `(fingerprint, unix_milli, value
+/// bits)` order, the earliest run's first on a tie.
+struct MergedRuns<'a> {
+    rows: &'a [SampleRow],
+    /// Per run with rows left, its next row and its end.
+    runs: Vec<(usize, usize)>,
+}
+
+impl<'a> MergedRuns<'a> {
+    fn new(rows: &'a [SampleRow], starts: &[usize]) -> Self {
+        let runs = starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, starts.get(i + 1).copied().unwrap_or(rows.len())))
+            .filter(|(a, b)| a < b)
+            .collect();
+        MergedRuns { rows, runs }
+    }
+}
+
+impl Iterator for MergedRuns<'_> {
+    type Item = SampleRow;
+
+    fn next(&mut self) -> Option<SampleRow> {
+        let key = |r: &SampleRow| (r.fingerprint, r.unix_milli, r.value.to_bits());
         let mut best = 0;
-        for j in 1..runs.len() {
-            if key(runs[j].0) < key(runs[best].0) {
+        for j in 1..self.runs.len() {
+            if key(&self.rows[self.runs[j].0]) < key(&self.rows[self.runs[best].0]) {
                 best = j;
             }
         }
-        out.push(take(runs[best].0));
-        runs[best].0 += 1;
-        if runs[best].0 == runs[best].1 {
-            runs.remove(best);
+        let (at, end) = self.runs.get_mut(best)?;
+        let row = self.rows[*at];
+        *at += 1;
+        if at == end {
+            self.runs.remove(best);
         }
+        Some(row)
     }
-    out
 }
 
 /// Issue #917 (gate E3): the environment variable naming a file to which
@@ -1490,7 +1466,8 @@ mod tests {
     /// samples, and 30,000 histogram rows. Only every 1,000th id has labels,
     /// so the series returned are few and a copy of the rows cannot hide
     /// inside them: beyond its input, the merge may hold the series it
-    /// returns and one series' scratch.
+    /// returns, one series' scratch and a few bookkeeping entries per
+    /// source.
     #[test]
     fn the_merge_holds_one_copy_of_the_rows() {
         let n_series = 10_000u128;
@@ -1525,8 +1502,10 @@ mod tests {
             let peak = alloc_meter::stop();
             assert_eq!(series.len(), 10, "the labelled ids");
             let output = merged_bytes(&series) as i64;
-            // One series' scratch: its rows.
-            let scratch = (60 * size_of::<SampleRow>() + 3 * size_of::<HistSampleRow>()) as i64;
+            // One series' scratch: its rows, and 1 KiB for the runs' and
+            // offsets' bookkeeping, a few entries per source.
+            let scratch =
+                (60 * size_of::<SampleRow>() + 3 * size_of::<HistSampleRow>()) as i64 + 1_024;
             assert!(
                 peak <= output + scratch,
                 "histograms {with_hists}: the merge's peak {peak} B beyond its input, \
