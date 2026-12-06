@@ -118,7 +118,8 @@ fn non_stale(samples: &[Sample]) -> Cow<'_, [Sample]> {
 /// Calls `f(k, t, v)` for each step `k` at time `t` where `func` has a
 /// value over the series' window `(eff_t − range, eff_t]`. `None` when a
 /// call raises an annotation or answers a histogram: the caller leaves the
-/// node or root to the step loop.
+/// node or root to the step loop. Cancellation is checked before each
+/// window, as the step loop checks before each step.
 fn series_values(
     func: Func,
     sel: &SelectorSpec,
@@ -126,15 +127,21 @@ fn series_values(
     name: &str,
     pos: usize,
     p: &PlanParams,
+    cancel: &CancelToken,
     mut f: impl FnMut(usize, i64, f64),
-) -> Option<()> {
+) -> Result<Option<()>, PromqlError> {
     let mut annos = Annotations::new();
     let (mut lo, mut hi) = (0usize, 0usize);
     let mut k = 0usize;
     let mut t = p.start_ms;
     while t <= p.end_ms {
+        if cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
         let (eff_t, range, _) = window_end(sel, t);
-        let range = range?;
+        let Some(range) = range else {
+            return Ok(None);
+        };
         let lower = eff_t - range;
         // Both edges only move forward.
         while lo < samples.len() && samples[lo].t_ms <= lower {
@@ -173,17 +180,17 @@ fn series_values(
             }),
         };
         if !annos.is_empty() {
-            return None;
+            return Ok(None);
         }
         match value {
             Some(Some(v)) => f(k, t, v),
-            Some(None) => return None,
+            Some(None) => return Ok(None),
             None => {}
         }
         t += p.step_ms;
         k += 1;
     }
-    Some(())
+    Ok(Some(()))
 }
 
 /// The steps of the query's grid.
@@ -221,6 +228,9 @@ pub(super) fn prepare_nodes(
 ) -> Result<HashMap<usize, PushedNode>, PromqlError> {
     let mut out = HashMap::new();
     if p.step_ms > 0 {
+        if caches.cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
         walk(root, selectors, data, p, caches, &mut out)?;
     }
     Ok(out)
@@ -266,7 +276,18 @@ fn walk(
             p,
             &caches.cancel,
         )? {
+            // The map that holds the prepared nodes, by its growth.
+            let cap = out.capacity();
             out.insert(*self_pos, node);
+            let entry = size_of::<(usize, PushedNode)>();
+            caches.cancel.charge(
+                (map_table_bytes(out.capacity(), entry) - map_table_bytes(cap, entry)) as u64,
+            );
+            #[cfg(test)]
+            super::tests::sf_probe::on_node_map(held(&caches.cancel), out);
+            if caches.cancel.is_cancelled() {
+                return Err(PromqlError::Cancelled);
+            }
         }
         return Ok(());
     }
@@ -361,6 +382,7 @@ fn aggregate(
             name.unwrap_or(""),
             pos,
             p,
+            cancel,
             |k, _, v| match &mut slots[k] {
                 Some(acc) => acc.fold(op, v, false),
                 slot @ None => {
@@ -369,7 +391,7 @@ fn aggregate(
                     *slot = Some(acc);
                 }
             },
-        );
+        )?;
         if folded.is_none() {
             return Ok(None);
         }
@@ -512,6 +534,10 @@ pub(super) fn root_range(
     if p.step_ms <= 0 {
         return Ok(None);
     }
+    // As the step loop's first step, with or without series.
+    if cancel.is_cancelled() {
+        return Err(PromqlError::Cancelled);
+    }
     let Some((func, source, pos)) = Func::of(root) else {
         return Ok(None);
     };
@@ -559,8 +585,9 @@ pub(super) fn root_range(
             name.unwrap_or(""),
             pos,
             p,
+            cancel,
             |_, t, v| points.push(Point::float(t, v)),
-        );
+        )?;
         if valued.is_none() {
             return Ok(None);
         }
