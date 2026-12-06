@@ -439,19 +439,41 @@ impl Peers {
                                 200 => {}
                                 401 => return Err(PeerFailure::Unauthorized),
                                 503 => return Err(PeerFailure::Busy),
-                                413 => return Err(PeerFailure::OverLimit { would_hold: None }),
+                                413 => {
+                                    let would_hold = resp
+                                        .headers()
+                                        .get(WOULD_HOLD_HEADER)
+                                        .and_then(|v| v.to_str().ok())
+                                        .and_then(|v| v.parse().ok());
+                                    return Err(PeerFailure::OverLimit { would_hold });
+                                }
                                 s => return Err(PeerFailure::Status(s)),
                             }
+                            // An answer past the limit is over it, zipped or
+                            // not; only a failed read is a transport failure.
                             let zipped = Limited::new(resp.into_body(), limit as usize)
                                 .collect()
                                 .await
-                                .map_err(|_| PeerFailure::Transport)?
+                                .map_err(|e| {
+                                    if e.downcast_ref::<http_body_util::LengthLimitError>()
+                                        .is_some()
+                                    {
+                                        PeerFailure::OverLimit { would_hold: None }
+                                    } else {
+                                        PeerFailure::Transport
+                                    }
+                                })?
                                 .to_bytes();
                             counters
                                 .bytes_received
                                 .fetch_add(zipped.len() as u64, Ordering::Relaxed);
-                            let raw = crate::wire::gunzip(&zipped, limit)
-                                .map_err(|_| PeerFailure::Decode)?;
+                            let raw = crate::wire::gunzip(&zipped, limit).map_err(|e| {
+                                if e == crate::wire::PAST_LIMIT {
+                                    PeerFailure::OverLimit { would_hold: None }
+                                } else {
+                                    PeerFailure::Decode
+                                }
+                            })?;
                             counters.call_seconds.observe(
                                 u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );

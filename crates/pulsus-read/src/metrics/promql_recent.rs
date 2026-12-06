@@ -29,7 +29,7 @@ use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
-use super::labels::LabelledResolution;
+use super::labels::{FallbackReason, LabelledResolution};
 use super::matcher::{DataWindow, LabelMatcher};
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
@@ -861,6 +861,9 @@ impl MetricsEngine {
         };
         // 5 (Q1), guard 1: every selector names one metric and the label
         // cache lists its series. The guard ends with this call.
+        // A matcher pattern past the regex compile ceiling: no server can
+        // evaluate it in memory, and it is refused to the client.
+        let mut too_large: Option<String> = None;
         let resolved = self.resolver.with_snapshot(tenant, |snap| {
             let mut selected = Vec::with_capacity(plan.selectors.len());
             for sel in &plan.selectors {
@@ -889,12 +892,23 @@ impl MetricsEngine {
                             LabelledResolution::Series(pairs) => {
                                 (pairs, Some(pulsus_model::series_name_prefix(name)))
                             }
+                            LabelledResolution::SqlFallback {
+                                reason: FallbackReason::RegexTooLarge { detail, .. },
+                                ..
+                            } => {
+                                too_large = Some(detail);
+                                return Err(Outcome::Error);
+                            }
                             LabelledResolution::SqlFallback { .. } => {
                                 return Err(Outcome::Resolution);
                             }
                         },
                         // The selector reads no series.
                         Ok(false) => (Vec::new(), None),
+                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            too_large = Some(detail);
+                            return Err(Outcome::Error);
+                        }
                         Err(_) => return Err(Outcome::Resolution),
                     };
                 let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
@@ -919,6 +933,14 @@ impl MetricsEngine {
             }
             Ok((selected, mark))
         });
+        if let Some(detail) = too_large {
+            route.count_kind(kind, Outcome::Error);
+            let _ = self.recent_outcome.set(Outcome::Error);
+            let _ = ended.set(Outcome::Error);
+            return Err(ReadError::Promql(PromqlError::InvalidRegexMatcher {
+                detail,
+            }));
+        }
         let (selected, mark) = match resolved {
             Ok(resolved) => resolved,
             Err(outcome) => return decline(outcome),
@@ -1152,6 +1174,14 @@ impl MetricsEngine {
                             Ok(raw) => raw,
                             Err(f) => {
                                 peers.record(peer, CallResult::of_failure(f));
+                                // A refusal that counted what this server would
+                                // hold with the answer: that count, as a check.
+                                if let PeerFailure::OverLimit {
+                                    would_hold: Some(would_hold),
+                                } = f
+                                {
+                                    observed.saw(rows.counted() + would_hold);
+                                }
                                 return decline(failure_outcome(f));
                             }
                         };

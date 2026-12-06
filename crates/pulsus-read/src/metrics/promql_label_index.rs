@@ -484,9 +484,9 @@ impl LabelIndex {
                     equal == (m.op == MatchOp::Eq)
                 }
                 MatchOp::Re | MatchOp::Nre => {
-                    let Some(re) = regex_cache.compiled(&m.value) else {
-                        return Err(FallbackReason::RegexUnsupported { key: m.key.clone() });
-                    };
+                    let re = regex_cache
+                        .compiled(&m.value)
+                        .map_err(|u| u.reason(&m.key))?;
                     let text = stored.map_or("", |s| self.symbols.get(s));
                     re.is_match(text) == (m.op == MatchOp::Re)
                 }
@@ -607,11 +607,9 @@ impl LabelIndex {
                             None => {
                                 if r.compiled.is_none() {
                                     match regex_cache.compiled(&r.matcher.value) {
-                                        Some(re) => r.compiled = Some(re),
-                                        None => {
-                                            failed = Some(FallbackReason::RegexUnsupported {
-                                                key: r.matcher.key.clone(),
-                                            });
+                                        Ok(re) => r.compiled = Some(re),
+                                        Err(u) => {
+                                            failed = Some(u.reason(&r.matcher.key));
                                             return false;
                                         }
                                     }

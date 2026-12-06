@@ -127,6 +127,44 @@ pub enum FallbackReason {
     /// key; the pattern/value is deliberately omitted (architect plan
     /// amendment §1).
     RegexUnsupported { key: String },
+    /// A `Re`/`Nre` matcher's pattern is past the regex compile memory
+    /// ceiling (issue #291's budget): compiling it here could allocate
+    /// more than the ceiling. `detail` is the budget's refusal, without
+    /// the pattern.
+    RegexTooLarge { key: String, detail: String },
+}
+
+/// Why [`RegexCache::compiled`] gave no compiled pattern.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Uncompiled {
+    /// Only the storage engine's RE2 can decide it (issue #309), or the
+    /// engine refused it: the storage path answers.
+    Unsupported,
+    /// Past the compile memory ceiling: the budget's refusal.
+    TooLarge(String),
+}
+
+impl Uncompiled {
+    /// The fallback reason for matcher `key`.
+    pub(crate) fn reason(self, key: &str) -> FallbackReason {
+        match self {
+            Uncompiled::Unsupported => FallbackReason::RegexUnsupported {
+                key: key.to_string(),
+            },
+            Uncompiled::TooLarge(detail) => FallbackReason::RegexTooLarge {
+                key: key.to_string(),
+                detail,
+            },
+        }
+    }
+}
+
+/// [`pulsus_re2::compile_user_regex_anchored`]'s refusal, as [`Uncompiled`].
+fn uncompiled(e: pulsus_re2::RegexCompileError) -> Uncompiled {
+    match e {
+        e @ pulsus_re2::RegexCompileError::TooLarge { .. } => Uncompiled::TooLarge(e.to_string()),
+        pulsus_re2::RegexCompileError::Engine(_) => Uncompiled::Unsupported,
+    }
 }
 
 /// Either fully answered in-process, or an injection-safe `metric_series`
@@ -240,7 +278,7 @@ pub(crate) fn concrete_name_matches(
                 // exactly like an uncompilable one, which is this site's
                 // existing behaviour for every compile failure.
                 let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(&m.value))
-                    .map_err(|_| FallbackReason::RegexUnsupported { key: m.key.clone() })?;
+                    .map_err(|e| uncompiled(e).reason(&m.key))?;
                 let is_match = re.is_match(name);
                 if m.op == MatchOp::Re {
                     is_match
@@ -270,10 +308,10 @@ fn cached_name_matches(
             MatchOp::Neq => name != m.value,
             MatchOp::Re => regex_cache
                 .is_match(&m.value, name)
-                .ok_or_else(|| FallbackReason::RegexUnsupported { key: m.key.clone() })?,
+                .map_err(|u| u.reason(&m.key))?,
             MatchOp::Nre => !regex_cache
                 .is_match(&m.value, name)
-                .ok_or_else(|| FallbackReason::RegexUnsupported { key: m.key.clone() })?,
+                .map_err(|u| u.reason(&m.key))?,
         };
         if !ok {
             return Ok(false);
@@ -547,52 +585,57 @@ impl RegexCache {
         }
     }
 
-    /// `None` means "cannot evaluate this pattern in-process" — it failed
-    /// to compile, the cache has no room for it, or (issue #309) only the
-    /// storage engine's RE2 can decide whether it is even a valid pattern.
-    /// Never panics: a poisoned lock (only reachable if a prior holder
-    /// panicked while holding it, which nothing in this short, infallible
-    /// critical section does) still degrades gracefully rather than
-    /// propagating a panic.
-    fn is_match(&self, pattern: &str, value: &str) -> Option<bool> {
+    /// `Err` means "cannot evaluate this pattern in-process": it failed
+    /// to compile, it is past the compile memory ceiling, or (issue #309)
+    /// only the storage engine's RE2 can decide whether it is even a valid
+    /// pattern. Never panics: a poisoned lock (only reachable if a prior
+    /// holder panicked while holding it, which nothing in this short,
+    /// infallible critical section does) still degrades gracefully rather
+    /// than propagating a panic.
+    fn is_match(&self, pattern: &str, value: &str) -> Result<bool, Uncompiled> {
         self.compiled(pattern).map(|re| re.is_match(value))
     }
 
     /// `pattern` compiled, anchored, for a caller that tests many values
     /// against it (issue #880): the same admission and RE2-authority rules
-    /// as [`Self::is_match`], with `None` meaning the same thing.
-    pub(crate) fn compiled(&self, pattern: &str) -> Option<Arc<Regex>> {
+    /// as [`Self::is_match`], with `Err` meaning the same thing. With the
+    /// table full, a new pattern is compiled for this call and not kept
+    /// (issue #917): a full table never sends a query elsewhere.
+    pub(crate) fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled> {
         let mut guard = match self.compiled.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(entry) = guard.get(pattern) {
             return match entry {
-                CachedPattern::InProcess(re) => Some(Arc::clone(re)),
-                CachedPattern::Re2Authority => None,
+                CachedPattern::InProcess(re) => Ok(Arc::clone(re)),
+                CachedPattern::Re2Authority => Err(Uncompiled::Unsupported),
             };
         }
-        if guard.len() >= self.capacity {
-            return None;
-        }
+        let keep = guard.len() < self.capacity;
         if pattern_requires_re2_authority(pattern) {
-            guard.insert(pattern.to_string(), CachedPattern::Re2Authority);
-            return None;
+            if keep {
+                guard.insert(pattern.to_string(), CachedPattern::Re2Authority);
+            }
+            return Err(Uncompiled::Unsupported);
         }
         // Issue #317: compile RE2's reading of the pattern, not the Rust
         // crate's superset grammar. Once per distinct pattern, behind the
         // memo, so the per-series loop never sees it.
-        // Issue #291: through the shared compile budget. `None` here
-        // means "the cache cannot answer" and defers to the storage
-        // engine — the same direction an uncompilable pattern already
-        // took, and the safe one for a memory refusal.
-        let re =
-            Arc::new(pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern)).ok()?);
-        guard.insert(
-            pattern.to_string(),
-            CachedPattern::InProcess(Arc::clone(&re)),
+        // Issue #291: through the shared compile budget. A pattern past the
+        // budget's ceiling is refused as such; an uncompilable one defers
+        // to the storage engine.
+        let re = Arc::new(
+            pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
+                .map_err(uncompiled)?,
         );
-        Some(re)
+        if keep {
+            guard.insert(
+                pattern.to_string(),
+                CachedPattern::InProcess(Arc::clone(&re)),
+            );
+        }
+        Ok(re)
     }
 }
 
@@ -1975,7 +2018,7 @@ mod tests {
         // call site can reach an in-process verdict for it.
         assert_eq!(
             RegexCache::new(REGEX_CACHE_CAPACITY).is_match(UNDECIDABLE, "api"),
-            None
+            Err(Uncompiled::Unsupported)
         );
     }
 
@@ -2263,29 +2306,51 @@ mod tests {
         assert!(warm_empty.generation >= 1);
     }
 
+    /// Issue #917 (review round 2): a full table compiles a new pattern
+    /// for the call and does not keep it; the kept one keeps working.
     #[test]
-    fn regex_cache_returns_none_once_at_capacity_for_a_new_pattern() {
+    fn regex_cache_compiles_without_keeping_once_at_capacity() {
         let cache = RegexCache::new(1);
-        assert_eq!(cache.is_match("a", "a"), Some(true));
-        // Capacity is 1 and "a" already occupies it; a second, distinct
-        // pattern must not be admitted.
-        assert_eq!(cache.is_match("b", "b"), None);
+        assert_eq!(cache.is_match("a", "a"), Ok(true));
+        // Capacity is 1 and "a" already occupies it: "b" is answered, not
+        // admitted.
+        assert_eq!(cache.is_match("b", "b"), Ok(true));
+        assert_eq!(cache.is_match("b", "c"), Ok(false));
+        assert_eq!(cache.compiled.lock().expect("lock").len(), 1, "one kept");
         // The already-cached pattern keeps working.
-        assert_eq!(cache.is_match("a", "b"), Some(false));
+        assert_eq!(cache.is_match("a", "b"), Ok(false));
+    }
+
+    /// Issue #917 (review round 2): a pattern past the compile memory
+    /// ceiling is reported as such, not as one only the storage engine
+    /// can decide.
+    #[test]
+    fn regex_cache_reports_a_pattern_past_the_compile_ceiling() {
+        let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
+            .collect::<Vec<_>>()
+            .join("|");
+        let got = RegexCache::new(4).is_match(&pattern, "x");
+        assert!(
+            matches!(&got, Err(Uncompiled::TooLarge(d)) if d.starts_with("expression too large")),
+            "{got:?}"
+        );
     }
 
     #[test]
     fn regex_cache_anchors_every_pattern() {
         let cache = RegexCache::new(4);
         // Unanchored "b" would match "ab" as a substring; anchored, it must not.
-        assert_eq!(cache.is_match("b", "ab"), Some(false));
-        assert_eq!(cache.is_match("b", "b"), Some(true));
+        assert_eq!(cache.is_match("b", "ab"), Ok(false));
+        assert_eq!(cache.is_match("b", "b"), Ok(true));
     }
 
     #[test]
     fn regex_cache_rejects_an_uncompilable_pattern() {
         let cache = RegexCache::new(4);
-        assert_eq!(cache.is_match("(unclosed", "x"), None);
+        assert_eq!(
+            cache.is_match("(unclosed", "x"),
+            Err(Uncompiled::Unsupported)
+        );
     }
 
     // --- resolve_labelled (issue #31) ---
