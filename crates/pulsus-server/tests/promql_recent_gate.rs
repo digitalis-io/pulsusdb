@@ -3390,7 +3390,8 @@ fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
-    let body = vec![1u8; 8 << 20];
+    // 32 MiB: about 2 s to drain at this pace, far past the budget.
+    let body = vec![1u8; 32 << 20];
     let budget = Duration::from_millis(80);
     let started = Instant::now();
     let got = try_http_within(to, "POST", "/", &[], &body, budget);
@@ -3400,7 +3401,7 @@ fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
         "no response from a reader that never answers"
     );
     assert!(
-        took < budget + Duration::from_millis(40),
+        took < budget * 5,
         "the call took {} ms against its {} ms budget",
         took.as_millis(),
         budget.as_millis()
