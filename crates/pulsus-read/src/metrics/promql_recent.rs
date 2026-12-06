@@ -55,7 +55,8 @@ pub enum Outcome {
     Resolution,
     /// A read reaches below what the store vouches for.
     Incomplete,
-    /// Every memory-route slot is taken.
+    /// The memory-route slots are closed; never counted while the
+    /// process runs.
     Busy,
     /// The request passed `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, or a listed
     /// server refused its answer for the size, and was answered `422`.
@@ -841,21 +842,24 @@ impl MetricsEngine {
                 return decline(Outcome::Rollup);
             }
         }
-        // 3b (Q3), a range evaluation: this server's bound, before any
-        // label cache read, so a cold request resolves its selectors once.
-        if kind == Kind::Range {
-            let bound = route.store.complete_since(tenant.as_str(), now_ms());
-            let below = plan.selectors.iter().any(|sel| {
-                sel.metric_name.as_deref().is_some_and(|name| {
-                    !matches!(
-                        super::labels::concrete_name_matches(&sel.name_matchers, name),
-                        Ok(false)
-                    )
-                }) && sel.memory_window(&plan.params).0 < bound
-            });
-            if below {
-                return decline(Outcome::Incomplete);
-            }
+        // 3b (Q3): this server's bound, before any label cache read and
+        // before a slot, so a cold request resolves its selectors once and
+        // never waits for a slot it cannot use.
+        let bound = route.store.complete_since(tenant.as_str(), now_ms());
+        let below = plan.selectors.iter().any(|sel| {
+            let lo = match kind {
+                Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,
+                Kind::Range => sel.memory_window(&plan.params).0,
+            };
+            sel.metric_name.as_deref().is_some_and(|name| {
+                !matches!(
+                    super::labels::concrete_name_matches(&sel.name_matchers, name),
+                    Ok(false)
+                )
+            }) && lo < bound
+        });
+        if below {
+            return decline(Outcome::Incomplete);
         }
         // 4 (Q4): every other listed server reported this build and list
         // within the last 5 s.
@@ -864,6 +868,12 @@ impl MetricsEngine {
         {
             return decline(Outcome::Peers);
         }
+        // 7 (Q6): a slot, waited for, before the selectors are resolved: at
+        // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
+        // sets at once. The request deadline ends the wait.
+        let Ok(slot) = Arc::clone(route.slots()).acquire_owned().await else {
+            return decline(Outcome::Busy);
+        };
         let mut observed = RequestBytes {
             route,
             bytes: None,
@@ -992,10 +1002,6 @@ impl MetricsEngine {
         if reads.iter().any(|r| r.lo < bound) {
             return decline(Outcome::Incomplete);
         }
-        // 7 (Q6): a slot, without waiting.
-        let Ok(slot) = Arc::clone(route.slots()).try_acquire_owned() else {
-            return decline(Outcome::Busy);
-        };
         // The labels and names the merged series will carry, counted as
         // after the merge; and the slots the merged vectors will take:
         // `group_merged_rows` grows its vector by doubling from four, and
