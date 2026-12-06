@@ -607,4 +607,36 @@ mod tests {
         );
         assert_eq!(relay.accepts(), 2, "a fresh connection");
     }
+
+    async fn quick_calls(tls: Option<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)>) {
+        let (relay, peers, _server) = listener_and_asker(tls).await;
+        assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+        let mut ms = Vec::new();
+        for _ in 0..10 {
+            let at = std::time::Instant::now();
+            assert!(matches!(one_call(&peers).await, Ok(None)), "a 404");
+            ms.push(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        assert!(
+            ms[5] < 10.0,
+            "median call {:.1} ms on a warm connection: {ms:.1?}",
+            ms[5]
+        );
+        assert_eq!(relay.accepts(), 1, "connections opened");
+    }
+
+    /// **R4**: a call on a warm connection is not held back by the TCP
+    /// stack: HTTP/2 writes a request in more than one frame, and a held
+    /// second frame waits for the peer's delayed acknowledgement (about
+    /// 40 ms).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_a_call_on_a_warm_connection_is_not_held_back() {
+        quick_calls(None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_a_call_on_a_warm_connection_is_not_held_back_over_tls() {
+        quick_calls(Some(tls_pair())).await;
+    }
 }
