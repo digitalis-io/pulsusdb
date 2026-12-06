@@ -2,9 +2,9 @@
 //! evaluations.
 //!
 //! An instant request or range evaluation whose every selector names one
-//! metric the label cache lists, with no subquery and no `info()`, that no
-//! rollup level serves, and whose whole window lies in what every listed
-//! server's recent store vouches for, is answered from those stores: its
+//! metric the label cache lists, that no rollup level serves, and whose
+//! whole window lies in what every listed server's recent store vouches
+//! for, is answered from those stores: its
 //! series resolve in the label cache, their samples come from this server's
 //! store and from every other server `PULSUS_PEERS` lists instead of a
 //! statement, they merge by the read path's per-millisecond rule, and the
@@ -47,7 +47,8 @@ pub enum Outcome {
     /// A server `PULSUS_PEERS` lists could not be used: it is not ready,
     /// or its samples call failed or passed the deadline.
     Peers,
-    /// A subquery or `info()`.
+    /// Rule H: a native histogram for a range evaluation's narrowed read
+    /// under a histogram accessor.
     Shape,
     /// A rollup level serves the query.
     Rollup,
@@ -570,6 +571,11 @@ impl PhaseClock {
     }
 }
 
+/// A matcher pattern past the regex compile ceiling, refused to the client.
+fn too_large(detail: String) -> ReadError {
+    ReadError::Promql(PromqlError::InvalidRegexMatcher { detail })
+}
+
 /// A peer's failed call, as the request's outcome.
 fn failure_outcome(f: PeerFailure) -> Outcome {
     match f {
@@ -819,10 +825,6 @@ impl MetricsEngine {
         if plan.selectors.is_empty() {
             return Ok(None);
         }
-        // 2 (Q5)
-        if pulsus_promql::has_subquery_or_info(&plan.root) {
-            return decline(Outcome::Shape);
-        }
         // 3 (Q2): an instant request by its smallest selector range; a range
         // evaluation by the whole request's span, as today's routing reads.
         if let Some(levels) = self
@@ -887,7 +889,7 @@ impl MetricsEngine {
         // cache lists its series. The guard ends with this call.
         // A matcher pattern past the regex compile ceiling: no server can
         // evaluate it in memory, and it is refused to the client.
-        let mut too_large: Option<String> = None;
+        let mut refused: Option<ReadError> = None;
         let resolved = self.resolver.with_snapshot(tenant, |snap| {
             let mut selected = Vec::with_capacity(plan.selectors.len());
             for sel in &plan.selectors {
@@ -916,7 +918,7 @@ impl MetricsEngine {
                                     // Refused here, so the label cache's
                                     // own resolution never counts it.
                                     snap.count_regex_unsupported();
-                                    too_large = Some(detail);
+                                    refused = Some(too_large(detail));
                                     return Err(Outcome::Error);
                                 }
                                 Err(_) => return Err(Outcome::Resolution),
@@ -929,11 +931,24 @@ impl MetricsEngine {
                                     end_ms: hi,
                                 },
                             ) {
-                                LabelledResolution::Series(pairs) => (
-                                    pairs,
-                                    Some(pulsus_model::series_name_prefix(name)),
-                                    Some(compiled),
-                                ),
+                                LabelledResolution::Series(pairs) => {
+                                    // The read path's `info()` cap, refused
+                                    // as it refuses it, before any read.
+                                    if sel.info_family
+                                        && let Some(reason) = super::exec::info_cardinality_bound(
+                                            pairs.len(),
+                                            self.config.max_info_series,
+                                        )
+                                    {
+                                        refused = Some(ReadError::QueryTooBroad(reason));
+                                        return Err(Outcome::Error);
+                                    }
+                                    (
+                                        pairs,
+                                        Some(pulsus_model::series_name_prefix(name)),
+                                        Some(compiled),
+                                    )
+                                }
                                 LabelledResolution::SqlFallback { .. } => {
                                     return Err(Outcome::Resolution);
                                 }
@@ -943,7 +958,7 @@ impl MetricsEngine {
                         Ok(false) => (Vec::new(), None, None),
                         Err(FallbackReason::RegexTooLarge { detail, .. }) => {
                             snap.count_regex_unsupported();
-                            too_large = Some(detail);
+                            refused = Some(too_large(detail));
                             return Err(Outcome::Error);
                         }
                         Err(_) => return Err(Outcome::Resolution),
@@ -970,10 +985,8 @@ impl MetricsEngine {
             }
             Ok((selected, mark))
         });
-        if let Some(detail) = too_large {
-            return fail(ReadError::Promql(PromqlError::InvalidRegexMatcher {
-                detail,
-            }));
+        if let Some(e) = refused {
+            return fail(e);
         }
         let (selected, mark) = match resolved {
             Ok(resolved) => resolved,

@@ -4472,7 +4472,7 @@ fn probe_fanout_bound(returned: usize, cap: u64) -> Option<TooBroadReason> {
 /// guard — `total_series as u64 > cap` — is provable at the max
 /// config-accepted cap (`pulsus_config::PROMQL_MAX_INFO_SERIES_CEILING`)
 /// with a synthetic count.
-fn info_cardinality_bound(total_series: usize, cap: u64) -> Option<TooBroadReason> {
+pub(super) fn info_cardinality_bound(total_series: usize, cap: u64) -> Option<TooBroadReason> {
     (total_series as u64 > cap).then_some(TooBroadReason::InfoCardinality {
         matched: total_series,
         cap,

@@ -47,29 +47,6 @@ pub use value::{
     Sample, SeriesData,
 };
 
-/// Issue #917: whether the expression holds a subquery or an `info()` call
-/// anywhere in its tree, a walk over `plan::for_each_child`. Such a query is
-/// not answered from the recent store: a subquery reads its own grid, and
-/// `info()` reads a family the store does not resolve.
-pub fn has_subquery_or_info(root: &plan::PlanExpr) -> bool {
-    let here = match root {
-        plan::PlanExpr::Info { .. } => true,
-        plan::PlanExpr::RangeVector { source: s }
-        | plan::PlanExpr::RangeFn { source: s, .. }
-        | plan::PlanExpr::OverTime { source: s, .. }
-        | plan::PlanExpr::AbsentOverTime { source: s }
-        | plan::PlanExpr::OverTimeParam { source: s, .. } => {
-            matches!(s, plan::RangeSource::Subquery(_))
-        }
-        _ => false,
-    };
-    let mut found = here;
-    plan::for_each_child(root, &mut |child| {
-        found = found || has_subquery_or_info(child)
-    });
-    found
-}
-
 /// True iff the (paren-stripped) root of `expr` is a call to one of the
 /// four sort functions (`sort`/`sort_desc`/`sort_by_label`/
 /// `sort_by_label_desc`) — issue #68 (M6-05): the server encoder skips
