@@ -1869,6 +1869,7 @@ name = "pulsus-read"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "bytes",
  "chrono",
  "chrono-tz",
  "clickhouse",
@@ -1876,6 +1877,9 @@ dependencies = [
  "futures",
  "hashbrown 0.15.5",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "opentelemetry-proto",
  "proc-macro2",
  "prost",

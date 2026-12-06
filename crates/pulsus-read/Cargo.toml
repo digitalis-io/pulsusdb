@@ -84,6 +84,12 @@ uuid = { version = "1", features = ["v7"] }
 http.workspace = true
 
 [dev-dependencies]
+# Issue #917 stage 3: the stub peers of the shared read cache's tests serve
+# HTTP/2, as the peer listener does.
+hyper = { version = "1", features = ["server", "http2"] }
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
 # Issue #828: the pprof tests encode and decode the built profile.
 prost.workspace = true
 # Issue #831: the ad hoc fixtures are gzipped pprof files.

@@ -481,8 +481,7 @@ impl PeerLookup for PeerEntries {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read as _, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpListener;
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Barrier, Mutex, OnceLock};
     use std::time::{Duration, Instant};
@@ -879,94 +878,134 @@ mod tests {
         posts: Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    fn read_request(s: &mut TcpStream) -> Option<(String, String)> {
-        let mut buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while !buf.ends_with(b"\r\n\r\n") {
-            if s.read(&mut byte).ok()? == 0 {
-                return None;
-            }
-            buf.push(byte[0]);
-        }
-        let head = String::from_utf8_lossy(&buf).to_string();
-        let mut first = head.lines().next()?.split_whitespace();
-        let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
-        let length: usize = head
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .unwrap_or(0);
-        let mut body = vec![0u8; length];
-        s.read_exact(&mut body).ok()?;
-        Some((method, path))
+    type StubBody = http_body_util::StreamBody<
+        futures::channel::mpsc::Receiver<
+            Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+        >,
+    >;
+
+    /// One answer of a stub: `status`, a `content-length` of `len`, and a
+    /// body whose frames arrive on the returned sender.
+    fn stub_response(
+        status: u16,
+        len: usize,
+    ) -> (
+        hyper::Response<StubBody>,
+        futures::channel::mpsc::Sender<
+            Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+        >,
+    ) {
+        let (tx, rx) = futures::channel::mpsc::channel(4);
+        let resp = hyper::Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_LENGTH, len)
+            .body(http_body_util::StreamBody::new(rx))
+            .expect("a response");
+        (resp, tx)
     }
 
+    async fn send(
+        tx: &mut futures::channel::mpsc::Sender<
+            Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+        >,
+        bytes: &[u8],
+    ) {
+        use futures::SinkExt;
+        if !bytes.is_empty() {
+            let _ = tx
+                .send(Ok(hyper::body::Frame::data(bytes::Bytes::copy_from_slice(
+                    bytes,
+                ))))
+                .await;
+        }
+    }
+
+    async fn wait(b: Arc<Barrier>) {
+        let _ = tokio::task::spawn_blocking(move || {
+            b.wait();
+        })
+        .await;
+    }
+
+    /// A stub peer: a loopback HTTP/2 listener, as this server's peer
+    /// listener is, that answers the status call with the asker's own
+    /// status body and each cache call with its script. It runs on a
+    /// runtime of its own.
     fn stub_peer(script: Vec<Scripted>) -> StubPeer {
         let l = TcpListener::bind("127.0.0.1:0").expect("a port");
+        l.set_nonblocking(true).expect("nonblocking");
         let addr = format!("127.0.0.1:{}", l.local_addr().expect("addr").port());
         let summary: Arc<OnceLock<Vec<u8>>> = Arc::new(OnceLock::new());
         let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
-        let s2 = Arc::clone(&summary);
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let p2 = Arc::clone(&posts);
+        let (s2, p2) = (Arc::clone(&summary), Arc::clone(&posts));
         std::thread::spawn(move || {
-            for conn in l.incoming() {
-                let Ok(mut conn) = conn else { continue };
-                let (summary, script, posts) =
-                    (Arc::clone(&s2), Arc::clone(&script), Arc::clone(&p2));
-                std::thread::spawn(move || {
-                    let Some((method, path)) = read_request(&mut conn) else {
-                        return;
-                    };
-                    if method == "GET" && path == SUMMARY_PATH {
-                        let body = wire::gzip(summary.get().map_or(&[][..], |b| &b[..]));
-                        let _ = conn.write_all(
-                            format!(
-                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                                body.len()
-                            )
-                            .as_bytes(),
-                        );
-                        let _ = conn.write_all(&body);
-                        return;
-                    }
-                    if method != "POST" || path != CACHE_PATH {
-                        let _ = conn.write_all(
-                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                        );
-                        return;
-                    }
-                    posts.fetch_add(1, Ordering::SeqCst);
-                    let Some(r) = script.lock().expect("script").pop_front() else {
-                        let _ = conn.write_all(
-                            b"HTTP/1.1 500 Internal\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                        );
-                        return;
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        r.status,
-                        r.body.len()
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            rt.block_on(async move {
+                let l = tokio::net::TcpListener::from_std(l).expect("a listener");
+                while let Ok((tcp, _)) = l.accept().await {
+                    let _ = tcp.set_nodelay(true);
+                    let (summary, script, posts) =
+                        (Arc::clone(&s2), Arc::clone(&script), Arc::clone(&p2));
+                    let service = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let (summary, script, posts) = (
+                                Arc::clone(&summary),
+                                Arc::clone(&script),
+                                Arc::clone(&posts),
+                            );
+                            async move {
+                                let (method, path) =
+                                    (req.method().clone(), req.uri().path().to_string());
+                                drop(req);
+                                if method == http::Method::GET && path == SUMMARY_PATH {
+                                    let body =
+                                        wire::gzip(summary.get().map_or(&[][..], |b| &b[..]));
+                                    let (resp, mut tx) = stub_response(200, body.len());
+                                    tokio::spawn(async move { send(&mut tx, &body).await });
+                                    return Ok::<_, std::convert::Infallible>(resp);
+                                }
+                                if method != http::Method::POST || path != CACHE_PATH {
+                                    return Ok(stub_response(404, 0).0);
+                                }
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                let Some(r) = script.lock().expect("script").pop_front() else {
+                                    return Ok(stub_response(500, 0).0);
+                                };
+                                match r.held {
+                                    Held::Whole(b) => {
+                                        wait(b).await;
+                                        let (resp, mut tx) = stub_response(r.status, r.body.len());
+                                        tokio::spawn(async move { send(&mut tx, &r.body).await });
+                                        Ok(resp)
+                                    }
+                                    Held::LastByte(b) => {
+                                        let n = r.body.len();
+                                        let (resp, mut tx) = stub_response(r.status, n);
+                                        tokio::spawn(async move {
+                                            send(&mut tx, &r.body[..n.saturating_sub(1)]).await;
+                                            wait(b).await;
+                                            send(&mut tx, &r.body[n.saturating_sub(1)..]).await;
+                                        });
+                                        Ok(resp)
+                                    }
+                                }
+                            }
+                        },
                     );
-                    match r.held {
-                        Held::Whole(b) => {
-                            b.wait();
-                            let _ = conn.write_all(head.as_bytes());
-                            let _ = conn.write_all(&r.body);
-                        }
-                        Held::LastByte(b) => {
-                            let n = r.body.len();
-                            let _ = conn.write_all(head.as_bytes());
-                            let _ = conn.write_all(&r.body[..n.saturating_sub(1)]);
-                            let _ = conn.flush();
-                            b.wait();
-                            let _ = conn.write_all(&r.body[n.saturating_sub(1)..]);
-                        }
-                    }
-                    let _ = conn.flush();
-                });
-            }
+                    tokio::spawn(async move {
+                        let _ = hyper::server::conn::http2::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        )
+                        .serve_connection(hyper_util::rt::TokioIo::new(tcp), service)
+                        .await;
+                    });
+                }
+            });
         });
         StubPeer {
             addr,

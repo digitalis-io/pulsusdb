@@ -2365,7 +2365,7 @@ fn write_share_recs(path: &Path, recs: &[ShareRec], stmt: &dyn Fn(&str) -> [u64;
 /// two samples is not seen.
 fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), Instant> {
     let mut seen = BTreeMap::new();
-    let port_of = |end: &str| {
+    let number_of = |end: &str| {
         end.rsplit_once(':')
             .and_then(|(_, p)| p.parse::<u16>().ok())
     };
@@ -2379,7 +2379,7 @@ fn sample_connections(ports: &[u16], stop: &AtomicBool) -> BTreeMap<(u16, u16), 
                 if f.len() < 4 {
                     continue;
                 }
-                let (Some(local), Some(remote)) = (port_of(f[2]), port_of(f[3])) else {
+                let (Some(local), Some(remote)) = (number_of(f[2]), number_of(f[3])) else {
                     continue;
                 };
                 if ports.contains(&remote) {
@@ -2676,12 +2676,12 @@ async fn the_shared_cache_gate() {
     }
     std::fs::write(out.join("share-peers.tsv"), peers).expect("write");
     // Reported: connections opened, and the peer calls' mean time.
-    let ch_port = live_db::ch_http_port();
+    let clickhouse = live_db::ch_http_port();
     let count = |to_peer: bool, from: Instant, to: Instant| {
         conns
             .iter()
             .filter(|((remote, _), at)| {
-                (*remote != ch_port) == to_peer && **at >= from && **at <= to
+                (*remote != clickhouse) == to_peer && **at >= from && **at <= to
             })
             .count()
     };
@@ -2943,13 +2943,13 @@ async fn the_rolling_restart_gate() {
     let ranks = bucket_ranks(&series);
     eprintln!("[roll gate] {} series", series.len());
 
-    let a_port: u16 = 31_983;
-    let b_port: u16 = 31_984;
-    let c_port: u16 = 31_985;
-    let a_peer_port: u16 = 31_986;
-    let b_peer_port: u16 = 31_987;
-    let c_peer_port: u16 = 31_988;
-    let z_port: u16 = 31_989;
+    let a_port: u16 = 31_990;
+    let b_port: u16 = 31_991;
+    let c_port: u16 = 31_992;
+    let a_peer_port: u16 = 31_993;
+    let b_peer_port: u16 = 31_994;
+    let c_peer_port: u16 = 31_995;
+    let z_port: u16 = 31_996;
     let api = [a_port, b_port, c_port];
     let peer = [a_peer_port, b_peer_port, c_peer_port];
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_roll")).await;
