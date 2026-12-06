@@ -289,7 +289,9 @@ fn cache_answer(state: &PeerState, body: &[u8]) -> CacheBuilt {
     let ask = decode_ask(&raw).map_err(|_| bad)?;
     let absent = (ServedResult::Absent, StatusCode::NOT_FOUND);
     let cache = state.read_cache.get().ok_or(absent)?;
-    let entry = answer_ask(cache, &ask).ok_or(absent)?;
+    let entry = answer_ask(cache, &ask, state.limit)
+        .map_err(|_| (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE))?
+        .ok_or(absent)?;
     Ok((ServedResult::Ok, wire::gzip(&entry)))
 }
 
@@ -770,43 +772,97 @@ mod tests {
     /// acknowledgement: 56 ms a call against 16 ms in a debug build here.
     /// That wait comes and goes with the timing of the acknowledgements, so
     /// this checks the socket option itself.
+    /// Whether the socket this process accepted on `port` from `client`
+    /// has Nagle off; `None` until it is accepted. Every open descriptor is
+    /// looked at, so this sees what [`bind_and_serve`] accepted.
+    fn accepted_nodelay(port: u16, client: std::net::SocketAddr) -> Option<bool> {
+        use std::os::fd::FromRawFd;
+        for d in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+            let Ok(fd) = d.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let is_socket = std::fs::read_link(d.path())
+                .is_ok_and(|l| l.to_string_lossy().starts_with("socket:"));
+            if !is_socket {
+                continue;
+            }
+            // Borrowed, never closed here.
+            let s = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_fd(fd) });
+            let mine = s.local_addr().is_ok_and(|a| a.port() == port)
+                && s.peer_addr().is_ok_and(|a| a == client);
+            if mine {
+                return s.nodelay().ok();
+            }
+        }
+        None
+    }
+
+    /// `accepted_nodelay`, waited for up to 2 s: over TLS the option is set
+    /// once the server's side of the handshake ends, which can be after the
+    /// client's.
+    async fn nodelay_once_accepted(port: u16, client: std::net::SocketAddr) -> bool {
+        let mut seen = None;
+        for _ in 0..200 {
+            seen = accepted_nodelay(port, client);
+            if seen == Some(true) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        seen.unwrap_or_else(|| panic!("no socket accepted on {port} from {client}"))
+    }
+
+    /// **R5**: every connection the peer listener accepts, plain or over
+    /// TLS, has Nagle off. With it on, an answer's last frame waits for the
+    /// asking server's delayed acknowledgement: 56 ms a call against 16 ms
+    /// in a debug build here. That wait comes and goes with the timing of
+    /// the acknowledgements, so this checks the socket option itself, on
+    /// the sockets [`bind_and_serve`] accepts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r5_the_peer_listener_accepts_with_nagle_off() {
-        use axum::serve::Listener;
-        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-        let at = l.local_addr().expect("addr");
-        let mut plain = no_nagle(l);
-        let _client = tokio::net::TcpStream::connect(at).await.expect("connects");
-        let (io, _) = plain.accept().await;
-        assert!(io.nodelay().expect("the option"), "plain: Nagle is on");
+        let free = || {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            l.local_addr().expect("addr").port()
+        };
+        let at = free();
+        let plain = bind_and_serve(&format!("127.0.0.1:{at}"), None, state(1 << 20))
+            .await
+            .expect("binds");
+        let client = tokio::net::TcpStream::connect(("127.0.0.1", at))
+            .await
+            .expect("connects");
+        let me = client.local_addr().expect("addr");
+        assert!(nodelay_once_accepted(at, me).await, "plain: Nagle is on");
+        plain.abort();
 
-        let (server, client) = tls_pair();
-        let l = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-        let at = l.local_addr().expect("addr");
-        let mut tls = no_nagle_tls(l, server);
-        let handshake = tokio::spawn(async move {
-            let tcp = tokio::net::TcpStream::connect(at).await.expect("connects");
-            let name = rustls_pki_types::ServerName::try_from("localhost").expect("a name");
-            tokio_rustls::TlsConnector::from(client)
-                .connect(name, tcp)
-                .await
-                .expect("a handshake")
-        });
-        let (io, _) = tls.accept().await;
-        assert!(
-            io.get_ref().0.nodelay().expect("the option"),
-            "TLS: Nagle is on"
-        );
-        drop(handshake.await);
+        let (server, tls_client) = tls_pair();
+        let at = free();
+        let tls = bind_and_serve(&format!("127.0.0.1:{at}"), Some(server), state(1 << 20))
+            .await
+            .expect("binds");
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", at))
+            .await
+            .expect("connects");
+        let me = tcp.local_addr().expect("addr");
+        let name = rustls_pki_types::ServerName::try_from("localhost").expect("a name");
+        let _stream = tokio_rustls::TlsConnector::from(tls_client)
+            .connect(name, tcp)
+            .await
+            .expect("a handshake");
+        assert!(nodelay_once_accepted(at, me).await, "TLS: Nagle is on");
+        tls.abort();
+        drop(client);
     }
 
     /// **L2**: a cache call that finds every slot taken waits for one, up to
-    /// the asking server's 200 ms deadline, instead of being refused.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    /// the asking server's 200 ms deadline, instead of being refused; at the
+    /// deadline it is refused, `503`.
+    #[tokio::test(start_paused = true)]
     async fn l2_a_cache_call_waits_for_a_slot_within_the_deadline() {
         use pulsus_read::metrics::promql_cache_peer::encode_ask;
         use pulsus_read::metrics::read_cache::CacheKey;
         use pulsus_recent::peer::CACHE_PATH;
+        use std::time::Duration;
         let st = state(1 << 20);
         let key = CacheKey {
             tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
@@ -825,35 +881,96 @@ mod tests {
                 .body(Body::from(body))
                 .expect("a request")
         };
-        // The only slot is taken, and freed 50 ms later.
+        // Whether `task` ends while the clock stands still.
+        async fn ends<T>(task: &tokio::task::JoinHandle<T>) -> bool {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            task.is_finished()
+        }
+        // The only slot is taken, and freed at 50 ms: answered then.
         let slot = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
-        let freed = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            drop(slot);
-        });
-        let resp = router(st.clone())
-            .oneshot(call())
-            .await
-            .expect("a response");
+        let task = tokio::spawn(router(st.clone()).oneshot(call()));
+        assert!(!ends(&task).await, "waits for the slot");
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(!ends(&task).await, "waits for the slot");
+        drop(slot);
+        let resp = task.await.expect("the task").expect("a response");
         assert_eq!(
             resp.status(),
             StatusCode::NOT_FOUND,
             "answered once the slot is free"
         );
         assert_eq!(st.peers.served_total(ServedResult::Busy), 0, "not refused");
-        freed.await.expect("freed");
-        // Taken past the deadline: refused.
+        // Taken throughout: still waiting at 199 ms, refused at 200 ms.
         let _held = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
-        let at = std::time::Instant::now();
-        let resp = router(st.clone())
-            .oneshot(call())
-            .await
-            .expect("a response");
+        let task = tokio::spawn(router(st.clone()).oneshot(call()));
+        assert!(!ends(&task).await, "waits for the slot");
+        tokio::time::advance(Duration::from_millis(199)).await;
+        assert!(!ends(&task).await, "refused before the deadline");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(ends(&task).await, "still waiting at the 200 ms deadline");
+        let resp = task.await.expect("the task").expect("a response");
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "busy");
-        assert!(
-            at.elapsed() >= std::time::Duration::from_millis(190),
-            "refused only after the deadline: {:?}",
-            at.elapsed()
+        assert_eq!(st.peers.served_total(ServedResult::Busy), 1, "counted busy");
+    }
+
+    /// **L3**: an entry whose encoding is longer than this server's limit
+    /// is refused, `413`, counted `over_limit`: the asking server refuses
+    /// its request.
+    #[tokio::test]
+    async fn l3_an_entry_past_the_limit_is_413() {
+        use pulsus_read::metrics::exec::ReadMix;
+        use pulsus_read::metrics::promql_cache_peer::encode_ask;
+        use pulsus_read::metrics::read_cache::{
+            CacheKey, Entry, Points, PollRead, ReadCache, ReadCacheConfig,
+        };
+        use pulsus_recent::peer::CACHE_PATH;
+        let st = state(4_096);
+        let cache = Arc::new(ReadCache::new(ReadCacheConfig {
+            budget_bytes: 1 << 22,
+            tenant_share_pct: 100,
+            clustered: false,
+        }));
+        let now = cache.now_ms();
+        let key = CacheKey {
+            tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            query: Arc::from("up"),
+            step_ms: 15_000,
+            phase_ms: 0,
+            lookback_ms: 300_000,
+            resolution_ms: 0,
+            levels_id: 0,
+        };
+        let ids = vec!["db".to_string()];
+        cache.commit_poll(PollRead {
+            lag: None,
+            watermarks: None,
+            shard_watermarks: vec![],
+            identity: (now, ids.clone()),
+        });
+        // 1,024 points: 16 KiB encoded, past the 4 KiB limit.
+        let points = (0..1024).map(|i| (i * 15_000, i as f64)).collect();
+        cache.store(
+            key.clone(),
+            Entry {
+                series: vec![(vec![], Points::Float(points))],
+                c0_ms: 0,
+                c1_ms: 1023 * 15_000,
+                first_fill_ms: now,
+                bytes: 0,
+                reads: ReadMix::Unrouted,
+            },
+            cache.generation(),
         );
+        assert!(st.read_cache.set(cache).is_ok());
+        let req = axum::http::Request::post(CACHE_PATH)
+            .header(SECRET_HEADER, SECRET)
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Body::from(wire::gzip(&encode_ask(&key, 0, &ids, 1 << 20))))
+            .expect("a request");
+        let resp = router(st.clone()).oneshot(req).await.expect("a response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(st.peers.served_total(ServedResult::OverLimit), 1);
     }
 }

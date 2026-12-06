@@ -17,8 +17,13 @@ use std::sync::atomic::AtomicU64;
 
 use pulsus_model::Tenant;
 use pulsus_read::metrics::exec::ReadMix;
-use pulsus_read::metrics::promql_cache_peer::{decode_entry, encode_entry};
-use pulsus_read::metrics::read_cache::{CacheKey, Entry, Points, charge, shrink_entry};
+use pulsus_read::metrics::promql_cache_peer::{
+    answer_ask, decode_ask, decode_entry, encode_ask, encode_entry,
+};
+use pulsus_read::metrics::read_cache::{
+    CacheKey, Entry, Points, PollRead, ReadCache, ReadCacheConfig, StoreOutcome, charge,
+    shrink_entry,
+};
 use pulsus_recent::peer::{Reserve, pool_held};
 use pulsus_recent::wire::{DECODER_BYTES, gunzip_reserved, gzip};
 
@@ -100,16 +105,16 @@ fn key() -> CacheKey {
     }
 }
 
-/// 3,072 series of 241 points, their points in one allocation, as the
-/// cache keeps them.
-fn entry() -> Entry {
+/// 3,072 series of `points` points, their points in one allocation, as
+/// the cache keeps them.
+fn entry_of(points: usize) -> Entry {
     let start = 1_700_000_000_000i64;
     let mut all = Vec::with_capacity(SERIES * POINTS);
     let mut series = Vec::with_capacity(SERIES);
     for i in 0..SERIES {
         let from = all.len();
-        for k in 0..POINTS {
-            all.push((start + 15_000 * k as i64, (i * POINTS + k) as f64 * 0.25));
+        for k in 0..points {
+            all.push((start + 15_000 * k as i64, (i * points + k) as f64 * 0.25));
         }
         series.push((
             vec![
@@ -126,7 +131,7 @@ fn entry() -> Entry {
             .map(|(l, r)| (l, Points::Flat(Arc::clone(&all), r)))
             .collect(),
         c0_ms: start,
-        c1_ms: start + 15_000 * (POINTS as i64 - 1),
+        c1_ms: start + 15_000 * (points as i64 - 1),
         first_fill_ms: start + 3_600_000,
         bytes: 0,
         reads: ReadMix::Unrouted,
@@ -134,6 +139,10 @@ fn entry() -> Entry {
     // As the cache keeps it: every string and vector at its length.
     shrink_entry(&mut e);
     e
+}
+
+fn entry() -> Entry {
+    entry_of(POINTS)
 }
 
 fn reserve(a: u64) -> (Arc<AtomicU64>, Reserve) {
@@ -222,4 +231,87 @@ fn a_copied_entry_is_held_within_its_allowance() {
         "malformed: {:?}",
         got.as_ref().map(|(o, _)| o.len())
     );
+}
+
+/// The copy kept in the cache for the request it answers: the decoded entry
+/// is stored and served as one, never copied, so the whole receive through
+/// the store stays within the ask's allowance. 3,072 series of six points:
+/// their labels are most of the entry.
+#[test]
+fn a_copied_entry_is_stored_within_its_allowance() {
+    let k = key();
+    let e = entry_of(6);
+    let c = charge(&k, &e);
+    let raw = encode_entry(&e).expect("a float entry");
+    let zipped_src = gzip(&raw);
+    drop(e);
+    let (zipped, unzipped) = (zipped_src.len() as u64, raw.len() as u64);
+    drop(raw);
+    let a = (c + unzipped).max(zipped + unzipped + DECODER_BYTES);
+    let cache = ReadCache::new(ReadCacheConfig {
+        budget_bytes: 1 << 30,
+        tenant_share_pct: 100,
+        clustered: false,
+    });
+    let g = cache.generation();
+    let (_pool, r) = reserve(a);
+    reset();
+    let hz = r.take(zipped).expect("the zipped reply fits");
+    let buf = zipped_src.clone();
+    let (out, hu) = gunzip_reserved(&buf, &r).expect("inflates");
+    drop((buf, hz));
+    let (d, hold) = decode_entry(&out, &k, &r).expect("decodes");
+    drop((out, hu));
+    let (kept, outcome) = cache.keep_copy(k.clone(), d, g);
+    let high = peak();
+    COUNTING.with(|c| c.set(false));
+    eprintln!(
+        "charge {c} B; allowance {a} B, reserved peak {} B, allocated peak {high} B",
+        r.peak()
+    );
+    assert!(
+        matches!(outcome, StoreOutcome::Published { .. }),
+        "stored: {outcome:?}"
+    );
+    assert_eq!(charge(&k, &kept), c, "the entry served");
+    assert!(high <= a, "peak {high} B above the allowance {a} B");
+    drop((kept, hold));
+}
+
+/// An answer past the answering server's limit is refused before it is
+/// encoded: nothing of its size is allocated.
+#[test]
+fn an_answer_past_the_limit_allocates_nothing_of_its_size() {
+    let k = key();
+    let e = entry();
+    let n = encode_entry(&e).expect("a float entry").len() as u64;
+    let cache = ReadCache::new(ReadCacheConfig {
+        budget_bytes: 1 << 30,
+        tenant_share_pct: 100,
+        clustered: false,
+    });
+    let now = cache.now_ms();
+    let ids = vec!["db".to_string()];
+    cache.commit_poll(PollRead {
+        lag: None,
+        watermarks: None,
+        shard_watermarks: Vec::new(),
+        identity: (now, ids.clone()),
+    });
+    let mut e = e;
+    e.first_fill_ms = now;
+    let start = e.c0_ms;
+    cache.store(k.clone(), e, cache.generation());
+    let ask = decode_ask(&encode_ask(&k, start, &ids, u64::MAX)).expect("an ask");
+    reset();
+    let refused = answer_ask(&cache, &ask, n - 1);
+    let after = peak();
+    COUNTING.with(|c| c.set(false));
+    assert!(refused.is_err(), "{n} B refused at {} B", n - 1);
+    assert!(
+        after < 64 * 1024,
+        "{after} B allocated by a refused answer of {n} B"
+    );
+    let sent = answer_ask(&cache, &ask, n).expect("at the limit");
+    assert_eq!(sent.map(|r| r.len() as u64), Some(n), "sent at the limit");
 }

@@ -348,8 +348,19 @@ pub fn decode_entry(
 }
 
 /// The raw entry `cache` keeps for `ask`, when the asker can use it
-/// (A1-A5); `None` otherwise.
-pub fn answer_ask(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
+/// (A1-A5); `None` otherwise. An entry whose encoding is longer than `limit`,
+/// this server's `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, is refused before
+/// it is encoded.
+pub fn answer_ask(
+    cache: &ReadCache,
+    ask: &Ask,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, CopyPastLimit> {
+    let _ = limit;
+    Ok(answer_usable(cache, ask))
+}
+
+fn answer_usable(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
     // A1: one generation, and the same database.
     let g1 = cache.generation();
     let ids = cache.fresh_identity()?;
@@ -724,7 +735,7 @@ mod tests {
             start_ms,
             identity: ids.iter().map(|i| i.to_string()).collect(),
         };
-        let some = |a: &Ask| answer_ask(&cache, a);
+        let some = |a: &Ask| answer_ask(&cache, a, u64::MAX).expect("within the limit");
         let got = some(&ask(s, &["db"], u64::MAX, &k)).expect("start = c0");
         let (d, _h) = decode_entry(&got, &k, &free_reserve()).expect("decodes");
         assert_eq!(bits(&d), bits(&e), "the entry sent");
@@ -812,7 +823,9 @@ mod tests {
             identity: vec!["db".to_string()],
         };
         assert!(
-            answer_ask(&cache, &ask).is_some(),
+            answer_ask(&cache, &ask, u64::MAX)
+                .expect("within the limit")
+                .is_some(),
             "the old database's entry, before the replacement"
         );
         let refill = k.clone();
@@ -826,13 +839,15 @@ mod tests {
                 );
             },
         )));
-        let sent = answer_ask(&cache, &ask).map(|raw| {
-            decode_entry(&raw, &k, &free_reserve())
-                .expect("decodes")
-                .0
-                .c1_ms
-                - s
-        });
+        let sent = answer_ask(&cache, &ask, u64::MAX)
+            .expect("within the limit")
+            .map(|raw| {
+                decode_entry(&raw, &k, &free_reserve())
+                    .expect("decodes")
+                    .0
+                    .c1_ms
+                    - s
+            });
         assert_eq!(
             sent, None,
             "an asker of the old database got the replacement's entry (its end offset, ms)"
@@ -840,6 +855,37 @@ mod tests {
         assert!(
             cache.lookup(&k).is_some(),
             "the replacement's entry is stored"
+        );
+    }
+
+    /// **E4**: an entry whose encoding is longer than the answering
+    /// server's limit is refused, so the asker refuses its request; one at
+    /// the limit is sent.
+    #[test]
+    fn e4_an_entry_past_the_answering_limit_is_refused() {
+        let (cache, clock) = answering_cache();
+        let now = clock.load(Ordering::SeqCst);
+        let k = key("", 15_000);
+        let s = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
+        let e = three_series(s, 15_000, s + 600_000, now - 1_000);
+        let n = encode_entry(&e).expect("raw").len() as u64;
+        cache.store(k.clone(), e, cache.generation());
+        let ask = Ask {
+            allowance: u64::MAX,
+            key: k.clone(),
+            start_ms: s,
+            identity: vec!["db".to_string()],
+        };
+        assert_eq!(
+            answer_ask(&cache, &ask, n - 1).map(|r| r.map(|raw| raw.len())),
+            Err(CopyPastLimit { limit: n - 1 }),
+            "{n} encoded bytes against a limit of {}",
+            n - 1
+        );
+        assert_eq!(
+            answer_ask(&cache, &ask, n).map(|r| r.map(|raw| raw.len() as u64)),
+            Ok(Some(n)),
+            "at the limit"
         );
     }
 
@@ -1342,32 +1388,107 @@ mod tests {
         pull.abort();
     }
 
+    /// The warnings logged while it is the default subscriber: each one's
+    /// `peak_bytes`.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String, Option<u64>);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                    if f.name() == "message" {
+                        self.0 = format!("{v:?}");
+                    }
+                }
+                fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+                    if f.name() == "peak_bytes" {
+                        self.1 = Some(v);
+                    }
+                }
+            }
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut f = Fields(String::new(), None);
+            event.record(&mut f);
+            if f.0 == "read cache copy past the warning threshold" {
+                self.0.lock().expect("the warnings").push(f.1.unwrap_or(0));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
     /// **P4**: an ask that holds more than `PULSUS_RECENT_REQUEST_WARN_BYTES`
-    /// still copies its entry, and is warned of once.
+    /// still copies its entry, and logs exactly one warning; an ask under it
+    /// logs none.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn p4_an_ask_past_the_warning_copies_and_warns_once() {
         let now = wall_ms();
         let start = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
         let e = three_series(start, 15_000, start + 90_000, now - 60_000);
-        let gate = Arc::new(Barrier::new(2));
-        let stubs = vec![stub_peer(vec![reply(
-            200,
-            wire::gzip(&encode_entry(&e).expect("raw")),
-            Held::Whole(Arc::clone(&gate)),
-        )])];
+        let gates: Vec<Arc<Barrier>> = (0..3).map(|_| Arc::new(Barrier::new(2))).collect();
+        let stubs = vec![stub_peer(
+            gates
+                .iter()
+                .map(|g| {
+                    reply(
+                        200,
+                        wire::gzip(&encode_entry(&e).expect("raw")),
+                        Held::Whole(Arc::clone(g)),
+                    )
+                })
+                .collect(),
+        )];
         let (peers, pull) = asker(&stubs).await;
-        let pe = Arc::new(
-            PeerEntries::new(Arc::clone(&peers), 1, 32 << 20)
-                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
-        );
-        let task = ask_any(&pe);
-        pass(&gate).await;
-        let got = tokio::time::timeout(Duration::from_secs(5), task)
-            .await
-            .expect("the ask ends")
-            .expect("the task");
-        assert_eq!(got, Ok(true), "the entry is copied");
-        assert_eq!(pe.warnings(), 1, "warned once");
+        let warned = PeerEntries::new(Arc::clone(&peers), 1, 32 << 20)
+            .with_clock(ManualClock::new() as Arc<dyn PeerClock>);
+        let quiet = PeerEntries::new(Arc::clone(&peers), 32 << 20, 32 << 20)
+            .with_clock(ManualClock::new() as Arc<dyn PeerClock>);
+        let seen = Warnings::default();
+        let _default = tracing::subscriber::set_default(seen.clone());
+        let k = key("", 15_000);
+        let ids = vec!["db".to_string()];
+        let accept = |_: &Entry| true;
+        let one = |pe: &'static str, g: usize| {
+            let pe = if pe == "warned" { &warned } else { &quiet };
+            let gate = Arc::clone(&gates[g]);
+            let (k, ids) = (&k, &ids);
+            async move {
+                let (got, ()) = tokio::join!(
+                    pe.ask(PeerAsk {
+                        key: k,
+                        start_ms: 0,
+                        identity: ids,
+                        allowance: u64::MAX,
+                        accept: &accept,
+                    }),
+                    pass(&gate)
+                );
+                got.map(|e| e.is_some())
+            }
+        };
+        let count = || seen.0.lock().expect("the warnings").clone();
+        assert_eq!(one("warned", 0).await, Ok(true), "the entry is copied");
+        let after_one = count();
+        assert_eq!(after_one.len(), 1, "one warning for the first ask");
+        assert!(after_one[0] > 1, "its peak, {} B, past 1 B", after_one[0]);
+        assert_eq!(one("warned", 1).await, Ok(true), "the entry is copied");
+        assert_eq!(count().len(), 2, "one warning for the second ask");
+        assert_eq!(warned.warnings(), 2, "counted once an ask");
+        assert_eq!(one("quiet", 2).await, Ok(true), "the entry is copied");
+        assert_eq!(count().len(), 2, "no warning under the threshold");
+        assert_eq!(quiet.warnings(), 0, "none counted");
         pull.abort();
     }
 

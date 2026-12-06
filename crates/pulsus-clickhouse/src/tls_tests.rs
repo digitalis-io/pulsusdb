@@ -489,18 +489,30 @@ async fn plain_client_keeps_a_connection_idle_for_two_and_a_half_seconds() {
 
 /// An idle connection is closed by the client by 25 s after it was last
 /// returned to the pool, before the server's own 30 s, and the next query
-/// opens another.
+/// opens another. The connection is used twice, 4 s apart: its idle time
+/// runs from the second return, and it is closed within the pool's sweep
+/// past 25 s of it.
 #[tokio::test]
 async fn plain_client_closes_a_connection_idle_for_twenty_seven_seconds() {
     let (port, count, closed) = plain_keepalive_server().await;
     let client = plain_pool_client(port);
     let q = client.query("SELECT 1").execute().await;
     assert!(q.is_ok(), "{q:?}");
-    tokio::time::sleep(Duration::from_secs(27)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let q = client.query("SELECT 1").execute().await;
+    assert!(q.is_ok(), "{q:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "the connection reused");
+    tokio::time::sleep(Duration::from_secs(22)).await;
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        0,
+        "closed 22 s after its second return, before 25 s"
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(
         closed.load(Ordering::SeqCst),
         1,
-        "the client closed the connection idle for 27 s"
+        "the client closed the connection idle for 27 s since its second return"
     );
     let q = client.query("SELECT 1").execute().await;
     assert!(q.is_ok(), "{q:?}");

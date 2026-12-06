@@ -702,6 +702,18 @@ impl ReadCache {
         }
     }
 
+    /// Issue #917 stage 3: stores a copied `entry` as [`Self::store`] does,
+    /// and returns it to answer the request.
+    pub fn keep_copy(
+        &self,
+        key: CacheKey,
+        entry: Entry,
+        generation: u64,
+    ) -> (Arc<Entry>, StoreOutcome) {
+        let out = self.store(key, entry.clone(), generation);
+        (Arc::new(entry), out)
+    }
+
     /// Whether `entry` is within the tenant share and the budget, the
     /// test of [`Self::store`]'s step 2 (#835).
     fn fits_share(&self, key: &CacheKey, entry: &Entry) -> bool {
@@ -1528,11 +1540,12 @@ where
         };
         let copied = match asked {
             Some((entry, _hold))
-                if cache.fresh_identity().as_deref() == Some(&*ids)
-                    && cache.generation() == gp
-                    && cache.store(req.key.clone(), entry.clone(), gp) != StoreOutcome::Stale =>
+                if cache.fresh_identity().as_deref() == Some(&*ids) && cache.generation() == gp =>
             {
-                Some(entry)
+                match cache.keep_copy(req.key.clone(), entry, gp) {
+                    (_, StoreOutcome::Stale) => None,
+                    (entry, _) => Some(entry),
+                }
             }
             // No copy, or one refused here after the ask counted it `ok`.
             _ => None,
@@ -3992,25 +4005,33 @@ mod tests {
         let r = rig_asking(&peers);
         let p = window(&r, 1_800_000);
         let calls = Calls::default();
-        let got = try_run_with(
-            &r,
-            &calls,
-            request(q, p),
-            Annotations::new(),
-            10,
-            Annotations::new(),
-            10,
-            u64::MAX,
-            || {},
-        )
-        .await;
-        assert!(got.is_err(), "refused");
+        let full = |q: MetricQueryParams| {
+            calls.full.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<Evaluated, ReadError>((
+                    grid_matrix(&q, 0.0),
+                    Annotations::new(),
+                    EvalFacts::unrouted(10),
+                ))
+            }
+        };
+        let tail = |q: MetricQueryParams| {
+            calls.tail.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok::<Evaluated, ReadError>((
+                    grid_matrix(&q, 0.0),
+                    Annotations::new(),
+                    EvalFacts::unrouted(10),
+                ))
+            }
+        };
+        let got = answer_range(&r.cache, request(q, p), full, tail, &always).await;
+        assert!(
+            matches!(got, Err(ReadError::RecentMemoryLimit { limit: 7 })),
+            "the request's error carries the limit: {:?}",
+            got.err()
+        );
         assert_eq!(counts(&calls), (0, 0), "(tail, full): nothing evaluated");
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked once");
-        let e: ReadError = CopyPastLimit { limit: 7 }.into();
-        assert!(
-            matches!(e, ReadError::RecentMemoryLimit { limit: 7 }),
-            "the 422 the client gets: {e:?}"
-        );
     }
 }
