@@ -140,6 +140,7 @@ pub use exec::{
     RecentEvalHook, StatementProbe, TsdbStatus,
 };
 pub use exemplars::{ExemplarSeries, StoredExemplar};
+pub use labels::REGEX_COMPILES;
 pub use labels::{
     DEFAULT_STALENESS_MULTIPLIER, FallbackReason, LabelCache, LabelCacheConfig, LabelPassProbe,
     LabelSnapshot, LabelledResolution, ListingMark, MetricSeriesGroup, MultiMetricResolution,

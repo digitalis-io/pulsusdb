@@ -61,3 +61,6 @@ pub static TR1: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_rec
 pub static S13RX: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_s13rx");
 pub static RXFULL: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_rxfull");
 pub static RXBIG: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_rxbig");
+pub static RCOMB: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_rcomb");
+pub static RXONCE: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_rxonce");
+pub static RXCOV: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_recent_it_rxcov");

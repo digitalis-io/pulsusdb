@@ -134,6 +134,11 @@ pub enum FallbackReason {
     RegexTooLarge { key: String, detail: String },
 }
 
+/// TEST SEAM (issue #917): every pattern [`RegexCache::compiled`]
+/// compiled, kept or not.
+#[doc(hidden)]
+pub static REGEX_COMPILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Why [`RegexCache::compiled`] gave no compiled pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Uncompiled {
@@ -625,6 +630,7 @@ impl RegexCache {
         // Issue #291: through the shared compile budget. A pattern past the
         // budget's ceiling is refused as such; an uncompilable one defers
         // to the storage engine.
+        REGEX_COMPILES.fetch_add(1, Ordering::Relaxed);
         let re = Arc::new(
             pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
                 .map_err(uncompiled)?,
@@ -2315,8 +2321,13 @@ mod tests {
         // Capacity is 1 and "a" already occupies it: "b" is answered, not
         // admitted.
         assert_eq!(cache.is_match("b", "b"), Ok(true));
+        {
+            let kept = cache.compiled.lock().expect("lock");
+            assert!(kept.contains_key("a"), "the first pattern is kept");
+            assert!(!kept.contains_key("b"), "the new one is not");
+            assert_eq!(kept.len(), 1, "one kept");
+        }
         assert_eq!(cache.is_match("b", "c"), Ok(false));
-        assert_eq!(cache.compiled.lock().expect("lock").len(), 1, "one kept");
         // The already-cached pattern keeps working.
         assert_eq!(cache.is_match("a", "b"), Ok(false));
     }

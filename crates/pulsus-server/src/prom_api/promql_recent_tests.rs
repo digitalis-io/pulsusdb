@@ -3719,6 +3719,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningEvents {
     fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         let mut fields = EventFields::default();
         event.record(&mut fields);
+        fields
+            .0
+            .insert("level".to_string(), event.metadata().level().to_string());
         if fields.0.get("message").map(String::as_str)
             == Some("memory request past the warning threshold")
         {
@@ -3749,6 +3752,7 @@ fn one_warning(
     let got = events.0.lock().expect("events").clone();
     assert_eq!(got.len(), 1, "{query}: one warning event: {got:?}");
     let f = &got[0];
+    assert_eq!(f.get("level").map(String::as_str), Some("WARN"), "level");
     assert_eq!(
         f.get("tenant").map(String::as_str),
         Some(tenant.as_str()),
@@ -3999,6 +4003,184 @@ async fn a_regex_past_the_compile_ceiling_is_refused() {
     assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
     h.writer.shutdown(Duration::from_secs(5)).await;
     pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
+}
+
+/// **Review round 3**: a refusal for the size counts the asking server's
+/// own rows with the peer's: half of `w` on A and half on B, B refusing by
+/// its own limit, and A's threshold between B's count and the two
+/// together. One warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_size_refusal_counts_the_askers_rows_with_the_peers() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RCOMB, Opts::default()).await;
+    let w: Vec<Push> = (0..10)
+        .map(|i| Push {
+            metric: "w".to_string(),
+            labels: lbl(&[("i", &i.to_string())]),
+            floats: (0..120)
+                .map(|k| (t - 5_000 * k, (k as f64).to_bits()))
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let (even, odd): (Vec<_>, Vec<_>) = w.into_iter().enumerate().partition(|(i, _)| i % 2 == 0);
+    h.push_to(0, &even.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.push_to(1, &odd.into_iter().map(|(_, p)| p).collect::<Vec<_>>())
+        .await;
+    h.h.settle().await;
+    let ids = h.ids_of("w");
+    let (lo, hi) = (t - 600_000, t);
+    let a_rows = gather_bytes(&h.counts_of(&h.h.store, "w", &ids, lo, hi));
+    let b_bytes = gather_bytes(&h.counts_of(&h.b.store, "w", &ids, lo, hi));
+    assert!(
+        a_rows > 0 && b_bytes > 0,
+        "both hold rows: {a_rows}, {b_bytes}"
+    );
+    h.b.serve(b_bytes / 2).await;
+    let warn = b_bytes + a_rows / 2;
+    let (_, limit) = recent_defaults();
+    h.h.route = Arc::new(
+        RecentRoute::new(
+            Arc::clone(&h.h.store),
+            4,
+            warn,
+            limit,
+            Some(Arc::clone(&h.peers)),
+        )
+        .with_clock(ManualClock::new()),
+    );
+    let warned =
+        h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, limit)
+            .await;
+    assert_eq!(
+        warned, 1,
+        "B's {b_bytes} and A's {a_rows} together pass {warn}"
+    );
+    h.finish().await;
+}
+
+/// The three servers of the full-table case: 12,000 series of `m`, one
+/// sample each, labels `instance` and `job` (ten values), spread over the
+/// servers by instance.
+async fn full_table_case(db: &pulsus_testkit::TestDb) -> (H2c, i64) {
+    let mut h = h2c(db, Opts::default()).await;
+    let t = anchor();
+    for peer in 0..3 {
+        let rows: Vec<Push> = (peer..12_000)
+            .step_by(3)
+            .map(|i| Push {
+                metric: "m".into(),
+                labels: vec![
+                    ("instance".into(), i.to_string()),
+                    ("job".into(), format!("j{}", i % 10)),
+                ],
+                floats: vec![(t, 1.0f64.to_bits())],
+                ..Default::default()
+            })
+            .collect();
+        h.push_to(peer, &rows).await;
+    }
+    h.h.settle().await;
+    (h, t)
+}
+
+/// **Review round 3**: with the regex table full, a pattern the table does
+/// not keep is compiled once per request, though every id another server
+/// holds under the metric is checked against it, and the request takes
+/// about as long as one with a kept pattern. One slot, kept by `j[01]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
+    skip_unless_live!();
+    let (mut h, t) = full_table_case(&promql_recent_dbs::RXONCE).await;
+    let cache = Arc::new(
+        LabelCache::new(
+            ChClient::new(test_config(&h.h.db)).await.expect("connect"),
+            cache_config(&h.h.db),
+        )
+        .with_regex_capacity(1),
+    );
+    cache.refresh().await.expect("refresh");
+    h.h.cache = Some(cache);
+    let mut times: HashMap<&str, Vec<f64>> = HashMap::new();
+    for round in 0..3 {
+        for pattern in ["j[01]", "j[12]"] {
+            let q = format!(r#"sum(m{{job=~"{pattern}"}})"#);
+            let rc = h.h.comment("r");
+            let e = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
+            let compiles = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed);
+            let checks = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
+            let started = Instant::now();
+            let body = H2::ask(&e, &h.h.tenant, &q, t, None).await;
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let compiled = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed) - compiles;
+            let checked =
+                pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed) - checks;
+            assert!(body.ok, "{q}: {}", body.text());
+            assert_eq!(
+                e.recent_outcome(),
+                Some(Outcome::Served),
+                "{q}: from memory"
+            );
+            assert!(checked > 0, "{q}: the other servers' ids were checked");
+            let want = u64::from(pattern == "j[12]" || round == 0);
+            assert_eq!(compiled, want, "{q}, round {round}: compiles");
+            eprintln!("{q} round {round}: {ms:.3} ms, {checked} checks, {compiled} compiles");
+            times.entry(pattern).or_default().push(ms);
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let kept = median(times.get_mut("j[01]").expect("kept"));
+    let unkept = median(times.get_mut("j[12]").expect("not kept"));
+    assert!(
+        unkept <= kept * 2.0 + 50.0,
+        "not kept {unkept:.3} ms against kept {kept:.3} ms"
+    );
+    h.finish().await;
+}
+
+/// **Review round 3**: a pattern past the regex compile ceiling is refused
+/// to the client though an equality matcher leaves no series to test it
+/// on, and the other servers' ids are then checked against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_regex_past_the_ceiling_is_refused_with_no_series_selected() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RXCOV, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
+        .collect::<Vec<_>>()
+        .join("|");
+    let q = format!("sum(m{{job=~`{pattern}`,instance=\"absent\"}})");
+    let rc = h.h.comment("r");
+    let before = outcomes(&h.h.route);
+    let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let r =
+        h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+            .await
+            .query(&h.h.tenant, &expr, &p)
+            .await;
+    let after = outcomes(&h.h.route);
+    let Err(e) = r else {
+        panic!("answered");
+    };
+    let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+    assert_eq!(res.status().as_u16(), 400, "the status");
+    assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    let counts = h.h.statement_counts(std::slice::from_ref(&rc)).await;
+    assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
+    h.h.served("sum(m)", t, LOOKBACK_15S).await;
+    h.finish().await;
 }
 
 /// **S16r**: a range evaluation reaching below this server's bound
