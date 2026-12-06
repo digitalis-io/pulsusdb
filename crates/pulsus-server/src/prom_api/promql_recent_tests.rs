@@ -4140,6 +4140,7 @@ async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
         unkept <= kept * 2.0 + 50.0,
         "not kept {unkept:.3} ms against kept {kept:.3} ms"
     );
+    h.h.served("sum(m)", t, LOOKBACK_15S).await;
     h.finish().await;
 }
 

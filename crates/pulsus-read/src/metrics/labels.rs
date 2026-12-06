@@ -850,7 +850,7 @@ pub(crate) fn resolve_over(
 #[allow(clippy::too_many_arguments)] // the tenant beside the resolver's own inputs
 pub(crate) fn resolve_labelled_over(
     snapshot: &LabelIndex,
-    regex_cache: &RegexCache,
+    regex_cache: &dyn RegexSource,
     metrics: &CacheMetrics,
     config: &LabelCacheConfig,
     tenant: &Tenant,
@@ -1428,15 +1428,57 @@ impl LabelSnapshot<'_> {
         )
     }
 
+    /// Issue #917: `matchers` with each regex compiled once, for the
+    /// checks one request makes against many series
+    /// ([`LabelSnapshot::excluded`]). A pattern the table is full for is
+    /// compiled here and not kept; `Err` names a pattern that cannot be
+    /// evaluated in process, past the compile ceiling or not.
+    pub fn compile<'m>(
+        &self,
+        matchers: &'m [LabelMatcher],
+    ) -> Result<CompiledMatchers<'m>, FallbackReason> {
+        let regexes = matchers
+            .iter()
+            .map(|m| match m.op {
+                MatchOp::Re | MatchOp::Nre => self
+                    .regex_cache
+                    .compiled(&m.value)
+                    .map(Some)
+                    .map_err(|u| u.reason(&m.key)),
+                MatchOp::Eq | MatchOp::Neq => Ok(None),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CompiledMatchers { matchers, regexes })
+    }
+
+    /// Issue #917: [`LabelSnapshot::resolve_labelled`] over `matchers`
+    /// compiled once by [`LabelSnapshot::compile`].
+    pub fn resolve_compiled(
+        &self,
+        metric_name: &str,
+        matchers: &CompiledMatchers<'_>,
+        window: DataWindow,
+    ) -> LabelledResolution {
+        resolve_labelled_over(
+            self.index,
+            matchers,
+            self.metrics,
+            self.config,
+            self.tenant,
+            metric_name,
+            matchers.matchers,
+            window,
+        )
+    }
+
     /// Issue #917: true when `ids` is empty, or every id is listed under
     /// `metric_name` and `matchers` select none of them (as
     /// [`LabelIndex::select_from`] decides, the function that resolved the
-    /// selector). An unlisted id, another metric's id, or a matcher the
-    /// index cannot evaluate: false.
+    /// selector). An unlisted id or another metric's id: false.
     pub fn excluded(
         &self,
         metric_name: &str,
-        matchers: &[LabelMatcher],
+        matchers: &CompiledMatchers<'_>,
         ids: &[Fingerprint],
     ) -> bool {
         if ids.is_empty() {
@@ -1484,16 +1526,47 @@ impl LabelSnapshot<'_> {
     pub fn excluded_one(
         &self,
         metric: Option<u32>,
-        matchers: &[LabelMatcher],
+        matchers: &CompiledMatchers<'_>,
         fp: Fingerprint,
     ) -> bool {
         match (metric, self.index.find(fp)) {
-            (Some(metric), Some(id)) if self.index.metric_symbol(id) == metric => matches!(
-                self.index.matches_one(id, matchers, self.regex_cache),
-                Ok(false)
-            ),
+            (Some(metric), Some(id)) if self.index.metric_symbol(id) == metric => !self
+                .index
+                .matches_one(id, matchers.matchers, &matchers.regexes),
             _ => false,
         }
+    }
+}
+
+/// Issue #917: a selector's matchers with every regex compiled
+/// ([`LabelSnapshot::compile`]).
+pub struct CompiledMatchers<'m> {
+    matchers: &'m [LabelMatcher],
+    regexes: Vec<Option<Arc<Regex>>>,
+}
+
+/// Where a matcher's compiled pattern comes from: the bounded table, or a
+/// selector's matchers compiled once for a request.
+pub(crate) trait RegexSource {
+    fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled>;
+}
+
+impl RegexSource for RegexCache {
+    fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled> {
+        RegexCache::compiled(self, pattern)
+    }
+}
+
+impl RegexSource for CompiledMatchers<'_> {
+    /// A pattern of these matchers, already compiled; any other is one
+    /// they cannot answer.
+    fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled> {
+        self.matchers
+            .iter()
+            .zip(&self.regexes)
+            .find_map(|(m, re)| re.as_ref().filter(|_| m.value == pattern))
+            .map(Arc::clone)
+            .ok_or(Uncompiled::Unsupported)
     }
 }
 
@@ -3202,6 +3275,7 @@ mod tests {
             op: MatchOp::Eq,
             value: "0".to_string(),
         }];
+        let ms = snap.compile(&ms).expect("compiles");
         assert!(
             snap.excluded("m", &ms, &[m(1), m(2)]),
             "listed, not selected"

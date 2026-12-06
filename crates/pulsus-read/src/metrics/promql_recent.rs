@@ -29,8 +29,8 @@ use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
-use super::labels::{FallbackReason, LabelledResolution};
-use super::matcher::{DataWindow, LabelMatcher};
+use super::labels::{CompiledMatchers, FallbackReason, LabelledResolution};
+use super::matcher::DataWindow;
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 use crate::logql::exec::QueryResult;
@@ -284,7 +284,9 @@ fn rows_bytes(c: &GatherCounts) -> u64 {
 struct Selected<'p> {
     id: SelectorId,
     name: String,
-    matchers: &'p [LabelMatcher],
+    /// The selector's matchers, each regex compiled once for the request;
+    /// `None` when the selector reads no series.
+    compiled: Option<CompiledMatchers<'p>>,
     ids: Vec<Fingerprint>,
     labels: HashMap<Fingerprint, LabelSet>,
     lo: i64,
@@ -879,32 +881,41 @@ impl MetricsEngine {
                         (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
                     }
                 };
-                let (pairs, name_prefix) =
+                // Each regex compiled once for the request, before
+                // resolution: resolution and the check of the other
+                // servers' ids below both use it, and a pattern past the
+                // compile ceiling is refused though no series reaches it.
+                let (pairs, name_prefix, compiled) =
                     match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                        Ok(true) => match snap.resolve_labelled(
-                            name,
-                            &sel.matchers,
-                            DataWindow {
-                                start_ms: lo,
-                                end_ms: hi,
-                            },
-                        ) {
-                            LabelledResolution::Series(pairs) => {
-                                (pairs, Some(pulsus_model::series_name_prefix(name)))
+                        Ok(true) => {
+                            let compiled = match snap.compile(&sel.matchers) {
+                                Ok(c) => c,
+                                Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                    too_large = Some(detail);
+                                    return Err(Outcome::Error);
+                                }
+                                Err(_) => return Err(Outcome::Resolution),
+                            };
+                            match snap.resolve_compiled(
+                                name,
+                                &compiled,
+                                DataWindow {
+                                    start_ms: lo,
+                                    end_ms: hi,
+                                },
+                            ) {
+                                LabelledResolution::Series(pairs) => (
+                                    pairs,
+                                    Some(pulsus_model::series_name_prefix(name)),
+                                    Some(compiled),
+                                ),
+                                LabelledResolution::SqlFallback { .. } => {
+                                    return Err(Outcome::Resolution);
+                                }
                             }
-                            LabelledResolution::SqlFallback {
-                                reason: FallbackReason::RegexTooLarge { detail, .. },
-                                ..
-                            } => {
-                                too_large = Some(detail);
-                                return Err(Outcome::Error);
-                            }
-                            LabelledResolution::SqlFallback { .. } => {
-                                return Err(Outcome::Resolution);
-                            }
-                        },
+                        }
                         // The selector reads no series.
-                        Ok(false) => (Vec::new(), None),
+                        Ok(false) => (Vec::new(), None, None),
                         Err(FallbackReason::RegexTooLarge { detail, .. }) => {
                             too_large = Some(detail);
                             return Err(Outcome::Error);
@@ -916,7 +927,7 @@ impl MetricsEngine {
                 selected.push(Selected {
                     id: sel.id,
                     name: name.to_string(),
-                    matchers: &sel.matchers,
+                    compiled,
                     ids,
                     labels: pairs.into_iter().collect(),
                     lo: read_lo,
@@ -1180,7 +1191,7 @@ impl MetricsEngine {
                                     would_hold: Some(would_hold),
                                 } = f
                                 {
-                                    observed.saw(rows.counted() + would_hold);
+                                    observed.saw(rows.counted().saturating_add(would_hold));
                                 }
                                 return decline(failure_outcome(f));
                             }
@@ -1271,7 +1282,10 @@ impl MetricsEngine {
                 for source in &rows.unrequested {
                     for (i, ids) in source.iter().enumerate() {
                         let sel = &selected[of_read[i]];
-                        if !snap.excluded(&sel.name, sel.matchers, ids) {
+                        let Some(compiled) = &sel.compiled else {
+                            return Err(Outcome::Resolution);
+                        };
+                        if !snap.excluded(&sel.name, compiled, ids) {
                             return Err(Outcome::Resolution);
                         }
                     }
