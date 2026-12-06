@@ -9,12 +9,13 @@
 //! rather than depending on it, since a library crate cannot depend on a
 //! workspace `bin` target.
 
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 use crate::error::ChError;
 
@@ -182,6 +183,36 @@ impl TransportKnobs for Transport {
     }
     fn set_pool_idle_timeout(&mut self, d: Duration) {
         self.client.pool_idle_timeout(d);
+        // Without a timer an expired connection is only skipped at the next
+        // checkout and stays open; with this one it is closed by the sweep.
+        self.client.pool_timer(SweepTimer(TokioTimer::new()));
+    }
+}
+
+/// How often the pool is swept for connections idle past
+/// [`POOL_IDLE_TIMEOUT`], or closed by the server.
+const POOL_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// The pool's timer. The pool sweeps once per idle timeout by default, so a
+/// connection could stay open up to twice that; this timer wakes the sweep
+/// at least every [`POOL_SWEEP_EVERY`], so a connection idle past the
+/// timeout is closed within that of it.
+#[derive(Clone)]
+struct SweepTimer(TokioTimer);
+
+impl hyper::rt::Timer for SweepTimer {
+    fn sleep(&self, d: Duration) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.0.sleep(d.min(POOL_SWEEP_EVERY))
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn hyper::rt::Sleep>> {
+        self.0
+            .sleep_until(deadline.min(Instant::now() + POOL_SWEEP_EVERY))
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn hyper::rt::Sleep>>, deadline: Instant) {
+        self.0
+            .reset(sleep, deadline.min(Instant::now() + POOL_SWEEP_EVERY));
     }
 }
 

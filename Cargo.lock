@@ -1753,6 +1753,7 @@ dependencies = [
  "clickhouse",
  "clickhouse-types",
  "futures",
+ "hyper",
  "hyper-rustls",
  "hyper-util",
  "pulsus-config",

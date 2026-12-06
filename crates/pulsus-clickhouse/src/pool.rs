@@ -900,7 +900,7 @@ pub fn spawn_reprobe_loop(pool: Arc<ChPool>) -> tokio::task::JoinHandle<()> {
 /// `tls_skip_verify`; the CA file's roots ([`tls::ca_root_store`]) for
 /// `https` with `tls_ca_file`; [`tls::public_roots`] for any other `https`;
 /// [`tls::plain_ch_client`] for `http`.
-fn build_client(cfg: &ChConnConfig, url: &str) -> Result<clickhouse::Client, ChError> {
+pub(crate) fn build_client(cfg: &ChConnConfig, url: &str) -> Result<clickhouse::Client, ChError> {
     let mut client = match (cfg.proto, cfg.tls_skip_verify, cfg.tls_ca_file.as_deref()) {
         (ChProto::Https, true, _) => tls::skip_verify_ch_client()?,
         (ChProto::Https, false, Some(ca)) => tls::verified_ch_client(tls::ca_root_store(ca)?)?,

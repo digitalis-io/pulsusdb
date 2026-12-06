@@ -440,18 +440,21 @@ async fn apply_transport_sets_keepalive_and_idle_timeout() {
 }
 
 /// A plain-HTTP stub answering every request with an empty `200` on the
-/// same connection; returns its port and the connections it accepted.
-async fn plain_keepalive_server() -> (u16, Arc<AtomicUsize>) {
+/// same connection; returns its port, the connections it accepted and the
+/// ones the client closed.
+async fn plain_keepalive_server() -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((LOOP.as_str(), 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let count = Arc::new(AtomicUsize::new(0));
-    let counter = count.clone();
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (counter, closes) = (count.clone(), closed.clone());
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
             counter.fetch_add(1, Ordering::SeqCst);
+            let closes = closes.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 while read_request(&mut stream, &mut buf).await.is_some() {
@@ -460,18 +463,46 @@ async fn plain_keepalive_server() -> (u16, Arc<AtomicUsize>) {
                         .await
                         .is_err()
                     {
-                        return;
+                        break;
                     }
                 }
+                closes.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
-    (port, count)
+    (port, count, closed)
+}
+
+/// The client a `ChPool` builds for a plain `http` server.
+fn plain_pool_client(port: u16) -> clickhouse::Client {
+    let mut c = cfg(port);
+    c.proto = ChProto::Http;
+    let url = format!("http://{}:{port}", *LOOP);
+    crate::pool::build_client(&c, &url).unwrap()
 }
 
 #[tokio::test]
 async fn plain_client_keeps_a_connection_idle_for_two_and_a_half_seconds() {
-    let (port, count) = plain_keepalive_server().await;
-    let client = tls::plain_ch_client().with_url(format!("http://{}:{port}", *LOOP));
-    keeps_a_connection_idle_for_two_and_a_half_seconds(client, count).await;
+    let (port, count, _) = plain_keepalive_server().await;
+    keeps_a_connection_idle_for_two_and_a_half_seconds(plain_pool_client(port), count).await;
+}
+
+/// An idle connection is closed by the client by 25 s after it was last
+/// returned to the pool, before the server's own 30 s, and the next query
+/// opens another.
+#[tokio::test]
+async fn plain_client_closes_a_connection_idle_for_twenty_seven_seconds() {
+    let (port, count, closed) = plain_keepalive_server().await;
+    let client = plain_pool_client(port);
+    let q = client.query("SELECT 1").execute().await;
+    assert!(q.is_ok(), "{q:?}");
+    tokio::time::sleep(Duration::from_secs(27)).await;
+    assert_eq!(
+        closed.load(Ordering::SeqCst),
+        1,
+        "the client closed the connection idle for 27 s"
+    );
+    let q = client.query("SELECT 1").execute().await;
+    assert!(q.is_ok(), "{q:?}");
+    assert_eq!(count.load(Ordering::SeqCst), 2, "a second connection");
 }
