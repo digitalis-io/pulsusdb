@@ -833,52 +833,46 @@ impl PeerClock for ManualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A server at a free port that answers every request with `status`,
-    /// `headers` and `body`, and the peers of a server `a` that lists it
-    /// as `b`.
+    /// `headers` and `body` over HTTP/2, as a peer listener does, and the
+    /// peers of a server `a` that lists it as `b`.
     async fn answering(status: &str, headers: &str, body: Vec<u8>) -> Arc<Peers> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
-            body.len()
-        );
+        let code: u16 = status
+            .split_whitespace()
+            .next()
+            .and_then(|c| c.parse().ok())
+            .expect("a status code");
+        let extra: Vec<(String, String)> = headers
+            .split("\r\n")
+            .filter_map(|h| h.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener.accept().await {
-                let head = head.clone();
-                let body = body.clone();
-                tokio::spawn(async move {
-                    // Read the request: its head, then its body.
-                    let mut got = Vec::new();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            break;
+            while let Ok((sock, _)) = listener.accept().await {
+                let (body, extra) = (body.clone(), extra.clone());
+                let service = hyper::service::service_fn(move |_req| {
+                    let (body, extra) = (body.clone(), extra.clone());
+                    async move {
+                        let mut resp = http::Response::builder()
+                            .status(code)
+                            .header(http::header::CONTENT_LENGTH, body.len());
+                        for (k, v) in &extra {
+                            resp = resp.header(k.as_str(), v.as_str());
                         }
-                        got.extend_from_slice(&buf[..n]);
-                        let text = String::from_utf8_lossy(&got);
-                        if let Some(end) = text.find("\r\n\r\n") {
-                            let len = text[..end]
-                                .lines()
-                                .find_map(|l| {
-                                    l.to_ascii_lowercase()
-                                        .strip_prefix("content-length:")
-                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                                })
-                                .unwrap_or(0);
-                            if got.len() >= end + 4 + len {
-                                break;
-                            }
-                        }
+                        Ok::<_, std::convert::Infallible>(
+                            resp.body(Full::new(Bytes::from(body))).expect("a response"),
+                        )
                     }
-                    let _ = sock.write_all(head.as_bytes()).await;
-                    let _ = sock.write_all(&body).await;
-                    let _ = sock.shutdown().await;
+                });
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                        .await;
                 });
             }
         });
