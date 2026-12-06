@@ -230,9 +230,22 @@ impl Server {
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
         let server = Server { child, port };
+        // Every call, the one that answers 200 included, ends within 120 s
+        // of the spawn.
         let deadline = Instant::now() + Duration::from_secs(120);
-        while try_http(port, "GET", "/ready", &[], b"").map(|r| r.status) != Some(200) {
-            assert!(Instant::now() < deadline, "port {port}: /ready never 200");
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("port {port}: /ready not 200 within 120 s"));
+            let ready = try_http_within(port, "GET", "/ready", &[], b"", left).map(|r| r.status)
+                == Some(200);
+            assert!(
+                Instant::now() <= deadline,
+                "port {port}: /ready not 200 within 120 s"
+            );
+            if ready {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         server
@@ -2135,6 +2148,36 @@ fn lookups(body: &str) -> (f64, f64) {
 /// A server's environment beyond the rig's own.
 type Env = Vec<(String, String)>;
 
+/// `pulsus_read_cache_peer_lookup_seconds_sum`, in seconds.
+fn lookup_sum(body: &str) -> f64 {
+    metric_in(body, "pulsus_read_cache_peer_lookup_seconds_sum")
+}
+
+/// The label cache's committed passes and its fallbacks to SQL over every
+/// reason, and the reasons that have any.
+fn label_cache_state(body: &str) -> (f64, f64, Vec<String>) {
+    let mut misses = 0.0;
+    let mut reasons = Vec::new();
+    for l in body
+        .lines()
+        .filter(|l| l.starts_with("pulsus_label_cache_misses_total{"))
+    {
+        if let Some((series, v)) = l.rsplit_once(' ')
+            && let Ok(v) = v.parse::<f64>()
+        {
+            misses += v;
+            if v > 0.0 {
+                reasons.push(format!("{series}={v}"));
+            }
+        }
+    }
+    (
+        metric_in(body, "pulsus_label_cache_refreshes_total"),
+        misses,
+        reasons,
+    )
+}
+
 /// The tail gate's servers: A, B and C with the peer list, Z without.
 /// Returns them and each of A, B and C's environment.
 fn share_servers(
@@ -2356,6 +2399,12 @@ async fn the_shared_cache_gate() {
     // its miss phase.
     let mut copies: Vec<(f64, f64)> = Vec::new();
     let mut lookup: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    // Per run: B's lookups around its copy phase, as (count, within 0.01 s,
+    // sum s) before and after.
+    #[allow(clippy::type_complexity)]
+    let mut copy_lookup: Vec<((f64, f64, f64), (f64, f64, f64))> = Vec::new();
+    // Per copy on B: (run, g, wall ms, lookup ms, lookups observed).
+    let mut split: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
     let peer_metrics = |s: &Server| {
         let m = s.metrics();
         [
@@ -2379,28 +2428,63 @@ async fn the_shared_cache_gate() {
             let t = round_stamp(&load);
             let k = |g: usize| format!("{}{}", G[g], " ".repeat(run));
             let m = |g: usize| format!("{}{}", G[g], " ".repeat(run + 3));
-            let mut ask =
-                |phase: &'static str, server: char, port: u16, text: &dyn Fn(usize) -> String| {
-                    for g in 0..G.len() {
-                        let (r, ms) = range_ask(port, &text(g), t, Duration::from_secs(300));
-                        let (rec, body) = share_rec(run, phase, server, g, t, r, ms);
-                        recs.push(rec);
-                        bodies.insert((run, phase, server, g), body);
-                    }
-                };
-            ask("fill", 'A', api[0], &k);
+            // One request of `text(g)` on `port`, recorded.
+            let one = |phase: &'static str,
+                       server: char,
+                       port: u16,
+                       g: usize,
+                       text: &dyn Fn(usize) -> String,
+                       recs: &mut Vec<ShareRec>,
+                       bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>|
+             -> f64 {
+                let (r, ms) = range_ask(port, &text(g), t, Duration::from_secs(300));
+                let (rec, body) = share_rec(run, phase, server, g, t, r, ms);
+                recs.push(rec);
+                bodies.insert((run, phase, server, g), body);
+                ms
+            };
+            let ask = |phase: &'static str,
+                           server: char,
+                           port: u16,
+                           text: &dyn Fn(usize) -> String,
+                           recs: &mut Vec<ShareRec>,
+                           bodies: &mut BTreeMap<(usize, &'static str, char, usize), String>| {
+                for g in 0..G.len() {
+                    one(phase, server, port, g, text, recs, bodies);
+                }
+            };
+            ask("fill", 'A', api[0], &k, &mut recs, &mut bodies);
             let c0 = srv(1).metric("pulsus_read_cache_copies_total");
+            let lk = |body: &str| {
+                let (n, w) = lookups(body);
+                (n, w, lookup_sum(body))
+            };
+            let cl0 = lk(&srv(1).metrics());
             let (b0, at) = (cpu_all(&abc, &z), Instant::now());
-            ask("copy", 'B', api[1], &k);
+            // B's copies one by one, its lookup histogram read around each:
+            // the lookup's share of the copy, and the rest (the tail).
+            for g in 0..G.len() {
+                let before = lk(&srv(1).metrics());
+                let ms = one("copy", 'B', api[1], g, &k, &mut recs, &mut bodies);
+                let after = lk(&srv(1).metrics());
+                split.push((
+                    run,
+                    g,
+                    ms,
+                    (after.2 - before.2) * 1000.0,
+                    after.0 - before.0,
+                ));
+            }
             let b = (b0, cpu_all(&abc, &z), at.elapsed().as_secs_f64());
+            copy_lookup.push((cl0, lk(&srv(1).metrics())));
             copies.push((c0, srv(1).metric("pulsus_read_cache_copies_total")));
             let (z0, at) = (cpu_all(&abc, &z), Instant::now());
-            ask("copy", 'Z', z_port, &k);
+            ask("copy", 'Z', z_port, &k, &mut recs, &mut bodies);
             copy_cpu.push((b, (z0, cpu_all(&abc, &z), at.elapsed().as_secs_f64())));
             let l0 = lookups(&srv(1).metrics());
-            ask("miss", 'B', api[1], &m);
+            ask("miss", 'B', api[1], &m, &mut recs, &mut bodies);
             lookup.push((l0, lookups(&srv(1).metrics())));
-            ask("miss", 'Z', z_port, &m);
+            ask("miss", 'Z', z_port, &m, &mut recs, &mut bodies);
         }
         peer_after = (0..3).map(|i| peer_metrics(srv(i))).collect();
         let q0 = cpu_all(&abc, &z);
@@ -2473,6 +2557,33 @@ async fn the_shared_cache_gate() {
         .expect("fmt");
     }
     std::fs::write(out.join("share-per-query.tsv"), per_g).expect("write");
+    let mut s = String::from("run\tg\twall_ms\tlookup_ms\trest_ms\tlookups\n");
+    for (run, g, wall, lk, n) in &split {
+        writeln!(
+            s,
+            "{run}\tG{}\t{wall:.3}\t{lk:.3}\t{:.3}\t{n}",
+            g + 1,
+            wall - lk
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("share-copy-split.tsv"), s).expect("write");
+    let mut s = String::from("run\tphase\tlookups\twithin_0.01s\tsum_s\n");
+    for (i, ((c0, w0, s0), (c1, w1, s1))) in copy_lookup.iter().enumerate() {
+        writeln!(
+            s,
+            "{}\tcopy\t{}\t{}\t{:.6}",
+            i + 1,
+            c1 - c0,
+            w1 - w0,
+            s1 - s0
+        )
+        .expect("fmt");
+    }
+    for (i, ((c0, w0), (c1, w1))) in lookup.iter().enumerate() {
+        writeln!(s, "{}\tmiss\t{}\t{}\t-", i + 1, c1 - c0, w1 - w0).expect("fmt");
+    }
+    std::fs::write(out.join("share-lookup-phases.tsv"), s).expect("write");
     let mut peers = String::from("server\tserve_cpu_s\tbytes_sent\tbytes_received\n");
     for (i, n) in ["A", "B", "C"].iter().enumerate() {
         let (b, e) = (&peer_before[i], &peer_after[i]);
@@ -2616,6 +2727,11 @@ struct RollRec {
     at_ms: i64,
     rec: ShareRec,
     z: ShareRec,
+    /// Around the server's request: its label cache's committed passes and
+    /// SQL fallbacks moved by these, and the fallback reasons after it.
+    passes_moved: f64,
+    misses_moved: f64,
+    miss_reasons: Vec<String>,
 }
 
 /// One round of server `i`: G1-G8 at the newest complete round, each also
@@ -2641,8 +2757,14 @@ fn roll_round(
     };
     let (c0, l0) = read(api[i]);
     let mut hits = 0;
+    let labels = || {
+        try_http_within(api[i], "GET", "/metrics", &[], b"", ROLL_TIMEOUT)
+            .map_or((0.0, 0.0, Vec::new()), |r| label_cache_state(&r.body))
+    };
     for (g, text) in G.iter().enumerate() {
+        let (p0, m0, _) = labels();
         let (r, ms) = range_ask(api[i], text, t, ROLL_TIMEOUT);
+        let (p1, m1, miss_reasons) = labels();
         let (rec, _) = share_rec(0, "round", ['A', 'B', 'C'][i], g, t, r, ms);
         let (r, ms) = range_ask(z_port, text, t, ROLL_TIMEOUT);
         let (z, _) = share_rec(0, "round", 'Z', g, t, r, ms);
@@ -2653,6 +2775,9 @@ fn roll_round(
             at_ms,
             rec,
             z,
+            passes_moved: p1 - p0,
+            misses_moved: m1 - m0,
+            miss_reasons,
         });
     }
     let (c1, l1) = read(api[i]);
@@ -2793,7 +2918,8 @@ async fn the_rolling_restart_gate() {
             }
             roll_round(i, true, api, z_port, &load, &recs, &rounds);
             paused[i].store(false, Ordering::SeqCst);
-            last_restart_ms = now_ms();
+            // The recorded restart instant: the stop, before the new start.
+            last_restart_ms = at;
         }
         if failure.is_none() {
             let until = Instant::now()
@@ -2892,7 +3018,11 @@ async fn the_rolling_restart_gate() {
         .collect();
     judge(
         "X1: every request 200 within 10 s, body = Z's",
-        format!("{} requests; bad: {bad:?}", recs.len()),
+        format!(
+            "{} pairs ({} requests); bad pairs: {bad:?}",
+            recs.len(),
+            2 * recs.len()
+        ),
         bad.is_empty() && !recs.is_empty(),
     );
     let mut x2 = Vec::new();
@@ -2913,7 +3043,22 @@ async fn the_rolling_restart_gate() {
             ['A', 'B', 'C'][*i]
         ));
     }
+    // From the recorded instant of the last restart.
     let quiet_from = last_restart_ms + ROLL_QUIET_FROM_S as i64 * 1000;
+    let evidence = |r: &RollRec| {
+        format!(
+            "{} G{} round at {} (t {}): {} {}, {} statement(s); label passes during it {}, SQL fallbacks during it {}",
+            ['A', 'B', 'C'][r.server],
+            r.rec.g + 1,
+            r.at_ms,
+            r.rec.t_ms,
+            r.rec.read_cache,
+            r.rec.recent,
+            stmt(&r.rec.id)[0],
+            r.passes_moved,
+            r.misses_moved
+        )
+    };
     let late: Vec<&RollRec> = recs
         .iter()
         .filter(|r| !r.eligible && r.at_ms >= quiet_from)
@@ -2921,15 +3066,7 @@ async fn the_rolling_restart_gate() {
     let sent: Vec<String> = late
         .iter()
         .filter(|r| stmt(&r.rec.id)[0] != 0)
-        .map(|r| {
-            format!(
-                "{} G{} at {}: {}",
-                ['A', 'B', 'C'][r.server],
-                r.rec.g + 1,
-                r.at_ms,
-                stmt(&r.rec.id)[0]
-            )
-        })
+        .map(|r| evidence(r))
         .collect();
     judge(
         "X2: each restarted server copies 8, then hits 8 with no copy or lookup; from 20 min after the last restart, 0 statements",
@@ -2939,6 +3076,40 @@ async fn the_rolling_restart_gate() {
         ),
         x2_ok && !late.is_empty() && sent.is_empty(),
     );
+    // Every refresh on A, B and C whose memory route ended other than
+    // `served` or `incomplete`, and what its label cache did around it.
+    let other: Vec<String> = recs
+        .iter()
+        .filter(|r| !matches!(r.rec.recent.as_str(), "served" | "incomplete" | ""))
+        .map(evidence)
+        .collect();
+    writeln!(
+        verdict,
+        "REPORTED: refreshes on A, B, C declined other than served or incomplete\t{other:?}\t-"
+    )
+    .expect("fmt");
+    let mut s = String::from(
+        "server\teligible\tround_at_ms\tt_ms\tg\tread_cache\trecent\tstatements\tlabel_passes_during\tsql_fallbacks_during\tfallback_reasons\n",
+    );
+    for r in &recs {
+        writeln!(
+            s,
+            "{}\t{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            ['A', 'B', 'C'][r.server],
+            r.eligible,
+            r.at_ms,
+            r.rec.t_ms,
+            r.rec.g + 1,
+            r.rec.read_cache,
+            r.rec.recent,
+            stmt(&r.rec.id)[0],
+            r.passes_moved,
+            r.misses_moved,
+            r.miss_reasons.join(" ")
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("roll-label-evidence.tsv"), s).expect("write");
     std::fs::write(out.join("roll-verdict.tsv"), &verdict).expect("write");
     eprintln!("{verdict}");
     drop(abc);
