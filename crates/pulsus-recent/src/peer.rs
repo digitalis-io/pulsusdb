@@ -431,7 +431,6 @@ impl Peers {
         limit: u64,
         expiry_ms: i64,
     ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)>> {
-        let _ = expiry_ms;
         self.others
             .iter()
             .enumerate()
@@ -447,6 +446,7 @@ impl Peers {
                             let sent = body.len() as u64;
                             let req = http::Request::post(uri)
                                 .header(http::header::CONTENT_ENCODING, "gzip")
+                                .header(EXPIRY_HEADER, expiry_ms)
                                 .body(Full::new(body))
                                 .map_err(|_| PeerFailure::Transport)?;
                             let resp = client

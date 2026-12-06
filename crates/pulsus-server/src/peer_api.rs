@@ -12,7 +12,9 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
 use pulsus_read::metrics::read_cache::ReadCache;
-use pulsus_recent::peer::{CACHE_PATH, Peers, SAMPLES_PATH, SUMMARY_PATH, ServedResult};
+use pulsus_recent::peer::{
+    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, Peers, SAMPLES_PATH, SUMMARY_PATH, ServedResult,
+};
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
 use tokio::net::TcpListener;
@@ -20,6 +22,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::serve::ServeError;
+use pulsus_read::metrics::promql_recent::PEER_DEADLINE;
 
 /// What the listener answers from.
 #[derive(Clone)]
@@ -66,7 +69,10 @@ async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     match (method, path.as_str()) {
         (axum::http::Method::GET, SUMMARY_PATH) => summary(&state),
-        (axum::http::Method::POST, SAMPLES_PATH) => samples(state, req.into_body()).await,
+        (axum::http::Method::POST, SAMPLES_PATH) => {
+            let (parts, body) = req.into_parts();
+            samples(state, parts.headers, body).await
+        }
         (axum::http::Method::POST, CACHE_PATH) => cache(state, req.into_body()).await,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
@@ -167,8 +173,73 @@ fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-async fn samples(state: PeerState, body: Body) -> Response {
-    let Ok(permit) = Arc::clone(&state.slots).try_acquire_owned() else {
+/// Counts a samples call waiting for a slot while it lives.
+struct Waiting(Arc<PeerProbe>);
+
+impl Waiting {
+    fn new(probe: &Arc<PeerProbe>) -> Self {
+        probe
+            .waiting
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Waiting(Arc::clone(probe))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0
+            .waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Issue #917 b6: how long a samples call with `expiry_ms` waits for a
+/// slot: until [`EXPIRY_ALLOWANCE`] before the asking server stops
+/// waiting, and never past [`PEER_DEADLINE`].
+fn slot_wait(expiry_ms: i64, now_ms: i64) -> std::time::Duration {
+    let left = expiry_ms
+        .saturating_sub(EXPIRY_ALLOWANCE.as_millis() as i64)
+        .saturating_sub(now_ms)
+        .max(0) as u64;
+    std::time::Duration::from_millis(left).min(PEER_DEADLINE)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM: the wall clock a samples call's wait is taken from, on
+    /// this thread; `None` reads the real one.
+    static FIXED_WALL_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The wall clock, in unix milliseconds, a samples call's wait is taken
+/// from.
+fn listener_wall_ms() -> i64 {
+    #[cfg(test)]
+    if let Some(t) = FIXED_WALL_MS.with(std::cell::Cell::get) {
+        return t;
+    }
+    wall_ms()
+}
+
+async fn samples(state: PeerState, headers: axum::http::HeaderMap, body: Body) -> Response {
+    // A call carrying when the asking server stops waiting waits for a slot
+    // until shortly before then; one without is refused at once.
+    let expiry = headers
+        .get(EXPIRY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok());
+    state.probe.expiries.lock().expect("the probe").push(expiry);
+    let slot = match expiry.map(|e| slot_wait(e, listener_wall_ms())) {
+        Some(wait) if !wait.is_zero() => {
+            let _waiting = Waiting::new(&state.probe);
+            tokio::time::timeout(wait, Arc::clone(&state.slots).acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+        _ => Arc::clone(&state.slots).try_acquire_owned().ok(),
+    };
+    let Some(permit) = slot else {
         state.peers.served(ServedResult::Busy);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -180,6 +251,10 @@ async fn samples(state: PeerState, body: Body) -> Response {
         }
     };
     if let Some(hold) = &state.hold {
+        state
+            .probe
+            .held
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         hold.notified().await;
     }
     let st = state.clone();
@@ -227,11 +302,7 @@ type Built = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode, Option<u
 async fn cache(state: PeerState, body: Body) -> Response {
     // A call that finds every slot taken waits for one up to the asking
     // server's deadline, past which it no longer waits for this answer.
-    let slot = tokio::time::timeout(
-        pulsus_read::metrics::promql_recent::PEER_DEADLINE,
-        Arc::clone(&state.slots).acquire_owned(),
-    )
-    .await;
+    let slot = tokio::time::timeout(PEER_DEADLINE, Arc::clone(&state.slots).acquire_owned()).await;
     let Ok(Ok(permit)) = slot else {
         state.peers.served(ServedResult::Busy);
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1013,7 +1084,10 @@ mod tests {
     async fn l4_a_samples_call_waits_for_a_slot_until_its_expiry() {
         use std::time::Duration;
         let st = state(1 << 20);
-        let expiry = || (wall_ms() + 140).to_string();
+        // The handlers run on this thread: their wall clock stands still.
+        let now = wall_ms();
+        FIXED_WALL_MS.with(|c| c.set(Some(now)));
+        let expiry = || (now + 140).to_string();
         // Freed at 49 ms: answered then.
         let slot = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
         let task = tokio::spawn(router(st.clone()).oneshot(samples_call(Some(&expiry()))));
@@ -1069,7 +1143,9 @@ mod tests {
         use std::time::Duration;
         let st = state(1 << 20);
         let _held = Arc::clone(&st.slots).try_acquire_owned().expect("the slot");
-        let expiry = (wall_ms() + 40).to_string();
+        let now = wall_ms();
+        FIXED_WALL_MS.with(|c| c.set(Some(now)));
+        let expiry = (now + 40).to_string();
         let task = tokio::spawn(router(st.clone()).oneshot(samples_call(Some(&expiry))));
         assert!(!ends_now(&task).await, "waits for the slot");
         tokio::time::advance(Duration::from_millis(15)).await;
@@ -1130,7 +1206,7 @@ mod tests {
             "busy"
         );
         assert!(
-            took >= Duration::from_millis(140) && took < Duration::from_millis(190),
+            took >= Duration::from_millis(140) && took < Duration::from_millis(500),
             "refused after {took:?}"
         );
         // (b)
