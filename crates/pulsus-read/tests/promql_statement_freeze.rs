@@ -94,6 +94,13 @@
 //! bytes became 43,049, and the digest moved from `0c7040d9…` to
 //! `38731f06…`.
 //!
+//! Issue #913 part 5 moved the shape-A entry's windows stage: each step's
+//! first and last sample come from two bucket arrays, `c` and `d`, in
+//! place of two sorts with the step boundaries. Applying that rewrite to
+//! the earlier golden gives this one's statements; every other line that
+//! moved is a marker's offset or length. 43,049 bytes became 42,635, and
+//! the digest moved from `38731f06…` to `52be4aca…`.
+//!
 //! # Every boundary in this golden is writer-emitted
 //!
 //! The writer emits `-- statement[i]` before each statement, and the live
@@ -189,8 +196,8 @@ const PINNED: &str = include_str!("golden/promql_statements.sha256");
 /// #399, whose fingerprint lists render as literals, and by issue #913,
 /// whose statement 1 holds its lookup in one scalar set.
 const ENTRIES: usize = 30;
-const LINES: usize = 807;
-const BYTES: usize = 43_049;
+const LINES: usize = 801;
+const BYTES: usize = 42_635;
 /// The statements the writer's markers declare. Sixty before issue #549;
 /// four entries now send ONE statement where they sent two, and issue #579
 /// made it five.
