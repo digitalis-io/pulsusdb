@@ -636,7 +636,11 @@ impl ReadCache {
     /// panics, so no hold ends with the store half changed.
     pub fn store(&self, key: CacheKey, mut entry: Entry, generation: u64) -> StoreOutcome {
         entry.bytes = charge(&key, &entry);
-        let entry = Arc::new(entry);
+        self.store_shared(key, Arc::new(entry), generation)
+    }
+
+    /// [`Self::store`] of an entry already charged.
+    fn store_shared(&self, key: CacheKey, entry: Arc<Entry>, generation: u64) -> StoreOutcome {
         let mut store = lock(&self.store);
         let store = &mut *store;
         if self.generation() != generation {
@@ -703,15 +707,18 @@ impl ReadCache {
     }
 
     /// Issue #917 stage 3: stores a copied `entry` as [`Self::store`] does,
-    /// and returns it to answer the request.
+    /// and returns it to answer the request: one entry, stored and served,
+    /// never copied, so the copy stays within the ask's allowance.
     pub fn keep_copy(
         &self,
         key: CacheKey,
-        entry: Entry,
+        mut entry: Entry,
         generation: u64,
     ) -> (Arc<Entry>, StoreOutcome) {
-        let out = self.store(key, entry.clone(), generation);
-        (Arc::new(entry), out)
+        entry.bytes = charge(&key, &entry);
+        let entry = Arc::new(entry);
+        let out = self.store_shared(key, Arc::clone(&entry), generation);
+        (entry, out)
     }
 
     /// Whether `entry` is within the tenant share and the budget, the

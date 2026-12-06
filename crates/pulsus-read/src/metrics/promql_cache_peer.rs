@@ -202,15 +202,7 @@ fn floats(p: &Points) -> Option<&[(i64, f64)]> {
 /// The raw entry; `None` when a series holds a native histogram point.
 /// Never longer than the entry's [`super::read_cache::charge`].
 pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
-    let mut len = 29;
-    for (labels, p) in &e.series {
-        len += 8 + 16 * floats(p)?.len();
-        len += labels
-            .iter()
-            .map(|(k, v)| 8 + k.len() + v.len())
-            .sum::<usize>();
-    }
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::with_capacity(encoded_len(e)?);
     for v in [e.c0_ms, e.c1_ms, e.first_fill_ms] {
         put_i64(&mut out, v);
     }
@@ -230,6 +222,20 @@ pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// The length of [`encode_entry`]'s output, without encoding; `None` for
+/// an entry with a native histogram point.
+fn encoded_len(e: &Entry) -> Option<usize> {
+    let mut len = 29;
+    for (labels, p) in &e.series {
+        len += 8 + 16 * floats(p)?.len();
+        len += labels
+            .iter()
+            .map(|(k, v)| 8 + k.len() + v.len())
+            .sum::<usize>();
+    }
+    Some(len)
 }
 
 /// The fixed head of a raw entry: `c0`, `c1`, the first fill, the reads and
@@ -356,37 +362,40 @@ pub fn answer_ask(
     ask: &Ask,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, CopyPastLimit> {
-    let _ = limit;
-    Ok(answer_usable(cache, ask))
-}
-
-fn answer_usable(cache: &ReadCache, ask: &Ask) -> Option<Vec<u8>> {
     // A1: one generation, and the same database.
     let g1 = cache.generation();
-    let ids = cache.fresh_identity()?;
+    let Some(ids) = cache.fresh_identity() else {
+        return Ok(None);
+    };
     if *ids != *ask.identity {
-        return None;
+        return Ok(None);
     }
     // A2: the entry, from that generation.
-    let (e, g2) = cache.lookup_at(&ask.key)?;
+    let Some((e, g2)) = cache.lookup_at(&ask.key) else {
+        return Ok(None);
+    };
     if g2 != g1 {
-        return None;
+        return Ok(None);
     }
     // A3: the request starts inside it.
     if !(e.c0_ms <= ask.start_ms && ask.start_ms <= e.c1_ms) {
-        return None;
+        return Ok(None);
     }
     // A4: under an hour since its first fill.
     if cache.now_ms() - e.first_fill_ms >= ENTRY_MAX_AGE_MS {
-        return None;
+        return Ok(None);
     }
     // A5: no native histogram point.
-    if e.series.iter().any(|(_, p)| matches!(p, Points::Mixed(_))) {
-        return None;
+    let Some(len) = encoded_len(&e) else {
+        return Ok(None);
+    };
+    // Past this server's own limit: refused before it is encoded. Within
+    // it, however large: the asking server holds it within its own limit or
+    // refuses the request.
+    if len as u64 > limit {
+        return Err(CopyPastLimit { limit });
     }
-    // However large it is: the asking server holds it within its own limit
-    // or refuses the request.
-    encode_entry(&e)
+    Ok(encode_entry(&e))
 }
 
 /// The other servers, asked as a [`PeerLookup`].
