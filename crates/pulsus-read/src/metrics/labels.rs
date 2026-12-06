@@ -909,6 +909,8 @@ pub struct LabelCache {
     /// start of each attempt, so two passes at once would move each other's
     /// binding mid-request.
     pass: tokio::sync::Mutex<()>,
+    /// The patterns each tenant's compiled-regex table keeps.
+    regex_capacity: usize,
 }
 
 /// One tenant's resident cache (issue #635 part 4): its index, kept
@@ -919,10 +921,10 @@ pub(crate) struct TenantCache {
 }
 
 impl TenantCache {
-    fn new() -> Self {
+    fn new(regex_capacity: usize) -> Self {
         TenantCache {
             index: RwLock::new(LabelIndex::default()),
-            regex_cache: RegexCache::new(REGEX_CACHE_CAPACITY),
+            regex_cache: RegexCache::new(regex_capacity),
         }
     }
 
@@ -952,7 +954,7 @@ impl LabelCache {
         let mut tenants = HashMap::new();
         tenants.insert(
             Tenant::from_header(None, false).expect("the empty tenant"),
-            Arc::new(TenantCache::new()),
+            Arc::new(TenantCache::new(REGEX_CACHE_CAPACITY)),
         );
         LabelCache {
             client,
@@ -960,7 +962,20 @@ impl LabelCache {
             tenants: RwLock::new(tenants),
             metrics: CacheMetrics::default(),
             pass: tokio::sync::Mutex::new(()),
+            regex_capacity: REGEX_CACHE_CAPACITY,
         }
+    }
+
+    /// TEST SEAM (issue #917): each tenant's compiled-regex table keeps at
+    /// most `capacity` patterns. Call before the first read.
+    #[doc(hidden)]
+    pub fn with_regex_capacity(mut self, capacity: usize) -> Self {
+        self.regex_capacity = capacity;
+        let tenants = self.tenants.get_mut().unwrap_or_else(|p| p.into_inner());
+        for t in tenants.values_mut() {
+            *t = Arc::new(TenantCache::new(capacity));
+        }
+        self
     }
 
     /// One pass for every tenant in use (delegates to [`super::refresh`],
@@ -1072,7 +1087,7 @@ impl LabelCache {
         Arc::clone(
             guard
                 .entry(tenant.clone())
-                .or_insert_with(|| Arc::new(TenantCache::new())),
+                .or_insert_with(|| Arc::new(TenantCache::new(self.regex_capacity))),
         )
     }
 
@@ -1445,7 +1460,7 @@ impl LabelPassProbe {
     #[doc(hidden)]
     pub fn new_for_test() -> Self {
         LabelPassProbe {
-            slot: TenantCache::new(),
+            slot: TenantCache::new(REGEX_CACHE_CAPACITY),
         }
     }
 

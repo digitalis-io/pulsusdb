@@ -788,21 +788,40 @@ impl H2 {
     /// answers; `over_limit` +1 and nothing else moved. Returns the warnings
     /// R's request counted.
     async fn refused(&self, query: &str, t: i64, lookback_ms: Option<i64>, limit: u64) -> u64 {
-        let (rc, oc) = (self.comment("r"), self.comment("o"));
-        let before = outcomes(&self.route);
-        let warned = self.route.warnings_total();
-        let expr = pulsus_promql::parse(query).expect("parse");
         let p = MetricQueryParams {
             start_ms: t,
             end_ms: t,
             step_ms: 0,
         };
+        self.refused_at(query, p, lookback_ms, limit).await
+    }
+
+    /// [`H2::refused`] for an instant or range request over `p`: a range
+    /// request moves the range outcomes.
+    async fn refused_at(
+        &self,
+        query: &str,
+        p: MetricQueryParams,
+        lookback_ms: Option<i64>,
+        limit: u64,
+    ) -> u64 {
+        let counts = |route: &RecentRoute| {
+            if p.step_ms == 0 {
+                outcomes(route)
+            } else {
+                range_outcomes(route)
+            }
+        };
+        let (rc, oc) = (self.comment("r"), self.comment("o"));
+        let before = counts(&self.route);
+        let warned = self.route.warnings_total();
+        let expr = pulsus_promql::parse(query).expect("parse");
         let r = self
             .engine(true, lookback_ms, &rc, None, None, None)
             .await
             .query(&self.tenant, &expr, &p)
             .await;
-        let after = outcomes(&self.route);
+        let after = counts(&self.route);
         let warnings = self.route.warnings_total() - warned;
         let Err(e) = r else {
             panic!("{query}: R answered");
@@ -831,15 +850,12 @@ impl H2 {
             [("over_limit", 1)],
             "{query}: the outcomes moved"
         );
-        let o = Self::ask(
-            &self.engine(false, lookback_ms, &oc, None, None, None).await,
-            &self.tenant,
-            query,
-            t,
-            None,
-        )
-        .await;
-        assert!(o.ok, "{query}: O failed: {}", o.text());
+        let o = self
+            .engine(false, lookback_ms, &oc, None, None, None)
+            .await
+            .query(&self.tenant, &expr, &p)
+            .await;
+        assert!(o.is_ok(), "{query}: O failed: {o:?}");
         self.sent.lock().expect("sent").push(Sent {
             query: query.to_string(),
             r: rc,
@@ -2228,12 +2244,12 @@ async fn s13g_a_peer_refuses_past_the_callers_allowance() {
         .with_clock(ManualClock::new()),
     );
     let before = h.b.peers.served_total(ServedResult::OverLimit);
-    // B refuses by the allowance it was sent: A never counted past its own
-    // threshold, so no warning.
+    // B counted what A would hold, past A's threshold, and says so with
+    // its refusal: one warning on A.
     let warned =
         h.h.refused("sum(sum_over_time(w[10m]))", t, LOOKBACK_15S, b_bytes / 2)
             .await;
-    assert_eq!(warned, 0, "A never passed its threshold");
+    assert_eq!(warned, 1, "one warning");
     assert_eq!(
         h.b.peers.served_total(ServedResult::OverLimit),
         before + 1,
@@ -3672,6 +3688,88 @@ async fn s12r_a_tail_of_a_level_request_declines() {
     h.finish().await;
 }
 
+/// Issue #917: the memory route's warning events, each event's fields by
+/// name, captured from the futures run with [`warning_capture`]'s
+/// dispatch.
+#[derive(Clone, Default)]
+struct WarningEvents(Arc<Mutex<Vec<std::collections::BTreeMap<String, String>>>>);
+
+/// One event's fields.
+#[derive(Default)]
+struct EventFields(std::collections::BTreeMap<String, String>);
+
+impl tracing::field::Visit for EventFields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        self.0.insert(f.name().to_string(), format!("{v:?}"));
+    }
+    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
+    fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
+    fn record_i64(&mut self, f: &tracing::field::Field, v: i64) {
+        self.0.insert(f.name().to_string(), v.to_string());
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarningEvents {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut fields = EventFields::default();
+        event.record(&mut fields);
+        if fields.0.get("message").map(String::as_str)
+            == Some("memory request past the warning threshold")
+        {
+            self.0.lock().expect("events").push(fields.0);
+        }
+    }
+}
+
+/// A dispatch that records the memory route's warning events.
+fn warning_capture() -> (WarningEvents, tracing::Dispatch) {
+    use tracing_subscriber::layer::SubscriberExt;
+    let events = WarningEvents::default();
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(events.clone()));
+    (events, dispatch)
+}
+
+/// The one warning event recorded: its fields, asserted to name the
+/// tenant, the query and the step, a crossing past `warn`, a peak at least
+/// the crossing, and `outcome`. Returns the crossing and the peak.
+fn one_warning(
+    events: &WarningEvents,
+    tenant: &Tenant,
+    query: &str,
+    step_ms: i64,
+    warn: u64,
+    outcome: &str,
+) -> (u64, u64) {
+    let got = events.0.lock().expect("events").clone();
+    assert_eq!(got.len(), 1, "{query}: one warning event: {got:?}");
+    let f = &got[0];
+    assert_eq!(
+        f.get("tenant").map(String::as_str),
+        Some(tenant.as_str()),
+        "tenant"
+    );
+    assert_eq!(f.get("query").map(String::as_str), Some(query), "query");
+    assert_eq!(f.get("step_ms"), Some(&step_ms.to_string()), "step");
+    assert_eq!(
+        f.get("outcome").map(String::as_str),
+        Some(outcome),
+        "outcome"
+    );
+    let num = |k: &str| -> u64 {
+        f.get(k)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{k} in {f:?}"))
+    };
+    let (crossed, peak) = (num("held_at_crossing"), num("peak_bytes"));
+    assert!(crossed > warn, "crossed at {crossed}, threshold {warn}");
+    assert!(peak >= crossed, "peak {peak} below the crossing {crossed}");
+    (crossed, peak)
+}
+
 /// **S13r** (addendum r2): a range evaluation whose first step passes the
 /// warning threshold carries on and is served from memory, with one
 /// warning.
@@ -3695,15 +3793,20 @@ async fn s13r_a_range_evaluation_past_the_threshold_is_served() {
         "x".repeat(4_000)
     );
     let warned = h.route.warnings_total();
-    h.served_range(
-        &q,
-        range(t - 30_000, t, 1_000),
-        LOOKBACK_15S,
-        RangeOpts::default(),
-        1,
+    let (events, dispatch) = warning_capture();
+    tracing::instrument::WithSubscriber::with_subscriber(
+        h.served_range(
+            &q,
+            range(t - 30_000, t, 1_000),
+            LOOKBACK_15S,
+            RangeOpts::default(),
+            1,
+        ),
+        dispatch,
     )
     .await;
     assert_eq!(h.route.warnings_total(), warned + 1, "one warning");
+    one_warning(&events, &h.tenant, &q, 1_000, 65_536, "served");
     assert_eq!(h.route.last_bound().1, 31, "every step charged");
     h.finish().await;
 }
@@ -3732,9 +3835,15 @@ async fn s13r_a_crossing_on_the_last_step_is_served() {
         limit,
         None,
     ));
-    h.served_range("m", p, LOOKBACK_15S, RangeOpts::default(), 1)
-        .await;
+    let (events, dispatch) = warning_capture();
+    tracing::instrument::WithSubscriber::with_subscriber(
+        h.served_range("m", p, LOOKBACK_15S, RangeOpts::default(), 1),
+        dispatch,
+    )
+    .await;
     assert_eq!(h.route.warnings_total(), 1, "one warning");
+    let (crossed, _) = one_warning(&events, &h.tenant, "m", 1_000, held - 1, "served");
+    assert_eq!(crossed, held, "the crossing is the last step's count");
     assert_eq!(
         h.route.last_bound(),
         (held, 17),
@@ -3780,6 +3889,114 @@ async fn a_grouped_sum_over_6000_instances_is_served_from_memory() {
     assert_eq!(moved, [("served", 1)], "the range outcomes moved");
     assert_eq!(h.h.route.warnings_total(), warned, "no warning");
     h.finish().await;
+}
+
+/// **S13r, refused** (review round 2): a range evaluation stopped by the
+/// limit is answered `422` with no statement, not sent to the database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13r_a_range_evaluation_past_the_limit_is_refused() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S13RX, 4, now_ms() - 3_600_000).await;
+    h.route = Arc::new(RecentRoute::new(
+        Arc::clone(&h.store),
+        4,
+        65_536,
+        65_536,
+        None,
+    ));
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let q = format!(
+        "label_replace(m, \"pad\", \"{}\", \"\", \"\")",
+        "x".repeat(4_000)
+    );
+    let warned = h
+        .refused_at(&q, range(t - 30_000, t, 1_000), LOOKBACK_15S, 65_536)
+        .await;
+    assert_eq!(warned, 1, "one warning");
+    h.finish().await;
+}
+
+/// **Review round 2**: with every slot of the compiled-regex table taken,
+/// a new pattern is compiled for the request without being kept, and the
+/// query is answered from memory: a one-slot table, two patterns, each
+/// served with no statement, as the database answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_regex_table_still_answers_from_memory() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::RXFULL, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let cache = Arc::new(
+        LabelCache::new(
+            ChClient::new(test_config(&h.h.db)).await.expect("connect"),
+            cache_config(&h.h.db),
+        )
+        .with_regex_capacity(1),
+    );
+    cache.refresh().await.expect("refresh");
+    h.h.cache = Some(cache);
+    for q in [r#"sum(m{job=~"j[01]"})"#, r#"sum(m{job=~"j[12]"})"#] {
+        let (_, moved) =
+            h.h.pair(q, t, LOOKBACK_15S, None, Expect::ServedExactly(1))
+                .await;
+        assert_eq!(moved, [("served", 1)], "{q}: the outcomes moved");
+    }
+    h.finish().await;
+}
+
+/// **Review round 2**: a matcher pattern past the regex compile ceiling is
+/// refused to the client, `400` `bad_data`, with no statement: memory
+/// cannot evaluate it and it is not sent to the database. The pattern is
+/// one the parser compiles and only this server's estimate refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_regex_past_the_compile_ceiling_is_refused() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::RXBIG, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
+        .collect::<Vec<_>>()
+        .join("|");
+    let q = format!("sum(m{{job=~`{pattern}`}})");
+    let rc = h.comment("r");
+    let before = outcomes(&h.route);
+    let expr = pulsus_promql::parse(&q).expect("the parser compiles it");
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let r = h
+        .engine(true, LOOKBACK_15S, &rc, None, None, None)
+        .await
+        .query(&h.tenant, &expr, &p)
+        .await;
+    let after = outcomes(&h.route);
+    let Err(e) = r else {
+        panic!("answered");
+    };
+    let res = axum::response::IntoResponse::into_response(super::error::ApiError::Read(e));
+    assert_eq!(res.status().as_u16(), 400, "the status");
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("the body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("a JSON body");
+    assert_eq!(json["errorType"], "bad_data", "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("expression too large")),
+        "{json}"
+    );
+    assert_eq!(moved(&before, &after), [("error", 1)], "the outcomes moved");
+    let counts = h.statement_counts(std::slice::from_ref(&rc)).await;
+    assert_eq!(counts.get(&rc).copied().unwrap_or(0), 0, "R's statements");
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
 }
 
 /// **S16r**: a range evaluation reaching below this server's bound

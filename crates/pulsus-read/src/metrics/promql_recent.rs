@@ -569,7 +569,7 @@ impl PhaseClock {
 /// A peer's failed call, as the request's outcome.
 fn failure_outcome(f: PeerFailure) -> Outcome {
     match f {
-        PeerFailure::OverLimit => Outcome::OverLimit,
+        PeerFailure::OverLimit { .. } => Outcome::OverLimit,
         _ => Outcome::Peers,
     }
 }
