@@ -1381,6 +1381,22 @@ struct TailRec {
     bytes_observations: f64,
     bytes_within_32mib: f64,
     served_moved: f64,
+    /// A only (E3): the phases of the evaluation from memory the request
+    /// made, in ms: resolution and A's read, the other servers' answers,
+    /// the merge, the evaluation.
+    phases: Option<[f64; 4]>,
+}
+
+/// E3: the lines of A's phases file.
+fn phase_lines(out: &Path) -> Vec<[f64; 4]> {
+    std::fs::read_to_string(out.join("tail-a-phases.raw.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<f64> = l.split('\t').filter_map(|x| x.parse().ok()).collect();
+            <[f64; 4]>::try_from(v).ok()
+        })
+        .collect()
 }
 
 fn header_of(r: &Resp, name: &str) -> Option<String> {
@@ -1432,8 +1448,13 @@ fn tail_ask(
 ) -> String {
     let within = format!("pulsus_recent_request_bytes_bucket{{le=\"{MIB32}\"}}");
     let before = a.then(|| server.metrics());
+    let phases_before = if a { phase_lines(out).len() } else { 0 };
     let (r, ms) = tail_query(server.port, g, t);
     let after = a.then(|| server.metrics());
+    let phases = a
+        .then(|| phase_lines(out))
+        .filter(|l| l.len() == phases_before + 1)
+        .and_then(|l| l.last().copied());
     let delta = |name: &str| match (&before, &after) {
         (Some(b), Some(x)) => metric_in(x, name) - metric_in(b, name),
         _ => 0.0,
@@ -1471,6 +1492,7 @@ fn tail_ask(
         bytes_observations: delta("pulsus_recent_request_bytes_count"),
         bytes_within_32mib: delta(&within),
         served_moved: delta(TAIL_SERVED),
+        phases,
     });
     r.body
 }
@@ -1571,19 +1593,26 @@ async fn the_recent_tail_gate() {
         .map(|(n, p)| format!("{n}=127.0.0.1:{p}"))
         .collect::<Vec<_>>()
         .join(",");
+    // E3: A writes the phases of each evaluation from memory here.
+    let phases_path = out.join("tail-a-phases.raw.tsv");
+    let _ = std::fs::remove_file(&phases_path);
+    let phases_env = phases_path.to_string_lossy().into_owned();
     let abc: Vec<Server> = ["a", "b", "c"]
         .iter()
         .zip(api)
         .map(|(name, port)| {
-            Server::spawn(
-                port,
-                &db,
-                &[
-                    ("PULSUS_PEERS", list.as_str()),
-                    ("PULSUS_PEER_SELF", name),
-                    ("PULSUS_PEER_SECRET", TAIL_SECRET),
-                ],
-            )
+            let mut env = vec![
+                ("PULSUS_PEERS", list.as_str()),
+                ("PULSUS_PEER_SELF", *name),
+                ("PULSUS_PEER_SECRET", TAIL_SECRET),
+            ];
+            if *name == "a" {
+                env.push((
+                    pulsus_read::metrics::promql_recent::PHASES_ENV,
+                    phases_env.as_str(),
+                ));
+            }
+            Server::spawn(port, &db, &env)
         })
         .collect();
     let z = Server::spawn(z_port, &db, &[]);
@@ -1872,6 +1901,47 @@ async fn the_recent_tail_gate() {
         t4.push((g, md));
     }
     std::fs::write(out.join("tail-per-query.tsv"), per_g).expect("write");
+
+    // E3: where A's wall goes, over the refreshes T4 scores. Means, in ms;
+    // `rest` is the wall less the four phases.
+    let mut e3 = String::from(
+        "g\trefreshes\twith_phases\tgather_ms\tpeers_ms\tmerge_ms\tevaluate_ms\trest_ms\twall_ms\n",
+    );
+    for g in 0..G.len() {
+        let a: Vec<&TailRec> = (1..=TAIL_RUNS)
+            .flat_map(|run| refreshes('A', g, run))
+            .collect();
+        // Per timed refresh: the four phases, the rest and the wall.
+        let cols: Vec<[f64; 6]> = a
+            .iter()
+            .filter_map(|r| {
+                r.phases
+                    .map(|p| [p[0], p[1], p[2], p[3], r.ms - p.iter().sum::<f64>(), r.ms])
+            })
+            .collect();
+        let mean = |i: usize| {
+            if cols.is_empty() {
+                f64::NAN
+            } else {
+                cols.iter().map(|c| c[i]).sum::<f64>() / cols.len() as f64
+            }
+        };
+        writeln!(
+            e3,
+            "G{}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}",
+            g + 1,
+            a.len(),
+            cols.len(),
+            mean(0),
+            mean(1),
+            mean(2),
+            mean(3),
+            mean(4),
+            mean(5),
+        )
+        .expect("fmt");
+    }
+    std::fs::write(out.join("tail-phases.tsv"), e3).expect("write");
     let mut peers = String::from(
         "server\tserve_cpu_s\tserve_calls\tbytes_sent\tbytes_received\trss_at_minute_24\n",
     );
