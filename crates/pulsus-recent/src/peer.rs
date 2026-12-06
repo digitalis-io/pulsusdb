@@ -282,6 +282,9 @@ impl Peers {
             .collect();
         let mut connector = HttpConnector::new();
         connector.set_keepalive(Some(TCP_KEEPALIVE));
+        // HTTP/2 writes a call in more than one frame; with Nagle on, the
+        // second waits for the peer's delayed acknowledgement (about 40 ms).
+        connector.set_nodelay(true);
         connector.enforce_http(false);
         let tls = cfg.tls.clone().unwrap_or_else(|| client_tls(None));
         // HTTP/2, so concurrent calls to one peer share one connection:
