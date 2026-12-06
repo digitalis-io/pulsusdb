@@ -2864,6 +2864,20 @@ struct RollRec {
     passes_moved: f64,
     misses_moved: f64,
     miss_reasons: Vec<String>,
+    /// Around the server's request: the samples and cache calls it made,
+    /// by peer and result, moved by these.
+    peer_calls_moved: Vec<String>,
+}
+
+/// `pulsus_peer_calls_total` of the samples and cache calls, by label set.
+fn query_peer_calls(body: &str) -> BTreeMap<String, f64> {
+    body.lines()
+        .filter(|l| l.starts_with("pulsus_peer_calls_total{") && !l.contains("call=\"summary\""))
+        .filter_map(|l| {
+            let (series, v) = l.rsplit_once(' ')?;
+            Some((series.to_string(), v.parse::<f64>().ok()?))
+        })
+        .collect()
 }
 
 /// One round of server `i`: G1-G8 at the newest complete round, each also
@@ -2891,12 +2905,21 @@ fn roll_round(
     let mut hits = 0;
     let labels = || {
         try_http_within(api[i], "GET", "/metrics", &[], b"", ROLL_TIMEOUT)
-            .map_or((0.0, 0.0, Vec::new()), |r| label_cache_state(&r.body))
+            .map_or(((0.0, 0.0, Vec::new()), BTreeMap::new()), |r| {
+                (label_cache_state(&r.body), query_peer_calls(&r.body))
+            })
     };
     for (g, text) in G.iter().enumerate() {
-        let (p0, m0, _) = labels();
+        let ((p0, m0, _), calls0) = labels();
         let (r, ms) = range_ask(api[i], text, t, ROLL_TIMEOUT);
-        let (p1, m1, miss_reasons) = labels();
+        let ((p1, m1, miss_reasons), calls1) = labels();
+        let peer_calls_moved: Vec<String> = calls1
+            .iter()
+            .filter_map(|(k, v)| {
+                let d = v - calls0.get(k).copied().unwrap_or(0.0);
+                (d != 0.0).then(|| format!("{k} +{d}"))
+            })
+            .collect();
         let (rec, _) = share_rec(0, "round", ['A', 'B', 'C'][i], g, t, r, ms);
         let (r, ms) = range_ask(z_port, text, t, ROLL_TIMEOUT);
         let (z, _) = share_rec(0, "round", 'Z', g, t, r, ms);
@@ -2910,6 +2933,7 @@ fn roll_round(
             passes_moved: p1 - p0,
             misses_moved: m1 - m0,
             miss_reasons,
+            peer_calls_moved,
         });
     }
     let (c1, l1) = read(api[i]);
@@ -2964,6 +2988,8 @@ async fn the_rolling_restart_gate() {
     let paused: [AtomicBool; 3] = std::array::from_fn(|_| AtomicBool::new(false));
     let in_round: [Mutex<()>; 3] = std::array::from_fn(|_| Mutex::new(()));
     let mut restarts: Vec<(usize, i64)> = Vec::new();
+    // Every server's peer call counters before each restart and at the end.
+    let mut peer_calls = String::new();
     let mut last_restart_ms = 0i64;
     let mut failure: Option<String> = None;
     std::thread::scope(|scope| {
@@ -3002,6 +3028,20 @@ async fn the_rolling_restart_gate() {
             eprintln!("[roll gate] restart {}", ['A', 'B', 'C'][i]);
             paused[i].store(true, Ordering::SeqCst);
             let _round = in_round[i].lock().expect("round");
+            // Its peer calls so far, which the stop would lose.
+            if let Some(server) = &abc[i] {
+                for line in server.metrics().lines().filter(|l| {
+                    l.starts_with("pulsus_peer_calls_total{")
+                        || l.starts_with("pulsus_peer_call_seconds")
+                }) {
+                    writeln!(
+                        peer_calls,
+                        "{}\tbefore its restart\t{line}",
+                        ['A', 'B', 'C'][i]
+                    )
+                    .expect("fmt");
+                }
+            }
             abc[i] = None;
             let at = now_ms();
             let ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3070,13 +3110,12 @@ async fn the_rolling_restart_gate() {
 
     // Reported: every peer call each server made, by call and result, and
     // their times, as each server counts them at the end of the run.
-    let mut peer_calls = String::new();
     for (i, server) in abc.iter().enumerate() {
         let Some(server) = server else { continue };
         for line in server.metrics().lines().filter(|l| {
             l.starts_with("pulsus_peer_calls_total{") || l.starts_with("pulsus_peer_call_seconds")
         }) {
-            writeln!(peer_calls, "{}\t{line}", ['A', 'B', 'C'][i]).expect("fmt");
+            writeln!(peer_calls, "{}\tat the end\t{line}", ['A', 'B', 'C'][i]).expect("fmt");
         }
     }
     std::fs::write(out.join("roll-peer-calls.tsv"), peer_calls).expect("write");
@@ -3191,7 +3230,7 @@ async fn the_rolling_restart_gate() {
     let quiet_from = last_restart_ms + ROLL_QUIET_FROM_S as i64 * 1000;
     let evidence = |r: &RollRec| {
         format!(
-            "{} G{} round at {} (t {}): {} {}, {} statement(s); label passes during it {}, SQL fallbacks during it {}",
+            "{} G{} round at {} (t {}): {} {}, {} statement(s); label passes during it {}, SQL fallbacks during it {}; peer calls during it {:?}",
             ['A', 'B', 'C'][r.server],
             r.rec.g + 1,
             r.at_ms,
@@ -3200,7 +3239,8 @@ async fn the_rolling_restart_gate() {
             r.rec.recent,
             stmt(&r.rec.id)[0],
             r.passes_moved,
-            r.misses_moved
+            r.misses_moved,
+            r.peer_calls_moved
         )
     };
     let late: Vec<&RollRec> = recs
@@ -3233,12 +3273,12 @@ async fn the_rolling_restart_gate() {
     )
     .expect("fmt");
     let mut s = String::from(
-        "server\teligible\tround_at_ms\tt_ms\tg\tread_cache\trecent\tstatements\tlabel_passes_during\tsql_fallbacks_during\tfallback_reasons\n",
+        "server\teligible\tround_at_ms\tt_ms\tg\tread_cache\trecent\tstatements\tlabel_passes_during\tsql_fallbacks_during\tfallback_reasons\tpeer_calls_during\n",
     );
     for r in &recs {
         writeln!(
             s,
-            "{}\t{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\tG{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             ['A', 'B', 'C'][r.server],
             r.eligible,
             r.at_ms,
@@ -3249,7 +3289,8 @@ async fn the_rolling_restart_gate() {
             stmt(&r.rec.id)[0],
             r.passes_moved,
             r.misses_moved,
-            r.miss_reasons.join(" ")
+            r.miss_reasons.join(" "),
+            r.peer_calls_moved.join(" ")
         )
         .expect("fmt");
     }
