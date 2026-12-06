@@ -3165,7 +3165,7 @@ async fn the_rolling_restart_gate() {
 #[test]
 fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
     let l = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
-    let port = l.local_addr().expect("its address").port();
+    let to = l.local_addr().expect("its address").port();
     let reader = std::thread::spawn(move || {
         let (mut s, _) = l.accept().expect("a connection");
         let mut buf = [0u8; 16 * 1024];
@@ -3179,7 +3179,7 @@ fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
     let body = vec![1u8; 8 << 20];
     let budget = Duration::from_millis(80);
     let started = Instant::now();
-    let got = try_http_within(port, "POST", "/", &[], &body, budget);
+    let got = try_http_within(to, "POST", "/", &[], &body, budget);
     let took = started.elapsed();
     assert!(
         got.is_none(),
