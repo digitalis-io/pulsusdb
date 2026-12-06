@@ -414,6 +414,18 @@ impl Store {
 }
 
 type Clock = Box<dyn Fn() -> i64 + Send + Sync>;
+
+/// TEST SEAM (issue #917 stage 3): run once by this thread's next
+/// [`ReadCache::fresh_identity`], as its snapshot returns, after the poll
+/// lock is released.
+#[cfg(test)]
+pub(crate) type IdentityHook = Box<dyn FnOnce(&ReadCache)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_IDENTITY_SNAPSHOT: std::cell::Cell<Option<IdentityHook>> =
+        const { std::cell::Cell::new(None) };
+}
 #[cfg(test)]
 type Hook = Box<dyn Fn(&ReadCache) + Send + Sync>;
 
@@ -817,10 +829,19 @@ impl ReadCache {
     /// started under 10 s ago.
     pub fn fresh_identity(&self) -> Option<Arc<[String]>> {
         let now = self.now_ms();
-        let poll = self.poll_read();
-        poll.identity_ok_at
-            .filter(|t| now - t < IDENTITY_FRESH_MS)
-            .and(poll.identity.clone())
+        let ids = {
+            let poll = self.poll_read();
+            poll.identity_ok_at
+                .filter(|t| now - t < IDENTITY_FRESH_MS)
+                .and(poll.identity.clone())
+        };
+        #[cfg(test)]
+        AFTER_IDENTITY_SNAPSHOT.with(|hook| {
+            if let Some(run) = hook.take() {
+                run(self);
+            }
+        });
+        ids
     }
 
     /// Alone: true. Clustered: the lag history covers `[V − 10 s, now]` with

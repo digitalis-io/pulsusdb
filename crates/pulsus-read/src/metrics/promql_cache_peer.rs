@@ -357,12 +357,6 @@ pub fn answer_ask(cache: &ReadCache, ask: &Ask, limit: u64) -> Option<Vec<u8>> {
     if *ids != *ask.identity {
         return None;
     }
-    #[cfg(test)]
-    tests::AFTER_IDENTITY.with(|hook| {
-        if let Some(run) = hook.take() {
-            run(cache);
-        }
-    });
     // A2: the entry, from that generation.
     let (e, g2) = cache.lookup_at(&ask.key)?;
     if g2 != g1 {
@@ -501,15 +495,6 @@ mod tests {
     use crate::metrics::read_cache::{
         ENTRY_MAX_AGE_MS, Points, PollRead, ReadCacheConfig, charge, keep,
     };
-
-    /// A database-replacing hook in this thread's next `answer_ask`, run
-    /// between its identity check and its lookup.
-    type Replace = Box<dyn FnOnce(&ReadCache)>;
-
-    thread_local! {
-        pub(super) static AFTER_IDENTITY: std::cell::Cell<Option<Replace>> =
-            const { std::cell::Cell::new(None) };
-    }
 
     fn tenant(t: &str) -> Tenant {
         if t.is_empty() {
@@ -764,8 +749,8 @@ mod tests {
     }
 
     /// **E2 (A1, A2)**: the database is replaced, and the same key filled
-    /// again, between the identity check and the lookup: the new database's
-    /// entry is not sent to an asker of the old one.
+    /// again, as the identity snapshot returns (its lock released): the new
+    /// database's entry is not sent to an asker of the old one.
     #[test]
     fn e2b_an_entry_of_a_replaced_database_is_not_sent() {
         let (cache, clock) = answering_cache();
@@ -788,14 +773,16 @@ mod tests {
             "the old database's entry, before the replacement"
         );
         let refill = k.clone();
-        AFTER_IDENTITY.set(Some(Box::new(move |cache: &ReadCache| {
-            commit_identity(cache, now, "replacement");
-            cache.store(
-                refill,
-                three_series(s, 15_000, s + 60_000, now - 1_000),
-                cache.generation(),
-            );
-        })));
+        crate::metrics::read_cache::AFTER_IDENTITY_SNAPSHOT.set(Some(Box::new(
+            move |cache: &ReadCache| {
+                commit_identity(cache, now, "replacement");
+                cache.store(
+                    refill,
+                    three_series(s, 15_000, s + 60_000, now - 1_000),
+                    cache.generation(),
+                );
+            },
+        )));
         let sent = answer_ask(&cache, &ask, u64::MAX).map(|raw| {
             decode_entry(&raw, &k, &free_reserve())
                 .expect("decodes")
