@@ -30,7 +30,7 @@ use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
 use super::labels::{CompiledMatchers, FallbackReason, LabelledResolution};
-use super::matcher::DataWindow;
+use super::matcher::{DataWindow, MatchOp};
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
 use crate::logql::exec::QueryResult;
@@ -892,22 +892,55 @@ impl MetricsEngine {
         // no single metric name, whose name matchers only the database can
         // decide, or that reads its metric with a regex only the database
         // can decide, declines (`resolution`), so a query ClickHouse answers
-        // never waits for a slot. A pattern past the regex compile ceiling is
-        // refused in resolution.
-        let for_clickhouse = plan
-            .selectors
-            .iter()
-            .zip(&name_match)
-            .any(|(sel, matched)| match matched {
-                None => true,
-                Some(Err(FallbackReason::RegexTooLarge { .. })) | Some(Ok(false)) => false,
-                Some(Err(_)) => true,
-                Some(Ok(true)) => {
-                    super::re2_authority::first_matcher_requiring_re2_authority(&sel.matchers)
-                        .is_some()
-                }
-            });
-        if for_clickhouse {
+        // never waits for a slot.
+        // Resolution reads the selectors in order, and refuses a pattern past
+        // the compile ceiling it meets before any of these declines: the
+        // first selector that declines here is checked against the patterns
+        // resolution compiles before it.
+        let mut declines: Option<(usize, usize)> = None;
+        for (i, (sel, matched)) in plan.selectors.iter().zip(&name_match).enumerate() {
+            let cut = match matched {
+                Some(Err(FallbackReason::RegexTooLarge { .. })) => break,
+                Some(Ok(false)) => None,
+                None | Some(Err(_)) => Some(0),
+                Some(Ok(true)) => sel.matchers.iter().position(|m| {
+                    matches!(m.op, MatchOp::Re | MatchOp::Nre)
+                        && super::re2_authority::pattern_requires_re2_authority(&m.value)
+                }),
+            };
+            if let Some(cut) = cut {
+                declines = Some((i, cut));
+                break;
+            }
+        }
+        if let Some((i, cut)) = declines {
+            let earlier: Vec<&[super::matcher::LabelMatcher]> = plan.selectors[..i]
+                .iter()
+                .zip(&name_match)
+                .filter(|(_, matched)| matches!(matched, Some(Ok(true))))
+                .map(|(sel, _)| sel.matchers.as_slice())
+                .chain(std::iter::once(&plan.selectors[i].matchers[..cut]))
+                .collect();
+            let has_regex = earlier
+                .iter()
+                .flat_map(|ms| ms.iter())
+                .any(|m| matches!(m.op, MatchOp::Re | MatchOp::Nre));
+            let past_ceiling = if has_regex {
+                self.resolver.with_snapshot(tenant, |snap| {
+                    earlier.iter().find_map(|ms| match snap.compile(ms) {
+                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            snap.count_regex_unsupported();
+                            Some(detail)
+                        }
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(detail) = past_ceiling {
+                return fail(too_large(detail));
+            }
             return decline(Outcome::Resolution);
         }
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
