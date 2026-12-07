@@ -114,6 +114,8 @@ const INJECTED_SETTINGS: &[&str] = &[
     "min_insert_block_size_rows",
     "min_insert_block_size_rows_for_materialized_views",
     "optimize_distributed_group_by_sharding_key",
+    // A default-tenant read keeps `org_id = ''` and reads in key order.
+    "optimize_empty_string_comparisons",
     "optimize_read_in_order",
     "optimize_skip_unused_shards",
     // Issue #602 part 3b-1: the trace landing insert runs its views

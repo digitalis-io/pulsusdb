@@ -354,7 +354,7 @@ mod tests {
 
 /// The settings a metrics statement runs under: [`statement_settings`],
 /// kept in demand order when the statement carries a `!` demand.
-fn metric_statement_settings(
+pub(super) fn metric_statement_settings(
     config: &super::TraceReadConfig,
     keeps_final: bool,
     demands: &[String],
