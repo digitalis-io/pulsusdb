@@ -95,9 +95,12 @@ pub(crate) fn next_own_at(
     due_at.max(retry_at)
 }
 
-/// Issue #946: how often a follower's refresh loop polls its source.
+/// Issue #946: how often a follower's refresh loop polls its source:
+/// half a TTL, at most [`FOLLOW_EVERY`], at least 1 ms. A copy is then at
+/// most a source period, its commit, half a TTL and the call old when the
+/// next lands, under the 2 × TTL deadline.
 pub(crate) fn poll_every(ttl: Duration) -> Duration {
-    ttl.min(FOLLOW_EVERY).max(Duration::from_millis(1))
+    (ttl / 2).min(FOLLOW_EVERY).max(Duration::from_millis(1))
 }
 
 /// Issue #946: when the refresh loop next wakes, unix milliseconds: the
@@ -367,8 +370,8 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 ///
 /// Issue #946: with membership on ([`LabelCache::with_peers`]), the loop
 /// first waits for the first round of membership calls, then runs
-/// [`LabelCache::tick`] at each poll, every `ttl` or [`FOLLOW_EVERY`]
-/// whichever is shorter, and also as soon as a tenant's own pass falls due
+/// [`LabelCache::tick`] at each poll ([`poll_every`]), and also as soon as
+/// a tenant's own pass falls due
 /// ([`next_wake_ms`]), so a source passes one `ttl` after its last pass
 /// started at any poll interval.
 pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<()> {
