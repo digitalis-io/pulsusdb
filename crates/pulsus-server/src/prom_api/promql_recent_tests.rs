@@ -1429,6 +1429,72 @@ async fn s13g_a_window_below_the_bound_declines_without_waiting() {
     h.finish().await;
 }
 
+/// **S13h** (b5): a query that will decline without reading the label
+/// cache, here a selector with no single metric name, declines before it
+/// waits for a slot: with every slot taken it is answered by ClickHouse at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13h_a_query_for_clickhouse_does_not_wait_for_a_slot() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::S13H, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let h = Arc::new(h);
+    let gate = Arc::new(Gate::default());
+    let held: Vec<_> = (0..4)
+        .map(|_| {
+            let (h, hook) = (Arc::clone(&h), gate.hook());
+            tokio::spawn(async move {
+                let rc = h.comment("r");
+                let e = h
+                    .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
+                    .await;
+                (rc, H2::ask(&e, &h.tenant, S1_QUERY, t, None).await)
+            })
+        })
+        .collect();
+    wait_for("every slot taken", || h.route.free_slots() == 0).await;
+    gate.wait_until("four evaluations held", |s| s.before == 4)
+        .await;
+    let answered = tokio::time::timeout(
+        Duration::from_secs(5),
+        h.declined(
+            r#"count({__name__=~"m|never"})"#,
+            t,
+            LOOKBACK_15S,
+            Outcome::Resolution,
+            None,
+        ),
+    )
+    .await;
+    // Released before asserting, so a failure does not leave the held
+    // evaluations blocking the runtime's shutdown.
+    gate.release();
+    let oc = h.comment("o");
+    let o = H2::ask(
+        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.tenant,
+        S1_QUERY,
+        t,
+        None,
+    )
+    .await;
+    for task in held {
+        let (rc, r) = task.await.expect("the request");
+        assert!(r == o, "a held request's answer");
+        h.sent.lock().expect("sent").push(Sent {
+            query: S1_QUERY.to_string(),
+            r: rc,
+            o: oc.clone(),
+            expect: Expect::Served,
+        });
+    }
+    answered.expect("answered while every slot was taken");
+    let h = Arc::try_unwrap(h).ok().expect("one owner");
+    h.finish().await;
+}
+
 /// **S13e**: a request dropped while its evaluation waits releases its slot
 /// when the evaluation stops, the cancel reaching the evaluation's
 /// checkpoint; nothing is counted for it.
@@ -2895,9 +2961,10 @@ async fn s29_a_pass_with_nothing_new_mid_request_is_served() {
 
 /// **S30** (b7): on a clustered request, B replies, then B commits a new
 /// matching series, a label-cache pass lists it, A commits a newer sample,
-/// and only then does C reply. B's reply predates both commits, so the
-/// request resolves again, reads A's memory again and asks B and C again:
-/// it is served, and holds all three.
+/// and only then does C reply, with no sample. B's reply predates both
+/// commits, so the request resolves again, reads A's memory again and asks
+/// B and C again; before its second reply C commits a newer sample of the
+/// new series. The request is served, and holds all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
     skip_unless_live!();
@@ -2944,6 +3011,10 @@ async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
     let hold = Arc::clone(h.c.hold.as_ref().expect("C is held"));
     hold.notify_one();
     wait_for("C's first reply", || c_ok(&h) > c_before).await;
+    // C's first reply held no sample. C now commits a newer sample of
+    // `b2`, which only its second reply can hold: the answer depends on
+    // the retry asking C again.
+    h.push_to(2, &[r5("b2", t - 5_000, 20.0)]).await;
     hold.notify_one();
     let r = tokio::time::timeout(Duration::from_secs(30), request)
         .await
@@ -2960,11 +3031,13 @@ async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
     .await;
     let v: serde_json::Value = serde_json::from_slice(&o.bytes).expect("a JSON body");
     assert_eq!(
-        v["data"]["result"][0]["value"][1], "13",
-        "the database holds 13"
+        v["data"]["result"][0]["value"][1], "23",
+        "the database holds 23"
     );
     assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
     assert_eq!(moved(&before, &after), [("served", 1)]);
+    assert_eq!(b_ok(&h), b_before + 2, "B replied to both attempts");
+    assert_eq!(c_ok(&h), c_before + 2, "C replied to both attempts");
     h.h.sent.lock().expect("sent").push(Sent {
         query: q.to_string(),
         r: rc,
