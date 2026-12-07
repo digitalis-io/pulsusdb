@@ -20,7 +20,8 @@
 //! - `range`, `step`: where the handler noted them (PromQL and LogQL
 //!   `query_range`), else `-`.
 //! - `query`: the form body's or the URL's `query` or `q`, credentials
-//!   replaced by `<redacted>` ([`redact`]), quoted and escaped, the whole
+//!   replaced by `<redacted>`, a string literal holding one replaced
+//!   whole ([`redact`]), quoted and escaped, the whole
 //!   field at most [`MAX_QUERY_BYTES`] with `…` when cut
 //!   ([`escaped_field`]); `query_bytes`: its length as sent.
 //! - `read_cache`: `hit`, `miss` or `bypass(<reason>)`; `memory`: `served`
@@ -568,9 +569,73 @@ static SECRETS: LazyLock<[(regex::Regex, &str); 5]> = LazyLock::new(|| {
     ]
 });
 
+/// A credential marker inside a string literal: an authorization scheme
+/// word, a credential name, or what looks like a JSON web token.
+static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)\b(?:basic|bearer|digest|negotiate|ntlm|hoba|mutual|vapid|scram-[a-z0-9-]+|",
+        r"aws4-hmac-sha256)\b|authorization|passw(?:or)?d|secret|token|api[ _-]?key|",
+        r"session|cookie|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
+    ))
+    .expect("a valid pattern")
+});
+
+/// A credential name and a comparison just before a string literal, as in
+/// `password="…"` or `token=~"…"`.
+static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r#"(?i)(?:authorization|passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|"#,
+        r#"private[_-]?key|session|cookie)[a-z0-9_\-]*["']?\s*(?:=~|!~|!=|=|:)\s*$"#
+    ))
+    .expect("a valid pattern")
+});
+
 /// `query` with what looks like a credential replaced by `<redacted>`.
+///
+/// The query is read as text and string literals (`"…"` and `'…'` with
+/// backslash escapes, `` `…` `` raw, an unclosed one running to the end). A
+/// literal that holds a [`MARKER`], or follows a [`NAMED`] comparison, is
+/// replaced whole by `"<redacted>"`, so nothing inside it survives,
+/// whatever its shape. A literal with neither is kept. The text between
+/// literals keeps the pattern redaction of [`SECRETS`].
 fn redact(query: &str) -> String {
-    let mut out = query.to_string();
+    let mut out = String::with_capacity(query.len());
+    let mut rest = query;
+    while let Some(start) = rest.find(['"', '\'', '`']) {
+        let (text, from) = rest.split_at(start);
+        let end = literal_end(from);
+        let literal = &from[..end];
+        out.push_str(&redact_text(text));
+        if MARKER.is_match(literal) || NAMED.is_match(text) {
+            out.push_str("\"<redacted>\"");
+        } else {
+            out.push_str(literal);
+        }
+        rest = &from[end..];
+    }
+    out.push_str(&redact_text(rest));
+    out
+}
+
+/// The length of the string literal `from` starts, its closing quote
+/// included; all of `from` when it is not closed.
+fn literal_end(from: &str) -> usize {
+    let b = from.as_bytes();
+    let quote = b[0];
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quote != b'`' => i += 2,
+            c if c == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// `text`, outside any literal, with [`SECRETS`] replaced.
+fn redact_text(text: &str) -> String {
+    let mut out = text.to_string();
     for (re, with) in SECRETS.iter() {
         if re.is_match(&out) {
             out = re.replace_all(&out, *with).into_owned();
