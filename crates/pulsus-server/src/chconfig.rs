@@ -326,7 +326,8 @@ pub(crate) fn profile_writer_tables_from(config: &Config) -> ProfileWriterTables
 /// ([`pulsus_write::writer::CLAIM_INSERT_BOUND`]) for the insert to start,
 /// `PULSUS_QUERY_TIMEOUT` for it to commit on every shard, and 60 s more —
 /// 30 s for a replica the cache's replica guard still reads, 30 s of clock
-/// difference between writer and reader. 300 s at the defaults.
+/// difference between writer and reader. 300 s at the defaults. It is also
+/// how far behind the watermark the feed's settled slice runs.
 /// `staleness_multiplier` is the documented constant
 /// ([`pulsus_read::DEFAULT_STALENESS_MULTIPLIER`], task-manager resolution
 /// #2 on issue #30), not yet promoted to a config field.

@@ -128,17 +128,28 @@ pub fn label_index_build_query(
 }
 
 /// The label cache's feed (issue #880, `super::refresh`): the series
-/// registrations — `metric_landing`'s kind-2 rows — received from
-/// `from_ms` on. The landing table is partitioned by `received_ms`'s hour,
-/// so the bound prunes every older part.
-pub fn label_index_feed_query(tenant: &Tenant, landing_table: &str, from_ms: i64) -> String {
+/// registrations — `metric_landing`'s kind-2 rows — received in the fresh
+/// range `[fresh_from_ms, ∞)` or the settled slice `[from_ms,
+/// settled_to_ms)` (issue #913). The landing table is partitioned by
+/// `received_ms`'s hour, so `received_ms >= from_ms` prunes every older
+/// part. Each range is named by minute on the key's element (`/` truncates, as `intDiv` does), and exactly.
+#[rustfmt::skip] // keeps the argument list on one line
+pub fn label_index_feed_query(
+    tenant: &Tenant,
+    landing_table: &str,
+    from_ms: i64,
+    fresh_from_ms: i64,
+    settled_to_ms: i64,
+) -> String {
     format!(
         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
          FROM {landing_table}\n\
          WHERE kind = 2\n\
          \x20 AND org_id = {}\n\
-         \x20 AND received_ms >= {from_ms}",
-        tenant.sql_literal()
+         \x20 AND received_ms >= {from_ms}\n\
+         \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= {}\n\
+         \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= {} AND if(kind = 2, intDiv(received_ms, 60000), 0) <= {}))\n\x20 AND (received_ms >= {fresh_from_ms} OR received_ms < {settled_to_ms})",
+        tenant.sql_literal(), fresh_from_ms / 60_000, from_ms / 60_000, (settled_to_ms - 1) / 60_000
     )
 }
 
@@ -2046,7 +2057,7 @@ mod tests {
             s2,
             by_names,
             label_index_build_query(&no_tenant(), "metric_labels", 0, 1),
-            label_index_feed_query(&no_tenant(), "metric_landing", 0),
+            label_index_feed_query(&no_tenant(), "metric_landing", 0, 0, 0),
         ] {
             assert!(!sql.contains("JOIN"), "{sql}");
         }
@@ -2395,15 +2406,69 @@ WHERE org_id = 'tenant-q'
                     label_index_feed_query(
                         &tenant,
                         &format!("metric_landing{dist}"),
-                        1_788_823_620_000,
+                        1_788_823_320_000,
+                        1_788_823_590_000,
+                        1_788_823_380_000,
                     ),
                     format!(
                         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
                          FROM metric_landing{dist}\n\
                          WHERE kind = 2\n\
                          \x20 AND org_id = {org}\n\
-                         \x20 AND received_ms >= 1788823620000"
+                         \x20 AND received_ms >= 1788823320000\n\
+                         \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= 29813726\n\
+                         \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= 29813722 AND if(kind = 2, intDiv(received_ms, 60000), 0) <= 29813722))\n\
+                         \x20 AND (received_ms >= 1788823590000 OR received_ms < 1788823380000)"
                     )
+                );
+            }
+        }
+    }
+
+    /// Issue #913 part 4: the feed's minute bounds are ClickHouse's
+    /// `intDiv`, which truncates toward zero, so no receipt time, negative
+    /// ones included, is inside its exact range but outside the minute
+    /// terms. `intDiv(r, 60000)` is modelled by Rust's `/` on `i64`.
+    #[test]
+    fn the_feed_minute_bounds_truncate_toward_zero_as_int_div_does() {
+        let sql = label_index_feed_query(&no_tenant(), "metric_landing", -90_000, -30_000, -60_000);
+        assert!(
+            sql.ends_with(
+                "  AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= 0\n\
+                 \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= -1 AND if(kind = 2, intDiv(received_ms, 60000), 0) <= -1))\n\
+                 \x20 AND (received_ms >= -30000 OR received_ms < -60000)"
+            ),
+            "{sql}"
+        );
+        // The number after the first occurrence of `key` in `sql`.
+        fn bound(sql: &str, key: &str) -> i64 {
+            let at = sql.find(key).unwrap_or_else(|| panic!("{key:?} in {sql}")) + key.len();
+            let rest = &sql[at..];
+            let end = rest
+                .find(|c: char| c != '-' && !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse().expect("a minute")
+        }
+        for (from, fresh, settled_to) in [
+            (-400_000, -130_000, -340_000),
+            (-90_000, -30_000, -60_000),
+            (-330_000, -60_000, -30_000),
+            (-200_001, 70_001, 59_999),
+        ] {
+            let sql =
+                label_index_feed_query(&no_tenant(), "metric_landing", from, fresh, settled_to);
+            let fresh_min = bound(
+                &sql,
+                "\n  AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= ",
+            );
+            let from_min = bound(&sql, "OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= ");
+            let last_min = bound(&sql, "intDiv(received_ms, 60000), 0) <= ");
+            for r in (from - 120_000..fresh + 120_000).step_by(1_000) {
+                let exact = r >= from && (r >= fresh || r < settled_to);
+                let e = r / 60_000;
+                assert!(
+                    !exact || e >= fresh_min || (e >= from_min && e <= last_min),
+                    "receipt {r} is in the exact ranges but not the minute terms: {sql}"
                 );
             }
         }

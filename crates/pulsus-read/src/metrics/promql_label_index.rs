@@ -272,8 +272,8 @@ pub struct LabelIndex {
     /// `floor_to_activity_bucket(now - window)` of the last committed pass
     /// that moved it: the covered-from edge.
     pub(crate) covered_from_ms: i64,
-    /// The start of the last committed pass; the next feed reads the
-    /// registrations received since it, less the overlap.
+    /// The start of the last committed pass; the next feed's ranges are
+    /// measured from it ([`super::refresh::PassKind::Feed`]).
     pub(crate) watermark_ms: i64,
     symbols: Symbols,
     fps: SegVec<Fingerprint>,
