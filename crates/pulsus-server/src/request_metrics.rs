@@ -57,6 +57,8 @@ pub(crate) const ROUTE_TEMPLATES: &[&str] = &[
     "/adhocprofiles.v1.AdHocProfileService/Upload",
     "/admin/",
     "/admin/admin.css",
+    "/admin/api/v1/cluster",
+    "/admin/api/v1/cluster/leave",
     "/admin/api/v1/config",
     "/admin/api/v1/database",
     "/admin/api/v1/setup/bundle",
@@ -665,7 +667,7 @@ mod tests {
             ROUTE_TEMPLATES.windows(2).all(|w| w[0] < w[1]),
             "{ROUTE_TEMPLATES:?}"
         );
-        assert_eq!(ROUTE_TEMPLATES.len(), 146);
+        assert_eq!(ROUTE_TEMPLATES.len(), 148);
         assert!(
             ROUTE_TEMPLATES
                 .iter()

@@ -1,9 +1,10 @@
 //! Issue #946: the label cache shared between servers, through the binary.
 //! Three `pulsusdb` processes in mode `all` over one database, **A**, **B**
-//! and **C**, each with the same three-entry `PULSUS_PEERS` (A first) and
-//! `PULSUS_CACHE_TTL=2s`; and **Z** without `PULSUS_PEERS`, which reads
-//! ClickHouse for its own label cache. A is the source of B and C while it
-//! runs; they copy its label cache and send no label cache statement.
+//! and **C** (members `a`, `b` and `c`), each with a three-entry
+//! `PULSUS_PEERS` and `PULSUS_CACHE_TTL=2s`; and **Z** without
+//! `PULSUS_PEERS`, which reads ClickHouse for its own label cache. A, whose
+//! name sorts first, is the source of B and C while it runs; they copy its
+//! label cache and send no label cache statement.
 //!
 //! Gated by `PULSUS_TEST_CLICKHOUSE=1`:
 //!
@@ -167,7 +168,17 @@ impl Drop for Server {
 }
 
 impl Server {
+    /// [`Server::launch`], then [`Server::wait_ready`].
     fn spawn(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Self {
+        let server = Self::launch(port, db, env);
+        Self::wait_ready(&[&server]);
+        server
+    }
+
+    /// Starts the process and returns at once: a member of a cluster is
+    /// ready only once the others list it, so a rig launches every server
+    /// before it waits.
+    fn launch(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pulsusdb"));
         cmd.env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
@@ -180,19 +191,29 @@ impl Server {
             cmd.env(k, v);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
-        let server = Server { child, port };
+        Server { child, port }
+    }
+
+    /// Waits until every one of `servers` answers `/ready` 200 (60 s).
+    fn wait_ready(servers: &[&Server]) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if try_http(port, "GET", "/ready", &[], b"").map(|r| r.status) == Some(200) {
-                break;
+            let waiting: Vec<u16> = servers
+                .iter()
+                .filter(|s| {
+                    try_http(s.port, "GET", "/ready", &[], b"").map(|r| r.status) != Some(200)
+                })
+                .map(|s| s.port)
+                .collect();
+            if waiting.is_empty() {
+                return;
             }
             assert!(
                 Instant::now() < deadline,
-                "port {port}: /ready never reached 200"
+                "ports {waiting:?}: /ready never reached 200"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        server
     }
 
     /// A counter of `/metrics` whose labels include every pair of `labels`;
@@ -331,32 +352,44 @@ struct Rig {
     api: [u16; 3],
     peer: [u16; 3],
     db: live_db::ScopedDb,
+    /// Per server, the order of its list, as indexes into [`NAMES`].
+    orders: [[usize; 3]; 3],
 }
 
 impl Rig {
-    /// A, B, C and Z over `db`, on `base`.. `base + 6`. Each test's block
-    /// is below 32,768, where Linux's ephemeral ports start, so no
-    /// outgoing connection holds one.
+    /// A, B, C and Z over `db`, on `base`.. `base + 6`, every server's list
+    /// `a,b,c`. Each test's block is below 32,768, where Linux's ephemeral
+    /// ports start, so no outgoing connection holds one.
     fn start(db: live_db::ScopedDb, base: u16) -> Rig {
+        Self::start_ordered(db, base, [[0, 1, 2]; 3])
+    }
+
+    /// [`Rig::start`] with server `i`'s list in the order `orders[i]`. Every
+    /// server is launched before any is waited for: a member is ready only
+    /// once the others list it.
+    fn start_ordered(db: live_db::ScopedDb, base: u16, orders: [[usize; 3]; 3]) -> Rig {
         let api = [base, base + 1, base + 2];
         let peer = [base + 3, base + 4, base + 5];
-        let servers: [Option<Server>; 3] =
-            std::array::from_fn(|i| Some(Server::spawn(api[i], &db, &Self::env(&peer, i))));
-        let z = Server::spawn(base + 6, &db, &[]);
+        let abc: [Server; 3] =
+            std::array::from_fn(|i| Server::launch(api[i], &db, &Self::env(&peer, i, &orders[i])));
+        let z = Server::launch(base + 6, &db, &[]);
+        Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
         Rig {
-            servers,
+            servers: abc.map(Some),
             z,
             api,
             peer,
             db,
+            orders,
         }
     }
 
-    /// Server `i`'s environment: the three-entry list, A first, and its
+    /// Server `i`'s environment: the three-entry list in `order`, and its
     /// own name.
-    fn env(peer: &[u16; 3], i: usize) -> Vec<(String, String)> {
-        let list = (0..3)
-            .map(|j| format!("{}=127.0.0.1:{}", NAMES[j], peer[j]))
+    fn env(peer: &[u16; 3], i: usize, order: &[usize; 3]) -> Vec<(String, String)> {
+        let list = order
+            .iter()
+            .map(|&j| format!("{}=127.0.0.1:{}", NAMES[j], peer[j]))
             .collect::<Vec<_>>()
             .join(",");
         vec![
@@ -376,7 +409,7 @@ impl Rig {
         self.servers[i] = Some(Server::spawn(
             self.api[i],
             &self.db,
-            &Self::env(&self.peer, i),
+            &Self::env(&self.peer, i, &self.orders[i]),
         ));
     }
 
@@ -558,13 +591,16 @@ fn loaded(db: live_db::ScopedDb, base: u16) -> (Rig, i64) {
     (r, t)
 }
 
-/// **L1**: B and C send no label cache statement and list what A lists.
+/// **L1**: B and C send no label cache statement and list what A lists,
+/// whatever order each server's list is in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn followers_send_no_label_statement_and_list_what_the_source_lists() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l1_it")).await;
     let copies = |r: &Rig, i: usize| r.server(i).copies("full") + r.server(i).copies("delta");
-    let r = Rig::start(db, 32_100);
+    // Each server's list in another order: A `a,b,c`, B `c,a,b`, C
+    // `b,c,a`. Only the names decide the source.
+    let r = Rig::start_ordered(db, 32_100, [[0, 1, 2], [2, 0, 1], [1, 2, 0]]);
     let copied = [copies(&r, 1), copies(&r, 2)];
     let t = r.load();
     within("the fixture listed", Duration::from_secs(10), || {

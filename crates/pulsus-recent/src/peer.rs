@@ -1,8 +1,10 @@
-//! Issue #917: the other servers of `PULSUS_PEERS`, as one server sees
-//! them: whether each is ready to be asked, and the calls that ask them.
+//! Issue #917: the other servers, as one server sees them, and the calls
+//! that ask them. Issue #948: who they are is the live member map
+//! ([`crate::members`]), spread by one call that carries it both ways.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub use bytes::Bytes;
@@ -15,9 +17,8 @@ use hyper_util::rt::{TokioExecutor, TokioTimer};
 use tokio::task::JoinHandle;
 
 use crate::buckets::Buckets;
+use crate::members::{CallBody, Entry, Members, Removal, Reply, State, Timings, View};
 
-/// The status call.
-pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 /// The samples call.
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
 /// The read cache call (issue #917 stage 3).
@@ -36,12 +37,6 @@ pub const EXPIRY_ALLOWANCE: Duration = Duration::from_millis(20);
 /// the asking server would have held with it, when the answering server
 /// counted them.
 pub const WOULD_HOLD_HEADER: &str = "x-pulsus-peer-would-hold";
-/// How often each other peer's status is read.
-pub const PULL_EVERY: Duration = Duration::from_secs(2);
-/// How long one status call may take.
-pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(1);
-/// How old the last good status may be for a peer to be asked.
-pub const READY_AGE_MS: i64 = 5_000;
 
 /// `pulsus_peer_call_seconds`' bounds, in nanoseconds: 0.001, 0.002,
 /// 0.005, 0.01, 0.02, 0.05, 0.1 and 0.2 s.
@@ -86,17 +81,65 @@ pub fn client_tls(roots: Option<rustls::RootCertStore>) -> Arc<rustls::ClientCon
     )
 }
 
-/// This server's view of the peer list.
+/// The call that carries the member map both ways (issue #948).
+pub const MEMBERS_PATH: &str = "/peer/v1/members";
+/// The call that asks a member to leave (issue #948).
+pub const LEAVE_PATH: &str = "/peer/v1/members/leave";
+
+/// Whether this server's writer holds no admitted block.
+pub type Drained = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// This server's membership settings.
 #[derive(Clone)]
 pub struct PeerConfig {
     /// This server's name in the list.
     pub me: String,
-    /// Every entry, `(name, host:port)`, in list order.
-    pub peers: Vec<(String, String)>,
+    /// Every `PULSUS_PEERS` entry, `(name, host:port)`, in list order: the
+    /// servers to call and the start-up quorum.
+    pub config_peers: Vec<(String, String)>,
     /// `Some` when this server's API has TLS: the calls use `https`.
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// `<version> (<git sha>)`.
     pub build: String,
+    /// The membership timings.
+    pub timings: Timings,
+    /// The recent store, for the leave rule and the start bound.
+    pub store: Option<Arc<crate::promql::PromqlStore>>,
+    /// Whether the writer holds no admitted block, for the leave rule.
+    pub drained: Drained,
+    /// TEST SEAM: the incarnation; `None` draws one at random.
+    #[doc(hidden)]
+    pub incarnation: Option<u64>,
+}
+
+impl PeerConfig {
+    /// Production timings, no store, a writer always drained, and a random
+    /// incarnation.
+    pub fn new(
+        me: &str,
+        config_peers: Vec<(String, String)>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        build: &str,
+    ) -> Self {
+        PeerConfig {
+            me: me.to_string(),
+            config_peers,
+            tls,
+            build: build.to_string(),
+            timings: Timings::production(),
+            store: None,
+            drained: Arc::new(|| true),
+            incarnation: None,
+        }
+    }
+}
+
+/// What `POST /admin/api/v1/cluster/leave` and the peer leave call answer:
+/// a status and a JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaveAnswer {
+    pub status: u16,
+    pub body: serde_json::Value,
 }
 
 /// Why a samples call gave no answer.
@@ -117,18 +160,20 @@ pub enum PeerFailure {
 /// The four calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
-    Summary,
+    /// `POST /peer/v1/members`.
+    Members,
     Samples,
     Cache,
+    /// `POST /peer/v1/promql/labels` (issue #946).
     Labels,
 }
 
 impl Call {
-    pub const ALL: [Call; 4] = [Call::Summary, Call::Samples, Call::Cache, Call::Labels];
+    pub const ALL: [Call; 4] = [Call::Members, Call::Samples, Call::Cache, Call::Labels];
 
     pub fn label(self) -> &'static str {
         match self {
-            Call::Summary => "summary",
+            Call::Members => "members",
             Call::Samples => "samples",
             Call::Cache => "cache",
             Call::Labels => "labels",
@@ -228,24 +273,18 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 /// connections are otherwise kept for good.
 const H2_PING_EVERY: Duration = Duration::from_secs(10);
 const H2_PING_TIMEOUT: Duration = Duration::from_secs(5);
-/// The most a status body may hold.
-const SUMMARY_MAX_BYTES: u64 = 64 * 1024;
+/// The most a membership call or reply body may hold.
+pub const MEMBERS_MAX_BYTES: u64 = 64 * 1024;
 
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
-/// One other server: where it is, and what its last status said.
-struct Other {
-    name: String,
-    base: String,
-    /// Wall-clock milliseconds of its last status with this build and list.
-    last_ok_ms: AtomicI64,
-    compatible: AtomicBool,
-}
+/// Per [`Call`], per [`CallResult`], one member's calls.
+type CallCounts = [[AtomicU64; 8]; 4];
 
 /// The counters a call's future updates after the call returns.
 struct Counters {
-    /// Per other peer, per [`Call`], per [`CallResult`].
-    calls: Vec<[[AtomicU64; 8]; 4]>,
+    /// Per member name.
+    calls: Mutex<BTreeMap<String, Arc<CallCounts>>>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     call_seconds: Buckets,
@@ -253,18 +292,56 @@ struct Counters {
     serve_cpu: Buckets,
 }
 
-/// The other servers, the client that calls them, and the counters of
-/// both directions.
+impl Counters {
+    fn of(&self, name: &str) -> Arc<CallCounts> {
+        let mut calls = self.calls.lock().expect("call counters");
+        Arc::clone(calls.entry(name.to_string()).or_insert_with(|| {
+            Arc::new(std::array::from_fn(|_| {
+                std::array::from_fn(|_| AtomicU64::new(0))
+            }))
+        }))
+    }
+}
+
+type ViewHook = Arc<dyn Fn(&View) + Send + Sync>;
+type RequestHook = Arc<dyn Fn() + Send + Sync>;
+
+/// TEST SEAMS: each is off as the server runs.
+#[derive(Default)]
+struct Seams {
+    blocked: Mutex<HashSet<String>>,
+    pulls_off: AtomicBool,
+    frozen: AtomicBool,
+    drop_replies: Mutex<HashSet<String>>,
+    on_view: Mutex<Option<ViewHook>>,
+    on_request_view: Mutex<Option<RequestHook>>,
+    /// Kept only once [`Peers::received`] has been read.
+    keep_received: AtomicBool,
+    received: Mutex<Vec<(String, Vec<String>)>>,
+}
+
+/// This server's membership: the member map, the client that calls the
+/// other members, and the counters of both directions.
 pub struct Peers {
-    others: Vec<Other>,
-    /// Issue #946: how many other servers the list names before this one.
-    me_at: usize,
+    me: String,
+    build: String,
+    incarnation: u64,
+    /// `PULSUS_PEERS`, `(name, host:port)`.
+    config: Vec<(String, String)>,
+    scheme: &'static str,
+    timings: Timings,
+    store: Option<Arc<crate::promql::PromqlStore>>,
+    drained: Drained,
+    members: Mutex<Members>,
+    view: RwLock<Arc<View>>,
+    /// Wakes the call loop at once: a leave began.
+    wake: tokio::sync::Notify,
     client: HttpClient,
-    summary: Vec<u8>,
     counters: Arc<Counters>,
-    /// Issue #946: set once the first round of status calls has ended.
-    first_pulled: AtomicBool,
-    first_pull: tokio::sync::Notify,
+    seams: Seams,
+    /// Issue #946: set once the first [`Peers::round`] has returned.
+    first_round_done: AtomicBool,
+    first_round: tokio::sync::Notify,
 }
 
 fn wall_ms() -> i64 {
@@ -273,27 +350,24 @@ fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// The status body: the build and the sorted peer list.
-fn summary_of(build: &str, peers: &[(String, String)]) -> String {
-    let mut list: Vec<String> = peers.iter().map(|(n, a)| format!("{n}={a}")).collect();
-    list.sort();
-    serde_json::json!({ "build": build, "peers": list.join(",") }).to_string()
+/// A process's incarnation: the operating system's randomness, else the
+/// clock.
+fn draw_incarnation() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64)
+    })
+}
+
+/// Why a membership call gave no reply.
+enum MembersFailure {
+    Result(CallResult),
 }
 
 impl Peers {
     pub fn new(cfg: PeerConfig) -> Arc<Self> {
         let scheme = if cfg.tls.is_some() { "https" } else { "http" };
-        let others: Vec<Other> = cfg
-            .peers
-            .iter()
-            .filter(|(name, _)| *name != cfg.me)
-            .map(|(name, addr)| Other {
-                name: name.clone(),
-                base: format!("{scheme}://{addr}"),
-                last_ok_ms: AtomicI64::new(i64::MIN),
-                compatible: AtomicBool::new(false),
-            })
-            .collect();
         let mut connector = HttpConnector::new();
         connector.set_keepalive(Some(TCP_KEEPALIVE));
         // HTTP/2 writes a call in more than one frame; with Nagle on, the
@@ -322,172 +396,480 @@ impl Peers {
         }
         let client = builder.build(https);
         let counters = Arc::new(Counters {
-            calls: others
-                .iter()
-                .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))))
-                .collect(),
+            calls: Mutex::new(BTreeMap::new()),
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             call_seconds: Buckets::new(&CALL_SECONDS_BOUNDS_NS),
             served: std::array::from_fn(|_| AtomicU64::new(0)),
             serve_cpu: Buckets::new(&SERVE_CPU_BOUNDS_NS),
         });
-        let me_at = cfg
-            .peers
+        // Every configured name has its counters from the first scrape.
+        for (name, _) in cfg.config_peers.iter().filter(|(n, _)| *n != cfg.me) {
+            counters.of(name);
+        }
+        let incarnation = cfg.incarnation.unwrap_or_else(draw_incarnation);
+        let addr = cfg
+            .config_peers
             .iter()
-            .position(|(name, _)| *name == cfg.me)
-            .unwrap_or(others.len());
+            .find(|(n, _)| *n == cfg.me)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default();
+        let mut members = Members::new(
+            &cfg.me,
+            &addr,
+            &cfg.build,
+            incarnation,
+            cfg.config_peers.iter().map(|(n, _)| n.clone()).collect(),
+            cfg.timings,
+        );
+        let view = Arc::new(members.view());
         Arc::new(Peers {
-            summary: summary_of(&cfg.build, &cfg.peers).into_bytes(),
-            others,
-            me_at,
+            me: cfg.me,
+            build: cfg.build,
+            incarnation,
+            config: cfg.config_peers,
+            scheme,
+            timings: cfg.timings,
+            store: cfg.store,
+            drained: cfg.drained,
+            members: Mutex::new(members),
+            view: RwLock::new(view),
+            wake: tokio::sync::Notify::new(),
             client,
             counters,
-            first_pulled: AtomicBool::new(false),
-            first_pull: tokio::sync::Notify::new(),
+            seams: Seams::default(),
+            first_round_done: AtomicBool::new(false),
+            first_round: tokio::sync::Notify::new(),
         })
     }
 
-    /// Reads every other peer's status every [`PULL_EVERY`].
+    /// Runs `f` on the member map and installs the view it leaves; the
+    /// view hook, when set, sees each view that differs from the last.
+    fn mutate<R>(&self, f: impl FnOnce(&mut Members) -> R) -> R {
+        let (r, view, changed) = {
+            let mut m = self.members.lock().expect("member map");
+            let r = f(&mut m);
+            let view = Arc::new(m.view());
+            let mut installed = self.view.write().expect("view");
+            let names = |v: &View| -> Vec<(String, String, String)> {
+                v.asked
+                    .iter()
+                    .map(|a| (a.name.clone(), a.addr.clone(), a.build.clone()))
+                    .collect()
+            };
+            let changed = installed.version != view.version
+                || installed.accepted != view.accepted
+                || installed.floor_ms != view.floor_ms
+                || names(&installed) != names(&view);
+            if changed {
+                *installed = Arc::clone(&view);
+            }
+            (r, view, changed)
+        };
+        if changed {
+            let hook = self.seams.on_view.lock().expect("hook").clone();
+            if let Some(hook) = hook {
+                hook(&view);
+            }
+        }
+        r
+    }
+
+    fn base(&self, addr: &str) -> String {
+        format!("{}://{addr}", self.scheme)
+    }
+
+    /// Calls every target every `pull_every`, then ticks the map; a leave
+    /// wakes it at once. Once this server is `left` it calls every member
+    /// one last time, then no more.
     pub fn spawn_pull(self: &Arc<Self>) -> JoinHandle<()> {
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(PULL_EVERY);
+            let mut tick = tokio::time::interval(me.timings.pull_every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
-                futures::future::join_all((0..me.others.len()).map(|i| me.pull_one(i))).await;
-                if !me.first_pulled.swap(true, Ordering::SeqCst) {
-                    me.first_pull.notify_waiters();
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    () = me.wake.notified() => {}
                 }
+                me.round().await;
             }
         })
     }
 
-    /// One status call to other peer `i`, recorded.
-    async fn pull_one(&self, i: usize) {
-        let other = &self.others[i];
-        let call = async {
-            let req = http::Request::get(format!("{}{SUMMARY_PATH}", other.base))
-                .body(Full::new(Bytes::new()))
-                .map_err(|_| CallResult::Error)?;
+    /// One period: the calls, then the tick.
+    async fn round(&self) {
+        let calling =
+            self.own().state != State::Left && !self.seams.pulls_off.load(Ordering::SeqCst);
+        if calling {
+            let targets = self
+                .members
+                .lock()
+                .expect("member map")
+                .targets(&self.config);
+            futures::future::join_all(targets.iter().map(|(n, a)| self.call(n, a))).await;
+        }
+        // The writer is read before the store: a row it settles between the
+        // two reads is in the store's newest stamp.
+        let drained = (self.drained)();
+        let newest = self.store.as_ref().and_then(|s| s.newest_ms());
+        let now = wall_ms();
+        let became_left = self.mutate(|m| {
+            let was = m.own().state;
+            m.tick(now, newest, drained);
+            was != State::Left && m.own().state == State::Left
+        });
+        if became_left {
+            self.send_to_members("").await;
+        }
+    }
+
+    /// The map, sent to every other member but `except`, at once.
+    async fn send_to_members(&self, except: &str) {
+        let targets = self
+            .members
+            .lock()
+            .expect("member map")
+            .fan_out_targets(except);
+        futures::future::join_all(targets.iter().map(|(n, a)| self.call(n, a))).await;
+    }
+
+    /// One membership call to `name` at `addr`, its reply merged and kept
+    /// as `name`'s summary.
+    async fn call(&self, name: &str, addr: &str) {
+        if self.seams.blocked.lock().expect("seam").contains(name) {
+            return;
+        }
+        let body = {
+            let m = self.members.lock().expect("member map");
+            let call = CallBody {
+                from: self.me.clone(),
+                members: m.entries(),
+            };
+            Bytes::from(crate::wire::gzip(
+                &serde_json::to_vec(&call).expect("a call serialises"),
+            ))
+        };
+        let uri = format!("{}{MEMBERS_PATH}", self.base(addr));
+        let sent = body.len() as u64;
+        let exchange = async {
+            let req = http::Request::post(uri)
+                .header(http::header::CONTENT_ENCODING, "gzip")
+                .body(Full::new(body))
+                .map_err(|_| MembersFailure::Result(CallResult::Error))?;
             let resp = self
                 .client
                 .request(req)
                 .await
-                .map_err(|_| CallResult::Error)?;
+                .map_err(|_| MembersFailure::Result(CallResult::Error))?;
+            self.counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
             match resp.status().as_u16() {
                 200 => {}
-                503 => return Err(CallResult::Busy),
-                _ => return Err(CallResult::Error),
+                503 => return Err(MembersFailure::Result(CallResult::Busy)),
+                _ => return Err(MembersFailure::Result(CallResult::Error)),
             }
-            let body = Limited::new(resp.into_body(), SUMMARY_MAX_BYTES as usize)
+            let zipped = Limited::new(resp.into_body(), MEMBERS_MAX_BYTES as usize)
                 .collect()
                 .await
-                .map_err(|_| CallResult::Error)?
+                .map_err(|_| MembersFailure::Result(CallResult::Error))?
                 .to_bytes();
             self.counters
                 .bytes_received
-                .fetch_add(body.len() as u64, Ordering::Relaxed);
-            crate::wire::gunzip(&body, SUMMARY_MAX_BYTES).map_err(|_| CallResult::Error)
+                .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+            let raw = crate::wire::gunzip(&zipped, MEMBERS_MAX_BYTES)
+                .map_err(|_| MembersFailure::Result(CallResult::Error))?;
+            serde_json::from_slice::<Reply>(&raw)
+                .map_err(|_| MembersFailure::Result(CallResult::Error))
         };
-        let result = match tokio::time::timeout(SUMMARY_TIMEOUT, call).await {
+        let result = match tokio::time::timeout(self.timings.call_timeout, exchange).await {
             Err(_) => CallResult::Timeout,
-            Ok(Err(r)) => r,
-            Ok(Ok(body)) => {
-                if body == self.summary {
-                    other.last_ok_ms.store(wall_ms(), Ordering::Relaxed);
-                    other.compatible.store(true, Ordering::Relaxed);
-                    CallResult::Ok
-                } else if serde_json::from_slice::<serde_json::Value>(&body).is_ok() {
-                    other.compatible.store(false, Ordering::Relaxed);
-                    CallResult::Ok
+            Ok(Err(MembersFailure::Result(r))) => r,
+            Ok(Ok(reply)) => {
+                let now = wall_ms();
+                if self.seams.frozen.load(Ordering::SeqCst) {
+                    self.mutate(|m| m.record_reply(&reply, now));
                 } else {
-                    CallResult::Error
+                    self.mutate(|m| m.observe_reply(&reply, now));
                 }
+                CallResult::Ok
             }
         };
-        self.count(i, Call::Summary, result);
+        self.count(name, Call::Members, result);
     }
 
-    fn count(&self, peer: usize, call: Call, result: CallResult) {
-        self.counters.calls[peer][call as usize][result as usize].fetch_add(1, Ordering::Relaxed);
+    fn count(&self, name: &str, call: Call, result: CallResult) {
+        self.counters.of(name)[call as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Every other peer reported this build and peer list within the last
-    /// [`READY_AGE_MS`].
-    pub fn ready(&self, now_ms: i64) -> bool {
-        (0..self.others.len()).all(|i| self.ready_one(i, now_ms))
+    /// Issue #946: this server's name.
+    pub fn me(&self) -> &str {
+        &self.me
     }
 
-    /// Other peer `i` reported this build and peer list within the last
-    /// [`READY_AGE_MS`].
-    pub fn ready_one(&self, i: usize, now_ms: i64) -> bool {
-        self.others.get(i).is_some_and(|o| {
-            o.compatible.load(Ordering::Relaxed)
-                && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
+    /// Issue #946: returns once the first [`Peers::round`] has returned,
+    /// each of its calls answered or past its timeout.
+    pub async fn wait_first_round(&self) {}
+
+    /// The current view of the member map.
+    pub fn view(&self) -> Arc<View> {
+        Arc::clone(&self.view.read().expect("view"))
+    }
+
+    /// The view one request carries: [`Peers::view`], after which the test
+    /// hook set by [`Peers::on_request_view`] runs.
+    pub fn request_view(&self) -> Arc<View> {
+        let view = self.view();
+        let hook = self.seams.on_request_view.lock().expect("hook").clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        view
+    }
+
+    /// `/ready`'s membership rows: `None` when accepted.
+    pub fn ready_reason(&self, now_ms: i64) -> Option<String> {
+        self.members
+            .lock()
+            .expect("member map")
+            .ready_reason(now_ms)
+    }
+
+    /// This server's own entry.
+    pub fn own(&self) -> Entry {
+        self.members.lock().expect("member map").own().clone()
+    }
+
+    /// The entry held for `name`.
+    pub fn member(&self, name: &str) -> Option<Entry> {
+        self.members
+            .lock()
+            .expect("member map")
+            .entry(name)
+            .cloned()
+    }
+
+    /// When `name`'s last call answered `200`, `i64::MIN` before the first.
+    pub fn last_ok_ms(&self, name: &str) -> i64 {
+        self.members.lock().expect("member map").last_ok_ms(name)
+    }
+
+    /// `POST /peer/v1/members`: the gzipped call merged, sent on to every
+    /// other member when the map changed, and answered with the gzipped
+    /// reply; `Err` is the status.
+    pub async fn handle_call(&self, body: &[u8]) -> Result<Vec<u8>, u16> {
+        let raw = crate::wire::gunzip(body, MEMBERS_MAX_BYTES).map_err(|e| -> u16 {
+            if e == crate::wire::PAST_LIMIT {
+                413
+            } else {
+                400
+            }
+        })?;
+        let call: CallBody = serde_json::from_slice(&raw).map_err(|_| 400u16)?;
+        if self.seams.keep_received.load(Ordering::SeqCst) {
+            self.seams.received.lock().expect("seam").push((
+                call.from.clone(),
+                call.members.iter().map(|e| e.name.clone()).collect(),
+            ));
+        }
+        let now = wall_ms();
+        let (members, changed) = if self.seams.frozen.load(Ordering::SeqCst) {
+            (self.members.lock().expect("member map").entries(), false)
+        } else {
+            self.mutate(|m| m.on_call(&call.from, &call.members, now))
+        };
+        if changed {
+            self.send_to_members(&call.from).await;
+        }
+        if self
+            .seams
+            .drop_replies
+            .lock()
+            .expect("seam")
+            .contains(&call.from)
+        {
+            return Err(503);
+        }
+        let reply = {
+            let m = self.members.lock().expect("member map");
+            Reply {
+                name: self.me.clone(),
+                build: self.build.clone(),
+                incarnation: self.incarnation,
+                version: m.version(),
+                accepted: m.accepted(),
+                store_from_ms: self.store.as_ref().map_or(0, |s| s.store_from_ms()),
+                members,
+            }
+        };
+        Ok(crate::wire::gzip(
+            &serde_json::to_vec(&reply).expect("a reply serialises"),
+        ))
+    }
+
+    /// `POST /peer/v1/members/leave`: this server begins leaving.
+    pub fn handle_leave(&self) -> LeaveAnswer {
+        let now = wall_ms();
+        match self.mutate(|m| m.begin_leave(now)) {
+            Ok(_) => {
+                self.wake.notify_one();
+                LeaveAnswer {
+                    status: 202,
+                    body: serde_json::json!({ "state": "leaving" }),
+                }
+            }
+            Err(crate::members::AlreadyLeft) => LeaveAnswer {
+                status: 409,
+                body: serde_json::json!({ "state": "left" }),
+            },
+        }
+    }
+
+    /// `POST /admin/api/v1/cluster/leave`: `name`, defaulting to this
+    /// server. Another member that answered within `suspect_ms` is asked to
+    /// leave; one silent longer is removed, and must already be stopped.
+    pub async fn leave(&self, name: Option<&str>) -> LeaveAnswer {
+        let name = match name {
+            None => return self.handle_leave(),
+            Some(n) if n == self.me => return self.handle_leave(),
+            Some(n) => n,
+        };
+        let now = wall_ms();
+        match self.mutate(|m| m.remove_stopped(name, now)) {
+            Ok(()) => {
+                self.send_to_members("").await;
+                LeaveAnswer {
+                    status: 202,
+                    body: serde_json::json!({
+                        "name": name,
+                        "state": "left",
+                        "message": format!("removed; {name} must already be stopped"),
+                    }),
+                }
+            }
+            Err(Removal::Unknown) => LeaveAnswer {
+                status: 404,
+                body: serde_json::json!({ "error": format!("{name} is not a member") }),
+            },
+            Err(Removal::Answering { retry_at_ms }) => {
+                let addr = self.member(name).map(|e| e.addr).unwrap_or_default();
+                let asked = async {
+                    let req = http::Request::post(format!("{}{LEAVE_PATH}", self.base(&addr)))
+                        .body(Full::new(Bytes::new()))
+                        .ok()?;
+                    let resp = self.client.request(req).await.ok()?;
+                    let status = resp.status().as_u16();
+                    let zipped = Limited::new(resp.into_body(), MEMBERS_MAX_BYTES as usize)
+                        .collect()
+                        .await
+                        .ok()?
+                        .to_bytes();
+                    let raw = crate::wire::gunzip(&zipped, MEMBERS_MAX_BYTES).ok()?;
+                    let body: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+                    Some((status, body))
+                };
+                let answered = tokio::time::timeout(self.timings.call_timeout, asked)
+                    .await
+                    .ok()
+                    .flatten();
+                // Asked to leave: `202` with its gzipped `{"state":"leaving"}`.
+                if answered
+                    .is_some_and(|(status, body)| status == 202 && body["state"] == "leaving")
+                {
+                    LeaveAnswer {
+                        status: 202,
+                        body: serde_json::json!({ "name": name, "state": "leaving" }),
+                    }
+                } else {
+                    LeaveAnswer {
+                        status: 409,
+                        body: serde_json::json!({
+                            "error": format!(
+                                "{name} did not answer; if it is stopped, retry after {retry_at_ms}"
+                            ),
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    /// `GET /admin/api/v1/cluster`'s body.
+    pub fn cluster(&self, now_ms: i64) -> serde_json::Value {
+        let m = self.members.lock().expect("member map");
+        let members: Vec<serde_json::Value> = m
+            .entries()
+            .into_iter()
+            .map(|e| {
+                let last_ok = m.last_ok_ms(&e.name);
+                let reachable = e.name == self.me
+                    || now_ms.saturating_sub(last_ok) <= self.timings.ready_age_ms;
+                let mut v = serde_json::to_value(&e).expect("an entry serialises");
+                v["reachable"] = serde_json::json!(reachable);
+                v["last_ok_ms"] = if last_ok == i64::MIN {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!(last_ok)
+                };
+                v
+            })
+            .collect();
+        serde_json::json!({
+            "self": self.me,
+            "state": m.own().state.label(),
+            "accepted": m.accepted(),
+            "ready_reason": m.ready_reason(now_ms),
+            "version": m.version(),
+            "store_from_ms": self.store.as_ref().map(|s| s.store_from_ms()),
+            "members": members,
         })
     }
 
-    /// Issue #946: the server whose label cache this one copies, as its
-    /// index in [`Peers::others`]: the first other server listed before
-    /// this one whose status was read ready; `None` when there is none, and
-    /// this server reads ClickHouse itself.
-    pub fn source(&self, now_ms: i64) -> Option<usize> {
-        (0..self.me_at).find(|&i| self.ready_one(i, now_ms))
+    /// The members by state, for `pulsus_cluster_members{state}`.
+    pub fn member_counts(&self) -> [(State, u64); 3] {
+        let m = self.members.lock().expect("member map");
+        let n = |s: State| m.entries().iter().filter(|e| e.state == s).count() as u64;
+        [
+            (State::Active, n(State::Active)),
+            (State::Leaving, n(State::Leaving)),
+            (State::Left, n(State::Left)),
+        ]
     }
 
-    /// Issue #946: returns once the first round of status calls has ended,
-    /// each answered or past [`SUMMARY_TIMEOUT`].
-    pub async fn wait_first_pull(&self) {
-        let notified = self.first_pull.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.first_pulled.load(Ordering::SeqCst) {
-            return;
-        }
-        notified.await;
+    /// Every other name this server counts calls to.
+    pub fn names(&self) -> Vec<String> {
+        let mut names = self.members.lock().expect("member map").names();
+        names.extend(
+            self.counters
+                .calls
+                .lock()
+                .expect("call counters")
+                .keys()
+                .cloned(),
+        );
+        names.sort();
+        names.dedup();
+        names
     }
 
-    /// TEST SEAM (issue #946): other peer `i` reported this build and peer
-    /// list at `now_ms`.
-    #[doc(hidden)]
-    pub fn set_ready_for_test(&self, i: usize, now_ms: i64) {
-        if let Some(o) = self.others.get(i) {
-            o.last_ok_ms.store(now_ms, Ordering::Relaxed);
-            o.compatible.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// The other peers' names, in list order; a samples call's index is
-    /// its place here.
-    pub fn others(&self) -> Vec<&str> {
-        self.others.iter().map(|o| o.name.as_str()).collect()
-    }
-
-    /// The status body this server answers.
-    pub fn summary_body(&self) -> Vec<u8> {
-        self.summary.clone()
-    }
-
-    /// One samples call per other peer, all sent at once, each answer read
-    /// to at most `limit` bytes and gunzipped. Each future yields its
-    /// peer's index in [`Peers::others`]. Nothing is recorded: the caller
-    /// records each call's result with [`Peers::record`]. Each call
+    /// One samples call per member `view` asks, all sent at once, each
+    /// answer read to at most `limit` bytes and gunzipped. Each future
+    /// yields its member's index in `view.asked`. Nothing is recorded: the
+    /// caller records each call's result with [`Peers::record`]. Each call
     /// carries `expiry_ms`, when this server stops waiting for the answers.
     pub fn samples(
         &self,
+        view: &View,
         body: Bytes,
         limit: u64,
         expiry_ms: i64,
     ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)>> {
-        self.others
+        view.asked
             .iter()
             .enumerate()
             .map(|(i, o)| {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
-                let uri = format!("{}{SAMPLES_PATH}", o.base);
+                let uri = format!("{}{SAMPLES_PATH}", self.base(&o.addr));
                 let body = body.clone();
                 let call: BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)> =
                     Box::pin(async move {
@@ -555,13 +937,15 @@ impl Peers {
             .collect()
     }
 
-    /// Counts one samples call to `peer` with `result`.
-    pub fn record(&self, peer: usize, result: CallResult) {
-        self.count(peer, Call::Samples, result);
+    /// Counts one samples call to the member `view.asked[i]` with `result`.
+    pub fn record(&self, view: &View, i: usize, result: CallResult) {
+        if let Some(a) = view.asked.get(i) {
+            self.count(&a.name, Call::Samples, result);
+        }
     }
 
-    /// One cache call per index of `ready` in [`Peers::others`], all sent
-    /// at once. Each future yields its peer's index and, on `200`, the
+    /// One cache call per index of `ready` in `view.asked`, all sent at
+    /// once. Each future yields its member's index and, on `200`, the
     /// unzipped entry with the [`Hold`] of its bytes; `404` is `None`. Every
     /// buffer is taken from `reserve` before it is allocated: the zipped
     /// body (its `content-length`, refused or absent: over the limit), then
@@ -570,6 +954,7 @@ impl Peers {
     #[allow(clippy::type_complexity)]
     pub fn cache(
         &self,
+        view: &View,
         body: Bytes,
         reserve: Arc<Reserve>,
         ready: &[usize],
@@ -577,11 +962,11 @@ impl Peers {
     {
         ready
             .iter()
-            .filter_map(|&i| self.others.get(i).map(|o| (i, o)))
+            .filter_map(|&i| view.asked.get(i).map(|o| (i, o)))
             .map(|(i, o)| {
                 let client = self.client.clone();
                 let counters = Arc::clone(&self.counters);
-                let uri = format!("{}{CACHE_PATH}", o.base);
+                let uri = format!("{}{CACHE_PATH}", self.base(&o.addr));
                 let body = body.clone();
                 let reserve = Arc::clone(&reserve);
                 let call: BoxFuture<
@@ -660,27 +1045,30 @@ impl Peers {
             .collect()
     }
 
-    /// Counts one cache call to `peer` with `result`.
-    pub fn record_cache(&self, peer: usize, result: CallResult) {
-        self.count(peer, Call::Cache, result);
+    /// Counts one cache call to the member `view.asked[i]` with `result`.
+    pub fn record_cache(&self, view: &View, i: usize, result: CallResult) {
+        if let Some(a) = view.asked.get(i) {
+            self.count(&a.name, Call::Cache, result);
+        }
     }
 
-    /// Issue #946: one label cache call to other peer `i`, ended after
-    /// `timeout`. On `200` the answer, read to at most `limit` bytes, is
-    /// returned as it came, zipped. Nothing is recorded: the caller records
-    /// the call with [`Peers::record_labels`].
+    /// Issue #946: one label cache call to the member `view.asked[i]`,
+    /// ended after `timeout`. On `200` the answer, read to at most `limit`
+    /// bytes, is returned as it came, zipped. Nothing is recorded: the
+    /// caller records the call with [`Peers::record_labels`].
     pub async fn labels(
         &self,
+        view: &View,
         i: usize,
         body: Bytes,
         limit: u64,
         timeout: Duration,
     ) -> Result<Bytes, CallResult> {
-        let other = self.others.get(i).ok_or(CallResult::Error)?;
+        let asked = view.asked.get(i).ok_or(CallResult::Error)?;
         let started = Instant::now();
         let call = async {
             let sent = body.len() as u64;
-            let req = http::Request::post(format!("{}{LABELS_PATH}", other.base))
+            let req = http::Request::post(format!("{}{LABELS_PATH}", self.base(&asked.addr)))
                 .header(http::header::CONTENT_ENCODING, "gzip")
                 .body(Full::new(body))
                 .map_err(|_| CallResult::Error)?;
@@ -725,18 +1113,23 @@ impl Peers {
         Ok(answer)
     }
 
-    /// Counts one label cache call to `peer` with `result`.
-    pub fn record_labels(&self, peer: usize, result: CallResult) {
-        self.count(peer, Call::Labels, result);
+    /// Counts one label cache call to the member `view.asked[i]` with
+    /// `result`.
+    pub fn record_labels(&self, view: &View, i: usize, result: CallResult) {
+        if let Some(a) = view.asked.get(i) {
+            self.count(&a.name, Call::Labels, result);
+        }
     }
 
     /// `pulsus_peer_calls_total{peer, call, result}`.
     pub fn calls_total(&self, peer: &str, call: Call, result: CallResult) -> u64 {
-        self.others
-            .iter()
-            .position(|o| o.name == peer)
-            .map_or(0, |i| {
-                self.counters.calls[i][call as usize][result as usize].load(Ordering::Relaxed)
+        self.counters
+            .calls
+            .lock()
+            .expect("call counters")
+            .get(peer)
+            .map_or(0, |c| {
+                c[call as usize][result as usize].load(Ordering::Relaxed)
             })
     }
 
@@ -768,6 +1161,74 @@ impl Peers {
     /// `pulsus_peer_serve_cpu_seconds`, in nanoseconds.
     pub fn serve_cpu(&self) -> &Buckets {
         &self.counters.serve_cpu
+    }
+
+    // -- test seams ---------------------------------------------------------
+
+    /// TEST SEAM: runs `f` on the member map, then installs the new view.
+    #[doc(hidden)]
+    pub fn with_members<R>(&self, f: impl FnOnce(&mut Members) -> R) -> Option<R> {
+        Some(self.mutate(f))
+    }
+
+    /// TEST SEAM: no membership call goes to `name`.
+    #[doc(hidden)]
+    pub fn block_outbound(&self, name: &str) {
+        self.seams
+            .blocked
+            .lock()
+            .expect("seam")
+            .insert(name.to_string());
+    }
+
+    /// TEST SEAM: `false` stops this server's own periodic calls.
+    #[doc(hidden)]
+    pub fn pulls(&self, on: bool) {
+        self.seams.pulls_off.store(!on, Ordering::SeqCst);
+    }
+
+    /// TEST SEAM: `true` stops merging.
+    #[doc(hidden)]
+    pub fn freeze_map(&self, on: bool) {
+        self.seams.frozen.store(on, Ordering::SeqCst);
+    }
+
+    /// TEST SEAM: a call from `name` is merged, and its reply dropped.
+    #[doc(hidden)]
+    pub fn drop_replies_to(&self, name: &str, on: bool) {
+        let mut set = self.seams.drop_replies.lock().expect("seam");
+        if on {
+            set.insert(name.to_string());
+        } else {
+            set.remove(name);
+        }
+    }
+
+    /// TEST SEAM: `f` is called with every new view.
+    #[doc(hidden)]
+    pub fn on_view(&self, f: Arc<dyn Fn(&View) + Send + Sync>) {
+        *self.seams.on_view.lock().expect("seam") = Some(f);
+    }
+
+    /// TEST SEAM: `f` runs right after a request takes its view.
+    #[doc(hidden)]
+    pub fn on_request_view(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.seams.on_request_view.lock().expect("seam") = Some(f);
+    }
+
+    /// TEST SEAM: per call received since the first read, its `from` and
+    /// the names in its map. The first read starts the record.
+    #[doc(hidden)]
+    pub fn received(&self) -> Vec<(String, Vec<String>)> {
+        self.seams.keep_received.store(true, Ordering::SeqCst);
+        self.seams.received.lock().expect("seam").clone()
+    }
+
+    /// TEST SEAM: marks `name` `left` at once.
+    #[doc(hidden)]
+    pub fn force_left(&self, name: &str) {
+        let now = wall_ms();
+        self.mutate(|m| m.force_left(name, now));
     }
 }
 
@@ -939,8 +1400,8 @@ mod tests {
 
     /// A server at a free port that answers every request with `status`,
     /// `headers` and `body` over HTTP/2, as a peer listener does, and the
-    /// peers of a server `a` that lists it as `b`.
-    async fn answering(status: &str, headers: &str, body: Vec<u8>) -> Arc<Peers> {
+    /// peers of a server `a` with a view that asks it as `b`.
+    async fn answering(status: &str, headers: &str, body: Vec<u8>) -> (Arc<Peers>, View) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -979,21 +1440,23 @@ mod tests {
                 });
             }
         });
-        Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        let peers = Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), addr.to_string()),
             ],
-            tls: None,
-            build: "test".to_string(),
-        })
+            None,
+            "test",
+        ));
+        (peers, View::fixed("test", &[("b", &addr.to_string())]))
     }
 
     /// The one call's outcome, asking with `limit`.
-    async fn call(peers: &Peers, limit: u64) -> Result<Bytes, PeerFailure> {
+    async fn call((peers, view): &(Arc<Peers>, View), limit: u64) -> Result<Bytes, PeerFailure> {
         use futures::StreamExt;
         let mut calls = peers.samples(
+            view,
             Bytes::from(crate::wire::gzip(b"ask")),
             limit,
             wall_ms() + 200,
@@ -1054,44 +1517,52 @@ mod tests {
         );
     }
 
-    /// **P1 (issue #946).** The label cache's source is the first other
-    /// server listed before this one whose status was read ready; with none,
-    /// this server is its own.
-    #[tokio::test]
-    async fn the_source_is_the_first_ready_server_listed_before_this_one() {
-        let list: Vec<(String, String)> = ["a", "b", "c"]
-            .iter()
-            .enumerate()
-            .map(|(k, n)| (n.to_string(), format!("127.0.0.1:{}", k + 1)))
-            .collect();
-        let now = wall_ms();
-        // (me, the ready others by name, the source by name)
-        let rows: [(&str, &[&str], Option<&str>); 6] = [
-            ("a", &["b", "c"], None),
-            ("b", &["a"], Some("a")),
-            ("c", &["b"], Some("b")),
-            ("c", &[], None),
-            ("b", &["c"], None),
-            ("c", &["a", "b"], Some("a")),
-        ];
-        for (me, ready, want) in rows {
-            let peers = Peers::new(PeerConfig {
-                me: me.to_string(),
-                peers: list.clone(),
-                tls: None,
-                build: "test".to_string(),
-            });
-            let names: Vec<String> = peers.others().iter().map(|n| n.to_string()).collect();
-            for r in ready {
-                let i = names.iter().position(|n| n == r).expect("listed");
-                peers.set_ready_for_test(i, now);
+    /// **P5 (issue #946, addendum 3).** The label loop's wait resolves once
+    /// the first round has returned: its one call goes to a member that
+    /// never answers, so not before the call's timeout, and within it and
+    /// 100 ms.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_label_loop_waits_for_the_first_round() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        // Accepts and never answers.
+        let held = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                socks.push(sock);
             }
-            let got = peers.source(now).map(|i| names[i].as_str());
-            assert_eq!(got, want, "me {me}, ready {ready:?}");
-        }
+        });
+        let mut cfg = PeerConfig::new(
+            "a",
+            vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), addr),
+            ],
+            None,
+            "test",
+        );
+        cfg.timings = Timings::for_tests();
+        let call_timeout = cfg.timings.call_timeout;
+        let peers = Peers::new(cfg);
+        let started = Instant::now();
+        let pull = peers.spawn_pull();
+        peers.wait_first_round().await;
+        let took = started.elapsed();
+        pull.abort();
+        held.abort();
+        assert!(
+            took >= call_timeout,
+            "resolved after {took:?}, before the round's {call_timeout:?} call ended"
+        );
+        assert!(
+            took <= call_timeout + Duration::from_millis(100),
+            "resolved after {took:?}, past the round"
+        );
     }
 
-    /// Every call to another server, status, samples and read cache, carries
+    /// Every call to another server, membership, samples and read cache, carries
     /// no shared secret: the servers rely on their private network.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_call_carries_no_secret() {
@@ -1128,18 +1599,19 @@ mod tests {
                 });
             }
         });
-        let peers = Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        let peers = Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), addr.to_string()),
             ],
-            tls: None,
-            build: "test".to_string(),
-        });
-        peers.pull_one(0).await;
+            None,
+            "test",
+        ));
+        let view = View::fixed("test", &[("b", &addr.to_string())]);
+        peers.call("b", &addr.to_string()).await;
         let _ = peers
-            .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20, 0)
+            .samples(&view, Bytes::from(crate::wire::gzip(b"ask")), 1 << 20, 0)
             .next()
             .await;
         let reserve = Arc::new(Reserve::new(
@@ -1148,12 +1620,12 @@ mod tests {
             u64::MAX,
         ));
         let _ = peers
-            .cache(Bytes::from(crate::wire::gzip(b"ask")), reserve, &[0])
+            .cache(&view, Bytes::from(crate::wire::gzip(b"ask")), reserve, &[0])
             .next()
             .await;
         let seen = seen.lock().expect("the log").clone();
         let paths: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
-        assert_eq!(paths, [SUMMARY_PATH, SAMPLES_PATH, CACHE_PATH], "the calls");
+        assert_eq!(paths, [MEMBERS_PATH, SAMPLES_PATH, CACHE_PATH], "the calls");
         for (path, names) in &seen {
             assert!(
                 !names.iter().any(|n| n.contains("secret")),

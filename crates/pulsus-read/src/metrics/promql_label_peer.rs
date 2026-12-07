@@ -194,8 +194,8 @@ fn put_fp(out: &mut impl Write, fp: Fingerprint) -> std::io::Result<()> {
     out.write_all(&pulsus_recent::wire::raw(fp).to_le_bytes())
 }
 
-/// `tenant`'s part of a request to other server `peer`.
-pub(crate) fn request_of(slot: &TenantCache, tenant: &Tenant, peer: usize) -> ReqTenant {
+/// `tenant`'s part of a request to the member named `peer`.
+pub(crate) fn request_of(slot: &TenantCache, tenant: &Tenant, peer: &str) -> ReqTenant {
     let (generation, watermark_ms) = {
         let index = slot.read_index();
         (index.generation, index.watermark_ms)
@@ -646,11 +646,11 @@ fn read_section(
     })
 }
 
-/// Saves what reading one section of a valid answer from other server
-/// `i` left to do: a pending copy commits with the source's header and
+/// Saves what reading one section of a valid answer from the member
+/// named `peer` left to do: a pending copy commits with the source's header and
 /// sets the position; a missing series clears the position; a narrow copy
 /// marks the tenant to read ClickHouse itself.
-fn finish(slot: &TenantCache, i: usize, read: Read1) -> SectionOutcome {
+fn finish(slot: &TenantCache, peer: &str, read: Read1) -> SectionOutcome {
     match read {
         Read1::Done(outcome) => outcome,
         Read1::Pending(header, kind) => {
@@ -659,7 +659,7 @@ fn finish(slot: &TenantCache, i: usize, read: Read1) -> SectionOutcome {
             slot.failed_at_ms.store(i64::MIN, Ordering::Relaxed);
             slot.own_only.store(false, Ordering::Relaxed);
             slot.set_position(Some(Position {
-                peer: i,
+                peer: peer.to_string(),
                 epoch: header.epoch,
                 generation: header.generation,
             }));
@@ -676,24 +676,24 @@ fn finish(slot: &TenantCache, i: usize, read: Read1) -> SectionOutcome {
     }
 }
 
-/// One section from other server `i`, asked for with `asked`, read,
+/// One section from the member named `peer`, asked for with `asked`, read,
 /// checked and saved on its own ([`read_section`], then [`finish`]): the
 /// unit tests' route; a server applies a whole answer ([`apply_answer`]).
 #[cfg(test)]
 pub(crate) fn apply_section(
     slot: &TenantCache,
-    i: usize,
+    peer: &str,
     asked: &ReqTenant,
     window_ms: i64,
     r: &mut impl Read,
 ) -> SectionOutcome {
     match read_section(slot, asked, window_ms, r) {
-        Ok(read) => finish(slot, i, read),
+        Ok(read) => finish(slot, peer, read),
         Err(_) => SectionOutcome::Failed,
     }
 }
 
-/// Applies the zipped answer of other server `i` to the request `asked`,
+/// Applies the zipped answer of the member named `peer` to the request `asked`,
 /// encoded from `tenants`. Every section is read and its records applied
 /// first; only when the section count matches the request, every section
 /// decoded and passed its checks, and nothing follows the last, is each
@@ -702,7 +702,7 @@ pub(crate) fn apply_section(
 /// pass's rows do.
 pub(crate) fn apply_answer(
     cache: &LabelCache,
-    i: usize,
+    peer: &str,
     tenants: &[(Tenant, Arc<TenantCache>)],
     asked: &[ReqTenant],
     zipped: &[u8],
@@ -731,7 +731,7 @@ pub(crate) fn apply_answer(
         .iter()
         .zip(reads)
         .map(|((tenant, slot), read)| {
-            let outcome = finish(slot, i, read);
+            let outcome = finish(slot, peer, read);
             if let SectionOutcome::Copied(kind) = outcome {
                 let series = slot.read_index().len() as u64;
                 cache
@@ -858,11 +858,11 @@ mod tests {
     /// F asks L (built at `epoch`) as other server 0: L's section, decoded,
     /// and how it applied on F.
     fn ask_at(l: &TenantCache, epoch: i64, f: &TenantCache) -> (Section, SectionOutcome) {
-        let req = request_of(f, &empty(), 0);
+        let req = request_of(f, &empty(), "a");
         let mut out = Vec::new();
         encode_section(l, epoch, WINDOW, &req, &mut out).expect("encode");
         let section = decode_section(&mut &out[..]).expect("a section");
-        let outcome = apply_section(f, 0, &req, WINDOW, &mut &out[..]);
+        let outcome = apply_section(f, "a", &req, WINDOW, &mut &out[..]);
         (section, outcome)
     }
 
@@ -988,7 +988,7 @@ mod tests {
         assert_eq!(outcome, SectionOutcome::Missing);
         assert_eq!(generation(&f), g, "nothing committed");
         assert_eq!(f.position(), None);
-        let req = request_of(&f, &empty(), 0);
+        let req = request_of(&f, &empty(), "a");
         assert_eq!(req.position, None, "the next request carries no position");
         let (s, outcome) = ask(&l, &f);
         assert_eq!(s.status, FULL);
@@ -1275,12 +1275,12 @@ mod tests {
         );
         let asked: Vec<ReqTenant> = tenants
             .iter()
-            .map(|(t, slot)| request_of(slot, t, 0))
+            .map(|(t, slot)| request_of(slot, t, "a"))
             .collect();
         let raw = encode_request_tenants(&asked);
         let zipped = answer_labels(&l, &raw, 1 << 30).expect("an answer");
         let fb = f.tenant_cache(&b);
-        let outcomes = apply_answer(&f, 0, &tenants, &asked, &zipped);
+        let outcomes = apply_answer(&f, "a", &tenants, &asked, &zipped);
         assert_eq!(
             outcomes,
             vec![
@@ -1325,7 +1325,7 @@ mod tests {
                 (t, slot)
             })
             .collect();
-        let asked = slots.iter().map(|(t, s)| request_of(s, t, 0)).collect();
+        let asked = slots.iter().map(|(t, s)| request_of(s, t, "a")).collect();
         (slots, asked)
     }
 
@@ -1442,7 +1442,7 @@ mod tests {
             let f = follower(&ch, WINDOW, true).await;
             let (slots, asked) = asked_of(&f);
             assert_eq!(slots.len(), 2);
-            let outcomes = apply_answer(&f, 0, &slots, &asked, &zipped);
+            let outcomes = apply_answer(&f, "a", &slots, &asked, &zipped);
             assert_eq!(
                 outcomes.iter().map(|(_, o)| *o).collect::<Vec<_>>(),
                 vec![SectionOutcome::Failed, SectionOutcome::Failed],
@@ -1467,7 +1467,7 @@ mod tests {
             let f = follower(&ch, WINDOW, false).await;
             let (slots, asked) = asked_of(&f);
             assert_eq!(asked[0].position, None);
-            let outcomes = apply_answer(&f, 0, &slots, &asked, &raw_answer(1, &[section]));
+            let outcomes = apply_answer(&f, "a", &slots, &asked, &raw_answer(1, &[section]));
             assert_eq!(outcomes[0].1, SectionOutcome::Failed, "cold F, {what}");
             assert_eq!(states(&slots), vec![(0, None)], "cold F, {what}");
         }
@@ -1499,15 +1499,15 @@ mod tests {
             let slot = &slots[0].1;
             commit(slot, w, H0);
             let position = crate::metrics::labels::Position {
-                peer: 0,
+                peer: "a".to_string(),
                 epoch: L_EPOCH,
                 generation: 5,
             };
-            slot.set_position(Some(position));
-            let asked: Vec<ReqTenant> = slots.iter().map(|(t, s)| request_of(s, t, 0)).collect();
+            slot.set_position(Some(position.clone()));
+            let asked: Vec<ReqTenant> = slots.iter().map(|(t, s)| request_of(s, t, "a")).collect();
             assert_eq!(asked[0].position, Some((L_EPOCH, 5)));
             let before = (header(slot), generation(slot));
-            let outcomes = apply_answer(&f, 0, &slots, &asked, &raw_answer(1, &[section]));
+            let outcomes = apply_answer(&f, "a", &slots, &asked, &raw_answer(1, &[section]));
             assert_eq!(outcomes[0].1, SectionOutcome::Failed, "warm F, {what}");
             assert_eq!((header(slot), generation(slot)), before, "warm F, {what}");
             assert_eq!(slot.position(), Some(position), "warm F, {what}");
@@ -1549,7 +1549,7 @@ mod tests {
             let (slots, asked) = asked_of(&f);
             let zipped =
                 answer_labels(&l, &encode_request_tenants(&asked), 1 << 30).expect("an answer");
-            let outcome = apply_answer(&f, 0, &slots, &asked, &zipped)[0].1;
+            let outcome = apply_answer(&f, "a", &slots, &asked, &zipped)[0].1;
             (outcome, Arc::clone(&slots[0].1))
         };
         assert_eq!(

@@ -979,10 +979,10 @@ pub(crate) struct PeerLink {
 
 /// Issue #946: the server a tenant's cache last copied, and the pass of its
 /// cache that copy carried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Position {
-    /// The server's index in `Peers::others`.
-    pub(crate) peer: usize,
+    /// The member's name.
+    pub(crate) peer: String,
     pub(crate) epoch: i64,
     pub(crate) generation: u64,
 }
@@ -1018,9 +1018,9 @@ impl TenantCache {
 
     /// The position this tenant's cache copied from, if any.
     pub(crate) fn position(&self) -> Option<Position> {
-        *match self.follow.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        match self.follow.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -1110,22 +1110,41 @@ impl LabelCache {
         self
     }
 
-    /// Issue #946: one tick of the refresh loop with other servers linked,
-    /// under the one-pass lock throughout. (1) The source is read from the
-    /// status calls at `now_ms`. (2) Each tenant whose own pass is due
+    /// Issue #946: one tick of the refresh loop with membership on: one
+    /// [`Self::tick_with_view`] over the current view of the member map.
+    /// Without peers it is [`Self::refresh`].
+    pub async fn tick(self: &Arc<Self>, now_ms: i64) {
+        match self.peers.as_ref() {
+            Some(link) => {
+                let view = link.peers.view();
+                self.tick_with_view(now_ms, &view).await;
+            }
+            None => {
+                if let Err(err) = self.refresh().await {
+                    tracing::warn!(
+                        error = %err,
+                        "label cache pass failed; answering from what the cache holds"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One tick over `view`, under the one-pass lock throughout. (1) The
+    /// source is [`pulsus_recent::members::label_source`] of `view` at
+    /// `now_ms`, read once for the whole tick. (2) Each tenant whose own pass is due
     /// ([`Self::next_own_at`]) runs it, each at most once this tick. (3)
     /// With another server as the source, one labels call carries every
     /// tenant, bounded by the time to the first untried tenant's own pass,
     /// and each section is applied. (4) Step 2 again, for the tenants the
-    /// call did not commit. Without peers it is [`Self::refresh`].
-    pub async fn tick(self: &Arc<Self>, now_ms: i64) {
+    /// call did not commit. Public for the tests that hand it a view.
+    #[doc(hidden)]
+    pub async fn tick_with_view(
+        self: &Arc<Self>,
+        now_ms: i64,
+        view: &pulsus_recent::members::View,
+    ) {
         let Some(link) = self.peers.as_ref() else {
-            if let Err(err) = self.refresh().await {
-                tracing::warn!(
-                    error = %err,
-                    "label cache pass failed; answering from what the cache holds"
-                );
-            }
             return;
         };
         let _one_pass = self.pass.lock().await;
@@ -1137,7 +1156,7 @@ impl LabelCache {
                 (t, slot)
             })
             .collect();
-        let src = link.peers.source(now_ms);
+        let src = pulsus_recent::members::label_source(view, link.peers.me(), now_ms);
         let is_source = src.is_none();
         let mut tried: HashSet<Tenant> = HashSet::new();
         let t_check = self
@@ -1145,6 +1164,7 @@ impl LabelCache {
             .await;
         let mut committed: HashSet<Tenant> = HashSet::new();
         if let Some(i) = src {
+            let name = view.asked[i].name.clone();
             let timeout = slots
                 .iter()
                 .filter(|(t, _)| !tried.contains(t))
@@ -1155,17 +1175,17 @@ impl LabelCache {
                 });
             let asked: Vec<super::promql_label_peer::ReqTenant> = slots
                 .iter()
-                .map(|(t, slot)| super::promql_label_peer::request_of(slot, t, i))
+                .map(|(t, slot)| super::promql_label_peer::request_of(slot, t, &name))
                 .collect();
             let body = pulsus_recent::peer::Bytes::from(pulsus_recent::wire::gzip(
                 &super::promql_label_peer::encode_request_tenants(&asked),
             ));
-            match link.peers.labels(i, body, link.limit, timeout).await {
+            match link.peers.labels(view, i, body, link.limit, timeout).await {
                 Ok(zipped) => {
                     let (cache, sections) = (Arc::clone(self), slots.clone());
                     let applied = tokio::task::spawn_blocking(move || {
                         super::promql_label_peer::apply_answer(
-                            &cache, i, &sections, &asked, &zipped,
+                            &cache, &name, &sections, &asked, &zipped,
                         )
                     })
                     .await;
@@ -1187,9 +1207,9 @@ impl LabelCache {
                         }
                         Err(_) => pulsus_recent::peer::CallResult::Error,
                     };
-                    link.peers.record_labels(i, result);
+                    link.peers.record_labels(view, i, result);
                 }
-                Err(result) => link.peers.record_labels(i, result),
+                Err(result) => link.peers.record_labels(view, i, result),
             }
         }
         self.own_passes(&slots, is_source, &mut tried, &committed)
@@ -1197,13 +1217,13 @@ impl LabelCache {
     }
 
     /// Issue #946: the earliest [`Self::next_own_at`] of every tenant in
-    /// use, with the source the status calls name at `now_ms`; `i64::MAX`
-    /// with no tenant.
+    /// use, with the source of one view of the member map at `now_ms`;
+    /// `i64::MAX` with no tenant.
     pub(crate) fn earliest_next_own_at(&self, now_ms: i64) -> i64 {
-        let is_source = self
-            .peers
-            .as_ref()
-            .is_none_or(|link| link.peers.source(now_ms).is_none());
+        let is_source = self.peers.as_ref().is_none_or(|link| {
+            let view = link.peers.view();
+            pulsus_recent::members::label_source(&view, link.peers.me(), now_ms).is_none()
+        });
         self.tenants_in_use()
             .iter()
             .map(|t| self.next_own_at(&self.tenant_cache(t), is_source))

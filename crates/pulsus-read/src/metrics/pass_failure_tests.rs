@@ -274,6 +274,7 @@ mod follow {
     use http_body_util::Full;
     use hyper_util::rt::TokioExecutor;
     use pulsus_model::{Fingerprint, Tenant};
+    use pulsus_recent::members::View;
     use pulsus_recent::peer::{PeerConfig, Peers};
 
     use super::{cache_config, e_series, stub_client};
@@ -336,17 +337,28 @@ mod follow {
         (addr.to_string(), seen)
     }
 
-    /// The peers of server `b`, listed after `a` at `a_addr` (or before it,
-    /// `b_first`).
-    fn peers(a_addr: &str, b_first: bool) -> Arc<Peers> {
-        let a = ("a".to_string(), a_addr.to_string());
-        let b = ("b".to_string(), "127.0.0.1:1".to_string());
-        Peers::new(PeerConfig {
-            me: "b".to_string(),
-            peers: if b_first { vec![b, a] } else { vec![a, b] },
-            tls: None,
-            build: "test".to_string(),
-        })
+    /// The membership of server `me`, and a fixed view in which it asks
+    /// the one other member, `other` at `addr` (the stub peer), fresh. No
+    /// call loop runs.
+    fn peers(me: &str, other: &str, addr: &str) -> (Arc<Peers>, View) {
+        let peers = Peers::new(PeerConfig::new(
+            me,
+            vec![
+                (me.to_string(), "127.0.0.1:1".to_string()),
+                (other.to_string(), addr.to_string()),
+            ],
+            None,
+            "test",
+        ));
+        (peers, View::fixed("test", &[(other, addr)]))
+    }
+
+    /// `view`, with its one member not answered since: not fresh.
+    fn not_fresh(view: View) -> View {
+        view.asked[0]
+            .last_ok_ms
+            .store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
+        view
     }
 
     /// A follower over `ch` with `ttl`, linked to `peers` with a 5 s call
@@ -451,8 +463,8 @@ mod follow {
     /// Warms every tenant of `cache` by copying `sections` from server `a`.
     fn warm(cache: &LabelCache, sections: &[Section]) {
         let slots = slots(cache);
-        let asked: Vec<ReqTenant> = slots.iter().map(|(t, s)| request_of(s, t, 0)).collect();
-        let outcomes = apply_answer(cache, 0, &slots, &asked, &answer(sections));
+        let asked: Vec<ReqTenant> = slots.iter().map(|(t, s)| request_of(s, t, "a")).collect();
+        let outcomes = apply_answer(cache, "a", &slots, &asked, &answer(sections));
         assert_eq!(outcomes.len(), sections.len(), "{outcomes:?}");
     }
 
@@ -463,8 +475,7 @@ mod follow {
         let ch = StubServer::start(Mode::Script(vec![e_series()]));
         let sec = full(now - 10_000);
         let (addr, asked) = stub_peer(Some(200), answer(std::slice::from_ref(&sec))).await;
-        let peers = peers(&addr, false);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("b", "a", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -473,7 +484,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        cache.tick(now).await;
+        cache.tick_with_view(now, &view).await;
         assert_eq!(ch.answered(), 0, "no statement: {:?}", ch.requests());
         assert_eq!(asked.load(Ordering::SeqCst), 1, "one labels call");
         assert!(cache.is_warm(), "warm");
@@ -487,7 +498,9 @@ mod follow {
         let now = now_unix_ms();
         let ch = StubServer::start(Mode::Script(vec![e_series()]));
         let (addr, asked) = stub_peer(Some(200), answer(&[full(now - 10_000)])).await;
-        let peers = peers(&addr, false);
+        let (peers, view) = peers("b", "a", &addr);
+        // `a` has not answered: not fresh, so not a source.
+        let view = not_fresh(view);
         let cache = follower(
             &ch,
             &peers,
@@ -496,7 +509,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        cache.tick(now).await;
+        cache.tick_with_view(now, &view).await;
         let requests = ch.requests();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(
@@ -512,8 +525,7 @@ mod follow {
     async fn a_failed_call_reads_clickhouse_once_the_copy_is_two_intervals_old() {
         let now = now_unix_ms();
         let (addr, _) = stub_peer(Some(503), Vec::new()).await;
-        let peers = peers(&addr, false);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("b", "a", &addr);
         let mut sent = Vec::new();
         for age in [90_000, 130_000] {
             let ch = StubServer::start(Mode::Script(vec![e_series()]));
@@ -526,7 +538,7 @@ mod follow {
             )
             .await;
             warm(&cache, &[full(now - age)]);
-            cache.tick(now_unix_ms()).await;
+            cache.tick_with_view(now_unix_ms(), &view).await;
             sent.push(ch.requests());
         }
         assert_eq!(sent[0].len(), 0, "X: {:?}", sent[0]);
@@ -544,8 +556,7 @@ mod follow {
         let now = now_unix_ms();
         let ch = StubServer::start(Mode::Script(vec![e_series()]));
         let (addr, asked) = stub_peer(Some(200), answer(&[full(now - 10_000)])).await;
-        let peers = peers(&addr, true);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("a", "b", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -554,7 +565,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        cache.tick(now).await;
+        cache.tick_with_view(now, &view).await;
         let requests = ch.requests();
         assert_eq!(requests.len(), 1, "{requests:?}");
         assert!(requests[0].starts_with("SELECT fingerprint, metric_name, last_seen"));
@@ -575,7 +586,7 @@ mod follow {
             records: Vec::new(),
         }];
         let (addr, _) = stub_peer(Some(200), answer(&behind)).await;
-        let peers = peers(&addr, false);
+        let (peers, view) = peers("b", "a", &addr);
         let opened = now_unix_ms();
         let cache = follower(
             &ch,
@@ -591,8 +602,7 @@ mod follow {
         while !checked_after {
             assert!(Instant::now() < deadline, "no tick at or after {due}");
             let before = now_unix_ms();
-            peers.set_ready_for_test(0, before);
-            cache.tick(before).await;
+            cache.tick_with_view(before, &view).await;
             let after = now_unix_ms();
             if after < due {
                 assert_eq!(ch.answered(), 0, "a tick before {due}: {:?}", ch.requests());
@@ -621,8 +631,7 @@ mod follow {
             section(DELTA, 2, w, vec![series(8, hour)]),
         ];
         let (addr, asked) = stub_peer(Some(200), answer(&delta)).await;
-        let peers = peers(&addr, false);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("b", "a", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -643,7 +652,7 @@ mod follow {
         let generations = |c: &LabelCache| (c.header_for_test(&a).0, c.header_for_test(&b).0);
         assert_eq!(generations(&cache), (1, 1), "both warm by copy");
 
-        cache.tick(now_unix_ms()).await;
+        cache.tick_with_view(now_unix_ms(), &view).await;
         let requests = ch.requests();
         assert!(!requests.is_empty(), "a's feed was sent");
         for r in &requests {
@@ -655,7 +664,7 @@ mod follow {
         assert_eq!(cache.header_for_test(&a).2, w, "a recovers from the copy");
 
         let seen = ch.answered();
-        cache.tick(now_unix_ms()).await;
+        cache.tick_with_view(now_unix_ms(), &view).await;
         assert_eq!(ch.answered(), seen, "tick 2: {:?}", &ch.requests()[seen..]);
     }
 
@@ -671,8 +680,7 @@ mod follow {
             section(DELTA, 2, w, vec![series(8, hour)]),
         ];
         let (addr, asked) = stub_peer(Some(200), answer(&delta)).await;
-        let peers = peers(&addr, false);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("b", "a", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -689,7 +697,7 @@ mod follow {
             .insert(b.clone(), Arc::new(TenantCache::new(64, now - 200_000)));
         warm(&cache, &[full(now - 4_100), full(now - 3_500)]);
         let failures = cache.metrics.snapshot().refresh_failures_total;
-        cache.tick(now_unix_ms()).await;
+        cache.tick_with_view(now_unix_ms(), &view).await;
         assert_eq!(
             cache.metrics.snapshot().refresh_failures_total - failures,
             2,
@@ -705,7 +713,7 @@ mod follow {
     async fn a_tenant_opened_late_waits_for_a_copy() {
         let ch = StubServer::start(Mode::Code(60));
         let (addr, _) = stub_peer(Some(503), Vec::new()).await;
-        let peers = peers(&addr, false);
+        let (peers, _) = peers("b", "a", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -724,7 +732,7 @@ mod follow {
             slot.opened_ms
         );
         assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 120_000);
-        let req = decode_request(&encode_request_tenants(&[request_of(&slot, &t, 0)]))
+        let req = decode_request(&encode_request_tenants(&[request_of(&slot, &t, "a")]))
             .expect("a request");
         assert_eq!(req.len(), 1);
         assert_eq!(req[0].tenant, t);
@@ -737,8 +745,7 @@ mod follow {
         let now = now_unix_ms();
         let ch = StubServer::start(Mode::Script(vec![e_series()]));
         let (addr, _) = stub_peer(None, Vec::new()).await;
-        let peers = peers(&addr, false);
-        peers.set_ready_for_test(0, now);
+        let (peers, view) = peers("b", "a", &addr);
         let cache = follower(
             &ch,
             &peers,
@@ -749,7 +756,7 @@ mod follow {
         .await;
         warm(&cache, &[full(now - 3_000)]);
         let started = Instant::now();
-        cache.tick(now_unix_ms()).await;
+        cache.tick_with_view(now_unix_ms(), &view).await;
         let took = started.elapsed();
         assert!(took < Duration::from_secs(2), "tick took {took:?}");
         let requests = ch.requests();

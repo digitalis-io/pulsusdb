@@ -103,6 +103,22 @@ pub async fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Inbound TLS (issue #174): load the cert/key pair *before* any bind,
+    // the peer listener's included (issue #948), so a
+    // missing/unreadable/malformed pair is a clean pre-listen startup
+    // failure — never a half-started server. `pulsus_config::validate`
+    // already rejected any one-sided config (Rule 16), so `tls_paths` is
+    // all-or-nothing here.
+    let tls_config = match tls_paths(&config) {
+        Some((cert_path, key_path)) => match crate::tls::load_server_config(cert_path, key_path) {
+            Ok(tls_config) => Some(tls_config),
+            Err(source) => {
+                eprintln!("pulsusdb: {}", ServeError::Tls(source));
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let metrics = install_metrics_recorder();
     let config = Arc::new(config);
     let pool_slot: Arc<RwLock<Option<Arc<ChPool>>>> = Arc::new(RwLock::new(None));
@@ -158,12 +174,32 @@ pub async fn run(config: Config) -> ExitCode {
     // set and a budget above 0, built before the writer so it holds every
     // sample the writer commits; its expiry loop starts with it.
     let recent_store = recent_store_for(&config);
-    // With other servers listed, the peers this route asks; their status
-    // pull and this server's listener start once TLS is loaded.
-    let peers = recent_store
-        .as_ref()
-        .filter(|_| config.peers.len() > 1)
-        .map(|_| Peers::new(peer_config(&config, peer_roots)));
+    // Issue #948: membership, whenever the store is on, a single entry
+    // included: the peers this route asks, their call loop and the
+    // listener the other members call. A port that cannot be bound stops
+    // startup, as the API's does.
+    let drained: pulsus_recent::peer::Drained = {
+        let slot = Arc::clone(&metric_writer_slot);
+        Arc::new(move || slot.get().is_none_or(|w| w.queued_bytes() == 0))
+    };
+    let (peers, membership_tasks) = match start_membership(
+        &config,
+        recent_store.as_ref(),
+        peer_roots,
+        tls_config.clone(),
+        drained,
+        &read_cache_slot,
+        &label_cache_slot,
+    )
+    .await
+    {
+        Ok(Some((peers, tasks))) => (Some(peers), tasks),
+        Ok(None) => (None, Vec::new()),
+        Err(err) => {
+            eprintln!("pulsusdb: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let recent_route = recent_store.as_ref().map(|store| {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
@@ -178,7 +214,7 @@ pub async fn run(config: Config) -> ExitCode {
         .map(|store| spawn_recent_expiry(Arc::clone(store)))
         .into_iter()
         .collect();
-    let peer_store = recent_store.clone();
+    recent_tasks.extend(membership_tasks);
     let reconnect_handle = spawn_reconnect_loop(
         Arc::clone(&pool_slot),
         Arc::clone(&retention_slot),
@@ -252,61 +288,6 @@ pub async fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    // Inbound TLS (issue #174): load the cert/key pair *before* the bind,
-    // so a missing/unreadable/malformed pair is a clean pre-listen startup
-    // failure (the exact `build_router`-failure shape above) — never a
-    // half-started server. `pulsus_config::validate` already rejected any
-    // one-sided config (Rule 16), so `tls_paths` is all-or-nothing here.
-    let tls_config = match tls_paths(&config) {
-        Some((cert_path, key_path)) => match crate::tls::load_server_config(cert_path, key_path) {
-            Ok(tls_config) => Some(tls_config),
-            Err(source) => {
-                eprintln!("pulsusdb: {}", ServeError::Tls(source));
-                shutdown_background_tasks(
-                    reconnect_handle,
-                    label_cache_refresh_rx,
-                    reprobe_rx,
-                    rollup_levels_rx,
-                )
-                .await;
-                stop_recent_tasks(recent_tasks).await;
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-
-    // Issue #917: the status pull and the listener the other servers call,
-    // on `PULSUS_PEER_LISTEN` with the API's TLS. A port that cannot be
-    // bound stops startup, as the API's does.
-    if let (Some(peers), Some(store)) = (&peers, &peer_store) {
-        recent_tasks.push(peers.spawn_pull());
-        let listen = peer_listen(&config);
-        let state = crate::peer_api::listener_state(
-            store,
-            peers,
-            config.reader.peer_max_concurrent,
-            config.reader.recent_request_limit_bytes.0,
-            &read_cache_slot,
-            &label_cache_slot,
-        );
-        match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
-            Ok(handle) => recent_tasks.push(handle),
-            Err(err) => {
-                eprintln!("pulsusdb: {err}");
-                shutdown_background_tasks(
-                    reconnect_handle,
-                    label_cache_refresh_rx,
-                    reprobe_rx,
-                    rollup_levels_rx,
-                )
-                .await;
-                stop_recent_tasks(recent_tasks).await;
-                return ExitCode::FAILURE;
-            }
-        }
-    }
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -451,7 +432,7 @@ async fn shutdown_background_tasks(
 /// with `PULSUS_PEERS` set and `PULSUS_RECENT_METRICS_BYTES` above 0 — or
 /// `None`. A writer-only process has no reader to use one, and a
 /// reader-only one commits nothing it could vouch for.
-fn recent_store_for(config: &Config) -> Option<Arc<PromqlStore>> {
+pub(crate) fn recent_store_for(config: &Config) -> Option<Arc<PromqlStore>> {
     (config.mode == Mode::All
         && !config.peers.is_empty()
         && config.reader.recent_metrics_bytes.0 > 0)
@@ -496,17 +477,120 @@ async fn stop_recent_tasks(handles: Vec<JoinHandle<()>>) {
 /// read at startup) or, with no file set, the public roots.
 fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerConfig {
     let tls = tls_paths(config).map(|_| client_tls(roots));
-    PeerConfig {
-        me: config.peer_self.clone().unwrap_or_default(),
-        peers: config
+    PeerConfig::new(
+        config.peer_self.as_deref().unwrap_or_default(),
+        config
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
             .map(|(n, a)| (n.to_string(), a.to_string()))
             .collect(),
         tls,
-        build: concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")").to_string(),
-    }
+        concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")"),
+    )
+}
+
+/// The membership one process runs: its peers, and the tasks of its call
+/// loop and listener.
+pub(crate) type Membership = (Arc<Peers>, Vec<JoinHandle<()>>);
+
+/// Issue #948: membership, on whenever the recent store is (the `all`
+/// role, `PULSUS_PEERS` set and a store budget above 0), a single entry
+/// included: builds the peers, starts their call loop, and binds the
+/// listener on `PULSUS_PEER_LISTEN`, else this server's own entry, with
+/// `read_cache` as the slot its cache calls are answered from. `None` with
+/// no store.
+pub(crate) async fn start_membership(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
+) -> Result<Option<Membership>, ServeError> {
+    start_membership_with(
+        config,
+        store,
+        roots,
+        tls,
+        drained,
+        read_cache,
+        label_cache,
+        pulsus_recent::members::Timings::production(),
+        None,
+    )
+    .await
+}
+
+/// [`start_membership`] with `timings` and, when set, `incarnation`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_membership_with(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
+    timings: pulsus_recent::members::Timings,
+    incarnation: Option<u64>,
+) -> Result<Option<Membership>, ServeError> {
+    start_membership_on(
+        config,
+        store,
+        roots,
+        tls,
+        drained,
+        read_cache,
+        label_cache,
+        timings,
+        incarnation,
+        None,
+    )
+    .await
+}
+
+/// [`start_membership_with`] serving on `listener` when one is given,
+/// already bound, else binding the configured address.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_membership_on(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
+    timings: pulsus_recent::members::Timings,
+    incarnation: Option<u64>,
+    listener: Option<TcpListener>,
+) -> Result<Option<Membership>, ServeError> {
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    let mut cfg = peer_config(config, roots);
+    cfg.timings = timings;
+    cfg.store = Some(Arc::clone(store));
+    cfg.drained = drained;
+    cfg.incarnation = incarnation;
+    let peers = Peers::new(cfg);
+    let state = crate::peer_api::listener_state(
+        store,
+        &peers,
+        config.reader.peer_max_concurrent,
+        config.reader.recent_request_limit_bytes.0,
+        read_cache,
+        label_cache,
+    );
+    let listener = match listener {
+        Some(l) => crate::peer_api::serve_on(l, tls, state),
+        None => crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?,
+    };
+    Ok(Some((
+        Arc::clone(&peers),
+        vec![peers.spawn_pull(), listener],
+    )))
 }
 
 /// Issue #917: `PULSUS_PEER_LISTEN`, or this server's own `PULSUS_PEERS`
@@ -778,8 +862,9 @@ fn spawn_reconnect_loop(
                         // installs the consistency policy (fallible). Same
                         // non-self-healing termination as the writer above.
                         let cache = match build_label_cache(Arc::clone(&pool), &config) {
-                            // Issue #946: with other servers listed, the
-                            // label cache copies the first ready one's.
+                            // Issue #946: with membership on, the label
+                            // cache copies its source's
+                            // (`members::label_source`).
                             Ok(c) => Arc::new(match &peers {
                                 Some(peers) => c.with_peers(
                                     Arc::clone(peers),

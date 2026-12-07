@@ -360,8 +360,8 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 /// cache starts warming as soon as this task is spawned, not after the
 /// first full `ttl` elapses.
 ///
-/// Issue #946: with other servers linked ([`LabelCache::with_peers`]), the
-/// loop first waits for the first round of status calls, then runs
+/// Issue #946: with membership on ([`LabelCache::with_peers`]), the loop
+/// first waits for the first round of membership calls, then runs
 /// [`LabelCache::tick`] at each poll, every `ttl` or [`FOLLOW_EVERY`]
 /// whichever is shorter, and also as soon as a tenant's own pass falls due
 /// ([`next_wake_ms`]), so a source passes one `ttl` after its last pass
@@ -369,7 +369,7 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(peers) = cache.peers.as_ref().map(|link| Arc::clone(&link.peers)) {
-            peers.wait_first_pull().await;
+            peers.wait_first_round().await;
             let poll_ms = ttl.min(FOLLOW_EVERY).as_millis().max(1) as i64;
             let mut next_poll = now_unix_ms();
             loop {
