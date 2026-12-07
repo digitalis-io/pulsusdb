@@ -1,3 +1,5 @@
+Archived 2026-12-07: replaced by the CostQL functional design (wiki `costql-functional-design`).
+
 # CostQL technical design: the language
 
 **Design only. Nothing in this document is built.** Part of #923 (epic #921), one of three documents under
@@ -10,7 +12,7 @@ query, but two for a query mixing cost and metrics on a cluster; D30 takes the w
 Every SQL statement below carries a label such as `[L5]`. Each was run, as shown with its placeholders
 filled, on a single node and on a two-shard cluster of ClickHouse 26.8.21.10, over the tables of
 [`tid-ingest.md`](tid-ingest.md) §1 and [`tid-allocation.md`](tid-allocation.md); the runs and each answer
-against its hand-worked value are in [`measure/lang/`](measure/lang/) (§10). Placeholders: `{{db}}` the
+against its hand-worked value are in [`measure/lang/`](../measure/lang/) (§10). Placeholders: `{{db}}` the
 database, `{t}` the tenant, `{S}` and `{E}` an instant leaf's window `(S, E]`, `{W}` the wall clock,
 `{gs}`, `{step}`, `{n}` and `{r}` a range leaf's first point, step, point count and range; every instant and
 length is in integer milliseconds, as the planner holds them (`PlanParams`, `crates/pulsus-promql/src/plan.rs:42`), `{dist}` the
@@ -76,7 +78,7 @@ one point serving every step; otherwise an instant query reads one point, `gi` 0
 `by (L ∪ {BillingCurrency, cost_source})`, or `without (L ∖ {BillingCurrency, cost_source})`, or
 `by (BillingCurrency, cost_source)` when it had no grouping. A `sort` or `sort_desc` over cost is marked; a
 binary node with cost on exactly one side records which. The read cache's `shape_allowed`
-(`crates/pulsus-read/src/metrics/read_cache.rs:1348`) refuses a plan with a cost leaf (T11).
+(`crates/pulsus-read/src/metrics/read_cache.rs:1351`) refuses a plan with a cost leaf (T11).
 
 ## 4. Labels and matchers in SQL
 
@@ -526,7 +528,7 @@ FROM (
 
 ## 10. Measurement record
 
-[`measure/lang/`](measure/lang/) holds `langsql.py`, which renders the blocks above, and `run_language.py`,
+[`measure/lang/`](../measure/lang/) holds `langsql.py`, which renders the blocks above, and `run_language.py`,
 which writes the fixtures below (each insert with its own deduplication token), runs every `[Ln]` as
 written on each layout, and writes `statements-*.txt` and `answers-*.txt` (each answer against its
 hand-worked value, `EQUAL` on every line on both layouts); it stops on any difference or unrun statement.

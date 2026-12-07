@@ -435,6 +435,7 @@ async fn the_grouped_read_over_the_dist_tables_answers_what_the_shipped_route_do
         start_ms: start,
         end_ms: t,
         step_ms: 60_000,
+        peer_view: None,
     };
     for op in ["max", "min", "count", "group"] {
         let query = format!("{op} by (status) ({METRIC})");
@@ -589,6 +590,7 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
         start_ms: start,
         end_ms: t,
         step_ms: 60_000,
+        peer_view: None,
     };
     for query in [
         format!("sum by (status) (rate({METRIC_579}[5m]))"),

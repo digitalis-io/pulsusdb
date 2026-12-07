@@ -331,6 +331,9 @@ pub struct PeerAsk<'a> {
     pub allowance: u64,
     /// Whether the asker can use a decoded entry.
     pub accept: &'a (dyn Fn(&Entry) -> bool + Send + Sync),
+    /// Issue #948: the request's membership view; `None` takes the current
+    /// one.
+    pub view: Option<Arc<pulsus_recent::members::View>>,
 }
 
 /// A copy of the counters and gauges, for `/metrics`.
@@ -1477,7 +1480,7 @@ where
     // The generation the miss path stores under: `g0`, or the one read
     // after a hit found a clear had run.
     let mut g = g0;
-    let p = req.params;
+    let p = req.params.clone();
     let refuse = |reason: BypassReason| {
         cache.count(Header::Bypass, Some(reason));
     };
@@ -1531,6 +1534,7 @@ where
             identity: &ids[..],
             allowance: cache.share_bytes(),
             accept: &accept,
+            view: p.peer_view.clone(),
         };
         let asked = peers.ask(ask).await;
         let asked = match asked {
@@ -1565,12 +1569,13 @@ where
                 start_ms: entry.c1_ms + p.step_ms,
                 end_ms: p.end_ms,
                 step_ms: p.step_ms,
+                peer_view: p.peer_view.clone(),
             };
             return hit(cache, &req, &entry, gp, tail_p, tail, attempt_ok, v).await;
         }
     }
 
-    let (result, annotations, full_facts) = full(p).await?;
+    let (result, annotations, full_facts) = full(p.clone()).await?;
     // #835: an answer is kept only with no annotation, when it was not read
     // raw, and when its reads are not mixed.
     let keepable = annotations.is_empty() && !full_facts.raw && full_facts.reads != ReadMix::Mixed;
@@ -1627,7 +1632,7 @@ where
     T: FnOnce(MetricQueryParams) -> TF,
     TF: Future<Output = Result<Evaluated, E>>,
 {
-    let p = req.params;
+    let p = &req.params;
     // The generation read with the entry under the store's lock: a clear at
     // any moment after the lookup makes the store `Stale`.
     let g0 = eg;
@@ -1649,7 +1654,7 @@ where
     // Issue #836: no point past the request's last answered step, the
     // tail's last or, with none, the kept points' end.
     let answered = last_answered(&tail_result).map_or(e.c1_ms, |t| t.max(e.c1_ms));
-    let through = keep_through(v, req.facts.reach_ms, &p, res, watermark)
+    let through = keep_through(v, req.facts.reach_ms, p, res, watermark)
         .filter(|_| matrix)
         .map(|c1| c1.min(answered));
     let keepable = tail_ann.is_empty() && !tail_facts.raw;
@@ -1711,7 +1716,7 @@ pub const PEER_ENTRY: &str =
     "read cache: another server may hold these points; then only the steps after them are read";
 
 /// Issue #914: what the cache would do with a range request now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RangePreview {
     /// Refused for the reason; the whole range is evaluated.
     Bypass(BypassReason),
@@ -1741,9 +1746,9 @@ pub fn preview_range(cache: &ReadCache, req: &RangeRequest<'_>) -> RangePreview 
     if let Some(reason) = refusal(req) {
         return RangePreview::Bypass(reason);
     }
-    let p = req.params;
+    let p = &req.params;
     let now = cache.now_ms();
-    match hit_candidate(cache.peek_at(&req.key), cache, &p, now) {
+    match hit_candidate(cache.peek_at(&req.key), cache, p, now) {
         Some((_, eg, tail)) if cache.identity_fresh() && cache.generation() == eg => {
             if tail.start_ms > p.end_ms {
                 RangePreview::Covered
@@ -1791,6 +1796,7 @@ fn hit_candidate(
         start_ms: e.c1_ms + p.step_ms,
         end_ms: p.end_ms,
         step_ms: p.step_ms,
+        peer_view: p.peer_view.clone(),
     };
     Some((e, eg, tail))
 }
@@ -2156,6 +2162,7 @@ mod tests {
             start_ms: start,
             end_ms: end,
             step_ms: step,
+            peer_view: None,
         }
     }
 
@@ -2528,11 +2535,14 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 1_800_000);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         r.advance(ENTRY_MAX_AGE_MS - 1);
         r.refresh_identity();
         // Control: a millisecond inside T_max the entry still serves.
-        let a = run(&r, &c, request(q, p)).await;
+        let a = run(&r, &c, request(q, p.clone())).await;
         assert_eq!(a.outcome, Outcome::Hit, "control");
         r.advance(1);
         r.refresh_identity();
@@ -2553,7 +2563,10 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let key = key_for(q, &p);
         let before = r.cache.lookup(&key).expect("kept");
         r.advance(60_000);
@@ -2615,17 +2628,20 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         // Control: a hit.
         assert_eq!(
-            run(&r, &c, request(q, p)).await.outcome,
+            run(&r, &c, request(q, p.clone())).await.outcome,
             Outcome::Hit,
             "control"
         );
         let a = run_with(
             &r,
             &c,
-            request(q, p),
+            request(q, p.clone()),
             Annotations::new(),
             10,
             Annotations::new(),
@@ -2765,7 +2781,7 @@ mod tests {
         let first = try_run_with(
             &r,
             &c,
-            request(q, p),
+            request(q, p.clone()),
             Annotations::new(),
             900,
             Annotations::new(),
@@ -2784,7 +2800,7 @@ mod tests {
             let a = try_run_with(
                 &r,
                 &c,
-                request(q, p),
+                request(q, p.clone()),
                 Annotations::new(),
                 900,
                 Annotations::new(),
@@ -2813,12 +2829,15 @@ mod tests {
         let q = "rate(x[5m])";
         let p0 = window(&r, 0);
         let (s, e) = (p0.start_ms, p0.end_ms);
-        assert_eq!(run(&r, &c, request(q, p0)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p0.clone())).await.header,
+            Header::Miss
+        );
         for n in 1..=2 {
             r.advance(60_000);
             r.refresh_identity();
             let pn = params(s, e + n * 60_000, 15_000);
-            let a = run(&r, &c, request(q, pn)).await;
+            let a = run(&r, &c, request(q, pn.clone())).await;
             assert_eq!(a.outcome, Outcome::Hit, "request {n}");
             assert_eq!(a.result, grid_matrix(&pn, 0.0), "answer {n}");
         }
@@ -2856,13 +2875,16 @@ mod tests {
         r.refresh_identity();
         let c = Calls::default();
         let p6 = six(&r);
-        assert_eq!(run(&r, &c, request(q, p6)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p6.clone())).await.header,
+            Header::Miss
+        );
         let evictions = r.cache.snapshot().evictions_total;
         r.advance(60_000);
         r.refresh_identity();
         let end = p6.end_ms + 60_000;
         let p3 = params(end - 10_800_000, end, 15_000);
-        let a = run(&r, &c, request(q, p3)).await;
+        let a = run(&r, &c, request(q, p3.clone())).await;
         assert_eq!(a.outcome, Outcome::Hit);
         let key = key_for(q, &p3);
         let kept = r.cache.lookup(&key).expect("kept");
@@ -2938,7 +2960,7 @@ mod tests {
             let a = run_with(
                 &r,
                 &c,
-                request(q, p),
+                request(q, p.clone()),
                 ann.clone(),
                 10,
                 ann.clone(),
@@ -3008,13 +3030,16 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let before = r.cache.lookup(&key_for(q, &p)).expect("kept");
         r.advance(60_000);
         r.refresh_identity();
         lag(&r, 9);
         let p2 = shifted(&p, 60_000);
-        let a = run(&r, &c, request(q, p2)).await;
+        let a = run(&r, &c, request(q, p2.clone())).await;
         assert_eq!(a.outcome, Outcome::Hit);
         assert_eq!(a.through_ms, Some(before.c1_ms));
         let after = r.cache.lookup(&key_for(q, &p2)).expect("still kept");
@@ -3027,9 +3052,12 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 1_800_000);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         r.advance(11_000);
-        let a = run(&r, &c, request(q, p)).await;
+        let a = run(&r, &c, request(q, p.clone())).await;
         assert_eq!(a.header, Header::Bypass, "no hit and nothing stored");
         assert_eq!(a.outcome, Outcome::Miss);
         r.refresh_identity();
@@ -3042,14 +3070,17 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let mut p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let first = r.cache.lookup(&key_for(q, &p)).expect("kept").first_fill_ms;
         let mut hits = 0;
         loop {
             r.advance(60_000);
             r.refresh_identity();
             p = shifted(&p, 60_000);
-            let a = run(&r, &c, request(q, p)).await;
+            let a = run(&r, &c, request(q, p.clone())).await;
             if r.now() - first >= ENTRY_MAX_AGE_MS {
                 assert_eq!(a.outcome, Outcome::Miss, "at first_fill + T_max");
                 break;
@@ -3155,7 +3186,10 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let key = key_for(q, &p);
         let before = r.cache.lookup(&key).expect("kept");
         let c = Calls::default();
@@ -3194,9 +3228,12 @@ mod tests {
         let r = rig();
         let p = window(&r, 0);
         let c = Calls::default();
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let c = Calls::default();
-        let a = run(&r, &c, request(q, p)).await;
+        let a = run(&r, &c, request(q, p.clone())).await;
         assert_eq!(counts(&c), (1, 0), "(a) (tail, full)");
         assert_eq!(a.outcome, Outcome::Hit, "(a)");
         // (b) the clean entry; the tail carries a forced-monotonicity info.
@@ -3206,7 +3243,7 @@ mod tests {
         let a = run_with(
             &r,
             &c,
-            request(q, p),
+            request(q, p.clone()),
             Annotations::new(),
             10,
             forced(),
@@ -3225,7 +3262,17 @@ mod tests {
         // (c) a miss whose answer carries one is not stored.
         let r = rig();
         let c = Calls::default();
-        let a = run_with(&r, &c, request(q, p), forced(), 10, forced(), 10, || {}).await;
+        let a = run_with(
+            &r,
+            &c,
+            request(q, p.clone()),
+            forced(),
+            10,
+            forced(),
+            10,
+            || {},
+        )
+        .await;
         assert_eq!(a.header, Header::Bypass, "(c) not stored");
         let c = Calls::default();
         run_with(&r, &c, request(q, p), forced(), 10, forced(), 10, || {}).await;
@@ -3240,7 +3287,10 @@ mod tests {
         let c = Calls::default();
         let q = "rate(x[5m])";
         let p = window(&r, 0);
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let Rig { cache, clock } = r;
         let r = Rig {
             cache: cache.with_after_check(|c| c.clear()),
@@ -3249,7 +3299,7 @@ mod tests {
         r.advance(60_000);
         r.refresh_identity();
         let p2 = shifted(&p, 60_000);
-        let a = run(&r, &c, request(q, p2)).await;
+        let a = run(&r, &c, request(q, p2.clone())).await;
         assert_eq!(a.outcome, Outcome::Hit);
         assert_eq!(a.result, grid_matrix(&p2, 0.0), "the merge");
         assert!(r.cache.lookup(&key_for(q, &p2)).is_none(), "nothing stored");
@@ -3409,7 +3459,10 @@ mod tests {
         let q = "rate(x[5m])";
         let p = window(&r, 0);
         let c = Calls::default();
-        assert_eq!(run(&r, &c, request(q, p)).await.header, Header::Miss);
+        assert_eq!(
+            run(&r, &c, request(q, p.clone())).await.header,
+            Header::Miss
+        );
         let Rig { cache, clock } = r;
         let cache = if clear {
             cache.with_after_merge(|c| c.clear())
@@ -3438,7 +3491,7 @@ mod tests {
                 EvalFacts::unrouted(10),
             ))
         };
-        let a = answer_range(&r.cache, request(q, p), full, tail, &always)
+        let a = answer_range(&r.cache, request(q, p.clone()), full, tail, &always)
             .await
             .expect("answered");
         (a, p, full_calls.load(Ordering::SeqCst))
@@ -3525,7 +3578,7 @@ mod tests {
                     ))
                 }
             };
-            answer_range(&r.cache, request(q, p), full, tail, &always)
+            answer_range(&r.cache, request(q, p.clone()), full, tail, &always)
         };
         let first = go(QueryResult::Matrix(vec![])).await.expect("answered");
         assert_eq!(first.header, Header::Bypass, "(c) first header");
@@ -3597,12 +3650,12 @@ mod tests {
         let failed = std::sync::atomic::AtomicBool::new(false);
         // (a) a miss.
         let c = Calls::default();
-        let a = run_guarded(&r, &c, request(q, p), &failed, true).await;
+        let a = run_guarded(&r, &c, request(q, p.clone()), &failed, true).await;
         assert_eq!(a.header, Header::Bypass, "(a) flagged: header");
         assert_eq!(a.outcome, Outcome::Miss, "(a) flagged: outcome");
         assert_eq!(r.cache.usage().1, 0, "(a) flagged: nothing stored");
         failed.store(false, Ordering::SeqCst);
-        let a = run_guarded(&r, &c, request(q, p), &failed, false).await;
+        let a = run_guarded(&r, &c, request(q, p.clone()), &failed, false).await;
         assert_eq!(a.header, Header::Miss, "(a) control");
         assert_eq!(r.cache.usage().1, 1, "(a) control: stored");
         // (b) a hit.
@@ -3611,7 +3664,7 @@ mod tests {
         r.refresh_identity();
         let p2 = shifted(&p, 60_000);
         let c = Calls::default();
-        let a = run_guarded(&r, &c, request(q, p2), &failed, true).await;
+        let a = run_guarded(&r, &c, request(q, p2.clone()), &failed, true).await;
         assert_eq!(a.outcome, Outcome::Hit, "(b) flagged: outcome");
         assert_eq!(c.tail.load(Ordering::SeqCst), 1, "(b) flagged: tail");
         assert_eq!(
@@ -3620,7 +3673,7 @@ mod tests {
             "(b) flagged: the entry is unchanged"
         );
         failed.store(false, Ordering::SeqCst);
-        let a = run_guarded(&r, &c, request(q, p2), &failed, false).await;
+        let a = run_guarded(&r, &c, request(q, p2.clone()), &failed, false).await;
         assert_eq!(a.outcome, Outcome::Hit, "(b) control");
         assert!(
             r.cache.lookup(&key_for(q, &p2)).expect("kept").c1_ms > before.c1_ms,
@@ -3702,12 +3755,13 @@ mod tests {
         };
         let p2 = shifted(&p, 60_000);
         let hook = {
-            let (slot, held, early, ran, pending) = (
+            let (slot, held, early, ran, pending, p2) = (
                 Arc::clone(&slot),
                 Arc::clone(&held),
                 Arc::clone(&early),
                 Arc::clone(&ran),
                 Arc::clone(&pending),
+                p2.clone(),
             );
             move |cache: &ReadCache| {
                 if ran.swap(true, Ordering::SeqCst) {
@@ -3715,6 +3769,7 @@ mod tests {
                 }
                 held.store(cache.poll.try_read().is_err(), Ordering::SeqCst);
                 let shared = Arc::clone(slot.get().expect("the cache"));
+                let p2 = p2.clone();
                 let (tx, rx) = mpsc::channel();
                 let thread = std::thread::spawn(move || {
                     let rt = tokio::runtime::Builder::new_current_thread()
@@ -3958,7 +4013,7 @@ mod tests {
     async fn filled_elsewhere(q: &str, p: MetricQueryParams) -> Entry {
         let f = rig();
         let calls = Calls::default();
-        let a = run(&f, &calls, request(q, p)).await;
+        let a = run(&f, &calls, request(q, p.clone())).await;
         assert_eq!(a.outcome, Outcome::Miss, "F fills");
         (*f.cache.lookup(&key_for(q, &p)).expect("F keeps it")).clone()
     }
@@ -3970,7 +4025,7 @@ mod tests {
         let q = "sum(rate(m[1m]))";
         let probe = rig();
         let p_f = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p_f).await;
+        let e = filled_elsewhere(q, p_f.clone()).await;
         assert_eq!(e.c1_ms, p_f.end_ms, "c1");
         let peers = Arc::new(StubPeers {
             entry: Some(e.clone()),
@@ -3981,7 +4036,7 @@ mod tests {
         a.refresh_identity();
         let p_a = params(p_f.start_ms, p_f.end_ms + 15_000, 15_000);
         let calls = Calls::default();
-        let first = run(&a, &calls, request(q, p_a)).await;
+        let first = run(&a, &calls, request(q, p_a.clone())).await;
         assert_eq!(first.outcome, Outcome::Hit, "a hit on the copy");
         assert_eq!(counts(&calls), (1, 0), "(tail, full)");
         assert_eq!(
@@ -4013,14 +4068,14 @@ mod tests {
         let r = rig_asking(&peers);
         let p = window(&r, 1_800_000);
         let calls = Calls::default();
-        let a = run(&r, &calls, request(q, p)).await;
+        let a = run(&r, &calls, request(q, p.clone())).await;
         assert_eq!(a.outcome, Outcome::Miss);
         assert_eq!(
             (peers.asks.load(Ordering::SeqCst), counts(&calls).1),
             (1, 1),
             "(asks, full)"
         );
-        let a = run(&r, &calls, request(q, p)).await;
+        let a = run(&r, &calls, request(q, p.clone())).await;
         assert_eq!(a.outcome, Outcome::Hit);
         assert_eq!(
             peers.asks.load(Ordering::SeqCst),
@@ -4040,7 +4095,7 @@ mod tests {
         let q = "sum(rate(m[1m]))";
         let probe = rig();
         let p = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p).await;
+        let e = filled_elsewhere(q, p.clone()).await;
         let peers = Arc::new(StubPeers {
             entry: Some(Entry {
                 first_fill_ms: probe.now() - ENTRY_MAX_AGE_MS,
@@ -4064,7 +4119,7 @@ mod tests {
         let q = "sum(rate(m[1m]))";
         let probe = rig();
         let p = window(&probe, 1_800_000);
-        let e = filled_elsewhere(q, p).await;
+        let e = filled_elsewhere(q, p.clone()).await;
         let (asked, release) = (
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(tokio::sync::Notify::new()),
@@ -4076,7 +4131,7 @@ mod tests {
         });
         let r = rig_asking(&peers);
         let calls = Calls::default();
-        let (a, ()) = tokio::join!(run(&r, &calls, request(q, p)), async {
+        let (a, ()) = tokio::join!(run(&r, &calls, request(q, p.clone())), async {
             tokio::time::timeout(std::time::Duration::from_secs(5), asked.notified())
                 .await
                 .expect("the ask was sent");
@@ -4158,7 +4213,7 @@ mod tests {
         assert!(published(r.cache.store(k("qb"), e.clone(), g)));
         let counters = r.cache.snapshot();
 
-        match preview_range(&r.cache, &request("qa", p)) {
+        match preview_range(&r.cache, &request("qa", p.clone())) {
             RangePreview::Hit { tail } => {
                 assert_eq!(tail.start_ms, c1 + step, "the tail starts after c1");
                 assert_eq!(tail.end_ms, p.end_ms);

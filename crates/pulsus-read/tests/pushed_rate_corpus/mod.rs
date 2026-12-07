@@ -931,6 +931,7 @@ impl Harness {
             start_ms: self.t - DAY_MS,
             end_ms: self.t,
             step_ms,
+            peer_view: None,
         }
     }
 
@@ -940,6 +941,7 @@ impl Harness {
             start_ms: self.t - 600_000,
             end_ms: self.t,
             step_ms,
+            peer_view: None,
         }
     }
 
@@ -948,6 +950,7 @@ impl Harness {
             start_ms: self.t,
             end_ms: self.t,
             step_ms: 0,
+            peer_view: None,
         }
     }
 

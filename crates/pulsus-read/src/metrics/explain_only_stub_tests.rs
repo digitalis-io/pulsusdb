@@ -42,19 +42,21 @@ async fn an_explain_only_engine_sends_nothing_to_either_server() {
         start_ms: T,
         end_ms: T,
         step_ms: 0,
+        peer_view: None,
     };
     let range = MetricQueryParams {
         start_ms: T - 1_800_000,
         end_ms: T,
         step_ms: 60_000,
+        peer_view: None,
     };
     let only = engine(&a, &b).await.explain_only();
     let (a0, b0) = (a.arrived(), b.arrived());
     // Each call lists its own statements only, on one engine reused.
     let mut earlier: Vec<String> = Vec::new();
     for (q, p) in [
-        (r#"m{job="x"}"#, instant),
-        (r#"{job="x"}"#, instant),
+        (r#"m{job="x"}"#, instant.clone()),
+        (r#"{job="x"}"#, instant.clone()),
         ("sum(rate(m[5m]))", range),
     ] {
         let expr = pulsus_promql::parse(q).expect("parses");

@@ -3,10 +3,10 @@
 //!
 //! An instant request or range evaluation whose every selector names one
 //! metric the label cache lists, that no rollup level serves, and whose
-//! whole window lies in what every listed server's recent store vouches
-//! for, is answered from those stores: its
+//! whole window lies in what every member's recent store vouches for, is
+//! answered from those stores: its
 //! series resolve in the label cache, their samples come from this server's
-//! store and from every other server `PULSUS_PEERS` lists instead of a
+//! store and from every other member (issue #948) instead of a
 //! statement, they merge by the read path's per-millisecond rule, and the
 //! evaluation runs in process. No statement is sent. Anything else
 //! declines, and today's path answers.
@@ -24,6 +24,7 @@ use pulsus_promql::{
     Annotations, ByteBound, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue,
     RangeSeries, Sample, SelectorId, SeriesData,
 };
+use pulsus_recent::members::View;
 use pulsus_recent::peer::{Bytes, CallResult, PeerClock, PeerFailure, Peers, TokioClock};
 use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
@@ -44,8 +45,9 @@ pub enum Outcome {
     Served,
     /// The request asked for explain or `stats`.
     Request,
-    /// A server `PULSUS_PEERS` lists could not be used: it is not ready,
-    /// or its samples call failed or passed the deadline.
+    /// Membership could not be used: this server is not accepted, another
+    /// member is not ready, or its samples call failed or passed the
+    /// deadline.
     Peers,
     /// Rule H: a native histogram for a range evaluation's narrowed read
     /// under a histogram accessor.
@@ -158,6 +160,8 @@ pub struct RecentRoute {
     held_peak: Arc<AtomicU64>,
     /// TEST SEAM: the last evaluation's byte bound, `(held, charges)`.
     last_bound: std::sync::Mutex<(u64, u64)>,
+    /// TEST SEAM: the label-cache resolutions run.
+    resolutions: AtomicU64,
 }
 
 impl RecentRoute {
@@ -183,6 +187,7 @@ impl RecentRoute {
             ),
             held_peak: Arc::new(AtomicU64::new(0)),
             last_bound: std::sync::Mutex::new((0, 0)),
+            resolutions: AtomicU64::new(0),
         }
     }
 
@@ -269,7 +274,13 @@ impl RecentRoute {
         self
     }
 
-    /// The other servers, when `PULSUS_PEERS` lists any.
+    /// TEST SEAM (issue #948): the label-cache resolutions this route ran.
+    #[doc(hidden)]
+    pub fn resolutions(&self) -> u64 {
+        self.resolutions.load(Ordering::Relaxed)
+    }
+
+    /// This server's membership, when it runs.
     pub fn peers(&self) -> Option<&Arc<Peers>> {
         self.peers.as_ref()
     }
@@ -808,6 +819,16 @@ enum Decline {
     Refused(ReadError),
 }
 
+/// What the checks before the slot (steps 3 to 5a) hand the rest of the
+/// route: each selector's name-matcher verdict, the membership view, the
+/// removal floor, and whether no other member is asked.
+struct Prechecked {
+    name_match: NameMatch,
+    view: Option<Arc<View>>,
+    floor: i64,
+    alone: bool,
+}
+
 /// What the memory route's resolution (steps 5 and 6) hands the rest of
 /// the route: the selectors, the ones that read a series, where the
 /// resolving snapshot is, and the time step 6 checked.
@@ -854,8 +875,16 @@ impl MetricsEngine {
         };
         let checked = self
             .recent_prechecks(route, tenant, &plan, p, kind, Access::Preview)
-            .and_then(|name_match| {
-                self.recent_resolve(route, tenant, &plan, &name_match, kind, Access::Preview)
+            .and_then(|pre| {
+                self.recent_resolve(
+                    route,
+                    tenant,
+                    &plan,
+                    &pre.name_match,
+                    pre.floor,
+                    kind,
+                    Access::Preview,
+                )
             });
         match checked {
             Ok(_) => Memory::Candidate,
@@ -864,9 +893,10 @@ impl MetricsEngine {
         }
     }
 
-    /// Steps 3 to 5a of the route, before a slot: the rollup check, this
-    /// server's bound, the other servers' readiness, and the selectors only
-    /// the database can resolve. Counts nothing itself.
+    /// Steps 3 to 5a of the route, before a slot: the rollup check, the
+    /// membership view, this server's bound, the other members' readiness,
+    /// and the selectors only the database can resolve. Counts nothing
+    /// itself.
     fn recent_prechecks(
         &self,
         route: &Arc<RecentRoute>,
@@ -875,7 +905,7 @@ impl MetricsEngine {
         p: &MetricQueryParams,
         kind: Kind,
         access: Access,
-    ) -> Result<NameMatch, Decline> {
+    ) -> Result<Prechecked, Decline> {
         // 3 (Q2): an instant request by its smallest selector range; a range
         // evaluation by the whole request's span, as today's routing reads.
         if let Some(levels) = self
@@ -906,10 +936,22 @@ impl MetricsEngine {
                     .map(|name| super::labels::concrete_name_matches(&sel.name_matchers, name))
             })
             .collect();
+        // The membership view: the request's, taken once by its handler, or
+        // the current one (issue #948).
+        let view: Option<Arc<View>> = route
+            .peers()
+            .map(|peers| p.peer_view.clone().unwrap_or_else(|| peers.view()));
+        // Rows a removed member held are stamped before its floor.
+        let floor = view.as_ref().map_or(i64::MIN, |v| v.floor_ms);
+        // No other member is asked.
+        let alone = view.as_ref().is_none_or(|v| v.asked.is_empty());
         // 3b (Q3): this server's bound, before any label cache read and
         // before a slot, so a cold request resolves its selectors once and
         // never waits for a slot it cannot use.
-        let bound = route.store.complete_since(tenant.as_str(), now_ms());
+        let bound = route
+            .store
+            .complete_since(tenant.as_str(), now_ms())
+            .max(floor);
         let below = plan
             .selectors
             .iter()
@@ -924,10 +966,10 @@ impl MetricsEngine {
         if below {
             return Err(Decline::Out(Outcome::Incomplete));
         }
-        // 4 (Q4): every other listed server reported this build and list
-        // within the last 5 s.
-        if let Some(peers) = route.peers()
-            && !peers.ready(now_ms())
+        // 4 (Q4): this server is accepted, and every other member answered
+        // within the last 5 s with this build.
+        if let Some(view) = &view
+            && !view.fresh(now_ms())
         {
             return Err(Decline::Out(Outcome::Peers));
         }
@@ -986,18 +1028,25 @@ impl MetricsEngine {
             }
             return Err(Decline::Out(Outcome::Resolution));
         }
-        Ok(name_match)
+        Ok(Prechecked {
+            name_match,
+            view,
+            floor,
+            alone,
+        })
     }
 
     /// Steps 5 and 6 of the route, after the slot: every selector resolved
-    /// from one label snapshot, then this server's bound for every read.
-    /// Counts nothing itself.
+    /// from one label snapshot, then this server's bound and the removal
+    /// floor for every read. Counts nothing itself.
+    #[allow(clippy::too_many_arguments)]
     fn recent_resolve<'p>(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
         plan: &'p pulsus_promql::QueryPlan,
         name_match: &[Option<Result<bool, FallbackReason>>],
+        floor: i64,
         kind: Kind,
         access: Access,
     ) -> Result<Checked<'p>, Decline> {
@@ -1112,8 +1161,8 @@ impl MetricsEngine {
             .filter(|&i| selected[i].name_prefix.is_some())
             .collect();
         let now = now_ms();
-        // 6 (Q3): this server's bound.
-        let bound = route.store.complete_since(tenant.as_str(), now);
+        // 6 (Q3): this server's bound, and the removal floor.
+        let bound = route.store.complete_since(tenant.as_str(), now).max(floor);
         if of_read.iter().any(|&i| selected[i].lo < bound) {
             return Err(Decline::Out(Outcome::Incomplete));
         }
@@ -1184,8 +1233,13 @@ impl MetricsEngine {
             return Ok(None);
         }
         // 3 to 5a: the checks before a slot.
-        let name_match = match self.recent_prechecks(route, tenant, &plan, p, kind, self.access) {
-            Ok(m) => m,
+        let Prechecked {
+            name_match,
+            view,
+            floor,
+            alone,
+        } = match self.recent_prechecks(route, tenant, &plan, p, kind, self.access) {
+            Ok(c) => c,
             Err(Decline::Out(outcome)) => return decline(outcome),
             Err(Decline::Refused(e)) => return fail(e),
         };
@@ -1212,12 +1266,21 @@ impl MetricsEngine {
         let mut again = false;
         let (selected, mut rows) = 'attempt: loop {
             // 5 and 6: the selectors resolved, and this server's bound.
+            route.resolutions.fetch_add(1, Ordering::Relaxed);
             let Checked {
                 selected,
                 of_read,
                 mark,
                 now,
-            } = match self.recent_resolve(route, tenant, &plan, &name_match, kind, self.access) {
+            } = match self.recent_resolve(
+                route,
+                tenant,
+                &plan,
+                &name_match,
+                floor,
+                kind,
+                self.access,
+            ) {
                 Ok(c) => c,
                 Err(Decline::Out(outcome)) => return decline(outcome),
                 Err(Decline::Refused(e)) => return fail(e),
@@ -1267,9 +1330,7 @@ impl MetricsEngine {
             // On a server listing only itself, the test seam runs between the
             // resolution and this server's read; with other servers, after their
             // answers.
-            if route.peers().is_none()
-                && let Some(hook) = &self.recent_check_hook
-            {
+            if alone && let Some(hook) = &self.recent_check_hook {
                 hook();
             }
             // 9, this server's own samples, read now, as the peer calls go out:
@@ -1426,9 +1487,10 @@ impl MetricsEngine {
                 }
             }
             phases.end(0);
-            // 8: every other listed server's samples, under one deadline from
-            // the send; the first failure declines, and the rest are dropped.
-            if let Some(peers) = route.peers()
+            // 8: every other member's samples, under one deadline from the
+            // send; the first failure declines, and the rest are dropped.
+            if let (Some(peers), Some(view)) = (route.peers(), &view)
+                && !alone
                 && !reads.is_empty()
             {
                 let body = Bytes::from(wire::gzip(&wire::encode_request(
@@ -1445,7 +1507,7 @@ impl MetricsEngine {
                 let left = (sent + PEER_DEADLINE).saturating_duration_since(clock.now());
                 let expiry = now_ms().saturating_add(left.as_millis() as i64);
                 let expiry = self.request_expiry_ms.map_or(expiry, |r| expiry.min(r));
-                let mut calls = peers.samples(body, limit, expiry);
+                let mut calls = peers.samples(view, body, limit, expiry);
                 let mut pending = vec![true; calls.len()];
                 if let Some(hook) = &self.recent_peer_hook {
                     hook(PeerEvent::Sent);
@@ -1462,7 +1524,7 @@ impl MetricsEngine {
                             let raw = match answer {
                                 Ok(raw) => raw,
                                 Err(f) => {
-                                    peers.record(peer, CallResult::of_failure(f));
+                                    peers.record(view, peer, CallResult::of_failure(f));
                                     // A refusal that counted what this server would
                                     // hold with the answer: that count, as a check.
                                     if let PeerFailure::OverLimit {
@@ -1487,14 +1549,14 @@ impl MetricsEngine {
                                 Ok(AnswerStatus::Complete) => {
                                     let unrequested = sink.unrequested;
                                     rows.unrequested.push(unrequested);
-                                    peers.record(peer, CallResult::Ok);
+                                    peers.record(view, peer, CallResult::Ok);
                                 }
                                 Ok(AnswerStatus::Incomplete) => {
-                                    peers.record(peer, CallResult::Incomplete);
+                                    peers.record(view, peer, CallResult::Incomplete);
                                     return decline(Outcome::Incomplete);
                                 }
                                 Ok(AnswerStatus::Declined) => {
-                                    peers.record(peer, CallResult::Ok);
+                                    peers.record(view, peer, CallResult::Ok);
                                     if let Some(would_hold) = sink.over {
                                         observed.saw(would_hold);
                                     }
@@ -1505,7 +1567,7 @@ impl MetricsEngine {
                                     });
                                 }
                                 Err(_) => {
-                                    peers.record(peer, CallResult::Error);
+                                    peers.record(view, peer, CallResult::Error);
                                     return decline(Outcome::Peers);
                                 }
                             }
@@ -1520,7 +1582,7 @@ impl MetricsEngine {
                         () = &mut deadline => {
                             for (peer, waiting) in pending.iter().enumerate() {
                                 if *waiting {
-                                    peers.record(peer, CallResult::Timeout);
+                                    peers.record(view, peer, CallResult::Timeout);
                                 }
                             }
                             if let Some(hook) = &self.recent_peer_hook {
@@ -1531,9 +1593,7 @@ impl MetricsEngine {
                     }
                 }
             }
-            if route.peers().is_some()
-                && let Some(hook) = &self.recent_check_hook
-            {
+            if !alone && let Some(hook) = &self.recent_check_hook {
                 hook();
             }
             // 10, after every peer answered: when other servers answered, any
@@ -1542,7 +1602,7 @@ impl MetricsEngine {
             // listed and its reply cannot show it; and every id a peer holds
             // under a selector's prefix and was not asked for is listed and not
             // selected.
-            if route.peers().is_some() && !reads.is_empty() {
+            if !alone && !reads.is_empty() {
                 // The merged series of every source's rows.
                 let merged_pred = ((rows.floats_total + rows.hists_total) * size_of::<Sample>())
                     as u64

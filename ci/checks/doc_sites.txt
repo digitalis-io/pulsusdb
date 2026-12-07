@@ -141,7 +141,7 @@ rewrite docs/schemas.md:691-692
 # statement computes its label half once.
 # Issue #917 adds #917, its own issue, where section 5.1 says what the recent
 # store holds and the `/metrics` list names its family.
-rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917
+rewrite docs/architecture.md:378-378 refs=#560,#549,#579,#635,#544,#624,#596,#507,#594,#602,#592,#653,#614,#597,#599,#501,#601,#738,#757,#399,#786,#778,#904,#33,#913,#917,#948
 rewrite docs/116.md:64-64
 rewrite docs/116.md:75-75
 # Issue #803 adds #803, its own issue, where the client gains a read binding,

@@ -1316,6 +1316,7 @@ mod tests {
             start_ms: 1_782_907_200_000,
             end_ms: 1_782_928_800_000,
             step_ms: 60_000,
+            peer_view: None,
         }
     }
 
@@ -1564,6 +1565,7 @@ mod tests {
                 start_ms: ms,
                 end_ms: ms,
                 step_ms: ms,
+                peer_view: None,
             });
             let expected = ms.saturating_mul(1_000_000);
             assert_eq!(b.start_ns, expected, "start_ns at {ms} ms");
@@ -1575,7 +1577,8 @@ mod tests {
             request_bounds(&MetricQueryParams {
                 start_ms: 9_223_372_036_854,
                 end_ms: 0,
-                step_ms: 0
+                step_ms: 0,
+                peer_view: None,
             })
             .start_ns,
             9_223_372_036_854_000_000,
@@ -1585,7 +1588,8 @@ mod tests {
             request_bounds(&MetricQueryParams {
                 start_ms: 9_223_372_036_855,
                 end_ms: 0,
-                step_ms: 0
+                step_ms: 0,
+                peer_view: None,
             })
             .start_ns,
             i64::MAX,

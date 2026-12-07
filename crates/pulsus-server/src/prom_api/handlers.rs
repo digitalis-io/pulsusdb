@@ -162,7 +162,7 @@ pub(crate) async fn query_post(
     }
 }
 
-async fn query_impl(
+pub(super) async fn query_impl(
     state: AppState,
     tenant: &Tenant,
     headers: &HeaderMap,
@@ -187,6 +187,7 @@ async fn query_impl(
         start_ms: at_ms,
         end_ms: at_ms,
         step_ms: 0,
+        peer_view: request_view(&state),
     };
     let server_deadline = state.config.query_timeout.0;
     // Issue #917: when the request's deadline passes, for the memory route's
@@ -282,7 +283,7 @@ pub(crate) async fn query_range_post(
     }
 }
 
-async fn query_range_impl(
+pub(super) async fn query_range_impl(
     state: AppState,
     tenant: &Tenant,
     headers: &HeaderMap,
@@ -305,10 +306,13 @@ async fn query_range_impl(
         None => None,
     };
     let (lookback_ms, opts) = query_options(&pairs, headers)?;
+    // Issue #948: one membership view for the whole request, its copy and
+    // its tails included.
     let query_params = MetricQueryParams {
         start_ms,
         end_ms,
         step_ms,
+        peer_view: request_view(&state),
     };
     let server_deadline = state.config.query_timeout.0;
     let expiry_ms = expiry_of(requested, server_deadline, deadline_at);
@@ -349,6 +353,16 @@ async fn query_range_impl(
             expired,
         ))),
     }
+}
+
+/// Issue #948: the membership view a PromQL request takes once, when this
+/// server runs membership.
+fn request_view(state: &AppState) -> Option<std::sync::Arc<pulsus_recent::members::View>> {
+    state
+        .recent
+        .as_ref()
+        .and_then(|route| route.peers())
+        .map(|peers| peers.request_view())
 }
 
 /// How a `query`/`query_range` answer is asked for beyond its expression
@@ -568,7 +582,7 @@ fn range_request<'a>(
     Ok(read_cache::RangeRequest {
         key,
         query,
-        params: *p,
+        params: p.clone(),
         facts,
         retention_floor_ms: state
             .retention_days()
@@ -600,7 +614,7 @@ async fn run_explain_only(
         lookback_ms,
         // The tail is routed by its whole request, as `answer_range_on`
         // does.
-        request: range.then_some(*p),
+        request: range.then(|| p.clone()),
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
@@ -610,7 +624,7 @@ async fn run_explain_only(
     let (answer, read_cache_label) = with_engine(state, engine_options, |engine| {
         let cache = cache.clone();
         async move {
-            let mut eval_p = *p;
+            let mut eval_p = p.clone();
             let mut label = None;
             let mut peer_miss = false;
             if let Some(cache) = cache {
@@ -711,7 +725,7 @@ async fn run_range_query(
     let recent = !opts.stats_requested;
     let engine_options = EngineOptions {
         lookback_ms,
-        request: Some(*p),
+        request: Some(p.clone()),
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,

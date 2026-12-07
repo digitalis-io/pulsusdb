@@ -109,7 +109,7 @@ async fn every_covered_shape_answers_identically() {
             for agg in ["sum", "avg", "count", "min", "max"] {
                 for grouping in ["by (mode) ", "by (cpu) ", "without (cpu) ", ""] {
                     let q = format!("{agg} {grouping}({func}({CPU_METRIC}[5m]))");
-                    cases.push((p, q));
+                    cases.push((p.clone(), q));
                 }
             }
         }
@@ -182,22 +182,22 @@ async fn uncovered_queries_take_todays_route() {
         (
             "F1",
             "stddev by (mode) (rate(node_cpu_seconds_total[5m]))",
-            day,
+            day.clone(),
         ),
         (
             "F2",
             "sum by (mode) (delta(node_cpu_seconds_total[5m]))",
-            day,
+            day.clone(),
         ),
         (
             "F3",
             "sum by (mode) (rate(node_cpu_seconds_total[5m] offset 5m))",
-            day,
+            day.clone(),
         ),
         (
             "F4",
             "sum by (__name__) (rate(node_cpu_seconds_total[5m]))",
-            day,
+            day.clone(),
         ),
         (
             "F6",
@@ -276,6 +276,7 @@ async fn uncovered_queries_take_todays_route() {
         start_ms: end_ms - 10_000_000_000_000,
         end_ms,
         step_ms: 10_000_000_000,
+        peer_view: None,
     };
     let q = "sum by (mode) (rate(node_cpu_seconds_total[200y]))";
     let (a, b) = h.both(q, &p).await;
@@ -333,6 +334,7 @@ fn six_hours(h: &Harness, step_ms: i64) -> MetricQueryParams {
         start_ms: h.t - 6 * multi_name_corpus::HOUR_MS,
         end_ms: h.t,
         step_ms,
+        peer_view: None,
     }
 }
 
@@ -405,7 +407,7 @@ async fn multi_name_shapes_answer_identically() {
     let mut cases: Vec<(MetricQueryParams, &str)> = Vec::new();
     for p in [six_hours(&h, 60_000), six_hours(&h, 15_000), h.instant()] {
         for q in &queries {
-            cases.push((p, q));
+            cases.push((p.clone(), q));
         }
     }
     let hr = &h;
@@ -696,6 +698,7 @@ async fn the_sample_edges_answer_identically() {
         start_ms: t - 1_800_000,
         end_ms: t,
         step_ms,
+        peer_view: None,
     };
     for p in [half_hour(15_000), half_hour(60_000), h.instant()] {
         for func in ["rate", "increase", "irate"] {
@@ -875,6 +878,7 @@ async fn the_window_edges_answer_identically() {
         start_ms: e - span_ms,
         end_ms: e,
         step_ms,
+        peer_view: None,
     };
     let hour = |step_ms: i64| range(3_600_000, step_ms);
     let grids = [

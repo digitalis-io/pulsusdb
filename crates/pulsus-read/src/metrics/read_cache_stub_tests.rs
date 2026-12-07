@@ -225,6 +225,7 @@ async fn w1_case(fail: bool) -> (Header, u64, usize) {
         start_ms: end - 7_200_000,
         end_ms: end,
         step_ms: 15_000,
+        peer_view: None,
     };
     let req = RangeRequest {
         key: CacheKey::new(
@@ -235,7 +236,7 @@ async fn w1_case(fail: bool) -> (Header, u64, usize) {
             engine.resolution_ms(&p),
         ),
         query: "1",
-        params: p,
+        params: p.clone(),
         facts: engine.plan_facts(&expr, &p).expect("facts"),
         retention_floor_ms: Some(i64::MIN),
         sweep_time_ms: None,
@@ -308,6 +309,7 @@ mod t19 {
             start_ms: end - 7_200_000,
             end_ms: end,
             step_ms: 15_000,
+            peer_view: None,
         }
     }
 
@@ -430,7 +432,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             info(),
             routed(false),
@@ -469,7 +471,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(true),
@@ -494,7 +496,7 @@ mod t19 {
         assert_eq!(series.len(), 1, "(c) one series");
         assert_eq!(series[0].points, want, "(c) kept points, then the tail's");
         assert_eq!(
-            c.lookup(&request(p2).key).map(|e| e.c1_ms),
+            c.lookup(&request(p2.clone()).key).map(|e| e.c1_ms),
             Some(before),
             "(c) nothing stored"
         );
@@ -507,7 +509,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(false),
@@ -516,7 +518,7 @@ mod t19 {
         .await;
         assert_eq!(counts(&calls), (1, 0), "(d) tail, full");
         assert!(!all_full(&a, &p2), "(d) the merge is served");
-        assert!(!stored(&c, p2), "(d) nothing stored");
+        assert!(!stored(&c, p2.clone()), "(d) nothing stored");
 
         // (e) Cleared before the request.
         let c = cache();
@@ -526,7 +528,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(false),
@@ -552,7 +554,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(false),
@@ -569,7 +571,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(false),
@@ -606,7 +608,7 @@ mod t19 {
         let a = run(
             &c,
             &calls,
-            p2,
+            p2.clone(),
             Annotations::new(),
             Annotations::new(),
             routed(false),
@@ -653,6 +655,7 @@ mod t19 {
             start_ms: end - 21_600_000,
             end_ms: end,
             step_ms: 15_000,
+            peer_view: None,
         }
     }
 
@@ -662,6 +665,7 @@ mod t19 {
             start_ms: end - 10_800_000,
             end_ms: end,
             step_ms: 15_000,
+            peer_view: None,
         }
     }
 
@@ -686,13 +690,13 @@ mod t19 {
         let c = cache();
         let fill = six_hours(0);
         assert_eq!(
-            plain(&c, &Calls::default(), fill).await.header,
+            plain(&c, &Calls::default(), fill.clone()).await.header,
             Header::Miss
         );
-        let c1f = c.lookup(&request(fill).key).expect("kept").c1_ms;
+        let c1f = c.lookup(&request(fill.clone()).key).expect("kept").c1_ms;
         for (what, p) in [("3 h", three_hours(60_000)), ("6 h", six_hours(120_000))] {
             let calls = Calls::default();
-            let a = plain(&c, &calls, p).await;
+            let a = plain(&c, &calls, p.clone()).await;
             assert_eq!(a.header, Header::Hit, "{what}");
             assert_eq!(counts(&calls), (1, 0), "{what}: (tail, full)");
             let QueryResult::Matrix(m) = &a.result else {
@@ -706,7 +710,7 @@ mod t19 {
             assert_eq!(m[0].points.last().map(|x| x.0), Some(p.end_ms), "{what}");
         }
         assert_eq!(
-            c.lookup(&request(fill).key).expect("kept").c0_ms,
+            c.lookup(&request(fill.clone()).key).expect("kept").c0_ms,
             fill.start_ms,
             "one entry from the 6 h fill's start"
         );
@@ -719,18 +723,19 @@ mod t19 {
         let c = cache();
         let fill = six_hours(0);
         assert_eq!(
-            plain(&c, &Calls::default(), fill).await.header,
+            plain(&c, &Calls::default(), fill.clone()).await.header,
             Header::Miss
         );
-        let before = c.lookup(&request(fill).key).expect("kept");
+        let before = c.lookup(&request(fill.clone()).key).expect("kept");
         let end = fill.end_ms;
         let p = MetricQueryParams {
             start_ms: end - 7_200_000,
             end_ms: end - 3_600_000,
             step_ms: 15_000,
+            peer_view: None,
         };
         let calls = Calls::default();
-        let a = plain(&c, &calls, p).await;
+        let a = plain(&c, &calls, p.clone()).await;
         assert_eq!(a.header, Header::Hit);
         assert_eq!(counts(&calls), (0, 0), "(tail, full)");
         assert_eq!(a.result, matrix(&p, 1_000.0), "the request's points");

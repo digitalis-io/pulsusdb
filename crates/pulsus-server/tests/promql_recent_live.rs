@@ -176,8 +176,14 @@ impl Drop for Server {
     }
 }
 
-/// A's peer list: itself alone, at an address nothing calls in part 1.
-const SELF_ONLY: [(&str, &str); 2] = [("PULSUS_PEERS", "a=127.0.0.1:1"), ("PULSUS_PEER_SELF", "a")];
+/// A's peer list: itself alone, at `peer_port`. A single entry runs
+/// membership, so its listener binds that address.
+fn self_only(peer_port: u16) -> [(&'static str, String); 2] {
+    [
+        ("PULSUS_PEERS", format!("a=127.0.0.1:{peer_port}")),
+        ("PULSUS_PEER_SELF", "a".to_string()),
+    ]
+}
 
 impl Server {
     fn spawn(port: u16, db: &live_db::ScopedDb, env: &[(&str, &str)]) -> Self {
@@ -503,7 +509,8 @@ fn rig(
     z_env: &[(&str, &str)],
     wait_ms: i64,
 ) -> Rig {
-    let mut env: Vec<(&str, &str)> = SELF_ONLY.to_vec();
+    let own = self_only(a_port + 10_000);
+    let mut env: Vec<(&str, &str)> = own.iter().map(|(k, v)| (*k, v.as_str())).collect();
     env.extend_from_slice(a_env);
     let a = Server::spawn(a_port, &db, &env);
     let z = Server::spawn(z_port, &db, z_env);

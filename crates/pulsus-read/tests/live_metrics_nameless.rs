@@ -373,6 +373,7 @@ impl Fixture {
             start_ms: self.t_end - RANGE_MS,
             end_ms: self.t_end,
             step_ms: MINUTE_MS,
+            peer_view: None,
         }
     }
 
@@ -381,6 +382,7 @@ impl Fixture {
             start_ms: self.t_end,
             end_ms: self.t_end,
             step_ms: 0,
+            peer_view: None,
         }
     }
 

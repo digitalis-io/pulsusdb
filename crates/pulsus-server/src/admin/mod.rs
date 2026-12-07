@@ -47,6 +47,8 @@ pub(crate) fn router(
         .route("/admin/api/v1/config", get(api::config))
         .route("/admin/api/v1/setup/validate", post(api::setup_validate))
         .route("/admin/api/v1/setup/bundle", post(api::setup_bundle))
+        .route("/admin/api/v1/cluster", get(api::cluster))
+        .route("/admin/api/v1/cluster/leave", post(api::cluster_leave))
         .route_layer(axum::middleware::from_fn(
             crate::middleware::explain_only_gate,
         ))

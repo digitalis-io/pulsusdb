@@ -86,7 +86,7 @@ async fn engine_for(
 /// read cache) the whole request, by which every range evaluation of it is
 /// routed, so a cached answer's tail reads the level its whole request
 /// reads.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct EngineOptions {
     pub(super) lookback_ms: Option<i64>,
     pub(super) request: Option<pulsus_read::MetricQueryParams>,
@@ -167,19 +167,22 @@ where
     let run = &run;
     run_read_request(
         &pool,
-        move |avoid| async move {
-            let engine = match engine_for(state, options, avoid).await {
-                Ok(engine) => Arc::new(engine),
-                Err(e) => return Attempt::failed_to_start(e),
-            };
-            let fut = {
-                let mut run = run.lock().unwrap_or_else(|p| p.into_inner());
-                (*run)(Arc::clone(&engine))
-            };
-            let result = fut.await;
-            Attempt {
-                failure: engine.server_failure(),
-                result: result.map(|t| (t, engine)),
+        move |avoid| {
+            let options = options.clone();
+            async move {
+                let engine = match engine_for(state, options, avoid).await {
+                    Ok(engine) => Arc::new(engine),
+                    Err(e) => return Attempt::failed_to_start(e),
+                };
+                let fut = {
+                    let mut run = run.lock().unwrap_or_else(|p| p.into_inner());
+                    (*run)(Arc::clone(&engine))
+                };
+                let result = fut.await;
+                Attempt {
+                    failure: engine.server_failure(),
+                    result: result.map(|t| (t, engine)),
+                }
             }
         },
         |f| ApiError::Read(ReadError::Clickhouse(ChError::from(f))),

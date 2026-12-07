@@ -531,6 +531,7 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
         start_ms: bucket,
         end_ms: bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
@@ -1092,6 +1093,7 @@ async fn a_metrics_read_answers_completely_over_split_placement_under_a_pruning_
         start_ms: t,
         end_ms: t,
         step_ms: 0,
+        peer_view: None,
     };
     // C6: the default user.
     let engine = MetricsEngine::new(
@@ -1203,6 +1205,7 @@ async fn a_metrics_read_with_a_shard_down_fails_unless_the_option_allows_a_parti
         start_ms: bucket,
         end_ms: bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let engine_as = |client: ChClient, skip: bool| {
         MetricsEngine::new(
@@ -1348,6 +1351,7 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
         start_ms: t + 60_000,
         end_ms: t + 60_000,
         step_ms: 0,
+        peer_view: None,
     };
     // The named selector resolves through `SqlFallback` (the label cache's
     // window does not reach two days back) and pairs samples with series
@@ -1741,6 +1745,7 @@ async fn the_label_matchers_run_once_per_shard() {
         start_ms: t - 3_600_000,
         end_ms: t,
         step_ms: 60_000,
+        peer_view: None,
     };
     let expr = parse(r#"sum(rate(c913_total{k="v0"}[5m]))"#).expect("parse");
     let (result, _) = engine
@@ -1852,6 +1857,7 @@ async fn a_profile_cannot_turn_an_empty_lookup_into_an_error() {
         start_ms: t - 3_600_000,
         end_ms: t,
         step_ms: 60_000,
+        peer_view: None,
     };
     let expr = parse(r#"sum(rate(c913_total{k="none"}[5m]))"#).expect("parse");
     let (result, _) = engine

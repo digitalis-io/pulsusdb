@@ -3122,7 +3122,7 @@ async fn admin_pair_gates_every_admin_route() {
         );
         assert_success_envelope(spec, &res, &ctx);
     }
-    assert_eq!(admin_routes, 11, "the manifest's admin routes");
+    assert_eq!(admin_routes, 13, "the manifest's admin routes");
 
     // The admin pair opens nothing else.
     let ctx = format!("[{spawn}] GET /config case=admin creds=admin");
