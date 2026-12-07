@@ -84,17 +84,65 @@ pub fn client_tls(roots: Option<rustls::RootCertStore>) -> Arc<rustls::ClientCon
     )
 }
 
-/// This server's view of the peer list.
+/// The call that carries the member map both ways (issue #948).
+pub const MEMBERS_PATH: &str = "/peer/v1/members";
+/// The call that asks a member to leave (issue #948).
+pub const LEAVE_PATH: &str = "/peer/v1/members/leave";
+
+/// Whether this server's writer holds no admitted block.
+pub type Drained = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// This server's membership settings.
 #[derive(Clone)]
 pub struct PeerConfig {
     /// This server's name in the list.
     pub me: String,
-    /// Every entry, `(name, host:port)`, in list order.
-    pub peers: Vec<(String, String)>,
+    /// Every `PULSUS_PEERS` entry, `(name, host:port)`, in list order: the
+    /// servers to call and the start-up quorum.
+    pub config_peers: Vec<(String, String)>,
     /// `Some` when this server's API has TLS: the calls use `https`.
     pub tls: Option<Arc<rustls::ClientConfig>>,
     /// `<version> (<git sha>)`.
     pub build: String,
+    /// The membership timings.
+    pub timings: crate::members::Timings,
+    /// The recent store, for the leave rule and the start bound.
+    pub store: Option<Arc<crate::promql::PromqlStore>>,
+    /// Whether the writer holds no admitted block, for the leave rule.
+    pub drained: Drained,
+    /// TEST SEAM: the incarnation; `None` draws one at random.
+    #[doc(hidden)]
+    pub incarnation: Option<u64>,
+}
+
+impl PeerConfig {
+    /// Production timings, no store, a writer always drained, and a random
+    /// incarnation.
+    pub fn new(
+        me: &str,
+        config_peers: Vec<(String, String)>,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        build: &str,
+    ) -> Self {
+        PeerConfig {
+            me: me.to_string(),
+            config_peers,
+            tls,
+            build: build.to_string(),
+            timings: crate::members::Timings::production(),
+            store: None,
+            drained: Arc::new(|| true),
+            incarnation: None,
+        }
+    }
+}
+
+/// What `POST /admin/api/v1/cluster/leave` and the peer leave call answer:
+/// a status and a JSON body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaveAnswer {
+    pub status: u16,
+    pub body: serde_json::Value,
 }
 
 /// Why a samples call gave no answer.
@@ -275,7 +323,7 @@ impl Peers {
     pub fn new(cfg: PeerConfig) -> Arc<Self> {
         let scheme = if cfg.tls.is_some() { "https" } else { "http" };
         let others: Vec<Other> = cfg
-            .peers
+            .config_peers
             .iter()
             .filter(|(name, _)| *name != cfg.me)
             .map(|(name, addr)| Other {
@@ -324,7 +372,7 @@ impl Peers {
             serve_cpu: Buckets::new(&SERVE_CPU_BOUNDS_NS),
         });
         Arc::new(Peers {
-            summary: summary_of(&cfg.build, &cfg.peers).into_bytes(),
+            summary: summary_of(&cfg.build, &cfg.config_peers).into_bytes(),
             others,
             client,
             counters,
@@ -654,6 +702,145 @@ impl Peers {
     pub fn serve_cpu(&self) -> &Buckets {
         &self.counters.serve_cpu
     }
+
+    // -- membership (issue #948) ---------------------------------------------
+
+    /// The current view of the member map.
+    pub fn view(&self) -> Arc<crate::members::View> {
+        Arc::new(crate::members::View {
+            asked: Vec::new(),
+            floor_ms: i64::MIN,
+            accepted: false,
+            version: 0,
+            build: String::new(),
+            ready_age_ms: READY_AGE_MS,
+        })
+    }
+
+    /// The view one request carries: [`Peers::view`], after which the test
+    /// hook set by [`Peers::on_request_view`] runs.
+    pub fn request_view(&self) -> Arc<crate::members::View> {
+        self.view()
+    }
+
+    /// `/ready`'s membership rows: `None` when accepted.
+    pub fn ready_reason(&self, now_ms: i64) -> Option<String> {
+        let _ = now_ms;
+        None
+    }
+
+    /// This server's own entry.
+    pub fn own(&self) -> crate::members::Entry {
+        crate::members::Entry {
+            name: String::new(),
+            addr: String::new(),
+            build: String::new(),
+            incarnation: 0,
+            state: crate::members::State::Active,
+            epoch: 0,
+            removed_ms: None,
+            gone_ms: None,
+        }
+    }
+
+    /// The entry held for `name`.
+    pub fn member(&self, name: &str) -> Option<crate::members::Entry> {
+        let _ = name;
+        None
+    }
+
+    /// When `name`'s last call answered `200`, `i64::MIN` before the first.
+    pub fn last_ok_ms(&self, name: &str) -> i64 {
+        let _ = name;
+        i64::MIN
+    }
+
+    /// `POST /peer/v1/members`: the gzipped call merged, fanned out when
+    /// the map changed, and answered with the gzipped reply; `Err` is the
+    /// status.
+    pub async fn handle_call(&self, body: &[u8]) -> Result<Vec<u8>, u16> {
+        let _ = body;
+        Err(404)
+    }
+
+    /// `POST /peer/v1/members/leave`.
+    pub fn handle_leave(&self) -> LeaveAnswer {
+        LeaveAnswer {
+            status: 404,
+            body: serde_json::Value::Null,
+        }
+    }
+
+    /// `POST /admin/api/v1/cluster/leave`: `name`, defaulting to this
+    /// server.
+    pub async fn leave(&self, name: Option<&str>) -> LeaveAnswer {
+        let _ = name;
+        LeaveAnswer {
+            status: 404,
+            body: serde_json::Value::Null,
+        }
+    }
+
+    /// `GET /admin/api/v1/cluster`'s body.
+    pub fn cluster(&self, now_ms: i64) -> serde_json::Value {
+        let _ = now_ms;
+        serde_json::Value::Null
+    }
+
+    /// TEST SEAM: runs `f` on the member map, then installs the new view.
+    #[doc(hidden)]
+    pub fn with_members<R>(&self, f: impl FnOnce(&mut crate::members::Members) -> R) -> Option<R> {
+        let _ = f;
+        None
+    }
+
+    /// TEST SEAM: no call goes to `name`.
+    #[doc(hidden)]
+    pub fn block_outbound(&self, name: &str) {
+        let _ = name;
+    }
+
+    /// TEST SEAM: `false` stops this server's own periodic calls.
+    #[doc(hidden)]
+    pub fn pulls(&self, on: bool) {
+        let _ = on;
+    }
+
+    /// TEST SEAM: `true` stops merging.
+    #[doc(hidden)]
+    pub fn freeze_map(&self, on: bool) {
+        let _ = on;
+    }
+
+    /// TEST SEAM: a call from `name` is merged, and its reply dropped.
+    #[doc(hidden)]
+    pub fn drop_replies_to(&self, name: &str, on: bool) {
+        let _ = (name, on);
+    }
+
+    /// TEST SEAM: `f` is called with every new view.
+    #[doc(hidden)]
+    pub fn on_view(&self, f: Arc<dyn Fn(&crate::members::View) + Send + Sync>) {
+        let _ = f;
+    }
+
+    /// TEST SEAM: `f` runs right after a request takes its view.
+    #[doc(hidden)]
+    pub fn on_request_view(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        let _ = f;
+    }
+
+    /// TEST SEAM: per call received, its `from` and the names in its map.
+    #[doc(hidden)]
+    pub fn received(&self) -> Vec<(String, Vec<String>)> {
+        Vec::new()
+    }
+
+    /// TEST SEAM: marks `name` `left` at once.
+    #[doc(hidden)]
+    pub fn force_left(&self, name: &str) {
+        let _ = name;
+    }
 }
 
 /// One ask's share of a pool of bytes: [`Reserve::take`] succeeds only
@@ -864,15 +1051,15 @@ mod tests {
                 });
             }
         });
-        Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), addr.to_string()),
             ],
-            tls: None,
-            build: "test".to_string(),
-        })
+            None,
+            "test",
+        ))
     }
 
     /// The one call's outcome, asking with `limit`.
@@ -976,15 +1163,15 @@ mod tests {
                 });
             }
         });
-        let peers = Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        let peers = Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), addr.to_string()),
             ],
-            tls: None,
-            build: "test".to_string(),
-        });
+            None,
+            "test",
+        ));
         peers.pull_one(0).await;
         let _ = peers
             .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20, 0)

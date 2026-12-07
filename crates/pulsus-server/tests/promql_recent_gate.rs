@@ -230,7 +230,17 @@ impl Drop for Server {
 }
 
 impl Server {
+    /// [`Server::launch`], then [`Server::wait_ready`].
     fn spawn(port: u16, db: &live_db::ScopedDb, env: &[(&str, &str)]) -> Self {
+        let server = Self::launch(port, db, env);
+        Self::wait_ready(&[&server]);
+        server
+    }
+
+    /// Starts the process and returns at once: a member of a cluster is
+    /// ready only once the others list it, so servers that form one are
+    /// launched together before any is waited for.
+    fn launch(port: u16, db: &live_db::ScopedDb, env: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pulsusdb"));
         cmd.env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
@@ -242,26 +252,36 @@ impl Server {
             cmd.env(k, v);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
-        let server = Server { child, port };
-        // Every call, the one that answers 200 included, ends within 120 s
-        // of the spawn.
+        Server { child, port }
+    }
+
+    /// Waits until each of `servers` answers `/ready` 200. Every call, the
+    /// one that answers 200 included, ends within 120 s of the wait's
+    /// start.
+    fn wait_ready(servers: &[&Server]) {
         let deadline = Instant::now() + Duration::from_secs(120);
-        loop {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or_else(|| panic!("port {port}: /ready not 200 within 120 s"));
-            let ready = try_http_within(port, "GET", "/ready", &[], b"", left).map(|r| r.status)
-                == Some(200);
-            assert!(
-                Instant::now() <= deadline,
-                "port {port}: /ready not 200 within 120 s"
-            );
-            if ready {
-                break;
+        let mut ready = vec![false; servers.len()];
+        while ready.iter().any(|r| !r) {
+            for (i, s) in servers.iter().enumerate() {
+                if ready[i] {
+                    continue;
+                }
+                let port = s.port;
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or_else(|| panic!("port {port}: /ready not 200 within 120 s"));
+                ready[i] = try_http_within(port, "GET", "/ready", &[], b"", left)
+                    .map(|r| r.status)
+                    == Some(200);
+                assert!(
+                    Instant::now() <= deadline,
+                    "port {port}: /ready not 200 within 120 s"
+                );
             }
-            std::thread::sleep(Duration::from_millis(200));
+            if ready.iter().any(|r| !r) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
-        server
     }
 
     fn metrics(&self) -> String {
@@ -612,10 +632,12 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
     let z_port: u16 = 31_961;
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db(&format!("pulsus_recent_gate_p{n}")))
         .await;
+    // A single entry runs membership: its listener binds the entry.
+    let a_entry = format!("a=127.0.0.1:{}", a_port + 10_000);
     let a = Server::spawn(
         a_port,
         &db,
-        &[("PULSUS_PEERS", "a=127.0.0.1:1"), ("PULSUS_PEER_SELF", "a")],
+        &[("PULSUS_PEERS", a_entry.as_str()), ("PULSUS_PEER_SELF", "a")],
     );
     let z = Server::spawn(z_port, &db, &[]);
     let loaded_to = if on { a.port } else { z.port };
@@ -1669,10 +1691,11 @@ async fn the_recent_tail_gate() {
                     phases_env.as_str(),
                 ));
             }
-            Server::spawn(port, &db, &env)
+            Server::launch(port, &db, &env)
         })
         .collect();
-    let z = Server::spawn(z_port, &db, &[]);
+    let z = Server::launch(z_port, &db, &[]);
+    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
     let (a, b, c) = (&abc[0], &abc[1], &abc[2]);
     let all = [a, b, c, &z];
 
@@ -2278,13 +2301,18 @@ fn share_servers(
             ]
         })
         .collect();
-    let abc = envs
+    let abc: Vec<Server> = envs
         .iter()
         .zip(api)
-        .map(|(env, port)| Some(spawn_with(port, db, env)))
+        .map(|(env, port)| {
+            let env: Vec<(&str, &str)> =
+                env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            Server::launch(port, db, &env)
+        })
         .collect();
-    let z = Server::spawn(z_port, db, &[]);
-    (abc, z, envs)
+    let z = Server::launch(z_port, db, &[]);
+    Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
+    (abc.into_iter().map(Some).collect(), z, envs)
 }
 
 fn spawn_with(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Server {
@@ -2935,7 +2963,7 @@ struct RollRec {
 /// `pulsus_peer_calls_total` of the samples and cache calls, by label set.
 fn query_peer_calls(body: &str) -> BTreeMap<String, f64> {
     body.lines()
-        .filter(|l| l.starts_with("pulsus_peer_calls_total{") && !l.contains("call=\"summary\""))
+        .filter(|l| l.starts_with("pulsus_peer_calls_total{") && !l.contains("call=\"members\""))
         .filter_map(|l| {
             let (series, v) = l.rsplit_once(' ')?;
             Some((series.to_string(), v.parse::<f64>().ok()?))
@@ -3133,7 +3161,7 @@ async fn the_rolling_restart_gate() {
                     metric_with(
                         &m,
                         "pulsus_peer_calls_total",
-                        &[("peer", p), ("call", "summary"), ("result", "ok")],
+                        &[("peer", p), ("call", "members"), ("result", "ok")],
                     ) >= 1.0
                 });
                 if summaries && now_ms() - ready_ms >= 10_000 {
@@ -3398,4 +3426,537 @@ fn the_http_helper_keeps_its_budget_on_a_slow_upload() {
         budget.as_millis()
     );
     reader.join().expect("the reader");
+}
+
+// -- the membership gate (issue #948 part 1, §9) ---------------------------
+
+/// The membership gate's settle time after a join or a leave: the window
+/// plus 2 minutes.
+const MEMBER_SETTLE: Duration = Duration::from_secs(17 * 60);
+/// The deadline of check (c) after a join or a leave.
+const MEMBER_DEADLINE: Duration = Duration::from_secs(22 * 60);
+/// The query round.
+const MEMBER_ROUND: Duration = Duration::from_secs(15);
+/// The admin pair every gate server has, base64 `admin:admin`.
+const ADMIN_AUTH: &str = "Basic YWRtaW46YWRtaW4=";
+
+/// `pulsus_peer_served_total` over every result.
+struct ServedResultSum;
+
+impl ServedResultSum {
+    fn of(metrics: &str) -> f64 {
+        ["ok", "incomplete", "over_limit", "busy", "error", "absent"]
+            .iter()
+            .map(|r| metric_with(metrics, "pulsus_peer_served_total", &[("result", r)]))
+            .sum()
+    }
+}
+
+/// One request of the membership gate and its pair on Z.
+struct MemberRec {
+    server: usize,
+    g: usize,
+    at_ms: i64,
+    rec: ShareRec,
+    z: ShareRec,
+    /// The two bodies are equal.
+    equal: bool,
+}
+
+/// Pushes every round, every 20 s from `start`, until `stop`: series `i` to
+/// the `i mod k`-th of the `k` servers whose `/ready` was 200 at the last
+/// check, in requests of 5,000 series. Every push is recorded with its
+/// server's index.
+fn balanced_load(
+    ports: &[u16],
+    ready: &[AtomicBool],
+    series: &[Series],
+    ranks: &[Option<usize>],
+    start: Instant,
+    stop: &AtomicBool,
+    load: &TailLoad,
+) {
+    use pulsus_write::protocols::remote_write::{Label, Sample, TimeSeries};
+    let mut round = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        let due = start + TICK * round as u32;
+        while let Some(left) = due.checked_duration_since(Instant::now()) {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(200)));
+        }
+        let up: Vec<usize> = (0..ports.len())
+            .filter(|&s| ready[s].load(Ordering::SeqCst))
+            .collect();
+        if up.is_empty() {
+            round += 1;
+            continue;
+        }
+        let stamp = now_ms();
+        let ok = std::thread::scope(|scope| {
+            let handles: Vec<_> = up
+                .iter()
+                .enumerate()
+                .map(|(j, &server)| {
+                    let port = ports[server];
+                    let k = up.len();
+                    scope.spawn(move || {
+                        let idx: Vec<usize> = (0..series.len()).filter(|i| i % k == j).collect();
+                        let mut recs = Vec::new();
+                        for chunk in idx.chunks(PER_PUSH) {
+                            let ts: Vec<TimeSeries> = chunk
+                                .iter()
+                                .map(|&i| {
+                                    let mut labels = series[i].labels.clone();
+                                    labels.push(("__name__".to_string(), series[i].name.clone()));
+                                    labels.sort();
+                                    TimeSeries {
+                                        labels: labels
+                                            .into_iter()
+                                            .map(|(name, value)| Label { name, value })
+                                            .collect(),
+                                        samples: vec![Sample {
+                                            value: tail_value(&series[i], ranks[i], i, round),
+                                            timestamp: stamp,
+                                        }],
+                                        ..Default::default()
+                                    }
+                                })
+                                .collect();
+                            let body = {
+                                use prost::Message;
+                                let req = pulsus_write::protocols::remote_write::WriteRequest {
+                                    timeseries: ts,
+                                    ..Default::default()
+                                };
+                                snap::raw::Encoder::new()
+                                    .compress_vec(&req.encode_to_vec())
+                                    .expect("snappy")
+                            };
+                            let at_ms = now_ms();
+                            let t0 = Instant::now();
+                            let status = try_http(
+                                port,
+                                "POST",
+                                "/api/v1/write",
+                                &[("Content-Type", "application/x-protobuf")],
+                                &body,
+                            )
+                            .map_or(0, |r| r.status);
+                            recs.push(TailPush {
+                                round,
+                                server,
+                                at_ms,
+                                ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                status,
+                            });
+                        }
+                        recs
+                    })
+                })
+                .collect();
+            let mut ok = true;
+            for h in handles {
+                let recs = h.join().expect("a push thread");
+                ok &= recs.iter().all(|r| r.status / 100 == 2);
+                load.pushes.lock().expect("pushes").extend(recs);
+            }
+            ok
+        });
+        if ok {
+            load.complete_stamp.store(stamp, Ordering::Relaxed);
+        }
+        round += 1;
+    }
+}
+
+/// One cluster poll: `(state, accepted, the names it lists left)`.
+fn cluster_of(port: u16) -> Option<(String, bool, Vec<String>)> {
+    let r = try_http_within(
+        port,
+        "GET",
+        "/admin/api/v1/cluster",
+        &[("Authorization", ADMIN_AUTH)],
+        b"",
+        Duration::from_secs(5),
+    )?;
+    let v: serde_json::Value = serde_json::from_str(&r.body).ok()?;
+    let left = v["members"]
+        .as_array()?
+        .iter()
+        .filter(|m| m["state"] == "left")
+        .filter_map(|m| m["name"].as_str().map(str::to_string))
+        .collect();
+    Some((
+        v["state"].as_str()?.to_string(),
+        v["accepted"].as_bool()?,
+        left,
+    ))
+}
+
+/// **The membership gate** (§9): A, B and C under load; D joins with no
+/// restart; then C leaves. Every answer of a ready server equals Z's, and
+/// after each step's settle time every surviving server answers every G
+/// from its read cache with no statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "the membership gate before merge, run by hand on the release build: about 55 minutes"]
+async fn the_membership_gate() {
+    assert!(
+        pulsus_testkit::live_clickhouse_enabled(),
+        "the gate needs PULSUS_TEST_CLICKHOUSE=1 and a throwaway ClickHouse"
+    );
+    let labels = PathBuf::from(
+        std::env::var("PULSUS_RECENT_GATE_LABELS").expect("PULSUS_RECENT_GATE_LABELS"),
+    );
+    let out =
+        PathBuf::from(std::env::var("PULSUS_RECENT_GATE_OUT").expect("PULSUS_RECENT_GATE_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let series = load_labels(&labels);
+    let ranks = bucket_ranks(&series);
+    eprintln!("[membership gate] {} series", series.len());
+
+    let api: [u16; 4] = [32_010, 32_011, 32_012, 32_013];
+    let peer: [u16; 4] = [32_014, 32_015, 32_016, 32_017];
+    let z_port: u16 = 32_018;
+    let names = ["a", "b", "c", "d"];
+    let list = |n: usize| {
+        (0..n)
+            .map(|i| format!("{}=127.0.0.1:{}", names[i], peer[i]))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let env = |i: usize, n: usize| -> Env {
+        vec![
+            ("PULSUS_PEERS".to_string(), list(n)),
+            ("PULSUS_PEER_SELF".to_string(), names[i].to_string()),
+        ]
+    };
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_recent_gate_member")).await;
+    // S0: A, B and C launched together; Z alone.
+    let launch = |i: usize, n: usize| {
+        let e = env(i, n);
+        let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        Server::launch(api[i], &db, &e)
+    };
+    let mut servers: Vec<Option<Server>> = vec![Some(launch(0, 3)), Some(launch(1, 3)), Some(launch(2, 3)), None];
+    let z = Server::launch(z_port, &db, &[]);
+    Server::wait_ready(&[
+        servers[0].as_ref().expect("A"),
+        servers[1].as_ref().expect("B"),
+        servers[2].as_ref().expect("C"),
+        &z,
+    ]);
+    let s0 = Instant::now();
+    let ready: [AtomicBool; 4] = std::array::from_fn(|i| AtomicBool::new(i < 3));
+    let stop = AtomicBool::new(false);
+    let load = TailLoad::default();
+    let recs: Mutex<Vec<MemberRec>> = Mutex::new(Vec::new());
+    // Per server, per poll: (ms since S0, /ready status, cluster state).
+    #[allow(clippy::type_complexity)]
+    let polls: Mutex<Vec<(usize, u64, u16, Option<(String, bool, Vec<String>)>)>> =
+        Mutex::new(Vec::new());
+    let mut verdict = String::from("check\tpass\tdetail\n");
+    let mut pass = true;
+    let mut record = |check: &str, ok: bool, detail: String, verdict: &mut String| {
+        pass &= ok;
+        writeln!(verdict, "{check}\t{ok}\t{detail}").expect("fmt");
+    };
+    let launched_d: Mutex<Option<Instant>> = Mutex::new(None);
+    let leave_at: Mutex<Option<Instant>> = Mutex::new(None);
+    // (b): per server, its control query's first answer: (statements id,
+    // equal to Z).
+    let controls: Mutex<Vec<(usize, String, bool)>> = Mutex::new(Vec::new());
+    // (d): A's, B's and C's samples calls to D at the start and the end of
+    // the settled rounds after S2.
+    let to_d: Mutex<Vec<(f64, f64)>> = Mutex::new(Vec::new());
+    // (e): C's served counter at its baseline and 4 rounds later.
+    let c_served_moved: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+    let c_served = |port: u16| {
+        let m = http(port, "GET", "/metrics", &[], b"").body;
+        ServedResultSum::of(&m)
+    };
+    let d_calls = |port: u16| {
+        let m = http(port, "GET", "/metrics", &[], b"").body;
+        metric_with(
+            &m,
+            "pulsus_peer_calls_total",
+            &[("peer", "d"), ("call", "samples"), ("result", "ok")],
+        )
+    };
+    let control = |i: usize| {
+        let text = G[0].replace(
+            "{mode!=\"idle\"}",
+            &format!("{{mode!=\"idle\",instance!=\"control-{}\"}}", names[i]),
+        );
+        let t = round_stamp(&load);
+        let (r, ms) = range_ask(api[i], &text, t, Duration::from_secs(10));
+        let (rec, rb) = share_rec(0, "control", ['A', 'B', 'C', 'D'][i], 0, t, r, ms);
+        let (r, _) = range_ask(z_port, &text, t, Duration::from_secs(10));
+        let zb = r.map(|r| r.body).unwrap_or_default();
+        controls.lock().expect("controls").push((i, rec.id, rb == zb));
+    };
+    std::thread::scope(|scope| {
+        let _stop = StopOnDrop(&stop);
+        scope.spawn(|| balanced_load(&api, &ready, &series, &ranks, s0, &stop, &load));
+        // The load balancer's readiness check and the cluster polls, every 1 s.
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                for (i, port) in api.iter().enumerate() {
+                    let status = try_http_within(*port, "GET", "/ready", &[], b"", Duration::from_secs(2))
+                        .map_or(0, |r| r.status);
+                    ready[i].store(status == 200, Ordering::SeqCst);
+                    let cluster = if status == 0 { None } else { cluster_of(*port) };
+                    polls.lock().expect("polls").push((
+                        i,
+                        s0.elapsed().as_millis() as u64,
+                        status,
+                        cluster,
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        // Every 15 s, G1-G8 on every ready server and on Z.
+        scope.spawn(|| {
+            let mut n = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                sleep_until(s0 + MEMBER_ROUND * n);
+                n += 1;
+                let t = round_stamp(&load);
+                if t == 0 {
+                    continue;
+                }
+                for i in 0..4 {
+                    if !ready[i].load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    for (g, text) in G.iter().enumerate() {
+                        let at_ms = now_ms();
+                        let (r, ms) = range_ask(api[i], text, t, Duration::from_secs(10));
+                        let (rec, rb) = share_rec(0, "round", ['A', 'B', 'C', 'D'][i], g, t, r, ms);
+                        let (r, ms) = range_ask(z_port, text, t, Duration::from_secs(10));
+                        let (zrec, zb) = share_rec(0, "round", 'Z', g, t, r, ms);
+                        recs.lock().expect("recs").push(MemberRec {
+                            server: i,
+                            g,
+                            at_ms,
+                            equal: rb == zb,
+                            rec,
+                            z: zrec,
+                        });
+                    }
+                }
+            }
+        });
+        // S1: after 6 min of load, each G filled on A, B and C.
+        sleep_until(s0 + Duration::from_secs(6 * 60));
+        eprintln!("[membership gate] S1 seed");
+        for i in 0..3 {
+            for (g, text) in G.iter().enumerate() {
+                let filled = loop {
+                    assert!(
+                        s0.elapsed() < Duration::from_secs(10 * 60),
+                        "{}: G{} not filled by S0 + 10 min",
+                        names[i],
+                        g + 1
+                    );
+                    let t = round_stamp(&load);
+                    let (r, _) = range_ask(api[i], text, t, Duration::from_secs(10));
+                    let Some(r) = r else { continue };
+                    let cache = header_of(&r, "x-pulsus-read-cache").unwrap_or_default();
+                    if (cache == "miss" || cache == "hit")
+                        && header_of(&r, "x-pulsus-read-cache-through").is_some()
+                    {
+                        let (r2, _) = range_ask(api[i], text, t, Duration::from_secs(10));
+                        if r2.is_some_and(|r| header_of(&r, "x-pulsus-read-cache").as_deref() == Some("hit")) {
+                            break true;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                };
+                assert!(filled);
+            }
+            control(i);
+        }
+        // S2: D joins; nothing else restarts.
+        eprintln!("[membership gate] S2 join");
+        servers[3] = Some(launch(3, 4));
+        *launched_d.lock().expect("d") = Some(Instant::now());
+        let d_launch = launched_d.lock().expect("d").expect("launched");
+        while !ready[3].load(Ordering::SeqCst) && d_launch.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        control(3);
+        sleep_until(d_launch + MEMBER_SETTLE);
+        let d0: Vec<f64> = (0..3).map(|i| d_calls(api[i])).collect();
+        sleep_until(d_launch + MEMBER_DEADLINE);
+        for (i, before) in d0.into_iter().enumerate() {
+            to_d.lock().expect("d").push((before, d_calls(api[i])));
+        }
+        // S3: C leaves.
+        eprintln!("[membership gate] S3 leave");
+        let r = http(
+            api[2],
+            "POST",
+            "/admin/api/v1/cluster/leave",
+            &[("Authorization", ADMIN_AUTH), ("Content-Type", "application/json")],
+            b"{}",
+        );
+        assert_eq!(r.status, 202, "leave on C: {}", r.body);
+        let left_at = Instant::now();
+        *leave_at.lock().expect("leave") = Some(left_at);
+        // (e): once every survivor reports C left, the requests then in
+        // flight return, and C is asked by none of the 4 rounds after.
+        let reported = |s: usize| {
+            polls.lock().expect("polls").iter().any(|p| {
+                p.0 == s && p.3.as_ref().is_some_and(|c| c.2.iter().any(|n| n == "c"))
+            })
+        };
+        while ![0usize, 1, 3].iter().all(|s| reported(*s))
+            && left_at.elapsed() < MEMBER_DEADLINE
+        {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if left_at.elapsed() < MEMBER_DEADLINE {
+            std::thread::sleep(Duration::from_secs(10));
+            let base = c_served(api[2]);
+            std::thread::sleep(MEMBER_ROUND * 5);
+            *c_served_moved.lock().expect("e") = Some((base, c_served(api[2])));
+        }
+        sleep_until(left_at + MEMBER_DEADLINE);
+        stop.store(true, Ordering::Relaxed);
+    });
+    let d_at = launched_d.lock().expect("d").expect("launched");
+    let leave = leave_at.lock().expect("leave").expect("left");
+    let ms_of = |at: Instant| at.duration_since(s0).as_millis() as u64;
+    let recs = recs.into_inner().expect("recs");
+    let polls = polls.into_inner().expect("polls");
+    // (a) every request to a ready server equals Z's; every push succeeds.
+    let bad: Vec<String> = recs
+        .iter()
+        .filter(|r| {
+            r.rec.status != 200
+                || r.z.status != 200
+                || r.rec.id.len() != 32
+                || !r.equal
+        })
+        .map(|r| format!("{}:G{} at {}", r.server, r.g + 1, r.at_ms))
+        .collect();
+    record("a answers", bad.is_empty(), format!("{} of {}: {bad:?}", bad.len(), recs.len()), &mut verdict);
+    let failed_pushes = load
+        .pushes
+        .lock()
+        .expect("pushes")
+        .iter()
+        .filter(|p| p.status / 100 != 2)
+        .count();
+    record("a pushes", failed_pushes == 0, format!("{failed_pushes} failed"), &mut verdict);
+    // (c) settled: 4 consecutive rounds of hits with no statement.
+    let ids: Vec<String> = recs.iter().map(|r| r.rec.id.clone()).collect();
+    let stmts = tail_query_log(db.name(), &ids).await;
+    let settled = |servers: &[usize], from_ms: i64, to_ms: i64| {
+        let mut by_round: BTreeMap<i64, Vec<&MemberRec>> = BTreeMap::new();
+        for r in recs.iter().filter(|r| r.at_ms >= from_ms && r.at_ms <= to_ms) {
+            by_round.entry(r.at_ms.div_euclid(15_000)).or_default().push(r);
+        }
+        let mut run = 0;
+        for (_, rs) in by_round {
+            let good = servers.iter().all(|s| {
+                (0..G.len()).all(|g| {
+                    rs.iter().any(|r| {
+                        r.server == *s
+                            && r.g == g
+                            && r.rec.read_cache == "hit"
+                            && stmts.get(&r.rec.id).map_or(0, |x| x[0]) == 0
+                    })
+                })
+            });
+            run = if good { run + 1 } else { 0 };
+            if run >= 4 {
+                return true;
+            }
+        }
+        false
+    };
+    let wall = |at: Instant| now_ms() - at.elapsed().as_millis() as i64;
+    let after_join = wall(d_at) + MEMBER_SETTLE.as_millis() as i64;
+    record(
+        "c after S2",
+        settled(&[0, 1, 2, 3], after_join, wall(d_at) + MEMBER_DEADLINE.as_millis() as i64),
+        "A, B, C and D".to_string(),
+        &mut verdict,
+    );
+    let after_leave = wall(leave) + MEMBER_SETTLE.as_millis() as i64;
+    record(
+        "c after S3",
+        settled(&[0, 1, 3], after_leave, wall(leave) + MEMBER_DEADLINE.as_millis() as i64),
+        "A, B and D".to_string(),
+        &mut verdict,
+    );
+    // (f) readiness.
+    let first_ready = |s: usize, from: u64| {
+        polls
+            .iter()
+            .find(|p| p.0 == s && p.1 >= from && p.2 == 200)
+            .map(|p| p.1 - from)
+    };
+    let d_ready = first_ready(3, ms_of(d_at));
+    record(
+        "f D ready",
+        d_ready.is_some_and(|ms| ms <= 15_000),
+        format!("{d_ready:?} ms after its launch"),
+        &mut verdict,
+    );
+    let c_left = polls
+        .iter()
+        .find(|p| p.0 == 2 && p.1 >= ms_of(leave) && p.3.as_ref().is_some_and(|c| c.0 == "left"))
+        .map(|p| p.1 - ms_of(leave));
+    record(
+        "f C left",
+        c_left.is_some_and(|ms| ms <= 20_000 + 900_000 + 60_000),
+        format!("{c_left:?} ms after the leave call"),
+        &mut verdict,
+    );
+    let c_503 = polls
+        .iter()
+        .filter(|p| p.0 == 2 && p.1 > ms_of(leave))
+        .all(|p| p.2 == 503 || p.2 == 0);
+    record("f C 503", c_503, "every poll after the leave".to_string(), &mut verdict);
+    let others_ok = polls.iter().filter(|p| p.2 == 503).all(|p| {
+        p.0 == 2 || (p.0 == 3 && d_ready.is_none_or(|ms| p.1 <= ms_of(d_at) + ms))
+    });
+    record("f no 503", others_ok, "A, B, and D once accepted".to_string(), &mut verdict);
+    // (e) C not asked once every survivor reports it left.
+    let moved = c_served_moved.into_inner().expect("e");
+    record(
+        "e C not asked",
+        moved.is_some_and(|(a, b)| a == b),
+        format!("{moved:?}"),
+        &mut verdict,
+    );
+    // (b) controls: one statement each, equal to Z; otherwise the run is
+    // void.
+    let controls = controls.into_inner().expect("controls");
+    let control_ids: Vec<String> = controls.iter().map(|c| c.1.clone()).collect();
+    let control_stmts = tail_query_log(db.name(), &control_ids).await;
+    let void = controls.len() != 4
+        || controls
+            .iter()
+            .any(|(_, id, eq)| !eq || control_stmts.get(id).map_or(0, |x| x[0]) != 1);
+    // (d) A, B and C asked D in the settled rounds after S2.
+    let to_d = to_d.into_inner().expect("d");
+    record(
+        "d D asked",
+        to_d.len() == 3 && to_d.iter().all(|(a, b)| b > a),
+        format!("{to_d:?}"),
+        &mut verdict,
+    );
+    let _ = &servers;
+    if void {
+        writeln!(verdict, "VOID\tcontrols\t{controls:?}").expect("fmt");
+    }
+    std::fs::write(out.join("membership-verdict.tsv"), &verdict).expect("write");
+    eprintln!("{verdict}");
+    assert!(pass, "a gate condition failed:\n{verdict}");
 }

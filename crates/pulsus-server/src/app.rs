@@ -240,6 +240,52 @@ fn outer_layers(
     })
 }
 
+/// TEST SEAM (issue #948): a state with no pool whose memory route asks
+/// through `peers`.
+#[cfg(test)]
+pub(crate) fn test_state_with_recent(peers: &Arc<pulsus_recent::peer::Peers>) -> AppState {
+    let store = Arc::new(pulsus_recent::promql::PromqlStore::new(
+        pulsus_recent::promql::StoreConfig {
+            budget_bytes: 1 << 20,
+            started_ms: 0,
+        },
+    ));
+    AppState {
+        pool: Arc::new(RwLock::new(None)),
+        retention_days: std::sync::Arc::new(std::sync::OnceLock::from(7)),
+        config: Arc::new(Config::default()),
+        metrics: metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle(),
+        build: BuildInfo::from_build_env(),
+        writer: Arc::new(WriterSink::new(Arc::new(std::sync::OnceLock::new()))),
+        metric_writer: Arc::new(MetricWriterSink::new(Arc::new(std::sync::OnceLock::new()))),
+        profile_writer: Arc::new(crate::ingest::ProfileWriterSink::new(Arc::new(
+            std::sync::OnceLock::new(),
+        ))),
+        trace_writer: Arc::new(TraceWriterSink::new(Arc::new(std::sync::OnceLock::new()))),
+        label_cache: Arc::new(std::sync::OnceLock::new()),
+        rollup_levels: Arc::new(pulsus_read::metrics::rollup::LevelSlot::new()),
+        graph_target: pulsus_read::GraphTargetCache::default(),
+        read_cache: Default::default(),
+        eval_gate: Arc::new(pulsus_read::EvalGate::new(
+            pulsus_config::Config::default()
+                .reader
+                .query_eval_concurrency,
+        )),
+        started_at: std::time::SystemTime::now(),
+        tail: std::sync::Arc::new(crate::app::TailRuntime::for_tests()),
+        request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+        recent: Some(Arc::new(pulsus_read::RecentRoute::new(
+            store,
+            4,
+            1 << 20,
+            1 << 20,
+            Some(Arc::clone(peers)),
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

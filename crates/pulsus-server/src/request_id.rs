@@ -77,6 +77,12 @@ pub(crate) fn tag<E: LogComment>(engine: E) -> E {
     }
 }
 
+/// TEST SEAM (issue #948): runs `f` as the request `id`.
+#[cfg(test)]
+pub(crate) async fn scoped<F: std::future::Future>(id: String, f: F) -> F::Output {
+    REQUEST_ID.scope(id, f).await
+}
+
 /// The layer on the authenticated router: one id per request, in scope
 /// while the request runs, and in the response header on every status.
 pub(crate) async fn stamp(req: Request, next: Next) -> Response {

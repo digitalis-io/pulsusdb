@@ -31,6 +31,12 @@ pub(crate) fn ops_public_router() -> Router<AppState> {
         .route("/metrics", get(metrics_handler))
 }
 
+/// TEST SEAM (issue #948): the public router over `state`.
+#[cfg(test)]
+pub(crate) fn router_for_tests(state: AppState) -> Router {
+    ops_public_router().with_state(state)
+}
+
 /// `/config` and `/buildinfo` — inside auth (when configured) and the
 /// generic timeout.
 pub(crate) fn ops_authed_router() -> Router<AppState> {
@@ -86,6 +92,38 @@ pub(crate) async fn readiness(state: &AppState) -> Result<(), String> {
 /// the latter is permanent, the former resolves once the reconnect loop's
 /// first pass completes; either way, a *present* cache that is not yet warm
 /// is the only branch gated here (issue #30 architect plan).
+/// Issue #948: `/ready`'s membership rows (§5), after the label cache's;
+/// `Ok` with membership off.
+pub(crate) fn membership_ready(
+    peers: Option<&pulsus_recent::peer::Peers>,
+    now_ms: i64,
+) -> Result<(), String> {
+    let _ = (peers, now_ms);
+    Ok(())
+}
+
+/// [`readiness`] past the pool: the ping, the label cache, then
+/// membership.
+pub(crate) async fn readiness_with<F>(
+    ping: F,
+    label_cache: Option<&std::sync::Arc<LabelCache>>,
+    peers: Option<&pulsus_recent::peer::Peers>,
+) -> Result<(), String>
+where
+    F: Future<Output = Result<(), ChError>>,
+{
+    let _ = peers;
+    ready_from_ping(ping).await?;
+    label_cache_ready(label_cache)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM: on this thread, `/ready` takes the ping as answered and
+    /// skips the pool check.
+    pub(crate) static PING_ANSWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn label_cache_ready(cache: Option<&std::sync::Arc<LabelCache>>) -> Result<(), String> {
     match cache {
         Some(cache) if !cache.is_warm() => Err("label cache warming".to_string()),

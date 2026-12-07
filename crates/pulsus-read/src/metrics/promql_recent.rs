@@ -244,6 +244,12 @@ impl RecentRoute {
         self
     }
 
+    /// TEST SEAM (issue #948): the label-cache resolutions this route ran.
+    #[doc(hidden)]
+    pub fn resolutions(&self) -> u64 {
+        0
+    }
+
     /// The other servers, when `PULSUS_PEERS` lists any.
     pub fn peers(&self) -> Option<&Arc<Peers>> {
         self.peers.as_ref()

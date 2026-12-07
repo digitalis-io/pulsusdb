@@ -172,7 +172,7 @@ pub(crate) async fn query_post(
     }
 }
 
-async fn query_impl(
+pub(super) async fn query_impl(
     state: AppState,
     tenant: &Tenant,
     headers: &HeaderMap,
@@ -273,7 +273,7 @@ pub(crate) async fn query_range_post(
     }
 }
 
-async fn query_range_impl(
+pub(super) async fn query_range_impl(
     state: AppState,
     tenant: &Tenant,
     headers: &HeaderMap,

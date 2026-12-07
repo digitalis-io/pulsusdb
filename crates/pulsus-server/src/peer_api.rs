@@ -443,15 +443,15 @@ mod tests {
                 budget_bytes: 1 << 20,
                 started_ms: 0,
             })),
-            peers: Peers::new(PeerConfig {
-                me: "b".to_string(),
-                peers: vec![
+            peers: Peers::new(PeerConfig::new(
+                "b",
+                vec![
                     ("a".to_string(), "127.0.0.1:1".to_string()),
                     ("b".to_string(), "127.0.0.1:2".to_string()),
                 ],
-                tls: None,
-                build: "test".to_string(),
-            }),
+                None,
+                "test",
+            )),
             slots: Arc::new(Semaphore::new(1)),
             limit,
             hold: None,
@@ -699,15 +699,15 @@ mod tests {
             .await
             .expect("the listener binds");
         let r = relay(backend).await;
-        let peers = Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        let peers = Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), r.addr.clone()),
             ],
-            tls: tls.map(|(_, c)| c),
-            build: "test".to_string(),
-        });
+            tls.map(|(_, c)| c),
+            "test",
+        ));
         (r, peers, server)
     }
 
@@ -1203,15 +1203,15 @@ mod tests {
             Arc::clone(&st.peers),
         );
         let server = bind_and_serve(&backend, None, st).await.expect("binds");
-        let asker = Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: vec![
+        let asker = Peers::new(PeerConfig::new(
+            "a",
+            vec![
                 ("a".to_string(), "127.0.0.1:1".to_string()),
                 ("b".to_string(), backend.clone()),
             ],
-            tls: None,
-            build: "test".to_string(),
-        });
+            None,
+            "test",
+        ));
         let body = || bytes::Bytes::from(wire::gzip(&wire::encode_request("", u64::MAX, &[])));
         let _held = Arc::clone(&slots).try_acquire_owned().expect("the slot");
         // (a)

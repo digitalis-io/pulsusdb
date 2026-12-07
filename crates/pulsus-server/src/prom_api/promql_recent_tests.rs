@@ -1774,7 +1774,7 @@ impl Node {
             Arc::clone(&store),
         );
         let addr = cfg
-            .peers
+            .config_peers
             .iter()
             .find(|(n, _)| n == me)
             .map(|(_, a)| a.clone())
@@ -1888,12 +1888,7 @@ fn peer_list(b: &str, c: &str) -> Vec<(String, String)> {
 async fn h2c(db: &pulsus_testkit::TestDb, opts: Opts) -> H2c {
     let mut h = h2(db, 4, now_ms() - 3_600_000).await;
     let list = peer_list(&free_addr(), &free_addr());
-    let cfg = |build: &str| PeerConfig {
-        me: String::new(),
-        peers: list.clone(),
-        tls: None,
-        build: build.to_string(),
-    };
+    let cfg = |build: &str| PeerConfig::new("", list.clone(), None, build);
     let tls_server = opts.tls.as_ref().map(|(s, _)| Arc::clone(s));
     let mut b = Node::new(&h.db, "b", cfg("test"), false).await;
     let mut c = Node::new(&h.db, "c", cfg(opts.c_build.unwrap_or("test")), opts.c_hold).await;
@@ -2712,12 +2707,12 @@ async fn s26_the_peer_calls_use_tls() {
     h.h.settle().await;
     h.h.served(S1_QUERY, t, LOOKBACK_15S).await;
 
-    let public = Peers::new(PeerConfig {
-        me: "a".to_string(),
-        peers: peer_list(&h.b.addr, &h.c.addr),
-        tls: Some(client_tls(None)),
-        build: "test".to_string(),
-    });
+    let public = Peers::new(PeerConfig::new(
+        "a",
+        peer_list(&h.b.addr, &h.c.addr),
+        Some(client_tls(None)),
+        "test",
+    ));
     let pull = public.spawn_pull();
     wait_for("a failed summary", || {
         public.calls_total("b", Call::Summary, CallResult::Error) >= 1
@@ -5178,4 +5173,744 @@ async fn s36_an_age_out_mid_request_is_re_resolved_once() {
         .shutdown(Duration::from_secs(5))
         .await;
     h.finish().await;
+}
+
+// -- H2m: membership (issue #948 part 1) -----------------------------------
+
+/// One H2m server: its store and writer, its peers with their call loop,
+/// its route over its peers, and its listener.
+struct MNode {
+    name: String,
+    store: Arc<PromqlStore>,
+    writer: MetricWriter,
+    peers: Arc<Peers>,
+    route: Arc<RecentRoute>,
+    addr: String,
+    /// Its listener answers samples and cache calls only once released.
+    hold: Option<Arc<tokio::sync::Notify>>,
+    read_cache: Arc<std::sync::OnceLock<Arc<ReadCache>>>,
+    server: tokio::task::JoinHandle<()>,
+    pull: tokio::task::JoinHandle<()>,
+}
+
+impl MNode {
+    /// `name` with `list` as its `PULSUS_PEERS`, its store started an hour
+    /// ago, on test timings.
+    async fn start(db: &str, name: &str, list: &[(String, String)]) -> Self {
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 256 << 20,
+            started_ms: now_ms() - 3_600_000,
+        }));
+        let writer = MetricWriter::new_with_recent(
+            Arc::new(ChClient::new(test_config(db)).await.expect("connect")),
+            &pulsus_config::WriterConfig::default(),
+            pulsus_model::ACTIVITY_BUCKET_MS,
+            MetricWriterTables::metrics_default(),
+            Arc::clone(&store),
+        );
+        let addr = list
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.clone())
+            .expect("in the list");
+        let mut node = MNode {
+            name: name.to_string(),
+            store,
+            writer,
+            peers: Peers::new(PeerConfig::new(name, Vec::new(), None, "test")),
+            route: Arc::new(RecentRoute::new(
+                Arc::new(PromqlStore::new(StoreConfig {
+                    budget_bytes: 1,
+                    started_ms: 0,
+                })),
+                1,
+                1,
+                1,
+                None,
+            )),
+            addr,
+            hold: None,
+            read_cache: Arc::new(std::sync::OnceLock::new()),
+            server: tokio::spawn(async {}),
+            pull: tokio::spawn(async {}),
+        };
+        node.restart_peers(list).await;
+        node
+    }
+
+    /// New peers from `list`, a new incarnation, over the same store: the
+    /// call loop, the route and the listener start again.
+    async fn restart_peers(&mut self, list: &[(String, String)]) {
+        self.pull.abort();
+        let _ = (&mut self.pull).await;
+        self.peers = Peers::new(PeerConfig {
+            timings: pulsus_recent::members::Timings::for_tests(),
+            store: Some(Arc::clone(&self.store)),
+            ..PeerConfig::new(&self.name, list.to_vec(), None, "test")
+        });
+        let (warn, limit) = recent_defaults();
+        self.route = Arc::new(
+            RecentRoute::new(
+                Arc::clone(&self.store),
+                4,
+                warn,
+                limit,
+                Some(Arc::clone(&self.peers)),
+            )
+            .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        );
+        self.serve().await;
+        self.pull = self.peers.spawn_pull();
+    }
+
+    /// (Re)binds the listener.
+    async fn serve(&mut self) {
+        self.server.abort();
+        let _ = (&mut self.server).await;
+        let state = crate::peer_api::PeerState {
+            store: Arc::clone(&self.store),
+            peers: Arc::clone(&self.peers),
+            slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            limit: peer_limit(),
+            hold: self.hold.clone(),
+            probe: None,
+            read_cache: Arc::clone(&self.read_cache),
+        };
+        self.server = crate::peer_api::bind_and_serve(&self.addr, None, state)
+            .await
+            .expect("the listener binds");
+    }
+
+    /// Its listener and call loop stop.
+    async fn stop(&mut self) {
+        self.pull.abort();
+        let _ = (&mut self.pull).await;
+        self.server.abort();
+        let _ = (&mut self.server).await;
+    }
+
+    /// Accepted, and every member it asks answered recently.
+    fn fresh(&self) -> bool {
+        self.peers.view().fresh(now_ms())
+    }
+
+    fn asks(&self, name: &str) -> bool {
+        self.peers.view().asked.iter().any(|a| a.name == name)
+    }
+}
+
+/// **H2m**: the H2 harness for the database, the label cache and the
+/// pairs, and servers that each run membership.
+struct H2m {
+    h: H2,
+    nodes: Vec<MNode>,
+    /// Every name's address.
+    all: Vec<(String, String)>,
+}
+
+/// `names` at fresh loopback addresses.
+fn m_list(names: &[&str]) -> Vec<(String, String)> {
+    names
+        .iter()
+        .map(|n| (n.to_string(), free_addr()))
+        .collect()
+}
+
+fn m_sub(all: &[(String, String)], names: &[&str]) -> Vec<(String, String)> {
+    all.iter()
+        .filter(|(n, _)| names.contains(&n.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// A, B and C over `db`, each with `{a,b,c}`; returns once each is
+/// accepted and every member it asks answered. D's address is kept for a
+/// later join.
+async fn h2m(db: &pulsus_testkit::TestDb) -> H2m {
+    let h = h2(db, 4, now_ms() - 3_600_000).await;
+    let all = m_list(&["a", "b", "c", "d"]);
+    let abc = m_sub(&all, &["a", "b", "c"]);
+    let mut nodes = Vec::new();
+    for n in ["a", "b", "c"] {
+        nodes.push(MNode::start(&h.db, n, &abc).await);
+    }
+    let mut m = H2m { h, nodes, all };
+    m.wait_fresh().await;
+    m
+}
+
+impl H2m {
+    fn node(&self, name: &str) -> &MNode {
+        self.nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no node {name}"))
+    }
+
+    fn node_mut(&mut self, name: &str) -> &mut MNode {
+        self.nodes
+            .iter_mut()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no node {name}"))
+    }
+
+    /// D with `{a,b,c,d}`.
+    async fn join_d(&mut self) {
+        let d = MNode::start(&self.h.db, "d", &self.all.clone()).await;
+        self.nodes.push(d);
+    }
+
+    /// Until every running node is accepted and every member it asks
+    /// answered (10 s).
+    async fn wait_fresh(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !self.nodes.iter().all(MNode::fresh) {
+            assert!(
+                Instant::now() < deadline,
+                "not every node became ready: {:?}",
+                self.nodes
+                    .iter()
+                    .map(|n| (n.name.clone(), n.peers.ready_reason(now_ms())))
+                    .collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The pairs that follow ask on `name`'s route.
+    fn on(&mut self, name: &str) {
+        self.h.route = Arc::clone(&self.node(name).route);
+    }
+
+    async fn push_to(&self, name: &str, series: &[Push]) {
+        push_via(&self.node(name).writer, &self.h.tenant, series).await;
+    }
+
+    async fn finish(mut self) {
+        for n in &mut self.nodes {
+            if let Some(hold) = &n.hold {
+                hold.notify_waiters();
+            }
+            n.stop().await;
+            n.writer.shutdown(Duration::from_secs(5)).await;
+        }
+        self.h.finish().await;
+    }
+}
+
+/// One series `name` with one float sample `v` at `t`.
+fn one_sample(name: &str, t: i64, v: f64) -> Vec<Push> {
+    vec![Push {
+        metric: name.to_string(),
+        labels: lbl(&[("job", "m")]),
+        floats: vec![(t, v.to_bits())],
+        ..Default::default()
+    }]
+}
+
+/// **L1**: a join racing a write. While A has not merged D, D is unready,
+/// waiting for A alone; once A lists D, D is accepted and a series pushed
+/// only through D is served on A from memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l1_a_join_is_listed_by_every_member_before_it_is_ready() {
+    skip_unless_live!();
+    let mut m = h2m(&promql_recent_dbs::L1).await;
+    m.node("a").peers.freeze_map(true);
+    m.join_d().await;
+    wait_for("B and C list d", || {
+        m.node("b").asks("d") && m.node("c").asks("d")
+    })
+    .await;
+    wait_for("D waits for a alone", || {
+        m.node("d").peers.ready_reason(now_ms()).as_deref()
+            == Some("cluster: waiting for a to list this server")
+    })
+    .await;
+    assert!(!m.node("d").peers.view().accepted, "D accepted");
+    assert!(!m.node("a").asks("d"), "A lists d while frozen");
+    m.node("a").peers.freeze_map(false);
+    m.wait_fresh().await;
+    assert!(m.node("a").asks("d"), "A asks d");
+    let t = now_ms() - 5_000;
+    m.push_to("d", &one_sample("l1_d_only", t, 7.0)).await;
+    m.h.settle().await;
+    m.on("a");
+    let body = m.h.served("l1_d_only", t, LOOKBACK_15S).await;
+    assert!(
+        body.text().contains("\"7\""),
+        "the value pushed through D: {}",
+        body.text()
+    );
+    m.finish().await;
+}
+
+/// **L2**: a rollout. B's list names D and C's does not; every server still
+/// answers a series only D holds from memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l2_lists_that_differ_during_a_rollout_still_serve() {
+    skip_unless_live!();
+    let mut m = h2m(&promql_recent_dbs::L2).await;
+    m.join_d().await;
+    m.wait_fresh().await;
+    let abcd = m.all.clone();
+    let abc = m_sub(&abcd, &["a", "b", "c"]);
+    m.node_mut("b").restart_peers(&abcd).await;
+    m.node_mut("c").restart_peers(&abc).await;
+    m.wait_fresh().await;
+    let t = now_ms() - 5_000;
+    m.push_to("d", &one_sample("l2_d_only", t, 11.0)).await;
+    m.h.settle().await;
+    for name in ["a", "b", "c", "d"] {
+        m.on(name);
+        let body = m.h.served("l2_d_only", t, LOOKBACK_15S).await;
+        assert!(body.text().contains("\"11\""), "{name}: {}", body.text());
+    }
+    m.finish().await;
+}
+
+/// **L3**: the removal floor. Once C is removed, a window starting before
+/// its `gone_ms` goes to ClickHouse, with no call to C and, for a range
+/// request, no resolution; a window after it is served again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l3_a_removed_server_sends_earlier_windows_to_clickhouse() {
+    skip_unless_live!();
+    let mut m = h2m(&promql_recent_dbs::L3).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    let series: Vec<Push> = vec![Push {
+        metric: "l3_c_only".to_string(),
+        labels: lbl(&[("job", "m")]),
+        floats: (0..20)
+            .map(|k| (t - 285_000 + 15_000 * k, (k as f64).to_bits()))
+            .collect(),
+        ..Default::default()
+    }];
+    m.push_to("c", &series).await;
+    m.h.settle().await;
+    m.on("a");
+    let q = "l3_c_only";
+    let five = Some(300_000);
+    let p = range(t - 300_000, t, 15_000);
+    m.h.served(q, t, five).await;
+    m.h.served_range(q, p, five, RangeOpts::default(), 1).await;
+    m.node_mut("c").stop().await;
+    let a = Arc::clone(&m.node("a").peers);
+    let removed = loop {
+        let answer = a.leave(Some("c")).await;
+        match answer.status {
+            202 => break answer,
+            409 => tokio::time::sleep(Duration::from_millis(50)).await,
+            s => panic!("leave: {s} {:?}", answer.body),
+        }
+    };
+    let gone = a
+        .member("c")
+        .and_then(|e| e.gone_ms)
+        .unwrap_or_else(|| panic!("c not left: {removed:?}"));
+    let samples = || {
+        CallResult::ALL
+            .iter()
+            .map(|r| a.calls_total("c", Call::Samples, *r))
+            .sum::<u64>()
+    };
+    let before = samples();
+    m.h.declined(q, t, five, Outcome::Incomplete, Some(1)).await;
+    let resolved = m.node("a").route.resolutions();
+    m.h.declined_range(q, p, five, RangeOpts::default(), Outcome::Incomplete, 1)
+        .await;
+    assert_eq!(
+        m.node("a").route.resolutions(),
+        resolved,
+        "the range request resolved its selectors"
+    );
+    assert_eq!(samples(), before, "a samples call to the removed C");
+    // A window after the floor is served again.
+    let at = gone + 1_000;
+    while now_ms() <= at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    m.push_to("a", &one_sample("l3_a_only", at, 3.0)).await;
+    m.h.settle().await;
+    m.h.served("l3_a_only", gone + 1_500, Some(1_000)).await;
+    assert_eq!(samples(), before, "a samples call to the removed C");
+    m.finish().await;
+}
+
+/// The read cache of an H2m server, its poll running.
+async fn m_cache(db: &str, peers: Option<&Arc<Peers>>) -> (Arc<ReadCache>, tokio::task::JoinHandle<()>) {
+    let config = ReadCacheConfig {
+        budget_bytes: 64 << 20,
+        tenant_share_pct: 100,
+        clustered: false,
+    };
+    let mut cache = ReadCache::new(config);
+    if let Some(p) = peers {
+        cache = cache.with_peers(Arc::new(
+            PeerEntries::new(Arc::clone(p), recent_defaults().0, peer_limit())
+                .with_clock(ManualClock::new() as Arc<dyn PeerClock>),
+        ));
+    }
+    let cache = Arc::new(cache);
+    let poll = read_cache::spawn_poll_loop(
+        Arc::clone(&cache),
+        ChClient::new(test_config(db)).await.expect("connect"),
+        db.to_string(),
+        None,
+        Arc::new(LevelSlot::new()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cache.identity_fresh() {
+        assert!(Instant::now() < deadline, "the read cache never read the identity");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    (cache, poll)
+}
+
+/// `query` over `p` through `cache` on an engine without the memory route.
+async fn fill(h: &H2, cache: &ReadCache, query: &str, p: MetricQueryParams) -> read_cache::Answer {
+    let label_cache = h.cache.as_ref().expect("settled");
+    label_cache.refresh().await.expect("refresh");
+    let comment = h.comment("fill");
+    let engine = h.engine(false, None, &comment, None, Some(p.clone()), None).await;
+    let expr = pulsus_promql::parse(query).expect("parse");
+    let key = CacheKey::new(
+        h.tenant.clone(),
+        query,
+        &p,
+        engine.lookback_ms(),
+        engine.resolution_ms(&p),
+    )
+    .with_levels_id(engine.levels_id());
+    let req = RangeRequest {
+        key,
+        query,
+        params: p.clone(),
+        facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+        retention_floor_ms: Some(i64::MIN),
+        sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
+    };
+    answer_range_on(cache, &engine, &h.tenant, &expr, req)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"))
+}
+
+/// **C5b**: a copy through the production listener. B is built by
+/// `start_membership` with the slot `run` fills; it is the only other
+/// member keeping the entry, and A copies it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c5b_a_copy_through_the_production_listener() {
+    skip_unless_live!();
+    let mut h = h2(&promql_recent_dbs::C5B, 4, now_ms() - 3_600_000).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    let all = m_list(&["a", "b"]);
+    let a = MNode::start(&h.db, "a", &all).await;
+    let b_config = pulsus_config::Config {
+        mode: pulsus_config::Mode::All,
+        peers: all.iter().map(|(n, x)| format!("{n}={x}")).collect(),
+        peer_self: Some("b".to_string()),
+        ..pulsus_config::Config::default()
+    };
+    let b_store = crate::serve::recent_store_for(&b_config).expect("the store is on");
+    let b_slot: Arc<std::sync::OnceLock<Arc<ReadCache>>> = Arc::new(std::sync::OnceLock::new());
+    let (b_peers, b_tasks) = crate::serve::start_membership_with(
+        &b_config,
+        Some(&b_store),
+        None,
+        None,
+        Arc::new(|| true),
+        &b_slot,
+        pulsus_recent::members::Timings::for_tests(),
+        None,
+    )
+    .await
+    .expect("binds")
+    .expect("membership is on");
+    push_via(&a.writer, &h.tenant, &f60(t)).await;
+    h.settle().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(a.fresh() && b_peers.view().accepted) {
+        assert!(Instant::now() < deadline, "A and B never became ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // `run`'s path fills the slot the listener answers from.
+    let (cache_b, poll_b) = m_cache(&h.db, None).await;
+    assert!(b_slot.set(Arc::clone(&cache_b)).is_ok(), "the slot was empty");
+    let (cache_a, poll_a) = m_cache(&h.db, Some(&a.peers)).await;
+    let (cache_o, poll_o) = m_cache(&h.db, None).await;
+    let p = range(t - 3_600_000, t, 15_000);
+    let kept = fill(&h, &cache_b, S10_QUERY, p.clone()).await;
+    assert_eq!(kept.header, Header::Miss, "B keeps the entry");
+    let ok = a.peers.calls_total("b", Call::Cache, CallResult::Ok);
+    let copies = cache_a.snapshot().copies_total;
+    h.route = Arc::clone(&a.route);
+    let rc = h.comment("r");
+    let engine = h.engine(true, None, &rc, None, Some(p.clone()), None).await;
+    let expr = pulsus_promql::parse(S10_QUERY).expect("parse");
+    let key = CacheKey::new(
+        h.tenant.clone(),
+        S10_QUERY,
+        &p,
+        engine.lookback_ms(),
+        engine.resolution_ms(&p),
+    )
+    .with_levels_id(engine.levels_id());
+    let req = RangeRequest {
+        key,
+        query: S10_QUERY,
+        params: p.clone(),
+        facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+        retention_floor_ms: Some(i64::MIN),
+        sweep_time_ms: h.cache.as_ref().expect("settled").sweep_time_ms(&h.tenant),
+    };
+    let r = answer_range_on(&cache_a, &engine, &h.tenant, &expr, req)
+        .await
+        .expect("A answers");
+    assert_eq!(r.header, Header::Hit, "A copied the entry");
+    assert_eq!(
+        a.peers.calls_total("b", Call::Cache, CallResult::Ok),
+        ok + 1,
+        "A's cache call to B"
+    );
+    assert_eq!(cache_a.snapshot().copies_total, copies + 1, "A installed the copy");
+    let o = fill(&h, &cache_o, S10_QUERY, p.clone()).await;
+    let rb = encode_range(r.result, r.annotations, S10_QUERY, p.clone()).await;
+    let ob = encode_range(o.result, o.annotations, S10_QUERY, p).await;
+    assert!(
+        rb == ob,
+        "A and O differ\nA: {}\nO: {}",
+        String::from_utf8_lossy(&rb),
+        String::from_utf8_lossy(&ob)
+    );
+    for t in b_tasks.into_iter().chain([poll_a, poll_b, poll_o]) {
+        t.abort();
+    }
+    let mut a = a;
+    a.stop().await;
+    a.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
+    h.writer.shutdown(Duration::from_secs(5)).await;
+}
+
+/// A server state over `db` whose PromQL handlers answer through
+/// `route` (none: from ClickHouse) and `cache`.
+async fn m_state(
+    h: &H2,
+    route: Option<Arc<RecentRoute>>,
+    cache: Arc<ReadCache>,
+) -> crate::app::AppState {
+    let mut config = pulsus_config::Config::default();
+    let ch = test_config(&h.db);
+    config.clickhouse.server = ch.server.clone();
+    config.clickhouse.http_port = ch.http_port;
+    config.clickhouse.database = h.db.clone();
+    let pool = pulsus_clickhouse::ChPool::connect(crate::chconfig::conn_config_from(&config))
+        .await
+        .expect("the pool");
+    let label_cache = Arc::new(std::sync::OnceLock::new());
+    let _ = label_cache.set(Arc::clone(h.cache.as_ref().expect("settled")));
+    let read_cache = Arc::new(std::sync::OnceLock::new());
+    let _ = read_cache.set(cache);
+    crate::app::AppState {
+        pool: Arc::new(tokio::sync::RwLock::new(Some(Arc::new(pool)))),
+        retention_days: Arc::new(std::sync::OnceLock::from(30)),
+        config: Arc::new(config),
+        metrics: metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle(),
+        build: crate::app::BuildInfo::from_build_env(),
+        writer: Arc::new(crate::ingest::WriterSink::new(Arc::new(std::sync::OnceLock::new()))),
+        metric_writer: Arc::new(crate::ingest::MetricWriterSink::new(Arc::new(
+            std::sync::OnceLock::new(),
+        ))),
+        profile_writer: Arc::new(crate::ingest::ProfileWriterSink::new(Arc::new(
+            std::sync::OnceLock::new(),
+        ))),
+        trace_writer: Arc::new(crate::ingest::TraceWriterSink::new(Arc::new(
+            std::sync::OnceLock::new(),
+        ))),
+        label_cache,
+        rollup_levels: Arc::new(LevelSlot::new()),
+        graph_target: pulsus_read::GraphTargetCache::default(),
+        read_cache,
+        eval_gate: Arc::new(pulsus_read::EvalGate::new(4)),
+        started_at: std::time::SystemTime::now(),
+        tail: Arc::new(crate::app::TailRuntime::for_tests()),
+        request_metrics: crate::request_metrics::RequestMetrics::leak_new(),
+        recent: route,
+    }
+}
+
+/// One request through a PromQL handler of `state`, under `comment`:
+/// its status, `X-Pulsus-Recent` and `X-Pulsus-Read-Cache`, and body.
+async fn via_handler(
+    state: &crate::app::AppState,
+    comment: &str,
+    pairs: Vec<(String, String)>,
+    range: bool,
+) -> (u16, Option<String>, Option<String>, Vec<u8>) {
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let headers = axum::http::HeaderMap::new();
+    let res = crate::request_id::scoped(comment.to_string(), async {
+        if range {
+            super::handlers::query_range_impl(state.clone(), &tenant, &headers, pairs, None).await
+        } else {
+            super::handlers::query_impl(state.clone(), &tenant, &headers, pairs, None).await
+        }
+    })
+    .await
+    .unwrap_or_else(|e| axum::response::IntoResponse::into_response(e));
+    let header = |n: &str| {
+        res.headers()
+            .get(n)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let (recent, cached) = (header("x-pulsus-recent"), header("x-pulsus-read-cache"));
+    let status = res.status().as_u16();
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("the body")
+        .to_vec();
+    (status, recent, cached, body)
+}
+
+/// **L5**: one view per request. The handler takes the view once; a member
+/// marked `left` right after is still asked by that request, through its
+/// copy and its tail, and not by the next.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l5_a_request_uses_the_view_its_handler_took() {
+    skip_unless_live!();
+    let mut m = h2m(&promql_recent_dbs::L5).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    // C holds a third of every series.
+    let series = f60(t);
+    for (i, s) in series.iter().enumerate() {
+        m.push_to(["a", "b", "c"][i % 3], std::slice::from_ref(s)).await;
+    }
+    m.h.settle().await;
+    let (cache_a, poll_a) = m_cache(&m.h.db, Some(&m.node("a").peers)).await;
+    let (cache_b, poll_b) = m_cache(&m.h.db, None).await;
+    let (cache_o, poll_o) = m_cache(&m.h.db, None).await;
+    let _ = m.node("b").read_cache.set(Arc::clone(&cache_b));
+    let state_a = m_state(&m.h, Some(Arc::clone(&m.node("a").route)), Arc::clone(&cache_a)).await;
+    let state_o = m_state(&m.h, None, Arc::clone(&cache_o)).await;
+    // The hook: right after A's handler takes its view, C is marked left.
+    {
+        let a = Arc::clone(&m.node("a").peers);
+        let hook_on = Arc::clone(&m.node("a").peers);
+        hook_on.on_request_view(Arc::new(move || a.force_left("c")));
+    }
+    let c_served = |m: &H2m, r: ServedResult| m.node("c").peers.served_total(r);
+    let pair = |q: &str, at: i64| {
+        vec![
+            ("query".to_string(), q.to_string()),
+            ("time".to_string(), format!("{}", at / 1000)),
+            ("lookback_delta".to_string(), "15s".to_string()),
+        ]
+    };
+    let range_pairs = |q: &str| {
+        vec![
+            ("query".to_string(), q.to_string()),
+            ("start".to_string(), format!("{}", (t - 3_600_000) / 1000)),
+            ("end".to_string(), format!("{}", t / 1000)),
+            ("step".to_string(), "15".to_string()),
+        ]
+    };
+    // (i) instant: the first request still asks C, the next does not.
+    let at = t - 15_000;
+    let ok0 = c_served(&m, ServedResult::Ok);
+    let (rc, oc) = (m.h.comment("r"), m.h.comment("o"));
+    let (rs, rrecent, _, rb) = via_handler(&state_a, &rc, pair(S1_QUERY, at), false).await;
+    let (os, _, _, ob) = via_handler(&state_o, &oc, pair(S1_QUERY, at), false).await;
+    assert_eq!((rs, os), (200, 200), "(i) first");
+    assert_eq!(rrecent.as_deref(), Some("served"), "(i) first");
+    assert!(rb == ob, "(i) first: A and O differ");
+    assert_eq!(c_served(&m, ServedResult::Ok), ok0 + 1, "(i) first: C asked");
+    m.h.sent.lock().expect("sent").push(Sent {
+        query: S1_QUERY.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::Served,
+    });
+    let calls = |m: &H2m| {
+        ServedResult::ALL
+            .iter()
+            .map(|r| c_served(m, *r))
+            .sum::<u64>()
+    };
+    let before = calls(&m);
+    let (rc, oc) = (m.h.comment("r"), m.h.comment("o"));
+    let (rs, rrecent, _, rb) = via_handler(&state_a, &rc, pair(S1_QUERY, at), false).await;
+    let (os, _, _, ob) = via_handler(&state_o, &oc, pair(S1_QUERY, at), false).await;
+    assert_eq!((rs, os), (200, 200), "(i) second");
+    assert_eq!(rrecent.as_deref(), Some("incomplete"), "(i) second");
+    assert!(rb == ob, "(i) second: A and O differ");
+    assert_eq!(calls(&m), before, "(i) second: C asked");
+    m.h.sent.lock().expect("sent").push(Sent {
+        query: S1_QUERY.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::Declined(1),
+    });
+    // C back as a member for (ii).
+    let all = m.all.clone();
+    let abc = m_sub(&all, &["a", "b", "c"]);
+    m.node_mut("c").restart_peers(&abc).await;
+    m.wait_fresh().await;
+    wait_for("A asks c again", || m.node("a").asks("c")).await;
+    // (ii) a copy from B, held until C's cache answer is counted.
+    let filled = fill(&m.h, &cache_b, S10_QUERY, range(t - 3_600_000, t, 15_000)).await;
+    assert_eq!(filled.header, Header::Miss, "B keeps the entry");
+    let hold = Arc::new(tokio::sync::Notify::new());
+    m.node_mut("b").hold = Some(Arc::clone(&hold));
+    m.node_mut("b").serve().await;
+    let absent0 = c_served(&m, ServedResult::Absent);
+    let ok0 = c_served(&m, ServedResult::Ok);
+    let copies0 = cache_a.snapshot().copies_total;
+    let release = {
+        let (c, hold) = (Arc::clone(&m.node("c").peers), Arc::clone(&hold));
+        tokio::spawn(async move {
+            let until = Instant::now() + Duration::from_secs(2);
+            while c.served_total(ServedResult::Absent) == absent0 {
+                assert!(Instant::now() < until, "(ii): C's cache call never came");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            loop {
+                hold.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let (rc, oc) = (m.h.comment("r"), m.h.comment("o"));
+    let (rs, _, rcache, rb) = via_handler(&state_a, &rc, range_pairs(S10_QUERY), true).await;
+    let (os, _, _, ob) = via_handler(&state_o, &oc, range_pairs(S10_QUERY), true).await;
+    let released = !release.is_finished();
+    release.abort();
+    let _ = release.await;
+    assert!(released, "(ii): C's cache call never came");
+    assert_eq!((rs, os), (200, 200), "(ii)");
+    assert_eq!(rcache.as_deref(), Some("hit"), "(ii): A copied");
+    assert!(rb == ob, "(ii): A and O differ");
+    assert_eq!(c_served(&m, ServedResult::Absent), absent0 + 1, "(ii): the copy asked C");
+    assert_eq!(cache_a.snapshot().copies_total, copies0 + 1, "(ii): A installed the copy");
+    assert_eq!(c_served(&m, ServedResult::Ok), ok0 + 1, "(ii): the tail asked C");
+    let _ = (rc, oc);
+    m.node_mut("b").hold = None;
+    m.node_mut("b").serve().await;
+    // (iii) a local hit: its tail asks C.
+    m.node_mut("c").restart_peers(&abc).await;
+    m.wait_fresh().await;
+    wait_for("A asks c again", || m.node("a").asks("c")).await;
+    let ok0 = c_served(&m, ServedResult::Ok);
+    let (rc, oc) = (m.h.comment("r"), m.h.comment("o"));
+    let (rs, _, rcache, rb) = via_handler(&state_a, &rc, range_pairs(S10_QUERY), true).await;
+    let (os, _, _, ob) = via_handler(&state_o, &oc, range_pairs(S10_QUERY), true).await;
+    assert_eq!((rs, os), (200, 200), "(iii)");
+    assert_eq!(rcache.as_deref(), Some("hit"), "(iii): a local hit");
+    assert!(rb == ob, "(iii): A and O differ");
+    assert_eq!(c_served(&m, ServedResult::Ok), ok0 + 1, "(iii): the tail asked C");
+    let _ = (rc, oc);
+    for p in [poll_a, poll_b, poll_o] {
+        p.abort();
+    }
+    m.finish().await;
 }

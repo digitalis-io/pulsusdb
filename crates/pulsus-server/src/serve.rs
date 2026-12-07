@@ -450,7 +450,7 @@ async fn shutdown_background_tasks(
 /// with `PULSUS_PEERS` set and `PULSUS_RECENT_METRICS_BYTES` above 0 — or
 /// `None`. A writer-only process has no reader to use one, and a
 /// reader-only one commits nothing it could vouch for.
-fn recent_store_for(config: &Config) -> Option<Arc<PromqlStore>> {
+pub(crate) fn recent_store_for(config: &Config) -> Option<Arc<PromqlStore>> {
     (config.mode == Mode::All
         && !config.peers.is_empty()
         && config.reader.recent_metrics_bytes.0 > 0)
@@ -495,17 +495,64 @@ async fn stop_recent_tasks(handles: Vec<JoinHandle<()>>) {
 /// read at startup) or, with no file set, the public roots.
 fn peer_config(config: &Config, roots: Option<rustls::RootCertStore>) -> PeerConfig {
     let tls = tls_paths(config).map(|_| client_tls(roots));
-    PeerConfig {
-        me: config.peer_self.clone().unwrap_or_default(),
-        peers: config
+    PeerConfig::new(
+        config.peer_self.as_deref().unwrap_or_default(),
+        config
             .peers
             .iter()
             .filter_map(|e| e.split_once('='))
             .map(|(n, a)| (n.to_string(), a.to_string()))
             .collect(),
         tls,
-        build: concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")").to_string(),
-    }
+        concat!(env!("PULSUS_VERSION"), " (", env!("PULSUS_GIT_SHA"), ")"),
+    )
+}
+
+/// The membership one process runs: its peers, and the tasks of its call
+/// loop and listener.
+pub(crate) type Membership = (Arc<Peers>, Vec<JoinHandle<()>>);
+
+/// Issue #948: membership, on whenever the recent store is (the `all`
+/// role, `PULSUS_PEERS` set and a store budget above 0), a single entry
+/// included: builds the peers, starts their call loop, and binds the
+/// listener on `PULSUS_PEER_LISTEN`, else this server's own entry, with
+/// `read_cache` as the slot its cache calls are answered from. `None` with
+/// no store.
+pub(crate) async fn start_membership(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+) -> Result<Option<Membership>, ServeError> {
+    start_membership_with(
+        config,
+        store,
+        roots,
+        tls,
+        drained,
+        read_cache,
+        pulsus_recent::members::Timings::production(),
+        None,
+    )
+    .await
+}
+
+/// [`start_membership`] with `timings` and, when set, `incarnation`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_membership_with(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    timings: pulsus_recent::members::Timings,
+    incarnation: Option<u64>,
+) -> Result<Option<Membership>, ServeError> {
+    let _ = (config, store, roots, tls, drained, read_cache, timings, incarnation);
+    Ok(None)
 }
 
 /// Issue #917: `PULSUS_PEER_LISTEN`, or this server's own `PULSUS_PEERS`

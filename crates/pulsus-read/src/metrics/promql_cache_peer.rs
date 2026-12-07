@@ -1493,12 +1493,7 @@ mod tests {
         for (i, s) in stubs.iter().enumerate() {
             list.push((format!("s{i}"), s.addr.clone()));
         }
-        let peers = Peers::new(PeerConfig {
-            me: "a".to_string(),
-            peers: list,
-            tls: None,
-            build: "test".to_string(),
-        });
+        let peers = Peers::new(PeerConfig::new("a", list, None, "test"));
         for s in stubs {
             s.summary.set(peers.summary_body()).expect("set once");
         }
