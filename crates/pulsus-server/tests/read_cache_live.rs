@@ -2524,13 +2524,21 @@ async fn l28_explain_only_follows_the_cache() {
     );
     let sent = plain_statements(&r.db, &id(&plain)).await;
     let listed3 = listed(&e3);
+    // The statements listed are the plain request's first; any after them
+    // depend on their rows, as `undetermined` says.
     check_s(
         "step 3",
         &listed3,
         &id(&hit),
         &sent,
         &id(&plain),
-        sent.len(),
+        listed3.len(),
+    );
+    assert!(
+        listed3.len() == sent.len() || !explain_only::undetermined(&e3).is_empty(),
+        "step 3: {} listed of {} sent, and nothing undetermined: {e3}",
+        listed3.len(),
+        sent.len()
     );
 
     // 6: once extended, the same range is covered, `stats` or not.

@@ -186,6 +186,9 @@ impl BuildInfo {
 pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, ServeError> {
     let mut authed = ops::ops_authed_router().merge(modes::mount_subsystems(Router::new(), config));
     authed = compat::apply_aliases(authed, config);
+    // Issue #914: `X-Pulsus-Explain: only` is refused on every route not
+    // built for it, after routing and inside the authentication below.
+    authed = authed.route_layer(axum::middleware::from_fn(middleware::explain_only_gate));
 
     // The generic per-request deadline. `/ready`/`/metrics` never pass
     // through this stack at all (amendment F2), so its timeout response —
@@ -204,7 +207,9 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
     authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp));
 
     let router = outer_layers(
-        ops::ops_public_router().merge(authed),
+        ops::ops_public_router()
+            .route_layer(axum::middleware::from_fn(middleware::explain_only_gate))
+            .merge(authed),
         config,
         Some(state.request_metrics),
     )?;
@@ -1387,7 +1392,9 @@ mod tests {
                 format!("X-Pulsus-Explain: only is not supported on {pattern}"),
             )
         };
-        let cells: [(&str, &str, Option<&str>, (StatusCode, String)); 10] = [
+        // `(method, path, credentials, (status, body))`.
+        type Cell<'a> = (&'a str, &'a str, Option<&'a str>, (StatusCode, String));
+        let cells: [Cell<'_>; 10] = [
             (
                 "GET",
                 "/api/v1/labels",

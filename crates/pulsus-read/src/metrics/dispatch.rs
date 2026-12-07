@@ -381,6 +381,26 @@ mod leaf {
             self.client.server_failure()
         }
 
+        /// Issue #914: this dispatch's client withholds every statement
+        /// (`ChClient::withhold`). A constructor-like transform of the
+        /// client, which sends nothing, so the leaf module's rule holds.
+        pub(crate) fn withhold(mut self) -> Self {
+            self.client = self.client.withhold();
+            self
+        }
+
+        /// Issue #914: whether this dispatch's client withholds. A read of
+        /// the client, like [`Self::server_failure`].
+        pub(crate) fn withholding(&self) -> bool {
+            self.client.withholding()
+        }
+
+        /// Issue #914: the statements this dispatch's client withheld. A
+        /// read of the client, like [`Self::server_failure`].
+        pub(crate) fn withheld(&self) -> Vec<pulsus_clickhouse::WithheldStatement> {
+            self.client.withheld()
+        }
+
         /// Wraps [`ChClient::query_stream`] with the placeholder-escaping
         /// fix [`escape_query_placeholders`] applies — the `SqlFallback`
         /// sub-query's `^(?:...)$` regex predicates always carry a literal

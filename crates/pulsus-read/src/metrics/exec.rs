@@ -588,6 +588,25 @@ pub struct MetricsEngine {
     pub(super) access: super::labels::Access,
 }
 
+/// Issue #914: the `undetermined` entry of a memory route `candidate`.
+pub const MEMORY_ENTRY: &str =
+    "memory: these statements are sent only if the memory route declines";
+
+/// Issue #914: the `undetermined` entry of a run that stopped before its
+/// concurrent fetch.
+pub const STOPPED_ENTRY: &str = "statements after these depend on their rows";
+
+/// Issue #914: the `undetermined` entry of selector `i`, whose statement's
+/// rows decide what it sends next.
+fn selector_entry(i: usize) -> String {
+    format!("selector {i}: what it sends after this statement depends on its rows")
+}
+
+/// Issue #914: the `undetermined` entry of pushed node `p`.
+fn node_entry(p: usize) -> String {
+    format!("node {p}: its selectors are read again if this statement's rows decline it")
+}
+
 /// Issue #914: an explain-only answer: the trace, every statement the run
 /// built before it stopped, sorted by text, and the memory route's verdict.
 #[derive(Debug, Clone)]
@@ -700,24 +719,52 @@ impl MetricsEngine {
 
     /// Issue #914: this engine withholds every statement and reads the
     /// label cache without registering anything.
-    pub fn explain_only(self) -> Self {
+    pub fn explain_only(mut self) -> Self {
+        self.dispatch = self.dispatch.withhold();
+        self.access = super::labels::Access::Preview;
         self
     }
 
     /// Issue #914: the statements `expr` over `p` would send first, none
-    /// sent, with the memory route's verdict when `route` is given.
+    /// sent, sorted by text, with the memory route's verdict when `route`
+    /// is given. The run stops at the first statement it would send; what
+    /// it cannot settle is in `explain.undetermined`.
     pub async fn query_explain_only(
         &self,
-        _tenant: &Tenant,
-        _expr: &Expr,
-        _p: &MetricQueryParams,
-        _route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
-        _stats: bool,
+        tenant: &Tenant,
+        expr: &Expr,
+        p: &MetricQueryParams,
+        route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
+        stats: bool,
     ) -> Result<ExplainOnly, ReadError> {
+        use super::promql_recent::Memory;
+        assert!(
+            self.dispatch.withholding(),
+            "explain-only on an engine that sends"
+        );
+        let memory = match route {
+            None => Memory::Off,
+            Some(r) => self.memory_verdict(r, tenant, expr, p, stats),
+        };
+        let mut explain = PlanExplain::new("metrics");
+        match self.query_inner(tenant, expr, p, Some(&mut explain)).await {
+            Ok(_) | Err(ReadError::Clickhouse(ChError::NotSent)) => {}
+            Err(e) => return Err(e),
+        }
+        let mut statements = self.dispatch.withheld();
+        statements.sort_by(|a, b| a.sql.cmp(&b.sql));
+        let mut first = Vec::new();
+        if memory == Memory::Candidate {
+            first.push(MEMORY_ENTRY.to_string());
+        }
+        if !explain.fetch_started && !statements.is_empty() {
+            first.push(STOPPED_ENTRY.to_string());
+        }
+        explain.undetermined.splice(0..0, first);
         Ok(ExplainOnly {
-            explain: PlanExplain::new("metrics"),
-            statements: Vec::new(),
-            memory: super::promql_recent::Memory::Off,
+            explain,
+            statements,
+            memory,
         })
     }
 
@@ -1041,6 +1088,7 @@ impl MetricsEngine {
             .as_ref()
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
+        let has_levels = levels.is_some();
         let plan_params = p.plan_params(self.config.experimental_functions, self.lookback_ms);
         let mut plan = pulsus_promql::plan(expr, plan_params)?;
         let plan_facts = facts.as_ref().map(|_| plan_facts_of(&plan));
@@ -1089,6 +1137,16 @@ impl MetricsEngine {
             .map(|sel| arm_of(sel, &read_params, routing.as_ref()))
             .collect();
         let reads = read_mix(&arms);
+        // Issue #914: the routing decision, from the planned reads.
+        if let Some(e) = explain.as_mut() {
+            e.set_routing(routing_decision(
+                &arms,
+                reads,
+                has_levels,
+                width.is_some(),
+                lattice.is_some(),
+            ));
+        }
         let rollup_before = explain.as_ref().is_some_and(|e| e.rollup);
         // Issue #836: the width the reads are routed at.
         let route_res = match &lattice {
@@ -1322,7 +1380,8 @@ impl MetricsEngine {
             .map(|sel| {
                 let (lo, hi) = read_window(sel, &plan_params, read_until);
                 sel.metric_name.as_deref().map(|name| {
-                    self.resolver.resolve_labelled(
+                    self.resolver.resolve_labelled_in(
+                        self.access,
                         tenant,
                         name,
                         &sel.matchers,
@@ -1963,6 +2022,38 @@ impl MetricsEngine {
         // concurrently with every other selector's fetch. Their rows are
         // charged to the SAME `budget`, per drained row, inside the
         // same drain loop.
+        // Issue #914 (D8): each routed read's stage, with its statement,
+        // before it is sent; its note, which the rows decide, after. And
+        // what the statements sent here cannot settle: the selectors and
+        // nodes whose rows decide what is sent next.
+        let mut piece_at: Vec<Option<usize>> = vec![None; fetch_plans.len()];
+        if let Some(e) = explain.as_mut() {
+            e.fetch_started = true;
+            for (i, fetch_plan) in fetch_plans.iter().enumerate() {
+                if let SelectorFetchPlan::Rollup(rf) = fetch_plan {
+                    e.push("rollup_piece", rf.sql.clone(), None);
+                    piece_at[i] = Some(e.stages.len() - 1);
+                }
+            }
+            for (i, fetch_plan) in fetch_plans.iter().enumerate() {
+                if matches!(
+                    fetch_plan,
+                    SelectorFetchPlan::Fallback { .. } | SelectorFetchPlan::Rollup(_)
+                ) {
+                    e.undetermined.push(selector_entry(i));
+                }
+            }
+            for push in &pending {
+                if let PendingPush::Range {
+                    self_pos,
+                    sql: Some(_),
+                    ..
+                } = push
+                {
+                    e.undetermined.push(node_entry(*self_pos));
+                }
+            }
+        }
         let fetches = plan
             .selectors
             .iter()
@@ -1980,7 +2071,7 @@ impl MetricsEngine {
         // raw if the query turns out raw.
         let mut again: Vec<(SelectorId, Again)> = Vec::new();
         let mut data = SeriesData::new();
-        for (sel, series) in plan.selectors.iter().zip(fetched) {
+        for ((sel, series), piece) in plan.selectors.iter().zip(fetched).zip(piece_at) {
             let (series, trace) = series?;
             // Issue #18 part B: a routed selector's pieces, from its first
             // chunk, and whether a level served any of it.
@@ -1996,7 +2087,15 @@ impl MetricsEngine {
                     built = Some(built.map_or(b, |x: i64| x.min(b)));
                 }
                 if let Some(e) = explain.as_mut() {
-                    for (sql, note) in trace.stages {
+                    let mut stages = trace.stages.into_iter();
+                    // Issue #914 (D8): the stage pushed before the read
+                    // takes its note.
+                    if let Some(i) = piece
+                        && let Some((_, note)) = stages.next()
+                    {
+                        e.stages[i].note = Some(note);
+                    }
+                    for (sql, note) in stages {
                         e.push("rollup_piece", sql, Some(note));
                     }
                     // D8: a rounded range answers a `rate` over the range
@@ -2451,7 +2550,8 @@ impl MetricsEngine {
         window: DataWindow,
         mut explain: Option<&mut PlanExplain>,
     ) -> Result<Vec<MetricSeriesGroup>, ReadError> {
-        let resolution = self.resolver.resolve_multi_metric(
+        let resolution = self.resolver.resolve_multi_metric_in(
+            self.access,
             tenant,
             &sel.name_matchers,
             &sel.matchers,
@@ -2561,7 +2661,13 @@ impl MetricsEngine {
             window,
             cap,
         );
-        let rows: Vec<super::rows::SeriesRow> = self.fetch_series_rows(sql.clone()).await?;
+        // Issue #914 (D8): the stage, with its statement, before the
+        // statement is sent; its note, which the rows decide, after.
+        let stage = explain.as_mut().map(|e| {
+            e.push("series_resolution", sql.clone(), None);
+            e.stages.len() - 1
+        });
+        let rows: Vec<super::rows::SeriesRow> = self.fetch_series_rows(sql).await?;
         if rows.len() as u64 > cap {
             return Err(ReadError::NamelessSelectorUnresolvable {
                 reason: format!(
@@ -2593,16 +2699,12 @@ impl MetricsEngine {
         {
             return Err(ReadError::QueryTooBroad(reason));
         }
-        if let Some(e) = explain.as_mut() {
-            e.push(
-                "series_resolution",
-                sql,
-                Some(format!(
-                    "label index: {total_series} matching series across {} metric names \
-                     (name-less selector, cap {cap})",
-                    groups.len()
-                )),
-            );
+        if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
+            e.stages[i].note = Some(format!(
+                "label index: {total_series} matching series across {} metric names \
+                 (name-less selector, cap {cap})",
+                groups.len()
+            ));
         }
         Ok(groups)
     }
@@ -3882,7 +3984,8 @@ impl MetricsEngine {
         filter: &DiscoveryFilter,
         window: DataWindow,
     ) -> Result<Option<DiscoveryQuery>, ReadError> {
-        let resolution = self.resolver.resolve_multi_metric(
+        let resolution = self.resolver.resolve_multi_metric_in(
+            self.access,
             tenant,
             &filter.name_matchers,
             &filter.matchers,
@@ -4664,6 +4767,64 @@ fn bucket_ends(p: &MetricQueryParams, w: i64, gu: i64) -> MetricQueryParams {
         start_ms: -(-p.start_ms).div_euclid(w) * w,
         end_ms: gu,
         step_ms: w,
+    }
+}
+
+/// Issue #914: the routing decision of a query, from each selector's arm
+/// and how its reads are routed: the level widths the routed selectors
+/// read, never the request's width.
+fn routing_decision(
+    arms: &[super::grouped::Arm],
+    reads: ReadMix,
+    levels: bool,
+    width: bool,
+    lattice: bool,
+) -> crate::logql::plan::RoutingDecision {
+    use crate::logql::plan::{RouteChoice, RoutingDecision};
+    let raw = |reason: &str| RoutingDecision {
+        chosen: RouteChoice::Raw,
+        reason: reason.to_string(),
+    };
+    if !levels {
+        return raw("no rollup levels");
+    }
+    let mut widths: Vec<i64> = arms
+        .iter()
+        .filter_map(|a| match a {
+            super::grouped::Arm::Level(route) => Some(route.res_ms),
+            super::grouped::Arm::Raw => None,
+        })
+        .collect();
+    widths.sort_unstable();
+    widths.dedup();
+    let ws = widths
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let suffix = if lattice {
+        ", read at its bucket ends"
+    } else {
+        ""
+    };
+    let rollup = |reason: String| RoutingDecision {
+        chosen: RouteChoice::Rollup,
+        reason,
+    };
+    match reads {
+        ReadMix::AllRouted => rollup(format!("level {ws} ms for every selector{suffix}")),
+        ReadMix::Mixed => {
+            let k = arms
+                .iter()
+                .filter(|a| matches!(a, super::grouped::Arm::Level(_)))
+                .count();
+            rollup(format!(
+                "level {ws} ms for {k} of {} selectors; the rest raw{suffix}",
+                arms.len()
+            ))
+        }
+        ReadMix::Unrouted if width => raw("no selector reads a level"),
+        ReadMix::Unrouted => raw("no rollup level serves the request"),
     }
 }
 

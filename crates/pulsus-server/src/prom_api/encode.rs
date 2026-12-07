@@ -409,14 +409,83 @@ fn explain_json(e: &PlanExplain) -> String {
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Issue #914: the `X-Pulsus-Explain: only` explain object.
+#[derive(Serialize)]
+struct ExplainOnlyWire<'a> {
+    result_type: &'a str,
+    /// `null` when nothing is evaluated.
+    routing: Option<RoutingWire<'a>>,
+    stages: Vec<StageWire<'a>>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    plans: &'a [pulsus_read::compile::plan::PlanShape],
+    statements: Vec<StatementWire<'a>>,
+    undetermined: &'a [String],
+    memory: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_cache: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RoutingWire<'a> {
+    chosen: &'static str,
+    reason: &'a str,
+}
+
+/// One statement the request would send: its text and every URL parameter
+/// of its HTTP request, as `[key, value]` pairs in the order sent.
+#[derive(Serialize)]
+struct StatementWire<'a> {
+    sql: &'a str,
+    settings: Vec<(&'a str, &'a str)>,
+}
+
 /// Issue #914: the `X-Pulsus-Explain: only` answer: `data` holds exactly
 /// `resultType` (`"explain"`) and `explain`; `read_cache` is the read
 /// cache's decision on `query_range` with the cache built.
 pub(crate) fn explain_only_response(
-    _answer: &pulsus_read::ExplainOnly,
-    _read_cache: Option<&str>,
+    answer: &pulsus_read::ExplainOnly,
+    read_cache: Option<&str>,
 ) -> Response {
-    json_response(Body::from("{}"))
+    let e = &answer.explain;
+    let wire = ExplainOnlyWire {
+        result_type: e.result_type,
+        routing: e.routing.as_ref().map(|r| RoutingWire {
+            chosen: match r.chosen {
+                pulsus_read::RouteChoice::Raw => "raw",
+                pulsus_read::RouteChoice::Rollup => "rollup",
+            },
+            reason: &r.reason,
+        }),
+        stages: e
+            .stages
+            .iter()
+            .map(|s: &ExplainStage| StageWire {
+                name: s.name,
+                sql: &s.sql,
+                note: s.note.as_deref(),
+            })
+            .collect(),
+        plans: &e.plans,
+        statements: answer
+            .statements
+            .iter()
+            .map(|st| StatementWire {
+                sql: &st.sql,
+                settings: st
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect(),
+            })
+            .collect(),
+        undetermined: &e.undetermined,
+        memory: answer.memory.label(),
+        read_cache,
+    };
+    let explain = serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string());
+    json_response(Body::from(format!(
+        "{{\"status\":\"success\",\"data\":{{\"resultType\":\"explain\",\"explain\":{explain}}}}}"
+    )))
 }
 
 fn explain_suffix(mut suffix: String, explain: Option<&PlanExplain>) -> String {

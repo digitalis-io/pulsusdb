@@ -1468,7 +1468,10 @@ async fn m1_explain_only_names_a_candidate_and_counts_nothing() {
         metrics_before,
         "no label-cache counter moved"
     );
-    h.finish().await;
+    // No request was sent to compare, so the statement check `finish` makes
+    // does not apply.
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
 }
 
 /// Issue #914 (M2): an explain-only request a check sends to ClickHouse
@@ -1506,7 +1509,8 @@ async fn m2_explain_only_names_the_declining_check() {
         pulsus_read::Memory::Declined(Outcome::Resolution)
     );
     assert_eq!(outcomes(&h.route), before, "no outcome counted");
-    h.finish().await;
+    h.writer.shutdown(Duration::from_secs(5)).await;
+    pushed_rate_corpus::drop_database(&h.bootstrap, &h.db).await;
 }
 
 /// **S13h** (b5): a query that will decline without reading the label

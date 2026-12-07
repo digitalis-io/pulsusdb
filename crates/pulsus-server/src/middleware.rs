@@ -487,9 +487,59 @@ pub(crate) enum ExplainMode {
     Only,
 }
 
-/// Issue #914: the request's [`ExplainMode`].
-pub(crate) fn explain_mode(_headers: &axum::http::HeaderMap) -> ExplainMode {
-    ExplainMode::Off
+/// Issue #914: the request's [`ExplainMode`]: `Only` when any
+/// `X-Pulsus-Explain` value is exactly `only`, else `On` when the first is
+/// exactly `1`, else `Off`.
+pub(crate) fn explain_mode(headers: &axum::http::HeaderMap) -> ExplainMode {
+    const NAME: &str = "x-pulsus-explain";
+    if headers
+        .get_all(NAME)
+        .iter()
+        .any(|v| v.as_bytes() == b"only")
+    {
+        return ExplainMode::Only;
+    }
+    match headers.get(NAME) {
+        Some(v) if v.as_bytes() == b"1" => ExplainMode::On,
+        _ => ExplainMode::Off,
+    }
+}
+
+/// Issue #914: the (route pattern, method) pairs that withhold every
+/// statement of an explain-only request.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[(&str, axum::http::Method)] = &[
+    ("/api/v1/query", axum::http::Method::GET),
+    ("/api/v1/query", axum::http::Method::POST),
+    ("/api/v1/query_range", axum::http::Method::GET),
+    ("/api/v1/query_range", axum::http::Method::POST),
+];
+
+/// Issue #914: refuses `X-Pulsus-Explain: only` with `400` on every route
+/// [`EXPLAIN_ONLY_ROUTES`] does not list. A route layer: it runs after
+/// routing, so it reads the matched route pattern, and inside the
+/// authentication of the router it is installed on.
+pub(crate) async fn explain_only_gate(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if explain_mode(req.headers()) == ExplainMode::Only {
+        let pattern = req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(axum::extract::MatchedPath::as_str);
+        if !EXPLAIN_ONLY_ROUTES
+            .iter()
+            .any(|(p, m)| Some(*p) == pattern && m == req.method())
+        {
+            let body = format!(
+                "X-Pulsus-Explain: only is not supported on {}",
+                pattern.unwrap_or(req.uri().path())
+            );
+            return (StatusCode::BAD_REQUEST, body).into_response();
+        }
+    }
+    next.run(req).await
 }
 
 #[cfg(test)]

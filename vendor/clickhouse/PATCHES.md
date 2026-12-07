@@ -7,13 +7,15 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Five patches, in five functions across three files**: §1
+**Six patches across three files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
-`SerdeType::Seq(_)` arm and §4 in its `SerdeType::Tuple(len)` arm — and §5
+`SerdeType::Seq(_)` arm and §4 in its `SerdeType::Tuple(len)` arm — §5
 (`Query::do_execute`) in `src/query.rs`, with the setting's name beside the
-others in `src/lib.rs`'s `settings` module. One
+others in `src/lib.rs`'s `settings` module, and §6 (`Query::preview_fetch`
+and the `visit_url_pairs` function `Query::do_execute` now calls, issue
+#914) in `src/query.rs`. One
 test-support export joins them in `src/lib.rs`'s `_priv` module and is
 named in §3; it is not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
@@ -596,3 +598,45 @@ uncompressed.
 **Re-vendor rule (§5):** on any `clickhouse` version bump, check whether
 upstream names the codec on a `compress=1` request. If it does, drop this
 patch.
+
+## 6. `Query::preview_fetch` builds the request `fetch` sends, and sends nothing
+
+Issue #914.
+
+### What upstream does
+
+`Query::do_execute` assembles the request's URL parameters inline — the
+response format, the database, the compression flags, the client's
+settings, then the roles — and sends the request. Nothing hands out the
+parameters without sending.
+
+### Why that is a defect for us
+
+`X-Pulsus-Explain: only` answers with every statement a query would send,
+each with every URL parameter of its HTTP request, and sends none. The
+parameters are assembled here, after our settings; a list rebuilt beside
+this code would drift from what is sent.
+
+### The change
+
+The assembly moves, unchanged and in the same order, into
+`visit_url_pairs(client, default_format, f)`, which passes each pair to
+`f`. `do_execute` calls it with a closure that appends each pair to the URL
+as before, so the sending path builds no list of its own. The new
+`Query::preview_fetch::<T>()` chooses the response format as `fetch` does,
+collects the pairs through the same function, binds `?fields` and finishes
+the SQL text, and returns `(text, pairs)` without a request.
+
+### Gates
+
+- **Hermetic** (`pulsus-clickhouse/tests/withheld_request.rs`):
+  `a_withheld_statement_is_the_request_the_client_sends` sends one
+  statement to a stub server and builds it once more without sending; the
+  recorded body and URL parameters equal what the stub received, in order.
+- **Hermetic** (`pulsus-clickhouse/tests/reply_compression.rs`): unchanged,
+  and still passing over the moved assembly.
+
+**Re-vendor rule (§6):** on any `clickhouse` version bump, move the new
+version's parameter assembly into `visit_url_pairs` again, or drop this
+patch if upstream offers a way to build a request without sending it.
+

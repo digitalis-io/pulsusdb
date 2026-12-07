@@ -562,6 +562,12 @@ impl ReadCache {
         self
     }
 
+    /// Issue #914: other servers are listed, so a local miss may copy
+    /// another server's entry.
+    pub fn has_peers(&self) -> bool {
+        self.peers.is_some()
+    }
+
     /// Issue #917 stage 3: on a miss, `peers` is asked for the entry.
     pub fn with_peers(mut self, peers: Arc<dyn PeerLookup>) -> Self {
         self.peers = Some(peers);
@@ -615,6 +621,15 @@ impl ReadCache {
         store.lru.remove(&old_tick);
         store.lru.insert(tick, key.clone());
         Some((entry, generation))
+    }
+
+    /// Issue #914: [`Self::lookup_at`] without making the entry recent: the
+    /// entry and the generation read under the store's lock.
+    pub fn peek_at(&self, key: &CacheKey) -> Option<(Arc<Entry>, u64)> {
+        let store = lock(&self.store);
+        let generation = self.generation();
+        let (entry, _) = store.map.get(key)?;
+        Some((Arc::clone(entry), generation))
     }
 
     /// Stores `entry` under `key`, deciding in one hold of the store's lock
@@ -1466,16 +1481,9 @@ where
     let refuse = |reason: BypassReason| {
         cache.count(Header::Bypass, Some(reason));
     };
-    if !req.facts.shape_allowed {
-        refuse(BypassReason::Shape);
-        return bypass_full(full, p, BypassReason::Shape).await;
-    }
-    let retention_ok = req
-        .retention_floor_ms
-        .is_some_and(|floor| req.facts.oldest_input_ms >= floor);
-    if !retention_ok {
-        refuse(BypassReason::Retention);
-        return bypass_full(full, p, BypassReason::Retention).await;
+    if let Some(reason) = refusal(&req) {
+        refuse(reason);
+        return bypass_full(full, p, reason).await;
     }
     let now = cache.now_ms();
     let v = now.min(req.sweep_time_ms.unwrap_or(now));
@@ -1489,12 +1497,7 @@ where
             .and_then(|c1| last_answered(answer).map(|t| c1.min(t)))
     };
 
-    if let Some((e, eg)) = cache.lookup_at(&req.key)
-        && e.c0_ms <= p.start_ms
-        && p.start_ms <= e.c1_ms + p.step_ms
-        && now - e.first_fill_ms < ENTRY_MAX_AGE_MS
-        && cache.identity_fresh()
-    {
+    if let Some((e, eg, tail_p)) = hit_candidate(cache.lookup_at(&req.key), cache, &p, now) {
         #[cfg(test)]
         if let Some(hook) = &cache.after_lookup {
             hook(cache);
@@ -1506,11 +1509,6 @@ where
             if let Some(hook) = &cache.after_check {
                 hook(cache);
             }
-            let tail_p = MetricQueryParams {
-                start_ms: e.c1_ms + p.step_ms,
-                end_ms: p.end_ms,
-                step_ms: p.step_ms,
-            };
             return hit(cache, &req, &e, eg, tail_p, tail, attempt_ok, v).await;
         }
         g = cache.generation();
@@ -1706,6 +1704,12 @@ where
     })
 }
 
+/// Issue #914: the `undetermined` entry of a `miss` on a server with other
+/// servers listed: a local miss can copy another server's entry, and then
+/// evaluates only the steps after it.
+pub const PEER_ENTRY: &str =
+    "read cache: another server may hold these points; then only the steps after them are read";
+
 /// Issue #914: what the cache would do with a range request now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangePreview {
@@ -1732,9 +1736,63 @@ impl RangePreview {
 }
 
 /// Issue #914: [`answer_range`]'s decision for `req`, with nothing counted,
-/// stored, evicted or made recent.
-pub fn preview_range(_cache: &ReadCache, _req: &RangeRequest<'_>) -> RangePreview {
-    RangePreview::Miss
+/// stored, evicted or made recent. No other server is asked for its entry.
+pub fn preview_range(cache: &ReadCache, req: &RangeRequest<'_>) -> RangePreview {
+    if let Some(reason) = refusal(req) {
+        return RangePreview::Bypass(reason);
+    }
+    let p = req.params;
+    let now = cache.now_ms();
+    match hit_candidate(cache.peek_at(&req.key), cache, &p, now) {
+        Some((_, eg, tail)) if cache.identity_fresh() && cache.generation() == eg => {
+            if tail.start_ms > p.end_ms {
+                RangePreview::Covered
+            } else {
+                RangePreview::Hit { tail }
+            }
+        }
+        _ => RangePreview::Miss,
+    }
+}
+
+/// Why [`answer_range`] does not use the cache for `req`: its shape, or a
+/// read below the retention floor; `None` when it may.
+fn refusal(req: &RangeRequest<'_>) -> Option<BypassReason> {
+    if !req.facts.shape_allowed {
+        return Some(BypassReason::Shape);
+    }
+    let retention_ok = req
+        .retention_floor_ms
+        .is_some_and(|floor| req.facts.oldest_input_ms >= floor);
+    if !retention_ok {
+        return Some(BypassReason::Retention);
+    }
+    None
+}
+
+/// The entry `found` under a request's key, when its kept points serve the
+/// request's start, with the generation read under the lookup's lock and
+/// the tail evaluated after the kept points.
+fn hit_candidate(
+    found: Option<(Arc<Entry>, u64)>,
+    cache: &ReadCache,
+    p: &MetricQueryParams,
+    now: i64,
+) -> Option<(Arc<Entry>, u64, MetricQueryParams)> {
+    let (e, eg) = found?;
+    let usable = e.c0_ms <= p.start_ms
+        && p.start_ms <= e.c1_ms + p.step_ms
+        && now - e.first_fill_ms < ENTRY_MAX_AGE_MS
+        && cache.identity_fresh();
+    if !usable {
+        return None;
+    }
+    let tail = MetricQueryParams {
+        start_ms: e.c1_ms + p.step_ms,
+        end_ms: p.end_ms,
+        step_ms: p.step_ms,
+    };
+    Some((e, eg, tail))
 }
 
 /// A range request through the cache, evaluated by `engine`. Nothing is

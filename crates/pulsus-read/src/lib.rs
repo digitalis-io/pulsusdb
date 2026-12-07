@@ -24,12 +24,12 @@ pub use logql::{
     WireArity, commit_tail_attempt,
 };
 pub use metrics::{
-    CacheMetricsSnapshot, DEFAULT_STALENESS_MULTIPLIER, DataWindow, DiscoveryFilter, EvalPhase,
-    ExemplarSeries, ExplainOnly, FallbackReason, FetchProbe, LabelCache, LabelCacheConfig,
-    LabelMatcher, LabelledResolution, MatchOp, Memory, MetricMeta, MetricQueryParams,
-    MetricsConfig, MetricsEngine, Outcome, PEER_DEADLINE, PeerEvent, RecentEvalHook, RecentRoute,
-    Resolution, SeriesResolver, StatementProbe, StoredExemplar, TSDB_TOP_METRIC_NAMES,
-    TsdbCacheSnapshot, TsdbStatus, gather_bytes, spawn_refresh_loop,
+    Access, CacheMetricsSnapshot, DEFAULT_STALENESS_MULTIPLIER, DataWindow, DiscoveryFilter,
+    EvalPhase, ExemplarSeries, ExplainOnly, FallbackReason, FetchProbe, LabelCache,
+    LabelCacheConfig, LabelMatcher, LabelledResolution, MatchOp, Memory, MetricMeta,
+    MetricQueryParams, MetricsConfig, MetricsEngine, Outcome, PEER_DEADLINE, PeerEvent,
+    RecentEvalHook, RecentRoute, Resolution, SeriesResolver, StatementProbe, StoredExemplar,
+    TSDB_TOP_METRIC_NAMES, TsdbCacheSnapshot, TsdbStatus, gather_bytes, spawn_refresh_loop,
 };
 pub use querytext::{MAX_QUERY_TEXT_BYTES, ensure_query_text_fits};
 pub use traces::{
