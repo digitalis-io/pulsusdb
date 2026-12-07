@@ -80,6 +80,9 @@ pub(crate) fn escape_query_placeholders(sql: &str) -> Cow<'_, str> {
 ///
 /// #603: logs rows sit on the shard that took the push, so these reads send
 /// the answer pins with pruning off.
+///
+/// `optimize_empty_string_comparisons = 0` keeps a default-tenant read in
+/// key order, for the reason on `metrics::exec::metrics_read_settings`.
 pub fn read_query_settings(
     scan_budget_bytes: u64,
     read_max_memory_bytes: u64,
@@ -92,6 +95,7 @@ pub fn read_query_settings(
         .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
         .set("max_memory_usage", read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// Pure paging-termination decision (issue #133, the #96
@@ -571,6 +575,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every LogQL read, in the budget and the paging form, turns off
+    /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
+    /// its `org_id = ''` term and reads in key order. Both forms come from
+    /// the engine's own builders, over a stub server that answers only the
+    /// connection check.
+    #[tokio::test]
+    async fn every_logs_read_keeps_the_empty_tenant_in_key_order() {
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let stub = StubServer::start(Mode::Code(60));
+        let client = crate::metrics::pass_failure_tests::stub_client(&[&stub]).await;
+        let config = super::super::EngineConfig {
+            db: "default".to_string(),
+            streams_idx: "log_streams_idx".to_string(),
+            streams: "log_streams".to_string(),
+            samples: "log_samples".to_string(),
+            rollup_table: "log_metrics_5s".to_string(),
+            patterns_table: "log_patterns".to_string(),
+            rollup_res_ns: 5_000_000_000,
+            scan_budget_bytes: 1024,
+            read_max_memory_bytes: TEST_READ_MEM,
+            max_streams: 100,
+            pipeline_scan_factor: 1,
+            distributed: false,
+            skip_unavailable_shards: false,
+        };
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let engine = super::super::LogQlEngine::new(client, config, tenant);
+        let budget = engine.budget_settings();
+        let paging = engine.paging_settings(1024);
+        assert_eq!(
+            paging.get("wait_end_of_query"),
+            Some("1"),
+            "the paging form"
+        );
+        for (form, s) in [("budget", &budget), ("paging", &paging)] {
+            assert_eq!(
+                s.get("optimize_empty_string_comparisons"),
+                Some("0"),
+                "{form} settings"
+            );
         }
     }
 
