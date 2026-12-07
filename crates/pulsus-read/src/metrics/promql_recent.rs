@@ -878,6 +878,22 @@ impl MetricsEngine {
         {
             return decline(Outcome::Peers);
         }
+        // 5a (Q1), before the slot and with no label read: a selector with
+        // no single metric name, or whose name matchers only the database
+        // can decide, declines (`resolution`), so a query ClickHouse answers
+        // never waits for a slot. A pattern past the regex compile ceiling is
+        // refused in resolution.
+        let nameless = plan.selectors.iter().any(|sel| {
+            sel.metric_name.as_deref().is_none_or(|name| {
+                matches!(
+                    super::labels::concrete_name_matches(&sel.name_matchers, name),
+                    Err(reason) if !matches!(reason, FallbackReason::RegexTooLarge { .. })
+                )
+            })
+        });
+        if nameless {
+            return decline(Outcome::Resolution);
+        }
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
