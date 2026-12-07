@@ -574,6 +574,22 @@ mod tests {
         }
     }
 
+    /// Every LogQL read, in the budget and the paging form, turns off
+    /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
+    /// its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_logs_read_keeps_the_empty_tenant_in_key_order() {
+        let budget = read_query_settings(1024, TEST_READ_MEM, false);
+        let paging = read_query_settings(1024, TEST_READ_MEM, false).set("wait_end_of_query", 1);
+        for (form, s) in [("budget", &budget), ("paging", &paging)] {
+            assert_eq!(
+                s.get("optimize_empty_string_comparisons"),
+                Some("0"),
+                "{form} settings"
+            );
+        }
+    }
+
     /// Issue #133: the paging loop's termination guard still fires at the
     /// maximum config-accepted budget — `spent == budget` terminates
     /// (never issues a zero/unlimited remaining cap), one byte under

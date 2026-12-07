@@ -3089,6 +3089,39 @@ mod tests {
         }
     }
 
+    /// Every trace settings builder, the catalogue reads' included, turns
+    /// off `optimize_empty_string_comparisons`, so a default-tenant read
+    /// keeps its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_trace_read_keeps_the_empty_tenant_in_key_order() {
+        for distributed in [false, true] {
+            let config = TraceReadConfig {
+                distributed,
+                ..cfg()
+            };
+            let builders = [
+                ("search_settings", search_settings(&config)),
+                ("tag_store_settings", tag_store_settings(&config)),
+                ("catalog_settings", catalog_settings(&config)),
+                ("fetch_settings", fetch_settings(&config)),
+                ("metrics_settings", metrics_settings(&config)),
+                ("statement_settings", statement_settings(&config, false)),
+                (
+                    "statement_settings final",
+                    statement_settings(&config, true),
+                ),
+                ("graph_settings", graph_settings(&config)),
+            ];
+            for (builder, s) in &builders {
+                assert_eq!(
+                    s.get("optimize_empty_string_comparisons"),
+                    Some("0"),
+                    "{builder}, distributed {distributed}"
+                );
+            }
+        }
+    }
+
     // --- Issue #35: full-shape parse bound (traces) ---
 
     /// Each of the fetch's three templates plus 32 hex chars and its own

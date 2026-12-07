@@ -403,6 +403,30 @@ mod tests {
         }
     }
 
+    /// Every profiles read settings builder turns off
+    /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
+    /// its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_profiles_read_keeps_the_empty_tenant_in_key_order() {
+        for distributed in [false, true] {
+            let config = ProfilesReadConfig {
+                distributed,
+                ..off_default()
+            };
+            for (builder, s) in [
+                ("read_settings", read_settings(&config, None)),
+                ("tree_settings", tree_settings(&config, None)),
+                ("pprof_settings", pprof_settings(&config, None)),
+            ] {
+                assert_eq!(
+                    s.get("optimize_empty_string_comparisons"),
+                    Some("0"),
+                    "{builder}, distributed {distributed}"
+                );
+            }
+        }
+    }
+
     /// Q5: every ceiling reaches the statement's settings, and the
     /// clustered-only setting appears only when clustered.
     #[test]

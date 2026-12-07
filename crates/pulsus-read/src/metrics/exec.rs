@@ -6999,6 +6999,39 @@ mod tests {
         }
     }
 
+    /// Every metrics settings root, and every builder over it, turns off
+    /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
+    /// its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_metrics_read_keeps_the_empty_tenant_in_key_order() {
+        use ExemplarStatement::{Count, Rows, Series, Thinned};
+        for distributed in [false, true] {
+            let mut builders: Vec<(String, QuerySettings)> = vec![
+                (
+                    "metrics_read_settings".to_string(),
+                    metrics_read_settings(TEST_READ_MEM, false, 5),
+                ),
+                (
+                    "series_read_settings".to_string(),
+                    series_read_settings(TEST_READ_MEM, distributed, false, 5),
+                ),
+            ];
+            for st in [Count, Rows, Thinned, Series] {
+                builders.push((
+                    format!("exemplar_settings({st:?})"),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 5),
+                ));
+            }
+            for (builder, s) in &builders {
+                assert_eq!(
+                    s.get("optimize_empty_string_comparisons"),
+                    Some("0"),
+                    "{builder}, distributed {distributed}"
+                );
+            }
+        }
+    }
+
     // --- listed_statements / fetch_all_concurrently: cross-chunk merge
     // determinism (code review round 1, finding 3) ---
 
