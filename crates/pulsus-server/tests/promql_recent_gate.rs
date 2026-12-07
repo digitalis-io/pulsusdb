@@ -266,16 +266,15 @@ impl Server {
                 if ready[i] {
                     continue;
                 }
-                let port = s.port;
+                let at = s.port;
                 let left = deadline
                     .checked_duration_since(Instant::now())
-                    .unwrap_or_else(|| panic!("port {port}: /ready not 200 within 120 s"));
-                ready[i] = try_http_within(port, "GET", "/ready", &[], b"", left)
-                    .map(|r| r.status)
+                    .unwrap_or_else(|| panic!("{at}: /ready not 200 within 120 s"));
+                ready[i] = try_http_within(at, "GET", "/ready", &[], b"", left).map(|r| r.status)
                     == Some(200);
                 assert!(
                     Instant::now() <= deadline,
-                    "port {port}: /ready not 200 within 120 s"
+                    "{at}: /ready not 200 within 120 s"
                 );
             }
             if ready.iter().any(|r| !r) {
@@ -637,7 +636,10 @@ async fn run_phase(n: usize, on: bool, series: &[Series], out: &Path) -> Phase {
     let a = Server::spawn(
         a_port,
         &db,
-        &[("PULSUS_PEERS", a_entry.as_str()), ("PULSUS_PEER_SELF", "a")],
+        &[
+            ("PULSUS_PEERS", a_entry.as_str()),
+            ("PULSUS_PEER_SELF", "a"),
+        ],
     );
     let z = Server::spawn(z_port, &db, &[]);
     let loaded_to = if on { a.port } else { z.port };
@@ -3616,9 +3618,17 @@ async fn the_membership_gate() {
     let ranks = bucket_ranks(&series);
     eprintln!("[membership gate] {} series", series.len());
 
-    let api: [u16; 4] = [32_010, 32_011, 32_012, 32_013];
-    let peer: [u16; 4] = [32_014, 32_015, 32_016, 32_017];
-    let z_port: u16 = 32_018;
+    let a_port: u16 = 31_001;
+    let b_port: u16 = 31_002;
+    let c_port: u16 = 31_003;
+    let d_port: u16 = 31_004;
+    let a_peer_port: u16 = 31_005;
+    let b_peer_port: u16 = 31_006;
+    let c_peer_port: u16 = 31_007;
+    let d_peer_port: u16 = 31_008;
+    let z_port: u16 = 31_009;
+    let api = [a_port, b_port, c_port, d_port];
+    let peer = [a_peer_port, b_peer_port, c_peer_port, d_peer_port];
     let names = ["a", "b", "c", "d"];
     let list = |n: usize| {
         (0..n)
@@ -3639,7 +3649,12 @@ async fn the_membership_gate() {
         let e: Vec<(&str, &str)> = e.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         Server::launch(api[i], &db, &e)
     };
-    let mut servers: Vec<Option<Server>> = vec![Some(launch(0, 3)), Some(launch(1, 3)), Some(launch(2, 3)), None];
+    let mut servers: Vec<Option<Server>> = vec![
+        Some(launch(0, 3)),
+        Some(launch(1, 3)),
+        Some(launch(2, 3)),
+        None,
+    ];
     let z = Server::launch(z_port, &db, &[]);
     Server::wait_ready(&[
         servers[0].as_ref().expect("A"),
@@ -3694,7 +3709,10 @@ async fn the_membership_gate() {
         let (rec, rb) = share_rec(0, "control", ['A', 'B', 'C', 'D'][i], 0, t, r, ms);
         let (r, _) = range_ask(z_port, &text, t, Duration::from_secs(10));
         let zb = r.map(|r| r.body).unwrap_or_default();
-        controls.lock().expect("controls").push((i, rec.id, rb == zb));
+        controls
+            .lock()
+            .expect("controls")
+            .push((i, rec.id, rb == zb));
     };
     std::thread::scope(|scope| {
         let _stop = StopOnDrop(&stop);
@@ -3703,8 +3721,9 @@ async fn the_membership_gate() {
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 for (i, port) in api.iter().enumerate() {
-                    let status = try_http_within(*port, "GET", "/ready", &[], b"", Duration::from_secs(2))
-                        .map_or(0, |r| r.status);
+                    let status =
+                        try_http_within(*port, "GET", "/ready", &[], b"", Duration::from_secs(2))
+                            .map_or(0, |r| r.status);
                     ready[i].store(status == 200, Ordering::SeqCst);
                     let cluster = if status == 0 { None } else { cluster_of(*port) };
                     polls.lock().expect("polls").push((
@@ -3769,7 +3788,9 @@ async fn the_membership_gate() {
                         && header_of(&r, "x-pulsus-read-cache-through").is_some()
                     {
                         let (r2, _) = range_ask(api[i], text, t, Duration::from_secs(10));
-                        if r2.is_some_and(|r| header_of(&r, "x-pulsus-read-cache").as_deref() == Some("hit")) {
+                        if r2.is_some_and(|r| {
+                            header_of(&r, "x-pulsus-read-cache").as_deref() == Some("hit")
+                        }) {
                             break true;
                         }
                     }
@@ -3800,7 +3821,10 @@ async fn the_membership_gate() {
             api[2],
             "POST",
             "/admin/api/v1/cluster/leave",
-            &[("Authorization", ADMIN_AUTH), ("Content-Type", "application/json")],
+            &[
+                ("Authorization", ADMIN_AUTH),
+                ("Content-Type", "application/json"),
+            ],
             b"{}",
         );
         assert_eq!(r.status, 202, "leave on C: {}", r.body);
@@ -3809,13 +3833,13 @@ async fn the_membership_gate() {
         // (e): once every survivor reports C left, the requests then in
         // flight return, and C is asked by none of the 4 rounds after.
         let reported = |s: usize| {
-            polls.lock().expect("polls").iter().any(|p| {
-                p.0 == s && p.3.as_ref().is_some_and(|c| c.2.iter().any(|n| n == "c"))
-            })
+            polls
+                .lock()
+                .expect("polls")
+                .iter()
+                .any(|p| p.0 == s && p.3.as_ref().is_some_and(|c| c.2.iter().any(|n| n == "c")))
         };
-        while ![0usize, 1, 3].iter().all(|s| reported(*s))
-            && left_at.elapsed() < MEMBER_DEADLINE
-        {
+        while ![0usize, 1, 3].iter().all(|s| reported(*s)) && left_at.elapsed() < MEMBER_DEADLINE {
             std::thread::sleep(Duration::from_secs(1));
         }
         if left_at.elapsed() < MEMBER_DEADLINE {
@@ -3835,15 +3859,15 @@ async fn the_membership_gate() {
     // (a) every request to a ready server equals Z's; every push succeeds.
     let bad: Vec<String> = recs
         .iter()
-        .filter(|r| {
-            r.rec.status != 200
-                || r.z.status != 200
-                || r.rec.id.len() != 32
-                || !r.equal
-        })
+        .filter(|r| r.rec.status != 200 || r.z.status != 200 || r.rec.id.len() != 32 || !r.equal)
         .map(|r| format!("{}:G{} at {}", r.server, r.g + 1, r.at_ms))
         .collect();
-    record("a answers", bad.is_empty(), format!("{} of {}: {bad:?}", bad.len(), recs.len()), &mut verdict);
+    record(
+        "a answers",
+        bad.is_empty(),
+        format!("{} of {}: {bad:?}", bad.len(), recs.len()),
+        &mut verdict,
+    );
     let failed_pushes = load
         .pushes
         .lock()
@@ -3851,14 +3875,25 @@ async fn the_membership_gate() {
         .iter()
         .filter(|p| p.status / 100 != 2)
         .count();
-    record("a pushes", failed_pushes == 0, format!("{failed_pushes} failed"), &mut verdict);
+    record(
+        "a pushes",
+        failed_pushes == 0,
+        format!("{failed_pushes} failed"),
+        &mut verdict,
+    );
     // (c) settled: 4 consecutive rounds of hits with no statement.
     let ids: Vec<String> = recs.iter().map(|r| r.rec.id.clone()).collect();
     let stmts = tail_query_log(db.name(), &ids).await;
     let settled = |servers: &[usize], from_ms: i64, to_ms: i64| {
         let mut by_round: BTreeMap<i64, Vec<&MemberRec>> = BTreeMap::new();
-        for r in recs.iter().filter(|r| r.at_ms >= from_ms && r.at_ms <= to_ms) {
-            by_round.entry(r.at_ms.div_euclid(15_000)).or_default().push(r);
+        for r in recs
+            .iter()
+            .filter(|r| r.at_ms >= from_ms && r.at_ms <= to_ms)
+        {
+            by_round
+                .entry(r.at_ms.div_euclid(15_000))
+                .or_default()
+                .push(r);
         }
         let mut run = 0;
         for (_, rs) in by_round {
@@ -3883,14 +3918,22 @@ async fn the_membership_gate() {
     let after_join = wall(d_at) + MEMBER_SETTLE.as_millis() as i64;
     record(
         "c after S2",
-        settled(&[0, 1, 2, 3], after_join, wall(d_at) + MEMBER_DEADLINE.as_millis() as i64),
+        settled(
+            &[0, 1, 2, 3],
+            after_join,
+            wall(d_at) + MEMBER_DEADLINE.as_millis() as i64,
+        ),
         "A, B, C and D".to_string(),
         &mut verdict,
     );
     let after_leave = wall(leave) + MEMBER_SETTLE.as_millis() as i64;
     record(
         "c after S3",
-        settled(&[0, 1, 3], after_leave, wall(leave) + MEMBER_DEADLINE.as_millis() as i64),
+        settled(
+            &[0, 1, 3],
+            after_leave,
+            wall(leave) + MEMBER_DEADLINE.as_millis() as i64,
+        ),
         "A, B and D".to_string(),
         &mut verdict,
     );
@@ -3922,11 +3965,22 @@ async fn the_membership_gate() {
         .iter()
         .filter(|p| p.0 == 2 && p.1 > ms_of(leave))
         .all(|p| p.2 == 503 || p.2 == 0);
-    record("f C 503", c_503, "every poll after the leave".to_string(), &mut verdict);
-    let others_ok = polls.iter().filter(|p| p.2 == 503).all(|p| {
-        p.0 == 2 || (p.0 == 3 && d_ready.is_none_or(|ms| p.1 <= ms_of(d_at) + ms))
-    });
-    record("f no 503", others_ok, "A, B, and D once accepted".to_string(), &mut verdict);
+    record(
+        "f C 503",
+        c_503,
+        "every poll after the leave".to_string(),
+        &mut verdict,
+    );
+    let others_ok = polls
+        .iter()
+        .filter(|p| p.2 == 503)
+        .all(|p| p.0 == 2 || (p.0 == 3 && d_ready.is_none_or(|ms| p.1 <= ms_of(d_at) + ms)));
+    record(
+        "f no 503",
+        others_ok,
+        "A, B, and D once accepted".to_string(),
+        &mut verdict,
+    );
     // (e) C not asked once every survivor reports it left.
     let moved = c_served_moved.into_inner().expect("e");
     record(

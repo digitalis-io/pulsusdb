@@ -954,6 +954,7 @@ fn range(start: i64, end: i64, step: i64) -> MetricQueryParams {
         start_ms: start,
         end_ms: end,
         step_ms: step,
+        peer_view: None,
     }
 }
 
@@ -4210,7 +4211,11 @@ async fn quiet_cells(
 fn t60_queries(end: i64) -> Vec<(&'static str, &'static str, MetricQueryParams)> {
     let w24 = range(end - DAY, end, 12 * MIN);
     vec![
-        ("a24", "sum by (instance) (rate(p_rx_total[12m]))", w24),
+        (
+            "a24",
+            "sum by (instance) (rate(p_rx_total[12m]))",
+            w24.clone(),
+        ),
         (
             "c24",
             "sum by (instance) (rate(p_rx_total[12m]) + rate(p_tx_total[12m]))",
@@ -4414,7 +4419,7 @@ async fn the_lag_guard_reaches_every_statement() {
         .into_iter()
         .flat_map(|(n, q, p)| {
             [
-                (n.to_string(), q.to_string(), p, true),
+                (n.to_string(), q.to_string(), p.clone(), true),
                 (n.to_string(), q.to_string(), p, false),
             ]
         })
@@ -5244,7 +5249,7 @@ async fn a_matched_binary_under_an_aggregate_answers_as_in_process() {
             for agg in aggs {
                 for g in groupings {
                     for w in windows {
-                        cases.push((format!("{agg} {g}({binary})"), **w));
+                        cases.push((format!("{agg} {g}({binary})"), (*w).clone()));
                     }
                 }
             }
@@ -6049,6 +6054,7 @@ async fn an_instant_query_reads_the_level_as_of_its_built_bucket() {
         start_ms: at,
         end_ms: at,
         step_ms: 0,
+        peer_view: None,
     };
     let comment = comment_for(&db, "e3");
     let on = built.engine(true, Some(&comment)).await;
@@ -6099,7 +6105,7 @@ async fn an_in_process_routed_selector_is_one_statement() {
     ));
     let mut answers = Vec::new();
     for (what, q, p, warm_cache) in [
-        ("a", q, p, true),
+        ("a", q, p.clone(), true),
         ("b", q, p, false),
         (
             "c",

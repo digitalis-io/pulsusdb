@@ -143,15 +143,38 @@ impl View {
     /// Q4: this server is accepted, and every asked member answered within
     /// the last `ready_age_ms` and runs this build.
     pub fn fresh(&self, now_ms: i64) -> bool {
-        let _ = now_ms;
-        false
+        self.accepted && (0..self.asked.len()).all(|i| self.fresh_one(i, now_ms))
+    }
+
+    /// TEST SEAM: an accepted view that asks each of `asked`, `(name,
+    /// addr)`, as members running `build` that always answered.
+    #[doc(hidden)]
+    pub fn fixed(build: &str, asked: &[(&str, &str)]) -> View {
+        View {
+            asked: asked
+                .iter()
+                .map(|(n, a)| Asked {
+                    name: n.to_string(),
+                    addr: a.to_string(),
+                    build: build.to_string(),
+                    last_ok_ms: Arc::new(AtomicI64::new(i64::MAX)),
+                })
+                .collect(),
+            floor_ms: i64::MIN,
+            accepted: true,
+            version: 0,
+            build: build.to_string(),
+            ready_age_ms: 5_000,
+        }
     }
 
     /// The asked member `i` answered within the last `ready_age_ms` and
     /// runs this build.
     pub fn fresh_one(&self, i: usize, now_ms: i64) -> bool {
-        let _ = (i, now_ms);
-        false
+        self.asked.get(i).is_some_and(|a| {
+            a.build == self.build
+                && now_ms.saturating_sub(a.last_ok_ms.load(Ordering::Relaxed)) <= self.ready_age_ms
+        })
     }
 }
 
@@ -185,6 +208,10 @@ pub enum Removal {
     /// instead, and may be removed from `retry_at_ms`.
     Answering { retry_at_ms: i64 },
 }
+
+/// This server has left: it cannot begin leaving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlreadyLeft;
 
 /// The last good reply from one member.
 #[derive(Debug, Clone)]
@@ -276,7 +303,9 @@ impl Members {
     /// The map's version: `xxh3_64` of the canonical JSON of the entries,
     /// sorted by name.
     pub fn version(&self) -> u64 {
-        0
+        let entries: Vec<&Entry> = self.entries.values().collect();
+        let json = serde_json::to_vec(&entries).expect("entries serialise");
+        xxhash_rust::xxh3::xxh3_64(&json)
     }
 
     pub fn accepted(&self) -> bool {
@@ -293,8 +322,61 @@ impl Members {
     /// Merges `incoming` by the merge rules. Returns whether the version
     /// changed.
     pub fn merge(&mut self, incoming: &[Entry], now_ms: i64) -> bool {
-        let _ = (incoming, now_ms);
-        false
+        let before = self.version();
+        for n in incoming {
+            self.merge_one(n, now_ms);
+        }
+        self.version() != before
+    }
+
+    /// One incoming entry, by the merge rules.
+    fn merge_one(&mut self, n: &Entry, now_ms: i64) {
+        if n.name == self.me {
+            let own = self.entries[&self.me].clone();
+            let same =
+                n.incarnation == own.incarnation && n.addr == own.addr && n.build == own.build;
+            if same {
+                // Set on this server's behalf: an operator removal.
+                let won = winner(&own, n);
+                if won != own {
+                    if won.state == State::Leaving && self.leaving_since.is_none() {
+                        self.leaving_since = Some(now_ms);
+                    }
+                    self.entries.insert(self.me.clone(), won);
+                }
+            } else if n.epoch >= own.epoch {
+                // Another process's entry for this name: republished above it.
+                let e = self.entries.get_mut(&self.me).expect("own entry");
+                *e = Entry {
+                    name: self.me.clone(),
+                    addr: self.addr.clone(),
+                    build: self.build.clone(),
+                    incarnation: self.incarnation,
+                    state: State::Active,
+                    epoch: n.epoch + 1,
+                    removed_ms: None,
+                    gone_ms: None,
+                };
+                self.leaving_since = None;
+            }
+            return;
+        }
+        match self.entries.get(&n.name) {
+            None => {
+                let expired = n.state == State::Left
+                    && n.removed_ms
+                        .is_some_and(|r| r.saturating_add(self.timings.tombstone_ms) <= now_ms);
+                if !expired {
+                    self.entries.insert(n.name.clone(), n.clone());
+                }
+            }
+            Some(h) => {
+                let won = winner(h, n);
+                if &won != h {
+                    self.entries.insert(n.name.clone(), won);
+                }
+            }
+        }
     }
 
     /// A call from `from` carrying `incoming`: merged, and the members the
@@ -303,70 +385,238 @@ impl Members {
     /// carries the one held before the merge. Returns those members and
     /// whether the version changed.
     pub fn on_call(&mut self, from: &str, incoming: &[Entry], now_ms: i64) -> (Vec<Entry>, bool) {
-        let _ = (from, incoming, now_ms);
-        (self.entries(), false)
+        let held = self.entries.get(from).cloned();
+        let sent = incoming.iter().find(|e| e.name == from);
+        let changed = self.merge(incoming, now_ms);
+        let mut reply = self.entries();
+        if let (Some(held), Some(sent)) = (held, sent)
+            && (held.incarnation, &held.addr, &held.build)
+                != (sent.incarnation, &sent.addr, &sent.build)
+            && let Some(slot) = reply.iter_mut().find(|e| e.name == from)
+        {
+            *slot = held;
+        }
+        (reply, changed)
     }
 
     /// A `200` reply: its map merged, and kept as its sender's summary.
     /// Returns whether the version changed.
     pub fn observe_reply(&mut self, reply: &Reply, now_ms: i64) -> bool {
-        let _ = (reply, now_ms);
-        false
+        let changed = self.merge(&reply.members, now_ms);
+        self.record_reply(reply, now_ms);
+        changed
     }
 
-    /// Records that `name` answered `200` at `now_ms`, without a map.
-    pub fn observe_ok(&mut self, name: &str, now_ms: i64) {
-        let _ = (name, now_ms);
+    /// Keeps `reply` as its sender's summary, with no merge.
+    pub fn record_reply(&mut self, reply: &Reply, now_ms: i64) {
+        self.summaries.insert(
+            reply.name.clone(),
+            Summary {
+                at_ms: now_ms,
+                members: reply.members.clone(),
+            },
+        );
+        self.last_ok_cell(&reply.name)
+            .store(now_ms, Ordering::Relaxed);
+    }
+
+    /// `name`'s shared `last_ok_ms`.
+    fn last_ok_cell(&mut self, name: &str) -> Arc<AtomicI64> {
+        Arc::clone(
+            self.last_ok
+                .entry(name.to_string())
+                .or_insert_with(|| Arc::new(AtomicI64::new(i64::MIN))),
+        )
     }
 
     /// The periodic step: drops expired tombstones, ends a leave when its
     /// rule holds, and latches acceptance. `drained` is read before
     /// `newest_ms`. Returns whether the version changed.
     pub fn tick(&mut self, now_ms: i64, newest_ms: Option<i64>, drained: bool) -> bool {
-        let _ = (now_ms, newest_ms, drained);
-        false
+        let before = self.version();
+        let me = self.me.clone();
+        let tombstone = self.timings.tombstone_ms;
+        self.entries.retain(|name, e| {
+            *name == me
+                || e.state != State::Left
+                || e.removed_ms
+                    .is_none_or(|r| r.saturating_add(tombstone) > now_ms)
+        });
+        let own = &self.entries[&self.me];
+        if own.state == State::Leaving
+            && self
+                .leaving_since
+                .is_some_and(|since| now_ms.saturating_sub(since) >= self.timings.drain_ms)
+            && drained
+            && newest_ms.is_none_or(|n| n < now_ms.saturating_sub(self.timings.window_ms))
+        {
+            let gone = newest_ms.map_or(now_ms.saturating_sub(self.timings.window_ms), |n| n + 1);
+            let e = self.entries.get_mut(&self.me).expect("own entry");
+            e.state = State::Left;
+            e.epoch += 1;
+            e.removed_ms = Some(now_ms);
+            e.gone_ms = Some(gone);
+        }
+        if self.own().state == State::Left {
+            self.accepted = false;
+        } else if !self.accepted && self.unmet(now_ms).is_none() {
+            self.accepted = true;
+        }
+        self.version() != before
     }
 
-    /// This server begins leaving. `Err` once it has left.
-    pub fn begin_leave(&mut self, now_ms: i64) -> Result<bool, ()> {
-        let _ = now_ms;
-        Ok(false)
+    /// The first acceptance condition not met (§4.2), as `/ready`'s body.
+    fn unmet(&self, now_ms: i64) -> Option<String> {
+        let c = self.config.len();
+        let k = self
+            .config
+            .iter()
+            .filter(|n| self.entries.get(*n).is_some_and(|e| e.state.is_member()))
+            .count();
+        if k < c / 2 + 1 {
+            return Some(format!(
+                "cluster: joining, {k} of {c} configured names are members"
+            ));
+        }
+        let own = self.own();
+        let waiting: Vec<&str> = self
+            .entries
+            .values()
+            .filter(|e| e.name != self.me && e.state.is_member())
+            .filter(|e| {
+                !self.summaries.get(&e.name).is_some_and(|s| {
+                    now_ms.saturating_sub(s.at_ms) <= self.timings.ready_age_ms
+                        && s.members.iter().any(|m| {
+                            m.name == self.me
+                                && m.state.is_member()
+                                && m.addr == own.addr
+                                && m.build == own.build
+                                && m.incarnation == own.incarnation
+                        })
+                })
+            })
+            .map(|e| e.name.as_str())
+            .collect();
+        if !waiting.is_empty() {
+            return Some(format!(
+                "cluster: waiting for {} to list this server",
+                waiting.join(", ")
+            ));
+        }
+        if own.state != State::Active {
+            return Some("cluster: joining".to_string());
+        }
+        None
+    }
+
+    /// This server begins leaving: `Ok(true)` when it began now,
+    /// `Ok(false)` when it was already leaving, `Err` once it has left.
+    pub fn begin_leave(&mut self, now_ms: i64) -> Result<bool, AlreadyLeft> {
+        let e = self.entries.get_mut(&self.me).expect("own entry");
+        match e.state {
+            State::Left => Err(AlreadyLeft),
+            State::Leaving => Ok(false),
+            State::Active => {
+                e.state = State::Leaving;
+                e.epoch += 1;
+                self.leaving_since = Some(now_ms);
+                Ok(true)
+            }
+        }
     }
 
     /// An operator removal of `name`, a stopped server.
     pub fn remove_stopped(&mut self, name: &str, now_ms: i64) -> Result<(), Removal> {
-        let _ = (name, now_ms);
-        Err(Removal::Unknown)
+        if name == self.me || !self.entries.get(name).is_some_and(|e| e.state.is_member()) {
+            return Err(Removal::Unknown);
+        }
+        let last_ok = self.last_ok_ms(name);
+        if last_ok != i64::MIN && now_ms.saturating_sub(last_ok) < self.timings.suspect_ms {
+            return Err(Removal::Answering {
+                retry_at_ms: last_ok + self.timings.suspect_ms,
+            });
+        }
+        self.mark_left(name, now_ms);
+        Ok(())
+    }
+
+    /// `name` becomes `Left` at `now_ms`, its rows gone from `now_ms` plus
+    /// `future_ms`.
+    fn mark_left(&mut self, name: &str, now_ms: i64) {
+        let gone = now_ms.saturating_add(self.timings.future_ms);
+        if let Some(e) = self.entries.get_mut(name) {
+            e.state = State::Left;
+            e.epoch += 1;
+            e.removed_ms = Some(now_ms);
+            e.gone_ms = Some(gone);
+        }
     }
 
     /// TEST SEAM: marks `name` `Left` at once, as a removal does, with no
     /// silence check.
     #[doc(hidden)]
     pub fn force_left(&mut self, name: &str, now_ms: i64) -> bool {
-        let _ = (name, now_ms);
-        false
+        if name == self.me || !self.entries.get(name).is_some_and(|e| e.state.is_member()) {
+            return false;
+        }
+        self.mark_left(name, now_ms);
+        true
     }
 
     /// The names to call: every member and every `PULSUS_PEERS` entry, not
     /// this server; each with the member's address, else the configured one.
     pub fn targets(&self, configured: &[(String, String)]) -> Vec<(String, String)> {
-        let _ = configured;
-        Vec::new()
+        let mut out: BTreeMap<String, String> = configured
+            .iter()
+            .filter(|(n, _)| *n != self.me)
+            .cloned()
+            .collect();
+        for e in self.entries.values() {
+            if e.name != self.me && e.state.is_member() {
+                out.insert(e.name.clone(), e.addr.clone());
+            }
+        }
+        out.into_iter().collect()
     }
 
     /// The other members a fan-out reaches, `except` left out.
     pub fn fan_out_targets(&self, except: &str) -> Vec<(String, String)> {
-        let _ = except;
-        Vec::new()
+        self.entries
+            .values()
+            .filter(|e| e.name != self.me && e.name != except && e.state.is_member())
+            .map(|e| (e.name.clone(), e.addr.clone()))
+            .collect()
     }
 
     /// The view of the map now.
-    pub fn view(&self) -> View {
+    pub fn view(&mut self) -> View {
+        let others: Vec<Entry> = self
+            .entries
+            .values()
+            .filter(|e| e.name != self.me && e.state.is_member())
+            .cloned()
+            .collect();
+        let asked = others
+            .into_iter()
+            .map(|e| Asked {
+                last_ok_ms: self.last_ok_cell(&e.name),
+                name: e.name,
+                addr: e.addr,
+                build: e.build,
+            })
+            .collect();
+        let floor_ms = self
+            .entries
+            .values()
+            .filter(|e| e.state == State::Left)
+            .filter_map(|e| e.gone_ms)
+            .max()
+            .unwrap_or(i64::MIN);
         View {
-            asked: Vec::new(),
-            floor_ms: i64::MIN,
-            accepted: false,
-            version: 0,
+            asked,
+            floor_ms,
+            accepted: self.accepted,
+            version: self.version(),
             build: self.build.clone(),
             ready_age_ms: self.timings.ready_age_ms,
         }
@@ -375,9 +625,68 @@ impl Members {
     /// `/ready`'s membership rows (§5): `None` when accepted, else the
     /// first failing row's body.
     pub fn ready_reason(&self, now_ms: i64) -> Option<String> {
-        let _ = now_ms;
-        None
+        match self.own().state {
+            State::Left => return Some("cluster: left".to_string()),
+            State::Leaving => return Some("cluster: leaving".to_string()),
+            State::Active => {}
+        }
+        if self.accepted {
+            return None;
+        }
+        Some(
+            self.unmet(now_ms)
+                .unwrap_or_else(|| "cluster: joining".to_string()),
+        )
     }
+
+    /// Every name this map or the configuration knows, itself left out.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .config
+            .iter()
+            .chain(self.entries.keys())
+            .filter(|n| **n != self.me)
+            .cloned()
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// The entry that wins between `h` and `n` for one name: the higher epoch;
+/// at one epoch the later state (`Left` > `Leaving` > `Active`); two `Left`
+/// entries combine, the larger `gone_ms` and the smaller `removed_ms`; at
+/// one state, the greater `(addr, build, incarnation)`.
+fn winner(h: &Entry, n: &Entry) -> Entry {
+    if h.epoch != n.epoch {
+        return if n.epoch > h.epoch {
+            n.clone()
+        } else {
+            h.clone()
+        };
+    }
+    if h.state != n.state {
+        return if n.state > h.state {
+            n.clone()
+        } else {
+            h.clone()
+        };
+    }
+    let key = |e: &Entry| (e.addr.clone(), e.build.clone(), e.incarnation);
+    let mut won = if key(n) > key(h) {
+        n.clone()
+    } else {
+        h.clone()
+    };
+    if h.state == State::Left {
+        won.gone_ms = h.gone_ms.max(n.gone_ms);
+        won.removed_ms = match (h.removed_ms, n.removed_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    won
 }
 
 #[cfg(test)]
@@ -438,9 +747,19 @@ mod tests {
         let maps = [
             vec![left("c", 3, T, 100), entry("e", State::Active, 1, 4)],
             vec![left("c", 3, T + 5, 200), entry("d", State::Leaving, 2, 5)],
-            vec![entry("d", State::Active, 1, 5), entry("e", State::Active, 1, 4)],
+            vec![
+                entry("d", State::Active, 1, 5),
+                entry("e", State::Active, 1, 4),
+            ],
         ];
-        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
         let mut seen: Vec<(Vec<Entry>, u64)> = Vec::new();
         for order in orders {
             let mut m = members("a", 1, &["a"], Timings::production());
@@ -492,8 +811,15 @@ mod tests {
             let mut a = members("a", 1, &["a"], Timings::production());
             a.merge(&[entry("d", State::Active, 1, j)], T);
             let (reply, _) = a.on_call("d", &[entry("d", State::Active, 1, i)], T);
-            let rd = reply.iter().find(|e| e.name == "d").expect("d in the reply");
-            assert_eq!((rd.incarnation, rd.epoch), (j, 1), "i={i} j={j}: the reply's d");
+            let rd = reply
+                .iter()
+                .find(|e| e.name == "d")
+                .expect("d in the reply");
+            assert_eq!(
+                (rd.incarnation, rd.epoch),
+                (j, 1),
+                "i={i} j={j}: the reply's d"
+            );
             let installed = a.entry("d").expect("d held").incarnation;
             assert_eq!(installed, i.max(j), "the tie's winner is installed");
             // The version describes the installed map, not the reply.
@@ -508,7 +834,11 @@ mod tests {
             // D, holding i at epoch 1, sees j at epoch 1 and moves to 2.
             let mut d = members("d", i, &["d"], Timings::production());
             d.merge(&reply, T);
-            assert_eq!(own(&d), (State::Active, 2, i), "i={i} j={j}: D after the reply");
+            assert_eq!(
+                own(&d),
+                (State::Active, 2, i),
+                "i={i} j={j}: D after the reply"
+            );
         }
     }
 
@@ -602,7 +932,10 @@ mod tests {
     fn m5_removal_floor() {
         let tm = Timings::production();
         let t = T;
-        let mut c_list = vec![entry("a", State::Active, 1, 1), entry("c", State::Active, 1, 3)];
+        let mut c_list = vec![
+            entry("a", State::Active, 1, 1),
+            entry("c", State::Active, 1, 3),
+        ];
         c_list.sort_by(|x, y| x.name.cmp(&y.name));
         // Last answer at t − 9.999 s: refused, retry at t + 1 ms.
         let mut a = members("a", 1, &["a", "c"], tm);

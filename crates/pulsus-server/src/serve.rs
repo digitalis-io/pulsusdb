@@ -103,6 +103,22 @@ pub async fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Inbound TLS (issue #174): load the cert/key pair *before* any bind,
+    // the peer listener's included (issue #948), so a
+    // missing/unreadable/malformed pair is a clean pre-listen startup
+    // failure — never a half-started server. `pulsus_config::validate`
+    // already rejected any one-sided config (Rule 16), so `tls_paths` is
+    // all-or-nothing here.
+    let tls_config = match tls_paths(&config) {
+        Some((cert_path, key_path)) => match crate::tls::load_server_config(cert_path, key_path) {
+            Ok(tls_config) => Some(tls_config),
+            Err(source) => {
+                eprintln!("pulsusdb: {}", ServeError::Tls(source));
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let metrics = install_metrics_recorder();
     let config = Arc::new(config);
     let pool_slot: Arc<RwLock<Option<Arc<ChPool>>>> = Arc::new(RwLock::new(None));
@@ -158,12 +174,31 @@ pub async fn run(config: Config) -> ExitCode {
     // set and a budget above 0, built before the writer so it holds every
     // sample the writer commits; its expiry loop starts with it.
     let recent_store = recent_store_for(&config);
-    // With other servers listed, the peers this route asks; their status
-    // pull and this server's listener start once TLS is loaded.
-    let peers = recent_store
-        .as_ref()
-        .filter(|_| config.peers.len() > 1)
-        .map(|_| Peers::new(peer_config(&config, peer_roots)));
+    // Issue #948: membership, whenever the store is on, a single entry
+    // included: the peers this route asks, their call loop and the
+    // listener the other members call. A port that cannot be bound stops
+    // startup, as the API's does.
+    let drained: pulsus_recent::peer::Drained = {
+        let slot = Arc::clone(&metric_writer_slot);
+        Arc::new(move || slot.get().is_none_or(|w| w.queued_bytes() == 0))
+    };
+    let (peers, membership_tasks) = match start_membership(
+        &config,
+        recent_store.as_ref(),
+        peer_roots,
+        tls_config.clone(),
+        drained,
+        &read_cache_slot,
+    )
+    .await
+    {
+        Ok(Some((peers, tasks))) => (Some(peers), tasks),
+        Ok(None) => (None, Vec::new()),
+        Err(err) => {
+            eprintln!("pulsusdb: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let recent_route = recent_store.as_ref().map(|store| {
         Arc::new(pulsus_read::RecentRoute::new(
             Arc::clone(store),
@@ -178,7 +213,7 @@ pub async fn run(config: Config) -> ExitCode {
         .map(|store| spawn_recent_expiry(Arc::clone(store)))
         .into_iter()
         .collect();
-    let peer_store = recent_store.clone();
+    recent_tasks.extend(membership_tasks);
     let reconnect_handle = spawn_reconnect_loop(
         Arc::clone(&pool_slot),
         Arc::clone(&retention_slot),
@@ -252,60 +287,6 @@ pub async fn run(config: Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    // Inbound TLS (issue #174): load the cert/key pair *before* the bind,
-    // so a missing/unreadable/malformed pair is a clean pre-listen startup
-    // failure (the exact `build_router`-failure shape above) — never a
-    // half-started server. `pulsus_config::validate` already rejected any
-    // one-sided config (Rule 16), so `tls_paths` is all-or-nothing here.
-    let tls_config = match tls_paths(&config) {
-        Some((cert_path, key_path)) => match crate::tls::load_server_config(cert_path, key_path) {
-            Ok(tls_config) => Some(tls_config),
-            Err(source) => {
-                eprintln!("pulsusdb: {}", ServeError::Tls(source));
-                shutdown_background_tasks(
-                    reconnect_handle,
-                    label_cache_refresh_rx,
-                    reprobe_rx,
-                    rollup_levels_rx,
-                )
-                .await;
-                stop_recent_tasks(recent_tasks).await;
-                return ExitCode::FAILURE;
-            }
-        },
-        None => None,
-    };
-
-    // Issue #917: the status pull and the listener the other servers call,
-    // on `PULSUS_PEER_LISTEN` with the API's TLS. A port that cannot be
-    // bound stops startup, as the API's does.
-    if let (Some(peers), Some(store)) = (&peers, &peer_store) {
-        recent_tasks.push(peers.spawn_pull());
-        let listen = peer_listen(&config);
-        let state = crate::peer_api::listener_state(
-            store,
-            peers,
-            config.reader.peer_max_concurrent,
-            config.reader.recent_request_limit_bytes.0,
-            &read_cache_slot,
-        );
-        match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
-            Ok(handle) => recent_tasks.push(handle),
-            Err(err) => {
-                eprintln!("pulsusdb: {err}");
-                shutdown_background_tasks(
-                    reconnect_handle,
-                    label_cache_refresh_rx,
-                    reprobe_rx,
-                    rollup_levels_rx,
-                )
-                .await;
-                stop_recent_tasks(recent_tasks).await;
-                return ExitCode::FAILURE;
-            }
-        }
-    }
 
     let addr = format!("{}:{}", config.host, config.port);
     let listener = match TcpListener::bind(&addr).await {
@@ -551,8 +532,27 @@ pub(crate) async fn start_membership_with(
     timings: pulsus_recent::members::Timings,
     incarnation: Option<u64>,
 ) -> Result<Option<Membership>, ServeError> {
-    let _ = (config, store, roots, tls, drained, read_cache, timings, incarnation);
-    Ok(None)
+    let Some(store) = store else {
+        return Ok(None);
+    };
+    let mut cfg = peer_config(config, roots);
+    cfg.timings = timings;
+    cfg.store = Some(Arc::clone(store));
+    cfg.drained = drained;
+    cfg.incarnation = incarnation;
+    let peers = Peers::new(cfg);
+    let state = crate::peer_api::listener_state(
+        store,
+        &peers,
+        config.reader.peer_max_concurrent,
+        config.reader.recent_request_limit_bytes.0,
+        read_cache,
+    );
+    let listener = crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?;
+    Ok(Some((
+        Arc::clone(&peers),
+        vec![peers.spawn_pull(), listener],
+    )))
 }
 
 /// Issue #917: `PULSUS_PEER_LISTEN`, or this server's own `PULSUS_PEERS`

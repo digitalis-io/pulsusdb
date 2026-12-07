@@ -53,9 +53,10 @@ const READY_PING_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `GET /ready` (docs/api.md §7): 200 only after a live, successful
 /// ClickHouse ping — and, in reader-enabled modes, a warm label cache
-/// (issue #30 architect plan) — 503 (with a short reason body) for "pool
-/// not yet established", "ping failed", "ping exceeded 2s", and "label
-/// cache warming" alike. The pool `Option` is cloned out from behind the
+/// (issue #30 architect plan), and with membership on, this server accepted
+/// (issue #948) — 503 (with a short reason body) for "pool not yet
+/// established", "ping failed", "ping exceeded 2s", "label cache warming"
+/// and each membership row alike. The pool `Option` is cloned out from behind the
 /// lock with the guard dropped before the `.await` on the ping itself, so
 /// the lock is never held across an await point; the label cache check is
 /// a lock-free `OnceLock::get` + `LabelCache::is_warm` (itself lock-free,
@@ -68,10 +69,16 @@ async fn ready(State(state): State<AppState>) -> Response {
     }
 }
 
-/// [`ready`]'s three checks, the reason as text when one fails: `/ready`
-/// answers `503` with it, and the admin status page and API show it
-/// (issue #746).
+/// [`ready`]'s checks in order, the reason as text when one fails:
+/// `/ready` answers `503` with it, and the admin status page and API show
+/// it (issue #746). The pool, the ping, the label cache, then membership
+/// (issue #948).
 pub(crate) async fn readiness(state: &AppState) -> Result<(), String> {
+    let peers = state.recent.as_ref().and_then(|r| r.peers()).map(|p| &**p);
+    #[cfg(test)]
+    if PING_ANSWERED.with(std::cell::Cell::get) {
+        return readiness_with(async { Ok(()) }, state.label_cache.get(), peers).await;
+    }
     let pool = {
         let guard = state.pool.read().await;
         guard.clone()
@@ -79,8 +86,12 @@ pub(crate) async fn readiness(state: &AppState) -> Result<(), String> {
     let Some(pool) = pool else {
         return Err("clickhouse pool not yet established".to_string());
     };
-    ready_from_ping(async move { pool.ping().await }).await?;
-    label_cache_ready(state.label_cache.get())
+    readiness_with(
+        async move { pool.ping().await },
+        state.label_cache.get(),
+        peers,
+    )
+    .await
 }
 
 /// The label-cache half of [`ready`]'s gate, decoupled from `AppState` so
@@ -98,8 +109,10 @@ pub(crate) fn membership_ready(
     peers: Option<&pulsus_recent::peer::Peers>,
     now_ms: i64,
 ) -> Result<(), String> {
-    let _ = (peers, now_ms);
-    Ok(())
+    match peers.and_then(|p| p.ready_reason(now_ms)) {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
 }
 
 /// [`readiness`] past the pool: the ping, the label cache, then
@@ -112,9 +125,15 @@ pub(crate) async fn readiness_with<F>(
 where
     F: Future<Output = Result<(), ChError>>,
 {
-    let _ = peers;
     ready_from_ping(ping).await?;
-    label_cache_ready(label_cache)
+    label_cache_ready(label_cache)?;
+    membership_ready(peers, wall_ms())
+}
+
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[cfg(test)]
@@ -327,23 +346,28 @@ fn record_recent_metrics(route: &pulsus_read::RecentRoute) {
     }
 }
 
-/// Issue #917: the peer calls this server made and answered, every label
-/// set from the first scrape, when `PULSUS_PEERS` names other servers.
+/// Issue #917: the peer calls this server made and answered, by member
+/// name, every label set from the first scrape; issue #948: the members by
+/// state and whether this server is accepted. With membership on.
 fn record_peer_metrics(peers: &pulsus_recent::peer::Peers) {
     use pulsus_recent::peer::{Call, CallResult, ServedResult};
-    for peer in peers.others() {
+    for peer in peers.names() {
         for call in Call::ALL {
             for result in CallResult::ALL {
                 metrics::counter!(
                     "pulsus_peer_calls_total",
-                    "peer" => peer.to_string(),
+                    "peer" => peer.clone(),
                     "call" => call.label(),
                     "result" => result.label()
                 )
-                .absolute(peers.calls_total(peer, call, result));
+                .absolute(peers.calls_total(&peer, call, result));
             }
         }
     }
+    for (state, n) in peers.member_counts() {
+        metrics::gauge!("pulsus_cluster_members", "state" => state.label()).set(n as f64);
+    }
+    metrics::gauge!("pulsus_cluster_accepted").set(if peers.view().accepted { 1.0 } else { 0.0 });
     metrics::counter!("pulsus_peer_bytes_total", "direction" => "sent")
         .absolute(peers.bytes_sent());
     metrics::counter!("pulsus_peer_bytes_total", "direction" => "received")

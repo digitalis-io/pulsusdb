@@ -1,5 +1,5 @@
-//! Issue #917: where this server answers the other servers of
-//! `PULSUS_PEERS`, on `PULSUS_PEER_LISTEN`: its status, the samples its
+//! Issue #917: where this server answers the other members, on
+//! `PULSUS_PEER_LISTEN`: the member map (issue #948), the samples its
 //! recent store holds for a PromQL query, and the points its read cache
 //! keeps for a range query.
 
@@ -13,7 +13,8 @@ use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
 use pulsus_read::metrics::read_cache::ReadCache;
 use pulsus_recent::peer::{
-    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, Peers, SAMPLES_PATH, SUMMARY_PATH, ServedResult,
+    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, LEAVE_PATH, MEMBERS_MAX_BYTES, MEMBERS_PATH,
+    Peers, SAMPLES_PATH, ServedResult,
 };
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
@@ -34,8 +35,8 @@ pub(crate) struct PeerState {
     /// This server's `PULSUS_RECENT_REQUEST_LIMIT_BYTES`: the most a request
     /// body or an answer may hold.
     pub limit: u64,
-    /// TEST SEAM: a samples answer waits for it before it is built. `None`
-    /// in production.
+    /// TEST SEAM: a samples or cache answer waits for it before it is
+    /// built. `None` in production.
     #[doc(hidden)]
     pub hold: Option<Arc<tokio::sync::Notify>>,
     /// TEST SEAM (issue #917 b6): what the samples calls did. `None` as the
@@ -84,12 +85,17 @@ pub(crate) fn router(state: PeerState) -> axum::Router {
     axum::Router::new().fallback(dispatch).with_state(state)
 }
 
-/// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`,
-/// `POST /peer/v1/promql/cache`; anything else is `404`.
+/// `POST /peer/v1/members`, `POST /peer/v1/members/leave`,
+/// `POST /peer/v1/promql/samples`, `POST /peer/v1/promql/cache`; anything
+/// else is `404`.
 async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     match (method, path.as_str()) {
-        (axum::http::Method::GET, SUMMARY_PATH) => summary(&state),
+        (axum::http::Method::POST, MEMBERS_PATH) => members(&state, req.into_body()).await,
+        (axum::http::Method::POST, LEAVE_PATH) => {
+            let answer = state.peers.handle_leave();
+            json_answer(answer.status, answer.body)
+        }
         (axum::http::Method::POST, SAMPLES_PATH) => {
             let (parts, body) = req.into_parts();
             samples(state, parts.headers, body).await
@@ -168,8 +174,30 @@ fn gzipped(body: Vec<u8>) -> Response {
         .into_response()
 }
 
-fn summary(state: &PeerState) -> Response {
-    gzipped(wire::gzip(&state.peers.summary_body()))
+/// Issue #948: the member map, merged and answered.
+async fn members(state: &PeerState, body: Body) -> Response {
+    let body = match Limited::new(body, MEMBERS_MAX_BYTES as usize)
+        .collect()
+        .await
+    {
+        Ok(c) => c.to_bytes(),
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    match state.peers.handle_call(&body).await {
+        Ok(reply) => gzipped(reply),
+        Err(status) => StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            .into_response(),
+    }
+}
+
+/// A status and a JSON body.
+pub(crate) fn json_answer(status: u16, body: serde_json::Value) -> Response {
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(body),
+    )
+        .into_response()
 }
 
 /// The thread's CPU time so far, in nanoseconds.
@@ -336,6 +364,9 @@ async fn cache(state: PeerState, body: Body) -> Response {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
     };
+    if let Some(hold) = &state.hold {
+        hold.notified().await;
+    }
     let st = state.clone();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -433,6 +464,7 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulsus_recent::members::View;
     use pulsus_recent::peer::PeerConfig;
     use pulsus_recent::promql::StoreConfig;
     use tower::ServiceExt;
@@ -687,7 +719,7 @@ mod tests {
     /// a relay; and an asker whose one other peer is the relay.
     async fn listener_and_asker(
         tls: Option<(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)>,
-    ) -> (Relay, Arc<Peers>, JoinHandle<()>) {
+    ) -> (Relay, Asker, JoinHandle<()>) {
         let backend = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
             format!("127.0.0.1:{}", l.local_addr().expect("addr").port())
@@ -708,12 +740,16 @@ mod tests {
             tls.map(|(_, c)| c),
             "test",
         ));
-        (r, peers, server)
+        let view = View::fixed("test", &[("b", &r.addr)]);
+        (r, (peers, view), server)
     }
+
+    /// An asker and the view it asks through.
+    type Asker = (Arc<Peers>, View);
 
     /// One cache call to the relay's peer.
     async fn one_call(
-        peers: &Peers,
+        (peers, view): &Asker,
     ) -> Result<Option<(Vec<u8>, pulsus_recent::peer::Hold)>, pulsus_recent::peer::PeerFailure>
     {
         use futures::StreamExt;
@@ -734,7 +770,7 @@ mod tests {
             u64::MAX,
             u64::MAX,
         ));
-        let mut calls = peers.cache(body, reserve, &[0]);
+        let mut calls = peers.cache(view, body, reserve, &[0]);
         calls.next().await.expect("one call").1
     }
 
@@ -1061,11 +1097,18 @@ mod tests {
     async fn the_listener_answers_without_a_secret() {
         use pulsus_recent::peer::CACHE_PATH;
         let st = state(1 << 20);
-        let get = axum::http::Request::get(SUMMARY_PATH)
-            .body(Body::empty())
+        let call = pulsus_recent::members::CallBody {
+            from: "a".to_string(),
+            members: Vec::new(),
+        };
+        let post = axum::http::Request::post(MEMBERS_PATH)
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Body::from(wire::gzip(
+                &serde_json::to_vec(&call).expect("serialises"),
+            )))
             .expect("a request");
-        let resp = router(st.clone()).oneshot(get).await.expect("a response");
-        assert_eq!(resp.status(), StatusCode::OK, "status");
+        let resp = router(st.clone()).oneshot(post).await.expect("a response");
+        assert_eq!(resp.status(), StatusCode::OK, "members");
         for path in [SAMPLES_PATH, CACHE_PATH] {
             let post = axum::http::Request::post(path)
                 .header(header::CONTENT_ENCODING, "gzip")
@@ -1217,8 +1260,9 @@ mod tests {
         // (a)
         let at = Instant::now();
         let supplied = wall_ms() + 170;
+        let view = View::fixed("test", &[("b", &backend)]);
         let (_, got) = asker
-            .samples(body(), 1 << 20, supplied)
+            .samples(&view, body(), 1 << 20, supplied)
             .next()
             .await
             .expect("one call");
@@ -1247,10 +1291,12 @@ mod tests {
         .map(|r| served.served_total(*r))
         .collect();
         let a2 = Arc::clone(&asker);
-        let call =
-            tokio::spawn(
-                async move { a2.samples(body(), 1 << 20, wall_ms() + 1_000).next().await },
-            );
+        let v2 = view.clone();
+        let call = tokio::spawn(async move {
+            a2.samples(&v2, body(), 1 << 20, wall_ms() + 1_000)
+                .next()
+                .await
+        });
         let waiting = || probe.waiting.load(std::sync::atomic::Ordering::SeqCst);
         let until = Instant::now() + Duration::from_secs(2);
         while waiting() != 1 && Instant::now() < until {

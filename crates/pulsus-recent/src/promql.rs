@@ -141,6 +141,10 @@ pub struct PromqlStore {
     cfg: StoreConfig,
     inner: RwLock<Inner>,
     evictions_total: AtomicU64,
+    /// Issue #948: the newest stamp of every row given to [`Self::commit`]
+    /// (held or refused for its stamp) or [`Self::uncertain`]; `i64::MIN`
+    /// before the first.
+    newest_ms: std::sync::atomic::AtomicI64,
     /// `pulsus_recent_commit_seconds`, in nanoseconds: each `commit` call,
     /// its wait for the lock included.
     commit_ns: crate::buckets::Buckets,
@@ -190,6 +194,7 @@ impl PromqlStore {
             cfg,
             inner: RwLock::new(Inner::default()),
             evictions_total: AtomicU64::new(0),
+            newest_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             commit_ns: crate::buckets::Buckets::new(&crate::buckets::COMMIT_SECONDS_BOUNDS_NS),
             #[cfg(test)]
             expire_holds: AtomicU64::new(0),
@@ -207,12 +212,18 @@ impl PromqlStore {
     /// committed, refused for its future stamp, or uncertain. `None`
     /// before the first.
     pub fn newest_ms(&self) -> Option<i64> {
-        None
+        Some(self.newest_ms.load(Ordering::Acquire)).filter(|n| *n != i64::MIN)
+    }
+
+    fn note_newest(&self, rows: &[Committed<'_>]) {
+        if let Some(n) = rows.iter().map(|r| r.unix_milli).max() {
+            self.newest_ms.fetch_max(n, Ordering::AcqRel);
+        }
     }
 
     /// Issue #948: the store's start bound: its start plus [`FUTURE_MS`].
     pub fn store_from_ms(&self) -> i64 {
-        0
+        self.cfg.started_ms.saturating_add(FUTURE_MS)
     }
 
     /// Holds `rows`, which the landing table has committed. A row stamped
@@ -223,6 +234,7 @@ impl PromqlStore {
         if rows.is_empty() {
             return;
         }
+        self.note_newest(rows);
         let started = std::time::Instant::now();
         self.commit_locked(rows);
         self.commit_ns
@@ -319,6 +331,7 @@ impl PromqlStore {
         if rows.is_empty() {
             return;
         }
+        self.note_newest(rows);
         let mut guard = self.inner.write().expect("recent store lock");
         let inner = &mut *guard;
         let map_before = map_charge(&inner.tenants);
@@ -1080,7 +1093,11 @@ mod tests {
         c.uncertain(&[float("t", 1, s0 - MIN, 1.0)]);
         assert_eq!(c.newest_ms(), Some(s0 - MIN), "(iii) uncertain");
         assert_eq!(store(1 << 20).newest_ms(), None, "nothing given");
-        assert_eq!(store(1 << 20).store_from_ms(), FUTURE_MS, "start plus FUTURE_MS");
+        assert_eq!(
+            store(1 << 20).store_from_ms(),
+            FUTURE_MS,
+            "start plus FUTURE_MS"
+        );
     }
 
     fn store(budget_bytes: u64) -> PromqlStore {

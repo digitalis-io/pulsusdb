@@ -1269,6 +1269,7 @@ mod tests {
             start_ms: start,
             end_ms: end,
             step_ms: step,
+            peer_view: None,
         }
     }
 
@@ -1333,7 +1334,7 @@ mod tests {
     /// `step`, `end = start + range`.
     fn over(start: i64, range: i64, step: i64) -> (MetricQueryParams, PlanParams) {
         let p = query(start, start + range, step);
-        (p, p.plan_params(true, DEFAULT_LOOKBACK_MS))
+        (p.clone(), p.plan_params(true, DEFAULT_LOOKBACK_MS))
     }
 
     /// The level the query's one selector routes to on the request's own

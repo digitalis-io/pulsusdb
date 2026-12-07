@@ -698,8 +698,11 @@ impl PeerEntries {
         let past = CopyPastLimit { limit: self.limit };
         {
             let now = wall_ms();
-            let ready: Vec<usize> = (0..self.peers.others().len())
-                .filter(|&i| self.peers.ready_one(i, now))
+            // The request's view, or the current one: every other member
+            // whose last call answered within 5 s with this build.
+            let view = ask.view.clone().unwrap_or_else(|| self.peers.view());
+            let ready: Vec<usize> = (0..view.asked.len())
+                .filter(|&i| view.fresh_one(i, now))
                 .collect();
             if ready.is_empty() {
                 return Ok(None);
@@ -711,7 +714,7 @@ impl PeerEntries {
                 self.limit,
             )));
             let sent = self.clock.now();
-            let mut calls = self.peers.cache(body, Arc::clone(reserve), &ready);
+            let mut calls = self.peers.cache(&view, body, Arc::clone(reserve), &ready);
             let mut pending = ready;
             let mut deadline = self.clock.sleep_until(sent + PEER_DEADLINE);
             loop {
@@ -726,7 +729,7 @@ impl PeerEntries {
                             // Past this server's limit, or the peer's: the
                             // request is refused, not evaluated elsewhere.
                             Err(PeerFailure::OverLimit { .. }) => {
-                                self.peers.record_cache(peer, CallResult::OverLimit);
+                                self.peers.record_cache(&view, peer, CallResult::OverLimit);
                                 return Err(past);
                             }
                             Err(f) => CallResult::of_failure(f),
@@ -737,23 +740,23 @@ impl PeerEntries {
                                 drop(raw_hold);
                                 match decoded {
                                     Ok((e, hold)) if (ask.accept)(&e) => {
-                                        self.peers.record_cache(peer, CallResult::Ok);
+                                        self.peers.record_cache(&view, peer, CallResult::Ok);
                                         return Ok(Some((e, hold)));
                                     }
                                     Ok(_) => CallResult::Absent,
                                     Err(e) if e == PAST_LIMIT => {
-                                        self.peers.record_cache(peer, CallResult::OverLimit);
+                                        self.peers.record_cache(&view, peer, CallResult::OverLimit);
                                         return Err(past);
                                     }
                                     Err(_) => CallResult::Error,
                                 }
                             }
                         };
-                        self.peers.record_cache(peer, result);
+                        self.peers.record_cache(&view, peer, result);
                     }
                     () = &mut deadline => {
                         for peer in pending {
-                            self.peers.record_cache(peer, CallResult::Timeout);
+                            self.peers.record_cache(&view, peer, CallResult::Timeout);
                         }
                         return Ok(None);
                     }
@@ -770,7 +773,7 @@ mod tests {
     use std::sync::{Barrier, Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use pulsus_recent::peer::{CACHE_PATH, Call, ManualClock, PeerConfig, SUMMARY_PATH, pool_held};
+    use pulsus_recent::peer::{CACHE_PATH, Call, MEMBERS_PATH, ManualClock, PeerConfig, pool_held};
 
     use super::*;
     use crate::logql::{HistMatrixSeries, HistOrFloat, MatrixSeries, QueryResult};
@@ -1338,7 +1341,8 @@ mod tests {
     /// the asker's own status body and each cache call with its script.
     struct StubPeer {
         addr: String,
-        summary: Arc<OnceLock<Vec<u8>>>,
+        /// Its member name, set by the asker.
+        summary: Arc<OnceLock<String>>,
         /// The cache calls it received.
         posts: Arc<std::sync::atomic::AtomicUsize>,
     }
@@ -1393,17 +1397,17 @@ mod tests {
     }
 
     /// A stub peer: a loopback HTTP/2 listener, as this server's peer
-    /// listener is, that answers the status call with the asker's own
-    /// status body and each cache call with its script. It runs on a
-    /// runtime of its own.
+    /// listener is, that answers the membership call with the asker's map
+    /// and its own entry, under the name the asker set, and each cache call
+    /// with its script. It runs on a runtime of its own.
     fn stub_peer(script: Vec<Scripted>) -> StubPeer {
         let l = TcpListener::bind("127.0.0.1:0").expect("a port");
         l.set_nonblocking(true).expect("nonblocking");
         let addr = format!("127.0.0.1:{}", l.local_addr().expect("addr").port());
-        let summary: Arc<OnceLock<Vec<u8>>> = Arc::new(OnceLock::new());
+        let summary: Arc<OnceLock<String>> = Arc::new(OnceLock::new());
         let script = Arc::new(Mutex::new(std::collections::VecDeque::from(script)));
         let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (s2, p2) = (Arc::clone(&summary), Arc::clone(&posts));
+        let (s2, p2, a2) = (Arc::clone(&summary), Arc::clone(&posts), addr.clone());
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -1414,26 +1418,35 @@ mod tests {
                 let l = tokio::net::TcpListener::from_std(l).expect("a listener");
                 while let Ok((tcp, _)) = l.accept().await {
                     let _ = tcp.set_nodelay(true);
-                    let (summary, script, posts) =
-                        (Arc::clone(&s2), Arc::clone(&script), Arc::clone(&p2));
+                    let (summary, script, posts, addr) = (
+                        Arc::clone(&s2),
+                        Arc::clone(&script),
+                        Arc::clone(&p2),
+                        a2.clone(),
+                    );
                     let service = hyper::service::service_fn(
                         move |req: hyper::Request<hyper::body::Incoming>| {
-                            let (summary, script, posts) = (
+                            let (summary, script, posts, addr) = (
                                 Arc::clone(&summary),
                                 Arc::clone(&script),
                                 Arc::clone(&posts),
+                                addr.clone(),
                             );
                             async move {
                                 let (method, path) =
                                     (req.method().clone(), req.uri().path().to_string());
-                                drop(req);
-                                if method == http::Method::GET && path == SUMMARY_PATH {
-                                    let body =
-                                        wire::gzip(summary.get().map_or(&[][..], |b| &b[..]));
+                                if method == http::Method::POST && path == MEMBERS_PATH {
+                                    let raw = http_body_util::BodyExt::collect(req.into_body())
+                                        .await
+                                        .map(|c| c.to_bytes())
+                                        .unwrap_or_default();
+                                    let name = summary.get().cloned().unwrap_or_default();
+                                    let body = wire::gzip(&stub_reply(&name, &addr, &raw));
                                     let (resp, mut tx) = stub_response(200, body.len());
                                     tokio::spawn(async move { send(&mut tx, &body).await });
                                     return Ok::<_, std::convert::Infallible>(resp);
                                 }
+                                drop(req);
                                 if method != http::Method::POST || path != CACHE_PATH {
                                     return Ok(stub_response(404, 0).0);
                                 }
@@ -1479,6 +1492,37 @@ mod tests {
         }
     }
 
+    /// A stub's membership reply: the caller's map, with the stub's own
+    /// entry as `name` at `addr`, running `test`.
+    fn stub_reply(name: &str, addr: &str, zipped: &[u8]) -> Vec<u8> {
+        use pulsus_recent::members::{CallBody, Entry, Reply, State};
+        let raw = wire::gunzip(zipped, 1 << 20).unwrap_or_default();
+        let mut members = serde_json::from_slice::<CallBody>(&raw)
+            .map(|c| c.members)
+            .unwrap_or_default();
+        members.retain(|e| e.name != name);
+        members.push(Entry {
+            name: name.to_string(),
+            addr: addr.to_string(),
+            build: "test".to_string(),
+            incarnation: 1,
+            state: State::Active,
+            epoch: 1,
+            removed_ms: None,
+            gone_ms: None,
+        });
+        serde_json::to_vec(&Reply {
+            name: name.to_string(),
+            build: "test".to_string(),
+            incarnation: 1,
+            version: 0,
+            accepted: true,
+            store_from_ms: 0,
+            members,
+        })
+        .expect("a reply")
+    }
+
     fn posts(stubs: &[StubPeer]) -> Vec<usize> {
         stubs
             .iter()
@@ -1494,12 +1538,12 @@ mod tests {
             list.push((format!("s{i}"), s.addr.clone()));
         }
         let peers = Peers::new(PeerConfig::new("a", list, None, "test"));
-        for s in stubs {
-            s.summary.set(peers.summary_body()).expect("set once");
+        for (i, s) in stubs.iter().enumerate() {
+            s.summary.set(format!("s{i}")).expect("set once");
         }
         let pull = peers.spawn_pull();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !peers.ready(wall_ms()) {
+        while !peers.view().fresh(wall_ms()) {
             assert!(Instant::now() < deadline, "the stubs never became ready");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -1580,6 +1624,7 @@ mod tests {
                     identity: &ids,
                     allowance: u64::MAX,
                     accept: &accept,
+                    view: None,
                 })
                 .await
             })
@@ -1670,6 +1715,7 @@ mod tests {
                 identity: &ids,
                 allowance: u64::MAX,
                 accept: &accept,
+                view: None,
             })
             .await
             .map(|e| e.is_some())
@@ -1841,6 +1887,7 @@ mod tests {
                         identity: ids,
                         allowance: u64::MAX,
                         accept: &accept,
+                        view: None,
                     }),
                     pass(&gate)
                 );

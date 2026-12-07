@@ -499,9 +499,8 @@ impl Rig {
 /// A, B, C and Z over `db`, launched together; returns once every server
 /// has been ready for 105 s.
 fn rig(db: live_db::ScopedDb, ports: Ports, extra: [Vec<(String, String)>; 3]) -> Rig {
-    let mut abc: [Server; 3] = std::array::from_fn(|i| {
-        Server::launch(ports.api[i], &db, &Rig::env(&ports, i, &extra[i]))
-    });
+    let mut abc: [Server; 3] =
+        std::array::from_fn(|i| Server::launch(ports.api[i], &db, &Rig::env(&ports, i, &extra[i])));
     let mut z = Server::launch(ports.z, &db, &[]);
     {
         let [a, b, c] = &mut abc;

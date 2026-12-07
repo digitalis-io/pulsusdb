@@ -120,10 +120,7 @@ impl Drop for Node {
 
 /// `names` at fresh loopback addresses.
 fn list(names: &[&str]) -> Vec<(String, String)> {
-    names
-        .iter()
-        .map(|n| (n.to_string(), free_addr()))
-        .collect()
+    names.iter().map(|n| (n.to_string(), free_addr())).collect()
 }
 
 fn sub(all: &[(String, String)], names: &[&str]) -> Vec<(String, String)> {
@@ -170,13 +167,21 @@ async fn c1_lost_replies_are_repaired_by_the_next_call() {
     }
     let d = Node::start("d", &all, None).await;
     assert!(
-        within(Duration::from_millis(500), || abc.iter().all(|n| n.asks("d"))).await,
+        within(Duration::from_millis(500), || abc
+            .iter()
+            .all(|n| n.asks("d")))
+        .await,
         "A, B and C ask d"
     );
-    let reason = d.peers.ready_reason(wall_ms()).unwrap_or_default();
+    let row7 = || {
+        d.peers
+            .ready_reason(wall_ms())
+            .is_some_and(|r| r.starts_with("cluster: waiting for "))
+    };
     assert!(
-        reason.starts_with("cluster: waiting for "),
-        "D is unready on row 7: {reason:?}"
+        within(Duration::from_millis(500), row7).await,
+        "D is unready on row 7: {:?}",
+        d.peers.ready_reason(wall_ms())
     );
     assert!(!d.accepted(), "D accepted with no reply");
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -207,7 +212,11 @@ async fn c1b_the_member_called_passes_the_join_on() {
             .any(|(from, names)| from == "a" && names.iter().any(|x| x == "d"))
     };
     for n in &abc[1..] {
-        assert!(!from_a_with_d(n), "{}: a call from a holding d before the join", n.name);
+        assert!(
+            !from_a_with_d(n),
+            "{}: a call from a holding d before the join",
+            n.name
+        );
     }
     let mut cfg = PeerConfig::new("d", all.clone(), None, "test");
     cfg.timings = Timings::for_tests();
@@ -325,7 +334,11 @@ async fn c3_a_graceful_leave_is_asked_until_it_is_left() {
     assert_eq!(d.peers.own().state, State::Leaving);
     // Past the drain and the window, but not drained.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(d.peers.own().state, State::Leaving, "left while not drained");
+    assert_eq!(
+        d.peers.own().state,
+        State::Leaving,
+        "left while not drained"
+    );
     let drained_at = wall_ms();
     d.drained.store(true, Ordering::SeqCst);
     {
@@ -372,6 +385,10 @@ async fn c4_an_operator_removes_a_stopped_server() {
         .await,
         "D accepted and asked"
     );
+    assert!(
+        within(Duration::from_secs(1), || abc[0].peers.last_ok_ms("d") > 0).await,
+        "A never heard from D"
+    );
     d.stop().await;
     // A call in flight when D stopped has ended by now.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -397,9 +414,10 @@ async fn c4_an_operator_removes_a_stopped_server() {
     let second = a.leave(Some("d")).await;
     assert_eq!(second.status, 202, "second: {:?}", second.body);
     assert!(
-        within(Duration::from_millis(500), || abc
-            .iter()
-            .all(|n| n.peers.member("d").is_some_and(|e| e.state == State::Left)))
+        within(Duration::from_millis(500), || abc.iter().all(|n| n
+            .peers
+            .member("d")
+            .is_some_and(|e| e.state == State::Left)))
         .await,
         "every map shows d left: {:?}",
         abc.iter().map(|n| n.peers.member("d")).collect::<Vec<_>>()
@@ -412,7 +430,9 @@ async fn c4_an_operator_removes_a_stopped_server() {
         within(Duration::from_secs(1), || abc.iter().all(|n| n
             .peers
             .member("d")
-            .is_some_and(|e| e.state == State::Active && e.epoch > left_epoch)))
+            .is_some_and(
+                |e| e.state == State::Active && e.epoch > left_epoch
+            )))
         .await,
         "D active again above epoch {left_epoch}: {:?}",
         abc.iter().map(|n| n.peers.member("d")).collect::<Vec<_>>()
@@ -460,7 +480,10 @@ async fn c5_a_single_server_runs_membership_and_grows() {
         "A accepted at its first tick: {:?}",
         a.ready_reason(wall_ms())
     );
-    let ad = vec![("a".to_string(), a_addr.clone()), ("d".to_string(), free_addr())];
+    let ad = vec![
+        ("a".to_string(), a_addr.clone()),
+        ("d".to_string(), free_addr()),
+    ];
     let d = Node::start("d", &ad, None).await;
     assert!(
         within(Duration::from_secs(1), || d.accepted() && a.view().accepted).await,
@@ -468,7 +491,12 @@ async fn c5_a_single_server_runs_membership_and_grows() {
         d.peers.ready_reason(wall_ms())
     );
     assert!(
-        within(Duration::from_secs(3), || a.view().asked.iter().any(|x| x.name == "d")).await,
+        within(Duration::from_secs(3), || a
+            .view()
+            .asked
+            .iter()
+            .any(|x| x.name == "d"))
+        .await,
         "A asks d"
     );
 }
@@ -519,7 +547,7 @@ async fn c6_readiness_rows() {
             b.name = "b".to_string();
             b.addr = "127.0.0.1:2".to_string();
             b.incarnation = 99;
-            m.merge(&[b], t);
+            Members::merge(m, &[b], t);
             m.tick(t, None, true);
         })
         .expect("seam");
@@ -546,7 +574,10 @@ async fn c6_readiness_rows() {
         Some(&leaving),
     )
     .await;
-    assert!(r.expect_err("unready").starts_with("clickhouse ping failed"));
+    assert!(
+        r.expect_err("unready")
+            .starts_with("clickhouse ping failed")
+    );
     // `/ready` through the router.
     PING_ANSWERED.with(|c| c.set(true));
     let state = crate::app::test_state_with_recent(&leaving);
