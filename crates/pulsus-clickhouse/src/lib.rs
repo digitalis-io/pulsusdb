@@ -26,7 +26,7 @@ mod tls;
 #[cfg(test)]
 mod tls_tests;
 
-pub use client::{ChClient, ChRow, ChRowStream, Row};
+pub use client::{ChClient, ChRow, ChRowStream, Row, WithheldStatement};
 pub use config::{
     ChConnConfig, ChEndpoint, ChProto, ConsistencyConfig, ReadSpread, ResolvedEndpoint,
 };

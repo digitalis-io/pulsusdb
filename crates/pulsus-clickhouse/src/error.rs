@@ -38,6 +38,10 @@ pub enum ChError {
     /// (docs/schemas.md §2.2/§8).
     #[error("insert uncertain (may have partially committed): {0}")]
     InsertUncertain(String),
+    /// Issue #914: a withholding client built the statement and sent
+    /// nothing (`X-Pulsus-Explain: only`). Poison: the request is not run.
+    #[error("not sent: explain-only")]
+    NotSent,
 }
 
 /// Explicit retryable ClickHouse server error codes (poison otherwise).
@@ -123,7 +127,8 @@ impl ChError {
             ChError::Timeout(_)
             | ChError::Decode(_)
             | ChError::Config(_)
-            | ChError::InsertUncertain(_) => false,
+            | ChError::InsertUncertain(_)
+            | ChError::NotSent => false,
         }
     }
 
@@ -135,7 +140,10 @@ impl ChError {
         match self {
             ChError::Connect(_) | ChError::Timeout(_) | ChError::Io(_) => true,
             ChError::Server { code, .. } => RETRYABLE_SERVER_CODES.contains(code),
-            ChError::Decode(_) | ChError::Config(_) | ChError::InsertUncertain(_) => false,
+            ChError::Decode(_)
+            | ChError::Config(_)
+            | ChError::InsertUncertain(_)
+            | ChError::NotSent => false,
         }
     }
 

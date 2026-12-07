@@ -28,10 +28,10 @@ use super::{legacy, params, search_response};
 /// header nothing changes, and with it the response gains one sibling
 /// key.
 fn wants_explain(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-pulsus-explain")
-        .and_then(|v| v.to_str().ok())
-        == Some("1")
+    // Issue #914: `only` is refused on this route before it runs, so only
+    // `1` asks for the explain object here.
+    let mode = crate::middleware::explain_mode(headers);
+    mode == crate::middleware::ExplainMode::On
 }
 
 /// `GET /api/traces/v1/search`.

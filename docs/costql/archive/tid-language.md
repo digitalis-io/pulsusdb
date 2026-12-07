@@ -78,7 +78,7 @@ one point serving every step; otherwise an instant query reads one point, `gi` 0
 `by (L ∪ {BillingCurrency, cost_source})`, or `without (L ∖ {BillingCurrency, cost_source})`, or
 `by (BillingCurrency, cost_source)` when it had no grouping. A `sort` or `sort_desc` over cost is marked; a
 binary node with cost on exactly one side records which. The read cache's `shape_allowed`
-(`crates/pulsus-read/src/metrics/read_cache.rs:1346`) refuses a plan with a cost leaf (T11).
+(`crates/pulsus-read/src/metrics/read_cache.rs:1366`) refuses a plan with a cost leaf (T11).
 
 ## 4. Labels and matchers in SQL
 
