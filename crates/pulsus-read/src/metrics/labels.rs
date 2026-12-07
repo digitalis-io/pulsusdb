@@ -1097,6 +1097,16 @@ impl LabelCache {
         self
     }
 
+    /// TEST SEAM (issue #946): `tenant`'s cache commits an empty pass that
+    /// started at `watermark_ms`, covering this cache's window.
+    #[doc(hidden)]
+    pub fn warm_for_test(&self, tenant: &Tenant, watermark_ms: i64) {
+        let lower = super::refresh::lower_bound_ms(watermark_ms, self.config.window_ms);
+        self.tenant_cache(tenant)
+            .write_index()
+            .commit(watermark_ms, lower);
+    }
+
     /// TEST SEAM (issue #946): this cache was built at `ms`, and so was the
     /// empty tenant's slot. Call before the first read.
     #[doc(hidden)]
@@ -1178,7 +1188,12 @@ impl LabelCache {
                 .map(|(t, slot)| super::promql_label_peer::request_of(slot, t, &name))
                 .collect();
             let body = pulsus_recent::peer::Bytes::from(pulsus_recent::wire::gzip(
-                &super::promql_label_peer::encode_request_tenants(&asked),
+                &super::promql_label_peer::encode_request(
+                    &super::promql_label_peer::LabelsRequest {
+                        window_ms: self.config.window_ms,
+                        tenants: asked.clone(),
+                    },
+                ),
             ));
             match link.peers.labels(view, i, body, link.limit, timeout).await {
                 Ok(zipped) => {
@@ -1225,7 +1240,8 @@ impl LabelCache {
     /// an asker served by another asker's pass, or by this server's own
     /// tick, waits for it and sends nothing more. A failed pass is logged;
     /// the answer then says behind.
-    pub async fn pass_for_cold_askers(&self, req: &[super::promql_label_peer::ReqTenant]) {
+    pub async fn pass_for_cold_askers(&self, req: &super::promql_label_peer::LabelsRequest) {
+        let req = &req.tenants;
         let stale = |r: &super::promql_label_peer::ReqTenant| {
             if r.position.is_some() {
                 return false;

@@ -4,11 +4,13 @@
 //! last copy, and commits it with that server's header.
 //!
 //! **Request**, raw then gzip, little-endian, strings as a `u32` length
-//! then bytes: the tenant count (u32); per tenant the tenant (string),
-//! whether the tenant's stored position names the server asked (u8: 1 or
-//! 0), the position's epoch (i64, 0 without) and generation (u64, 0
-//! without), and the asker's watermark (i64: its slot's opening time while
-//! cold).
+//! then bytes: the tenant count (u32); the asker's cache window in
+//! milliseconds (i64); per tenant the tenant (string), whether the tenant's
+//! stored position names the server asked (u8: 1 or 0), the position's
+//! epoch (i64, 0 without) and generation (u64, 0 without), the asker's
+//! watermark (i64: its slot's opening time while cold), and whether it
+//! asks for a pass started after it opened (u8: 1 when the tenant has
+//! never committed and does not read ClickHouse itself, else 0).
 //!
 //! **Answer**, raw then gzip: the section count (u32), then one section per
 //! requested tenant, in request order, then nothing. A section is its
@@ -43,6 +45,18 @@ pub struct ReqTenant {
     pub position: Option<(i64, u64)>,
     /// The asker's watermark; its slot's opening time while cold.
     pub watermark_ms: i64,
+    /// The asker's tenant has never committed and does not read
+    /// ClickHouse itself for its window: it asks for a pass of the
+    /// source started after it opened.
+    pub wants_pass: bool,
+}
+
+/// A whole request: the asker's cache window and its tenants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelsRequest {
+    /// The asker's `PULSUS_CACHE_WINDOW`, milliseconds.
+    pub window_ms: i64,
+    pub tenants: Vec<ReqTenant>,
 }
 
 /// What a copy was.
@@ -211,13 +225,16 @@ pub(crate) fn request_of(slot: &TenantCache, tenant: &Tenant, peer: &str) -> Req
         } else {
             watermark_ms
         },
+        wants_pass: generation == 0 && !slot.own_only.load(Ordering::Relaxed),
     }
 }
 
-/// The raw request for `tenants`.
-pub fn encode_request_tenants(tenants: &[ReqTenant]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + tenants.len() * 48);
+/// The raw request.
+pub fn encode_request(req: &LabelsRequest) -> Vec<u8> {
+    let tenants = &req.tenants;
+    let mut out = Vec::with_capacity(12 + tenants.len() * 48);
     out.extend_from_slice(&(tenants.len() as u32).to_le_bytes());
+    out.extend_from_slice(&req.window_ms.to_le_bytes());
     for t in tenants {
         let name = t.tenant.as_str();
         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
@@ -230,16 +247,18 @@ pub fn encode_request_tenants(tenants: &[ReqTenant]) -> Vec<u8> {
         out.extend_from_slice(&epoch.to_le_bytes());
         out.extend_from_slice(&generation.to_le_bytes());
         out.extend_from_slice(&t.watermark_ms.to_le_bytes());
+        out.push(u8::from(t.wants_pass));
     }
     out
 }
 
 /// A raw request, decoded.
-pub fn decode_request(raw: &[u8]) -> Result<Vec<ReqTenant>, WireError> {
+pub fn decode_request(raw: &[u8]) -> Result<LabelsRequest, WireError> {
     let r = &mut &raw[..];
     let n = read_u32(r)? as usize;
-    // Each tenant takes at least 29 bytes.
-    let mut out = Vec::with_capacity(n.min(raw.len() / 29));
+    let window_ms = read_i64(r)?;
+    // Each tenant takes at least 30 bytes.
+    let mut out = Vec::with_capacity(n.min(raw.len() / 30));
     for _ in 0..n {
         let name = read_string(r)?;
         let tenant = if name.is_empty() {
@@ -256,14 +275,24 @@ pub fn decode_request(raw: &[u8]) -> Result<Vec<ReqTenant>, WireError> {
             1 => Some((epoch, generation)),
             _ => return Err(WireError("a position flag not listed")),
         };
+        let watermark_ms = read_i64(r)?;
+        let wants_pass = match read_u8(r)? {
+            0 => false,
+            1 => true,
+            _ => return Err(WireError("a pass flag not listed")),
+        };
         out.push(ReqTenant {
             tenant,
             position,
-            watermark_ms: read_i64(r)?,
+            watermark_ms,
+            wants_pass,
         });
     }
     read_end(r)?;
-    Ok(out)
+    Ok(LabelsRequest {
+        window_ms,
+        tenants: out,
+    })
 }
 
 fn put_header(out: &mut impl Write, h: &Header) -> std::io::Result<()> {
@@ -524,8 +553,8 @@ pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u
             flate2::Compression::new(7),
         ),
     );
-    put_u32(&mut enc, req.len() as u32).map_err(past)?;
-    for t in &req {
+    put_u32(&mut enc, req.tenants.len() as u32).map_err(past)?;
+    for t in &req.tenants {
         let slot = cache.tenant_cache(&t.tenant);
         encode_section(&slot, cache.epoch, cache.config.window_ms, t, &mut enc).map_err(past)?;
     }
@@ -1026,6 +1055,7 @@ mod tests {
                 tenant: empty(),
                 position: Some(position),
                 watermark_ms: 0,
+                wants_pass: false,
             };
             let mut out = Vec::new();
             encode_section(&l, L_EPOCH, WINDOW, &req, &mut out).expect("encode");
@@ -1093,24 +1123,34 @@ mod tests {
     /// **U9.**
     #[test]
     fn wire_round_trips_and_refuses_malformed_bodies() {
-        let req = vec![
-            ReqTenant {
-                tenant: empty(),
-                position: Some((17, 4)),
-                watermark_ms: 1_234,
-            },
-            ReqTenant {
-                tenant: named("t2"),
-                position: None,
-                watermark_ms: -5,
-            },
-        ];
-        let raw = encode_request_tenants(&req);
+        let req = LabelsRequest {
+            window_ms: 86_400_000,
+            tenants: vec![
+                ReqTenant {
+                    tenant: empty(),
+                    position: Some((17, 4)),
+                    watermark_ms: 1_234,
+                    wants_pass: false,
+                },
+                ReqTenant {
+                    tenant: named("t2"),
+                    position: None,
+                    watermark_ms: -5,
+                    wants_pass: true,
+                },
+            ],
+        };
+        let raw = encode_request(&req);
         assert_eq!(decode_request(&raw), Ok(req.clone()));
         assert!(decode_request(&raw[..raw.len() - 1]).is_err(), "cut short");
         let mut extra = raw.clone();
         extra.push(0);
         assert!(decode_request(&extra).is_err(), "a byte extra");
+        let mut bad_flag = raw.clone();
+        let last = bad_flag.len() - 1;
+        assert_eq!(bad_flag[last], 1, "t2's pass flag ends the body");
+        bad_flag[last] = 2;
+        assert!(decode_request(&bad_flag).is_err(), "pass flag 2");
 
         let head = Header {
             epoch: 9,
@@ -1218,6 +1258,7 @@ mod tests {
             tenant: empty(),
             position: Some((L_EPOCH, 2)),
             watermark_ms: 0,
+            wants_pass: false,
         };
         let mut out = Vec::new();
         encode_section(&l, L_EPOCH, WINDOW, &req, &mut out).expect("encode");
@@ -1277,7 +1318,10 @@ mod tests {
             .iter()
             .map(|(t, slot)| request_of(slot, t, "a"))
             .collect();
-        let raw = encode_request_tenants(&asked);
+        let raw = encode_request(&LabelsRequest {
+            window_ms: WINDOW,
+            tenants: asked.clone(),
+        });
         let zipped = answer_labels(&l, &raw, 1 << 30).expect("an answer");
         let fb = f.tenant_cache(&b);
         let outcomes = apply_answer(&f, "a", &tenants, &asked, &zipped);
@@ -1547,8 +1591,11 @@ mod tests {
         };
         let copy = |l: Arc<LabelCache>, f: Arc<LabelCache>| async move {
             let (slots, asked) = asked_of(&f);
-            let zipped =
-                answer_labels(&l, &encode_request_tenants(&asked), 1 << 30).expect("an answer");
+            let raw = encode_request(&LabelsRequest {
+                window_ms: f.config.window_ms,
+                tenants: asked.clone(),
+            });
+            let zipped = answer_labels(&l, &raw, 1 << 30).expect("an answer");
             let outcome = apply_answer(&f, "a", &slots, &asked, &zipped)[0].1;
             (outcome, Arc::clone(&slots[0].1))
         };

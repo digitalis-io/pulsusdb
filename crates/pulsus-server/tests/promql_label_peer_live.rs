@@ -770,17 +770,24 @@ async fn a_server_joining_at_the_default_ttl_is_ready_within_15_s() {
     let from = now_ms().div_euclid(1000);
     let launched = Instant::now();
     let d = Server::launch(d_api, &r.db, &env);
-    loop {
-        if try_http(d_api, "GET", "/ready", &[], b"").map(|x| x.status) == Some(200) {
-            break;
+    // Each probe's time is taken when it returns: a 200 that comes after
+    // 15 s fails as a 503 would.
+    let took = loop {
+        let ready = try_http(d_api, "GET", "/ready", &[], b"").map(|x| x.status) == Some(200);
+        let at = launched.elapsed();
+        if ready {
+            assert!(
+                at <= Duration::from_secs(15),
+                "D's first 200 came {at:?} after its launch"
+            );
+            break at;
         }
         assert!(
-            launched.elapsed() < Duration::from_secs(15),
+            at <= Duration::from_secs(15),
             "D not ready 15 s after its launch"
         );
         std::thread::sleep(Duration::from_millis(100));
-    }
-    let took = launched.elapsed();
+    };
     let to = now_ms().div_euclid(1000) + 1;
     let (builds, _) = label_stmts(r.db.name(), from, to).await;
     assert_eq!(builds, 0, "builds over D's join ({took:?})");

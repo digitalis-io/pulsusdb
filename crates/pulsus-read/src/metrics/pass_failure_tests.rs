@@ -280,8 +280,8 @@ mod follow {
     use super::{cache_config, e_series, stub_client};
     use crate::metrics::labels::{LabelCache, TenantCache};
     use crate::metrics::promql_label_peer::{
-        BEHIND, DELTA, FULL, Header, Record, ReqTenant, Section, answer_labels, apply_answer,
-        decode_answer, decode_request, encode_request_tenants, request_of, write_answer,
+        BEHIND, DELTA, FULL, Header, LabelsRequest, Record, ReqTenant, Section, answer_labels,
+        apply_answer, decode_answer, decode_request, encode_request, request_of, write_answer,
     };
     use crate::metrics::refresh::now_unix_ms;
     use crate::metrics::stub_server::{Mode, StubServer};
@@ -732,8 +732,12 @@ mod follow {
             slot.opened_ms
         );
         assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 120_000);
-        let req = decode_request(&encode_request_tenants(&[request_of(&slot, &t, "a")]))
-            .expect("a request");
+        let req = decode_request(&encode_request(&LabelsRequest {
+            window_ms: 3_600_000,
+            tenants: vec![request_of(&slot, &t, "a")],
+        }))
+        .expect("a request")
+        .tenants;
         assert_eq!(req.len(), 1);
         assert_eq!(req[0].tenant, t);
         assert_eq!(req[0].watermark_ms, slot.opened_ms);
@@ -768,79 +772,141 @@ mod follow {
         );
     }
 
-    /// A source over `ch` with TTL 60 s, its empty tenant warm from a pass
-    /// that started at `w`.
+    const DAY: i64 = 86_400_000;
+
+    /// A source over `ch` with TTL 60 s and window 24 h, its empty tenant
+    /// warm from a pass that started at `w`.
     async fn source_at(ch: &StubServer, w: i64) -> Arc<LabelCache> {
-        let cache = Arc::new(LabelCache::new(stub_client(&[ch]).await, cache_config()));
-        let slot = cache.tenant_cache(&empty());
-        slot.write_index()
-            .commit(w, crate::metrics::refresh::lower_bound_ms(w, 3_600_000));
+        let mut config = cache_config();
+        config.window_ms = DAY;
+        let cache = Arc::new(LabelCache::new(stub_client(&[ch]).await, config));
+        cache.warm_for_test(&empty(), w);
         cache
     }
 
+    /// The request of one empty-tenant asker with window `window_ms`.
+    fn asking(window_ms: i64, watermark_ms: i64, wants_pass: bool) -> LabelsRequest {
+        LabelsRequest {
+            window_ms,
+            tenants: vec![ReqTenant {
+                tenant: empty(),
+                position: None,
+                watermark_ms,
+                wants_pass,
+            }],
+        }
+    }
+
     /// `cache`'s answer to `req`, as the labels call makes it: one section.
-    fn section_for(cache: &LabelCache, req: &[ReqTenant]) -> Section {
-        let zipped =
-            answer_labels(cache, &encode_request_tenants(req), 1 << 30).expect("an answer");
+    fn section_for(cache: &LabelCache, req: &LabelsRequest) -> Section {
+        let zipped = answer_labels(cache, &encode_request(req), 1 << 30).expect("an answer");
         let raw = pulsus_recent::wire::gunzip(&zipped, 1 << 30).expect("gzip");
         let mut sections = decode_answer(&mut &raw[..]).expect("an answer");
         assert_eq!(sections.len(), 1);
         sections.remove(0)
     }
 
-    /// **T9 (issue #946, addendum 5).** A source asked by a tenant with no
-    /// copy that opened after the source's last pass runs one pass of its
-    /// own first, and answers it; an asker holding a position, or a second
-    /// asker served by the same pass, sends nothing to ClickHouse.
+    /// **T9 (issue #946, addendum 6).** A source runs a pass of its own for
+    /// an asker only when the asker wants one (never warm, not reading for
+    /// itself), its window is no wider than the source's, it opened after
+    /// the source's last pass and not in the source's future, and no pass
+    /// failed within a TTL; and never waits for a pass already running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_asker_gets_a_pass_started_after_it() {
         let now = now_unix_ms();
-        let cold = |watermark_ms| ReqTenant {
-            tenant: empty(),
-            position: None,
-            watermark_ms,
-        };
+        // (what, the request, the feeds it sends, the status answered)
+        let rows: [(&str, LabelsRequest, usize, u8); 4] = [
+            ("wants a pass", asking(DAY, now - 1_000, true), 1, FULL),
+            (
+                "does not want one",
+                asking(DAY, now - 1_000, false),
+                0,
+                BEHIND,
+            ),
+            (
+                "a wider window",
+                asking(2 * DAY, now - 1_000, true),
+                0,
+                BEHIND,
+            ),
+            (
+                "opened in the source's future",
+                asking(DAY, now + 10_000, true),
+                0,
+                BEHIND,
+            ),
+        ];
+        for (what, req, feeds, status) in rows {
+            let ch = StubServer::start(Mode::Script(vec![e_series(), e_series()]));
+            let cache = source_at(&ch, now - 30_000).await;
+            cache.pass_for_cold_askers(&req).await;
+            let requests = ch.requests();
+            assert_eq!(requests.len(), feeds, "{what}: {requests:?}");
+            for r in &requests {
+                assert!(
+                    r.starts_with("SELECT fingerprint, metric_name, unix_milli"),
+                    "{what}: a feed: {r}"
+                );
+            }
+            let s = section_for(&cache, &req);
+            assert_eq!(s.status, status, "{what}");
+            if status == FULL {
+                assert!(s.header.expect("a header").watermark_ms >= now - 1_000);
+            }
+        }
 
-        let ch = StubServer::start(Mode::Script(vec![e_series(), e_series()]));
+        // A failed pass is not retried within a TTL.
+        let ch = StubServer::start(Mode::Code(60));
         let cache = source_at(&ch, now - 30_000).await;
-        let req = [cold(now - 1_000)];
+        let req = asking(DAY, now - 1_000, true);
         cache.pass_for_cold_askers(&req).await;
-        let requests = ch.requests();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert!(
-            requests[0].starts_with("SELECT fingerprint, metric_name, unix_milli"),
-            "a feed: {}",
-            requests[0]
-        );
-        let s = section_for(&cache, &req);
-        assert_eq!(s.status, FULL);
-        assert!(s.header.expect("a header").watermark_ms >= now - 1_000);
+        assert_eq!(ch.answered(), 1, "the first ask: {:?}", ch.requests());
+        assert_eq!(section_for(&cache, &req).status, BEHIND);
+        cache.pass_for_cold_askers(&req).await;
+        assert_eq!(ch.answered(), 1, "asked again at once: {:?}", ch.requests());
+        assert_eq!(section_for(&cache, &req).status, BEHIND);
 
-        let generation = cache.tenant_cache(&empty()).read_index().generation;
-        let held = [ReqTenant {
-            tenant: empty(),
-            position: Some((cache.epoch, generation)),
-            watermark_ms: now_unix_ms() + 1_000,
-        }];
-        cache.pass_for_cold_askers(&held).await;
-        assert_eq!(ch.answered(), 1, "an asker holding a position: none");
-        assert_eq!(section_for(&cache, &held).status, BEHIND);
-
-        let ch = StubServer::start(Mode::Script(vec![e_series(), e_series()]));
+        // A pass in flight: a second asker does not wait for it.
+        let ch = StubServer::start(Mode::Silent);
         let cache = source_at(&ch, now - 30_000).await;
-        let req = [cold(now - 1_000)];
-        tokio::join!(
-            cache.pass_for_cold_askers(&req),
-            cache.pass_for_cold_askers(&req)
+        let first = {
+            let (cache, req) = (Arc::clone(&cache), asking(DAY, now - 1_000, true));
+            tokio::spawn(async move { cache.pass_for_cold_askers(&req).await })
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ch.answered() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(ch.answered(), 1, "the first pass is running");
+        let req = asking(DAY, now - 1_000, true);
+        let started = Instant::now();
+        cache.pass_for_cold_askers(&req).await;
+        let took = started.elapsed();
+        let status = section_for(&cache, &req).status;
+        first.abort();
+        assert!(
+            took < Duration::from_millis(100),
+            "the second waited {took:?}"
         );
-        assert_eq!(
-            ch.answered(),
-            1,
-            "two askers, one pass: {:?}",
-            ch.requests()
-        );
-        assert_eq!(section_for(&cache, &req).status, FULL);
-        assert_eq!(section_for(&cache, &req).status, FULL);
+        assert_eq!(status, BEHIND);
+        assert_eq!(ch.answered(), 1, "one pass in all");
+
+        // An asker holding a position: nothing.
+        let ch = StubServer::start(Mode::Script(vec![e_series()]));
+        let cache = source_at(&ch, now - 30_000).await;
+        let generation = cache.tenant_cache(&empty()).read_index().generation;
+        let held = LabelsRequest {
+            window_ms: DAY,
+            tenants: vec![ReqTenant {
+                tenant: empty(),
+                position: Some((cache.epoch, generation)),
+                watermark_ms: now_unix_ms() + 1_000,
+                wants_pass: false,
+            }],
+        };
+        cache.pass_for_cold_askers(&held).await;
+        assert_eq!(ch.answered(), 0, "an asker holding a position");
+        assert_eq!(section_for(&cache, &held).status, BEHIND);
     }
 
     /// **T10 (issue #946, addendum 5).** The real refresh loop of `b`,
