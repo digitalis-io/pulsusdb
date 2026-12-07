@@ -4,8 +4,9 @@
 [`technical-design.md`](technical-design.md), which holds the shared decisions (T1 to T26), the owner's
 decisions on #923 and the parts list. This document covers CostQL's semantics, the SQL each example
 compiles to, statement counts, and D9. The high-level design ([`design.md`](design.md), "the
-HLD") and its decisions bind it; the owner's decision Q8, as he revised it, sets one statement for every
-query, but two for a query mixing cost and metrics on a cluster; D30 takes the window from the request.
+HLD") and its decisions bind it; the owner's decision Q8 on #923 (`technical-design.md` §2), as he
+revised it, sets one statement for every query, but two for a query mixing cost and metrics on a cluster;
+D30 takes the window from the request.
 
 Every SQL statement below carries a label such as `[L5]`. Each was run, as shown with its placeholders
 filled, on a single node and on a two-shard cluster of ClickHouse 26.8.21.10, over the tables of
@@ -33,13 +34,13 @@ and its window at each evaluation time `t` is `(t − r, t]`, as for any range s
 | request | `t`, and the window of `sum_over_time(c[r])` | how `r` is written |
 |---|---|---|
 | `/api/v1/query?time=T`, the client's range `R` ending at `T` | `t = T`; `(T − R, T]` | `[$__range]`, the client's range variable, sent as `[R]` |
-| `/api/v1/query_range?start&end&step`, a chart | every point `t_k = start + k × step`; `(t_k − step, t_k]`, as in any PromQL range query: the first point covers the step before `start` | `[$__interval]`, the client's interval variable: the windows tile the range only when the client sends the same value as the step and as the range |
+| `/api/v1/query_range?start&end&step`, a chart | every point `t_k = start + k × step`; `(t_k − r, t_k]`, as in any PromQL range query: the first point covers the `r` before `start` | `[$__interval]`, the client's interval variable: the windows tile the range only when the client sends the same value as the step and as the range |
 
-`@ e` and `offset o` are valid PromQL and work on cost selectors, the window `(e − o − r, e − o]` read
-once and reused at every step; no example relies on them. A row counts by the share of its charge period
-inside the window (D11), the overlap and the charge period both in milliseconds, so a request time such
-as `…12:00:00.500` loses nothing; a row whose charge period has no length counts whole if its instant
-lies in the window.
+`@ e` and `offset o` are valid PromQL and work on cost selectors: `offset o` moves each window back by `o`,
+and `@ e` pins it to `(e − o − r, e − o]`, read once and reused at every step; no example relies on them.
+A row counts by the share of its charge period inside the window (D11), the overlap and the charge period
+both in milliseconds, so a request time such as `…12:00:00.500` loses nothing; a row whose charge period
+has no length counts whole if its instant lies in the window.
 
 | month-end report for November 2026, UTC | the request | the query | exact for |
 |---|---|---|---|
@@ -67,7 +68,7 @@ answers for it (T9); its window is §2's.
 | another function over `c[r]` | `<function> is not defined for a cost series; use sum_over_time` |
 | `c` inside a subquery | `subqueries are not supported on a cost series` |
 
-`QueryPlan` (`crates/pulsus-promql/src/plan.rs:975`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
+`QueryPlan` (`crates/pulsus-promql/src/plan.rs:1003`) gains `cost_leaves: Vec<CostLeaf>`, each with its node
 position, kind, amount, matchers (all but `cost_source`), the sources its `cost_source` matchers accept
 (none: `billed` only), its range `r`, its `@` and `offset` and, for sum and group, its rewritten grouping. A leaf with `@` is read once, its window ending at `e − o`, the
 one point serving every step; otherwise an instant query reads one point, `gi` 0, and a range query its grid, starting at
@@ -76,7 +77,7 @@ one point serving every step; otherwise an instant query reads one point, `gi` 0
 `by (L ∪ {BillingCurrency, cost_source})`, or `without (L ∖ {BillingCurrency, cost_source})`, or
 `by (BillingCurrency, cost_source)` when it had no grouping. A `sort` or `sort_desc` over cost is marked; a
 binary node with cost on exactly one side records which. The read cache's `shape_allowed`
-(`crates/pulsus-read/src/metrics/read_cache.rs:1333`) refuses a plan with a cost leaf (T11).
+(`crates/pulsus-read/src/metrics/read_cache.rs:1337`) refuses a plan with a cost leaf (T11).
 
 ## 4. Labels and matchers in SQL
 
@@ -132,8 +133,8 @@ and `[L12]` show it.
 
 ## 7. Mixed queries: one statement on one node, two on a cluster
 
-A query mixing cost and metrics is one statement on a single node and two on a cluster (Q8 as revised,
-§11). A query of cost alone or of metrics alone is one statement on both.
+A query mixing cost and metrics is one statement on a single node and two on a cluster (#923's Q8 as
+revised, §11). A query of cost alone or of metrics alone is one statement on both.
 
 | layout | statements | what they are |
 |---|---|---|
@@ -581,7 +582,7 @@ On one node `union`'s ClickHouse CPU median is 3 % (E7) and 3 % (E8) above `seve
 used 85 ms (E7) and 94 ms (E8) more ClickHouse CPU, about 30 %, with the quartiles apart**; the extra is
 in the initial query, which runs the cost part and the metric part's initial side together
 (`d9r3-e7-cluster-union-r5-s1`, 367 ms, against 128 ms and 141 ms for the two statements of `several`).
-The owner revised Q8 on this figure ("yes 2 statements", 2026-12-03): two statements on a cluster, one
+The owner revised #923's Q8 on this figure ("yes 2 statements", 2026-12-03): two statements on a cluster, one
 on a single node (T10, §7). E8 was measured in its earlier form, `rate` in place of `increase … / 3600`
 (`measure/sql/metric-e8-rate-*.sql`); both read the same counter over the same steps (inferred).
 
@@ -592,7 +593,7 @@ Each test is written first and fails before its part, over §10's fixtures and [
 
 | id | file | setup | assertion | expected | fails without the part because |
 |---|---|---|---|---|---|
-| Q1 | `crates/pulsus-read/tests/live_costql_query.rs` | F; point charges of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00 in another tenant | over F, `sum(sum_over_time(effective_cost[$__range]))` with the range November, then December, then 1 d ending 2026-11-10T12:00:00.500Z; `[$__interval]` from 2026-11-10T00:00:00.500Z at a 1 d step; E2's matcher, range November; November written `[30d] @ 1798761600 offset 31d`, instant and range; `sum(effective_cost)`, instant and range; a query with `during`; over the point charges, November | each answer | USD 200, EUR 10; USD 20; USD 90.001041666666, EUR 5.00005787037; each point the day before it, to the millisecond; USD 230, EUR 10; USD 200, EUR 10 at every step; `400` naming the range, both; `400`, a parse error; USD 2 | the request's range is not the window, `@` or `offset` is refused or read at `e`, seconds replace milliseconds, or a matcher ignores the window |
+| Q1 | `crates/pulsus-read/tests/live_costql_query.rs` | F; point charges of 1 at 2026-11-01 00:00 and 2 at 2026-12-01 00:00 in another tenant | over F, `sum(sum_over_time(effective_cost[$__range]))` with the range November, then December, then 1 d ending 2026-11-10T12:00:00.500Z; `[$__interval]` from 2026-11-10T00:00:00.500Z at a 1 d step; E2's matcher, range November; `sum(sum_over_time(effective_cost[$__range] @ end() offset 31d))` with `[$__range]` sent as `[30d]`, instant at `time=2027-01-01T00:00:00Z` and a range query ending there; `sum(effective_cost)`, instant and range; a query with `during`; over the point charges, November | each answer | USD 200, EUR 10; USD 20; USD 90.001041666666, EUR 5.00005787037; each point the day before it, to the millisecond; USD 230, EUR 10; USD 200, EUR 10 at every step; `400` naming the range, both; `400`, a parse error; USD 2 | the request's range is not the window, `@` or `offset` is refused or read at `e`, seconds replace milliseconds, or a matcher ignores the window |
 | Q2 | `crates/pulsus-promql/tests/costql_plan.rs` | each refusal of §3; `sum by (x)`, `sum without (BillingCurrency)`, `sum`, `group by (pod)`, `topk(5, …)` over `sum_over_time(c[$__range])`, with and without `@` and `offset` | message; leaf kind; rewritten grouping; the leaf's range, `@` and `offset` | §3's tables | no rules |
 | Q3 | `crates/pulsus-read/tests/live_costql_query.rs` | F, then the 1.4 shape | E1 to E4 through `/api/v1/query` and `query_range` | §9's answers; statements 1 each | no cost statement |
 | Q4 | same | E1 on F | the answer against SQL written by the test over `cost_usage_focus` | equal | — |
@@ -610,7 +611,7 @@ Each test is written first and fails before its part, over §10's fixtures and [
 
 | part | issue | builds | needs | accepted by |
 |---|---|---|---|---|
-| 2.2 | #925 | cost leaves, refusals and the grouping rewrite (§3); labels and matchers with the map join (§4); the cost statement and its pushed nodes (§5); the read-cache refusal; windows from the query, `@` and `offset` (§2) | ingest 1.1 | Q1–Q5, Q12 |
+| 2.2 | #925 | cost leaves, refusals and the grouping rewrite (§3); labels and matchers with the map join (§4); the cost statement and its pushed nodes (§5); the read-cache refusal; windows from the request, `@` and `offset` (§2) | ingest 1.1 | Q1–Q5, Q12 |
 | 2.3 | #925 | mixed queries, one statement on one node and two on a cluster (§7); evaluation (§8) | 2.2 | Q6–Q11 |
 | 3.2 | #926 | the estimate part (§6) | allocation 3.1 | E1t |
 
