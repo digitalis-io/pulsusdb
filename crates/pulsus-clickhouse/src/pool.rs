@@ -676,7 +676,19 @@ impl ChPool {
     /// exists (issue #803): a request run again after a server failure does
     /// not go back to that server, even once it is promoted again.
     pub(crate) fn bind_read_avoiding(&self, avoid: Option<usize>) -> usize {
-        let rr = self.next_rr_read.fetch_add(1, Ordering::Relaxed);
+        self.choose_read(self.next_rr_read.fetch_add(1, Ordering::Relaxed), avoid)
+    }
+
+    /// Issue #914: the endpoint [`Self::bind_read`] would bind now, leaving
+    /// the read rotation where it is, so an explain-only request does not
+    /// move the endpoint the next request binds.
+    pub(crate) fn peek_read(&self) -> usize {
+        self.choose_read(self.next_rr_read.load(Ordering::Relaxed), None)
+    }
+
+    /// The endpoint a read bound at rotation `rr` takes, never `avoid`
+    /// while another endpoint exists.
+    fn choose_read(&self, rr: u64, avoid: Option<usize>) -> usize {
         let states = self.endpoint_states(self.now_ms());
         let zone = preferred_zone(
             StatementClass::Read,
@@ -712,6 +724,13 @@ impl ChPool {
             binding: Some(b),
             _permit: permit,
         })
+    }
+
+    /// Issue #914: `b`'s endpoint client, as [`Self::get_bound`] hands it
+    /// out, with no permit taken and no selection recorded: for building a
+    /// request that is not sent.
+    pub(crate) fn bound_client(&self, b: &ReadBinding) -> clickhouse::Client {
+        self.endpoints[b.endpoint()].client.clone()
     }
 
     /// Whether an endpoint other than `idx` is healthy (issue #803): the

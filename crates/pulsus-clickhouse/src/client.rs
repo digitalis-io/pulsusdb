@@ -63,6 +63,15 @@ enum InsertPhase {
     MayHaveSent,
 }
 
+/// Issue #914: one statement a withholding client built and did not send:
+/// the body it would POST and every URL parameter of the request, in the
+/// order sent, a repeated key kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldStatement {
+    pub sql: String,
+    pub params: Vec<(String, String)>,
+}
+
 pub struct ChClient {
     pool: Arc<ChPool>,
     /// The endpoint every read of this client goes to (issue #803): bound
@@ -70,6 +79,9 @@ pub struct ChClient {
     read_binding: ReadBinding,
     default_timeout: Duration,
     consistency: ConsistencyConfig,
+    /// Issue #914: `Some` on a withholding client, the statements it built
+    /// and did not send.
+    withheld: Option<Arc<std::sync::Mutex<Vec<WithheldStatement>>>>,
 }
 
 impl ChClient {
@@ -92,6 +104,7 @@ impl ChClient {
             read_binding,
             default_timeout,
             consistency,
+            withheld: None,
         })
     }
 
@@ -118,6 +131,65 @@ impl ChClient {
             read_binding,
             default_timeout: query_timeout,
             consistency: ConsistencyConfig::default(),
+            withheld: None,
+        }
+    }
+
+    /// Issue #914: a withholding client over `pool` (see [`Self::withhold`]),
+    /// bound to the endpoint the next read would take without moving the
+    /// read rotation.
+    pub fn withholding_from_shared_pool(pool: Arc<ChPool>, query_timeout: Duration) -> Self {
+        let read_binding = ReadBinding::new(pool.peek_read());
+        Self {
+            pool,
+            read_binding,
+            default_timeout: query_timeout,
+            consistency: ConsistencyConfig::default(),
+            withheld: None,
+        }
+        .withhold()
+    }
+
+    /// Issue #914: this client builds each read's request and records it
+    /// instead of sending it: [`Self::query_stream`] records the body and
+    /// every URL parameter and answers [`ChError::NotSent`] with no lease
+    /// taken. Every other statement path answers `NotSent` and records
+    /// nothing.
+    pub fn withhold(mut self) -> Self {
+        self.withheld = Some(Arc::new(std::sync::Mutex::new(Vec::new())));
+        self
+    }
+
+    /// Issue #914: whether this client withholds its statements.
+    pub fn withholding(&self) -> bool {
+        self.withheld.is_some()
+    }
+
+    /// Issue #914: the statements this client withheld, in the order built.
+    pub fn withheld(&self) -> Vec<WithheldStatement> {
+        match &self.withheld {
+            Some(w) => w.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Issue #914: the statements this client withheld since the last
+    /// take, in the order built, and the record emptied; `Vec::new()` on a
+    /// client that sends.
+    pub fn take_withheld(&self) -> Vec<WithheldStatement> {
+        match &self.withheld {
+            Some(w) => std::mem::take(&mut *w.lock().unwrap_or_else(|p| p.into_inner())),
+            None => Vec::new(),
+        }
+    }
+
+    /// Issue #914: `Err(NotSent)` on a withholding client, for the
+    /// statement paths that record nothing.
+    fn refuse_withheld(&self) -> Result<(), ChError> {
+        if self.withholding() {
+            Err(ChError::NotSent)
+        } else {
+            Ok(())
         }
     }
 
@@ -165,6 +237,7 @@ impl ChClient {
     /// A read lease on this client's bound endpoint: the lease
     /// [`Self::query_stream`] takes.
     pub(crate) async fn lease_read(&self) -> Result<PooledConn<'_>, ChError> {
+        self.refuse_withheld()?;
         self.pool.get_bound(&self.read_binding).await
     }
 
@@ -316,6 +389,7 @@ impl ChClient {
     /// what a repeat would do. A server error keeps its code, so a
     /// statement may refuse itself with an error of its own choosing.
     pub async fn insert_select(&self, sql: &str, extra: &QuerySettings) -> Result<(), ChError> {
+        self.refuse_withheld()?;
         let conn = self.pool.get(StatementClass::Write).await?;
         let settings = Self::insert_settings_with(&self.consistency, self.default_timeout, extra);
         let q = settings.apply_to_query(conn.client().query(sql));
@@ -340,6 +414,7 @@ impl ChClient {
         parts: &[&[R]],
         extra: &QuerySettings,
     ) -> Result<(), ChError> {
+        self.refuse_withheld()?;
         let conn = self.pool.get(StatementClass::Write).await?;
         // Issue #114: the whole attached set — the server deadline plus,
         // when quorum is enabled, the quorum trio — is the single testable
@@ -428,6 +503,20 @@ impl ChClient {
         sql: &str,
         s: &QuerySettings,
     ) -> Result<ChRowStream<'_, R>, ChError> {
+        // Issue #914: a withholding client builds the request this read
+        // would send, from the same settings and the same vendored
+        // assembly, records it, and sends nothing.
+        if let Some(withheld) = &self.withheld {
+            let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
+            let (sql, params) = settings
+                .apply_to_query(self.pool.bound_client(&self.read_binding).query(sql))
+                .preview_fetch::<R>()?;
+            withheld
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(WithheldStatement { sql, params });
+            return Err(ChError::NotSent);
+        }
         let conn = self.lease_read().await?;
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
@@ -500,6 +589,7 @@ impl ChClient {
             .clone()
             .set("async_insert", 0)
             .with_max_execution_time(self.default_timeout);
+        self.refuse_withheld()?;
         let mut attempt = 0u32;
         loop {
             let conn = self.pool.get(StatementClass::Write).await?;
@@ -537,6 +627,7 @@ impl ChClient {
     /// layer (callers polling health typically re-invoke on their own
     /// cadence).
     pub async fn ping(&self) -> Result<(), ChError> {
+        self.refuse_withheld()?;
         self.pool.ping().await
     }
 }
@@ -1012,5 +1103,61 @@ mod tests {
         crate::pool::promote_for_test(&pool, 0);
         c.rebind_avoiding(Some(0));
         assert_eq!(c.lease_read().await.expect("lease").endpoint(), 1);
+    }
+
+    // ---- issue #914: a withholding client sends nothing ----
+
+    /// U2: every statement path other than a read is refused before it
+    /// reaches the pool, and nothing is recorded for it.
+    #[tokio::test]
+    async fn a_withholding_client_sends_no_write_execute_or_ping() {
+        let pool = pool3();
+        let c = ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let before = counts(&pool);
+        let executed = c
+            .execute(
+                "SELECT 1",
+                &QuerySettings::new(),
+                Idempotency::NonIdempotent,
+            )
+            .await;
+        assert!(
+            matches!(executed, Err(ChError::NotSent)),
+            "execute: {executed:?}"
+        );
+        let selected = c.insert_select("SELECT 1", &QuerySettings::new()).await;
+        assert!(
+            matches!(selected, Err(ChError::NotSent)),
+            "insert_select: {selected:?}"
+        );
+        let inserted = c.insert_block::<StringRow>("t", &[]).await;
+        assert!(
+            matches!(inserted, Err(ChError::NotSent)),
+            "insert_block: {inserted:?}"
+        );
+        let pinged = c.ping().await;
+        assert!(matches!(pinged, Err(ChError::NotSent)), "ping: {pinged:?}");
+        assert_eq!(counts(&pool), before, "no lease was taken");
+        assert_eq!(c.withheld(), Vec::new(), "nothing recorded");
+    }
+
+    /// U10: building a withholding client leaves the read rotation where
+    /// it was, so the next ordinary request binds where it would have.
+    #[test]
+    fn a_withholding_client_leaves_the_read_rotation_alone() {
+        let x = {
+            let pool = pool2();
+            let x = pool.bind_read();
+            let _w =
+                ChClient::withholding_from_shared_pool(Arc::clone(&pool), Duration::from_secs(5));
+            let y = pool.bind_read();
+            assert_ne!(y, x, "the next bind takes the endpoint after {x}");
+            x
+        };
+        // Control: an ordinary client between the two binds moves it.
+        let pool = pool2();
+        assert_eq!(pool.bind_read(), x);
+        let _c = client(&pool);
+        assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
     }
 }

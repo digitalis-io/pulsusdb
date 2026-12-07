@@ -37,6 +37,9 @@ pub(crate) fn router(
         .route("/admin/setup", get(setup::form).post(setup::submit))
         .route("/admin/setup/file", post(setup::file))
         .route("/admin/admin.css", get(pages::css))
+        .route_layer(axum::middleware::from_fn(
+            crate::middleware::explain_only_gate,
+        ))
         .layer(page_auth);
     let api = Router::new()
         .route("/admin/api/v1/status", get(api::status))
@@ -46,6 +49,9 @@ pub(crate) fn router(
         .route("/admin/api/v1/setup/bundle", post(api::setup_bundle))
         .route("/admin/api/v1/cluster", get(api::cluster))
         .route("/admin/api/v1/cluster/leave", post(api::cluster_leave))
+        .route_layer(axum::middleware::from_fn(
+            crate::middleware::explain_only_gate,
+        ))
         .layer(api_auth);
     let router = pages
         .merge(api)

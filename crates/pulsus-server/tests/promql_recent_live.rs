@@ -18,6 +18,8 @@
 //! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_live
 //! ```
 
+#[path = "support/explain_only.rs"]
+mod explain_only;
 #[path = "support/live_db.rs"]
 mod live_db;
 
@@ -1050,6 +1052,44 @@ async fn sr_http_a_range_request_is_served_from_memory() {
         assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 1, "A");
         assert_eq!(statement_count(&r.db, &query_id(&rz)).await, 1, "Z");
     }
+    // Issue #914: explain-only on the same range names the memory route's
+    // verdict and sends nothing.
+    let only = [("X-Pulsus-Explain", "only")];
+    let before = r.a.range_outcomes();
+    let ro = r.a.query_range(q, t - 20_000, t, 5, "", &only);
+    assert_eq!(r.a.range_outcomes(), before, "explain-only counts nothing");
+    let e = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(e["memory"], "candidate", "{e}");
+    assert_eq!(
+        explain_only::undetermined(&e).first().map(String::as_str),
+        Some("memory: these statements are sent only if the memory route declines"),
+        "{e}"
+    );
+    assert!(!explain_only::listed(&e).is_empty(), "{e}");
+    // A is the only member of its cluster: a miss asks no other member, so
+    // the preview has no peer entry (S11-http has the multi-member case).
+    assert_eq!(e["read_cache"], "miss", "{e}");
+    assert!(
+        !explain_only::undetermined(&e)
+            .iter()
+            .any(|u| u == pulsus_read::metrics::read_cache::PEER_ENTRY),
+        "A lists no other member: {e}"
+    );
+    assert_eq!(ro.header("x-pulsus-recent"), None);
+    assert_eq!(
+        statement_count(&r.db, &query_id(&ro)).await,
+        0,
+        "explain-only"
+    );
+    let ro = r.a.query_range(q, t - 20_000, t, 5, "&stats=all", &only);
+    let e = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(e["memory"], "declined:request", "{e}");
+    assert!(
+        !explain_only::undetermined(&e)
+            .iter()
+            .any(|u| u.starts_with("memory:")),
+        "{e}"
+    );
 }
 
 /// **Sr-kept**: a range request the read cache answers from kept points
@@ -1074,6 +1114,19 @@ async fn sr_kept_a_fully_kept_answer_counts_nothing() {
     assert_eq!(ra.header("x-pulsus-recent"), None);
     assert_eq!(moved(&before, &after), [], "nothing counted");
     assert_eq!(statement_count(&r.db, &query_id(&ra)).await, 0);
+    // Issue #914: explain-only with `stats` on the covered range lists
+    // nothing, as the plain request sends nothing (D13).
+    let ro = r.a.query_range(
+        "m",
+        t0 - 3_600_000,
+        t0,
+        60,
+        "&stats=all",
+        &[("X-Pulsus-Explain", "only")],
+    );
+    let e = explain_only::explain_of(ro.status, &ro.body);
+    assert_eq!(e["read_cache"], "covered", "{e}");
+    assert_eq!(explain_only::listed(&e), Vec::new(), "{e}");
 }
 
 /// **S14r**: a range evaluation from memory is not refused for

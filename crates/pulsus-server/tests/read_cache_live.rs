@@ -20,6 +20,8 @@
 //! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test read_cache_live
 //! ```
 
+#[path = "support/explain_only.rs"]
+mod explain_only;
 #[path = "support/live_db.rs"]
 mod live_db;
 
@@ -2433,4 +2435,149 @@ async fn w3_a_recreated_database_is_read_whole() {
         !text.contains("t_end >="),
         "W3: the poll after the identity change reads whole: {text}"
     );
+}
+
+/// Issue #914 (L28e): an explain-only range request follows the cache's own
+/// decision and changes nothing: a range the kept points cover lists no
+/// statement, a hit lists the tail's statements whether or not `stats` is
+/// set, and the plain request after them is still a hit that extends the
+/// entry. A's label cache lists tenant `a`'s series before the first
+/// request, so every tail reads the listed series in one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l28_explain_only_follows_the_cache() {
+    use explain_only::{check_s, explain_of, listed, plain_statements, rows_of};
+    skip_unless_live!();
+    let a_port: u16 = 31_561;
+    let b_port: u16 = 31_562;
+    let r = rig(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_l28e_it")).await,
+        a_port,
+        b_port,
+        &[],
+    )
+    .await;
+    let send = |range: Range<'_>, only: bool| {
+        let path = format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step={}{}",
+            encode(range.q),
+            secs(range.start),
+            secs(range.end),
+            secs(range.step),
+            range.extra
+        );
+        let mut headers = vec![("X-Scope-OrgID", range.tenant)];
+        if only {
+            headers.push(("X-Pulsus-Explain", "only"));
+        }
+        http(r.a.port, "GET", &path, &headers, b"")
+    };
+    let id = |resp: &Resp| {
+        resp.header("x-pulsus-query-id")
+            .expect("an X-Pulsus-Query-Id")
+            .to_string()
+    };
+    let without_comment = |l: Vec<explain_only::Listed>| -> Vec<explain_only::Listed> {
+        l.into_iter()
+            .map(|mut s| {
+                s.settings.retain(|(k, _)| k != "log_comment");
+                s
+            })
+            .collect()
+    };
+
+    let range = r.times.l1("rate(rc_total[5m])");
+    // 0: tenant `a` is in use on A and A's label cache lists its 20
+    // `rc_total` series. Until a pass has committed for the tenant the
+    // cache is cold, and a tail resolves by the fallback read and then
+    // reads labels: two statements, decided by timing. Warm, it is one.
+    let warm = format!(
+        "/api/v1/query?query=rc_total&time={}",
+        secs(range.end + STEP)
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let probe = http(
+            r.a.port,
+            "GET",
+            &warm,
+            &[("X-Scope-OrgID", "a"), ("X-Pulsus-Explain", "1")],
+            b"",
+        );
+        if probe.status == 200 && probe.body.contains("label cache: 20 matching series") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "step 0: A's label cache never listed tenant a's series: {}",
+            probe.body
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // 1: the plain request is kept through c1.
+    let first = send(range, false);
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.cache(), "miss", "step 1");
+    let c1 = first.through().expect("a kept point");
+
+    // 2: a range ending at c1 is covered.
+    let covered = send(Range { end: c1, ..range }, true);
+    let e2 = explain_of(covered.status, &covered.body);
+    assert_eq!(e2["read_cache"], "covered", "step 2: {e2}");
+    assert_eq!(listed(&e2), Vec::new(), "step 2");
+    assert_eq!(e2["routing"], serde_json::Value::Null, "step 2");
+    assert_eq!(rows_of(&r.db, &id(&covered)).await, 0, "step 2 sent");
+
+    // 3 and 4: one step later is a hit, with or without `stats`.
+    let shifted = range.shifted(STEP);
+    let hit = send(shifted, true);
+    let e3 = explain_of(hit.status, &hit.body);
+    assert_eq!(e3["read_cache"], "hit", "step 3: {e3}");
+    let hit_stats = send(shifted.extra("&stats=all"), true);
+    let e4 = explain_of(hit_stats.status, &hit_stats.body);
+    assert_eq!(e4["read_cache"], "hit", "step 4: {e4}");
+    assert_eq!(
+        without_comment(listed(&e4)),
+        without_comment(listed(&e3)),
+        "step 4: the same statements as step 3"
+    );
+
+    // 5: the plain request is still a hit, and extends the entry.
+    let plain = send(shifted, false);
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    assert_eq!(plain.cache(), "hit", "step 5: the cache is as it was");
+    assert!(
+        plain.through().is_some_and(|t| t > c1),
+        "step 5: the entry is extended past {c1}: {:?}",
+        plain.through()
+    );
+    let sent = plain_statements(&r.db, &id(&plain)).await;
+    let listed3 = listed(&e3);
+    // The cache lists the tail's series, so the plain tail is one read and
+    // the preview lists it with nothing undetermined.
+    assert_eq!(
+        sent.len(),
+        1,
+        "step 5's plain tail: one read of the listed series: {sent:?}"
+    );
+    check_s("step 3", &listed3, &id(&hit), &sent, &id(&plain), 1);
+    assert!(
+        e3["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .any(|st| st["sql"] == "label cache: 20 matching series"),
+        "step 3: {e3}"
+    );
+    assert_eq!(
+        explain_only::undetermined(&e3),
+        Vec::<String>::new(),
+        "step 3: {e3}"
+    );
+
+    // 6: once extended, the same range is covered, `stats` or not.
+    let after = send(shifted.extra("&stats=all"), true);
+    let e6 = explain_of(after.status, &after.body);
+    assert_eq!(e6["read_cache"], "covered", "step 6: {e6}");
+    assert_eq!(listed(&e6), Vec::new(), "step 6");
 }

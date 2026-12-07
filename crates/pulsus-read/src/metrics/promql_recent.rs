@@ -30,7 +30,7 @@ use pulsus_recent::promql::{GatherCounts, Gathered, PromqlStore, Read, Value};
 use pulsus_recent::wire::{self, AnswerSink, AnswerStatus, ReadCounts};
 
 use super::exec::{EvalPhase, MetricQueryParams, MetricsEngine, PeerEvent, PlanFacts};
-use super::labels::{CompiledMatchers, FallbackReason, LabelledResolution};
+use super::labels::{Access, CompiledMatchers, FallbackReason, LabelledResolution, ListingMark};
 use super::matcher::{DataWindow, MatchOp};
 use super::sample_rows::{HistSampleRow, SampleRow};
 use crate::logql::error::ReadError;
@@ -105,6 +105,31 @@ impl Outcome {
 
     fn index(self) -> usize {
         self as usize
+    }
+}
+
+/// Issue #914: what the memory route would do with an explain-only request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    /// The server has no memory route.
+    Off,
+    /// Nothing is evaluated, or the plan reads no selector.
+    NoSelector,
+    /// Every check passes: the route runs, and its own run decides.
+    Candidate,
+    /// A check sends the request to ClickHouse.
+    Declined(Outcome),
+}
+
+impl Memory {
+    /// The `memory` value of an explain-only answer.
+    pub fn label(self) -> String {
+        match self {
+            Memory::Off => "off".to_string(),
+            Memory::NoSelector => "none".to_string(),
+            Memory::Candidate => "candidate".to_string(),
+            Memory::Declined(o) => format!("declined:{}", o.label()),
+        }
     }
 }
 
@@ -787,6 +812,369 @@ pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> V
     }
 }
 
+/// Why the memory route's checks send a request elsewhere: a decline with
+/// its outcome, or a refusal answered to the client.
+enum Decline {
+    Out(Outcome),
+    Refused(ReadError),
+}
+
+/// What the checks before the slot (steps 3 to 5a) hand the rest of the
+/// route: each selector's name-matcher verdict, the membership view, the
+/// removal floor, and whether no other member is asked.
+struct Prechecked {
+    name_match: NameMatch,
+    view: Option<Arc<View>>,
+    floor: i64,
+    alone: bool,
+}
+
+/// What the memory route's resolution (steps 5 and 6) hands the rest of
+/// the route: the selectors, the ones that read a series, where the
+/// resolving snapshot is, and the time step 6 checked.
+struct Checked<'p> {
+    selected: Vec<Selected<'p>>,
+    of_read: Vec<usize>,
+    mark: ListingMark,
+    now: i64,
+}
+
+/// Each selector's verdict on its own name matchers, `None` with no single
+/// metric name.
+type NameMatch = Vec<Option<Result<bool, FallbackReason>>>;
+
+impl MetricsEngine {
+    /// Issue #914: what the memory route would do with `expr` over `p` on
+    /// this server now: its checks run through the label cache's `Preview`
+    /// access, with no slot taken, nothing counted and nothing read.
+    pub(super) fn memory_verdict(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        expr: &Expr,
+        p: &MetricQueryParams,
+        stats: bool,
+    ) -> Memory {
+        let kind = if p.step_ms == 0 {
+            Kind::Instant
+        } else {
+            Kind::Range
+        };
+        let plan = pulsus_promql::plan(
+            expr,
+            p.plan_params(self.config.experimental_functions, self.lookback_ms),
+        );
+        if plan.as_ref().is_ok_and(|plan| plan.selectors.is_empty()) {
+            return Memory::NoSelector;
+        }
+        if stats {
+            return Memory::Declined(Outcome::Request);
+        }
+        let Ok(plan) = plan else {
+            return Memory::Declined(Outcome::Error);
+        };
+        let checked = self
+            .recent_prechecks(route, tenant, &plan, p, kind, Access::Preview)
+            .and_then(|pre| {
+                self.recent_resolve(
+                    route,
+                    tenant,
+                    &plan,
+                    &pre.name_match,
+                    pre.floor,
+                    kind,
+                    Access::Preview,
+                )
+            });
+        match checked {
+            Ok(_) => Memory::Candidate,
+            Err(Decline::Out(outcome)) => Memory::Declined(outcome),
+            Err(Decline::Refused(_)) => Memory::Declined(Outcome::Error),
+        }
+    }
+
+    /// Steps 3 to 5a of the route, before a slot: the rollup check, the
+    /// membership view, this server's bound, the other members' readiness,
+    /// and the selectors only the database can resolve. Counts nothing
+    /// itself.
+    fn recent_prechecks(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        plan: &pulsus_promql::QueryPlan,
+        p: &MetricQueryParams,
+        kind: Kind,
+        access: Access,
+    ) -> Result<Prechecked, Decline> {
+        // 3 (Q2): an instant request by its smallest selector range; a range
+        // evaluation by the whole request's span, as today's routing reads.
+        if let Some(levels) = self
+            .rollup_levels
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .filter(|l| !l.levels.is_empty())
+        {
+            let routed = match kind {
+                Kind::Instant => super::rollup::instant_resolution(plan, &levels).is_some(),
+                Kind::Range => {
+                    super::exec::request_grid_routing(plan, p, Some(levels), self.request.as_ref())
+                        .is_some()
+                }
+            };
+            if routed {
+                return Err(Decline::Out(Outcome::Rollup));
+            }
+        }
+        // Per selector, whether its own name matchers keep its metric name:
+        // decided once, here, for the checks below and for resolution.
+        let name_match: Vec<Option<Result<bool, FallbackReason>>> = plan
+            .selectors
+            .iter()
+            .map(|sel| {
+                sel.metric_name
+                    .as_deref()
+                    .map(|name| super::labels::concrete_name_matches(&sel.name_matchers, name))
+            })
+            .collect();
+        // The membership view: the request's, taken once by its handler, or
+        // the current one (issue #948).
+        let view: Option<Arc<View>> = route
+            .peers()
+            .map(|peers| p.peer_view.clone().unwrap_or_else(|| peers.view()));
+        // Rows a removed member held are stamped before its floor.
+        let floor = view.as_ref().map_or(i64::MIN, |v| v.floor_ms);
+        // No other member is asked.
+        let alone = view.as_ref().is_none_or(|v| v.asked.is_empty());
+        // 3b (Q3): this server's bound, before any label cache read and
+        // before a slot, so a cold request resolves its selectors once and
+        // never waits for a slot it cannot use.
+        let bound = route
+            .store
+            .complete_since(tenant.as_str(), now_ms())
+            .max(floor);
+        let below = plan
+            .selectors
+            .iter()
+            .zip(&name_match)
+            .any(|(sel, matched)| {
+                let lo = match kind {
+                    Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,
+                    Kind::Range => sel.memory_window(&plan.params).0,
+                };
+                matched.as_ref().is_some_and(|m| !matches!(m, Ok(false))) && lo < bound
+            });
+        if below {
+            return Err(Decline::Out(Outcome::Incomplete));
+        }
+        // 4 (Q4): this server is accepted, and every other member answered
+        // within the last 5 s with this build.
+        if let Some(view) = &view
+            && !view.fresh(now_ms())
+        {
+            return Err(Decline::Out(Outcome::Peers));
+        }
+        // 5a (Q1), before the slot and with no label read: a selector with
+        // no single metric name, whose name matchers only the database can
+        // decide, or that reads its metric with a regex only the database
+        // can decide, declines (`resolution`), so a query ClickHouse answers
+        // never waits for a slot.
+        // Resolution reads the selectors in order, and refuses a pattern past
+        // the compile ceiling it meets before any of these declines: the
+        // first selector that declines here is checked against the patterns
+        // resolution compiles before it.
+        let mut declines: Option<(usize, usize)> = None;
+        for (i, (sel, matched)) in plan.selectors.iter().zip(&name_match).enumerate() {
+            let cut = match matched {
+                Some(Err(FallbackReason::RegexTooLarge { .. })) => break,
+                Some(Ok(false)) => None,
+                None | Some(Err(_)) => Some(0),
+                Some(Ok(true)) => sel.matchers.iter().position(|m| {
+                    matches!(m.op, MatchOp::Re | MatchOp::Nre)
+                        && super::re2_authority::pattern_requires_re2_authority(&m.value)
+                }),
+            };
+            if let Some(cut) = cut {
+                declines = Some((i, cut));
+                break;
+            }
+        }
+        if let Some((i, cut)) = declines {
+            let earlier: Vec<&[super::matcher::LabelMatcher]> = plan.selectors[..i]
+                .iter()
+                .zip(&name_match)
+                .filter(|(_, matched)| matches!(matched, Some(Ok(true))))
+                .map(|(sel, _)| sel.matchers.as_slice())
+                .chain(std::iter::once(&plan.selectors[i].matchers[..cut]))
+                .collect();
+            let has_regex = earlier
+                .iter()
+                .flat_map(|ms| ms.iter())
+                .any(|m| matches!(m.op, MatchOp::Re | MatchOp::Nre));
+            let past_ceiling = if has_regex {
+                self.resolver.with_snapshot_in(access, tenant, |snap| {
+                    earlier.iter().find_map(|ms| match snap.compile(ms) {
+                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            snap.count_regex_unsupported();
+                            Some(detail)
+                        }
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(detail) = past_ceiling {
+                return Err(Decline::Refused(too_large(detail)));
+            }
+            return Err(Decline::Out(Outcome::Resolution));
+        }
+        Ok(Prechecked {
+            name_match,
+            view,
+            floor,
+            alone,
+        })
+    }
+
+    /// Steps 5 and 6 of the route, after the slot: every selector resolved
+    /// from one label snapshot, then this server's bound and the removal
+    /// floor for every read. Counts nothing itself.
+    #[allow(clippy::too_many_arguments)]
+    fn recent_resolve<'p>(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        plan: &'p pulsus_promql::QueryPlan,
+        name_match: &[Option<Result<bool, FallbackReason>>],
+        floor: i64,
+        kind: Kind,
+        access: Access,
+    ) -> Result<Checked<'p>, Decline> {
+        // 5 (Q1), guard 1: every selector names one metric and the label
+        // cache lists its series. The guard ends with this call.
+        // A matcher pattern past the regex compile ceiling: no server can
+        // evaluate it in memory, and it is refused to the client.
+        let mut refused: Option<ReadError> = None;
+        let resolved = self.resolver.with_snapshot_in(access, tenant, |snap| {
+            let mut selected = Vec::with_capacity(plan.selectors.len());
+            for (sel, matched) in plan.selectors.iter().zip(name_match) {
+                let (Some(name), Some(matched)) = (sel.metric_name.as_deref(), matched) else {
+                    return Err(Outcome::Resolution);
+                };
+                let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
+                // A range evaluation reads each selector's required window.
+                let (read_lo, read_hi, hist_rule) = match kind {
+                    Kind::Instant => (lo, hi, false),
+                    Kind::Range => {
+                        let (w_lo, w_hi) = sel.memory_window(&plan.params);
+                        (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
+                    }
+                };
+                // Each regex compiled once for the request, before
+                // resolution: resolution and the check of the other
+                // servers' ids below both use it, and a pattern past the
+                // compile ceiling is refused though no series reaches it.
+                let (pairs, name_prefix, compiled) = match matched.clone() {
+                    Ok(true) => {
+                        let compiled = match snap.compile(&sel.matchers) {
+                            Ok(c) => c,
+                            Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                // Refused here, so the label cache's
+                                // own resolution never counts it.
+                                snap.count_regex_unsupported();
+                                refused = Some(too_large(detail));
+                                return Err(Outcome::Error);
+                            }
+                            Err(_) => return Err(Outcome::Resolution),
+                        };
+                        match snap.resolve_compiled(
+                            name,
+                            &compiled,
+                            DataWindow {
+                                start_ms: lo,
+                                end_ms: hi,
+                            },
+                        ) {
+                            LabelledResolution::Series(pairs) => {
+                                // The read path's `info()` cap, refused
+                                // as it refuses it, before any read.
+                                if sel.info_family
+                                    && let Some(reason) = super::exec::info_cardinality_bound(
+                                        pairs.len(),
+                                        self.config.max_info_series,
+                                    )
+                                {
+                                    refused = Some(ReadError::QueryTooBroad(reason));
+                                    return Err(Outcome::Error);
+                                }
+                                (
+                                    pairs,
+                                    Some(pulsus_model::series_name_prefix(name)),
+                                    Some(compiled),
+                                )
+                            }
+                            LabelledResolution::SqlFallback { .. } => {
+                                return Err(Outcome::Resolution);
+                            }
+                        }
+                    }
+                    // The selector reads no series.
+                    Ok(false) => (Vec::new(), None, None),
+                    Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                        snap.count_regex_unsupported();
+                        refused = Some(too_large(detail));
+                        return Err(Outcome::Error);
+                    }
+                    Err(_) => return Err(Outcome::Resolution),
+                };
+                let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
+                ids.sort_unstable();
+                selected.push(Selected {
+                    id: sel.id,
+                    name: name.to_string(),
+                    compiled,
+                    ids,
+                    labels: pairs.into_iter().collect(),
+                    lo: read_lo,
+                    hi: read_hi,
+                    hist_rule,
+                    name_prefix,
+                });
+            }
+            // Where the resolving snapshot is, so guard 2 can tell the
+            // series it listed from the ones listed since.
+            let mark = snap.mark();
+            if let Some(hook) = &self.recent_resolution_hook {
+                hook();
+            }
+            Ok((selected, mark))
+        });
+        if let Some(e) = refused {
+            return Err(Decline::Refused(e));
+        }
+        let (selected, mark) = match resolved {
+            Ok(resolved) => resolved,
+            Err(outcome) => return Err(Decline::Out(outcome)),
+        };
+        // The reads: every selector that reads a series.
+        let of_read: Vec<usize> = (0..selected.len())
+            .filter(|&i| selected[i].name_prefix.is_some())
+            .collect();
+        let now = now_ms();
+        // 6 (Q3): this server's bound, and the removal floor.
+        let bound = route.store.complete_since(tenant.as_str(), now).max(floor);
+        if of_read.iter().any(|&i| selected[i].lo < bound) {
+            return Err(Decline::Out(Outcome::Incomplete));
+        }
+        Ok(Checked {
+            selected,
+            of_read,
+            mark,
+            now,
+        })
+    }
+}
+
 impl MetricsEngine {
     /// An instant request or range evaluation answered from memory — this
     /// server's and every other listed server's — or declined.
@@ -844,128 +1232,17 @@ impl MetricsEngine {
         if plan.selectors.is_empty() {
             return Ok(None);
         }
-        // 3 (Q2): an instant request by its smallest selector range; a range
-        // evaluation by the whole request's span, as today's routing reads.
-        if let Some(levels) = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty())
-        {
-            let routed = match kind {
-                Kind::Instant => super::rollup::instant_resolution(&plan, &levels).is_some(),
-                Kind::Range => {
-                    super::exec::request_grid_routing(&plan, p, Some(levels), self.request.as_ref())
-                        .is_some()
-                }
-            };
-            if routed {
-                return decline(Outcome::Rollup);
-            }
-        }
-        // Per selector, whether its own name matchers keep its metric name:
-        // decided once, here, for the checks below and for resolution.
-        let name_match: Vec<Option<Result<bool, FallbackReason>>> = plan
-            .selectors
-            .iter()
-            .map(|sel| {
-                sel.metric_name
-                    .as_deref()
-                    .map(|name| super::labels::concrete_name_matches(&sel.name_matchers, name))
-            })
-            .collect();
-        // The membership view: the request's, taken once by its handler, or
-        // the current one (issue #948).
-        let view: Option<Arc<View>> = route
-            .peers()
-            .map(|peers| p.peer_view.clone().unwrap_or_else(|| peers.view()));
-        // Rows a removed member held are stamped before its floor.
-        let floor = view.as_ref().map_or(i64::MIN, |v| v.floor_ms);
-        // No other member is asked.
-        let alone = view.as_ref().is_none_or(|v| v.asked.is_empty());
-        // 3b (Q3): this server's bound, before any label cache read and
-        // before a slot, so a cold request resolves its selectors once and
-        // never waits for a slot it cannot use.
-        let bound = route
-            .store
-            .complete_since(tenant.as_str(), now_ms())
-            .max(floor);
-        let below = plan
-            .selectors
-            .iter()
-            .zip(&name_match)
-            .any(|(sel, matched)| {
-                let lo = match kind {
-                    Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,
-                    Kind::Range => sel.memory_window(&plan.params).0,
-                };
-                matched.as_ref().is_some_and(|m| !matches!(m, Ok(false))) && lo < bound
-            });
-        if below {
-            return decline(Outcome::Incomplete);
-        }
-        // 4 (Q4): this server is accepted, and every other member answered
-        // within the last 5 s with this build.
-        if let Some(view) = &view
-            && !view.fresh(now_ms())
-        {
-            return decline(Outcome::Peers);
-        }
-        // 5a (Q1), before the slot and with no label read: a selector with
-        // no single metric name, whose name matchers only the database can
-        // decide, or that reads its metric with a regex only the database
-        // can decide, declines (`resolution`), so a query ClickHouse answers
-        // never waits for a slot.
-        // Resolution reads the selectors in order, and refuses a pattern past
-        // the compile ceiling it meets before any of these declines: the
-        // first selector that declines here is checked against the patterns
-        // resolution compiles before it.
-        let mut declines: Option<(usize, usize)> = None;
-        for (i, (sel, matched)) in plan.selectors.iter().zip(&name_match).enumerate() {
-            let cut = match matched {
-                Some(Err(FallbackReason::RegexTooLarge { .. })) => break,
-                Some(Ok(false)) => None,
-                None | Some(Err(_)) => Some(0),
-                Some(Ok(true)) => sel.matchers.iter().position(|m| {
-                    matches!(m.op, MatchOp::Re | MatchOp::Nre)
-                        && super::re2_authority::pattern_requires_re2_authority(&m.value)
-                }),
-            };
-            if let Some(cut) = cut {
-                declines = Some((i, cut));
-                break;
-            }
-        }
-        if let Some((i, cut)) = declines {
-            let earlier: Vec<&[super::matcher::LabelMatcher]> = plan.selectors[..i]
-                .iter()
-                .zip(&name_match)
-                .filter(|(_, matched)| matches!(matched, Some(Ok(true))))
-                .map(|(sel, _)| sel.matchers.as_slice())
-                .chain(std::iter::once(&plan.selectors[i].matchers[..cut]))
-                .collect();
-            let has_regex = earlier
-                .iter()
-                .flat_map(|ms| ms.iter())
-                .any(|m| matches!(m.op, MatchOp::Re | MatchOp::Nre));
-            let past_ceiling = if has_regex {
-                self.resolver.with_snapshot(tenant, |snap| {
-                    earlier.iter().find_map(|ms| match snap.compile(ms) {
-                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                            snap.count_regex_unsupported();
-                            Some(detail)
-                        }
-                        _ => None,
-                    })
-                })
-            } else {
-                None
-            };
-            if let Some(detail) = past_ceiling {
-                return fail(too_large(detail));
-            }
-            return decline(Outcome::Resolution);
-        }
+        // 3 to 5a: the checks before a slot.
+        let Prechecked {
+            name_match,
+            view,
+            floor,
+            alone,
+        } = match self.recent_prechecks(route, tenant, &plan, p, kind, self.access) {
+            Ok(c) => c,
+            Err(Decline::Out(outcome)) => return decline(outcome),
+            Err(Decline::Refused(e)) => return fail(e),
+        };
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
@@ -988,117 +1265,26 @@ impl MetricsEngine {
         let mut first_send: Option<std::time::Instant> = None;
         let mut again = false;
         let (selected, mut rows) = 'attempt: loop {
-            // 5 (Q1), guard 1: every selector names one metric and the label
-            // cache lists its series. The guard ends with this call.
-            // A matcher pattern past the regex compile ceiling: no server can
-            // evaluate it in memory, and it is refused to the client.
-            let mut refused: Option<ReadError> = None;
+            // 5 and 6: the selectors resolved, and this server's bound.
             route.resolutions.fetch_add(1, Ordering::Relaxed);
-            let resolved = self.resolver.with_snapshot(tenant, |snap| {
-                let mut selected = Vec::with_capacity(plan.selectors.len());
-                for (sel, matched) in plan.selectors.iter().zip(&name_match) {
-                    let (Some(name), Some(matched)) = (sel.metric_name.as_deref(), matched) else {
-                        return Err(Outcome::Resolution);
-                    };
-                    let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
-                    // A range evaluation reads each selector's required window.
-                    let (read_lo, read_hi, hist_rule) = match kind {
-                        Kind::Instant => (lo, hi, false),
-                        Kind::Range => {
-                            let (w_lo, w_hi) = sel.memory_window(&plan.params);
-                            (w_lo, w_hi, sel.histogram_stats && w_lo > lo)
-                        }
-                    };
-                    // Each regex compiled once for the request, before
-                    // resolution: resolution and the check of the other
-                    // servers' ids below both use it, and a pattern past the
-                    // compile ceiling is refused though no series reaches it.
-                    let (pairs, name_prefix, compiled) = match matched.clone() {
-                        Ok(true) => {
-                            let compiled = match snap.compile(&sel.matchers) {
-                                Ok(c) => c,
-                                Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                                    // Refused here, so the label cache's
-                                    // own resolution never counts it.
-                                    snap.count_regex_unsupported();
-                                    refused = Some(too_large(detail));
-                                    return Err(Outcome::Error);
-                                }
-                                Err(_) => return Err(Outcome::Resolution),
-                            };
-                            match snap.resolve_compiled(
-                                name,
-                                &compiled,
-                                DataWindow {
-                                    start_ms: lo,
-                                    end_ms: hi,
-                                },
-                            ) {
-                                LabelledResolution::Series(pairs) => {
-                                    // The read path's `info()` cap, refused
-                                    // as it refuses it, before any read.
-                                    if sel.info_family
-                                        && let Some(reason) = super::exec::info_cardinality_bound(
-                                            pairs.len(),
-                                            self.config.max_info_series,
-                                        )
-                                    {
-                                        refused = Some(ReadError::QueryTooBroad(reason));
-                                        return Err(Outcome::Error);
-                                    }
-                                    (
-                                        pairs,
-                                        Some(pulsus_model::series_name_prefix(name)),
-                                        Some(compiled),
-                                    )
-                                }
-                                LabelledResolution::SqlFallback { .. } => {
-                                    return Err(Outcome::Resolution);
-                                }
-                            }
-                        }
-                        // The selector reads no series.
-                        Ok(false) => (Vec::new(), None, None),
-                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                            snap.count_regex_unsupported();
-                            refused = Some(too_large(detail));
-                            return Err(Outcome::Error);
-                        }
-                        Err(_) => return Err(Outcome::Resolution),
-                    };
-                    let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
-                    ids.sort_unstable();
-                    selected.push(Selected {
-                        id: sel.id,
-                        name: name.to_string(),
-                        compiled,
-                        ids,
-                        labels: pairs.into_iter().collect(),
-                        lo: read_lo,
-                        hi: read_hi,
-                        hist_rule,
-                        name_prefix,
-                    });
-                }
-                // Where the resolving snapshot is, so guard 2 can tell the
-                // series it listed from the ones listed since.
-                let mark = snap.mark();
-                if let Some(hook) = &self.recent_resolution_hook {
-                    hook();
-                }
-                Ok((selected, mark))
-            });
-            if let Some(e) = refused {
-                return fail(e);
-            }
-            let (selected, mark) = match resolved {
-                Ok(resolved) => resolved,
-                Err(outcome) => return decline(outcome),
+            let Checked {
+                selected,
+                of_read,
+                mark,
+                now,
+            } = match self.recent_resolve(
+                route,
+                tenant,
+                &plan,
+                &name_match,
+                floor,
+                kind,
+                self.access,
+            ) {
+                Ok(c) => c,
+                Err(Decline::Out(outcome)) => return decline(outcome),
+                Err(Decline::Refused(e)) => return fail(e),
             };
-            // The reads: every selector that reads a series.
-            let of_read: Vec<usize> = (0..selected.len())
-                .filter(|&i| selected[i].name_prefix.is_some())
-                .collect();
             let reads: Vec<Read<'_>> = of_read
                 .iter()
                 .map(|&i| {
@@ -1112,12 +1298,6 @@ impl MetricsEngine {
                 })
                 .collect();
             let hist_rule: Vec<bool> = of_read.iter().map(|&i| selected[i].hist_rule).collect();
-            let now = now_ms();
-            // 6 (Q3): this server's bound, and the removal floor.
-            let bound = route.store.complete_since(tenant.as_str(), now).max(floor);
-            if reads.iter().any(|r| r.lo < bound) {
-                return decline(Outcome::Incomplete);
-            }
             // The labels and names the merged series will carry, counted as
             // after the merge; and the slots the merged vectors will take:
             // `group_merged_rows` grows its vector by doubling from four, and
@@ -1159,7 +1339,7 @@ impl MetricsEngine {
             // resolving snapshot listed. The rows are held, and charged, while
             // the peers answer.
             if !reads.is_empty() {
-                let section = self.resolver.with_snapshot(tenant, |snap| {
+                let section = self.resolver.with_snapshot_in(self.access, tenant, |snap| {
                     // The listing below stays the one that resolved the selectors
                     // until an age-out renumbers the series: other passes only
                     // append, and the walk counts what they appended as unlisted.
@@ -1433,7 +1613,7 @@ impl MetricsEngine {
                 if merged_pred > limit {
                     return decline(Outcome::OverLimit);
                 }
-                let section = self.resolver.with_snapshot(tenant, |snap| {
+                let section = self.resolver.with_snapshot_in(self.access, tenant, |snap| {
                     if snap.mark().passes != mark.passes {
                         return Err(Step::Again);
                     }

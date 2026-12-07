@@ -303,7 +303,7 @@ pub(crate) fn concrete_name_matches(
 /// bounded compiled-regex cache — the per-cache-key hot path of
 /// [`resolve_multi_metric_over`].
 fn cached_name_matches(
-    regex_cache: &RegexCache,
+    regex_cache: &dyn RegexSource,
     name_matchers: &[LabelMatcher],
     name: &str,
 ) -> Result<bool, FallbackReason> {
@@ -312,10 +312,12 @@ fn cached_name_matches(
             MatchOp::Eq => name == m.value,
             MatchOp::Neq => name != m.value,
             MatchOp::Re => regex_cache
-                .is_match(&m.value, name)
+                .compiled(&m.value)
+                .map(|re| re.is_match(name))
                 .map_err(|u| u.reason(&m.key))?,
             MatchOp::Nre => !regex_cache
-                .is_match(&m.value, name)
+                .compiled(&m.value)
+                .map(|re| re.is_match(name))
                 .map_err(|u| u.reason(&m.key))?,
         };
         if !ok {
@@ -373,7 +375,7 @@ fn match_exceeds_series_cap(count: usize, cap: u64) -> bool {
 #[allow(clippy::too_many_arguments)] // mirrors resolve_over/resolve_labelled_over's shape
 pub(crate) fn resolve_multi_metric_over(
     snapshot: &LabelIndex,
-    regex_cache: &RegexCache,
+    regex_cache: &dyn RegexSource,
     metrics: &CacheMetrics,
     config: &LabelCacheConfig,
     name_matchers: &[LabelMatcher],
@@ -540,7 +542,7 @@ pub trait SeriesResolver {
 }
 
 /// One admitted pattern's in-process verdict.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum CachedPattern {
     /// Compiled, and its acceptance agrees with RE2's — safe to answer
     /// from the snapshot.
@@ -597,6 +599,7 @@ impl RegexCache {
     /// holder panicked while holding it, which nothing in this short,
     /// infallible critical section does) still degrades gracefully rather
     /// than propagating a panic.
+    #[cfg(test)]
     fn is_match(&self, pattern: &str, value: &str) -> Result<bool, Uncompiled> {
         self.compiled(pattern).map(|re| re.is_match(value))
     }
@@ -607,41 +610,100 @@ impl RegexCache {
     /// table full, a new pattern is compiled for this call and not kept
     /// (issue #917): a full table never sends a query elsewhere.
     pub(crate) fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled> {
-        let mut guard = match self.compiled.lock() {
+        let mut guard = self.table();
+        if let Some(entry) = guard.get(pattern) {
+            return entry.verdict();
+        }
+        let keep = guard.len() < self.capacity;
+        let entry = admit(pattern)?;
+        if keep {
+            guard.insert(pattern.to_string(), entry.clone());
+        }
+        entry.verdict()
+    }
+
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedPattern>> {
+        match self.compiled.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Issue #914: the kept verdict for `pattern`, read under the lock,
+    /// nothing inserted; `None` when the table does not hold it.
+    fn kept(&self, pattern: &str) -> Option<Result<Arc<Regex>, Uncompiled>> {
+        self.table().get(pattern).map(CachedPattern::verdict)
+    }
+
+    /// Issue #914: how many patterns the table keeps.
+    fn len(&self) -> usize {
+        self.table().len()
+    }
+}
+
+impl CachedPattern {
+    fn verdict(&self) -> Result<Arc<Regex>, Uncompiled> {
+        match self {
+            CachedPattern::InProcess(re) => Ok(Arc::clone(re)),
+            CachedPattern::Re2Authority => Err(Uncompiled::Unsupported),
+        }
+    }
+}
+
+/// `pattern`'s in-process verdict by the RE2-authority and compile rules:
+/// the entry a table keeps, or the compile's refusal, which no table keeps.
+fn admit(pattern: &str) -> Result<CachedPattern, Uncompiled> {
+    if pattern_requires_re2_authority(pattern) {
+        return Ok(CachedPattern::Re2Authority);
+    }
+    // Issue #317: compile RE2's reading of the pattern, not the Rust
+    // crate's superset grammar. Once per distinct pattern, behind the
+    // memo, so the per-series loop never sees it.
+    // Issue #291: through the shared compile budget. A pattern past the
+    // budget's ceiling is refused as such; an uncompilable one defers
+    // to the storage engine.
+    REGEX_COMPILES.fetch_add(1, Ordering::Relaxed);
+    let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
+        .map_err(uncompiled)?;
+    Ok(CachedPattern::InProcess(Arc::new(re)))
+}
+
+/// Issue #914: the patterns an explain-only read uses. A pattern the
+/// tenant's table keeps is used from it, and nothing is added to that
+/// table; any other is kept here, for this read only, while the two
+/// together hold fewer than the table's capacity, by the same rules.
+pub(crate) struct PreviewPatterns<'a> {
+    shared: &'a RegexCache,
+    local: Mutex<HashMap<String, CachedPattern>>,
+}
+
+impl<'a> PreviewPatterns<'a> {
+    pub(crate) fn new(shared: &'a RegexCache) -> Self {
+        PreviewPatterns {
+            shared,
+            local: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl RegexSource for PreviewPatterns<'_> {
+    fn compiled(&self, pattern: &str) -> Result<Arc<Regex>, Uncompiled> {
+        if let Some(verdict) = self.shared.kept(pattern) {
+            return verdict;
+        }
+        let mut local = match self.local.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(entry) = guard.get(pattern) {
-            return match entry {
-                CachedPattern::InProcess(re) => Ok(Arc::clone(re)),
-                CachedPattern::Re2Authority => Err(Uncompiled::Unsupported),
-            };
+        if let Some(entry) = local.get(pattern) {
+            return entry.verdict();
         }
-        let keep = guard.len() < self.capacity;
-        if pattern_requires_re2_authority(pattern) {
-            if keep {
-                guard.insert(pattern.to_string(), CachedPattern::Re2Authority);
-            }
-            return Err(Uncompiled::Unsupported);
-        }
-        // Issue #317: compile RE2's reading of the pattern, not the Rust
-        // crate's superset grammar. Once per distinct pattern, behind the
-        // memo, so the per-series loop never sees it.
-        // Issue #291: through the shared compile budget. A pattern past the
-        // budget's ceiling is refused as such; an uncompilable one defers
-        // to the storage engine.
-        REGEX_COMPILES.fetch_add(1, Ordering::Relaxed);
-        let re = Arc::new(
-            pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(pattern))
-                .map_err(uncompiled)?,
-        );
+        let keep = self.shared.len() + local.len() < self.shared.capacity;
+        let entry = admit(pattern)?;
         if keep {
-            guard.insert(
-                pattern.to_string(),
-                CachedPattern::InProcess(Arc::clone(&re)),
-            );
+            local.insert(pattern.to_string(), entry.clone());
         }
-        Ok(re)
+        entry.verdict()
     }
 }
 
@@ -1176,9 +1238,7 @@ impl LabelCache {
     /// Issue #778: when `tenant`'s last pass started, `None` while it is
     /// cold. The read cache keeps nothing newer than this allows.
     pub fn sweep_time_ms(&self, tenant: &Tenant) -> Option<i64> {
-        let slot = self.tenant_cache(tenant);
-        let index = slot.read_index();
-        (index.generation >= 1).then_some(index.sweep_time_ms)
+        self.sweep_time_ms_in(Access::Serve, tenant)
     }
 
     /// The empty tenant's cache: the single-tenant deployment's, and what
@@ -1274,32 +1334,13 @@ impl LabelCache {
         matchers: &[LabelMatcher],
         window: DataWindow,
     ) -> LabelledResolution {
-        let slot = self.tenant_cache(tenant);
-        let snapshot = slot.read_index();
-        resolve_labelled_over(
-            &snapshot,
-            &slot.regex_cache,
-            &self.metrics,
-            &self.config,
-            tenant,
-            metric_name,
-            matchers,
-            window,
-        )
+        self.resolve_labelled_in(Access::Serve, tenant, metric_name, matchers, window)
     }
 
     /// Issue #917: runs `f` over `tenant`'s index under one read guard, so
     /// every resolution and listing `f` makes reads one snapshot.
     pub fn with_snapshot<R>(&self, tenant: &Tenant, f: impl FnOnce(&LabelSnapshot<'_>) -> R) -> R {
-        let slot = self.tenant_cache(tenant);
-        let index = slot.read_index();
-        f(&LabelSnapshot {
-            index: &index,
-            regex_cache: &slot.regex_cache,
-            metrics: &self.metrics,
-            config: &self.config,
-            tenant,
-        })
+        self.with_snapshot_in(Access::Serve, tenant, f)
     }
 
     /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__` selector
@@ -1319,19 +1360,144 @@ impl LabelCache {
         fanout_cap: u64,
         scan_budget: u64,
     ) -> MultiMetricResolution {
-        let slot = self.tenant_cache(tenant);
-        let snapshot = slot.read_index();
-        resolve_multi_metric_over(
-            &snapshot,
-            &slot.regex_cache,
-            &self.metrics,
-            &self.config,
+        self.resolve_multi_metric_in(
+            Access::Serve,
+            tenant,
             name_matchers,
             matchers,
             window,
             fanout_cap,
             scan_budget,
         )
+    }
+}
+
+/// Issue #914: how a read reaches the label cache. `Serve` is a served
+/// request's; `Preview` (explain-only) registers no tenant, keeps no
+/// pattern in a tenant's table and moves no counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Serve,
+    Preview,
+}
+
+impl LabelCache {
+    /// Issue #914: `tenant`'s cache for a read with `access`. `Serve` is
+    /// [`Self::tenant_cache`]. `Preview` reads the tenant's cache when it is
+    /// in use and otherwise a cold one of its own, so nothing is
+    /// registered and no pass ever reads it.
+    fn slot(&self, tenant: &Tenant, access: Access) -> Arc<TenantCache> {
+        match access {
+            Access::Serve => self.tenant_cache(tenant),
+            Access::Preview => {
+                let guard = match self.tenants.read() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard
+                    .get(tenant)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(TenantCache::new(self.regex_capacity)))
+            }
+        }
+    }
+
+    /// Issue #914: `f` over `slot`'s index with the counters and patterns of
+    /// `access`: the cache's own for `Serve`; for `Preview`, counters of
+    /// the call's own and [`PreviewPatterns`] over the tenant's table.
+    fn read_with<R>(
+        &self,
+        slot: &TenantCache,
+        access: Access,
+        f: impl FnOnce(&LabelIndex, &(dyn RegexSource + Sync), &CacheMetrics) -> R,
+    ) -> R {
+        let index = slot.read_index();
+        match access {
+            Access::Serve => f(&index, &slot.regex_cache, &self.metrics),
+            Access::Preview => f(
+                &index,
+                &PreviewPatterns::new(&slot.regex_cache),
+                &CacheMetrics::default(),
+            ),
+        }
+    }
+
+    /// Issue #914: [`Self::resolve_labelled`] with `access`.
+    pub fn resolve_labelled_in(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+    ) -> LabelledResolution {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, metrics| {
+            resolve_labelled_over(
+                index,
+                patterns,
+                metrics,
+                &self.config,
+                tenant,
+                metric_name,
+                matchers,
+                window,
+            )
+        })
+    }
+
+    /// Issue #914: [`Self::with_snapshot`] with `access`.
+    pub fn with_snapshot_in<R>(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        f: impl FnOnce(&LabelSnapshot<'_>) -> R,
+    ) -> R {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, metrics| {
+            f(&LabelSnapshot {
+                index,
+                regex_cache: patterns,
+                metrics,
+                config: &self.config,
+                tenant,
+            })
+        })
+    }
+
+    /// Issue #914: [`Self::resolve_multi_metric`] with `access`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_multi_metric_in(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        name_matchers: &[LabelMatcher],
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        fanout_cap: u64,
+        scan_budget: u64,
+    ) -> MultiMetricResolution {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, metrics| {
+            resolve_multi_metric_over(
+                index,
+                patterns,
+                metrics,
+                &self.config,
+                name_matchers,
+                matchers,
+                window,
+                fanout_cap,
+                scan_budget,
+            )
+        })
+    }
+
+    /// Issue #914: [`Self::sweep_time_ms`] with `access`.
+    pub fn sweep_time_ms_in(&self, access: Access, tenant: &Tenant) -> Option<i64> {
+        let slot = self.slot(tenant, access);
+        let index = slot.read_index();
+        (index.generation >= 1).then_some(index.sweep_time_ms)
     }
 }
 
@@ -1411,7 +1577,7 @@ pub struct ListingMark {
 /// [`LabelCache::with_snapshot`]).
 pub struct LabelSnapshot<'a> {
     index: &'a LabelIndex,
-    regex_cache: &'a RegexCache,
+    regex_cache: &'a (dyn RegexSource + Sync),
     metrics: &'a CacheMetrics,
     config: &'a LabelCacheConfig,
     tenant: &'a Tenant,
@@ -3302,5 +3468,105 @@ mod tests {
         assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
         assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");
         assert!(snap.excluded("m", &ms, &[]), "nothing to check");
+    }
+
+    // ---- issue #914: the preview access ----
+
+    fn tenant_named(name: &'static str) -> Tenant {
+        Tenant::from_header(Some(&http::HeaderValue::from_static(name)), false)
+            .expect("a valid tenant")
+    }
+
+    /// U6: a preview of an unseen tenant registers no tenant and moves no
+    /// counter, and resolves as a cold cache; a served read registers the
+    /// tenant and counts the cold miss.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_registers_no_tenant_and_counts_nothing() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+
+        let stub = StubServer::start(Mode::Code(60));
+        let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
+        let unseen = tenant_named("u914");
+        let tenants = cache.tenants_in_use();
+        let metrics = cache.metrics();
+
+        let res = cache.resolve_labelled_in(Access::Preview, &unseen, "m", &[], window(0, 1_000));
+        assert!(
+            matches!(
+                res,
+                LabelledResolution::SqlFallback {
+                    reason: FallbackReason::ColdCache,
+                    ..
+                }
+            ),
+            "{res:?}"
+        );
+        cache.with_snapshot_in(Access::Preview, &unseen, |snap| {
+            let _ = snap.resolve_labelled("m", &[], window(0, 1_000));
+        });
+        assert_eq!(cache.sweep_time_ms_in(Access::Preview, &unseen), None);
+        assert_eq!(cache.tenants_in_use(), tenants, "no tenant registered");
+        assert_eq!(cache.metrics(), metrics, "no counter moved");
+
+        // Control: the served read registers the tenant and counts.
+        let _ = cache.resolve_labelled_in(Access::Serve, &unseen, "m", &[], window(0, 1_000));
+        assert!(cache.tenants_in_use().contains(&unseen), "registered");
+        assert_eq!(
+            cache.metrics().miss_cold_total,
+            metrics.miss_cold_total + 1,
+            "the served read counts its cold miss"
+        );
+    }
+
+    /// U6b: a preview resolves a regex in process without taking a place in
+    /// the tenant's pattern table, so the place is left for a served read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_takes_no_place_in_the_pattern_table() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+
+        let stub = StubServer::start(Mode::Code(60));
+        let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
+        let t = tenant_named("t914");
+        let slot = cache.tenant_cache(&t);
+        let (a, b) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
+        *slot.write_index() = snapshot(
+            vec![("m", a, &[("job", "a")]), ("m", b, &[("job", "b")])],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        for i in 0..REGEX_CACHE_CAPACITY - 1 {
+            slot.regex_cache
+                .compiled(&format!("p{i}"))
+                .expect("a plain pattern compiles");
+        }
+        let kept = || slot.regex_cache.compiled.lock().expect("table").len();
+        assert_eq!(kept(), REGEX_CACHE_CAPACITY - 1);
+        let re = |v: &str| LabelMatcher {
+            key: "job".to_string(),
+            op: MatchOp::Re,
+            value: v.to_string(),
+        };
+
+        let previewed =
+            cache.resolve_labelled_in(Access::Preview, &t, "m", &[re("a|x")], window(0, 1_000));
+        match previewed {
+            LabelledResolution::Series(pairs) => {
+                assert_eq!(pairs, vec![(a, labels(&[("job", "a")]))])
+            }
+            other => panic!("the preview answers in process: {other:?}"),
+        }
+        assert_eq!(kept(), REGEX_CACHE_CAPACITY - 1, "one free place left");
+
+        let served =
+            cache.resolve_labelled_in(Access::Serve, &t, "m", &[re("b|y")], window(0, 1_000));
+        match served {
+            LabelledResolution::Series(pairs) => {
+                assert_eq!(pairs, vec![(b, labels(&[("job", "b")]))])
+            }
+            other => panic!("the served read answers in process: {other:?}"),
+        }
     }
 }

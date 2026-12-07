@@ -297,6 +297,11 @@ pub trait PeerLookup: Send + Sync {
         &'a self,
         ask: PeerAsk<'a>,
     ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>>;
+
+    /// Issue #914: whether [`Self::ask`] would ask any other member now,
+    /// for a request carrying `view` (`None` takes the current one): the
+    /// test the ask itself makes before it sends.
+    fn may_ask(&self, view: Option<&Arc<pulsus_recent::members::View>>) -> bool;
 }
 
 /// A copied entry this server could not hold within
@@ -565,6 +570,16 @@ impl ReadCache {
         self
     }
 
+    /// Issue #914: whether a local miss on `p` asks another member for
+    /// its entry now, by the tests [`answer_range`] and the ask make: other
+    /// members are listed, this server's identity read is fresh, and `p`'s
+    /// view has a member ready.
+    pub fn may_ask_peers(&self, p: &MetricQueryParams) -> bool {
+        self.peers.as_deref().is_some_and(|peers| {
+            self.fresh_identity().is_some() && peers.may_ask(p.peer_view.as_ref())
+        })
+    }
+
     /// Issue #917 stage 3: on a miss, `peers` is asked for the entry.
     pub fn with_peers(mut self, peers: Arc<dyn PeerLookup>) -> Self {
         self.peers = Some(peers);
@@ -618,6 +633,15 @@ impl ReadCache {
         store.lru.remove(&old_tick);
         store.lru.insert(tick, key.clone());
         Some((entry, generation))
+    }
+
+    /// Issue #914: [`Self::lookup_at`] without making the entry recent: the
+    /// entry and the generation read under the store's lock.
+    pub fn peek_at(&self, key: &CacheKey) -> Option<(Arc<Entry>, u64)> {
+        let store = lock(&self.store);
+        let generation = self.generation();
+        let (entry, _) = store.map.get(key)?;
+        Some((Arc::clone(entry), generation))
     }
 
     /// Stores `entry` under `key`, deciding in one hold of the store's lock
@@ -1469,16 +1493,9 @@ where
     let refuse = |reason: BypassReason| {
         cache.count(Header::Bypass, Some(reason));
     };
-    if !req.facts.shape_allowed {
-        refuse(BypassReason::Shape);
-        return bypass_full(full, p, BypassReason::Shape).await;
-    }
-    let retention_ok = req
-        .retention_floor_ms
-        .is_some_and(|floor| req.facts.oldest_input_ms >= floor);
-    if !retention_ok {
-        refuse(BypassReason::Retention);
-        return bypass_full(full, p, BypassReason::Retention).await;
+    if let Some(reason) = refusal(&req) {
+        refuse(reason);
+        return bypass_full(full, p, reason).await;
     }
     let now = cache.now_ms();
     let v = now.min(req.sweep_time_ms.unwrap_or(now));
@@ -1492,12 +1509,7 @@ where
             .and_then(|c1| last_answered(answer).map(|t| c1.min(t)))
     };
 
-    if let Some((e, eg)) = cache.lookup_at(&req.key)
-        && e.c0_ms <= p.start_ms
-        && p.start_ms <= e.c1_ms + p.step_ms
-        && now - e.first_fill_ms < ENTRY_MAX_AGE_MS
-        && cache.identity_fresh()
-    {
+    if let Some((e, eg, tail_p)) = hit_candidate(cache.lookup_at(&req.key), cache, &p, now) {
         #[cfg(test)]
         if let Some(hook) = &cache.after_lookup {
             hook(cache);
@@ -1509,12 +1521,6 @@ where
             if let Some(hook) = &cache.after_check {
                 hook(cache);
             }
-            let tail_p = MetricQueryParams {
-                start_ms: e.c1_ms + p.step_ms,
-                end_ms: p.end_ms,
-                step_ms: p.step_ms,
-                peer_view: p.peer_view.clone(),
-            };
             return hit(cache, &req, &e, eg, tail_p, tail, attempt_ok, v).await;
         }
         g = cache.generation();
@@ -1710,6 +1716,98 @@ where
         header: Header::Hit,
         through_ms,
     })
+}
+
+/// Issue #914: the `undetermined` entry of a `miss` on a server with other
+/// servers listed: a local miss can copy another server's entry, and then
+/// evaluates only the steps after it.
+pub const PEER_ENTRY: &str =
+    "read cache: another server may hold these points; then only the steps after them are read";
+
+/// Issue #914: what the cache would do with a range request now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangePreview {
+    /// Refused for the reason; the whole range is evaluated.
+    Bypass(BypassReason),
+    /// No usable entry; the whole range is evaluated.
+    Miss,
+    /// An entry's kept points serve the range's start; `tail` is evaluated.
+    Hit { tail: MetricQueryParams },
+    /// An entry's kept points serve the whole range; nothing is evaluated.
+    Covered,
+}
+
+impl RangePreview {
+    /// The `read_cache` value of an explain-only answer.
+    pub fn label(&self) -> String {
+        match self {
+            RangePreview::Bypass(r) => format!("bypass:{}", r.as_str()),
+            RangePreview::Miss => "miss".to_string(),
+            RangePreview::Hit { .. } => "hit".to_string(),
+            RangePreview::Covered => "covered".to_string(),
+        }
+    }
+}
+
+/// Issue #914: [`answer_range`]'s decision for `req`, with nothing counted,
+/// stored, evicted or made recent. No other server is asked for its entry.
+pub fn preview_range(cache: &ReadCache, req: &RangeRequest<'_>) -> RangePreview {
+    if let Some(reason) = refusal(req) {
+        return RangePreview::Bypass(reason);
+    }
+    let p = &req.params;
+    let now = cache.now_ms();
+    match hit_candidate(cache.peek_at(&req.key), cache, p, now) {
+        Some((_, eg, tail)) if cache.identity_fresh() && cache.generation() == eg => {
+            if tail.start_ms > p.end_ms {
+                RangePreview::Covered
+            } else {
+                RangePreview::Hit { tail }
+            }
+        }
+        _ => RangePreview::Miss,
+    }
+}
+
+/// Why [`answer_range`] does not use the cache for `req`: its shape, or a
+/// read below the retention floor; `None` when it may.
+fn refusal(req: &RangeRequest<'_>) -> Option<BypassReason> {
+    if !req.facts.shape_allowed {
+        return Some(BypassReason::Shape);
+    }
+    let retention_ok = req
+        .retention_floor_ms
+        .is_some_and(|floor| req.facts.oldest_input_ms >= floor);
+    if !retention_ok {
+        return Some(BypassReason::Retention);
+    }
+    None
+}
+
+/// The entry `found` under a request's key, when its kept points serve the
+/// request's start, with the generation read under the lookup's lock and
+/// the tail evaluated after the kept points.
+fn hit_candidate(
+    found: Option<(Arc<Entry>, u64)>,
+    cache: &ReadCache,
+    p: &MetricQueryParams,
+    now: i64,
+) -> Option<(Arc<Entry>, u64, MetricQueryParams)> {
+    let (e, eg) = found?;
+    let usable = e.c0_ms <= p.start_ms
+        && p.start_ms <= e.c1_ms + p.step_ms
+        && now - e.first_fill_ms < ENTRY_MAX_AGE_MS
+        && cache.identity_fresh();
+    if !usable {
+        return None;
+    }
+    let tail = MetricQueryParams {
+        start_ms: e.c1_ms + p.step_ms,
+        end_ms: p.end_ms,
+        step_ms: p.step_ms,
+        peer_view: p.peer_view.clone(),
+    };
+    Some((e, eg, tail))
 }
 
 /// A range request through the cache, evaluated by `engine`. Nothing is
@@ -3886,6 +3984,10 @@ mod tests {
                 Ok(self.answer(ask).await)
             })
         }
+
+        fn may_ask(&self, _view: Option<&Arc<pulsus_recent::members::View>>) -> bool {
+            true
+        }
     }
 
     impl StubPeers {
@@ -4095,5 +4197,51 @@ mod tests {
         );
         assert_eq!(counts(&calls), (0, 0), "(tail, full): nothing evaluated");
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked once");
+    }
+
+    // ---- issue #914: the preview ----
+
+    /// U7: a preview answers the cache's own decision and touches nothing:
+    /// no counter moves, and the entry it read is not made recent, so the
+    /// next eviction still takes it.
+    #[test]
+    fn a_preview_decides_as_the_cache_and_changes_nothing() {
+        let step = 15_000;
+        let c1 = 40 * step;
+        let p = params(0, c1 + 2 * step, step);
+        let k = |q: &str| key_for(q, &p);
+        let mut e = Entry {
+            c0_ms: 0,
+            c1_ms: c1,
+            first_fill_ms: V,
+            ..small_entry()
+        };
+        shrink_entry(&mut e);
+        let unit = charge(&k("qa"), &e);
+        // Room for two entries and not three.
+        let r = rig_with(unit * 5 / 2, 100, false);
+        r.cache.record_identity(V, vec!["db".to_string()]);
+        let g = r.cache.generation();
+        assert!(published(r.cache.store(k("qa"), e.clone(), g)));
+        assert!(published(r.cache.store(k("qb"), e.clone(), g)));
+        let counters = r.cache.snapshot();
+
+        match preview_range(&r.cache, &request("qa", p.clone())) {
+            RangePreview::Hit { tail } => {
+                assert_eq!(tail.start_ms, c1 + step, "the tail starts after c1");
+                assert_eq!(tail.end_ms, p.end_ms);
+            }
+            other => panic!("a hit: {other:?}"),
+        }
+        assert_eq!(
+            preview_range(&r.cache, &request("qa", params(0, c1, step))),
+            RangePreview::Covered,
+            "a range ending at c1 is covered"
+        );
+        assert_eq!(r.cache.snapshot(), counters, "no counter moved");
+
+        assert!(published(r.cache.store(k("qc"), e.clone(), g)));
+        assert!(r.cache.lookup(&k("qa")).is_none(), "A, the oldest, evicted");
+        assert!(r.cache.lookup(&k("qb")).is_some(), "B kept");
     }
 }
