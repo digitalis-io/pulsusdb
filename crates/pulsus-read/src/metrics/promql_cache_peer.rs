@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
 use pulsus_model::Tenant;
+use pulsus_recent::members::View;
 use pulsus_recent::peer::{
     Bytes, CallResult, Hold, PeerClock, PeerFailure, Peers, Reserve, TokioClock,
 };
@@ -653,7 +654,21 @@ fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Every other member of `view` whose last call answered within 5 s with
+/// this build: the members a cache ask is sent to.
+fn ready_members(view: &View, now_ms: i64) -> Vec<usize> {
+    (0..view.asked.len())
+        .filter(|&i| view.fresh_one(i, now_ms))
+        .collect()
+}
+
 impl PeerLookup for PeerEntries {
+    /// Issue #914: the ask's own test, with nothing sent.
+    fn may_ask(&self, view: Option<&Arc<View>>) -> bool {
+        let view = view.cloned().unwrap_or_else(|| self.peers.view());
+        !ready_members(&view, wall_ms()).is_empty()
+    }
+
     /// Every other server ready by its last status, asked at once under one
     /// deadline; the first reply that decodes and that `accept` takes wins.
     /// No other reply ends the search, and the calls still running when one
@@ -701,9 +716,7 @@ impl PeerEntries {
             // The request's view, or the current one: every other member
             // whose last call answered within 5 s with this build.
             let view = ask.view.clone().unwrap_or_else(|| self.peers.view());
-            let ready: Vec<usize> = (0..view.asked.len())
-                .filter(|&i| view.fresh_one(i, now))
-                .collect();
+            let ready = ready_members(&view, now);
             if ready.is_empty() {
                 return Ok(None);
             }

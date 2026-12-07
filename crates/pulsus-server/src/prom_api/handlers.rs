@@ -13,25 +13,15 @@ use axum::response::{IntoResponse, Response};
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
 use pulsus_read::metrics::read_cache;
-use pulsus_read::{DataWindow, DiscoveryFilter, MetricQueryParams};
+use pulsus_read::{Access, DataWindow, DiscoveryFilter, MetricQueryParams, MetricsEngine};
 
 use crate::app::AppState;
-use crate::middleware::RequestDeadlineAt;
+use crate::middleware::{ExplainMode, RequestDeadlineAt};
 
 use super::encode;
 use super::engine::{EngineOptions, with_engine};
 use super::error::{ApiError, DeadlineProducer};
 use super::params::{self, ParamError};
-
-/// `X-Pulsus-Explain: 1` (docs/api.md "Request headers"). Emitted at
-/// `data.explain` on `query`/`query_range` only (architect plan amendment
-/// — the discovery/status endpoints never carry it).
-fn wants_explain(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-pulsus-explain")
-        .and_then(|v| v.to_str().ok())
-        == Some("1")
-}
 
 /// Issue #635 part 4: the request's tenant, from its `X-Scope-OrgID`,
 /// read before anything else a metrics route does. An invalid value is
@@ -203,11 +193,30 @@ pub(super) async fn query_impl(
     // Issue #917: when the request's deadline passes, for the memory route's
     // calls to other servers.
     let expiry_ms = expiry_of(requested, server_deadline, deadline_at);
+    // Issue #914: explain-only touches no cache and counts nothing.
+    if opts.explain == ExplainMode::Only {
+        let work = run_explain_only(
+            &state,
+            lookback_ms,
+            tenant,
+            &expr,
+            query,
+            &query_params,
+            opts,
+            expiry_ms,
+        );
+        return match params::run_under_request_deadline(requested, server_deadline, work).await {
+            Ok(res) => res,
+            Err(expired) => Err(ApiError::Deadline(DeadlineProducer::RequestedTimeout(
+                expired,
+            ))),
+        };
+    }
     if let Some(cache) = state.read_cache.get() {
         cache.record_bypass(read_cache::BypassReason::Instant);
     }
     // Issue #917: explain and `stats` are answered by ClickHouse.
-    let recent = !opts.explain && !opts.stats_requested;
+    let recent = opts.explain == ExplainMode::Off && !opts.stats_requested;
     let work = run_query(
         &state,
         lookback_ms,
@@ -307,6 +316,26 @@ pub(super) async fn query_range_impl(
     };
     let server_deadline = state.config.query_timeout.0;
     let expiry_ms = expiry_of(requested, server_deadline, deadline_at);
+    // Issue #914: explain-only follows the read cache's decision and sends
+    // nothing.
+    if opts.explain == ExplainMode::Only {
+        let work = run_explain_only(
+            &state,
+            lookback_ms,
+            tenant,
+            &expr,
+            query,
+            &query_params,
+            opts,
+            expiry_ms,
+        );
+        return match params::run_under_request_deadline(requested, server_deadline, work).await {
+            Ok(res) => res,
+            Err(expired) => Err(ApiError::Deadline(DeadlineProducer::RequestedTimeout(
+                expired,
+            ))),
+        };
+    }
     let work = run_range_query(
         &state,
         lookback_ms,
@@ -340,7 +369,7 @@ fn request_view(state: &AppState) -> Option<std::sync::Arc<pulsus_recent::member
 /// and range (issue #499).
 #[derive(Debug, Clone, Copy)]
 struct ResponseOptions {
-    explain: bool,
+    explain: ExplainMode,
     limit: Option<usize>,
     stats_requested: bool,
 }
@@ -357,7 +386,7 @@ fn query_options(
     Ok((
         lookback_ms,
         ResponseOptions {
-            explain: wants_explain(headers),
+            explain: crate::middleware::explain_mode(headers),
             limit,
             stats_requested: params::nonempty(pairs, "stats").is_some(),
         },
@@ -398,6 +427,7 @@ async fn run_query(
         request: None,
         recent,
         expiry_ms: Some(expiry_ms),
+        explain_only: false,
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -410,7 +440,7 @@ async fn run_query(
         limit: opts.limit,
         stats_requested: opts.stats_requested,
     };
-    let explain = opts.explain;
+    let explain = opts.explain == ExplainMode::On;
     let (result, annotations, plan_explain, outcome, evaluated) =
         with_engine(state, engine_options, |engine| async move {
             engine.set_query_text(query);
@@ -525,6 +555,129 @@ fn with_read_cache_headers(
     res
 }
 
+/// Issue #778: the read cache's view of the range request `p`, with the
+/// label cache read with `access` (issue #914: `Preview` registers no
+/// tenant).
+#[allow(clippy::too_many_arguments)]
+fn range_request<'a>(
+    state: &AppState,
+    engine: &MetricsEngine,
+    cache: &read_cache::ReadCache,
+    tenant: &Tenant,
+    expr: &Expr,
+    query: &'a str,
+    p: &MetricQueryParams,
+    access: Access,
+) -> Result<read_cache::RangeRequest<'a>, ApiError> {
+    let facts = engine.plan_facts(expr, p)?;
+    let key = read_cache::CacheKey::new(
+        tenant.clone(),
+        query,
+        p,
+        engine.lookback_ms(),
+        engine.resolution_ms(p),
+    )
+    .with_levels_id(engine.levels_id());
+    let now = cache.now_ms();
+    Ok(read_cache::RangeRequest {
+        key,
+        query,
+        params: p.clone(),
+        facts,
+        retention_floor_ms: state
+            .retention_days()
+            .map(|d| now - i64::from(d) * 86_400_000 + 86_400_000),
+        sweep_time_ms: state
+            .label_cache
+            .get()
+            .and_then(|c| c.sweep_time_ms_in(access, tenant)),
+    })
+}
+
+/// Issue #914: `X-Pulsus-Explain: only`: the statements the request would
+/// send first, none sent, nothing counted, kept or evicted. A range request
+/// takes the read cache's own decision: a range its kept points cover
+/// evaluates nothing, a hit evaluates only the steps after them.
+#[allow(clippy::too_many_arguments)]
+async fn run_explain_only(
+    state: &AppState,
+    lookback_ms: Option<i64>,
+    tenant: &Tenant,
+    expr: &Expr,
+    query: &str,
+    p: &MetricQueryParams,
+    opts: ResponseOptions,
+    expiry_ms: i64,
+) -> Result<Response, ApiError> {
+    let range = p.step_ms > 0;
+    let engine_options = EngineOptions {
+        lookback_ms,
+        // The tail is routed by its whole request, as `answer_range_on`
+        // does.
+        request: range.then(|| p.clone()),
+        recent: false,
+        expiry_ms: Some(expiry_ms),
+        explain_only: true,
+    };
+    let stats = opts.stats_requested;
+    let cache = state.read_cache.get().cloned().filter(|_| range);
+    let (answer, read_cache_label) = with_engine(state, engine_options, |engine| {
+        let cache = cache.clone();
+        async move {
+            let mut eval_p = p.clone();
+            let mut label = None;
+            let mut peer_miss = false;
+            if let Some(cache) = cache {
+                let req = range_request(
+                    state,
+                    &engine,
+                    &cache,
+                    tenant,
+                    expr,
+                    query,
+                    p,
+                    Access::Preview,
+                )?;
+                let preview = read_cache::preview_range(&cache, &req);
+                label = Some(preview.label());
+                match preview {
+                    read_cache::RangePreview::Covered => {
+                        let memory = if state.recent.is_some() {
+                            pulsus_read::Memory::NoSelector
+                        } else {
+                            pulsus_read::Memory::Off
+                        };
+                        let empty = pulsus_read::ExplainOnly {
+                            explain: pulsus_read::PlanExplain::new("metrics"),
+                            statements: Vec::new(),
+                            memory,
+                        };
+                        return Ok((empty, label));
+                    }
+                    read_cache::RangePreview::Hit { tail } => eval_p = tail,
+                    read_cache::RangePreview::Miss => peer_miss = cache.may_ask_peers(p),
+                    read_cache::RangePreview::Bypass(_) => {}
+                }
+            }
+            let mut answer = engine
+                .query_explain_only(tenant, expr, &eval_p, state.recent.as_ref(), stats)
+                .await?;
+            if peer_miss {
+                answer
+                    .explain
+                    .undetermined
+                    .push(read_cache::PEER_ENTRY.to_string());
+            }
+            Ok((answer, label))
+        }
+    })
+    .await?;
+    Ok(encode::explain_only_response(
+        &answer,
+        read_cache_label.as_deref(),
+    ))
+}
+
 /// Issue #778: a range query through the read cache when it is built and
 /// the request carries no explain header; otherwise [`run_query`].
 #[allow(clippy::too_many_arguments)]
@@ -541,7 +694,7 @@ async fn run_range_query(
 ) -> Result<Response, ApiError> {
     let cache = state.read_cache.get().cloned();
     let cache = match cache {
-        Some(c) if !opts.explain => c,
+        Some(c) if opts.explain == ExplainMode::Off => c,
         other => {
             if let Some(c) = other {
                 c.record_bypass(read_cache::BypassReason::Explain);
@@ -555,7 +708,7 @@ async fn run_range_query(
                 p,
                 opts,
                 at_ms,
-                !opts.explain && !opts.stats_requested,
+                opts.explain == ExplainMode::Off && !opts.stats_requested,
                 expiry_ms,
             )
             .await?;
@@ -575,34 +728,22 @@ async fn run_range_query(
         request: Some(p.clone()),
         recent,
         expiry_ms: Some(expiry_ms),
+        explain_only: false,
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
         async move {
             engine.set_query_text(query);
-            let facts = engine.plan_facts(expr, p)?;
-            let key = read_cache::CacheKey::new(
-                tenant.clone(),
+            let req = range_request(
+                state,
+                &engine,
+                &cache,
+                tenant,
+                expr,
                 query,
                 p,
-                engine.lookback_ms(),
-                engine.resolution_ms(p),
-            )
-            .with_levels_id(engine.levels_id());
-            let now = cache.now_ms();
-            let req = read_cache::RangeRequest {
-                key,
-                query,
-                params: p.clone(),
-                facts,
-                retention_floor_ms: state
-                    .retention_days()
-                    .map(|d| now - i64::from(d) * 86_400_000 + 86_400_000),
-                sweep_time_ms: state
-                    .label_cache
-                    .get()
-                    .and_then(|c| c.sweep_time_ms(tenant)),
-            };
+                Access::Serve,
+            )?;
             let answer = read_cache::answer_range_on(&cache, &engine, tenant, expr, req).await?;
             Ok((answer, engine.recent_outcome(), engine.evaluated()))
         }

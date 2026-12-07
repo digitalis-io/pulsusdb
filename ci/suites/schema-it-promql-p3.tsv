@@ -16,3 +16,6 @@ promql_recent_cluster_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP
 # Issue #946: three `pulsusdb` processes whose label caches copy the first
 # one's, and one that reads its own.
 promql_label_peer_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_label_peer_live -p pulsus-server --test promql_label_peer_live
+# Issue #914 part 1: `X-Pulsus-Explain: only` on `/api/v1/query` and
+# `/api/v1/query_range`: the listed statements are the plain run's, and none is sent.
+promql_explain_only_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_explain_only_live -p pulsus-server --test promql_explain_only_live

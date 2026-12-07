@@ -54,6 +54,12 @@ pub struct PlanExplain {
     /// the bucket that holds them — `exactness` is `"rollup"` rather than
     /// `"raw-exact"`.
     pub rollup: bool,
+    /// Issue #914: what an explain-only answer's statement list cannot
+    /// settle, in order. Never encoded under `X-Pulsus-Explain: 1`.
+    pub undetermined: Vec<String>,
+    /// Issue #914: the run reached its concurrent fetch. Never encoded
+    /// under `X-Pulsus-Explain: 1`.
+    pub fetch_started: bool,
 }
 
 impl PlanExplain {
@@ -65,6 +71,8 @@ impl PlanExplain {
             plan: None,
             plans: Vec::new(),
             rollup: false,
+            undetermined: Vec::new(),
+            fetch_started: false,
         }
     }
 

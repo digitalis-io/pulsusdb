@@ -5,7 +5,9 @@
 //! once). It reads request after request on each connection. A request
 //! whose query text is exactly `SELECT 1` gets `200` and `1\n`, so the
 //! pool's connect ping passes; every other request is answered by the
-//! stub's [`Mode`], and its query text is recorded in arrival order.
+//! stub's [`Mode`], and its query text is recorded in arrival order, with
+//! its request target and body (issue #914). Every request, `SELECT 1`
+//! included, is counted on arrival ([`StubServer::arrived`]).
 //!
 //! Success bodies are framed as `mock_clickhouse.rs` frames its blocks: one
 //! LZ4 block (`clickhouse::_priv::lz4_compress`) holding a
@@ -19,7 +21,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -57,11 +59,38 @@ pub enum Mode {
     },
 }
 
+/// One request other than `SELECT 1`, as it arrived (issue #914): its
+/// request target (path and query string) and its body, untrimmed.
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    pub target: String,
+    pub body: String,
+}
+
+impl Recorded {
+    /// The target's URL parameters, decoded, in order.
+    pub fn url_pairs(&self) -> Vec<(String, String)> {
+        self.target
+            .split_once('?')
+            .map(|(_, q)| q)
+            .unwrap_or("")
+            .split('&')
+            .filter(|kv| !kv.is_empty())
+            .map(|kv| {
+                let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+                (percent_decode(k), percent_decode(v))
+            })
+            .collect()
+    }
+}
+
 /// What the serving threads share.
 struct Shared {
     mode: Mode,
     script: Mutex<VecDeque<Reply>>,
     requests: Mutex<Vec<String>>,
+    recorded: Mutex<Vec<Recorded>>,
+    arrived: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -85,6 +114,8 @@ impl StubServer {
             mode,
             script: Mutex::new(script),
             requests: Mutex::new(Vec::new()),
+            recorded: Mutex::new(Vec::new()),
+            arrived: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
         let accept_shared = Arc::clone(&shared);
@@ -119,6 +150,18 @@ impl StubServer {
     pub fn answered(&self) -> usize {
         lock(&self.shared.requests).len()
     }
+
+    /// Every request other than `SELECT 1`, target and body, in arrival
+    /// order (issue #914).
+    pub fn recorded(&self) -> Vec<Recorded> {
+        lock(&self.shared.recorded).clone()
+    }
+
+    /// How many requests arrived, `SELECT 1` included, each counted before
+    /// it is answered (issue #914).
+    pub fn arrived(&self) -> usize {
+        self.shared.arrived.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for StubServer {
@@ -138,8 +181,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// One parsed request: its query text, from the body or else the `query`
-/// URL parameter.
-fn read_request(sock: &mut TcpStream, shared: &Shared, pending: &mut Vec<u8>) -> Option<String> {
+/// URL parameter, and the request as it arrived.
+fn read_request(
+    sock: &mut TcpStream,
+    shared: &Shared,
+    pending: &mut Vec<u8>,
+) -> Option<(String, Recorded)> {
     let mut tmp = [0u8; 4096];
     let head_end = loop {
         if let Some(i) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -187,10 +234,14 @@ fn read_request(sock: &mut TcpStream, shared: &Shared, pending: &mut Vec<u8>) ->
     }
     let body = String::from_utf8_lossy(&pending[head_end..head_end + content_length]).to_string();
     pending.drain(..head_end + content_length);
+    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+    let recorded = Recorded {
+        target: target.clone(),
+        body: body.clone(),
+    };
     if !body.trim().is_empty() {
-        return Some(body.trim().to_string());
+        return Some((body.trim().to_string(), recorded));
     }
-    let target = head.split_whitespace().nth(1).unwrap_or("");
     let query = target
         .split_once('?')
         .map(|(_, q)| q)
@@ -199,7 +250,7 @@ fn read_request(sock: &mut TcpStream, shared: &Shared, pending: &mut Vec<u8>) ->
         .find_map(|kv| kv.strip_prefix("query="))
         .map(percent_decode)
         .unwrap_or_default();
-    Some(query.trim().to_string())
+    Some((query.trim().to_string(), recorded))
 }
 
 fn percent_decode(s: &str) -> String {
@@ -230,7 +281,8 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
     sock.set_nonblocking(false).ok();
     sock.set_read_timeout(Some(Duration::from_millis(100))).ok();
     let mut pending = Vec::new();
-    while let Some(query) = read_request(&mut sock, shared, &mut pending) {
+    while let Some((query, recorded)) = read_request(&mut sock, shared, &mut pending) {
+        shared.arrived.fetch_add(1, Ordering::SeqCst);
         if query == "SELECT 1" {
             if write_result(&mut sock, b"1\n").is_err() {
                 return;
@@ -238,6 +290,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
             continue;
         }
         lock(&shared.requests).push(query.clone());
+        lock(&shared.recorded).push(recorded);
         let reply = match &shared.mode {
             Mode::Silent => {
                 while !shared.stop.load(Ordering::Relaxed) {

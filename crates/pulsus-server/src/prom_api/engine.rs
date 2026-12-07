@@ -57,6 +57,7 @@ async fn engine_for(
         state.eval_gate.clone(),
         Arc::clone(&state.rollup_levels),
         avoid,
+        options.explain_only,
     )
     .map(crate::request_id::tag)
     .map_err(|_| ApiError::Unavailable)?;
@@ -94,6 +95,9 @@ pub(super) struct EngineOptions {
     /// Issue #917: when the request's deadline passes, in unix
     /// milliseconds.
     pub(super) expiry_ms: Option<i64>,
+    /// Issue #914: `X-Pulsus-Explain: only`: the engine withholds every
+    /// statement and reads the label cache without registering anything.
+    pub(super) explain_only: bool,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -104,6 +108,7 @@ impl From<Option<i64>> for EngineOptions {
             request: None,
             recent: false,
             expiry_ms: None,
+            explain_only: false,
         }
     }
 }
@@ -119,14 +124,24 @@ fn metrics_engine(
     eval_gate: Arc<pulsus_read::EvalGate>,
     rollup_levels: Arc<pulsus_read::metrics::rollup::LevelSlot>,
     avoid: Option<usize>,
+    explain_only: bool,
 ) -> Result<MetricsEngine, ChError> {
-    let client = ChClient::from_shared_pool_avoiding(pool, config.query_timeout.0, avoid)
-        .with_consistency(chconfig::consistency_from(config))?;
-    Ok(
-        MetricsEngine::new(client, label_cache, chconfig::metrics_config_from(config))
-            .with_eval_gate(eval_gate)
-            .with_rollup_levels(rollup_levels),
-    )
+    // Issue #914: an explain-only request's client is bound where the next
+    // read would bind, without moving the read rotation, and sends nothing.
+    let client = if explain_only {
+        ChClient::withholding_from_shared_pool(pool, config.query_timeout.0)
+    } else {
+        ChClient::from_shared_pool_avoiding(pool, config.query_timeout.0, avoid)
+    }
+    .with_consistency(chconfig::consistency_from(config))?;
+    let engine = MetricsEngine::new(client, label_cache, chconfig::metrics_config_from(config))
+        .with_eval_gate(eval_gate)
+        .with_rollup_levels(rollup_levels);
+    Ok(if explain_only {
+        engine.explain_only()
+    } else {
+        engine
+    })
 }
 
 /// Runs one metrics read request: builds the engine (with `options`
