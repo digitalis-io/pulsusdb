@@ -234,7 +234,10 @@ pub(crate) fn outer_layers(
 ) -> Result<Router<AppState>, ServeError> {
     let router = router
         .layer(middleware::trace_layer())
-        .layer(middleware::compression_layer());
+        .layer(middleware::compression_layer())
+        // Issue #956: outside compression, so the slow query log counts
+        // compressing an answer as writing it.
+        .layer(crate::slow_query::CompressionClock);
     Ok(match metrics {
         Some(t) => router.layer(
             tower::ServiceBuilder::new()

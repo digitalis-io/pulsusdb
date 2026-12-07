@@ -88,6 +88,11 @@ pub struct RequestRecord {
     series: AtomicU64,
     points: AtomicU64,
     encode_ns: AtomicU64,
+    /// Time inside the response body's polls: the layer's own body, and
+    /// the outermost body, around compression.
+    inner_poll_ns: AtomicU64,
+    outer_poll_ns: AtomicU64,
+    outer_polled: AtomicBool,
 }
 
 impl RequestRecord {
@@ -101,6 +106,9 @@ impl RequestRecord {
             series: AtomicU64::new(0),
             points: AtomicU64::new(0),
             encode_ns: AtomicU64::new(0),
+            inner_poll_ns: AtomicU64::new(0),
+            outer_poll_ns: AtomicU64::new(0),
+            outer_polled: AtomicBool::new(false),
         }
     }
 
@@ -151,6 +159,29 @@ impl RequestRecord {
     /// The time spent writing the answer so far.
     pub fn encode(&self) -> Duration {
         Duration::from_nanos(self.encode_ns.load(Ordering::Relaxed))
+    }
+
+    /// Adds the time of one poll of the response body: the slow query
+    /// layer's own (`outer` false), or the outermost, around compression.
+    pub fn add_poll(&self, outer: bool, d: Duration) {
+        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        if outer {
+            self.outer_polled.store(true, Ordering::Relaxed);
+            self.outer_poll_ns.fetch_add(ns, Ordering::Relaxed);
+        } else {
+            self.inner_poll_ns.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    /// The time inside the layer's own body polls, and inside the
+    /// outermost body's polls when that body was timed.
+    pub fn polls(&self) -> (Duration, Option<Duration>) {
+        let inner = Duration::from_nanos(self.inner_poll_ns.load(Ordering::Relaxed));
+        let outer = self
+            .outer_polled
+            .load(Ordering::Relaxed)
+            .then(|| Duration::from_nanos(self.outer_poll_ns.load(Ordering::Relaxed)));
+        (inner, outer)
     }
 }
 

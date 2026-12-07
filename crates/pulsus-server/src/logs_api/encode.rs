@@ -1463,7 +1463,7 @@ pub(crate) fn query_response_warned(
 ) -> Response {
     // Issue #956: the slow query log's count of the answer and time to
     // write it, taken as it is written.
-    let meter = crate::slow_query::Meter::new();
+    let meter = crate::slow_query::Meter::accept();
     let _writing = meter.timer();
     let warns = warnings_suffix(warnings);
     match result {

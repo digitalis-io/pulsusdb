@@ -138,6 +138,7 @@ async fn trace_by_id_impl(
         // never just the first line.
         Some(headers) => negotiate::negotiate_from_headers(headers)?,
     };
+    let _writing = meter_trace(&data);
     let (content_type, body) = match wants {
         Wants::Json => (
             "application/json",
@@ -154,6 +155,24 @@ async fn trace_by_id_impl(
         body,
     )
         .into_response())
+}
+
+/// Issue #956: the slow query log counts the trace a lookup writes, one
+/// series of its spans, and times writing it until the returned value is
+/// dropped.
+fn meter_trace(trace: &AssembledTrace) -> crate::slow_query::MeterTimer {
+    let meter = crate::slow_query::Meter::accept();
+    if meter.is_on() {
+        let spans: usize = trace
+            .as_traces_data()
+            .resource_spans
+            .iter()
+            .flat_map(|r| r.scope_spans.iter())
+            .map(|s| s.spans.len())
+            .sum();
+        meter.add(usize::from(spans > 0), spans);
+    }
+    meter.timer()
 }
 
 /// Attaches the prefix to whatever the fetch path produced — the `200`
@@ -288,6 +307,7 @@ async fn trace_by_id_v2_impl(
     };
     report_missing_resources(&state, trace.missing_resources());
     let wants = negotiate::negotiate_from_headers(negotiate_headers)?;
+    let _writing = meter_trace(&trace);
     let (content_type, body) = match wants {
         Wants::Json => (
             "application/json",

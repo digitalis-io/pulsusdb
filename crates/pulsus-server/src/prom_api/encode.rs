@@ -688,7 +688,7 @@ pub(crate) fn query_response_annotated(
 ) -> Response {
     // Issue #956: the slow query log's count of the answer and time to
     // write it, taken as it is written.
-    let meter = crate::slow_query::Meter::new();
+    let meter = crate::slow_query::Meter::accept();
     let _writing = meter.timer();
     let ordered = shape.ordered;
     // Issue #499: `limit` cuts what the evaluator returned, as the

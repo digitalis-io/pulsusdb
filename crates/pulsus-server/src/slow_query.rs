@@ -20,8 +20,9 @@
 //! - `range`, `step`: where the handler noted them (PromQL and LogQL
 //!   `query_range`), else `-`.
 //! - `query`: the form body's or the URL's `query` or `q`, credentials
-//!   replaced by `<redacted>` ([`redact`]), cut at [`MAX_QUERY_BYTES`] with
-//!   `…`; `query_bytes`: its length as sent.
+//!   replaced by `<redacted>` ([`redact`]), quoted and escaped, the whole
+//!   field at most [`MAX_QUERY_BYTES`] with `…` when cut
+//!   ([`escaped_field`]); `query_bytes`: its length as sent.
 //! - `read_cache`: `hit`, `miss` or `bypass(<reason>)`; `memory`: `served`
 //!   or `declined(<outcome>)`; `peers`: `<answered>/<asked> <ending>` or
 //!   `not_ready`, with `peers_ms`; each `-` when not reached.
@@ -33,11 +34,13 @@
 //!   [`MAX_QUERY_IDS`] of them.
 //! - `eval_ms`: PromQL evaluation on the blocking pool.
 //! - `encode_ms`: writing the answer, before and after the handler
-//!   returns; `client_ms`: the rest of the time from the handler's answer
-//!   to the body's end, which is the client reading it and compression.
+//!   returns, and compressing it ([`CompressionClock`]); `client_ms`: the
+//!   rest of the time from the handler's answer to the body's end, which
+//!   is the client reading it.
 //! - `other_ms`: the total less every measured part.
-//! - `series`, `points` (as the encoder wrote them), `response_bytes`
-//!   (before compression).
+//! - `series`, `points` (as the encoder wrote them; `0` for an empty
+//!   answer, `-` for a route whose encoder does not count),
+//!   `response_bytes` (before compression).
 //! - `cause`: the largest part ([`cause`]).
 
 use std::pin::Pin;
@@ -97,8 +100,8 @@ pub(crate) const QUERY_ROUTES: &[&str] = &[
     "/tempo/api/traces/{traceId}",
 ];
 
-/// The most bytes of query text one line carries; past it, the text is
-/// cut and ends with `…`.
+/// The most bytes the query field takes on a line, its quotes, escapes and
+/// `…` included.
 const MAX_QUERY_BYTES: usize = 1024;
 
 /// The most statement ids one line lists; past it, `+<n>`.
@@ -130,12 +133,13 @@ async fn observe(threshold: Duration, req: Request, next: Next) -> Response {
     let mut tenants = req.headers().get_all(pulsus_model::TENANT_HEADER).iter();
     let tenant = (tenants.next().cloned(), tenants.next().is_some());
     let uri = req.uri().clone();
-    let res = request_record::scope(Arc::clone(&record), next.run(req)).await;
+    let mut res = request_record::scope(Arc::clone(&record), next.run(req)).await;
+    // For the outermost body, which times compression.
+    res.extensions_mut().insert(Recorded(Arc::clone(&record)));
     let seen = Seen {
         threshold,
         start,
         answered: Instant::now(),
-        encoded_by_answer: record.encode(),
         record,
         route,
         status: res.status().as_u16(),
@@ -169,8 +173,23 @@ pub(crate) fn note_form(body: &Bytes) {
 pub(crate) struct Meter(Option<Arc<RequestRecord>>);
 
 impl Meter {
-    pub(crate) fn new() -> Self {
+    /// The encoder has an answer to write: it counts from zero series and
+    /// zero points, so an empty answer logs `0`.
+    pub(crate) fn accept() -> Self {
+        let meter = Meter(request_record::current());
+        meter.add(0, 0);
+        meter
+    }
+
+    /// Times writing without counting the answer, for an encoder that
+    /// does not count it.
+    pub(crate) fn timing() -> Self {
         Meter(request_record::current())
+    }
+
+    /// Whether a record is counting.
+    pub(crate) fn is_on(&self) -> bool {
+        self.0.is_some()
     }
 
     /// An answer of `series` series and `points` points, written at once.
@@ -251,8 +270,6 @@ struct Seen {
     start: Instant,
     /// When the handler answered.
     answered: Instant,
-    /// The writing time by then.
-    encoded_by_answer: Duration,
     record: Arc<RequestRecord>,
     route: &'static str,
     status: u16,
@@ -289,7 +306,12 @@ impl HttpBody for SlowBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.project();
-        let frame = std::task::ready!(this.inner.poll_frame(cx));
+        let started = Instant::now();
+        let polled = this.inner.poll_frame(cx);
+        if let Some(seen) = this.seen.as_ref() {
+            seen.record.add_poll(false, started.elapsed());
+        }
+        let frame = std::task::ready!(polled);
         if let Some(Ok(f)) = &frame
             && let Some(data) = f.data_ref()
         {
@@ -364,14 +386,19 @@ impl Seen {
         }
         let notes = self.record.notes();
         let peers = notes.peers.map_or(Duration::ZERO, |p| p.wait);
-        let encode = self.record.encode();
-        let streamed = encode.saturating_sub(self.encoded_by_answer);
+        // After the handler answered, the body's polls are server work:
+        // writing the answer and, in the outermost body, compressing it.
+        // The rest of that time is the client's.
+        let (inner_polls, outer_polls) = self.record.polls();
+        let compression = outer_polls.map_or(Duration::ZERO, |o| o.saturating_sub(inner_polls));
+        let encode = self.record.encode() + compression;
+        let polls = outer_polls.unwrap_or(inner_polls).max(inner_polls);
         let parts = Parts {
             total,
             clickhouse: notes.statements.iter().map(|s| s.elapsed).sum(),
             eval: notes.eval,
             encode,
-            client: self.answered.elapsed().saturating_sub(streamed),
+            client: self.answered.elapsed().saturating_sub(polls),
             eval_slot: notes.eval_slot_wait,
             memory_slot: notes.memory_slot_wait,
             peers,
@@ -385,7 +412,7 @@ impl Seen {
         };
         let raw = query_text(notes.form.as_ref(), &self.uri);
         let query_bytes = raw.as_ref().map_or(0, String::len);
-        let query = raw.map_or_else(|| "-".to_string(), |q| cut(redact(&q)));
+        let query = raw.map_or_else(|| "-".to_string(), |q| escaped_field(&redact(&q)));
         let (range, step) = notes
             .range_ms
             .map_or(("-".to_string(), "-".to_string()), |(r, s)| {
@@ -405,7 +432,7 @@ impl Seen {
             query_id = %self.record.id(),
             range = %range,
             step = %step,
-            query = ?query,
+            query = %query,
             query_bytes,
             read_cache = %decision_text(notes.read_cache),
             memory = %decision_text(notes.memory),
@@ -498,20 +525,36 @@ fn query_text(form: Option<&Bytes>, uri: &Uri) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-/// What looks like a credential, each replaced by `<redacted>`: a bearer
-/// token; the value after an authorization, password, secret, token, key,
-/// session or cookie name and `=`, `:`, `=~`, `!=` or `!~`; a JSON web
-/// token; and an AWS access key id.
-static SECRETS: LazyLock<[(regex::Regex, &str); 4]> = LazyLock::new(|| {
+/// What looks like a credential, each replaced by `<redacted>`, in this
+/// order:
+///
+/// - an authorization header's whole value, whatever its scheme, to the
+///   end of its quoted string or line;
+/// - the credential after an authorization scheme word (`Basic`,
+///   `Bearer`, `Digest`, `Negotiate`, `NTLM` and the other registered
+///   schemes);
+/// - the value after a password, secret, token, key, session or cookie name
+///   and `=`, `:`, `=~`, `!=` or `!~`;
+/// - a JSON web token, and an AWS access key id.
+static SECRETS: LazyLock<[(regex::Regex, &str); 5]> = LazyLock::new(|| {
     let re = |p: &str| regex::Regex::new(p).expect("a valid pattern");
     [
         (
-            re(r"(?i)(\bbearer\s+)[A-Za-z0-9\-._~+/=]+"),
+            re(
+                r#"(?i)(\b(?:proxy-)?authorization["']?\s*(?:=~|!~|!=|=|:)\s*["'`]?)[^"'`\r\n&|)}]+"#,
+            ),
             "${1}<redacted>",
         ),
         (
             re(concat!(
-                r#"(?i)((?:authorization|passw(?:or)?d|pwd|secret|token|api[_-]?key|"#,
+                r"(?i)(\b(?:basic|bearer|digest|negotiate|ntlm|hoba|mutual|vapid|",
+                r#"scram-sha-1|scram-sha-256|aws4-hmac-sha256)\s+)[^\s"'`,;&|)}]+"#
+            )),
+            "${1}<redacted>",
+        ),
+        (
+            re(concat!(
+                r#"(?i)((?:passw(?:or)?d|pwd|secret|token|api[_-]?key|"#,
                 r#"access[_-]?key|private[_-]?key|session|cookie)[a-z0-9_\-]*["']?\s*"#,
                 r#"(?:=~|!~|!=|=|:)\s*["'`]?)[^"'`\s,})&;|]+"#
             )),
@@ -536,19 +579,144 @@ fn redact(query: &str) -> String {
     out
 }
 
-/// `text` cut to at most [`MAX_QUERY_BYTES`], on a character boundary, with
-/// `…` when cut.
-fn cut(mut text: String) -> String {
-    if text.len() <= MAX_QUERY_BYTES {
-        return text;
+/// `text` as one quoted field, escaped as a log line writes a string
+/// (`\"`, `\\`, `\n`, `\r`, `\t`, `\u{..}`), the whole field at most
+/// [`MAX_QUERY_BYTES`]: when the escaped text does not fit, it is cut on a
+/// character and ends with `…`.
+fn escaped_field(text: &str) -> String {
+    const ELLIPSIS: &str = "…";
+    let mut out = String::with_capacity(text.len().min(MAX_QUERY_BYTES) + 2);
+    out.push('"');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let escaped: std::borrow::Cow<'_, str> = match c {
+            '"' => "\\\"".into(),
+            '\\' => "\\\\".into(),
+            '\n' => "\\n".into(),
+            '\r' => "\\r".into(),
+            '\t' => "\\t".into(),
+            c if c.is_control() => format!("\\u{{{:x}}}", c as u32).into(),
+            c => c.to_string().into(),
+        };
+        // Room for this character and the closing quote, and, unless it is
+        // the last character, for an ellipsis after it.
+        let tail = if chars.peek().is_some() {
+            ELLIPSIS.len() + 1
+        } else {
+            1
+        };
+        if out.len() + escaped.len() + tail > MAX_QUERY_BYTES {
+            out.push_str(ELLIPSIS);
+            out.push('"');
+            return out;
+        }
+        out.push_str(&escaped);
     }
-    let mut end = MAX_QUERY_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    out.push('"');
+    out
+}
+
+/// The record of a request on a covered route, put on its response for
+/// [`CompressionClock`].
+#[derive(Clone)]
+struct Recorded(Arc<RequestRecord>);
+
+/// The layer outside response compression: times each poll of the
+/// outermost body of a covered request, so compressing the answer counts
+/// as writing it rather than as the client's wait. A response with no
+/// record passes through untouched and costs nothing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CompressionClock;
+
+impl<S> tower::Layer<S> for CompressionClock {
+    type Service = CompressionClockService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        CompressionClockService { inner }
     }
-    text.truncate(end);
-    text.push('…');
-    text
+}
+
+#[derive(Clone)]
+pub(crate) struct CompressionClockService<S> {
+    inner: S,
+}
+
+impl<S, ReqB, B> tower::Service<axum::http::Request<ReqB>> for CompressionClockService<S>
+where
+    S: tower::Service<axum::http::Request<ReqB>, Response = axum::http::Response<B>>,
+{
+    type Response = axum::http::Response<ClockedBody<B>>;
+    type Error = S::Error;
+    type Future = ClockedFuture<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: axum::http::Request<ReqB>) -> Self::Future {
+        ClockedFuture {
+            inner: self.inner.call(req),
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    pub(crate) struct ClockedFuture<F> {
+        #[pin]
+        inner: F,
+    }
+}
+
+impl<F, B, E> std::future::Future for ClockedFuture<F>
+where
+    F: std::future::Future<Output = Result<axum::http::Response<B>, E>>,
+{
+    type Output = Result<axum::http::Response<ClockedBody<B>>, E>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = std::task::ready!(self.project().inner.poll(cx))?;
+        let record = res.extensions().get::<Recorded>().map(|r| Arc::clone(&r.0));
+        Poll::Ready(Ok(res.map(|inner| ClockedBody { inner, record })))
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// The outermost body of a response: each poll timed when the response
+    /// carries a record.
+    pub(crate) struct ClockedBody<B> {
+        #[pin]
+        inner: B,
+        record: Option<Arc<RequestRecord>>,
+    }
+}
+
+impl<B: HttpBody> HttpBody for ClockedBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        match this.record {
+            None => this.inner.poll_frame(cx),
+            Some(r) => {
+                let started = Instant::now();
+                let polled = this.inner.poll_frame(cx);
+                r.add_poll(true, started.elapsed());
+                polled
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 #[cfg(test)]
@@ -841,12 +1009,18 @@ mod tests {
                 "POST",
                 "/api/profiles/v1/querier.v1.QuerierService/SelectMergeStacktraces",
             ),
-            ("POST", "/api/profiles/v1/querier.v1.QuerierService/SelectSeries"),
+            (
+                "POST",
+                "/api/profiles/v1/querier.v1.QuerierService/SelectSeries",
+            ),
             (
                 "POST",
                 "/api/profiles/v1/querier.v1.QuerierService/SelectMergeProfile",
             ),
-            ("POST", "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap"),
+            (
+                "POST",
+                "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap",
+            ),
             ("POST", "/api/profiles/v1/querier.v1.QuerierService/Diff"),
             ("POST", "/querier.v1.QuerierService/SelectMergeStacktraces"),
             ("POST", "/querier.v1.QuerierService/SelectSeries"),
@@ -933,7 +1107,12 @@ mod tests {
         send(&app, get(&uri)).await;
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
-        for secret in ["dXNlcjpzZWNyZXQ", "Zm9vOmJhcg", "a1b2c3d4e5f6", "YIIGhgYGKwYB"] {
+        for secret in [
+            "dXNlcjpzZWNyZXQ",
+            "Zm9vOmJhcg",
+            "a1b2c3d4e5f6",
+            "YIIGhgYGKwYB",
+        ] {
             assert!(!lines[0].contains(secret), "{secret} in {}", lines[0]);
         }
         let f = fields(&lines[0]);
@@ -1098,20 +1277,20 @@ mod tests {
                         // 8 MiB of text in 64 KiB chunks, varied enough
                         // that compressing it takes measurable time.
                         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-                        let chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> =
-                            (0..128)
-                                .map(|_| {
-                                    let chunk: Vec<u8> = (0..65_536)
-                                        .map(|_| {
-                                            seed = seed
-                                                .wrapping_mul(6_364_136_223_846_793_005)
-                                                .wrapping_add(1);
-                                            b'a' + ((seed >> 33) % 26) as u8
-                                        })
-                                        .collect();
-                                    Ok(axum::body::Bytes::from(chunk))
-                                })
-                                .collect();
+                        let chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> = (0
+                            ..128)
+                            .map(|_| {
+                                let chunk: Vec<u8> = (0..65_536)
+                                    .map(|_| {
+                                        seed = seed
+                                            .wrapping_mul(6_364_136_223_846_793_005)
+                                            .wrapping_add(1);
+                                        b'a' + ((seed >> 33) % 26) as u8
+                                    })
+                                    .collect();
+                                Ok(axum::body::Bytes::from(chunk))
+                            })
+                            .collect();
                         Body::from_stream(futures::stream::iter(chunks))
                     }),
                 ),
@@ -1135,7 +1314,12 @@ mod tests {
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let f = fields(&lines[0]);
-        let ms = |k: &str| -> u64 { f.get(k).unwrap_or_else(|| panic!("{k}: {f:?}")).parse().unwrap() };
+        let ms = |k: &str| -> u64 {
+            f.get(k)
+                .unwrap_or_else(|| panic!("{k}: {f:?}"))
+                .parse()
+                .unwrap()
+        };
         assert!(ms("encode_ms") >= 10, "compression is encoding: {f:?}");
         assert!(ms("client_ms") < ms("encode_ms"), "{f:?}");
         assert_ne!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
