@@ -1445,11 +1445,8 @@ async fn s13h_a_query_for_clickhouse_does_not_wait_for_a_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s13i_a_storage_only_regex_does_not_wait_for_a_slot() {
     skip_unless_live!();
-    answered_with_every_slot_taken(
-        &promql_recent_dbs::S13I,
-        r#"count(m{job=~"\\p{Alphabetic}"})"#,
-    )
-    .await;
+    answered_with_every_slot_taken(&promql_recent_dbs::S13I, r#"count(m{job=~"[j\\p{L}]0"})"#)
+        .await;
 }
 
 /// With all four slots held by served evaluations, `query` declines
@@ -1476,11 +1473,16 @@ async fn answered_with_every_slot_taken(db: &pulsus_testkit::TestDb, query: &str
     wait_for("every slot taken", || h.route.free_slots() == 0).await;
     gate.wait_until("four evaluations held", |s| s.before == 4)
         .await;
-    let answered = tokio::time::timeout(
-        Duration::from_secs(5),
-        h.declined(query, t, LOOKBACK_15S, Outcome::Resolution, None),
-    )
-    .await;
+    // Run in its own task, so a failed assertion inside it is caught and
+    // the held evaluations are released below either way.
+    let asked = {
+        let (h, query) = (Arc::clone(&h), query.to_string());
+        tokio::spawn(async move {
+            h.declined(&query, t, LOOKBACK_15S, Outcome::Resolution, None)
+                .await
+        })
+    };
+    let answered = tokio::time::timeout(Duration::from_secs(5), asked).await;
     // Released before asserting, so a failure does not leave the held
     // evaluations blocking the runtime's shutdown.
     gate.release();
@@ -1503,7 +1505,9 @@ async fn answered_with_every_slot_taken(db: &pulsus_testkit::TestDb, query: &str
             expect: Expect::Served,
         });
     }
-    answered.unwrap_or_else(|_| panic!("{query}: answered while every slot was taken"));
+    answered
+        .unwrap_or_else(|_| panic!("{query}: answered while every slot was taken"))
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
     let h = Arc::try_unwrap(h).ok().expect("one owner");
     h.finish().await;
 }
