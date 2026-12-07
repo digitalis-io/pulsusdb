@@ -1,3 +1,5 @@
+Archived 2026-12-07: replaced by the CostQL functional design (wiki `costql-functional-design`).
+
 # CostQL: technical design
 
 **Design only. Nothing in these documents is built.** Issue #923, part of the epic #921. The technical
@@ -68,7 +70,7 @@ Taken on 2026-12-03, and W1 and W2 on 2026-12-04, in his words.
 ## 4. Measurements shared by the documents
 
 Taken on 2026-12-03 on ClickHouse 26.8.21.10, on a single node and on a cluster of two shards with one
-replica each, as [`measure/README.md`](measure/README.md) describes. The bills are synthetic: 7,200
+replica each, as [`measure/README.md`](../measure/README.md) describes. The bills are synthetic: 7,200
 scopes (100 tenants, one provider, three accounts, 24 months) of 2,190 rows each: 15,768,000 rows at
 load, and 15,840,000 after one append of 10 rows into every scope.
 
