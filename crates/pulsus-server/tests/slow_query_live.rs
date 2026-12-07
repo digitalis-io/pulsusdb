@@ -38,14 +38,14 @@ macro_rules! skip_unless_live {
     };
 }
 
-const CH_PORT: u16 = 31_560;
-const HIT_PORT: u16 = 31_561;
-const MEMORY_PORT: u16 = 31_562;
-const LOGQL_PORT: u16 = 31_563;
+const CH_PORT: u16 = 31_570;
+const HIT_PORT: u16 = 31_571;
+const MEMORY_PORT: u16 = 31_572;
+const LOGQL_PORT: u16 = 31_573;
 /// The memory server's own peer listener: a single-entry peer list binds
 /// its address.
-const MEMORY_PEER_PORT: u16 = 31_564;
-const TRACE_PORT: u16 = 31_565;
+const MEMORY_PEER_PORT: u16 = 31_574;
+const TRACE_PORT: u16 = 31_575;
 
 /// Every `cause` label value.
 const CAUSES: [&str; 8] = [
