@@ -655,7 +655,7 @@ async fn run_explain_only(
                         return Ok((empty, label));
                     }
                     read_cache::RangePreview::Hit { tail } => eval_p = tail,
-                    read_cache::RangePreview::Miss => peer_miss = cache.has_peers(),
+                    read_cache::RangePreview::Miss => peer_miss = cache.may_ask_peers(p),
                     read_cache::RangePreview::Bypass(_) => {}
                 }
             }

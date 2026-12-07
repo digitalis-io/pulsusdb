@@ -297,6 +297,11 @@ pub trait PeerLookup: Send + Sync {
         &'a self,
         ask: PeerAsk<'a>,
     ) -> BoxFuture<'a, Result<Option<(Entry, Hold)>, CopyPastLimit>>;
+
+    /// Issue #914: whether [`Self::ask`] would ask any other member now,
+    /// for a request carrying `view` (`None` takes the current one): the
+    /// test the ask itself makes before it sends.
+    fn may_ask(&self, view: Option<&Arc<pulsus_recent::members::View>>) -> bool;
 }
 
 /// A copied entry this server could not hold within
@@ -565,10 +570,14 @@ impl ReadCache {
         self
     }
 
-    /// Issue #914: other servers are listed, so a local miss may copy
-    /// another server's entry.
-    pub fn has_peers(&self) -> bool {
-        self.peers.is_some()
+    /// Issue #914: whether a local miss on `p` asks another member for
+    /// its entry now, by the tests [`answer_range`] and the ask make: other
+    /// members are listed, this server's identity read is fresh, and `p`'s
+    /// view has a member ready.
+    pub fn may_ask_peers(&self, p: &MetricQueryParams) -> bool {
+        self.peers.as_deref().is_some_and(|peers| {
+            self.fresh_identity().is_some() && peers.may_ask(p.peer_view.as_ref())
+        })
     }
 
     /// Issue #917 stage 3: on a miss, `peers` is asked for the entry.
@@ -3974,6 +3983,10 @@ mod tests {
                 }
                 Ok(self.answer(ask).await)
             })
+        }
+
+        fn may_ask(&self, _view: Option<&Arc<pulsus_recent::members::View>>) -> bool {
+            true
         }
     }
 

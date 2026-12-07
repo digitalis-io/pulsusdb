@@ -1066,6 +1066,15 @@ async fn sr_http_a_range_request_is_served_from_memory() {
         "{e}"
     );
     assert!(!explain_only::listed(&e).is_empty(), "{e}");
+    // A is the only member of its cluster: a miss asks no other member, so
+    // the preview has no peer entry (S11-http has the multi-member case).
+    assert_eq!(e["read_cache"], "miss", "{e}");
+    assert!(
+        !explain_only::undetermined(&e)
+            .iter()
+            .any(|u| u == pulsus_read::metrics::read_cache::PEER_ENTRY),
+        "A lists no other member: {e}"
+    );
     assert_eq!(ro.header("x-pulsus-recent"), None);
     assert_eq!(
         statement_count(&r.db, &query_id(&ro)).await,
