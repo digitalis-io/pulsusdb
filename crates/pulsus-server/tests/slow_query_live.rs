@@ -45,6 +45,7 @@ const LOGQL_PORT: u16 = 31_563;
 /// The memory server's own peer listener: a single-entry peer list binds
 /// its address.
 const MEMORY_PEER_PORT: u16 = 31_564;
+const TRACE_PORT: u16 = 31_565;
 
 /// Every `cause` label value.
 const CAUSES: [&str; 8] = [
@@ -491,9 +492,9 @@ fn assert_common(f: &BTreeMap<String, String>, r: &Resp, route: &str) {
     assert!(CAUSES.contains(&text(f, "cause")), "{f:?}");
     // The parts do not overlap, and with `other_ms` they make the total:
     // each is rounded down to whole milliseconds, so the sum is at most the
-    // total and short of it by less than one millisecond per part.
+    // total and short of it by less than one millisecond per part; a
+    // request under a millisecond has every part 0.
     let total = num(f, "total_ms");
-    assert!(total >= 1, "a request takes time: {f:?}");
     let ch = num(f, "ch_ms");
     assert!(ch <= total, "ClickHouse's time is within the total: {f:?}");
     let parts = [
@@ -545,6 +546,8 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
     let id = r.id();
     let f = s.slow_line(&id);
     assert_common(&f, &r, "/api/v1/query_range");
+    // A statement over HTTP takes at least a millisecond end to end.
+    assert!(num(&f, "total_ms") >= 1, "{f:?}");
     assert_eq!(text(&f, "tenant"), "", "{f:?}");
     assert_eq!(text(&f, "query"), "sum(slow_q)", "{f:?}");
     assert_eq!(text(&f, "range"), "10m", "{f:?}");
@@ -698,4 +701,57 @@ async fn a_logql_range_request_logs_where_its_time_went() {
     let entries = r.body.matches("\"line ").count() as u64;
     assert!(entries > 0, "{}", r.body);
     assert_eq!(num(&f, "points"), entries, "{f:?}");
+}
+
+/// Issue #956 review r2: a trace lookup's line counts the trace it wrote,
+/// one series of its spans, so its encoding is on the measured path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trace_lookup_logs_the_trace_it_wrote() {
+    skip_unless_live!();
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_slow_query_trace_it")).await;
+    let s = Server::spawn(TRACE_PORT, &db, &[]);
+    let trace_id = "5a0f0e5a0f0e5a0f0e5a0f0e5a0f0e5a";
+    let t0 = (now_ms() - 5 * 60_000) as i128 * 1_000_000;
+    let spans: Vec<serde_json::Value> = (0..3)
+        .map(|i| {
+            let start = t0 + i * 1_000_000;
+            serde_json::json!({
+                "traceId": trace_id,
+                "spanId": format!("00000000000000{:02x}", i + 1),
+                "name": format!("span {i}"),
+                "kind": 2,
+                "startTimeUnixNano": start.to_string(),
+                "endTimeUnixNano": (start + 500_000).to_string(),
+            })
+        })
+        .collect();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "slow"}},
+            ]},
+            "scopeSpans": [{"spans": spans}],
+        }]
+    }))
+    .unwrap();
+    let pushed = http(
+        s.port,
+        "POST",
+        "/v1/traces",
+        &[("Content-Type", "application/json")],
+        &body,
+    );
+    assert_eq!(pushed.status, 200, "push: {}", pushed.body);
+    let path = format!("/api/traces/v1/trace/{trace_id}/json");
+    settle("the pushed spans", || {
+        let r = s.get(&path);
+        r.status == 200 && r.body.matches("\"spanId\"").count() == 3
+    });
+    let r = s.get(&path);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let f = s.slow_line(&r.id());
+    assert_common(&f, &r, "/api/traces/v1/trace/{traceId}/json");
+    assert!(num(&f, "ch_statements") >= 1, "{f:?}");
+    assert_eq!(num(&f, "series"), 1, "{f:?}");
+    assert_eq!(num(&f, "points"), 3, "{f:?}");
 }

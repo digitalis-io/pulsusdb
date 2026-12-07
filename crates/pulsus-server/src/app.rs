@@ -227,7 +227,7 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
 /// CORS's own router layer. `None` exists only so the allocation test can
 /// measure the same path without the metrics layer; production passes
 /// `Some`.
-fn outer_layers(
+pub(crate) fn outer_layers(
     router: Router<AppState>,
     config: &Config,
     metrics: Option<&'static crate::request_metrics::RequestMetrics>,

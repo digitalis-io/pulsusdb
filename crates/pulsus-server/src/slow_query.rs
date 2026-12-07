@@ -814,14 +814,59 @@ mod tests {
     /// `/pyroscope/` are listed.
     #[tokio::test]
     async fn every_query_route_logs_through_the_router() {
-        for r in [
-            "/api/traces/v1/trace/{traceId}/json",
-            "/api/traces/{traceId}/json",
-            "/api/profiles/v1/pyroscope/render",
-            "/api/profiles/v1/pyroscope/render-diff",
-        ] {
-            assert!(QUERY_ROUTES.contains(&r), "{r} is listed");
-        }
+        // Written out here rather than read from `QUERY_ROUTES`, so a route
+        // dropped from that list fails this test.
+        const EXPECTED: &[(&str, &str)] = &[
+            ("GET", "/api/v1/query"),
+            ("GET", "/api/v1/query_range"),
+            ("GET", "/api/logs/v1/query"),
+            ("GET", "/api/logs/v1/query_range"),
+            ("GET", "/loki/api/v1/query"),
+            ("GET", "/loki/api/v1/query_range"),
+            ("GET", "/api/traces/v1/search"),
+            ("GET", "/api/search"),
+            ("GET", "/api/traces/v1/metrics/query"),
+            ("GET", "/api/traces/v1/metrics/query_range"),
+            ("GET", "/api/metrics/query"),
+            ("GET", "/api/metrics/query_range"),
+            ("GET", "/tempo/api/metrics/query"),
+            ("GET", "/tempo/api/metrics/query_range"),
+            ("GET", "/api/traces/v1/trace/{traceId}"),
+            ("GET", "/api/traces/v1/trace/{traceId}/json"),
+            ("GET", "/api/traces/{traceId}"),
+            ("GET", "/api/traces/{traceId}/json"),
+            ("GET", "/api/v2/traces/{traceId}"),
+            ("GET", "/tempo/api/traces/{traceId}"),
+            (
+                "POST",
+                "/api/profiles/v1/querier.v1.QuerierService/SelectMergeStacktraces",
+            ),
+            ("POST", "/api/profiles/v1/querier.v1.QuerierService/SelectSeries"),
+            (
+                "POST",
+                "/api/profiles/v1/querier.v1.QuerierService/SelectMergeProfile",
+            ),
+            ("POST", "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap"),
+            ("POST", "/api/profiles/v1/querier.v1.QuerierService/Diff"),
+            ("POST", "/querier.v1.QuerierService/SelectMergeStacktraces"),
+            ("POST", "/querier.v1.QuerierService/SelectSeries"),
+            ("POST", "/querier.v1.QuerierService/SelectMergeProfile"),
+            ("POST", "/querier.v1.QuerierService/SelectHeatmap"),
+            ("POST", "/querier.v1.QuerierService/Diff"),
+            ("GET", "/api/profiles/v1/render"),
+            ("GET", "/api/profiles/v1/render-diff"),
+            ("GET", "/api/profiles/v1/merge"),
+            ("GET", "/api/profiles/v1/select_series"),
+            ("GET", "/api/profiles/v1/pyroscope/render"),
+            ("GET", "/api/profiles/v1/pyroscope/render-diff"),
+            ("GET", "/pyroscope/render"),
+            ("GET", "/pyroscope/render-diff"),
+        ];
+        let mut listed: Vec<&str> = QUERY_ROUTES.to_vec();
+        let mut expected: Vec<&str> = EXPECTED.iter().map(|(_, r)| *r).collect();
+        listed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "the covered routes");
         let (captured, _guard) = capture();
         let config = Config {
             slow_query_threshold: Some(HumanDuration(Duration::ZERO)),
@@ -829,18 +874,17 @@ mod tests {
             ..Config::default()
         };
         let app = build_router(test_state(&config), &config).expect("the router builds");
-        for route in QUERY_ROUTES {
+        for (method, route) in EXPECTED {
             let path = route.replace("{traceId}", "0123456789abcdef0123456789abcdef");
             let uri = format!("{path}?query=up");
             let before = captured.slow_lines().len();
-            send(&app, get(&uri)).await;
-            if captured.slow_lines().len() == before {
-                let post = Request::post(&uri)
-                    .header("X-Scope-OrgID", "team-a")
-                    .body(Body::empty())
-                    .unwrap();
-                send(&app, post).await;
-            }
+            let req = Request::builder()
+                .method(*method)
+                .uri(&uri)
+                .header("X-Scope-OrgID", "team-a")
+                .body(Body::empty())
+                .unwrap();
+            send(&app, req).await;
             let lines = captured.slow_lines();
             assert_eq!(lines.len(), before + 1, "{route}: {lines:?}");
             let f = fields(&lines[before]);
@@ -870,27 +914,79 @@ mod tests {
         assert!(logged.starts_with(r#"{job="a"} |= "#), "{logged}");
     }
 
+    /// Issue #956 review r2: the credential after any authorization
+    /// scheme word is redacted, not only after `Bearer`.
+    #[tokio::test]
+    async fn the_credential_after_any_scheme_is_redacted() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        let query = concat!(
+            r#"{job="a"} |= "Authorization: Basic dXNlcjpzZWNyZXQ=""#,
+            r#" |= "Basic Zm9vOmJhcg==""#,
+            r#" |= "Digest a1b2c3d4e5f6""#,
+            r#" |= "Authorization: Negotiate YIIGhgYGKwYB""#,
+        );
+        let uri = format!(
+            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
+            enc(query)
+        );
+        send(&app, get(&uri)).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for secret in ["dXNlcjpzZWNyZXQ", "Zm9vOmJhcg", "a1b2c3d4e5f6", "YIIGhgYGKwYB"] {
+            assert!(!lines[0].contains(secret), "{secret} in {}", lines[0]);
+        }
+        let f = fields(&lines[0]);
+        assert!(f.get("query").unwrap().contains("<redacted>"), "{f:?}");
+    }
+
     /// Issue #956 review: a long query is cut to a fixed length, ends with
     /// an ellipsis, and the line gives its length.
     #[tokio::test]
     async fn a_long_query_is_cut_and_its_length_given() {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
-        let query = format!("up{{a=\"{}\"}}", "x".repeat(5_000));
-        let uri = format!("/api/v1/query?query={}", enc(&query));
-        send(&app, get(&uri)).await;
-        let lines = captured.slow_lines();
-        assert_eq!(lines.len(), 1);
-        let f = fields(&lines[0]);
-        let logged = f.get("query").expect("a query field");
-        assert!(logged.ends_with('…'), "{}", &logged[logged.len() - 20..]);
-        assert!(
-            logged.len() <= MAX_QUERY_BYTES + '…'.len_utf8(),
-            "{}",
-            logged.len()
-        );
-        assert!(logged.starts_with("up{a=\"xxx"), "{}", &logged[..20]);
-        assert_eq!(f.get("query_bytes"), Some(&query.len().to_string()));
+        // Every quote and backslash doubles when escaped, so the field on
+        // the line, not the text, is what is held to the bound.
+        for query in [
+            format!("up{{a=\"{}\"}}", "x".repeat(5_000)),
+            "\"\\".repeat(2_000),
+        ] {
+            let uri = format!("/api/v1/query?query={}", enc(&query));
+            send(&app, get(&uri)).await;
+            let lines = captured.slow_lines();
+            let line = lines.last().expect("a line");
+            let field = raw_field(line, "query");
+            assert!(field.starts_with('"'), "{field}");
+            assert!(field.ends_with("…\""), "{}", &field[field.len() - 20..]);
+            assert!(field.len() <= MAX_QUERY_BYTES, "{}", field.len());
+            let f = fields(line);
+            assert_eq!(f.get("query_bytes"), Some(&query.len().to_string()));
+            assert!(query.starts_with(f.get("query").unwrap().trim_end_matches('…')));
+        }
+    }
+
+    /// One field of a line as written, quotes and escapes included.
+    fn raw_field<'a>(line: &'a str, key: &str) -> &'a str {
+        let start = line
+            .find(&format!(" {key}="))
+            .unwrap_or_else(|| panic!("no {key} in {line}"))
+            + key.len()
+            + 2;
+        let rest = &line[start..];
+        if let Some(body) = rest.strip_prefix('"') {
+            let b = body.as_bytes();
+            let mut i = 0;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            &rest[..i + 2]
+        } else {
+            rest.split(' ').next().unwrap_or("")
+        }
     }
 
     /// Issue #956 review: a tenant that fails validation is logged as `-`.
@@ -951,6 +1047,98 @@ mod tests {
         assert!(ms("client_ms") >= 250, "{f:?}");
         assert!(ms("encode_ms") < 100, "{f:?}");
         assert_eq!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
+    }
+
+    /// Issue #956 review r2: a successful empty answer logs zero series
+    /// and points, not `-`.
+    #[tokio::test]
+    async fn an_empty_answer_logs_zero_series_and_points() {
+        let (captured, _guard) = capture();
+        let config = Config::default();
+        let app = apply(
+            Router::new().route(
+                "/api/v1/query_range",
+                axum::routing::get(|| async {
+                    crate::prom_api::encode::query_response_annotated(
+                        pulsus_read::QueryResult::Matrix(Vec::new()),
+                        None,
+                        0,
+                        "up",
+                        pulsus_promql::Annotations::default(),
+                        crate::prom_api::encode::ResponseShape {
+                            ordered: false,
+                            limit: None,
+                            stats_requested: false,
+                        },
+                    )
+                }),
+            ),
+            Some(Duration::ZERO),
+        )
+        .with_state(test_state(&config));
+        send(&app, get("/api/v1/query_range?query=up")).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let f = fields(&lines[0]);
+        assert_eq!(f.get("series").map(String::as_str), Some("0"), "{f:?}");
+        assert_eq!(f.get("points").map(String::as_str), Some("0"), "{f:?}");
+    }
+
+    /// Issue #956 review r2: compressing the answer is server work, so it
+    /// is `encode_ms`; a client that reads at once waits for nothing.
+    #[tokio::test]
+    async fn compression_is_encode_time_not_client_time() {
+        let (captured, _guard) = capture();
+        let config = Config::default();
+        let app = crate::app::outer_layers(
+            apply(
+                Router::new().route(
+                    "/api/v1/query_range",
+                    axum::routing::get(|| async {
+                        // 8 MiB of text in 64 KiB chunks, varied enough
+                        // that compressing it takes measurable time.
+                        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+                        let chunks: Vec<Result<axum::body::Bytes, std::convert::Infallible>> =
+                            (0..128)
+                                .map(|_| {
+                                    let chunk: Vec<u8> = (0..65_536)
+                                        .map(|_| {
+                                            seed = seed
+                                                .wrapping_mul(6_364_136_223_846_793_005)
+                                                .wrapping_add(1);
+                                            b'a' + ((seed >> 33) % 26) as u8
+                                        })
+                                        .collect();
+                                    Ok(axum::body::Bytes::from(chunk))
+                                })
+                                .collect();
+                        Body::from_stream(futures::stream::iter(chunks))
+                    }),
+                ),
+                Some(Duration::ZERO),
+            ),
+            &config,
+            None,
+        )
+        .expect("the layers build")
+        .with_state(test_state(&config));
+        let req = Request::get("/api/v1/query_range?query=up")
+            .header("Accept-Encoding", "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            res.headers().get("content-encoding").map(|v| v.as_bytes()),
+            Some(&b"gzip"[..])
+        );
+        to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let f = fields(&lines[0]);
+        let ms = |k: &str| -> u64 { f.get(k).unwrap_or_else(|| panic!("{k}: {f:?}")).parse().unwrap() };
+        assert!(ms("encode_ms") >= 10, "compression is encoding: {f:?}");
+        assert!(ms("client_ms") < ms("encode_ms"), "{f:?}");
+        assert_ne!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
     }
 
     /// The cause is the largest part; the unmeasured rest is `other`.
