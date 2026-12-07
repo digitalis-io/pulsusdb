@@ -1395,6 +1395,7 @@ async fn assert_one_copy_answers(
         start_ms: ms + 1_000,
         end_ms: ms + 1_000,
         step_ms: 0,
+        peer_view: None,
     };
     for (i, (_, value)) in push.series.iter().enumerate() {
         let name = if i == 0 {

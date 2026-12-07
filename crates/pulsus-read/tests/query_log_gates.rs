@@ -8402,6 +8402,7 @@ async fn the_series_panel_sends_runs_not_samples() {
         start_ms: t - 6 * multi_name_corpus::HOUR_MS,
         end_ms: t,
         step_ms: 15_000,
+        peer_view: None,
     };
     let marker = pushed_rate_corpus::server_marker(&h.admin).await;
     let r = pushed_rate_corpus::Harness::run(&h.pushed, multi_name_corpus::SERIES_PANEL, &p).await;
@@ -8443,6 +8444,7 @@ async fn multi_name_rate_is_one_statement() {
         start_ms: t - 6 * multi_name_corpus::HOUR_MS,
         end_ms: t,
         step_ms: 15_000,
+        peer_view: None,
     };
     let marker = pushed_rate_corpus::server_marker(&h.admin).await;
     let q = "sum(rate({__name__=~\"node_.+\"}[5m]))";
@@ -8531,6 +8533,7 @@ async fn a_listed_rate_node_is_one_statement_at_any_size() {
         start_ms: t - 1_800_000,
         end_ms: t,
         step_ms: 60_000,
+        peer_view: None,
     };
     for q in [
         "sum(rate(cpu_seconds[5m]))",
@@ -16383,6 +16386,7 @@ mod one_raw_statement {
             start_ms: t - 3 * 3_600_000 - 600_000,
             end_ms: t - 3 * 3_600_000,
             step_ms: 60_000,
+            peer_view: None,
         };
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &empty).await;
         assert!(answer.is_empty(), "R2b: no sample in the window");

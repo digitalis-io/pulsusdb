@@ -2026,6 +2026,31 @@ static MANIFEST: &[RouteSpec] = &[
         base_query: SETUP_JSON,
         cases: &[],
     },
+    // Issue #948: the member map and a leave. The conformance spawns run
+    // no membership (no `PULSUS_PEERS`), where both answer `404` with a
+    // JSON body.
+    RouteSpec {
+        path: "/admin/api/v1/cluster",
+        methods: &[Method::Get],
+        surface: Surface::Admin,
+        gate: Gate::AdminPair,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 404,
+        base_query: "",
+        cases: &[],
+    },
+    RouteSpec {
+        path: "/admin/api/v1/cluster/leave",
+        methods: &[Method::Post],
+        surface: Surface::Admin,
+        gate: Gate::AdminPair,
+        status: RouteStatus::Mounted,
+        doc_ref: DocRef::Verbatim,
+        success_status: 404,
+        base_query: "{}",
+        cases: &[],
+    },
     // -- Ingest (WriterMode) ---------------------------------------------
     RouteSpec {
         path: "/v1/logs",
@@ -3809,7 +3834,7 @@ static PINNED_FUNCTION_BODIES: &[PinnedFunctionBody] = &[
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/admin/mod.rs",
         function: "router",
-        body: "let page_auth = crate::middleware::admin_auth_layer(config, false); let api_auth = crate::middleware::admin_auth_layer(config, true); let pages = Router::new().route(\"/admin/\", get(pages::status)).route(\"/admin/database\", get(pages::database)).route(\"/admin/config\", get(pages::config)).route(\"/admin/setup\", get(setup::form).post(setup::submit)).route(\"/admin/setup/file\", post(setup::file)).route(\"/admin/admin.css\", get(pages::css)).layer(page_auth); let api = Router::new().route(\"/admin/api/v1/status\", get(api::status)).route(\"/admin/api/v1/database\", get(api::database)).route(\"/admin/api/v1/config\", get(api::config)).route(\"/admin/api/v1/setup/validate\", post(api::setup_validate)).route(\"/admin/api/v1/setup/bundle\", post(api::setup_bundle)).layer(api_auth); let router = pages.merge(api).layer(axum::middleware::from_fn(headers)).layer(axum::middleware::from_fn(crate::request_id::stamp)); match metrics {Some(t) => router.layer(tower::ServiceBuilder::new().layer(crate::request_metrics::RequestMetricsLayer::new(t)).layer(crate::middleware::trace_layer())), None => router.layer(crate::middleware::trace_layer()),}",
+        body: "let page_auth = crate::middleware::admin_auth_layer(config, false); let api_auth = crate::middleware::admin_auth_layer(config, true); let pages = Router::new().route(\"/admin/\", get(pages::status)).route(\"/admin/database\", get(pages::database)).route(\"/admin/config\", get(pages::config)).route(\"/admin/setup\", get(setup::form).post(setup::submit)).route(\"/admin/setup/file\", post(setup::file)).route(\"/admin/admin.css\", get(pages::css)).layer(page_auth); let api = Router::new().route(\"/admin/api/v1/status\", get(api::status)).route(\"/admin/api/v1/database\", get(api::database)).route(\"/admin/api/v1/config\", get(api::config)).route(\"/admin/api/v1/setup/validate\", post(api::setup_validate)).route(\"/admin/api/v1/setup/bundle\", post(api::setup_bundle)).route(\"/admin/api/v1/cluster\", get(api::cluster)).route(\"/admin/api/v1/cluster/leave\", post(api::cluster_leave)).layer(api_auth); let router = pages.merge(api).layer(axum::middleware::from_fn(headers)).layer(axum::middleware::from_fn(crate::request_id::stamp)); match metrics {Some(t) => router.layer(tower::ServiceBuilder::new().layer(crate::request_metrics::RequestMetricsLayer::new(t)).layer(crate::middleware::trace_layer())), None => router.layer(crate::middleware::trace_layer()),}",
     },
     PinnedFunctionBody {
         file: "crates/pulsus-server/src/modes.rs",

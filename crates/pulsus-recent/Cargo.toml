@@ -28,6 +28,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time", "sync", "rt"] }
 webpki-roots.workspace = true
+# Issue #948: the member map's version (`xxh3_64`) and each process's
+# incarnation, drawn from the operating system's random source.
+xxhash-rust.workspace = true
+getrandom.workspace = true
 
 [dev-dependencies]
 # The peer tests' answering server serves HTTP/2, as the peer listener does.

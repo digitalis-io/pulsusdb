@@ -716,6 +716,7 @@ impl Harness {
             start_ms: self.t,
             end_ms: self.t,
             step_ms: 0,
+            peer_view: None,
         }
     }
 }
@@ -759,6 +760,7 @@ async fn every_seeded_sample_arrives_with_its_exact_bits() {
         start_ms: h.t - 60_000,
         end_ms: h.t,
         step_ms: 30_000,
+        peer_view: None,
     };
     let (t0, t1, t2) = (h.t - 60_000, h.t - 30_000, h.t);
     let got = h.read_path("http_requests_total", &p).await;
@@ -866,6 +868,7 @@ async fn a_gap_longer_than_the_lookback_drops_the_series_for_exactly_its_grid_po
         start_ms: start,
         end_ms: h.t,
         step_ms: SCRAPE_MS,
+        peer_view: None,
     };
     let q = "count by (status) (scrape_gap)";
     let got = h.read_path(q, &p).await;
@@ -1491,6 +1494,7 @@ async fn every_query_answers_the_same_through_the_read_path_and_in_memory() {
         start_ms: h.t - 60_000,
         end_ms: h.t,
         step_ms: 30_000,
+        peer_view: None,
     };
     let mut disagreements = Vec::new();
     let queries = differential_queries(h.t);

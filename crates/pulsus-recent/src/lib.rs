@@ -7,6 +7,7 @@
 //! the samples of those ids.
 
 pub mod buckets;
+pub mod members;
 pub mod peer;
 pub mod promql;
 pub mod stream;

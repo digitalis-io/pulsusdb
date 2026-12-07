@@ -413,6 +413,7 @@ async fn every_series_read_returns_the_seeded_series_with_their_labels() {
         start_ms: now,
         end_ms: now,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _) = cold_engine
         .query(
@@ -613,6 +614,7 @@ async fn every_fetch_path_reads_both_tables_and_the_answer_is_unchanged() {
         start_ms: now,
         end_ms: now,
         step_ms: 0,
+        peer_view: None,
     };
     let warm = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
@@ -727,6 +729,7 @@ async fn a_late_sample_of_the_other_kind_is_read() {
         start_ms: late,
         end_ms: late,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _) = engine
         .query(&no_tenant(), &parse("late").expect("parse"), &params)
@@ -1452,6 +1455,7 @@ async fn a_failed_read_fails_its_selector_with_that_reads_error() {
         start_ms: now,
         end_ms: now,
         step_ms: 0,
+        peer_view: None,
     };
     for (read, absent) in [
         ("float", "absent_float_samples"),

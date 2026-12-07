@@ -21,6 +21,8 @@ mod middleware;
 mod modes;
 mod ops;
 mod peer_api;
+#[cfg(test)]
+mod peer_members_tests;
 mod profiles_api;
 mod prom_api;
 mod refused_push;
