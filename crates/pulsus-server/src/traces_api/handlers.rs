@@ -138,23 +138,42 @@ async fn trace_by_id_impl(
         // never just the first line.
         Some(headers) => negotiate::negotiate_from_headers(headers)?,
     };
-    let _writing = meter_trace(&data);
-    let (content_type, body) = match wants {
-        Wants::Json => (
-            "application/json",
-            assemble::encode_json(&data).map_err(AssembleError::from)?,
-        ),
-        // Response Content-Type is `application/protobuf` (Tempo/OTLP-HTTP
-        // convention), deliberately asymmetric with ingest's
-        // `application/x-protobuf` — docs/api.md §4.1.
-        Wants::Protobuf => ("application/protobuf", assemble::encode_protobuf(&data)),
-    };
+    // Response Content-Type is `application/protobuf` (Tempo/OTLP-HTTP
+    // convention), deliberately asymmetric with ingest's
+    // `application/x-protobuf` — docs/api.md §4.1.
+    let (content_type, body) = write_trace(
+        &data,
+        wants,
+        assemble::encode_json,
+        assemble::encode_protobuf,
+    )?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type.to_string())],
         body,
     )
         .into_response())
+}
+
+/// The trace's content type and body, as `wants` asks, written by `json`
+/// or `protobuf`. Issue #956: counted and timed for the slow query log from
+/// before the first byte is written until after the last.
+fn write_trace(
+    trace: &AssembledTrace,
+    wants: Wants,
+    json: fn(&AssembledTrace) -> Result<Vec<u8>, serde_json::Error>,
+    protobuf: fn(&AssembledTrace) -> Vec<u8>,
+) -> Result<(&'static str, Vec<u8>), ApiError> {
+    let _writing = meter_trace(trace);
+    #[cfg(test)]
+    tests::while_writing();
+    Ok(match wants {
+        Wants::Json => (
+            "application/json",
+            json(trace).map_err(AssembleError::from)?,
+        ),
+        Wants::Protobuf => ("application/protobuf", protobuf(trace)),
+    })
 }
 
 /// Issue #956: the slow query log counts the trace a lookup writes, one
@@ -307,14 +326,12 @@ async fn trace_by_id_v2_impl(
     };
     report_missing_resources(&state, trace.missing_resources());
     let wants = negotiate::negotiate_from_headers(negotiate_headers)?;
-    let _writing = meter_trace(&trace);
-    let (content_type, body) = match wants {
-        Wants::Json => (
-            "application/json",
-            fetch_v2::encode_json(&trace).map_err(AssembleError::from)?,
-        ),
-        Wants::Protobuf => ("application/protobuf", fetch_v2::encode_protobuf(&trace)),
-    };
+    let (content_type, body) = write_trace(
+        &trace,
+        wants,
+        fetch_v2::encode_json,
+        fetch_v2::encode_protobuf,
+    )?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type.to_string())],
@@ -325,6 +342,48 @@ async fn trace_by_id_v2_impl(
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        /// Test-only: how long writing a trace takes on this thread, on
+        /// top of the encoder's own time.
+        static WRITING_DELAY: std::cell::Cell<std::time::Duration> =
+            const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    }
+
+    /// Test-only: the delay inside [`super::write_trace`]'s timed span.
+    pub(super) fn while_writing() {
+        let d = WRITING_DELAY.with(std::cell::Cell::get);
+        if !d.is_zero() {
+            std::thread::sleep(d);
+        }
+    }
+
+    /// Issue #956 review r3: writing a trace is timed while it is written:
+    /// a delay inside the write is in the slow query log's encode time.
+    #[tokio::test]
+    async fn writing_a_trace_is_timed_while_it_is_written() {
+        use pulsus_clickhouse::request_record::{RequestRecord, scope};
+        let record = std::sync::Arc::new(RequestRecord::new("t".to_string()));
+        WRITING_DELAY.with(|d| d.set(std::time::Duration::from_millis(60)));
+        for wants in [super::Wants::Json, super::Wants::Protobuf] {
+            scope(std::sync::Arc::clone(&record), async {
+                super::write_trace(
+                    &super::AssembledTrace::empty(),
+                    wants,
+                    super::assemble::encode_json,
+                    super::assemble::encode_protobuf,
+                )
+                .expect("written");
+            })
+            .await;
+        }
+        WRITING_DELAY.with(|d| d.set(std::time::Duration::ZERO));
+        assert!(
+            record.encode() >= std::time::Duration::from_millis(100),
+            "both writes' delay is encode time: {:?}",
+            record.encode()
+        );
+    }
+
     use super::super::error::testutil::error_body;
     use super::*;
 

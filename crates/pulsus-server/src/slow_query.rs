@@ -1119,6 +1119,53 @@ mod tests {
         assert!(f.get("query").unwrap().contains("<redacted>"), "{f:?}");
     }
 
+    /// Issue #956 review r3: a string literal in the query that holds a
+    /// credential marker is replaced whole, its embedded quotes included,
+    /// whether quoted with `"` (escapes respected) or a backtick; a literal
+    /// after a credential-named matcher is replaced too; a literal with no
+    /// marker is kept.
+    #[tokio::test]
+    async fn a_literal_holding_a_credential_is_redacted_whole() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        let query = concat!(
+            r#"{job="a", password="hunter2"}"#,
+            r#" |= "Authorization: Digest username="alice", realm="api", "#,
+            r#"response="6629fae49393a05397450978507c4ef1"""#,
+            r#" |= `Authorization: Digest username="bob", response="deadbeefcafe"`"#,
+            r#" |= "connection reset""#,
+        );
+        let uri = format!(
+            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
+            enc(query)
+        );
+        send(&app, get(&uri)).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line = &lines[0];
+        for fragment in [
+            "alice",
+            "6629fae49393a05397450978507c4ef1",
+            "bob",
+            "deadbeefcafe",
+            "hunter2",
+            "Digest",
+            "username",
+        ] {
+            assert!(!line.contains(fragment), "{fragment} in {line}");
+        }
+        let f = fields(line);
+        let logged = f.get("query").expect("a query field");
+        assert_eq!(
+            logged,
+            concat!(
+                r#"{job="a", password="<redacted>"}"#,
+                r#" |= "<redacted>" |= "<redacted>" |= "connection reset""#,
+            ),
+            "{line}"
+        );
+    }
+
     /// Issue #956 review: a long query is cut to a fixed length, ends with
     /// an ellipsis, and the line gives its length.
     #[tokio::test]

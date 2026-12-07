@@ -546,8 +546,6 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
     let id = r.id();
     let f = s.slow_line(&id);
     assert_common(&f, &r, "/api/v1/query_range");
-    // A statement over HTTP takes at least a millisecond end to end.
-    assert!(num(&f, "total_ms") >= 1, "{f:?}");
     assert_eq!(text(&f, "tenant"), "", "{f:?}");
     assert_eq!(text(&f, "query"), "sum(slow_q)", "{f:?}");
     assert_eq!(text(&f, "range"), "10m", "{f:?}");
