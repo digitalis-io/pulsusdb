@@ -1,7 +1,7 @@
 //! Issue #917: where this server answers the other servers of
 //! `PULSUS_PEERS`, on `PULSUS_PEER_LISTEN`: its status, the samples its
-//! recent store holds for a PromQL query, and the points its read cache
-//! keeps for a range query.
+//! recent store holds for a PromQL query, the points its read cache
+//! keeps for a range query, and (issue #946) its label cache.
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -84,7 +84,7 @@ pub(crate) struct PeerProbe {
     pub expiries: std::sync::Mutex<Vec<Option<i64>>>,
 }
 
-/// The listener: one handler for its three calls, so none of them is a
+/// The listener: one handler for its four calls, so none of them is a
 /// route of the API's router. No call is authenticated: the servers rely
 /// on their private network.
 pub(crate) fn router(state: PeerState) -> axum::Router {
@@ -92,7 +92,8 @@ pub(crate) fn router(state: PeerState) -> axum::Router {
 }
 
 /// `GET /peer/v1/summary`, `POST /peer/v1/promql/samples`,
-/// `POST /peer/v1/promql/cache`; anything else is `404`.
+/// `POST /peer/v1/promql/cache`, `POST /peer/v1/promql/labels`; anything
+/// else is `404`.
 async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     match (method, path.as_str()) {
@@ -370,8 +371,60 @@ async fn cache(state: PeerState, body: Body) -> Response {
 /// Issue #946: this server's label cache, for each tenant of the request,
 /// as the asking server can use it.
 async fn labels(state: PeerState, body: Body) -> Response {
-    let _ = (state, body);
-    StatusCode::NOT_FOUND.into_response()
+    // A call that finds every slot taken waits for one up to the peer
+    // deadline.
+    let slot = tokio::time::timeout(PEER_DEADLINE, Arc::clone(&state.slots).acquire_owned()).await;
+    let Ok(Ok(permit)) = slot else {
+        state.peers.served(ServedResult::Busy);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match Limited::new(body, state.limit as usize).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            state.peers.served(ServedResult::OverLimit);
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    let st = state.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let cpu = thread_cpu_ns();
+        let built = labels_answer(&st, &body);
+        st.peers
+            .serve_cpu()
+            .observe(thread_cpu_ns().saturating_sub(cpu));
+        built
+    })
+    .await;
+    let (result, response) = match built {
+        Ok(Ok((result, body))) => (result, gzipped(body)),
+        Ok(Err((result, status))) => (result, status.into_response()),
+        Err(_) => (
+            ServedResult::Error,
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ),
+    };
+    state.peers.served(result);
+    response
+}
+
+/// One labels answer, gzipped as it is built. A malformed request is `400`
+/// before a missing label cache is `404`.
+fn labels_answer(state: &PeerState, body: &[u8]) -> CacheBuilt {
+    use pulsus_read::metrics::promql_label_peer::{Refusal, answer_labels, decode_request};
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let past = (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE);
+    let raw = wire::gunzip(body, state.limit)
+        .map_err(|e| if e == wire::PAST_LIMIT { past } else { bad })?;
+    let Some(cache) = state.label_cache.get() else {
+        decode_request(&raw).map_err(|_| bad)?;
+        return Err((ServedResult::Absent, StatusCode::NOT_FOUND));
+    };
+    let zipped = answer_labels(cache, &raw, state.limit).map_err(|r| match r {
+        Refusal::Malformed => bad,
+        Refusal::OverLimit => past,
+    })?;
+    Ok((ServedResult::Ok, zipped))
 }
 
 /// A cache answer, or a refusal.

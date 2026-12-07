@@ -245,6 +245,10 @@ fn record_label_cache_metrics(cache: &LabelCache) {
     metrics::counter!("pulsus_label_cache_refreshes_total").absolute(snap.refreshes_total);
     metrics::counter!("pulsus_label_cache_refresh_failures_total")
         .absolute(snap.refresh_failures_total);
+    metrics::counter!("pulsus_label_cache_copies_total", "kind" => "full")
+        .absolute(snap.copies_full_total);
+    metrics::counter!("pulsus_label_cache_copies_total", "kind" => "delta")
+        .absolute(snap.copies_delta_total);
 }
 
 /// Issue #778: the read cache's counters and gauges, mirrored on scrape

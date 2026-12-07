@@ -79,15 +79,20 @@ pub(crate) fn next_own_at(
     ttl_ms: i64,
     is_source: bool,
 ) -> i64 {
-    let _ = (
-        generation,
-        watermark_ms,
-        opened_ms,
-        failed_at_ms,
-        ttl_ms,
-        is_source,
-    );
-    i64::MIN
+    let from = if generation == 0 {
+        opened_ms
+    } else {
+        watermark_ms
+    };
+    let due_at = if is_source && generation == 0 {
+        i64::MIN
+    } else if is_source {
+        from.saturating_add(ttl_ms)
+    } else {
+        from.saturating_add(ttl_ms.saturating_mul(2))
+    };
+    let retry_at = failed_at_ms.map_or(i64::MIN, |t| t.saturating_add(ttl_ms));
+    due_at.max(retry_at)
 }
 
 /// Which statement a pass sends.
@@ -347,8 +352,22 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 /// again. `tokio::time::interval`'s first tick fires immediately, so the
 /// cache starts warming as soon as this task is spawned, not after the
 /// first full `ttl` elapses.
+///
+/// Issue #946: with other servers linked ([`LabelCache::with_peers`]), the
+/// loop first waits for the first round of status calls, then runs
+/// [`LabelCache::tick`] every `ttl` or [`FOLLOW_EVERY`], whichever is
+/// shorter.
 pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(peers) = cache.peers.as_ref().map(|link| Arc::clone(&link.peers)) {
+            peers.wait_first_pull().await;
+            let mut interval = tokio::time::interval(ttl.min(FOLLOW_EVERY));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                cache.tick(now_unix_ms()).await;
+            }
+        }
         let mut interval = tokio::time::interval(ttl);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

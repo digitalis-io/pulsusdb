@@ -434,8 +434,7 @@ impl Peers {
     /// this one whose status was read ready; `None` when there is none, and
     /// this server reads ClickHouse itself.
     pub fn source(&self, now_ms: i64) -> Option<usize> {
-        let _ = now_ms;
-        None
+        (0..self.me_at).find(|&i| self.ready_one(i, now_ms))
     }
 
     /// Issue #946: returns once the first round of status calls has ended,
@@ -677,13 +676,58 @@ impl Peers {
         limit: u64,
         timeout: Duration,
     ) -> Result<Bytes, CallResult> {
-        let _ = (i, body, limit, timeout);
-        Err(CallResult::Error)
+        let other = self.others.get(i).ok_or(CallResult::Error)?;
+        let started = Instant::now();
+        let call = async {
+            let sent = body.len() as u64;
+            let req = http::Request::post(format!("{}{LABELS_PATH}", other.base))
+                .header(http::header::CONTENT_ENCODING, "gzip")
+                .body(Full::new(body))
+                .map_err(|_| CallResult::Error)?;
+            let resp = self
+                .client
+                .request(req)
+                .await
+                .map_err(|_| CallResult::Error)?;
+            // Sent: the peer answered, so it read the body.
+            self.counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+            match resp.status().as_u16() {
+                200 => {}
+                404 => return Err(CallResult::Absent),
+                413 => return Err(CallResult::OverLimit),
+                503 => return Err(CallResult::Busy),
+                _ => return Err(CallResult::Error),
+            }
+            let zipped = Limited::new(resp.into_body(), limit as usize)
+                .collect()
+                .await
+                .map_err(|e| {
+                    if e.downcast_ref::<http_body_util::LengthLimitError>()
+                        .is_some()
+                    {
+                        CallResult::OverLimit
+                    } else {
+                        CallResult::Error
+                    }
+                })?
+                .to_bytes();
+            self.counters
+                .bytes_received
+                .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+            Ok(zipped)
+        };
+        let answer = tokio::time::timeout(timeout, call)
+            .await
+            .unwrap_or(Err(CallResult::Timeout))?;
+        self.counters
+            .call_seconds
+            .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        Ok(answer)
     }
 
     /// Counts one label cache call to `peer` with `result`.
     pub fn record_labels(&self, peer: usize, result: CallResult) {
-        let _ = (peer, result);
+        self.count(peer, Call::Labels, result);
     }
 
     /// `pulsus_peer_calls_total{peer, call, result}`.

@@ -600,15 +600,18 @@ async fn a_follower_reads_clickhouse_when_its_source_is_gone() {
     r.servers[0] = None;
     let t = now_ms();
     push(r.server(2).port, &remote_write(&fixture("m4", 30, t)));
-    within("m4 on B and C", Duration::from_secs(15), || {
-        pairs(r.server(1), "m4", 30, t)?;
-        pairs(r.server(2), "m4", 30, t)?;
-        listed(&[r.server(1), r.server(2), &r.z], &[("m4", 30)])
-    });
-    assert_eq!(
-        r.server(2).copies("full"),
-        full + 1,
-        "C copied all of B's cache once"
+    within(
+        "m4 on B and C, and C's copy of B",
+        Duration::from_secs(15),
+        || {
+            pairs(r.server(1), "m4", 30, t)?;
+            pairs(r.server(2), "m4", 30, t)?;
+            listed(&[r.server(1), r.server(2), &r.z], &[("m4", 30)])?;
+            match r.server(2).copies("full") - full {
+                1 => Ok(()),
+                n => Err(format!("C copied all of B's cache {n} times")),
+            }
+        },
     );
 }
 

@@ -24,11 +24,13 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use pulsus_model::{Fingerprint, Tenant};
+use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, LabelSet, Tenant};
 use pulsus_recent::wire::WireError;
 
-use super::labels::{LabelCache, TenantCache};
+use super::labels::{LabelCache, Position, TenantCache};
+use super::refresh::APPLY_BATCH_ROWS;
 
 /// One tenant of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,20 +111,120 @@ pub enum Refusal {
     OverLimit,
 }
 
+const CUT: WireError = WireError("the body ends early");
+const LEFT: WireError = WireError("bytes left after the body");
+const NOT_UTF8: WireError = WireError("a string is not UTF-8");
+const NOT_A_TENANT: WireError = WireError("not a tenant");
+const BAD_STATUS: WireError = WireError("a status not listed");
+const BAD_TAG: WireError = WireError("a record tag not listed");
+
+/// A series record's tag.
+const SERIES: u8 = 0;
+/// A raise record's tag.
+const RAISE: u8 = 1;
+
+fn read_array<const N: usize>(r: &mut impl Read) -> Result<[u8; N], WireError> {
+    let mut b = [0u8; N];
+    r.read_exact(&mut b).map_err(|_| CUT)?;
+    Ok(b)
+}
+
+fn read_u8(r: &mut impl Read) -> Result<u8, WireError> {
+    Ok(read_array::<1>(r)?[0])
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32, WireError> {
+    Ok(u32::from_le_bytes(read_array(r)?))
+}
+
+fn read_u64(r: &mut impl Read) -> Result<u64, WireError> {
+    Ok(u64::from_le_bytes(read_array(r)?))
+}
+
+fn read_i64(r: &mut impl Read) -> Result<i64, WireError> {
+    Ok(i64::from_le_bytes(read_array(r)?))
+}
+
+/// A `u32` length, then that many bytes of UTF-8. The bytes are read as
+/// they come, so a length past the body allocates no more than it holds.
+fn read_string(r: &mut impl Read) -> Result<String, WireError> {
+    let n = u64::from(read_u32(r)?);
+    let mut bytes = Vec::new();
+    r.take(n).read_to_end(&mut bytes).map_err(|_| CUT)?;
+    if bytes.len() as u64 != n {
+        return Err(CUT);
+    }
+    String::from_utf8(bytes).map_err(|_| NOT_UTF8)
+}
+
+fn read_fp(r: &mut impl Read) -> Result<Fingerprint, WireError> {
+    Ok(Fingerprint::from_raw(u128::from_le_bytes(read_array(r)?)))
+}
+
+/// Nothing is left to read.
+fn read_end(r: &mut impl Read) -> Result<(), WireError> {
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(LEFT),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Err(CUT),
+        }
+    }
+}
+
+fn put_u32(out: &mut impl Write, v: u32) -> std::io::Result<()> {
+    out.write_all(&v.to_le_bytes())
+}
+
+fn put_str(out: &mut impl Write, s: &str) -> std::io::Result<()> {
+    put_u32(out, s.len() as u32)?;
+    out.write_all(s.as_bytes())
+}
+
+fn put_fp(out: &mut impl Write, fp: Fingerprint) -> std::io::Result<()> {
+    out.write_all(&pulsus_recent::wire::raw(fp).to_le_bytes())
+}
+
 /// `tenant`'s part of a request to other server `peer`.
 pub(crate) fn request_of(slot: &TenantCache, tenant: &Tenant, peer: usize) -> ReqTenant {
-    let _ = (slot, peer);
+    let (generation, watermark_ms) = {
+        let index = slot.read_index();
+        (index.generation, index.watermark_ms)
+    };
     ReqTenant {
         tenant: tenant.clone(),
-        position: None,
-        watermark_ms: 0,
+        position: slot
+            .position()
+            .filter(|p| p.peer == peer)
+            .map(|p| (p.epoch, p.generation)),
+        watermark_ms: if generation == 0 {
+            slot.opened_ms
+        } else {
+            watermark_ms
+        },
     }
 }
 
 /// The raw request for `tenants`.
 pub fn encode_request_tenants(tenants: &[ReqTenant]) -> Vec<u8> {
-    let _ = tenants;
-    Vec::new()
+    let mut out = Vec::with_capacity(4 + tenants.len() * 48);
+    out.extend_from_slice(&(tenants.len() as u32).to_le_bytes());
+    for t in tenants {
+        let name = t.tenant.as_str();
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        let (has, (epoch, generation)) = match t.position {
+            Some(p) => (1u8, p),
+            None => (0u8, (0, 0)),
+        };
+        out.push(has);
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
+        out.extend_from_slice(&t.watermark_ms.to_le_bytes());
+    }
+    out
 }
 
 /// The raw request to other server `peer` for every tenant of `tenants`.
@@ -136,70 +238,397 @@ pub(crate) fn encode_request(tenants: &[(Tenant, Arc<TenantCache>)], peer: usize
 
 /// A raw request, decoded.
 pub fn decode_request(raw: &[u8]) -> Result<Vec<ReqTenant>, WireError> {
-    let _ = raw;
-    Err(WireError("not decoded"))
+    let r = &mut &raw[..];
+    let n = read_u32(r)? as usize;
+    // Each tenant takes at least 29 bytes.
+    let mut out = Vec::with_capacity(n.min(raw.len() / 29));
+    for _ in 0..n {
+        let name = read_string(r)?;
+        let tenant = if name.is_empty() {
+            Tenant::from_header(None, false)
+        } else {
+            let value = http::HeaderValue::from_str(&name).map_err(|_| NOT_A_TENANT)?;
+            Tenant::from_header(Some(&value), false)
+        }
+        .map_err(|_| NOT_A_TENANT)?;
+        let has = read_u8(r)?;
+        let (epoch, generation) = (read_i64(r)?, read_u64(r)?);
+        let position = match has {
+            0 => None,
+            1 => Some((epoch, generation)),
+            _ => return Err(WireError("a position flag not listed")),
+        };
+        out.push(ReqTenant {
+            tenant,
+            position,
+            watermark_ms: read_i64(r)?,
+        });
+    }
+    read_end(r)?;
+    Ok(out)
+}
+
+fn put_header(out: &mut impl Write, h: &Header) -> std::io::Result<()> {
+    out.write_all(&h.epoch.to_le_bytes())?;
+    out.write_all(&h.generation.to_le_bytes())?;
+    out.write_all(&h.watermark_ms.to_le_bytes())?;
+    out.write_all(&h.covered_from_ms.to_le_bytes())
+}
+
+fn read_header(r: &mut impl Read) -> Result<Header, WireError> {
+    Ok(Header {
+        epoch: read_i64(r)?,
+        generation: read_u64(r)?,
+        watermark_ms: read_i64(r)?,
+        covered_from_ms: read_i64(r)?,
+    })
+}
+
+fn put_record(out: &mut impl Write, record: &Record) -> std::io::Result<()> {
+    match record {
+        Record::Series {
+            fp,
+            bucket,
+            metric,
+            pairs,
+        } => {
+            out.write_all(&[SERIES])?;
+            put_fp(out, *fp)?;
+            put_u32(out, *bucket)?;
+            put_str(out, metric)?;
+            put_u32(out, pairs.len() as u32)?;
+            for (k, v) in pairs {
+                put_str(out, k)?;
+                put_str(out, v)?;
+            }
+            Ok(())
+        }
+        Record::Raise { fp, bucket } => {
+            out.write_all(&[RAISE])?;
+            put_fp(out, *fp)?;
+            put_u32(out, *bucket)
+        }
+    }
+}
+
+fn read_record(r: &mut impl Read) -> Result<Record, WireError> {
+    match read_u8(r)? {
+        SERIES => {
+            let fp = read_fp(r)?;
+            let bucket = read_u32(r)?;
+            let metric = read_string(r)?;
+            let n = read_u32(r)? as usize;
+            // A pair takes at least 8 bytes; no more are reserved than a
+            // small label set needs.
+            let mut pairs = Vec::with_capacity(n.min(64));
+            for _ in 0..n {
+                pairs.push((read_string(r)?, read_string(r)?));
+            }
+            Ok(Record::Series {
+                fp,
+                bucket,
+                metric,
+                pairs,
+            })
+        }
+        RAISE => Ok(Record::Raise {
+            fp: read_fp(r)?,
+            bucket: read_u32(r)?,
+        }),
+        _ => Err(BAD_TAG),
+    }
 }
 
 /// Writes `section` as it crosses the network.
 pub fn write_section(out: &mut impl Write, section: &Section) -> std::io::Result<()> {
-    let _ = (out, section);
+    out.write_all(&[section.status])?;
+    if let Some(h) = &section.header {
+        put_header(out, h)?;
+    }
+    if matches!(section.status, DELTA | FULL) {
+        put_u32(out, section.records.len() as u32)?;
+        for record in &section.records {
+            put_record(out, record)?;
+        }
+    }
     Ok(())
+}
+
+/// Reads a section's status and, when it has one, its header.
+fn read_head(r: &mut impl Read) -> Result<(u8, Option<Header>), WireError> {
+    match read_u8(r)? {
+        s @ (ABSENT | BEHIND) => Ok((s, None)),
+        s @ (UNCHANGED | DELTA | FULL) => Ok((s, Some(read_header(r)?))),
+        _ => Err(BAD_STATUS),
+    }
 }
 
 /// Reads one section.
 pub fn decode_section(r: &mut impl Read) -> Result<Section, WireError> {
-    let _ = r;
-    Err(WireError("not decoded"))
+    let (status, header) = read_head(r)?;
+    let mut records = Vec::new();
+    if matches!(status, DELTA | FULL) {
+        let n = read_u32(r)?;
+        for _ in 0..n {
+            records.push(read_record(r)?);
+        }
+    }
+    Ok(Section {
+        status,
+        header,
+        records,
+    })
 }
 
 /// Reads `n` sections, then the end of the answer.
 pub fn decode_answer(r: &mut impl Read, n: usize) -> Result<Vec<Section>, WireError> {
-    let _ = (r, n);
-    Err(WireError("not decoded"))
+    let sections = (0..n)
+        .map(|_| decode_section(r))
+        .collect::<Result<Vec<_>, _>>()?;
+    read_end(r)?;
+    Ok(sections)
+}
+
+/// Writes series `id` of `index` as a series record.
+fn put_series(
+    out: &mut impl Write,
+    index: &super::promql_label_index::LabelIndex,
+    id: u32,
+) -> std::io::Result<()> {
+    out.write_all(&[SERIES])?;
+    put_fp(out, index.fingerprint(id))?;
+    put_u32(out, index.hour(id))?;
+    put_str(out, index.metric_name(id))?;
+    put_u32(out, index.label_pairs(id).count() as u32)?;
+    for (k, v) in index.label_pairs(id) {
+        put_str(out, k)?;
+        put_str(out, v)?;
+    }
+    Ok(())
 }
 
 /// Writes `slot`'s section for `req`, from this server's cache built at
-/// `epoch`, under the index's read lock.
+/// `epoch`, under the index's read lock: absent while cold; behind when
+/// its last committed pass started before the asker's watermark;
+/// unchanged when the asker's position is that pass; a delta of every
+/// series inserted or raised after the asker's position when the position
+/// is an earlier pass of this cache; otherwise every series.
 pub(crate) fn encode_section(
     slot: &TenantCache,
     epoch: i64,
     req: &ReqTenant,
     out: &mut impl Write,
 ) -> std::io::Result<()> {
-    let _ = (slot, epoch, req, out);
+    let index = slot.read_index();
+    if index.generation == 0 {
+        return out.write_all(&[ABSENT]);
+    }
+    if index.watermark_ms < req.watermark_ms {
+        return out.write_all(&[BEHIND]);
+    }
+    let header = Header {
+        epoch,
+        generation: index.generation,
+        watermark_ms: index.watermark_ms,
+        covered_from_ms: index.covered_from_ms,
+    };
+    let since = match req.position {
+        Some((e, g)) if e == epoch && g == index.generation => {
+            out.write_all(&[UNCHANGED])?;
+            return put_header(out, &header);
+        }
+        Some((e, g)) if e == epoch && g < index.generation => Some(g),
+        _ => None,
+    };
+    let n = index.len() as u32;
+    match since {
+        None => {
+            out.write_all(&[FULL])?;
+            put_header(out, &header)?;
+            put_u32(out, n)?;
+            for id in 0..n {
+                put_series(out, &index, id)?;
+            }
+        }
+        Some(g) => {
+            let changed = |id: u32| u64::from(index.generations(id).1) > g;
+            out.write_all(&[DELTA])?;
+            put_header(out, &header)?;
+            put_u32(out, (0..n).filter(|&id| changed(id)).count() as u32)?;
+            for id in (0..n).filter(|&id| changed(id)) {
+                if u64::from(index.generations(id).0) > g {
+                    put_series(out, &index, id)?;
+                } else {
+                    out.write_all(&[RAISE])?;
+                    put_fp(out, index.fingerprint(id))?;
+                    put_u32(out, index.hour(id))?;
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-/// The gzipped answer to the raw request `raw`; past `limit` zipped bytes
-/// it is refused.
-pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u8>, Refusal> {
-    let _ = (cache, raw, limit);
-    Err(Refusal::Malformed)
+/// A buffer that refuses a write past `limit` bytes.
+struct Capped {
+    out: Vec<u8>,
+    limit: u64,
 }
 
-/// Applies one section from other server `i` to `slot`.
+impl Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if (self.out.len() + buf.len()) as u64 > self.limit {
+            return Err(std::io::Error::other("past the limit"));
+        }
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The gzipped answer to the raw request `raw`; past `limit` zipped bytes
+/// it is refused. Each requested tenant is put in use, so a tenant this
+/// server did not hold is passed from now on.
+pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u8>, Refusal> {
+    let req = decode_request(raw).map_err(|_| Refusal::Malformed)?;
+    let past = |_| Refusal::OverLimit;
+    let mut enc = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        flate2::write::GzEncoder::new(
+            Capped {
+                out: Vec::new(),
+                limit,
+            },
+            flate2::Compression::new(7),
+        ),
+    );
+    for t in &req {
+        let slot = cache.tenant_cache(&t.tenant);
+        encode_section(&slot, cache.epoch, t, &mut enc).map_err(past)?;
+    }
+    let enc = enc.into_inner().map_err(|_| Refusal::OverLimit)?;
+    Ok(enc.finish().map_err(past)?.out)
+}
+
+/// Applies one section from other server `i` to `slot`: its records in
+/// batches of [`APPLY_BATCH_ROWS`], each decoded with no lock held and
+/// applied under one write lock, then the source's header committed.
 pub(crate) fn apply_section(slot: &TenantCache, i: usize, r: &mut impl Read) -> SectionOutcome {
-    let _ = (slot, i, r);
-    SectionOutcome::Failed
+    apply_section_read(slot, i, r).unwrap_or(SectionOutcome::Failed)
+}
+
+fn apply_section_read(
+    slot: &TenantCache,
+    i: usize,
+    r: &mut impl Read,
+) -> Result<SectionOutcome, WireError> {
+    let (status, header) = read_head(r)?;
+    let kind = match status {
+        ABSENT => return Ok(SectionOutcome::Absent),
+        BEHIND => return Ok(SectionOutcome::Behind),
+        UNCHANGED => return Ok(SectionOutcome::Unchanged),
+        FULL => Kind::Full,
+        _ => Kind::Delta,
+    };
+    let header = header.ok_or(BAD_STATUS)?;
+    let mut left = read_u32(r)? as usize;
+    let mut batch: Vec<Record> = Vec::with_capacity(left.min(APPLY_BATCH_ROWS));
+    let mut missing = false;
+    while left > 0 {
+        let take = left.min(APPLY_BATCH_ROWS);
+        left -= take;
+        batch.clear();
+        for _ in 0..take {
+            batch.push(read_record(r)?);
+        }
+        if missing {
+            continue;
+        }
+        let mut index = slot.write_index();
+        for record in batch.drain(..) {
+            match record {
+                Record::Series {
+                    fp,
+                    bucket,
+                    metric,
+                    pairs,
+                } => index.apply(
+                    fp,
+                    &metric,
+                    i64::from(bucket) * ACTIVITY_BUCKET_MS,
+                    i64::MIN,
+                    || LabelSet::from_verbatim(pairs),
+                ),
+                Record::Raise { fp, bucket } => {
+                    if !index.raise(fp, i64::from(bucket) * ACTIVITY_BUCKET_MS) {
+                        missing = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if missing {
+        slot.set_position(None);
+        return Ok(SectionOutcome::Missing);
+    }
+    slot.write_index()
+        .commit(header.watermark_ms, header.covered_from_ms);
+    slot.failed_at_ms.store(i64::MIN, Ordering::Relaxed);
+    slot.set_position(Some(Position {
+        peer: i,
+        epoch: header.epoch,
+        generation: header.generation,
+    }));
+    Ok(SectionOutcome::Copied(kind))
 }
 
 /// Applies the zipped answer of other server `i` to the request encoded
 /// from `tenants`, section by section in their order, and counts each copy.
+/// A section that does not decode ends the answer, and no later section
+/// commits.
 pub(crate) fn apply_answer(
     cache: &LabelCache,
     i: usize,
     tenants: &[(Tenant, Arc<TenantCache>)],
     zipped: &[u8],
 ) -> Vec<(Tenant, SectionOutcome)> {
-    let _ = (cache, i, tenants, zipped);
-    Vec::new()
+    let mut r = std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(zipped));
+    let mut out = Vec::with_capacity(tenants.len());
+    for (tenant, slot) in tenants {
+        let outcome = apply_section(slot, i, &mut r);
+        out.push((tenant.clone(), outcome));
+        match outcome {
+            SectionOutcome::Failed => return out,
+            SectionOutcome::Copied(kind) => {
+                let series = slot.read_index().len() as u64;
+                cache
+                    .metrics
+                    .record_refresh(series, cache.config.cache_max_series);
+                match kind {
+                    Kind::Full => &cache.metrics.copies_full_total,
+                    Kind::Delta => &cache.metrics.copies_delta_total,
+                }
+                .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+    if read_end(&mut r).is_err() {
+        tracing::warn!(
+            peer = i,
+            "a label cache answer carried bytes past its sections"
+        );
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-
-    use pulsus_model::{ACTIVITY_BUCKET_MS, LabelSet};
 
     use super::*;
     use crate::metrics::labels::{Resolution, resolve_over};

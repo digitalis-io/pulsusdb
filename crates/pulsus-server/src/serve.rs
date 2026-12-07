@@ -778,7 +778,16 @@ fn spawn_reconnect_loop(
                         // installs the consistency policy (fallible). Same
                         // non-self-healing termination as the writer above.
                         let cache = match build_label_cache(Arc::clone(&pool), &config) {
-                            Ok(c) => Arc::new(c),
+                            // Issue #946: with other servers listed, the
+                            // label cache copies the first ready one's.
+                            Ok(c) => Arc::new(match &peers {
+                                Some(peers) => c.with_peers(
+                                    Arc::clone(peers),
+                                    config.reader.recent_request_limit_bytes.0,
+                                    config.query_timeout.0,
+                                ),
+                                None => c,
+                            }),
                             Err(e) => {
                                 tracing::error!(
                                     error = %e,
