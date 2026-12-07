@@ -428,17 +428,19 @@ impl ChClient {
         sql: &str,
         s: &QuerySettings,
     ) -> Result<ChRowStream<'_, R>, ChError> {
-        // Issue #956: inside a slow-query record, the statement is timed from
-        // its lease request and given a `query_id` when it has none.
-        let noted = crate::request_record::current().map(|record| {
+        // Issue #956: inside a slow-query record, the statement's wait on
+        // ClickHouse is timed from its lease request, and it is given a
+        // `query_id` when it has none.
+        let started = std::time::Instant::now();
+        let mut noted = crate::request_record::current().map(|record| {
             let query_id = s
                 .get("query_id")
                 .map_or_else(|| record.next_query_id(), str::to_string);
             NotedStatement {
                 record,
                 query_id,
-                started: std::time::Instant::now(),
-                ended: None,
+                waited: Duration::ZERO,
+                pending_since: None,
             }
         });
         let conn = self.lease_read().await?;
@@ -453,6 +455,9 @@ impl ChClient {
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch::<R>()?;
+        if let Some(n) = &mut noted {
+            n.waited = started.elapsed();
+        }
         Ok(ChRowStream {
             cursor,
             deadline: Box::pin(tokio::time::sleep(self.default_timeout)),
@@ -590,9 +595,12 @@ pub struct ChRowStream<'a, R> {
 struct NotedStatement {
     record: Arc<crate::request_record::RequestRecord>,
     query_id: String,
-    started: std::time::Instant,
-    /// When the last row, an error or the deadline ended the stream.
-    ended: Option<std::time::Instant>,
+    /// The lease and the send, then every read that waited on the
+    /// response. A read answered from what is already buffered takes no
+    /// clock, and local work between reads is not counted.
+    waited: Duration,
+    /// When the read in progress first found nothing buffered.
+    pending_since: Option<std::time::Instant>,
 }
 
 impl<R> Drop for ChRowStream<'_, R> {
@@ -600,10 +608,9 @@ impl<R> Drop for ChRowStream<'_, R> {
         if let Some(n) = self.noted.take() {
             let statement = crate::request_record::Statement {
                 query_id: n.query_id,
-                elapsed: n
-                    .ended
-                    .unwrap_or_else(std::time::Instant::now)
-                    .saturating_duration_since(n.started),
+                elapsed: n.waited
+                    + n.pending_since
+                        .map_or(Duration::ZERO, |since| since.elapsed()),
                 rows: self.cursor.returned_rows(),
                 bytes: self.cursor.received_bytes(),
             };
@@ -616,8 +623,15 @@ impl<R> ChRowStream<'_, R> {
     /// The stream is over: its last row, an error or the deadline.
     fn finish(&mut self) {
         self.done = true;
-        if let Some(n) = &mut self.noted {
-            n.ended.get_or_insert_with(std::time::Instant::now);
+        self.read_returned();
+    }
+
+    /// Issue #956: a read that waited on the response has returned.
+    fn read_returned(&mut self) {
+        if let Some(n) = &mut self.noted
+            && let Some(since) = n.pending_since.take()
+        {
+            n.waited += since.elapsed();
         }
     }
 
@@ -664,8 +678,17 @@ where
         }
 
         let cursor = Pin::new(&mut this.cursor);
-        match Stream::poll_next(cursor, cx) {
-            Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(Ok(row))),
+        let polled = Stream::poll_next(cursor, cx);
+        if polled.is_pending()
+            && let Some(n) = &mut this.noted
+        {
+            n.pending_since.get_or_insert_with(std::time::Instant::now);
+        }
+        match polled {
+            Poll::Ready(Some(Ok(row))) => {
+                this.read_returned();
+                Poll::Ready(Some(Ok(row)))
+            }
             Poll::Ready(Some(Err(e))) => {
                 this.finish();
                 let err = ChError::from(e);

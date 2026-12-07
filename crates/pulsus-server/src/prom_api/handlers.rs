@@ -72,6 +72,9 @@ async fn read_form_pairs(
             content_type.to_string(),
         )));
     }
+    // Issue #956: shared with the slow query log, which reads the query
+    // text from it only when the request is logged.
+    crate::slow_query::note_form(&body);
     let text =
         std::str::from_utf8(&body).map_err(|_| ApiError::Param(ParamError::InvalidFormBody))?;
     let mut pairs = params::parse_pairs(text);
@@ -180,7 +183,6 @@ async fn query_impl(
     deadline_at: Option<i64>,
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
-    crate::slow_query::note_query(query, None);
     let expr = pulsus_promql::parse(query)?;
     let at_ms = match params::nonempty(&pairs, "time") {
         Some(v) => params::parse_time(v)?,
@@ -291,7 +293,7 @@ async fn query_range_impl(
         params::parse_step(params::get(&pairs, "step").ok_or(ParamError::MissingParam("step"))?)?;
     // Checked before any engine/ClickHouse call (architect plan AC).
     params::check_range(start_ms, end_ms, step_ms)?;
-    crate::slow_query::note_query(query, Some((end_ms - start_ms, step_ms)));
+    crate::slow_query::note_range(end_ms.saturating_sub(start_ms), step_ms);
     // Issue #471 M2 — see `query_impl` for why this is parsed here.
     let requested = match params::nonempty(&pairs, "timeout") {
         Some(v) => Some(params::parse_timeout(v)?),

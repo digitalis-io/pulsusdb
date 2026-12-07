@@ -508,7 +508,12 @@ fn assert_common(f: &BTreeMap<String, String>, r: &Resp, route: &str) {
 fn causes(s: &Server) -> Vec<(&'static str, f64)> {
     CAUSES
         .iter()
-        .map(|c| (*c, s.metric(&format!("pulsus_slow_queries_total{{cause=\"{c}\"}}"))))
+        .map(|c| {
+            (
+                *c,
+                s.metric(&format!("pulsus_slow_queries_total{{cause=\"{c}\"}}")),
+            )
+        })
         .collect()
 }
 

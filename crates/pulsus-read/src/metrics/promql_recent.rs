@@ -1005,15 +1005,13 @@ impl MetricsEngine {
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
-        // Issue #956: the wait, for the slow query log.
-        let started = request_record::active().then(std::time::Instant::now);
+        // Issue #956: the wait, for the slow query log, noted also when the
+        // request deadline ends it.
+        let noted = request_record::wait(request_record::Slot::Memory);
         let Ok(slot) = Arc::clone(route.slots()).acquire_owned().await else {
             return decline(Outcome::Busy);
         };
-        if let Some(started) = started {
-            let waited = started.elapsed();
-            request_record::note(|n| n.memory_slot_wait += waited);
-        }
+        drop(noted);
         let mut observed = RequestBytes {
             route,
             bytes: None,

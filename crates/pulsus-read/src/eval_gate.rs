@@ -122,15 +122,17 @@ impl EvalGate {
         self.contended_total.fetch_add(1, Ordering::Relaxed);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let guard = WaitGuard(&self.waiting);
+        // Issue #956: the request's own wait, for the slow query log, noted
+        // also when the request deadline ends the wait.
+        let noted =
+            pulsus_clickhouse::request_record::wait(pulsus_clickhouse::request_record::Slot::Eval);
         let started = std::time::Instant::now();
         let permit = Arc::clone(&self.sem)
             .acquire_owned()
             .await
             .expect("eval-gate semaphore is never closed");
-        let waited = started.elapsed();
-        self.add_wait_nanos(waited.as_nanos().min(u128::from(u64::MAX)) as u64);
-        // Issue #956: the request's own wait, for the slow query log.
-        pulsus_clickhouse::request_record::note(|n| n.eval_slot_wait += waited);
+        self.add_wait_nanos(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        drop(noted);
         drop(guard);
         permit
     }

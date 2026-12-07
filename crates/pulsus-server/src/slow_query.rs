@@ -5,35 +5,43 @@
 //!
 //! [`apply`] wraps each query route. A request on one runs inside a
 //! [`RequestRecord`], which the places that already measure something write
-//! to (`pulsus_clickhouse::request_record`). Its response body counts its
-//! bytes, and when the body is dropped the request's time is compared with
-//! the threshold; only then is anything read back or formatted. With the log
-//! `off`, no route is wrapped.
+//! to (`pulsus_clickhouse::request_record`). The encoder counts the answer
+//! and times its writing as it writes it ([`Meter`]); the response body
+//! counts its bytes, and when the body is dropped the request's time is
+//! compared with the threshold. Only above it is anything read back,
+//! decoded or formatted: the query text is kept as the shared form body and
+//! URL, never copied. With the log `off`, no route is wrapped.
 //!
 //! The line's fields:
 //!
 //! - `total_ms`: from the request reaching the layer to its body's end.
-//! - `route`, `status`, `tenant`, `query_id` (the request's id).
+//! - `route`, `status`, `tenant` (`-` when it fails validation),
+//!   `query_id` (the request's id).
 //! - `range`, `step`: where the handler noted them (PromQL and LogQL
 //!   `query_range`), else `-`.
-//! - `query`: the handler's query text, else the URL's `query` or `q`,
-//!   else `-`.
+//! - `query`: the form body's or the URL's `query` or `q`, credentials
+//!   replaced by `<redacted>` ([`redact`]), cut at [`MAX_QUERY_BYTES`] with
+//!   `…`; `query_bytes`: its length as sent.
 //! - `read_cache`: `hit`, `miss` or `bypass(<reason>)`; `memory`: `served`
 //!   or `declined(<outcome>)`; `peers`: `<answered>/<asked> <ending>` or
 //!   `not_ready`, with `peers_ms`; each `-` when not reached.
-//! - `eval_slot_ms`, `memory_slot_ms`: the waits for the two slots.
-//! - `ch_statements`, `ch_ms` (summed), `ch_rows` (rows returned),
-//!   `ch_bytes` (response bytes received) and `ch_query_ids`: each
-//!   statement's `query_id`, at most [`MAX_QUERY_IDS`] of them.
+//! - `eval_slot_ms`, `memory_slot_ms`: the waits for the two slots, also
+//!   when the deadline ended them.
+//! - `ch_statements`, `ch_ms` (summed time waiting on ClickHouse),
+//!   `ch_rows` (rows returned), `ch_bytes` (response bytes received) and
+//!   `ch_query_ids`: each statement's `query_id`, at most
+//!   [`MAX_QUERY_IDS`] of them.
 //! - `eval_ms`: PromQL evaluation on the blocking pool.
-//! - `encode_ms`: from the handler's answer to the body's end, which takes
-//!   in compression and the client reading it.
+//! - `encode_ms`: writing the answer, before and after the handler
+//!   returns; `client_ms`: the rest of the time from the handler's answer
+//!   to the body's end, which is the client reading it and compression.
 //! - `other_ms`: the total less every measured part.
-//! - `series`, `points`, `response_bytes` (before compression).
+//! - `series`, `points` (as the encoder wrote them), `response_bytes`
+//!   (before compression).
 //! - `cause`: the largest part ([`cause`]).
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -44,7 +52,6 @@ use axum::http::{HeaderValue, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
 use pulsus_clickhouse::request_record::{self, Decision, Notes, RequestRecord};
-use pulsus_read::QueryResult;
 
 use crate::app::AppState;
 
@@ -55,6 +62,8 @@ pub(crate) const QUERY_ROUTES: &[&str] = &[
     "/api/metrics/query",
     "/api/metrics/query_range",
     "/api/profiles/v1/merge",
+    "/api/profiles/v1/pyroscope/render",
+    "/api/profiles/v1/pyroscope/render-diff",
     "/api/profiles/v1/querier.v1.QuerierService/Diff",
     "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap",
     "/api/profiles/v1/querier.v1.QuerierService/SelectMergeProfile",
@@ -68,7 +77,9 @@ pub(crate) const QUERY_ROUTES: &[&str] = &[
     "/api/traces/v1/metrics/query_range",
     "/api/traces/v1/search",
     "/api/traces/v1/trace/{traceId}",
+    "/api/traces/v1/trace/{traceId}/json",
     "/api/traces/{traceId}",
+    "/api/traces/{traceId}/json",
     "/api/v1/query",
     "/api/v1/query_range",
     "/api/v2/traces/{traceId}",
@@ -116,13 +127,15 @@ async fn observe(threshold: Duration, req: Request, next: Next) -> Response {
     };
     let start = Instant::now();
     let record = Arc::new(RequestRecord::new(crate::request_id::current_or_new()));
-    let tenant = req.headers().get(pulsus_model::TENANT_HEADER).cloned();
+    let mut tenants = req.headers().get_all(pulsus_model::TENANT_HEADER).iter();
+    let tenant = (tenants.next().cloned(), tenants.next().is_some());
     let uri = req.uri().clone();
     let res = request_record::scope(Arc::clone(&record), next.run(req)).await;
     let seen = Seen {
         threshold,
         start,
         answered: Instant::now(),
+        encoded_by_answer: record.encode(),
         record,
         route,
         status: res.status().as_u16(),
@@ -138,34 +151,98 @@ async fn observe(threshold: Duration, req: Request, next: Next) -> Response {
     })
 }
 
-/// Notes the request's query text and, for a range request, its range and
-/// step in milliseconds.
-pub(crate) fn note_query(query: &str, range_ms: Option<(i64, i64)>) {
-    request_record::note(|n| {
-        n.query = Some(query.to_string());
-        n.range_ms = range_ms;
-    });
+/// Notes a range request's range and step, in milliseconds.
+pub(crate) fn note_range(range_ms: i64, step_ms: i64) {
+    request_record::note(|n| n.range_ms = Some((range_ms, step_ms)));
 }
 
-/// Notes the answer's series and points.
-pub(crate) fn note_answer(result: &QueryResult) {
-    if !request_record::active() {
-        return;
+/// Notes a form POST's body, shared, for its query text.
+pub(crate) fn note_form(body: &Bytes) {
+    if request_record::active() {
+        let body = body.clone();
+        request_record::note(|n| n.form = Some(body));
     }
-    let (series, points) = match result {
-        QueryResult::Streams { items, .. } => {
-            (items.len(), items.iter().map(|s| s.entries.len()).sum())
+}
+
+/// Counts the answer and times its writing as the encoder writes it; does
+/// nothing outside a record.
+pub(crate) struct Meter(Option<Arc<RequestRecord>>);
+
+impl Meter {
+    pub(crate) fn new() -> Self {
+        Meter(request_record::current())
+    }
+
+    /// An answer of `series` series and `points` points, written at once.
+    pub(crate) fn add(&self, series: usize, points: usize) {
+        if let Some(r) = &self.0 {
+            r.add_answer(series as u64, points as u64);
         }
-        QueryResult::Vector(v) => (v.len(), v.len()),
-        QueryResult::VectorHist(v) => (v.len(), v.len()),
-        QueryResult::Matrix(m) => (m.len(), m.iter().map(|s| s.points.len()).sum()),
-        QueryResult::MatrixHist(m) => (m.len(), m.iter().map(|s| s.points.len()).sum()),
-        QueryResult::Scalar(_) | QueryResult::String(_) => (1, 1),
-    };
-    request_record::note(|n| {
-        n.series = Some(series as u64);
-        n.points = Some(points as u64);
-    });
+    }
+
+    /// Times the writing done until the returned value is dropped.
+    pub(crate) fn timer(&self) -> MeterTimer {
+        MeterTimer(self.0.clone().map(|r| (r, Instant::now())))
+    }
+
+    /// `render`, which writes one item into a buffer, counting the item as
+    /// one series of `points(item)` points and timing it.
+    pub(crate) fn render_into<T, R>(
+        &self,
+        points: fn(&T) -> usize,
+        render: R,
+    ) -> impl Fn(&T, &mut Vec<u8>) + Send + 'static
+    where
+        T: 'static,
+        R: Fn(&T, &mut Vec<u8>) + Send + 'static,
+    {
+        let record = self.0.clone();
+        move |item, out| match &record {
+            None => render(item, out),
+            Some(r) => {
+                let started = Instant::now();
+                render(item, out);
+                r.add_encode(started.elapsed());
+                r.add_answer(1, points(item) as u64);
+            }
+        }
+    }
+
+    /// `render`, which returns one item's bytes, counting and timing it as
+    /// [`Meter::render_into`] does.
+    pub(crate) fn render<T, O, R>(
+        &self,
+        points: fn(&T) -> usize,
+        render: R,
+    ) -> impl Fn(&T) -> O + Send + 'static
+    where
+        T: 'static,
+        O: 'static,
+        R: Fn(&T) -> O + Send + 'static,
+    {
+        let record = self.0.clone();
+        move |item| match &record {
+            None => render(item),
+            Some(r) => {
+                let started = Instant::now();
+                let out = render(item);
+                r.add_encode(started.elapsed());
+                r.add_answer(1, points(item) as u64);
+                out
+            }
+        }
+    }
+}
+
+/// Adds the time from [`Meter::timer`] to its drop to the writing time.
+pub(crate) struct MeterTimer(Option<(Arc<RequestRecord>, Instant)>);
+
+impl Drop for MeterTimer {
+    fn drop(&mut self) {
+        if let Some((r, started)) = self.0.take() {
+            r.add_encode(started.elapsed());
+        }
+    }
 }
 
 /// What the layer saw of a request before its body.
@@ -174,10 +251,13 @@ struct Seen {
     start: Instant,
     /// When the handler answered.
     answered: Instant,
+    /// The writing time by then.
+    encoded_by_answer: Duration,
     record: Arc<RequestRecord>,
     route: &'static str,
     status: u16,
-    tenant: Option<HeaderValue>,
+    /// The first `X-Scope-OrgID`, and whether there is another.
+    tenant: (Option<HeaderValue>, bool),
     uri: Uri,
 }
 
@@ -234,6 +314,7 @@ pub(crate) struct Parts {
     pub(crate) clickhouse: Duration,
     pub(crate) eval: Duration,
     pub(crate) encode: Duration,
+    pub(crate) client: Duration,
     pub(crate) eval_slot: Duration,
     pub(crate) memory_slot: Duration,
     pub(crate) peers: Duration,
@@ -246,6 +327,7 @@ impl Parts {
             .saturating_sub(self.clickhouse)
             .saturating_sub(self.eval)
             .saturating_sub(self.encode)
+            .saturating_sub(self.client)
             .saturating_sub(self.eval_slot)
             .saturating_sub(self.memory_slot)
             .saturating_sub(self.peers)
@@ -253,12 +335,13 @@ impl Parts {
 }
 
 /// The `cause` label: the largest part of the request's time, the
-/// unmeasured rest counting as `other`. Bounded: seven values.
+/// unmeasured rest counting as `other`. Bounded: eight values.
 pub(crate) fn cause(parts: &Parts) -> &'static str {
     [
         (parts.clickhouse, "clickhouse"),
         (parts.eval, "eval"),
         (parts.encode, "encode"),
+        (parts.client, "client"),
         (parts.eval_slot, "eval_slot"),
         (parts.memory_slot, "memory_slot"),
         (parts.peers, "peers"),
@@ -272,7 +355,7 @@ pub(crate) fn cause(parts: &Parts) -> &'static str {
 }
 
 impl Seen {
-    /// Writes the line and counts the request when it took at least the
+    /// Counts the request and writes its line when it took at least the
     /// threshold; nothing otherwise.
     fn finish(self, response_bytes: u64) {
         let total = self.start.elapsed();
@@ -281,30 +364,38 @@ impl Seen {
         }
         let notes = self.record.notes();
         let peers = notes.peers.map_or(Duration::ZERO, |p| p.wait);
+        let encode = self.record.encode();
+        let streamed = encode.saturating_sub(self.encoded_by_answer);
         let parts = Parts {
             total,
             clickhouse: notes.statements.iter().map(|s| s.elapsed).sum(),
             eval: notes.eval,
-            encode: self.answered.elapsed(),
+            encode,
+            client: self.answered.elapsed().saturating_sub(streamed),
             eval_slot: notes.eval_slot_wait,
             memory_slot: notes.memory_slot_wait,
             peers,
         };
         let cause = cause(&parts);
-        let tenant = self
-            .tenant
-            .as_ref()
-            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-            .unwrap_or_default();
-        let query = notes
-            .query
-            .clone()
-            .or_else(|| url_query(&self.uri))
-            .unwrap_or_else(|| "-".to_string());
+        metrics::counter!("pulsus_slow_queries_total", "cause" => cause).increment(1);
+        let tenant = match pulsus_model::Tenant::from_header(self.tenant.0.as_ref(), self.tenant.1)
+        {
+            Ok(t) => t.as_str().to_string(),
+            Err(_) => "-".to_string(),
+        };
+        let raw = query_text(notes.form.as_ref(), &self.uri);
+        let query_bytes = raw.as_ref().map_or(0, String::len);
+        let query = raw.map_or_else(|| "-".to_string(), |q| cut(redact(&q)));
         let (range, step) = notes
             .range_ms
             .map_or(("-".to_string(), "-".to_string()), |(r, s)| {
                 (duration_text(r), duration_text(s))
+            });
+        let (series, points) = self
+            .record
+            .answer()
+            .map_or(("-".to_string(), "-".to_string()), |(s, p)| {
+                (s.to_string(), p.to_string())
             });
         tracing::warn!(
             total_ms = ms(total),
@@ -315,6 +406,7 @@ impl Seen {
             range = %range,
             step = %step,
             query = ?query,
+            query_bytes,
             read_cache = %decision_text(notes.read_cache),
             memory = %decision_text(notes.memory),
             peers = ?peers_text(&notes),
@@ -328,14 +420,14 @@ impl Seen {
             ch_query_ids = %query_ids_text(&notes),
             eval_ms = ms(parts.eval),
             encode_ms = ms(parts.encode),
+            client_ms = ms(parts.client),
             other_ms = ms(parts.other()),
-            series = %count_text(notes.series),
-            points = %count_text(notes.points),
+            series = %series,
+            points = %points,
             response_bytes,
             cause = %cause,
             "slow_query"
         );
-        metrics::counter!("pulsus_slow_queries_total", "cause" => cause).increment(1);
     }
 }
 
@@ -394,17 +486,69 @@ fn query_ids_text(notes: &Notes) -> String {
     out.join(",")
 }
 
-fn count_text(n: Option<u64>) -> String {
-    n.map_or_else(|| "-".to_string(), |n| n.to_string())
-}
-
-/// The URL's `query` or `q` parameter, decoded.
-fn url_query(uri: &Uri) -> Option<String> {
-    let pairs = crate::prom_api::params::parse_pairs(uri.query()?);
-    pairs
+/// The request's `query` or `q`, from the form body first and then the URL,
+/// as the handlers read it.
+fn query_text(form: Option<&Bytes>, uri: &Uri) -> Option<String> {
+    let body = form.map(|b| String::from_utf8_lossy(b).into_owned());
+    [body.as_deref(), uri.query()]
         .into_iter()
+        .flatten()
+        .flat_map(crate::prom_api::params::parse_pairs)
         .find(|(k, v)| (k == "query" || k == "q") && !v.is_empty())
         .map(|(_, v)| v)
+}
+
+/// What looks like a credential, each replaced by `<redacted>`: a bearer
+/// token; the value after an authorization, password, secret, token, key,
+/// session or cookie name and `=`, `:`, `=~`, `!=` or `!~`; a JSON web
+/// token; and an AWS access key id.
+static SECRETS: LazyLock<[(regex::Regex, &str); 4]> = LazyLock::new(|| {
+    let re = |p: &str| regex::Regex::new(p).expect("a valid pattern");
+    [
+        (
+            re(r"(?i)(\bbearer\s+)[A-Za-z0-9\-._~+/=]+"),
+            "${1}<redacted>",
+        ),
+        (
+            re(concat!(
+                r#"(?i)((?:authorization|passw(?:or)?d|pwd|secret|token|api[_-]?key|"#,
+                r#"access[_-]?key|private[_-]?key|session|cookie)[a-z0-9_\-]*["']?\s*"#,
+                r#"(?:=~|!~|!=|=|:)\s*["'`]?)[^"'`\s,})&;|]+"#
+            )),
+            "${1}<redacted>",
+        ),
+        (
+            re(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)?"),
+            "<redacted>",
+        ),
+        (re(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted>"),
+    ]
+});
+
+/// `query` with what looks like a credential replaced by `<redacted>`.
+fn redact(query: &str) -> String {
+    let mut out = query.to_string();
+    for (re, with) in SECRETS.iter() {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, *with).into_owned();
+        }
+    }
+    out
+}
+
+/// `text` cut to at most [`MAX_QUERY_BYTES`], on a character boundary, with
+/// `…` when cut.
+fn cut(mut text: String) -> String {
+    if text.len() <= MAX_QUERY_BYTES {
+        return text;
+    }
+    let mut end = MAX_QUERY_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+    text
 }
 
 #[cfg(test)]
@@ -709,7 +853,8 @@ mod tests {
     async fn credentials_in_the_query_are_redacted() {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
-        let query = r#"{job="a"} |= "Authorization: Bearer sekret-token-123" |= "password=hunter2""#;
+        let query =
+            r#"{job="a"} |= "Authorization: Bearer sekret-token-123" |= "password=hunter2""#;
         let uri = format!(
             "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
             enc(query)
@@ -732,10 +877,7 @@ mod tests {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
         let query = format!("up{{a=\"{}\"}}", "x".repeat(5_000));
-        let uri = format!(
-            "/api/v1/query?query={}",
-            enc(&query)
-        );
+        let uri = format!("/api/v1/query?query={}", enc(&query));
         send(&app, get(&uri)).await;
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1);
@@ -764,7 +906,10 @@ mod tests {
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains("bad tenant"), "{}", lines[0]);
-        assert_eq!(fields(&lines[0]).get("tenant").map(String::as_str), Some("-"));
+        assert_eq!(
+            fields(&lines[0]).get("tenant").map(String::as_str),
+            Some("-")
+        );
     }
 
     /// Issue #956 review: time spent waiting for a slow client is
@@ -778,8 +923,9 @@ mod tests {
             Router::new().route(
                 "/api/v1/query",
                 axum::routing::get(|| async {
-                    let chunks = [&b"a"[..], &b"b"[..], &b"c"[..]]
-                        .map(|c| Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(c)));
+                    let chunks = [&b"a"[..], &b"b"[..], &b"c"[..]].map(|c| {
+                        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(c))
+                    });
                     Body::from_stream(futures::stream::iter(chunks))
                 }),
             ),
@@ -796,7 +942,12 @@ mod tests {
         let lines = captured.slow_lines();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let f = fields(&lines[0]);
-        let ms = |k: &str| -> u64 { f.get(k).unwrap_or_else(|| panic!("{k}: {f:?}")).parse().unwrap() };
+        let ms = |k: &str| -> u64 {
+            f.get(k)
+                .unwrap_or_else(|| panic!("{k}: {f:?}"))
+                .parse()
+                .unwrap()
+        };
         assert!(ms("client_ms") >= 250, "{f:?}");
         assert!(ms("encode_ms") < 100, "{f:?}");
         assert_eq!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
@@ -831,6 +982,13 @@ mod tests {
                     ..base
                 },
                 "encode",
+            ),
+            (
+                Parts {
+                    client: ms(600),
+                    ..base
+                },
+                "client",
             ),
             (
                 Parts {

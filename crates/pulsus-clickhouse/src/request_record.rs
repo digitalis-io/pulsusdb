@@ -3,11 +3,12 @@
 //!
 //! The server puts a [`RequestRecord`] in scope around a query request
 //! ([`scope`]) when its slow query log is on. Each place that already
-//! measures something writes it here through [`note`]: this crate each
-//! statement it sends, the read path its slot waits, evaluation time, the
-//! read cache's and the memory route's outcomes, and the server the
-//! request's text and answer size. Outside a scope [`note`] does nothing,
-//! and costs one failed task-local lookup.
+//! measures something writes it here: this crate each statement it sends,
+//! the read path its slot waits ([`wait`]), evaluation time and the read
+//! cache's and memory route's outcomes, and the server the request's form
+//! body, range and step, and, as the encoder writes the answer, its size
+//! and the time it took. Outside a scope [`note`] does nothing, and costs
+//! one failed task-local lookup.
 //!
 //! A statement sent inside a scope with no `query_id` of its own gets
 //! `<request id>-s<n>`, numbered from 1 in the order the statements are
@@ -15,9 +16,11 @@
 //! `system.query_log`.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
 
 tokio::task_local! {
     static RECORD: Arc<RequestRecord>;
@@ -27,7 +30,9 @@ tokio::task_local! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
     pub query_id: String,
-    /// From the statement's lease request to its last row.
+    /// The time spent waiting on ClickHouse: for the lease and the send,
+    /// then for each response read that was not already buffered. Local
+    /// work between reads is not in it.
     pub elapsed: Duration,
     /// Rows decoded from the response.
     pub rows: u64,
@@ -54,10 +59,12 @@ pub struct PeerCalls {
     pub wait: Duration,
 }
 
-/// Everything noted for one request.
+/// Everything noted for one request under the record's lock.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Notes {
-    pub query: Option<String>,
+    /// A form POST's body, shared rather than copied: the query text is
+    /// read from it only when the request is logged.
+    pub form: Option<Bytes>,
     /// `(end - start, step)` in milliseconds; a step of 0 is an instant
     /// request.
     pub range_ms: Option<(i64, i64)>,
@@ -68,16 +75,19 @@ pub struct Notes {
     pub memory_slot_wait: Duration,
     pub eval: Duration,
     pub statements: Vec<Statement>,
-    pub series: Option<u64>,
-    pub points: Option<u64>,
 }
 
-/// One request's notes, and the prefix of its statements' `query_id`s.
+/// One request's notes, the prefix of its statements' `query_id`s, and
+/// what the encoder counts as it writes the answer.
 #[derive(Debug)]
 pub struct RequestRecord {
     id: String,
     seq: AtomicU32,
     notes: Mutex<Notes>,
+    answered: AtomicBool,
+    series: AtomicU64,
+    points: AtomicU64,
+    encode_ns: AtomicU64,
 }
 
 impl RequestRecord {
@@ -87,6 +97,10 @@ impl RequestRecord {
             id,
             seq: AtomicU32::new(0),
             notes: Mutex::new(Notes::default()),
+            answered: AtomicBool::new(false),
+            series: AtomicU64::new(0),
+            points: AtomicU64::new(0),
+            encode_ns: AtomicU64::new(0),
         }
     }
 
@@ -110,6 +124,34 @@ impl RequestRecord {
     pub fn notes(&self) -> Notes {
         self.notes.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
+
+    /// Adds `series` and `points` to the answer, as the encoder writes them.
+    pub fn add_answer(&self, series: u64, points: u64) {
+        self.answered.store(true, Ordering::Relaxed);
+        self.series.fetch_add(series, Ordering::Relaxed);
+        self.points.fetch_add(points, Ordering::Relaxed);
+    }
+
+    /// The answer's series and points, `None` before the encoder counted.
+    pub fn answer(&self) -> Option<(u64, u64)> {
+        self.answered.load(Ordering::Relaxed).then(|| {
+            (
+                self.series.load(Ordering::Relaxed),
+                self.points.load(Ordering::Relaxed),
+            )
+        })
+    }
+
+    /// Adds time spent writing the answer.
+    pub fn add_encode(&self, d: Duration) {
+        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.encode_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// The time spent writing the answer so far.
+    pub fn encode(&self) -> Duration {
+        Duration::from_nanos(self.encode_ns.load(Ordering::Relaxed))
+    }
 }
 
 /// Runs `fut` with `record` in scope.
@@ -132,6 +174,41 @@ pub fn note(f: impl FnOnce(&mut Notes)) {
     let _ = RECORD.try_with(|r| r.note(f));
 }
 
+/// The slot a request waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Eval,
+    Memory,
+}
+
+/// A wait for a slot, noted when it is dropped: when the slot is taken,
+/// and also when the request ends during the wait.
+#[derive(Debug)]
+pub struct Wait {
+    on: Option<(Arc<RequestRecord>, Instant)>,
+    slot: Slot,
+}
+
+/// Starts timing a wait for `slot`; nothing outside a record.
+pub fn wait(slot: Slot) -> Wait {
+    Wait {
+        on: current().map(|r| (r, Instant::now())),
+        slot,
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Some((record, started)) = self.on.take() {
+            let waited = started.elapsed();
+            record.note(|n| match self.slot {
+                Slot::Eval => n.eval_slot_wait += waited,
+                Slot::Memory => n.memory_slot_wait += waited,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,14 +222,34 @@ mod tests {
 
     #[tokio::test]
     async fn a_note_lands_only_inside_a_scope() {
-        note(|n| n.series = Some(1));
+        note(|n| n.range_ms = Some((1, 1)));
         let r = Arc::new(RequestRecord::new("abc".to_string()));
         scope(Arc::clone(&r), async {
-            note(|n| n.series = Some(2));
+            note(|n| n.range_ms = Some((2, 2)));
             assert!(current().is_some());
         })
         .await;
         assert!(current().is_none());
-        assert_eq!(r.notes().series, Some(2));
+        assert_eq!(r.notes().range_ms, Some((2, 2)));
+    }
+
+    /// Issue #956 review: a wait the request deadline ends is noted too,
+    /// so the line's cause is the slot.
+    #[tokio::test]
+    async fn a_wait_ended_by_the_deadline_is_noted() {
+        let r = Arc::new(RequestRecord::new("abc".to_string()));
+        let sem = Arc::new(tokio::sync::Semaphore::new(0));
+        let ended = scope(Arc::clone(&r), async {
+            tokio::time::timeout(Duration::from_millis(80), async {
+                let _wait = wait(Slot::Memory);
+                let _ = Arc::clone(&sem).acquire_owned().await;
+            })
+            .await
+        })
+        .await;
+        assert!(ended.is_err(), "the deadline ended the wait");
+        let n = r.notes();
+        assert!(n.memory_slot_wait >= Duration::from_millis(80), "{n:?}");
+        assert_eq!(n.eval_slot_wait, Duration::ZERO);
     }
 }

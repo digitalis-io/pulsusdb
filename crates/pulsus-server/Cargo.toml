@@ -23,6 +23,9 @@ getrandom.workspace = true
 # HTTP/1.1, for OTLP over gRPC.
 axum = { workspace = true, features = ["ws", "http2"] }
 bytes.workspace = true
+# Issue #956: the slow query log redacts credentials from the query text;
+# already in the graph through the read path.
+regex.workspace = true
 # RFC3339 timestamp parsing for `/api/logs/v1`'s `start`/`end`/`time` params
 # (issue #13 architect plan interfaces: "else RFC3339 (chrono) ⇒ ns"); no
 # other timestamp math in this binary needs it (elsewhere "now" is read via
