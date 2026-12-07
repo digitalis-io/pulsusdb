@@ -4335,6 +4335,14 @@ impl MetricsEngine {
 /// lookup matching nothing must stay one row holding `[]`, so every read
 /// of it reads nothing. At 1 the aggregate answers no row and the
 /// statement fails (`INCORRECT_RESULT_OF_SCALAR_SUBQUERY`).
+///
+/// **`optimize_empty_string_comparisons = 0` keeps the default tenant's
+/// read in key order.** At the server default, 1, ClickHouse rewrites
+/// `org_id = ''` to `empty(org_id)`. The rewritten term no longer fixes the
+/// sorting key's first column, so an `ORDER BY` on the next key columns
+/// reads `Default` instead of `InOrder` and sorts the whole result before
+/// its first row. The request-path settings root of each of the four
+/// signals sends it; this is the passage the others cite.
 fn metrics_read_settings(
     read_max_memory_bytes: u64,
     skip_unavailable_shards: bool,
@@ -4347,7 +4355,8 @@ fn metrics_read_settings(
             .set("max_memory_usage", read_max_memory_bytes)
             .set("max_bytes_before_external_group_by", 0u64)
             .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
-            .set("empty_result_for_aggregation_by_empty_set", 0u64),
+            .set("empty_result_for_aggregation_by_empty_set", 0u64)
+            .set("optimize_empty_string_comparisons", 0u64),
         max_replica_delay_secs,
     )
 }

@@ -80,6 +80,9 @@ pub(crate) fn escape_query_placeholders(sql: &str) -> Cow<'_, str> {
 ///
 /// #603: logs rows sit on the shard that took the push, so these reads send
 /// the answer pins with pruning off.
+///
+/// `optimize_empty_string_comparisons = 0` keeps a default-tenant read in
+/// key order, for the reason on `metrics::exec::metrics_read_settings`.
 pub fn read_query_settings(
     scan_budget_bytes: u64,
     read_max_memory_bytes: u64,
@@ -92,6 +95,7 @@ pub fn read_query_settings(
         .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
         .set("max_memory_usage", read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// Pure paging-termination decision (issue #133, the #96

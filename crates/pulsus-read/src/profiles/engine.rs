@@ -117,7 +117,9 @@ fn millis(d: std::time::Duration) -> i64 {
 /// The settings every profiles statement carries: the answer pins (every
 /// overflow mode `throw`), the four ceilings, no spill, the raised query
 /// size, the request id as `log_comment`, and on a cluster
-/// `distributed_product_mode = 'local'`.
+/// `distributed_product_mode = 'local'`. `optimize_empty_string_comparisons
+/// = 0` keeps a default-tenant read in key order, for the reason on
+/// `metrics::exec::metrics_read_settings`.
 fn read_settings(config: &ProfilesReadConfig, log_comment: Option<&str>) -> QuerySettings {
     let mut s = QuerySettings::new()
         .answer_pins(false, config.skip_unavailable_shards)
@@ -126,7 +128,8 @@ fn read_settings(config: &ProfilesReadConfig, log_comment: Option<&str>) -> Quer
         .set("max_result_bytes", config.max_result_bytes)
         .set("max_memory_usage", config.query_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
-        .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES);
+        .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
+        .set("optimize_empty_string_comparisons", 0u64);
     if config.distributed {
         s = s.set("distributed_product_mode", "local");
     }

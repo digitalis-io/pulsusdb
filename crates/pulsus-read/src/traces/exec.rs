@@ -1414,6 +1414,9 @@ fn search_settings(config: &TraceReadConfig) -> QuerySettings {
         // (`reader.traceql_read_max_memory_bytes`), throw-not-spill.
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        // A default-tenant read in key order, for the reason on
+        // `metrics::exec::metrics_read_settings`.
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// The settings the span-name and narrowed-values reads carry (issue #598
@@ -1586,6 +1589,8 @@ fn catalog_settings(config: &TraceReadConfig) -> QuerySettings {
         // produced the measured `500` that opened #398.
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        // Same key-order setting as `search_settings`.
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// The trace fetch's Layer-1 settings (issue #587): a **third root**
@@ -1628,6 +1633,7 @@ fn fetch_settings(config: &TraceReadConfig) -> QuerySettings {
         .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// `final = 1`, with each partition merged on its own (issue #594 part 1):
@@ -2271,6 +2277,7 @@ mod tests {
             // would pass against a config that carried something else.
             ("max_memory_usage", mem.as_str()),
             ("max_bytes_before_external_group_by", "0"),
+            ("optimize_empty_string_comparisons", "0"),
         ]
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -2300,6 +2307,7 @@ mod tests {
             "max_query_size",
             "max_memory_usage",
             "max_bytes_before_external_group_by",
+            "optimize_empty_string_comparisons",
         ]);
         assert_eq!(local, want_local);
     }
