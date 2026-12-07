@@ -515,10 +515,10 @@ impl Harness {
         )
     }
 
-    /// The complementary histogram read, written out the same way.
-    /// A selector's one read (#835): its float part and its histogram
-    /// part in one statement, written out by hand.
-    fn paired_read(&self, fps: &str, back: i64) -> String {
+    /// Issue #904 part 4: a request's listed reads in one statement, written
+    /// out by hand: the two selectors' sets over one window, so the parts
+    /// form — `ids` and each series' read in `parts`.
+    fn merged_read(&self, back: i64) -> String {
         let p = self.range();
         let (lo, hi) = (p.start_ms - back, p.end_ms);
         let tuple = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
@@ -527,14 +527,24 @@ impl Harness {
             .split(", ")
             .map(|c| format!("hs.{c}"))
             .collect();
+        let with = format!(
+            "WITH CAST([{FPS_SQL}, {ERROR_FPS_SQL}], 'Array(UInt128)') AS ids, \
+             CAST([0, 0, 0, 0, 1, 1], 'Array(UInt16)') AS parts"
+        );
         format!(
-            "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
-             FROM metric_samples\nWHERE org_id = '' AND unix_milli > {lo} AND unix_milli <= {hi}\n  \
-             AND fingerprint IN ({fps})\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+            "({with}\n\
+             SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, \
+             unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
+             FROM metric_samples\n\
+             WHERE org_id = '' AND unix_milli > {lo} AND unix_milli <= {hi} AND has(ids, fingerprint)\n\
+             ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
              UNION ALL\n\
-             (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({}), '{tuple}')]\n\
-             FROM metric_hist_samples AS hs\nWHERE hs.org_id = '' AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi}\n  \
-             AND hs.fingerprint IN ({fps})\nORDER BY hs.fingerprint, hs.unix_milli)",
+             ({with}\n\
+             SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, \
+             hs.unix_milli AS t, 0., [CAST(({}), '{tuple}')]\n\
+             FROM metric_hist_samples AS hs\n\
+             WHERE hs.org_id = '' AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND has(ids, hs.fingerprint)\n\
+             ORDER BY hs.fingerprint, hs.unix_milli)",
             hs.join(", ")
         )
     }
@@ -650,8 +660,9 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     );
     assert_eq!(unexplained, want, "the unexplained request sends the same");
 
-    // 3 — two chains: two statements, one a selector (#835), and the
-    // window carries the range as well as the lookback.
+    // 3 — two chains: one statement (issue #904 part 4), the two
+    // selectors' listed reads in it, and the window carries the range as
+    // well as the lookback.
     let mark = now_micros(&h.admin).await;
     h.explained(&format!(
         "rate({METRIC}{{status=\"500\"}}[5m]) / on (instance) rate({ERRORS}{{status=\"500\"}}[5m])"
@@ -663,13 +674,11 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
             .map(|r| without_format_clause(&r.query).to_string())
             .collect(),
     );
-    let back = LOOKBACK_MS + RANGE_MS;
-    let want_two = sorted(vec![
-        h.paired_read(FPS_SQL, back),
-        h.paired_read(ERROR_FPS_SQL, back),
-    ]);
-    assert_eq!(got.len(), 2, "two selectors, one statement each");
-    assert_eq!(got, want_two, "the two chains' two statements");
+    assert_eq!(
+        got,
+        vec![h.merged_read(LOOKBACK_MS + RANGE_MS)],
+        "the two chains' one statement"
+    );
 
     // 4 — a query that sends nothing. The poll stops on stability without
     // ever seeing a row.
@@ -757,6 +766,22 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
             plans,
             "{query}: one plan per selector that reads"
         );
+        // Issue #904 part 4: the two selectors' listed reads are one
+        // statement, which the plan carries as its `combined_read` stage.
+        if plans == 2 {
+            assert_eq!(rows.len(), 1, "{query}: one statement received");
+            let combined: Vec<&str> = explain
+                .stages
+                .iter()
+                .filter(|s| s.name == "combined_read")
+                .map(|s| s.sql.as_str())
+                .collect();
+            assert_eq!(
+                combined,
+                vec![without_format_clause(&rows[0].query)],
+                "{query}: one combined_read stage, the statement received"
+            );
+        }
         let received: Vec<String> = sorted(
             rows.iter()
                 .flat_map(|r| r.tables.iter())
@@ -768,10 +793,12 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
                 .collect(),
         );
         let named = sorted(plan_part_names(&explain));
-        assert_eq!(
-            received, named,
-            "{query}: the tables the database read, against the plan's SQL part names"
-        );
+        if plans != 2 {
+            assert_eq!(
+                received, named,
+                "{query}: the tables the database read, against the plan's SQL part names"
+            );
+        }
         // And the shape of each plan. Two shapes now (issue #549):
         //
         // ```text

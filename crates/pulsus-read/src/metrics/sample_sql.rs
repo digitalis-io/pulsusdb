@@ -235,6 +235,24 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     )
 }
 
+/// Issue #904 part 4: one listed read of a request — its sorted series and
+/// its `(lower_excl, upper_incl]` window.
+pub struct PairedPart<'a> {
+    pub fps: &'a [FpLiteral],
+    pub lower_excl_ms: i64,
+    pub upper_incl_ms: i64,
+}
+
+/// Issue #904 part 4: a request's listed reads as one statement.
+pub fn paired_fetch_merged(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_table: &str,
+    _parts: &[PairedPart<'_>],
+) -> String {
+    String::new()
+}
+
 /// The 13 `metric_hist_samples` value columns, order-locked to the catalog
 /// `CREATE` (id-23, plus the id-27 additive `counter_reset_hint` — LAST,
 /// issue #125) and [`super::sample_rows::HistSampleRow`]. Appended
@@ -836,5 +854,95 @@ mod tests {
             pulsus_model::Fingerprint::from_raw(7).sql_literal(),
         ];
         assert_eq!(pulsus_model::FpSet(&two).rendered_len(), 46);
+    }
+
+    /// The `metric_hist_samples` columns of a paired read's histogram
+    /// branch, written out.
+    const HS_COLUMNS: &str = "hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, \
+        hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, \
+        hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint";
+
+    /// **U1 (issue #904 part 4): a request's listed reads render as one
+    /// statement.** Two windows and a shared `205` take the mask form; two
+    /// reads of one window with no series shared take the parts form.
+    #[test]
+    fn listed_reads_render_one_statement() {
+        use super::super::rollup::HIST_TUPLE;
+        let t = no_tenant();
+        let (a, b, c) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
+        let parts = [
+            PairedPart {
+                fps: &a,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &b,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &c,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 601000,
+            },
+        ];
+        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids0, \
+            CAST([1, 3, 2], 'Array(UInt64)') AS masks0, \
+            CAST(['101'], 'Array(UInt128)') AS ids1, CAST([4], 'Array(UInt64)') AS masks1";
+        let want = format!(
+            "({with}\n\
+SELECT toUInt16(p) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM metric_samples\n\
+ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(unix_milli > 1000 AND unix_milli <= 301000, transform(fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(unix_milli > 1000 AND unix_milli <= 601000, transform(fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
+WHERE org_id = '' AND ((unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint)) OR (unix_milli > 1000 AND unix_milli <= 601000 AND has(ids1, fingerprint)))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+({with}\n\
+SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+FROM metric_hist_samples AS hs\n\
+ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(hs.unix_milli > 1000 AND hs.unix_milli <= 301000, transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(hs.unix_milli > 1000 AND hs.unix_milli <= 601000, transform(hs.fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
+WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 1000 AND hs.unix_milli <= 601000 AND has(ids1, hs.fingerprint)))\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+        );
+        assert_eq!(
+            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            want,
+            "the mask form"
+        );
+
+        let (d, e) = ([fp(101), fp(205)], [fp(990)]);
+        let parts = [
+            PairedPart {
+                fps: &d,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &e,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+        ];
+        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids, \
+            CAST([0, 0, 1], 'Array(UInt16)') AS parts";
+        let want = format!(
+            "({with}\n\
+SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM metric_samples\n\
+WHERE org_id = '' AND unix_milli > 1000 AND unix_milli <= 301000 AND has(ids, fingerprint)\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+({with}\n\
+SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+FROM metric_hist_samples AS hs\n\
+WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids, hs.fingerprint)\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+        );
+        assert_eq!(
+            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            want,
+            "the parts form"
+        );
     }
 }

@@ -3538,7 +3538,7 @@ fn s0r_a_cases(t: i64) -> Vec<RangeCase> {
 }
 
 /// S0b's requests. The issue's query reads two selectors and sends two
-/// statements (`live_metrics_plan_parts.rs:671`); a 5-minute rate over the
+/// statements (`crates/pulsus-read/tests/query_log_gates.rs:8363`); a 5-minute rate over the
 /// histogram-only and the mixed series sends two today.
 fn s0r_b_cases() -> Vec<RangeCase> {
     use pushed_rate_corpus::{HIST_ONLY_METRIC, ISSUE_QUERY, MIXED_METRIC};
@@ -3562,9 +3562,9 @@ fn s0r_d_cases() -> Vec<RangeCase> {
 }
 
 /// E1-E29 (E30, a range vector, is refused by both routes), and a
-/// subquery, which is served (b10). O's statements: none for E29; two
-/// for E26 and E27, which read two selectors
-/// (`live_metrics_plan_parts.rs:671`); one for every other but E24.
+/// subquery, which is served (b10). O's statements: none for E29; one
+/// for E26 and E27, whose two listed reads are one statement (issue #904
+/// part 4); one for every other but E24.
 ///
 /// E24's count is left unpinned: today's ClickHouse path for
 /// `histogram_quantile` over a `sum(rate(...))` of native histograms sends
@@ -3582,7 +3582,7 @@ fn s0r_e_cases() -> Vec<RangeCase> {
                 },
                 "absent(no_such_metric)" => case(*q, LOOKBACK_15S, 0),
                 "m * on (job) group_left (team) m_info"
-                | "m_info * on (job) group_right (team) m" => case(*q, LOOKBACK_15S, 2),
+                | "m_info * on (job) group_right (team) m" => case(*q, LOOKBACK_15S, 1),
                 _ => case(*q, LOOKBACK_15S, 1),
             })
             .collect();

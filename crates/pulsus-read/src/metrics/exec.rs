@@ -527,6 +527,9 @@ pub struct MetricsEngine {
     fetch_probe: Option<std::sync::Arc<FetchProbe>>,
     /// TEST SEAM (issue #623): see [`StatementProbe`]. `None` in production.
     statement_probe: Option<std::sync::Arc<StatementProbe>>,
+    /// TEST SEAM (issue #904 part 4): see [`SplitProbe`]. `None` in
+    /// production.
+    split_probe: Option<SplitProbe>,
     /// The staleness lookback, milliseconds (issue #499): the request's
     /// `lookback_delta`, or [`DEFAULT_LOOKBACK_MS`].
     pub(super) lookback_ms: i64,
@@ -608,6 +611,9 @@ pub enum PeerEvent {
 /// TEST SEAM (issue #917): see [`MetricsEngine::with_recent_eval_hook`].
 pub type RecentEvalHook = std::sync::Arc<dyn Fn(EvalPhase) + Send + Sync>;
 
+/// TEST SEAM (issue #904 part 4): see [`MetricsEngine::with_split_probe`].
+pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Send + Sync>;
+
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
 pub type AfterResolution = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
@@ -665,6 +671,7 @@ impl MetricsEngine {
             )),
             fetch_probe: None,
             statement_probe: None,
+            split_probe: None,
             lookback_ms: DEFAULT_LOOKBACK_MS,
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
             rollup_levels: None,
@@ -923,6 +930,15 @@ impl MetricsEngine {
     #[doc(hidden)]
     pub fn with_statement_probe(mut self, probe: std::sync::Arc<StatementProbe>) -> Self {
         self.statement_probe = Some(probe);
+        self
+    }
+
+    /// TEST SEAM (issue #904 part 4): told each listed selector's paired
+    /// rows after the merged statement is split, or after its own
+    /// statement; never called by `pulsus-server`.
+    #[doc(hidden)]
+    pub fn with_split_probe(mut self, probe: SplitProbe) -> Self {
+        self.split_probe = Some(probe);
         self
     }
 
@@ -2242,7 +2258,11 @@ impl MetricsEngine {
                         e.push("sample_fetch", first.clone(), note);
                     }
                 }
-                SelectorFetchPlan::Chunks { sqls, labels_by_fp }
+                SelectorFetchPlan::Chunks {
+                    sqls,
+                    labels_by_fp,
+                    window: (lower_excl, upper_incl),
+                }
             }
             LabelledResolution::SqlFallback { sql, .. } => {
                 if explain.is_some()
@@ -2620,6 +2640,7 @@ impl MetricsEngine {
                 sql,
                 labels_by,
                 nested: true,
+                window: (lower_excl, upper_incl),
             },
             read,
         )
@@ -2686,6 +2707,7 @@ impl MetricsEngine {
                 sql,
                 labels_by,
                 nested: false,
+                window: (lower_excl, upper_incl),
             },
             read,
         ))
@@ -2725,7 +2747,9 @@ impl MetricsEngine {
             SelectorFetchPlan::Rollup(plan) => {
                 return self.fetch_rollup(sel, *plan, budget, scope).await;
             }
-            SelectorFetchPlan::Chunks { sqls, labels_by_fp } => {
+            SelectorFetchPlan::Chunks {
+                sqls, labels_by_fp, ..
+            } => {
                 if sqls.is_empty() {
                     return Ok((Vec::new(), None));
                 }
@@ -2808,6 +2832,7 @@ impl MetricsEngine {
                 sql,
                 labels_by,
                 nested,
+                ..
             } => {
                 // Issue #635 part 3: a read over statement 1 nests the
                 // series tables, so it carries `series_read_settings`.
@@ -5024,6 +5049,9 @@ enum SelectorFetchPlan {
     Chunks {
         sqls: Vec<String>,
         labels_by_fp: HashMap<Fingerprint, LabelSet>,
+        /// The read's `(lower_excl, upper_incl)`; issue #904 part 4 merges
+        /// reads by it.
+        window: (i64, i64),
     },
     /// `SqlFallback` path: the nested-subquery read, its float and
     /// histogram parts in one statement (#835 addendum) — labels are
@@ -5057,6 +5085,9 @@ enum SelectorFetchPlan {
         sql: MultiSql,
         labels_by: HashMap<Fingerprint, (String, LabelSet)>,
         nested: bool,
+        /// The read's `(lower_excl, upper_incl)`; issue #904 part 4 merges
+        /// reads by it.
+        window: (i64, i64),
     },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
@@ -5400,6 +5431,20 @@ impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Issue #904 part 4: a request's listed reads as one statement — each
+/// part's selector and the statement's text — or `None` when the request
+/// is sent as today.
+fn merged_listed_read(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_table: &str,
+    _plans: &[SelectorFetchPlan],
+    _pushed: bool,
+    _cap: u64,
+) -> Option<(Vec<SelectorId>, String)> {
+    None
 }
 
 /// #835 addendum: the statements a listed selector's read sends: one paired
@@ -8448,6 +8493,161 @@ mod tests {
             QueryResult::Matrix(m) => assert_eq!(m[0].points, vec![(0, 1.0)]),
             other => panic!("expected Matrix, got {other:?}"),
         }
+    }
+
+    /// **U2 (issue #904 part 4): only a request of listed reads merges.**
+    #[test]
+    fn only_listed_reads_merge() {
+        const CAP: u64 = crate::querytext::MAX_QUERY_TEXT_BYTES;
+        let t = no_tenant();
+        let fps = |vs: &[u128]| -> Vec<Fingerprint> {
+            vs.iter().map(|&v| Fingerprint::from_raw(v)).collect()
+        };
+        let chunks_over =
+            |vs: &[Fingerprint], window: (i64, i64), n: usize| SelectorFetchPlan::Chunks {
+                sqls: vec!["SELECT 1".to_string(); n],
+                labels_by_fp: vs.iter().map(|&f| (f, LabelSet::default())).collect(),
+                window,
+            };
+        let listed = || chunks_over(&fps(&[205, 101]), (0, 300_000), 1);
+        let multi = |sql: MultiSql, nested: bool| SelectorFetchPlan::Multi {
+            sql,
+            labels_by: fps(&[990, 7])
+                .into_iter()
+                .map(|f| (f, ("m".to_string(), LabelSet::default())))
+                .collect(),
+            nested,
+            window: (0, 300_000),
+        };
+        let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
+            merged_listed_read(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                plans,
+                pushed,
+                cap,
+            )
+        };
+        let lits = sql_literals(&fps(&[101, 205]));
+        let part = |fps| sample_sql::PairedPart {
+            fps,
+            lower_excl_ms: 0,
+            upper_incl_ms: 300_000,
+        };
+
+        // Two listed reads: one statement over both.
+        let (sels, sql) = merge(&[listed(), listed()], false, CAP).expect("two listed reads merge");
+        assert_eq!(sels, vec![0, 1]);
+        assert_eq!(
+            sql,
+            sample_sql::paired_fetch_merged(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                &[part(&lits), part(&lits)]
+            )
+        );
+
+        // Sent as today.
+        let fallback = SelectorFetchPlan::Fallback {
+            sql: "SELECT 1".to_string(),
+            ids_sql: "SELECT 1".to_string(),
+            info_series_probe: None,
+        };
+        let rollup = SelectorFetchPlan::Rollup(Box::new(RollupFetch {
+            route: super::super::rollup::Route {
+                level: 0,
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                use_: pulsus_promql::RollupUse::Last,
+            },
+            pairs: None,
+            known: None,
+            ids: "SELECT 1".to_string(),
+            by_ids: true,
+            sql: "SELECT 1".to_string(),
+            window: (0, 300_000),
+            raw_window: (0, 300_000),
+            shards: 1,
+        }));
+        let two = MultiSql::Two {
+            sql: "SELECT 1".to_string(),
+            hist_sql: "SELECT 1".to_string(),
+        };
+        let none_cases: Vec<(&str, Vec<SelectorFetchPlan>, bool, u64)> = vec![
+            ("a pushed node pending", vec![listed(), listed()], true, CAP),
+            (
+                "a read of two statements",
+                vec![listed(), chunks_over(&fps(&[1, 2]), (0, 300_000), 2)],
+                false,
+                CAP,
+            ),
+            ("a fallback read", vec![listed(), fallback], false, CAP),
+            ("a level read", vec![listed(), rollup], false, CAP),
+            (
+                "a nested read",
+                vec![listed(), multi(MultiSql::One("SELECT 1".to_string()), true)],
+                false,
+                CAP,
+            ),
+            (
+                "a read of two parts",
+                vec![listed(), multi(two, false)],
+                false,
+                CAP,
+            ),
+            (
+                "one listed read beside an empty one",
+                vec![listed(), SelectorFetchPlan::Empty],
+                false,
+                CAP,
+            ),
+            (
+                "65 listed reads",
+                (0..65).map(|_| listed()).collect(),
+                false,
+                CAP,
+            ),
+            ("at the text cap", vec![listed(), listed()], false, 1),
+        ];
+        for (what, plans, pushed, cap) in none_cases {
+            assert!(merge(&plans, pushed, cap).is_none(), "{what}: merged");
+        }
+
+        // Merged.
+        let sixty_four: Vec<SelectorFetchPlan> = (0..64).map(|_| listed()).collect();
+        let (sels, _) = merge(&sixty_four, false, CAP).expect("64 listed reads merge");
+        assert_eq!(sels, (0..64).collect::<Vec<_>>());
+        let big = |from: u128| -> Vec<Fingerprint> {
+            (from..from + 3_500).map(Fingerprint::from_raw).collect()
+        };
+        let large = [
+            chunks_over(&big(1), (0, 3_600_000), 1),
+            chunks_over(&big(10_001), (0, 3_600_000), 1),
+        ];
+        assert!(
+            merge(&large, false, CAP).is_some(),
+            "two reads of 3,500 series over an hour: no size limit"
+        );
+        let mixed = [
+            SelectorFetchPlan::Empty,
+            listed(),
+            multi(MultiSql::One("SELECT 1".to_string()), false),
+        ];
+        let (sels, sql) =
+            merge(&mixed, false, CAP).expect("a listed read and a listed fan-out merge");
+        assert_eq!(sels, vec![1, 2]);
+        let fan = sql_literals(&fps(&[7, 990]));
+        assert_eq!(
+            sql,
+            sample_sql::paired_fetch_merged(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                &[part(&lits), part(&fan)]
+            )
+        );
     }
 }
 

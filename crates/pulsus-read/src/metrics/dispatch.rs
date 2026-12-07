@@ -1319,4 +1319,31 @@ mod tests {
             }
         }
     }
+
+    /// **U3 (issue #904 part 4): a merged read keeps the lag guard.** Its
+    /// series filter is `has(ids{w}, fingerprint)`, which reads one table
+    /// per access, so [`one_table_per_access`] keeps the guard settings on.
+    #[test]
+    fn a_merged_read_keeps_the_lag_guard() {
+        use super::super::sample_sql::{PairedPart, paired_fetch_merged};
+        let fp = |v: u128| pulsus_model::Fingerprint::from_raw(v).sql_literal();
+        let (a, b, c) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
+        let part = |fps, upper_incl_ms| PairedPart {
+            fps,
+            lower_excl_ms: 1000,
+            upper_incl_ms,
+        };
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let sql = paired_fetch_merged(
+            &tenant,
+            "metric_samples",
+            "metric_hist_samples",
+            &[part(&a, 301000), part(&b, 301000), part(&c, 601000)],
+        );
+        assert!(
+            sql.contains("FROM metric_samples") && sql.contains("FROM metric_hist_samples AS hs"),
+            "the merged read reads both tables:\n{sql}"
+        );
+        assert!(one_table_per_access(&sql), "{sql}");
+    }
 }
