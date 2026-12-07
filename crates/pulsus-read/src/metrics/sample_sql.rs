@@ -257,6 +257,10 @@ pub struct PairedPart<'a> {
 /// form**, otherwise: `masks{w}`, a `UInt64` per series of `ids{w}` with
 /// bit `k` set for each read `k` of window `w` that holds it, and an
 /// `ARRAY JOIN` over the set bits of the row's mask.
+///
+/// The lists are rendered once, in one `WITH` in front of the float
+/// branch; `enable_global_with_statement` (on by default) carries it into
+/// the histogram branch.
 pub fn paired_fetch_merged(
     tenant: &Tenant,
     samples_table: &str,
@@ -309,14 +313,13 @@ pub fn paired_fetch_merged(
         let float_window = in_window("unix_milli", *window);
         let hist_window = in_window("hs.unix_milli", *window);
         return format!(
-            "({with}\n\
+            "{with}\n\
 SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM {samples_table}\n\
 WHERE org_id = {org} AND {float_window} AND has(ids, fingerprint)\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-({with}\n\
-SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+(SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
 FROM {hist_table} AS hs\n\
 WHERE hs.org_id = {org} AND {hist_window} AND has(ids, hs.fingerprint)\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"
@@ -381,15 +384,14 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
         format!("({hist_filter})")
     };
     format!(
-        "({with}\n\
+        "{with}\n\
 SELECT toUInt16(p) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM {samples_table}\n\
 ARRAY JOIN arrayFilter(k -> bitTest({float_mask}, k), range({n})) AS p\n\
 WHERE org_id = {org} AND {float_filter}\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-({with}\n\
-SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+(SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
 FROM {hist_table} AS hs\n\
 ARRAY JOIN arrayFilter(k -> bitTest({hist_mask}, k), range({n})) AS p\n\
 WHERE hs.org_id = {org} AND {hist_filter}\n\

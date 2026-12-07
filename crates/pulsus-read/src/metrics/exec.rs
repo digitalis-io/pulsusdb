@@ -2852,6 +2852,7 @@ impl MetricsEngine {
                 // text limit the chunks run concurrently, merged in
                 // dispatch order, which is fingerprint order. Issue #904
                 // part 4: or the request's merged statement read them.
+                let read_was_merged = read.is_some();
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
@@ -2864,8 +2865,26 @@ impl MetricsEngine {
                 if let Some(p) = &self.split_probe {
                     p(sel.id, &paired)
                 }
-                let (rows, hist_rows) = split_paired(paired);
-                group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
+                if read_was_merged {
+                    let name = metric_name.to_string();
+                    // Issue #904 part 4: each merged read groups on its own
+                    // blocking thread, all at once, behind the process eval
+                    // gate.
+                    match self
+                        .eval_gate
+                        .run_blocking(move || {
+                            let (rows, hist_rows) = split_paired(paired);
+                            group_merged_rows(rows, hist_rows, &labels_by_fp, &name)
+                        })
+                        .await
+                    {
+                        Ok(series) => series,
+                        Err(join) => std::panic::resume_unwind(join.into_panic()),
+                    }
+                } else {
+                    let (rows, hist_rows) = split_paired(paired);
+                    group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
+                }
             }
             SelectorFetchPlan::Fallback {
                 sql,
@@ -2953,13 +2972,28 @@ impl MetricsEngine {
                         self.config.max_replica_delay_secs,
                     )
                 };
+                // Issue #904 part 4: a merged read groups on its own blocking
+                // thread, all at once, behind the process eval gate.
+                if let (MultiSql::One(_), Some(paired)) = (&sql, read) {
+                    return match self
+                        .eval_gate
+                        .run_blocking(move || {
+                            let (rows, hist_rows) = split_paired_multi(paired);
+                            let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+                            sort_fan_out(&mut series);
+                            Ok(series)
+                        })
+                        .await
+                    {
+                        Ok(series) => series.map(|s| (s, None)),
+                        Err(join) => std::panic::resume_unwind(join.into_panic()),
+                    };
+                }
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
-                        let paired: Vec<PairedSampleRow> = match read {
-                            Some(rows) => rows,
-                            None => self.fetch_rows_with(sql, &settings, Some(budget)).await?,
-                        };
+                        let paired: Vec<PairedSampleRow> =
+                            self.fetch_rows_with(sql, &settings, Some(budget)).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
@@ -2972,12 +3006,7 @@ impl MetricsEngine {
                     }
                 };
                 let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
-                // The order the fan-out answered in before issue #623, when
-                // its rows arrived by name: sorted names, then ascending IDs.
-                series.sort_by(|a, b| {
-                    (a.metric_name.as_deref(), a.fingerprint)
-                        .cmp(&(b.metric_name.as_deref(), b.fingerprint))
-                });
+                sort_fan_out(&mut series);
                 Ok(series)
             }
         };
@@ -5396,6 +5425,14 @@ fn invalid_name_matcher_error(name_matchers: &[super::matcher::LabelMatcher]) ->
 /// cache's names.
 fn resolves_through_the_label_index(sel: &SelectorSpec) -> bool {
     sel.metric_name.is_none() && sel.name_matchers.is_empty()
+}
+
+/// The order the fan-out answered in before issue #623, when its rows
+/// arrived by name: sorted names, then ascending IDs.
+fn sort_fan_out(series: &mut [FetchedSeries]) {
+    series.sort_by(|a, b| {
+        (a.metric_name.as_deref(), a.fingerprint).cmp(&(b.metric_name.as_deref(), b.fingerprint))
+    });
 }
 
 /// The concrete metric name a [`SelectorFetchPlan::Chunks`]/`Fallback`
