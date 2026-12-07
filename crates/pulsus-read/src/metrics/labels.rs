@@ -1197,6 +1197,21 @@ impl LabelCache {
             .await;
     }
 
+    /// Issue #946: the earliest [`Self::next_own_at`] of every tenant in
+    /// use, with the source the status calls name at `now_ms`; `i64::MAX`
+    /// with no tenant.
+    pub(crate) fn earliest_next_own_at(&self, now_ms: i64) -> i64 {
+        let is_source = self
+            .peers
+            .as_ref()
+            .is_none_or(|link| link.peers.source(now_ms).is_none());
+        self.tenants_in_use()
+            .iter()
+            .map(|t| self.next_own_at(&self.tenant_cache(t), is_source))
+            .min()
+            .unwrap_or(i64::MAX)
+    }
+
     /// Steps 2 and 4 of [`Self::tick`]: until none is left, one pass over
     /// every tenant of `slots` not in `tried` or `skip` whose own pass is
     /// due; each tenant passed goes to `tried`. Returns the time of the
@@ -1233,8 +1248,10 @@ impl LabelCache {
     }
 
     /// Issue #946: when `slot` next reads ClickHouse itself
-    /// ([`super::refresh::next_own_at`]).
+    /// ([`super::refresh::next_own_at`]); a tenant whose source's copy did
+    /// not cover this server's window passes as a source does.
     pub(crate) fn next_own_at(&self, slot: &TenantCache, is_source: bool) -> i64 {
+        let is_source = is_source || slot.own_only.load(Ordering::Relaxed);
         let (generation, watermark_ms) = {
             let index = slot.read_index();
             (index.generation, index.watermark_ms)

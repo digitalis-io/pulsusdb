@@ -70,8 +70,7 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 /// slot opened, and one that has from its watermark; a server that is its
 /// own source passes one interval later, at once when cold, and a server
 /// that copies another's cache two. After a failed pass it waits one
-/// interval from when that pass returned. Every deadline is half of
-/// `tick_ms`, the loop's interval, early.
+/// interval from when that pass returned.
 pub(crate) fn next_own_at(
     generation: u64,
     watermark_ms: i64,
@@ -80,7 +79,6 @@ pub(crate) fn next_own_at(
     ttl_ms: i64,
     is_source: bool,
 ) -> i64 {
-    let tick_ms = ttl_ms.min(FOLLOW_EVERY.as_millis() as i64);
     let from = if generation == 0 {
         opened_ms
     } else {
@@ -94,18 +92,14 @@ pub(crate) fn next_own_at(
         from.saturating_add(ttl_ms.saturating_mul(2))
     };
     let retry_at = failed_at_ms.map_or(i64::MIN, |t| t.saturating_add(ttl_ms));
-    // A pass's watermark is its start, a few milliseconds after its tick,
-    // so a deadline counted from it falls just after the matching tick.
-    // Half a tick early puts it before that tick and after the one before.
-    due_at.max(retry_at).saturating_sub(tick_ms / 2)
+    due_at.max(retry_at)
 }
 
 /// Issue #946: when the refresh loop next wakes, unix milliseconds: the
 /// next poll, or the earliest tenant's [`next_own_at`] when that comes
 /// first; a time already past (`now_ms` or before) wakes it at once.
 pub(crate) fn next_wake_ms(now_ms: i64, next_poll_ms: i64, earliest_due_ms: i64) -> i64 {
-    let _ = (now_ms, earliest_due_ms);
-    next_poll_ms
+    next_poll_ms.min(earliest_due_ms).max(now_ms)
 }
 
 /// Which statement a pass sends.
@@ -368,17 +362,32 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 ///
 /// Issue #946: with other servers linked ([`LabelCache::with_peers`]), the
 /// loop first waits for the first round of status calls, then runs
-/// [`LabelCache::tick`] every `ttl` or [`FOLLOW_EVERY`], whichever is
-/// shorter.
+/// [`LabelCache::tick`] at each poll, every `ttl` or [`FOLLOW_EVERY`]
+/// whichever is shorter, and also as soon as a tenant's own pass falls due
+/// ([`next_wake_ms`]), so a source passes one `ttl` after its last pass
+/// started at any poll interval.
 pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(peers) = cache.peers.as_ref().map(|link| Arc::clone(&link.peers)) {
             peers.wait_first_pull().await;
-            let mut interval = tokio::time::interval(ttl.min(FOLLOW_EVERY));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let poll_ms = ttl.min(FOLLOW_EVERY).as_millis().max(1) as i64;
+            let mut next_poll = now_unix_ms();
             loop {
-                interval.tick().await;
-                cache.tick(now_unix_ms()).await;
+                let now = now_unix_ms();
+                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(now));
+                if wake > now {
+                    tokio::time::sleep(Duration::from_millis((wake - now) as u64)).await;
+                }
+                let woke = now_unix_ms();
+                if woke >= next_poll {
+                    // A poll missed while a tick ran is not made up: the
+                    // next one comes an interval after this wake.
+                    next_poll += poll_ms;
+                    if next_poll <= woke {
+                        next_poll = woke + poll_ms;
+                    }
+                }
+                cache.tick(woke).await;
             }
         }
         let mut interval = tokio::time::interval(ttl);

@@ -376,7 +376,9 @@ pub fn decode_section(r: &mut impl Read) -> Result<Section, WireError> {
         for _ in 0..n {
             records.push(read_record(r)?);
         }
-        let _echo = read_u32(r)?;
+        if read_u32(r)? != n {
+            return Err(WireError("a record count that differs from its repeat"));
+        }
     }
     Ok(Section {
         status,
@@ -523,35 +525,69 @@ pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u
     Ok(enc.finish().map_err(past)?.out)
 }
 
-/// Applies one section from other server `i` to `slot`: its records in
-/// batches of [`APPLY_BATCH_ROWS`], each decoded with no lock held and
-/// applied under one write lock, then the source's header committed.
-pub(crate) fn apply_section(
+const NOT_ASKED: WireError = WireError("a section the request did not ask for");
+const COUNT: WireError = WireError("a record count that differs from its repeat");
+const SECTIONS: WireError = WireError("a section count that differs from the request's");
+
+/// What reading one section left to do: nothing, or a commit once the
+/// whole answer is known to be valid.
+enum Read1 {
+    /// Absent, behind or unchanged.
+    Done(SectionOutcome),
+    /// Every record applied; the header is committed with the answer.
+    Pending(Header, Kind),
+    /// A delta raised a series this server does not hold.
+    Missing,
+    /// The copy does not cover this server's window; nothing was applied.
+    Narrow,
+}
+
+/// Reads one section asked for with `asked`, checked against it, and
+/// applies its records in batches of [`APPLY_BATCH_ROWS`], each decoded
+/// with no lock held and applied under one write lock. Commits nothing.
+///
+/// With no position asked, only absent, behind or a full copy is
+/// accepted; with one, an unchanged must name that pass and a delta a
+/// later pass of the same epoch. A copy must start no earlier than the
+/// asker's watermark. A copy whose covered-from edge is after
+/// `window_ms` before its watermark is read but not applied.
+fn read_section(
     slot: &TenantCache,
-    i: usize,
     asked: &ReqTenant,
     window_ms: i64,
     r: &mut impl Read,
-) -> SectionOutcome {
-    let _ = (asked, window_ms);
-    apply_section_read(slot, i, r).unwrap_or(SectionOutcome::Failed)
-}
-
-fn apply_section_read(
-    slot: &TenantCache,
-    i: usize,
-    r: &mut impl Read,
-) -> Result<SectionOutcome, WireError> {
+) -> Result<Read1, WireError> {
     let (status, header) = read_head(r)?;
-    let kind = match status {
-        ABSENT => return Ok(SectionOutcome::Absent),
-        BEHIND => return Ok(SectionOutcome::Behind),
-        UNCHANGED => return Ok(SectionOutcome::Unchanged),
-        FULL => Kind::Full,
-        _ => Kind::Delta,
-    };
+    match status {
+        ABSENT => return Ok(Read1::Done(SectionOutcome::Absent)),
+        BEHIND => return Ok(Read1::Done(SectionOutcome::Behind)),
+        _ => {}
+    }
     let header = header.ok_or(BAD_STATUS)?;
-    let mut left = read_u32(r)? as usize;
+    if header.watermark_ms < asked.watermark_ms {
+        return Err(NOT_ASKED);
+    }
+    let asked_ok = match (status, asked.position) {
+        (FULL, _) => true,
+        (UNCHANGED, Some((e, g))) => header.epoch == e && header.generation == g,
+        (DELTA, Some((e, g))) => header.epoch == e && header.generation > g,
+        _ => false,
+    };
+    if !asked_ok {
+        return Err(NOT_ASKED);
+    }
+    if status == UNCHANGED {
+        return Ok(Read1::Done(SectionOutcome::Unchanged));
+    }
+    let kind = if status == FULL {
+        Kind::Full
+    } else {
+        Kind::Delta
+    };
+    let covers =
+        header.covered_from_ms <= super::refresh::lower_bound_ms(header.watermark_ms, window_ms);
+    let declared = read_u32(r)?;
+    let mut left = declared as usize;
     let mut batch: Vec<Record> = Vec::with_capacity(left.min(APPLY_BATCH_ROWS));
     let mut missing = false;
     while left > 0 {
@@ -561,7 +597,7 @@ fn apply_section_read(
         for _ in 0..take {
             batch.push(read_record(r)?);
         }
-        if missing {
+        if missing || !covers {
             continue;
         }
         let mut index = slot.write_index();
@@ -588,26 +624,72 @@ fn apply_section_read(
             }
         }
     }
-    let _echo = read_u32(r)?;
-    if missing {
-        slot.set_position(None);
-        return Ok(SectionOutcome::Missing);
+    if read_u32(r)? != declared {
+        return Err(COUNT);
     }
-    slot.write_index()
-        .commit(header.watermark_ms, header.covered_from_ms);
-    slot.failed_at_ms.store(i64::MIN, Ordering::Relaxed);
-    slot.set_position(Some(Position {
-        peer: i,
-        epoch: header.epoch,
-        generation: header.generation,
-    }));
-    Ok(SectionOutcome::Copied(kind))
+    Ok(if !covers {
+        Read1::Narrow
+    } else if missing {
+        Read1::Missing
+    } else {
+        Read1::Pending(header, kind)
+    })
 }
 
-/// Applies the zipped answer of other server `i` to the request encoded
-/// from `tenants`, section by section in their order, and counts each copy.
-/// A section that does not decode ends the answer, and no later section
-/// commits.
+/// Saves what reading one section of a valid answer from other server
+/// `i` left to do: a pending copy commits with the source's header and
+/// sets the position; a missing series clears the position; a narrow copy
+/// marks the tenant to read ClickHouse itself.
+fn finish(slot: &TenantCache, i: usize, read: Read1) -> SectionOutcome {
+    match read {
+        Read1::Done(outcome) => outcome,
+        Read1::Pending(header, kind) => {
+            slot.write_index()
+                .commit(header.watermark_ms, header.covered_from_ms);
+            slot.failed_at_ms.store(i64::MIN, Ordering::Relaxed);
+            slot.own_only.store(false, Ordering::Relaxed);
+            slot.set_position(Some(Position {
+                peer: i,
+                epoch: header.epoch,
+                generation: header.generation,
+            }));
+            SectionOutcome::Copied(kind)
+        }
+        Read1::Missing => {
+            slot.set_position(None);
+            SectionOutcome::Missing
+        }
+        Read1::Narrow => {
+            slot.own_only.store(true, Ordering::Relaxed);
+            SectionOutcome::Narrow
+        }
+    }
+}
+
+/// One section from other server `i`, asked for with `asked`, read,
+/// checked and saved on its own ([`read_section`], then [`finish`]): the
+/// unit tests' route; a server applies a whole answer ([`apply_answer`]).
+#[cfg(test)]
+pub(crate) fn apply_section(
+    slot: &TenantCache,
+    i: usize,
+    asked: &ReqTenant,
+    window_ms: i64,
+    r: &mut impl Read,
+) -> SectionOutcome {
+    match read_section(slot, asked, window_ms, r) {
+        Ok(read) => finish(slot, i, read),
+        Err(_) => SectionOutcome::Failed,
+    }
+}
+
+/// Applies the zipped answer of other server `i` to the request `asked`,
+/// encoded from `tenants`. Every section is read and its records applied
+/// first; only when the section count matches the request, every section
+/// decoded and passed its checks, and nothing follows the last, is each
+/// saved ([`finish`]) and each copy counted. Otherwise nothing is saved,
+/// every outcome is `Failed`, and the records applied stay, as a failed
+/// pass's rows do.
 pub(crate) fn apply_answer(
     cache: &LabelCache,
     i: usize,
@@ -616,15 +698,31 @@ pub(crate) fn apply_answer(
     zipped: &[u8],
 ) -> Vec<(Tenant, SectionOutcome)> {
     let mut r = std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(zipped));
-    let mut out = Vec::with_capacity(tenants.len());
-    let _count = read_u32(&mut r);
     let window_ms = cache.config.window_ms;
-    for ((tenant, slot), ask) in tenants.iter().zip(asked) {
-        let outcome = apply_section(slot, i, ask, window_ms, &mut r);
-        out.push((tenant.clone(), outcome));
-        match outcome {
-            SectionOutcome::Failed => return out,
-            SectionOutcome::Copied(kind) => {
+    let read = (|| -> Result<Vec<Read1>, WireError> {
+        if read_u32(&mut r)? as usize != tenants.len() || asked.len() != tenants.len() {
+            return Err(SECTIONS);
+        }
+        let reads = tenants
+            .iter()
+            .zip(asked)
+            .map(|((_, slot), ask)| read_section(slot, ask, window_ms, &mut r))
+            .collect::<Result<Vec<_>, _>>()?;
+        read_end(&mut r)?;
+        Ok(reads)
+    })();
+    let Ok(reads) = read else {
+        return tenants
+            .iter()
+            .map(|(t, _)| (t.clone(), SectionOutcome::Failed))
+            .collect();
+    };
+    tenants
+        .iter()
+        .zip(reads)
+        .map(|((tenant, slot), read)| {
+            let outcome = finish(slot, i, read);
+            if let SectionOutcome::Copied(kind) = outcome {
                 let series = slot.read_index().len() as u64;
                 cache
                     .metrics
@@ -635,16 +733,9 @@ pub(crate) fn apply_answer(
                 }
                 .fetch_add(1, Ordering::Relaxed);
             }
-            _ => {}
-        }
-    }
-    if read_end(&mut r).is_err() {
-        tracing::warn!(
-            peer = i,
-            "a label cache answer carried bytes past its sections"
-        );
-    }
-    out
+            (tenant.clone(), outcome)
+        })
+        .collect()
 }
 
 #[cfg(test)]
