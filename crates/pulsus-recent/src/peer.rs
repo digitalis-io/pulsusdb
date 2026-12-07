@@ -1066,12 +1066,13 @@ mod tests {
             .collect();
         let now = wall_ms();
         // (me, the ready others by name, the source by name)
-        let rows: [(&str, &[&str], Option<&str>); 5] = [
+        let rows: [(&str, &[&str], Option<&str>); 6] = [
             ("a", &["b", "c"], None),
             ("b", &["a"], Some("a")),
             ("c", &["b"], Some("b")),
             ("c", &[], None),
             ("b", &["c"], None),
+            ("c", &["a", "b"], Some("a")),
         ];
         for (me, ready, want) in rows {
             let peers = Peers::new(PeerConfig {

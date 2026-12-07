@@ -78,9 +78,9 @@ pub(crate) fn next_own_at(
     opened_ms: i64,
     failed_at_ms: Option<i64>,
     ttl_ms: i64,
-    tick_ms: i64,
     is_source: bool,
 ) -> i64 {
+    let tick_ms = ttl_ms.min(FOLLOW_EVERY.as_millis() as i64);
     let from = if generation == 0 {
         opened_ms
     } else {
@@ -98,6 +98,14 @@ pub(crate) fn next_own_at(
     // so a deadline counted from it falls just after the matching tick.
     // Half a tick early puts it before that tick and after the one before.
     due_at.max(retry_at).saturating_sub(tick_ms / 2)
+}
+
+/// Issue #946: when the refresh loop next wakes, unix milliseconds: the
+/// next poll, or the earliest tenant's [`next_own_at`] when that comes
+/// first; a time already past (`now_ms` or before) wakes it at once.
+pub(crate) fn next_wake_ms(now_ms: i64, next_poll_ms: i64, earliest_due_ms: i64) -> i64 {
+    let _ = (now_ms, earliest_due_ms);
+    next_poll_ms
 }
 
 /// Which statement a pass sends.
@@ -503,53 +511,71 @@ mod tests {
     /// pass waits one interval from when it returned.
     #[test]
     fn next_own_at_reads_clickhouse_only_when_its_copy_is_old() {
-        let (ttl, tick) = (60_000, 5_000);
+        let ttl = 60_000;
         let due = |generation, watermark, opened, failed, is_source, now: i64| {
-            now >= next_own_at(generation, watermark, opened, failed, ttl, tick, is_source)
+            now >= next_own_at(generation, watermark, opened, failed, ttl, is_source)
         };
-        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, tick, true), i64::MIN);
-        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, tick, false), 122_500);
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, true), i64::MIN);
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, false), 125_000);
         let w = 1_000_000;
-        assert!(!due(3, w, 0, None, true, w + 57_499));
-        assert!(due(3, w, 0, None, true, w + 57_500));
-        assert!(!due(3, w, 0, None, false, w + 117_499));
-        assert!(due(3, w, 0, None, false, w + 117_500));
+        assert!(!due(3, w, 0, None, true, w + 59_999));
+        assert!(due(3, w, 0, None, true, w + 60_000));
+        assert!(!due(3, w, 0, None, false, w + 119_999));
+        assert!(due(3, w, 0, None, false, w + 120_000));
         // The pass started at 0 and committed at 1,000: the watermark is its
         // start.
-        assert_eq!(next_own_at(1, 0, 0, None, ttl, tick, true), 57_500);
-        assert_eq!(next_own_at(1, 0, 0, Some(70_000), ttl, tick, true), 127_500);
-        assert_eq!(next_own_at(2, 75_000, 0, None, ttl, tick, true), 132_500);
+        assert_eq!(next_own_at(1, 0, 0, None, ttl, true), 60_000);
+        assert_eq!(next_own_at(1, 0, 0, Some(70_000), ttl, true), 130_000);
+        assert_eq!(next_own_at(2, 75_000, 0, None, ttl, true), 135_000);
     }
 
-    /// **U16 (issue #946, addendum 1).** Ticks every `tick`; a source passes
-    /// at a tick when it is due, and the pass's watermark is its start, 3 ms
-    /// after the tick. A source passes on every TTL tick.
+    /// The refresh loop's schedule for one tenant over 20 polls: polls at
+    /// `k * tick`, a wake also at each [`next_own_at`] ([`next_wake_ms`]),
+    /// and a pass at a wake when the tenant is due, whose watermark is the
+    /// wake time + 3 ms. Returns each pass's start.
+    fn schedule(ttl: i64, tick: i64, is_source: bool, generation: u64, watermark: i64) -> Vec<i64> {
+        let (mut generation, mut watermark) = (generation, watermark);
+        let last_poll = 19 * tick;
+        let (mut next_poll, mut now) = (0, 0);
+        let mut starts = Vec::new();
+        loop {
+            let due = next_own_at(generation, watermark, 0, None, ttl, is_source);
+            now = next_wake_ms(now, next_poll, due);
+            if now > last_poll {
+                return starts;
+            }
+            if now >= next_poll {
+                next_poll += tick;
+            }
+            if now >= due {
+                generation += 1;
+                watermark = now + 3;
+                starts.push(watermark);
+            }
+        }
+    }
+
+    /// **U16 (issue #946, addendum 2).** A source passes every TTL whatever
+    /// the poll interval, and a follower whose source stopped passes two
+    /// TTLs after its last copy, before the three-TTL recency gate.
     #[test]
     fn a_source_passes_on_every_ttl_tick() {
-        let passes = |ttl: i64, tick: i64| -> Vec<i64> {
-            let (mut generation, mut watermark) = (0u64, 0i64);
-            let mut out = Vec::new();
-            for k in 0..20 {
-                let now = k * tick;
-                if now >= next_own_at(generation, watermark, 0, None, ttl, tick, true) {
-                    out.push(now);
-                    generation += 1;
-                    watermark = now + 3;
-                }
+        let every = |ttl: i64, tick: i64| -> Vec<i64> {
+            let mut out = vec![3];
+            while out[out.len() - 1] + ttl <= 19 * tick {
+                out.push(out[out.len() - 1] + ttl + 3);
             }
             out
         };
-        assert_eq!(
-            passes(2_000, 2_000),
-            (0..20).map(|k| k * 2_000).collect::<Vec<_>>(),
-            "every tick"
-        );
-        assert_eq!(passes(60_000, 5_000), vec![0, 60_000]);
-        assert_eq!(
-            passes(10_000, 5_000),
-            (0..10).map(|k| k * 10_000).collect::<Vec<_>>(),
-            "every second tick"
-        );
+        assert_eq!(schedule(2_000, 2_000, true, 0, 0), every(2_000, 2_000));
+        assert_eq!(schedule(2_000, 2_000, true, 0, 0)[..3], [3, 2_006, 4_009]);
+        assert_eq!(schedule(60_000, 5_000, true, 0, 0), vec![3, 60_006]);
+        assert_eq!(schedule(10_000, 5_000, true, 0, 0), every(10_000, 5_000));
+        assert_eq!(schedule(7_000, 5_000, true, 0, 0), every(7_000, 5_000));
+        let w = 1_000;
+        let first = schedule(7_000, 5_000, false, 1, w)[0];
+        assert_eq!(first, w + 2 * 7_000 + 3);
+        assert!(first < w + 3 * 7_000);
     }
 
     #[test]

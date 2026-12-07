@@ -279,8 +279,8 @@ mod follow {
     use super::{cache_config, e_series, stub_client};
     use crate::metrics::labels::{LabelCache, TenantCache};
     use crate::metrics::promql_label_peer::{
-        DELTA, FULL, Header, Record, Section, apply_answer, decode_request, encode_request,
-        write_section,
+        DELTA, FULL, Header, Record, ReqTenant, Section, apply_answer, decode_request,
+        encode_request_tenants, request_of, write_answer,
     };
     use crate::metrics::refresh::now_unix_ms;
     use crate::metrics::stub_server::{Mode, StubServer};
@@ -420,9 +420,7 @@ mod follow {
     /// `sections`, as an answer crosses the network.
     fn answer(sections: &[Section]) -> Vec<u8> {
         let mut raw = Vec::new();
-        for s in sections {
-            write_section(&mut raw, s).expect("write");
-        }
+        write_answer(&mut raw, sections).expect("write");
         pulsus_recent::wire::gzip(&raw)
     }
 
@@ -451,7 +449,9 @@ mod follow {
 
     /// Warms every tenant of `cache` by copying `sections` from server `a`.
     fn warm(cache: &LabelCache, sections: &[Section]) {
-        let outcomes = apply_answer(cache, 0, &slots(cache), &answer(sections));
+        let slots = slots(cache);
+        let asked: Vec<ReqTenant> = slots.iter().map(|(t, s)| request_of(s, t, 0)).collect();
+        let outcomes = apply_answer(cache, 0, &slots, &asked, &answer(sections));
         assert_eq!(outcomes.len(), sections.len(), "{outcomes:?}");
     }
 
@@ -584,8 +584,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        // 2 × TTL, half a 2 s tick early.
-        let due = opened + 3_000;
+        let due = opened + 4_000;
         let (mut checked_before, mut checked_after) = (0, false);
         let deadline = Instant::now() + Duration::from_secs(15);
         while !checked_after {
@@ -687,7 +686,7 @@ mod follow {
             .write()
             .expect("tenants")
             .insert(b.clone(), Arc::new(TenantCache::new(64, now - 200_000)));
-        warm(&cache, &[full(now - 3_100), full(now - 2_500)]);
+        warm(&cache, &[full(now - 4_100), full(now - 3_500)]);
         let failures = cache.metrics.snapshot().refresh_failures_total;
         cache.tick(now_unix_ms()).await;
         assert_eq!(
@@ -723,9 +722,9 @@ mod follow {
             "opened now: {}",
             slot.opened_ms
         );
-        assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 117_500);
-        let req =
-            decode_request(&encode_request(&[(t.clone(), slot.clone())], 0)).expect("a request");
+        assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 120_000);
+        let req = decode_request(&encode_request_tenants(&[request_of(&slot, &t, 0)]))
+            .expect("a request");
         assert_eq!(req.len(), 1);
         assert_eq!(req[0].tenant, t);
         assert_eq!(req[0].watermark_ms, slot.opened_ms);
@@ -747,7 +746,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        warm(&cache, &[full(now - 2_000)]);
+        warm(&cache, &[full(now - 3_000)]);
         let started = Instant::now();
         cache.tick(now_unix_ms()).await;
         let took = started.elapsed();

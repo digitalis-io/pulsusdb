@@ -999,6 +999,10 @@ pub(crate) struct TenantCache {
     pub(crate) failed_at_ms: std::sync::atomic::AtomicI64,
     /// Issue #946: when this tenant's cache was opened, unix milliseconds.
     pub(crate) opened_ms: i64,
+    /// Issue #946: the source's last copy did not cover this server's
+    /// window, so this tenant reads ClickHouse itself on a source's
+    /// schedule.
+    pub(crate) own_only: std::sync::atomic::AtomicBool,
 }
 
 impl TenantCache {
@@ -1009,6 +1013,7 @@ impl TenantCache {
             follow: Mutex::new(None),
             failed_at_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             opened_ms,
+            own_only: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1149,14 +1154,20 @@ impl LabelCache {
                 .map_or(link.timeout, |ms| {
                     Duration::from_millis(ms.max(0) as u64).min(link.timeout)
                 });
+            let asked: Vec<super::promql_label_peer::ReqTenant> = slots
+                .iter()
+                .map(|(t, slot)| super::promql_label_peer::request_of(slot, t, i))
+                .collect();
             let body = pulsus_recent::peer::Bytes::from(pulsus_recent::wire::gzip(
-                &super::promql_label_peer::encode_request(&slots, i),
+                &super::promql_label_peer::encode_request_tenants(&asked),
             ));
             match link.peers.labels(i, body, link.limit, timeout).await {
                 Ok(zipped) => {
                     let (cache, sections) = (Arc::clone(self), slots.clone());
                     let applied = tokio::task::spawn_blocking(move || {
-                        super::promql_label_peer::apply_answer(&cache, i, &sections, &zipped)
+                        super::promql_label_peer::apply_answer(
+                            &cache, i, &sections, &asked, &zipped,
+                        )
                     })
                     .await;
                     let result = match applied {
@@ -1234,10 +1245,6 @@ impl LabelCache {
             slot.opened_ms,
             slot.failed_at(),
             self.config.ttl.as_millis() as i64,
-            self.config
-                .ttl
-                .min(super::refresh::FOLLOW_EVERY)
-                .as_millis() as i64,
             is_source,
         )
     }
