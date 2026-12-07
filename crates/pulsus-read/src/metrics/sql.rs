@@ -132,10 +132,8 @@ pub fn label_index_build_query(
 /// range `[fresh_from_ms, ∞)` or the settled slice `[from_ms,
 /// settled_to_ms)` (issue #913). The landing table is partitioned by
 /// `received_ms`'s hour, so `received_ms >= from_ms` prunes every older
-/// part. The two ranges are named twice: rounded to the minute through
-/// `if(kind = 2, intDiv(received_ms, 60000), 0)`, the landing key's own
-/// element, so the primary key reads only their minutes' granules, and
-/// exactly on `received_ms`, so no row outside them is returned.
+/// part. Each range is named by minute on the key's element, to skip granules, and exactly.
+#[rustfmt::skip] // keeps the argument list on one line
 pub fn label_index_feed_query(
     tenant: &Tenant,
     landing_table: &str,
@@ -149,13 +147,9 @@ pub fn label_index_feed_query(
          WHERE kind = 2\n\
          \x20 AND org_id = {}\n\
          \x20 AND received_ms >= {from_ms}\n\
-         \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= {fresh_minute}\n\
-         \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= {from_minute} AND if(kind = 2, intDiv(received_ms, 60000), 0) <= {settled_last_minute}))\n\
-         \x20 AND (received_ms >= {fresh_from_ms} OR received_ms < {settled_to_ms})",
-        tenant.sql_literal(),
-        fresh_minute = fresh_from_ms.div_euclid(60_000),
-        from_minute = from_ms.div_euclid(60_000),
-        settled_last_minute = (settled_to_ms - 1).div_euclid(60_000),
+         \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= {}\n\
+         \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= {} AND if(kind = 2, intDiv(received_ms, 60000), 0) <= {}))\n\x20 AND (received_ms >= {fresh_from_ms} OR received_ms < {settled_to_ms})",
+        tenant.sql_literal(), fresh_from_ms.div_euclid(60_000), from_ms.div_euclid(60_000), (settled_to_ms - 1).div_euclid(60_000)
     )
 }
 
