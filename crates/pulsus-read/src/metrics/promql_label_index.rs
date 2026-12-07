@@ -439,6 +439,30 @@ impl LabelIndex {
         self.fps.get(id as usize)
     }
 
+    /// Issue #946: `id`'s metric name.
+    pub(crate) fn metric_name(&self, id: SeriesId) -> &str {
+        self.symbols.get(self.metric.get(id as usize))
+    }
+
+    /// Issue #946: `id`'s newest activity bucket, `bucket_ms /
+    /// ACTIVITY_BUCKET_MS`.
+    pub(crate) fn hour(&self, id: SeriesId) -> u32 {
+        self.last_hour.get(id as usize)
+    }
+
+    /// Issue #946: `id`'s labels as `(name, value)`, in stored order.
+    pub(crate) fn label_pairs(&self, id: SeriesId) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.pairs(id)
+            .map(|(k, v)| (self.symbols.get(k), self.symbols.get(v)))
+    }
+
+    /// Issue #946: raises resident `fp`'s newest hour to `bucket_ms`'s, as
+    /// [`Self::apply`] does; `false` when `fp` is not resident.
+    pub(crate) fn raise(&mut self, fp: Fingerprint, bucket_ms: i64) -> bool {
+        let _ = (fp, bucket_ms);
+        false
+    }
+
     /// `id`'s labels, as the [`LabelSet`] its registration carried.
     pub(crate) fn label_set(&self, id: SeriesId) -> LabelSet {
         let mut pairs = Vec::with_capacity(usize::from(self.lab_n.get(id as usize)));

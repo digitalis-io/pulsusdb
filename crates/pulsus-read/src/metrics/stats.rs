@@ -57,6 +57,11 @@ pub struct CacheMetrics {
     /// not a resident-cache cap; this gauge is the "over the recommended
     /// size" signal, not a correctness gate).
     pub oversize: AtomicU64,
+    /// Issue #946: copies of another server's whole cache for a tenant.
+    pub copies_full_total: AtomicU64,
+    /// Issue #946: copies of what changed in another server's cache for a
+    /// tenant since the last copy.
+    pub copies_delta_total: AtomicU64,
 }
 
 /// A point-in-time, plain-value copy of [`CacheMetrics`].
@@ -73,6 +78,8 @@ pub struct CacheMetricsSnapshot {
     pub refresh_failures_total: u64,
     pub series_count: u64,
     pub oversize: bool,
+    pub copies_full_total: u64,
+    pub copies_delta_total: u64,
 }
 
 impl CacheMetrics {
@@ -105,6 +112,8 @@ impl CacheMetrics {
             refresh_failures_total: self.refresh_failures_total.load(Ordering::Relaxed),
             series_count: self.series_count.load(Ordering::Relaxed),
             oversize: self.oversize.load(Ordering::Relaxed) != 0,
+            copies_full_total: self.copies_full_total.load(Ordering::Relaxed),
+            copies_delta_total: self.copies_delta_total.load(Ordering::Relaxed),
         }
     }
 }

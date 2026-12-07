@@ -22,6 +22,8 @@ pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
 /// The read cache call (issue #917 stage 3).
 pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
+/// The label cache call (issue #946).
+pub const LABELS_PATH: &str = "/peer/v1/promql/labels";
 /// Issue #917 b6: on a samples call, when the asking server stops waiting
 /// for the answer, as unix milliseconds.
 pub const EXPIRY_HEADER: &str = "x-pulsus-peer-expiry-ms";
@@ -112,22 +114,24 @@ pub enum PeerFailure {
     Decode,
 }
 
-/// The three calls.
+/// The four calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     Summary,
     Samples,
     Cache,
+    Labels,
 }
 
 impl Call {
-    pub const ALL: [Call; 3] = [Call::Summary, Call::Samples, Call::Cache];
+    pub const ALL: [Call; 4] = [Call::Summary, Call::Samples, Call::Cache, Call::Labels];
 
     pub fn label(self) -> &'static str {
         match self {
             Call::Summary => "summary",
             Call::Samples => "samples",
             Call::Cache => "cache",
+            Call::Labels => "labels",
         }
     }
 }
@@ -241,7 +245,7 @@ struct Other {
 /// The counters a call's future updates after the call returns.
 struct Counters {
     /// Per other peer, per [`Call`], per [`CallResult`].
-    calls: Vec<[[AtomicU64; 8]; 3]>,
+    calls: Vec<[[AtomicU64; 8]; 4]>,
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     call_seconds: Buckets,
@@ -253,9 +257,14 @@ struct Counters {
 /// both directions.
 pub struct Peers {
     others: Vec<Other>,
+    /// Issue #946: how many other servers the list names before this one.
+    me_at: usize,
     client: HttpClient,
     summary: Vec<u8>,
     counters: Arc<Counters>,
+    /// Issue #946: set once the first round of status calls has ended.
+    first_pulled: AtomicBool,
+    first_pull: tokio::sync::Notify,
 }
 
 fn wall_ms() -> i64 {
@@ -323,11 +332,19 @@ impl Peers {
             served: std::array::from_fn(|_| AtomicU64::new(0)),
             serve_cpu: Buckets::new(&SERVE_CPU_BOUNDS_NS),
         });
+        let me_at = cfg
+            .peers
+            .iter()
+            .position(|(name, _)| *name == cfg.me)
+            .unwrap_or(others.len());
         Arc::new(Peers {
             summary: summary_of(&cfg.build, &cfg.peers).into_bytes(),
             others,
+            me_at,
             client,
             counters,
+            first_pulled: AtomicBool::new(false),
+            first_pull: tokio::sync::Notify::new(),
         })
     }
 
@@ -340,6 +357,9 @@ impl Peers {
             loop {
                 tick.tick().await;
                 futures::future::join_all((0..me.others.len()).map(|i| me.pull_one(i))).await;
+                if !me.first_pulled.swap(true, Ordering::SeqCst) {
+                    me.first_pull.notify_waiters();
+                }
             }
         })
     }
@@ -407,6 +427,37 @@ impl Peers {
             o.compatible.load(Ordering::Relaxed)
                 && now_ms.saturating_sub(o.last_ok_ms.load(Ordering::Relaxed)) <= READY_AGE_MS
         })
+    }
+
+    /// Issue #946: the server whose label cache this one copies, as its
+    /// index in [`Peers::others`]: the first other server listed before
+    /// this one whose status was read ready; `None` when there is none, and
+    /// this server reads ClickHouse itself.
+    pub fn source(&self, now_ms: i64) -> Option<usize> {
+        let _ = now_ms;
+        None
+    }
+
+    /// Issue #946: returns once the first round of status calls has ended,
+    /// each answered or past [`SUMMARY_TIMEOUT`].
+    pub async fn wait_first_pull(&self) {
+        let notified = self.first_pull.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.first_pulled.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    /// TEST SEAM (issue #946): other peer `i` reported this build and peer
+    /// list at `now_ms`.
+    #[doc(hidden)]
+    pub fn set_ready_for_test(&self, i: usize, now_ms: i64) {
+        if let Some(o) = self.others.get(i) {
+            o.last_ok_ms.store(now_ms, Ordering::Relaxed);
+            o.compatible.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The other peers' names, in list order; a samples call's index is
@@ -613,6 +664,26 @@ impl Peers {
     /// Counts one cache call to `peer` with `result`.
     pub fn record_cache(&self, peer: usize, result: CallResult) {
         self.count(peer, Call::Cache, result);
+    }
+
+    /// Issue #946: one label cache call to other peer `i`, ended after
+    /// `timeout`. On `200` the answer, read to at most `limit` bytes, is
+    /// returned as it came, zipped. Nothing is recorded: the caller records
+    /// the call with [`Peers::record_labels`].
+    pub async fn labels(
+        &self,
+        i: usize,
+        body: Bytes,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<Bytes, CallResult> {
+        let _ = (i, body, limit, timeout);
+        Err(CallResult::Error)
+    }
+
+    /// Counts one label cache call to `peer` with `result`.
+    pub fn record_labels(&self, peer: usize, result: CallResult) {
+        let _ = (peer, result);
     }
 
     /// `pulsus_peer_calls_total{peer, call, result}`.
@@ -937,6 +1008,42 @@ mod tests {
                 would_hold: Some(38_400)
             })
         );
+    }
+
+    /// **P1 (issue #946).** The label cache's source is the first other
+    /// server listed before this one whose status was read ready; with none,
+    /// this server is its own.
+    #[tokio::test]
+    async fn the_source_is_the_first_ready_server_listed_before_this_one() {
+        let list: Vec<(String, String)> = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .map(|(k, n)| (n.to_string(), format!("127.0.0.1:{}", k + 1)))
+            .collect();
+        let now = wall_ms();
+        // (me, the ready others by name, the source by name)
+        let rows: [(&str, &[&str], Option<&str>); 5] = [
+            ("a", &["b", "c"], None),
+            ("b", &["a"], Some("a")),
+            ("c", &["b"], Some("b")),
+            ("c", &[], None),
+            ("b", &["c"], None),
+        ];
+        for (me, ready, want) in rows {
+            let peers = Peers::new(PeerConfig {
+                me: me.to_string(),
+                peers: list.clone(),
+                tls: None,
+                build: "test".to_string(),
+            });
+            let names: Vec<String> = peers.others().iter().map(|n| n.to_string()).collect();
+            for r in ready {
+                let i = names.iter().position(|n| n == r).expect("listed");
+                peers.set_ready_for_test(i, now);
+            }
+            let got = peers.source(now).map(|i| names[i].as_str());
+            assert_eq!(got, want, "me {me}, ready {ready:?}");
+        }
     }
 
     /// Every call to another server, status, samples and read cache, carries

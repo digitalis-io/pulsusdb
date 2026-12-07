@@ -13,3 +13,6 @@ promql_recent_coverage_alloc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HT
 # Issue #917 part 2: three `pulsusdb` processes that answer instant queries
 # from each other's memory, and one without, bodies compared byte for byte.
 promql_recent_cluster_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_cluster_live -p pulsus-server --test promql_recent_cluster_live
+# Issue #946: three `pulsusdb` processes whose label caches copy the first
+# one's, and one that reads its own.
+promql_label_peer_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_label_peer_live -p pulsus-server --test promql_label_peer_live

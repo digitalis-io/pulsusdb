@@ -1838,6 +1838,7 @@ impl Node {
             hold: self.hold.clone(),
             probe: Some(Arc::clone(&self.probe)),
             read_cache: Arc::clone(&self.read_cache),
+            label_cache: Arc::new(std::sync::OnceLock::new()),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)
             .await

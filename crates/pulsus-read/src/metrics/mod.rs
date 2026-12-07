@@ -95,6 +95,7 @@ pub mod labels;
 pub mod matcher;
 pub mod promql_cache_peer;
 mod promql_label_index;
+pub mod promql_label_peer;
 pub mod promql_recent;
 mod re2_authority;
 pub mod read_cache;

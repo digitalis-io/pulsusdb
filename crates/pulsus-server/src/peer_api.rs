@@ -11,9 +11,11 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
+use pulsus_read::LabelCache;
 use pulsus_read::metrics::read_cache::ReadCache;
 use pulsus_recent::peer::{
-    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, Peers, SAMPLES_PATH, SUMMARY_PATH, ServedResult,
+    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, LABELS_PATH, Peers, SAMPLES_PATH, SUMMARY_PATH,
+    ServedResult,
 };
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
@@ -45,6 +47,9 @@ pub(crate) struct PeerState {
     /// Issue #917 stage 3: the read cache a cache call is answered from,
     /// set once the reconnect loop builds it.
     pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
+    /// Issue #946: the label cache a labels call is answered from, set once
+    /// the reconnect loop builds it.
+    pub label_cache: Arc<OnceLock<Arc<LabelCache>>>,
 }
 
 /// The listener's state as the server runs it: `max_concurrent` answers at
@@ -55,6 +60,7 @@ pub(crate) fn listener_state(
     max_concurrent: usize,
     limit: u64,
     read_cache: &Arc<OnceLock<Arc<ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
 ) -> PeerState {
     PeerState {
         store: Arc::clone(store),
@@ -64,6 +70,7 @@ pub(crate) fn listener_state(
         hold: None,
         probe: None,
         read_cache: Arc::clone(read_cache),
+        label_cache: Arc::clone(label_cache),
     }
 }
 
@@ -95,6 +102,7 @@ async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
             samples(state, parts.headers, body).await
         }
         (axum::http::Method::POST, CACHE_PATH) => cache(state, req.into_body()).await,
+        (axum::http::Method::POST, LABELS_PATH) => labels(state, req.into_body()).await,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -359,6 +367,13 @@ async fn cache(state: PeerState, body: Body) -> Response {
     response
 }
 
+/// Issue #946: this server's label cache, for each tenant of the request,
+/// as the asking server can use it.
+async fn labels(state: PeerState, body: Body) -> Response {
+    let _ = (state, body);
+    StatusCode::NOT_FOUND.into_response()
+}
+
 /// A cache answer, or a refusal.
 type CacheBuilt = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
 
@@ -457,7 +472,38 @@ mod tests {
             hold: None,
             probe: Some(Default::default()),
             read_cache: Arc::new(OnceLock::new()),
+            label_cache: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// **S1 (issue #946).** A labels call is answered `404` until the label
+    /// cache exists, counted `absent`; a malformed one is `400`.
+    #[tokio::test]
+    async fn a_labels_call_is_404_until_the_label_cache_exists() {
+        use pulsus_read::metrics::promql_label_peer::{ReqTenant, encode_request_tenants};
+        let st = state(1 << 20);
+        let call = |raw: Vec<u8>| {
+            axum::http::Request::post(LABELS_PATH)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(wire::gzip(&raw)))
+                .expect("a request")
+        };
+        let good = encode_request_tenants(&[ReqTenant {
+            tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+            position: None,
+            watermark_ms: 1,
+        }]);
+        let resp = router(st.clone())
+            .oneshot(call(good))
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "no label cache yet");
+        assert_eq!(st.peers.served_total(ServedResult::Absent), 1);
+        let resp = router(st.clone())
+            .oneshot(call(vec![1, 2, 3]))
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "malformed");
     }
 
     /// A request body within the limit zipped and past it unzipped is
@@ -1305,6 +1351,7 @@ mod tests {
             &unit.peers,
             4,
             1 << 20,
+            &Arc::new(OnceLock::new()),
             &Arc::new(OnceLock::new()),
         );
         let expiry = (wall_ms() + 200).to_string();

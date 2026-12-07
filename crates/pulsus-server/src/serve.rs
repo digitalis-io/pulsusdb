@@ -289,6 +289,7 @@ pub async fn run(config: Config) -> ExitCode {
             config.reader.peer_max_concurrent,
             config.reader.recent_request_limit_bytes.0,
             &read_cache_slot,
+            &label_cache_slot,
         );
         match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
             Ok(handle) => recent_tasks.push(handle),

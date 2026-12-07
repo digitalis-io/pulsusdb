@@ -61,6 +61,35 @@ pub(crate) const CACHE_MAX_REPLICA_DELAY_SECS: u64 = 30;
 /// receive-to-readable time a normal insert stays within.
 pub(crate) const FEED_FRESH_MS: i64 = CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000;
 
+/// Issue #946: how often a server whose label cache copies another's asks
+/// for what changed.
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+
+/// Issue #946: when a tenant next reads ClickHouse itself, unix
+/// milliseconds. A tenant that has never committed counts from when its
+/// slot opened, and one that has from its watermark; a server that is its
+/// own source passes one interval later, at once when cold, and a server
+/// that copies another's cache two. After a failed pass it waits one
+/// interval from when that pass returned.
+pub(crate) fn next_own_at(
+    generation: u64,
+    watermark_ms: i64,
+    opened_ms: i64,
+    failed_at_ms: Option<i64>,
+    ttl_ms: i64,
+    is_source: bool,
+) -> i64 {
+    let _ = (
+        generation,
+        watermark_ms,
+        opened_ms,
+        failed_at_ms,
+        ttl_ms,
+        is_source,
+    );
+    i64::MIN
+}
+
 /// Which statement a pass sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassKind {
@@ -442,6 +471,30 @@ mod tests {
             fresh_from_ms,
             w - CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000
         );
+    }
+
+    /// **U11 (issue #946).** A source reads ClickHouse one interval after
+    /// its last pass started, at once when cold; a follower two intervals
+    /// after, counting a cold tenant from when its slot opened; a failed
+    /// pass waits one interval from when it returned.
+    #[test]
+    fn next_own_at_reads_clickhouse_only_when_its_copy_is_old() {
+        let ttl = 60_000;
+        let due = |generation, watermark, opened, failed, is_source, now: i64| {
+            now >= next_own_at(generation, watermark, opened, failed, ttl, is_source)
+        };
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, true), i64::MIN);
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, false), 125_000);
+        let w = 1_000_000;
+        assert!(!due(3, w, 0, None, true, w + 59_999));
+        assert!(due(3, w, 0, None, true, w + 60_000));
+        assert!(!due(3, w, 0, None, false, w + 119_999));
+        assert!(due(3, w, 0, None, false, w + 120_000));
+        // The pass started at 0 and committed at 1,000: the watermark is its
+        // start.
+        assert_eq!(next_own_at(1, 0, 0, None, ttl, true), 60_000);
+        assert_eq!(next_own_at(1, 0, 0, Some(70_000), ttl, true), 130_000);
+        assert_eq!(next_own_at(2, 75_000, 0, None, ttl, true), 135_000);
     }
 
     #[test]

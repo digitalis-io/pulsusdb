@@ -960,6 +960,31 @@ pub struct LabelCache {
     pass: tokio::sync::Mutex<()>,
     /// The patterns each tenant's compiled-regex table keeps.
     regex_capacity: usize,
+    /// Issue #946: when this cache was built, unix milliseconds. A server
+    /// copying this one's cache copies all of it after this changes.
+    pub(crate) epoch: i64,
+    /// Issue #946: the other servers of `PULSUS_PEERS`, when there are any.
+    pub(crate) peers: Option<PeerLink>,
+}
+
+/// Issue #946: the other servers a label cache may copy, and the bounds of
+/// one call.
+pub(crate) struct PeerLink {
+    pub(crate) peers: Arc<pulsus_recent::peer::Peers>,
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    pub(crate) limit: u64,
+    /// `PULSUS_QUERY_TIMEOUT`.
+    pub(crate) timeout: Duration,
+}
+
+/// Issue #946: the server a tenant's cache last copied, and the pass of its
+/// cache that copy carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// The server's index in `Peers::others`.
+    pub(crate) peer: usize,
+    pub(crate) epoch: i64,
+    pub(crate) generation: u64,
 }
 
 /// One tenant's resident cache (issue #635 part 4): its index, kept
@@ -967,14 +992,46 @@ pub struct LabelCache {
 pub(crate) struct TenantCache {
     pub(crate) index: RwLock<LabelIndex>,
     pub(crate) regex_cache: RegexCache,
+    /// Issue #946: the server and pass this tenant's cache last copied.
+    pub(crate) follow: Mutex<Option<Position>>,
+    /// Issue #946: when this tenant's last pass failed, unix milliseconds;
+    /// `i64::MIN` when none has since it last committed.
+    pub(crate) failed_at_ms: std::sync::atomic::AtomicI64,
+    /// Issue #946: when this tenant's cache was opened, unix milliseconds.
+    pub(crate) opened_ms: i64,
 }
 
 impl TenantCache {
-    fn new(regex_capacity: usize) -> Self {
+    pub(crate) fn new(regex_capacity: usize, opened_ms: i64) -> Self {
         TenantCache {
             index: RwLock::new(LabelIndex::default()),
             regex_cache: RegexCache::new(regex_capacity),
+            follow: Mutex::new(None),
+            failed_at_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+            opened_ms,
         }
+    }
+
+    /// The position this tenant's cache copied from, if any.
+    pub(crate) fn position(&self) -> Option<Position> {
+        *match self.follow.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    /// Stores the position this tenant's cache copied from.
+    pub(crate) fn set_position(&self, position: Option<Position>) {
+        *match self.follow.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        } = position;
+    }
+
+    /// When this tenant's last pass failed, if it has not committed since.
+    pub(crate) fn failed_at(&self) -> Option<i64> {
+        let t = self.failed_at_ms.load(Ordering::Relaxed);
+        (t != i64::MIN).then_some(t)
     }
 
     /// The index for reading. Never held across an `.await`.
@@ -1000,10 +1057,11 @@ impl LabelCache {
     /// until the first successful [`super::refresh::spawn_refresh_loop`]
     /// sweep.
     pub fn new(client: ChClient, cfg: LabelCacheConfig) -> Self {
+        let now = super::refresh::now_unix_ms();
         let mut tenants = HashMap::new();
         tenants.insert(
             Tenant::from_header(None, false).expect("the empty tenant"),
-            Arc::new(TenantCache::new(REGEX_CACHE_CAPACITY)),
+            Arc::new(TenantCache::new(REGEX_CACHE_CAPACITY, now)),
         );
         LabelCache {
             client,
@@ -1012,7 +1070,68 @@ impl LabelCache {
             metrics: CacheMetrics::default(),
             pass: tokio::sync::Mutex::new(()),
             regex_capacity: REGEX_CACHE_CAPACITY,
+            epoch: now,
+            peers: None,
         }
+    }
+
+    /// Issue #946: the other servers of `PULSUS_PEERS`, whose label caches
+    /// this one copies ([`LabelCache::tick`]). `limit` is
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES` and `timeout`
+    /// `PULSUS_QUERY_TIMEOUT`.
+    pub fn with_peers(
+        mut self,
+        peers: Arc<pulsus_recent::peer::Peers>,
+        limit: u64,
+        timeout: Duration,
+    ) -> Self {
+        self.peers = Some(PeerLink {
+            peers,
+            limit,
+            timeout,
+        });
+        self
+    }
+
+    /// TEST SEAM (issue #946): this cache was built at `ms`, and so was the
+    /// empty tenant's slot. Call before the first read.
+    #[doc(hidden)]
+    pub fn with_epoch_for_test(mut self, ms: i64) -> Self {
+        self.epoch = ms;
+        let capacity = self.regex_capacity;
+        let tenants = self.tenants.get_mut().unwrap_or_else(|p| p.into_inner());
+        for t in tenants.values_mut() {
+            *t = Arc::new(TenantCache::new(capacity, ms));
+        }
+        self
+    }
+
+    /// Issue #946: one tick of the refresh loop with other servers linked.
+    pub async fn tick(self: &Arc<Self>, now_ms: i64) {
+        let _ = now_ms;
+        if let Err(err) = self.refresh().await {
+            tracing::warn!(
+                error = %err,
+                "label cache pass failed; answering from what the cache holds"
+            );
+        }
+    }
+
+    /// Issue #946: when `slot` next reads ClickHouse itself
+    /// ([`super::refresh::next_own_at`]).
+    pub(crate) fn next_own_at(&self, slot: &TenantCache, is_source: bool) -> i64 {
+        let (generation, watermark_ms) = {
+            let index = slot.read_index();
+            (index.generation, index.watermark_ms)
+        };
+        super::refresh::next_own_at(
+            generation,
+            watermark_ms,
+            slot.opened_ms,
+            slot.failed_at(),
+            self.config.ttl.as_millis() as i64,
+            is_source,
+        )
     }
 
     /// TEST SEAM (issue #917): each tenant's compiled-regex table keeps at
@@ -1022,7 +1141,7 @@ impl LabelCache {
         self.regex_capacity = capacity;
         let tenants = self.tenants.get_mut().unwrap_or_else(|p| p.into_inner());
         for t in tenants.values_mut() {
-            *t = Arc::new(TenantCache::new(capacity));
+            *t = Arc::new(TenantCache::new(capacity, t.opened_ms));
         }
         self
     }
@@ -1133,11 +1252,12 @@ impl LabelCache {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        Arc::clone(
-            guard
-                .entry(tenant.clone())
-                .or_insert_with(|| Arc::new(TenantCache::new(self.regex_capacity))),
-        )
+        Arc::clone(guard.entry(tenant.clone()).or_insert_with(|| {
+            Arc::new(TenantCache::new(
+                self.regex_capacity,
+                super::refresh::now_unix_ms(),
+            ))
+        }))
     }
 
     /// `true` once at least one pass has committed (task-manager
@@ -1600,7 +1720,7 @@ impl LabelPassProbe {
     #[doc(hidden)]
     pub fn new_for_test() -> Self {
         LabelPassProbe {
-            slot: TenantCache::new(REGEX_CACHE_CAPACITY),
+            slot: TenantCache::new(REGEX_CACHE_CAPACITY, 0),
         }
     }
 
