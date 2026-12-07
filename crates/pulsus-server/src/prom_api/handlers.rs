@@ -322,34 +322,6 @@ async fn query_range_impl(
     }
 }
 
-/// Issue #917: when the request passes its deadline, in unix milliseconds.
-/// The server's `PULSUS_QUERY_TIMEOUT` runs from when the request entered
-/// (`deadline_at`, set before its body was read); a shorter `timeout`
-/// parameter runs from now, where its own timer starts.
-fn expiry_of(
-    requested: Option<params::RequestedTimeout>,
-    server: std::time::Duration,
-    deadline_at: Option<i64>,
-) -> i64 {
-    let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
-    let now = params::now_ms();
-    let server_at = deadline_at.unwrap_or_else(|| now.saturating_add(ms(server)));
-    let expiry = match requested {
-        Some(r) => server_at.min(now.saturating_add(ms(r.effective(server)))),
-        None => server_at,
-    };
-    #[cfg(test)]
-    LAST_EXPIRY.set(Some(expiry));
-    expiry
-}
-
-#[cfg(test)]
-thread_local! {
-    /// TEST SEAM (issue #917): the last expiry [`expiry_of`] computed on
-    /// this thread.
-    static LAST_EXPIRY: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
-}
-
 /// How a `query`/`query_range` answer is asked for beyond its expression
 /// and range (issue #499).
 #[derive(Debug, Clone, Copy)]
@@ -1049,6 +1021,34 @@ async fn status_tsdb_impl(
     })
     .await?;
     Ok(encode::status_tsdb_response(status))
+}
+
+/// Issue #917: when the request passes its deadline, in unix milliseconds.
+/// The server's `PULSUS_QUERY_TIMEOUT` runs from when the request entered
+/// (`deadline_at`, set before its body was read); a shorter `timeout`
+/// parameter runs from now, where its own timer starts.
+fn expiry_of(
+    requested: Option<params::RequestedTimeout>,
+    server: std::time::Duration,
+    deadline_at: Option<i64>,
+) -> i64 {
+    let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    let now = params::now_ms();
+    let server_at = deadline_at.unwrap_or_else(|| now.saturating_add(ms(server)));
+    let expiry = match requested {
+        Some(r) => server_at.min(now.saturating_add(ms(r.effective(server)))),
+        None => server_at,
+    };
+    #[cfg(test)]
+    LAST_EXPIRY.set(Some(expiry));
+    expiry
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #917): the last expiry [`expiry_of`] computed on
+    /// this thread.
+    static LAST_EXPIRY: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
