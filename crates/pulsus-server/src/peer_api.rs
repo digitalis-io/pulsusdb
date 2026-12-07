@@ -46,6 +46,26 @@ pub(crate) struct PeerState {
     pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
 }
 
+/// The listener's state as the server runs it: `max_concurrent` answers at
+/// once, `limit` bytes, no test seam.
+pub(crate) fn listener_state(
+    store: &Arc<PromqlStore>,
+    peers: &Arc<Peers>,
+    max_concurrent: usize,
+    limit: u64,
+    read_cache: &Arc<OnceLock<Arc<ReadCache>>>,
+) -> PeerState {
+    PeerState {
+        store: Arc::clone(store),
+        peers: Arc::clone(peers),
+        slots: Arc::new(Semaphore::new(max_concurrent)),
+        limit,
+        hold: None,
+        probe: Default::default(),
+        read_cache: Arc::clone(read_cache),
+    }
+}
+
 /// TEST SEAM (issue #917 b6): counts of samples calls waiting for a slot
 /// and held by [`PeerState::hold`], and each call's expiry as read.
 #[doc(hidden)]
@@ -1194,8 +1214,9 @@ mod tests {
         let _held = Arc::clone(&slots).try_acquire_owned().expect("the slot");
         // (a)
         let at = Instant::now();
+        let supplied = wall_ms() + 170;
         let (_, got) = asker
-            .samples(body(), 1 << 20, wall_ms() + 170)
+            .samples(body(), 1 << 20, supplied)
             .next()
             .await
             .expect("one call");
@@ -1204,6 +1225,11 @@ mod tests {
             got.err(),
             Some(pulsus_recent::peer::PeerFailure::Busy),
             "busy"
+        );
+        assert_eq!(
+            expiries(&probe),
+            [Some(supplied)],
+            "the expiry the listener read is the one the caller supplied"
         );
         assert!(
             took >= Duration::from_millis(140) && took < Duration::from_millis(500),
@@ -1254,5 +1280,37 @@ mod tests {
             "(ok, busy, over_limit): the dropped call counted nothing"
         );
         server.abort();
+    }
+
+    /// Every expiry the listener read, in order.
+    fn expiries(probe: &Arc<PeerProbe>) -> Vec<Option<i64>> {
+        probe.expiries.lock().expect("the probe").clone()
+    }
+
+    /// What the listener keeps from its samples calls.
+    fn kept(st: &PeerState) -> usize {
+        st.probe.expiries.lock().expect("the probe").len()
+    }
+
+    /// The listener as the server runs it keeps nothing per samples call.
+    #[tokio::test]
+    async fn the_production_listener_keeps_nothing_per_call() {
+        let unit = state(1 << 20);
+        let st = listener_state(
+            &unit.store,
+            &unit.peers,
+            4,
+            1 << 20,
+            &Arc::new(OnceLock::new()),
+        );
+        let expiry = (wall_ms() + 200).to_string();
+        for _ in 0..50 {
+            let resp = router(st.clone())
+                .oneshot(samples_call(Some(&expiry)))
+                .await
+                .expect("a response");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(kept(&st), 0, "records kept after 50 calls");
     }
 }
