@@ -1232,31 +1232,46 @@ impl LabelCache {
     }
 
     /// Issue #946: before this server answers a labels call, one pass of
-    /// its own for each tenant the asker holds no copy of and opened after
-    /// this server's last pass: the asker accepts only a pass started after
-    /// its cache opened.
+    /// its own for each requested tenant that is eligible: the asker wants
+    /// a pass (its tenant has never committed and does not read ClickHouse
+    /// itself); this server's window is no narrower than the asker's; the
+    /// tenant is warm here and its last pass started before the asker
+    /// opened; the asker did not open in this server's future; and no pass
+    /// of the tenant failed within the last TTL. The pass is a feed.
     ///
-    /// The tenants are chosen, then rechecked under the one-pass lock, so
-    /// an asker served by another asker's pass, or by this server's own
-    /// tick, waits for it and sends nothing more. A failed pass is logged;
-    /// the answer then says behind.
+    /// No call waits for a pass: when one is already running (this
+    /// server's own tick, or another asker's), this returns at once, the
+    /// answer says behind, and the asker asks again at its next poll. The
+    /// conditions are checked again under the one-pass lock; a failed pass
+    /// stamps the tenant's failure, so it is not retried within a TTL.
     pub async fn pass_for_cold_askers(&self, req: &super::promql_label_peer::LabelsRequest) {
-        let req = &req.tenants;
-        let stale = |r: &super::promql_label_peer::ReqTenant| {
-            if r.position.is_some() {
+        let ttl_ms = self.config.ttl.as_millis() as i64;
+        let eligible = |r: &super::promql_label_peer::ReqTenant, now_ms: i64| {
+            if !r.wants_pass || self.config.window_ms < req.window_ms || r.watermark_ms > now_ms {
                 return false;
             }
             let slot = self.tenant_cache(&r.tenant);
+            if slot
+                .failed_at()
+                .is_some_and(|t| now_ms < t.saturating_add(ttl_ms))
+            {
+                return false;
+            }
             let index = slot.read_index();
             index.generation >= 1 && index.watermark_ms < r.watermark_ms
         };
-        if !req.iter().any(stale) {
+        let now_ms = super::refresh::now_unix_ms();
+        if !req.tenants.iter().any(|r| eligible(r, now_ms)) {
             return;
         }
-        let _one_pass = self.pass.lock().await;
+        let Ok(_one_pass) = self.pass.try_lock() else {
+            return;
+        };
+        let now_ms = super::refresh::now_unix_ms();
         let mut tenants: Vec<Tenant> = req
+            .tenants
             .iter()
-            .filter(|r| stale(r))
+            .filter(|r| eligible(r, now_ms))
             .map(|r| r.tenant.clone())
             .collect();
         tenants.sort();
