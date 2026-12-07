@@ -414,6 +414,7 @@ impl Harness {
             start_ms: self.t - 600_000,
             end_ms: self.t,
             step_ms: 60_000,
+            peer_view: None,
         }
     }
 
@@ -422,6 +423,7 @@ impl Harness {
             start_ms: self.t,
             end_ms: self.t,
             step_ms: 0,
+            peer_view: None,
         }
     }
 
@@ -900,6 +902,7 @@ async fn a_gap_longer_than_the_lookback_drops_the_group_on_both_routes() {
         start_ms: start,
         end_ms: start + 240 * 15_000,
         step_ms: 15_000,
+        peer_view: None,
     };
     let a = h.agree(&format!("max by (status) ({metric})"), &p).await;
     assert_eq!(a.len(), 1, "one group");
@@ -1445,6 +1448,7 @@ fn corpus_a_params(t: i64) -> MetricQueryParams {
         start_ms: t - 3_600_000,
         end_ms: t - 3_600_000 + 240 * 15_000,
         step_ms: 15_000,
+        peer_view: None,
     }
 }
 
@@ -1476,7 +1480,7 @@ async fn the_charge_is_the_runs_this_query_materialised() {
 
     let a = ChargeCase {
         query: "max by (status) (charge_a)".to_string(),
-        params,
+        params: params.clone(),
     };
     let charge_a = measured_charge(&h, &db, &a).await;
     eprintln!("[549] corpus A, max   -> charge {charge_a}");
@@ -1484,7 +1488,7 @@ async fn the_charge_is_the_runs_this_query_materialised() {
 
     let b = ChargeCase {
         query: "count by (status) (charge_b)".to_string(),
-        params,
+        params: params.clone(),
     };
     let charge_b = measured_charge(&h, &db, &b).await;
     eprintln!("[549] corpus B, count -> charge {charge_b}");
@@ -1593,7 +1597,7 @@ async fn the_charge_is_one_statements_runs_whatever_the_series_count() {
 
     let d = ChargeCase {
         query: "max by (status) (charge_d)".to_string(),
-        params,
+        params: params.clone(),
     };
     let charge_d = measured_charge(&h, &db, &d).await;
     eprintln!("[549] corpus D, max -> charge {charge_d}");
@@ -1601,7 +1605,7 @@ async fn the_charge_is_one_statements_runs_whatever_the_series_count() {
 
     let e = ChargeCase {
         query: "max by (status) (charge_ef)".to_string(),
-        params,
+        params: params.clone(),
     };
     let charge_e = measured_charge(&h, &db, &e).await;
     eprintln!("[549] corpus E, max -> charge {charge_e}");
@@ -1828,6 +1832,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         let db = db.clone();
         let expr = expr.clone();
         let resolver = Arc::clone(&h.cache);
+        let params = params.clone();
         async move {
             let engine = MetricsEngine::new(
                 ChClient::new(ChConnConfig {

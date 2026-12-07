@@ -177,6 +177,7 @@ async fn one_series_of_an_18000_series_metric_is_answered_within_the_limit() {
         start_ms: now,
         end_ms: now,
         step_ms: 0,
+        peer_view: None,
     };
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     LIVE.with(|l| l.set(0));

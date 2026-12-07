@@ -123,9 +123,9 @@ pub struct Config {
     /// endpoint a read request is sent to — `all` (default), any healthy
     /// endpoint, taking turns; `zone`, this node's zone first, as writes.
     pub read_spread: ReadSpread,
-    /// `PULSUS_PEERS` (issue #917): the servers whose memory a PromQL query
-    /// may use, each `name=host:port`, the same list on every server. Empty:
-    /// no recent store and no memory route.
+    /// `PULSUS_PEERS` (issue #917): each `name=host:port`; issue #948: the
+    /// servers to call and the start-up quorum; the lists need not match.
+    /// Empty: no recent store and no memory route.
     pub peers: Vec<String>,
     /// `PULSUS_PEER_SELF` (issue #917): this server's name in `peers`.
     /// Required when `peers` is set; set without it is an error.

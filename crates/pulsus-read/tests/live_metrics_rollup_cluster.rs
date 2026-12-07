@@ -416,6 +416,7 @@ async fn a_pushed_level_node_answers_on_two_shards() {
         start_ms: f.mid - 30 * MIN,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     for (kind, on) in [("warm", &on), ("cold", &cold_on)] {
         for (q, series) in [("sum(rate(m[5m]))", 1), ("sum by (s) (rate(m[5m]))", 40)] {
@@ -529,6 +530,7 @@ async fn a_coarse_node_answers_on_two_shards() {
         start_ms: end - 24 * HOUR,
         end_ms: end,
         step_ms: 12 * MIN,
+        peer_view: None,
     };
     // Every failure, in order — cells against push off, the series count,
     // then the statements — asserted empty at the end, so a wrong answer is
@@ -639,6 +641,7 @@ async fn a_filled_node_answers_on_two_shards() {
         start_ms: f.mid - 30 * MIN + 30_000,
         end_ms: f.hi - 30_000,
         step_ms: 30_000,
+        peer_view: None,
     };
     let q = "sum by (s) (rate(m[5m]))";
     let expr = parse(q).expect("parse");
@@ -848,6 +851,7 @@ async fn a_lagging_replica_is_skipped_and_shown() {
         start_ms: f.mid - 30 * MIN,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     let mut answers = Vec::new();
     for push in [true, false] {
@@ -969,6 +973,7 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         start_ms: f.hi - 40 * MIN,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     let (_, _, explain) = engine
         .query_explained(&tenant, &expr, &p)
@@ -1062,6 +1067,7 @@ async fn a_match_node_answers_on_two_shards() {
         start_ms: f.mid - 30 * MIN,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     // (i)
     let expr = parse("sum by (s) (rate(m[5m]) * on (s) group_left rate(n[5m]))").expect("parse");
@@ -1214,6 +1220,7 @@ async fn a_pushed_level_node_is_one_statement_on_two_shards() {
         start_ms: f.hi - 3 * HOUR,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     let (a, _) = on
         .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
@@ -1322,6 +1329,7 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
         start_ms: f.hi - 8 * HOUR,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     let steady = 40.0 / 15.0;
     let mut failures = Vec::new();
@@ -1402,6 +1410,7 @@ async fn an_unlisted_selector_reads_on_two_shards() {
         start_ms: f.hi - 3 * HOUR,
         end_ms: f.hi,
         step_ms: MIN,
+        peer_view: None,
     };
     let expr = parse("max_over_time(m[1m])").expect("parse");
     let (a, _) = on.query(&tenant, &expr, &p).await.expect("routed");
@@ -1531,6 +1540,7 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
             start_ms: f.hi - span,
             end_ms: f.hi,
             step_ms: MIN,
+            peer_view: None,
         };
         let comment = format!("{}_{case}_{}", f.db, uuid::Uuid::new_v4().simple());
         let e = engine(shard1b_config(&f.db), comment.clone()).await;

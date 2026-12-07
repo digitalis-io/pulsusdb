@@ -1,3 +1,5 @@
+Archived 2026-12-07: replaced by the CostQL functional design (wiki `costql-functional-design`).
+
 # CostQL technical design: the resource map, allocation and the hourly timer
 
 **Design only. Nothing in this document is built.** Part of #923 (epic #921), one of three documents under
@@ -10,7 +12,7 @@ Every SQL statement below carries a label such as `[A7]`, and every PromQL query
 Each was run, as shown with its placeholders filled, on a single node and on a two-shard cluster of
 ClickHouse 26.8.21.10, the PromQL queries through the binary built from `9ec030c5`, over allocation
 metrics pushed through its `/v1/metrics` (§6); the runs and their answers are in
-[`measure/alloc/`](measure/alloc/). Placeholders: `{{db}}`, `{t}` the tenant, `{dist}` the `_dist`
+[`measure/alloc/`](../measure/alloc/). Placeholders: `{{db}}`, `{t}` the tenant, `{dist}` the `_dist`
 suffix on a cluster and nothing on one node.
 
 ## 1. The resource map
@@ -65,7 +67,7 @@ from `[A2]`'s `ResourceId`, `chosen_origin`, `chosen_rule`, `map_labels`.
 The map builder runs in every delivery attempt after admission ([`tid-ingest.md`](tid-ingest.md) §2), over
 the distinct `ResourceId` and `ResourceName` of the attempt's stage rows, and in every hourly timer run
 over the billed resources of open billing periods that have no automatic row. It reads telemetry through
-the collector's `MetricsEngine` (`crates/pulsus-read/src/metrics/exec.rs:505`), with instant queries at the
+the collector's `MetricsEngine` (`crates/pulsus-read/src/metrics/exec.rs:523`), with instant queries at the
 latest charge period end it covers, `w` the window back to the earliest charge period start, at most 32
 days. The first rule that matches a resource wins.
 
@@ -308,7 +310,7 @@ through `/v1/metrics`. **Fixture N2** is N with `a` requesting 2 cores and 1 GiB
 
 ## 6. Measurement record
 
-[`measure/alloc/`](measure/alloc/) holds `run_alloc.py`, which reads this document, runs every `[An]` and
+[`measure/alloc/`](../measure/alloc/) holds `run_alloc.py`, which reads this document, runs every `[An]` and
 `[Pn]` on each layout as written, the PromQL through PulsusDB, allocates the hour 2026-12-03 12:00 to 13:00
 of a 24.00 USD bill for node `n1` from the `[P3]`–`[P9]` answers with §3's rule, and writes each answer
 against its hand-worked value (`answers-*.txt`): two `kube_node_info` series; the map row, a manual row
