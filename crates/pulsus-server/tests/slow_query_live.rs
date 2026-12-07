@@ -42,6 +42,9 @@ const CH_PORT: u16 = 31_560;
 const HIT_PORT: u16 = 31_561;
 const MEMORY_PORT: u16 = 31_562;
 const LOGQL_PORT: u16 = 31_563;
+/// The memory server's own peer listener: a single-entry peer list binds
+/// its address.
+const MEMORY_PEER_PORT: u16 = 31_564;
 
 /// Every `cause` label value.
 const CAUSES: [&str; 8] = [
@@ -261,8 +264,14 @@ impl Drop for Server {
     }
 }
 
-/// A server's peer list: itself alone, so it keeps a recent store.
-const SELF_ONLY: [(&str, &str); 2] = [("PULSUS_PEERS", "a=127.0.0.1:1"), ("PULSUS_PEER_SELF", "a")];
+/// A server's peer list: itself alone at `peer_port`, so it keeps a
+/// recent store.
+fn self_only(peer_port: u16) -> [(&'static str, String); 2] {
+    [
+        ("PULSUS_PEERS", format!("a=127.0.0.1:{peer_port}")),
+        ("PULSUS_PEER_SELF", "a".to_string()),
+    ]
+}
 
 impl Server {
     fn spawn(port: u16, db: &live_db::ScopedDb, env: &[(&str, &str)]) -> Self {
@@ -595,7 +604,9 @@ async fn a_read_cache_hit_logs_hit() {
 async fn an_instant_request_answered_from_memory_logs_served() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_slow_query_mem_it")).await;
-    let s = Server::spawn(MEMORY_PORT, &db, &SELF_ONLY);
+    let peers = self_only(MEMORY_PEER_PORT);
+    let env: Vec<(&str, &str)> = peers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let s = Server::spawn(MEMORY_PORT, &db, &env);
     wait_until(s.ready_ms + 105_000);
     let t = now_ms();
     let points: Vec<(i64, f64)> = (0..=8)
