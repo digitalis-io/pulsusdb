@@ -1738,6 +1738,9 @@ struct Node {
     /// Issue #917 stage 3: the read cache its listener answers cache calls
     /// from; empty by default, so every cache call is `404`.
     read_cache: Arc<std::sync::OnceLock<Arc<ReadCache>>>,
+    /// Its listener's test probe: the samples calls waiting and held, and
+    /// each call's expiry.
+    probe: Arc<crate::peer_api::PeerProbe>,
 }
 
 impl Node {
@@ -1775,6 +1778,7 @@ impl Node {
             tls: None,
             server: tokio::spawn(async {}),
             read_cache: Arc::new(std::sync::OnceLock::new()),
+            probe: Arc::default(),
         };
         node.serve(peer_limit()).await;
         node
@@ -1815,7 +1819,7 @@ impl Node {
             slots: Arc::clone(&self.slots),
             limit,
             hold: self.hold.clone(),
-            probe: Some(Default::default()),
+            probe: Some(Arc::clone(&self.probe)),
             read_cache: Arc::clone(&self.read_cache),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)
@@ -3044,6 +3048,119 @@ async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
         r: rc,
         o: oc,
         expect: Expect::Served,
+    });
+    h.finish().await;
+}
+
+/// **S30b** (b7): the second attempt keeps the first attempt's deadline.
+/// Attempt 1 is sent at `T0`; the pass lands after B replies, and C's first
+/// reply comes 150 ms later. Attempt 2's deadline is `T0 + 200 ms`, and its
+/// call to C carries the 50 ms left, as an expiry 50 ms after the wall
+/// time of the send. C holds that call, and the request declines (`peers`)
+/// at `T0 + 200 ms`, not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s30b_the_second_attempt_keeps_the_first_deadline() {
+    skip_unless_live!();
+    let t = anchor();
+    let clock = ManualClock::new();
+    let mut h = h2c(
+        &promql_recent_dbs::S30B,
+        Opts {
+            c_hold: true,
+            clock: Some(Arc::clone(&clock) as Arc<dyn PeerClock>),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let r5 = |i: &str, at: i64, v: f64| Push {
+        metric: "r5".to_string(),
+        labels: lbl(&[("i", i)]),
+        floats: vec![(at, v.to_bits())],
+        ..Default::default()
+    };
+    h.push_to(0, &[r5("a", t - 10_000, 1.0)]).await;
+    h.push_to(1, &[r5("b", t - 10_000, 1.0)]).await;
+    h.h.settle().await;
+    let q = "sum(r5)";
+    let sends: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
+    let hook: Arc<dyn Fn(PeerEvent) + Send + Sync> = {
+        let (clock, sends) = (Arc::clone(&clock), Arc::clone(&sends));
+        Arc::new(move |e| {
+            if e == PeerEvent::Sent {
+                sends.lock().expect("sends").push(clock.now());
+            }
+        })
+    };
+    let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
+    let c_ok = |h: &H2c| h.peers.calls_total("c", Call::Samples, CallResult::Ok);
+    let (b_before, c_before) = (b_ok(&h), c_ok(&h));
+    let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
+    let before = outcomes(&h.h.route);
+    let engine =
+        h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+            .await
+            .with_recent_peer_hook(hook);
+    let tenant = h.h.tenant.clone();
+    let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
+    wait_for("B's first reply", || b_ok(&h) > b_before).await;
+    let t0 = sends.lock().expect("sends")[0];
+    h.push_to(1, &[r5("b2", t - 10_000, 10.0)]).await;
+    h.h.cache
+        .as_ref()
+        .expect("settled")
+        .refresh()
+        .await
+        .expect("a pass");
+    clock.advance(Duration::from_millis(150));
+    let held = |h: &H2c| h.c.probe.held.load(Ordering::SeqCst);
+    wait_for("C's first call held", || held(&h) == 1).await;
+    let w_a = now_ms();
+    h.c.hold.as_ref().expect("C is held").notify_one();
+    wait_for("C's first reply", || c_ok(&h) > c_before).await;
+    wait_for("C's second call held", || held(&h) == 2).await;
+    let w_b = now_ms();
+    assert_eq!(
+        clock.deadlines().last().copied(),
+        Some(t0 + Duration::from_millis(200)),
+        "attempt 2's deadline is the first send's"
+    );
+    clock.advance(Duration::from_millis(49));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !request.is_finished(),
+        "the request ended before T0 + 200 ms"
+    );
+    clock.advance(Duration::from_millis(1));
+    let r = tokio::time::timeout(Duration::from_secs(30), request)
+        .await
+        .expect("the request ended")
+        .expect("the request");
+    let after = outcomes(&h.h.route);
+    assert_eq!(moved(&before, &after), [("peers", 1)]);
+    let expiries = h.c.probe.expiries.lock().expect("the probe").clone();
+    assert_eq!(expiries.len(), 2, "C's two calls: {expiries:?}");
+    let h2 = expiries[1].expect("the second call's expiry");
+    assert!(
+        w_a + 50 <= h2 && h2 <= w_b + 50,
+        "the second call's expiry {h2} is the 50 ms left after the send, \
+         between {} and {}",
+        w_a + 50,
+        w_b + 50
+    );
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.tenant,
+        q,
+        t,
+        None,
+    )
+    .await;
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: q.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::DeclinedAsO,
     });
     h.finish().await;
 }
