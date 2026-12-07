@@ -148,7 +148,9 @@ rewrite docs/116.md:75-75
 # its failure record and its rebind.
 # Issue #830 adds #830, its own issue, where the client gains the one
 # `INSERT … SELECT` the settings write sends.
-rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830
+# Issue #914 adds #914, its own issue, where the client gains the withholding
+# record an explain-only request lists instead of sending.
+rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830,#914
 # `refs=#587` is a NEW reference, not a carried one: the module declaration
 # this row protects gained a comment naming the issue that made it `pub`,
 # because `pulsus-read` and `pulsus-write` both reach the moved `JSON`
