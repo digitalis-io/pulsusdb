@@ -50,6 +50,8 @@ async fn an_explain_only_engine_sends_nothing_to_either_server() {
     };
     let only = engine(&a, &b).await.explain_only();
     let (a0, b0) = (a.arrived(), b.arrived());
+    // Each call lists its own statements only, on one engine reused.
+    let mut earlier: Vec<String> = Vec::new();
     for (q, p) in [
         (r#"m{job="x"}"#, instant),
         (r#"{job="x"}"#, instant),
@@ -64,6 +66,14 @@ async fn an_explain_only_engine_sends_nothing_to_either_server() {
             !answer.statements.is_empty(),
             "{q}: lists its first statement"
         );
+        for st in &answer.statements {
+            assert!(
+                !earlier.contains(&st.sql),
+                "{q}: lists an earlier call's statement: {}",
+                st.sql
+            );
+        }
+        earlier.extend(answer.statements.iter().map(|st| st.sql.clone()));
     }
     assert_eq!(a.arrived(), a0, "nothing reached the engine's server");
     assert_eq!(b.arrived(), b0, "nothing reached the label cache's server");

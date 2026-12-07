@@ -20,7 +20,7 @@ header, and the runner uses them as the document writes them. `rules.txt`, `null
 | `ttl-*.txt`, `listing-*.txt` | a part's expiry published from a stage without and with the TTL; `[I20]` over the server's files |
 
 Notes. The runner sends `async_insert = 0` with every statement, as PulsusDB's client does
-(`crates/pulsus-clickhouse/src/client.rs:294`); the server's default would otherwise make the cluster's
+(`crates/pulsus-clickhouse/src/client.rs:304`); the server's default would otherwise make the cluster's
 quorum record write fail. It renders `{{cost_retention_months}}` as 120, so the samples' 2024 rows do not
 expire on insert. The two sample files are read from the server's `user_files` directory, copied there as `focus_sample.csv` (the FOCUS project's published 1.0 sample) and `provider_b.csv` (the first 1,000 rows of generator B's published FOCUS 1.0 example export, with the header); they are not in the repository. The adapted copies the tests use, provider names replaced and notices kept, are committed by part 1.3 (owner's decision Q6). Its content key is a SHA-256 stand-in for `compose128`; the checks use only its
 equality. On the cluster, a race's loser is refused by the quorum serialisation (code 286), which the

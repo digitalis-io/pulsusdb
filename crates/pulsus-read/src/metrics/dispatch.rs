@@ -395,10 +395,12 @@ mod leaf {
             self.client.withholding()
         }
 
-        /// Issue #914: the statements this dispatch's client withheld. A
-        /// read of the client, like [`Self::server_failure`].
-        pub(crate) fn withheld(&self) -> Vec<pulsus_clickhouse::WithheldStatement> {
-            self.client.withheld()
+        /// Issue #914: the statements this dispatch's client withheld
+        /// since the last take, the record emptied. It changes only the
+        /// client's record, which cannot dispatch, like
+        /// [`Self::server_failure`].
+        pub(crate) fn take_withheld(&self) -> Vec<pulsus_clickhouse::WithheldStatement> {
+            self.client.take_withheld()
         }
 
         /// Wraps [`ChClient::query_stream`] with the placeholder-escaping

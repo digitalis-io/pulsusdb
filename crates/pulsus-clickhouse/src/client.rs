@@ -173,6 +173,16 @@ impl ChClient {
         }
     }
 
+    /// Issue #914: the statements this client withheld since the last
+    /// take, in the order built, and the record emptied; `Vec::new()` on a
+    /// client that sends.
+    pub fn take_withheld(&self) -> Vec<WithheldStatement> {
+        match &self.withheld {
+            Some(w) => std::mem::take(&mut *w.lock().unwrap_or_else(|p| p.into_inner())),
+            None => Vec::new(),
+        }
+    }
+
     /// Issue #914: `Err(NotSent)` on a withholding client, for the
     /// statement paths that record nothing.
     fn refuse_withheld(&self) -> Result<(), ChError> {

@@ -746,12 +746,14 @@ impl MetricsEngine {
             None => Memory::Off,
             Some(r) => self.memory_verdict(r, tenant, expr, p, stats),
         };
+        // What an earlier call left, ended by an error, is not this call's.
+        let _ = self.dispatch.take_withheld();
         let mut explain = PlanExplain::new("metrics");
         match self.query_inner(tenant, expr, p, Some(&mut explain)).await {
             Ok(_) | Err(ReadError::Clickhouse(ChError::NotSent)) => {}
             Err(e) => return Err(e),
         }
-        let mut statements = self.dispatch.withheld();
+        let mut statements = self.dispatch.take_withheld();
         statements.sort_by(|a, b| a.sql.cmp(&b.sql));
         let mut first = Vec::new();
         if memory == Memory::Candidate {

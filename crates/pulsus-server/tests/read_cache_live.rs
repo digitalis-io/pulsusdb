@@ -2524,21 +2524,16 @@ async fn l28_explain_only_follows_the_cache() {
     );
     let sent = plain_statements(&r.db, &id(&plain)).await;
     let listed3 = listed(&e3);
-    // The statements listed are the plain request's first; any after them
-    // depend on their rows, as `undetermined` says.
-    check_s(
-        "step 3",
-        &listed3,
-        &id(&hit),
-        &sent,
-        &id(&plain),
-        listed3.len(),
+    assert_eq!(
+        sent.len(),
+        2,
+        "step 5's plain tail: fallback read, then label read (#904 part 5): {sent:?}"
     );
-    assert!(
-        listed3.len() == sent.len() || !explain_only::undetermined(&e3).is_empty(),
-        "step 3: {} listed of {} sent, and nothing undetermined: {e3}",
-        listed3.len(),
-        sent.len()
+    check_s("step 3", &listed3, &id(&hit), &sent, &id(&plain), 1);
+    assert_eq!(
+        explain_only::undetermined(&e3),
+        ["selector 0: what it sends after this statement depends on its rows"],
+        "step 3: {e3}"
     );
 
     // 6: once extended, the same range is covered, `stats` or not.
