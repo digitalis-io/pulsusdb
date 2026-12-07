@@ -1234,6 +1234,10 @@ impl LabelCache {
             slot.opened_ms,
             slot.failed_at(),
             self.config.ttl.as_millis() as i64,
+            self.config
+                .ttl
+                .min(super::refresh::FOLLOW_EVERY)
+                .as_millis() as i64,
             is_source,
         )
     }

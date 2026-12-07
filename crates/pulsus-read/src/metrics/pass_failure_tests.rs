@@ -722,7 +722,7 @@ mod follow {
             "opened now: {}",
             slot.opened_ms
         );
-        assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 120_000);
+        assert_eq!(cache.next_own_at(&slot, false), slot.opened_ms + 117_500);
         let req =
             decode_request(&encode_request(&[(t.clone(), slot.clone())], 0)).expect("a request");
         assert_eq!(req.len(), 1);
