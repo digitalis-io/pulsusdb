@@ -4338,14 +4338,29 @@ async fn a_full_regex_table_still_answers_from_memory() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_regex_past_the_compile_ceiling_is_refused() {
     skip_unless_live!();
+    refused_past_the_ceiling(&promql_recent_dbs::RXBIG, "").await;
+}
+
+/// **Final review r2**: a pattern past the compile ceiling is refused
+/// `400` even when a later matcher holds a regex only the database can
+/// decide, as resolution refuses it: the first matcher decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_regex_past_the_ceiling_is_refused_before_a_storage_only_matcher() {
+    skip_unless_live!();
+    refused_past_the_ceiling(&promql_recent_dbs::RXBIGS, r", i=~`[j\p{L}]0`").await;
+}
+
+/// `sum(m{job=~<a pattern past the compile ceiling><extra>})` is refused
+/// `400` `bad_data` from memory, with no statement.
+async fn refused_past_the_ceiling(db: &pulsus_testkit::TestDb, extra: &str) {
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::RXBIG, 4, now_ms() - 3_600_000).await;
+    let mut h = h2(db, 4, now_ms() - 3_600_000).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let pattern = std::iter::repeat_n(r"[\x{80}-\x{10FFFF}]", 20_000)
         .collect::<Vec<_>>()
         .join("|");
-    let q = format!("sum(m{{job=~`{pattern}`}})");
+    let q = format!("sum(m{{job=~`{pattern}`{extra}}})");
     let rc = h.comment("r");
     let before = outcomes(&h.route);
     let unsupported = || {

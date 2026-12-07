@@ -334,10 +334,20 @@ fn expiry_of(
     let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
     let now = params::now_ms();
     let server_at = deadline_at.unwrap_or_else(|| now.saturating_add(ms(server)));
-    match requested {
+    let expiry = match requested {
         Some(r) => server_at.min(now.saturating_add(ms(r.effective(server)))),
         None => server_at,
-    }
+    };
+    #[cfg(test)]
+    LAST_EXPIRY.set(Some(expiry));
+    expiry
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #917): the last expiry [`expiry_of`] computed on
+    /// this thread.
+    static LAST_EXPIRY: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
 }
 
 /// How a `query`/`query_range` answer is asked for beyond its expression
@@ -1047,18 +1057,75 @@ mod tests {
     /// late the handler computes it; a shorter `timeout` runs from now.
     #[test]
     fn the_expiry_keeps_the_entry_deadline() {
-        let server = std::time::Duration::from_millis(150);
+        // The server deadline is 10 s from entry, far from the 80 ms the
+        // request asks for, so only the requested expiry passes the second
+        // assertion.
+        let server = std::time::Duration::from_secs(10);
         let entered = params::now_ms() - 66;
-        assert_eq!(expiry_of(None, server, Some(entered + 150)), entered + 150);
+        assert_eq!(
+            expiry_of(None, server, Some(entered + 10_000)),
+            entered + 10_000
+        );
         let short = params::parse_timeout("80ms").expect("a timeout");
         let now = params::now_ms();
-        let got = expiry_of(Some(short), server, Some(entered + 150));
-        assert!((now + 80..=now + 100).contains(&got), "{got} against {now}");
-        let late = params::parse_timeout("140ms").expect("a timeout");
-        assert_eq!(
-            expiry_of(Some(late), server, Some(entered + 150)),
-            entered + 150
+        let got = expiry_of(Some(short), server, Some(entered + 10_000));
+        assert!(
+            (now + 80..=now + 1_000).contains(&got),
+            "{got} is not the requested 80 ms from {now}"
         );
+        let long = params::parse_timeout("20s").expect("a timeout");
+        assert_eq!(
+            expiry_of(Some(long), server, Some(entered + 10_000)),
+            entered + 10_000
+        );
+    }
+
+    /// Issue #917: through the mounted router and the request-deadline
+    /// layer, a POST whose body arrives 66 ms late, to `query` and to
+    /// `query_range`, gets the expiry its server deadline set at entry:
+    /// 150 ms from entry, not 150 ms from when the body was read.
+    #[tokio::test]
+    async fn a_late_post_body_keeps_the_entry_deadline() {
+        use tower::ServiceExt;
+        let timeout = std::time::Duration::from_millis(150);
+        let cfg = Config {
+            query_timeout: pulsus_config::HumanDuration(timeout),
+            ..Config::default()
+        };
+        for (path, form) in [
+            ("/api/v1/query", "query=up&time=1000"),
+            (
+                "/api/v1/query_range",
+                "query=up&start=1000&end=2000&step=10",
+            ),
+        ] {
+            let mut state = test_state();
+            state.config = Arc::new(cfg.clone());
+            let router = super::super::router()
+                .with_state(state)
+                .layer(crate::middleware::timeout_layer(&cfg));
+            let body = axum::body::Body::from_stream(futures::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(66)).await;
+                Ok::<_, std::io::Error>(Bytes::from(form))
+            }));
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(body)
+                .expect("a request");
+            LAST_EXPIRY.set(None);
+            let entered = params::now_ms();
+            let _ = router.oneshot(request).await.expect("a response");
+            let got = LAST_EXPIRY
+                .get()
+                .unwrap_or_else(|| panic!("{path}: no expiry"));
+            assert!(
+                got <= entered + 150 + 30,
+                "{path}: expiry {} ms after entry, past the 150 ms deadline",
+                got - entered
+            );
+        }
     }
 
     use super::*;
