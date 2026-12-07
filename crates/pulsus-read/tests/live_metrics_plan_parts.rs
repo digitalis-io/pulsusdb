@@ -411,6 +411,7 @@ impl Harness {
             start_ms: self.t - 3_600_000,
             end_ms: self.t,
             step_ms: 60_000,
+            peer_view: None,
         }
     }
 

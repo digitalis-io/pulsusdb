@@ -24,6 +24,10 @@
 //! podman rm -f pulsus-ch-test
 //! ```
 
+#[path = "query_log_wait/mod.rs"]
+mod query_log_wait;
+use query_log_wait::settle_query_log;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -323,6 +327,7 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
@@ -416,6 +421,7 @@ async fn bare_selector_query_keeps_metric_name_end_to_end() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     match engine
         .query(&no_tenant(), &expr, &params)
@@ -529,6 +535,7 @@ async fn count_by_job_up_historical_variant_routes_through_metric_series() {
         start_ms: last_week_bucket,
         end_ms: last_week_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations) = engine
         .query(&no_tenant(), &expr, &params)
@@ -624,6 +631,7 @@ async fn group_with_offset_routes_through_metric_series() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations) = engine
         .query(&no_tenant(), &expr, &params)
@@ -760,6 +768,7 @@ async fn count_by_service_up_over_query_range_returns_a_matrix_not_a_vector() {
         start_ms: t0,
         end_ms: t2,
         step_ms,
+        peer_view: None,
     };
     let (result, _annotations) = engine
         .query(&no_tenant(), &expr, &params)
@@ -872,6 +881,7 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         start_ms: t0,
         end_ms: t0,
         step_ms: 0,
+        peer_view: None,
     };
     let (instant_result, _annotations, instant_explain) = engine
         .query_explained(&no_tenant(), &expr, &instant_params)
@@ -899,6 +909,7 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         start_ms: t0,
         end_ms: t1,
         step_ms,
+        peer_view: None,
     };
     let (range_result, _annotations, range_explain) = engine
         .query_explained(&no_tenant(), &expr, &range_params)
@@ -1016,6 +1027,7 @@ async fn binary_expression_fetches_both_sides_concurrently() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     let foo_expr = parse("sum(foo)").expect("parse");
@@ -1192,6 +1204,7 @@ async fn rate_end_to_end_against_real_samples() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations) = engine
         .query(&no_tenant(), &expr, &params)
@@ -1245,6 +1258,7 @@ async fn experimental_function_gate_applies_at_the_engine_query_boundary() {
         start_ms: now_ms(),
         end_ms: now_ms(),
         step_ms: 0,
+        peer_view: None,
     };
 
     // Flag off (engine_config's default): a named rejection.
@@ -1377,6 +1391,7 @@ async fn info_cardinality_cap_rejects_over_cap_before_materialization() {
         start_ms: now,
         end_ms: now,
         step_ms: 0,
+        peer_view: None,
     };
     let err = engine
         .query(&no_tenant(), &expr, &params)
@@ -1488,6 +1503,7 @@ async fn info_cardinality_cap_rejects_over_cap_on_the_degraded_sql_fallback_path
         start_ms: last_week_bucket,
         end_ms: last_week_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let err = engine
         .query(&no_tenant(), &expr, &params)
@@ -1571,6 +1587,7 @@ async fn sample_budget_rejects_over_cap_fetch_and_admits_exactly_at_cap() {
         start_ms: b0 + 4_000,
         end_ms: b0 + 4_000,
         step_ms: 0,
+        peer_view: None,
     };
 
     // Cap N−1 = 4: the 5th drained sample row breaches the budget.
@@ -1745,6 +1762,7 @@ async fn info_cardinality_probe_counts_distinct_series_not_activity_bucket_rows(
         start_ms: b0,
         end_ms: b0 + 2 * bucket,
         step_ms: bucket,
+        peer_view: None,
     };
     let (result, _annotations) = engine.query(&no_tenant(), &expr, &params).await.expect(
         "2 distinct series across 3 activity buckets (6 raw rows) must NOT trip the cap of 2",
@@ -1798,6 +1816,7 @@ async fn time_only_query_shapes_execute_with_zero_fetch_stages() {
         start_ms: eval_ms,
         end_ms: eval_ms,
         step_ms: 0,
+        peer_view: None,
     };
 
     // time() -> the eval time in seconds, as a scalar.
@@ -1910,6 +1929,7 @@ async fn explain_carries_the_real_generated_sample_fetch_sql() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     // Cache-hit chunk path: `sum(up)` goes through the ordinary
@@ -1938,6 +1958,177 @@ async fn explain_carries_the_real_generated_sample_fetch_sql() {
     assert!(fetch_stage.sql.contains("AND fingerprint IN ('"));
     let resolution_stage = stage(&explain, "series_resolution");
     assert!(resolution_stage.sql.contains("matching series"));
+
+    drop_database(&bootstrap, db).await;
+}
+
+/// One logged read of `metric_samples`: its text, and the value it sent for
+/// `optimize_empty_string_comparisons` (`""` when it sent none).
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct LoggedSampleRead {
+    query: String,
+    empty_string_rewrite: String,
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct ExplainLine {
+    explain: String,
+}
+
+/// A default-tenant sample read keeps read-in-order. The engine answers a
+/// range query for the empty tenant; each statement it sent to
+/// `metric_samples` is read back from `system.query_log` with the
+/// `optimize_empty_string_comparisons` value it carried, and its
+/// `EXPLAIN PLAN` under that value must read the table `InOrder`, and the
+/// value must be `0` as sent, not a server default. Under the
+/// server default the term `org_id = ''` becomes `empty(org_id)`, the read
+/// type is `Default`, and the whole result is sorted before the first row.
+#[tokio::test]
+async fn a_default_tenant_sample_read_keeps_read_in_order() {
+    use futures::StreamExt;
+    skip_unless_live!();
+
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_engine_in_order");
+    init_db(&bootstrap, db).await;
+    let client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (target db)");
+    let cache_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (cache client)");
+    let engine_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (engine client)");
+
+    let now = now_ms();
+    let recent_bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    seed_series(
+        &client,
+        &[SeedSeriesRow {
+            metric_name: "up".to_string(),
+            fingerprint: 1,
+            unix_milli: recent_bucket,
+            labels: r#"{"job":"api"}"#.to_string(),
+        }],
+    )
+    .await;
+    let samples: Vec<SeedSampleRow> = (0..30)
+        .map(|i| SeedSampleRow {
+            org_id: String::new(),
+            fingerprint: 1,
+            unix_milli: now - i * 60_000,
+            value: 1.0,
+        })
+        .collect();
+    seed_samples(&client, &samples).await;
+
+    let cache = Arc::new(LabelCache::new(
+        cache_client,
+        cache_config(db, 24 * 3_600_000),
+    ));
+    cache.refresh().await.expect("refresh");
+    let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
+    let params = MetricQueryParams {
+        start_ms: now - 30 * 60_000,
+        end_ms: now,
+        step_ms: 60_000,
+        peer_view: None,
+    };
+    // The database name repeats across runs, and the log keeps earlier
+    // runs' rows: this run's statements are the ones started from here.
+    let started_ms = now_ms();
+    engine
+        .query(
+            &no_tenant(),
+            &parse("rate(up[5m])").expect("parse"),
+            &params,
+        )
+        .await
+        .expect("query");
+
+    let filter = format!(
+        "has(databases, '{db}') AND has(tables, '{db}.metric_samples') AND query_kind = 'Select' \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started_ms}))"
+    );
+    settle_query_log(&[&bootstrap], &filter, 1).await;
+    let mut stream = bootstrap
+        .query_stream::<LoggedSampleRead>(
+            &format!(
+                "SELECT query, Settings['optimize_empty_string_comparisons'] AS empty_string_rewrite \
+                 FROM system.query_log \
+                 WHERE type = 'QueryFinish' AND {filter} \
+                 ORDER BY query_start_time_microseconds"
+            ),
+            &QuerySettings::new(),
+        )
+        .await
+        .expect("query_log");
+    let mut reads = Vec::new();
+    while let Some(row) = stream.next().await {
+        reads.push(row.expect("decode"));
+    }
+    assert!(!reads.is_empty(), "no read of metric_samples was logged");
+
+    let table = format!("ReadFromMergeTree ({db}.metric_samples)");
+    for read in &reads {
+        let text = match read
+            .query
+            .rfind("\nFORMAT ")
+            .or(read.query.rfind(" FORMAT "))
+        {
+            Some(at) => &read.query[..at],
+            None => read.query.as_str(),
+        };
+        let mut settings = QuerySettings::new();
+        if !read.empty_string_rewrite.is_empty() {
+            let value: u64 = read.empty_string_rewrite.parse().expect("a number");
+            settings = settings.set("optimize_empty_string_comparisons", value);
+        }
+        let mut lines = client
+            .query_stream::<ExplainLine>(
+                &format!("EXPLAIN PLAN actions = 1 {text}").replace('?', "??"),
+                &settings,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN failed: {e}\n{text}"));
+        let mut plan = Vec::new();
+        while let Some(line) = lines.next().await {
+            plan.push(line.expect("decode").explain);
+        }
+        let at = plan
+            .iter()
+            .position(|l| l.contains(&table))
+            .unwrap_or_else(|| panic!("no {table} in the plan:\n{}", plan.join("\n")));
+        // The table node's own lines: every line after its header up to the
+        // next node header, which is the only kind of line holding "──".
+        let read_type = plan[at + 1..]
+            .iter()
+            .take_while(|l| !l.contains("──"))
+            .map(|l| l.trim_start_matches(|c: char| c.is_whitespace() || "│├└─".contains(c)))
+            .find(|l| l.starts_with("Read type:") || l.starts_with("ReadType:"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no read type in the {table} node of the plan:\n{}",
+                    plan.join("\n")
+                )
+            });
+        assert!(
+            read_type.ends_with("InOrder"),
+            "the default-tenant sample read is not read in order \
+             (optimize_empty_string_comparisons sent: {:?}): {read_type}\n{text}\n{}",
+            read.empty_string_rewrite,
+            plan.join("\n")
+        );
+        // The engine sends the value itself, not a server default that
+        // happens to be the same.
+        assert_eq!(
+            read.empty_string_rewrite, "0",
+            "the sample read did not send optimize_empty_string_comparisons = 0\n{text}"
+        );
+    }
 
     drop_database(&bootstrap, db).await;
 }
@@ -2012,6 +2203,7 @@ async fn every_fetch_path_reads_both_tables_in_one_statement() {
             start_ms: at,
             end_ms: at,
             step_ms: 0,
+            peer_view: None,
         };
         let (_, _, explain) = engine
             .query_explained(&no_tenant(), &parse(query).expect("parse"), &params)
@@ -2107,6 +2299,7 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
         start_ms: historical_bucket,
         end_ms: historical_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     let expr = parse("sum(up)").expect("parse");
@@ -2477,6 +2670,7 @@ async fn an_re2_rejected_matcher_regex_is_a_client_rejection_not_a_server_error(
         start_ms: old_bucket,
         end_ms: old_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     expect_rejection(
         engine
@@ -2602,6 +2796,7 @@ async fn a_warm_cache_does_not_answer_an_re2_rejected_matcher_in_process() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     /// The client-facing rejection every path here owes: a `400`-class
@@ -2653,6 +2848,7 @@ async fn a_warm_cache_does_not_answer_an_re2_rejected_matcher_in_process() {
         start_ms: recent_bucket - 2 * 24 * 3_600_000,
         end_ms: recent_bucket - 2 * 24 * 3_600_000,
         step_ms: 0,
+        peer_view: None,
     };
     let warm = engine.query(&no_tenant(), &absent, &params).await;
     let degraded = engine.query(&no_tenant(), &absent, &degraded_params).await;
@@ -3292,6 +3488,7 @@ async fn nameless_selector_fans_out_with_per_series_names_and_one_flat_in_set_fe
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     let (result, _annotations, explain) = engine
         .query_explained(&no_tenant(), &expr, &params)
@@ -3471,6 +3668,7 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     // The float metric converts unchanged (dual-read's complementary hist
@@ -3524,6 +3722,7 @@ async fn dual_read_merges_and_decodes_histogram_samples_end_to_end() {
         start_ms: recent_bucket,
         end_ms: recent_bucket + 60_000,
         step_ms: 60_000,
+        peer_view: None,
     };
     let (hist_range, _annotations) = engine
         .query(
@@ -3634,6 +3833,7 @@ async fn a_nameless_selector_with_an_uncompilable_matcher_is_bad_data_not_execut
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
     // Reaches back before the cache's covered window: `Unresolvable` before
     // a single matcher is examined.
@@ -3641,6 +3841,7 @@ async fn a_nameless_selector_with_an_uncompilable_matcher_is_bad_data_not_execut
         start_ms: recent_bucket - 2 * 24 * 3_600_000,
         end_ms: recent_bucket - 2 * 24 * 3_600_000,
         step_ms: 0,
+        peer_view: None,
     };
 
     fn expect_bad_data<T: std::fmt::Debug>(result: Result<T, ReadError>, case: &str) {
@@ -3901,6 +4102,7 @@ async fn selector_regex_matches_prometheus_on_cold_and_warm_resolution() {
         start_ms: recent_bucket,
         end_ms: recent_bucket,
         step_ms: 0,
+        peer_view: None,
     };
 
     for warm in [false, true] {

@@ -1202,6 +1202,13 @@ impl MetricWriter {
         self.shared.dedup.as_ref()
     }
 
+    /// Issue #948: the bytes admitted and not yet settled, read with no
+    /// lock; `0` when the writer holds no admitted block. Pairs with the
+    /// release in the settle path.
+    pub fn queued_bytes(&self) -> u64 {
+        self.shared.queued_bytes.load(Ordering::Acquire)
+    }
+
     /// A point-in-time metrics snapshot.
     pub fn metrics(&self) -> MetricWriterMetricsSnapshot {
         self.shared.metrics.snapshot(

@@ -265,12 +265,30 @@ pub struct TsdbStatus {
 /// `step_ms == 0` (mirrors `pulsus_promql::PlanParams`'s own contract,
 /// which this is turned into 1:1 plus the request's staleness lookback,
 /// 5m unless the request sets `lookback_delta` — issue #499).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct MetricQueryParams {
     pub start_ms: i64,
     pub end_ms: i64,
     pub step_ms: i64,
+    /// Issue #948: the membership view the request took once, carried to
+    /// every evaluation, copy and tail of it; `None` takes the current one
+    /// where it is used.
+    pub peer_view: Option<std::sync::Arc<pulsus_recent::members::View>>,
 }
+
+/// Equal spans with the same view, by identity.
+impl PartialEq for MetricQueryParams {
+    fn eq(&self, other: &Self) -> bool {
+        (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)
+            && match (&self.peer_view, &other.peer_view) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for MetricQueryParams {}
 
 impl MetricQueryParams {
     /// Builds the planner's [`PlanParams`]. `experimental_functions`
@@ -1026,7 +1044,7 @@ impl MetricsEngine {
         let plan_facts = facts.as_ref().map(|_| plan_facts_of(&plan));
         // Issue #810 (D14): a read cache tail is routed as its whole
         // request is.
-        let whole = self.request.unwrap_or(*p);
+        let whole = self.request.clone().unwrap_or_else(|| p.clone());
         // D9: the query planned over the evaluated grid with no routing; a
         // tail's is the tail's (addendum r6).
         let raw_plan = pulsus_promql::plan(expr, plan_params)?;
@@ -4429,6 +4447,14 @@ impl MetricsEngine {
 /// lookup matching nothing must stay one row holding `[]`, so every read
 /// of it reads nothing. At 1 the aggregate answers no row and the
 /// statement fails (`INCORRECT_RESULT_OF_SCALAR_SUBQUERY`).
+///
+/// **`optimize_empty_string_comparisons = 0` keeps the default tenant's
+/// read in key order.** At the server default, 1, ClickHouse rewrites
+/// `org_id = ''` to `empty(org_id)`. The rewritten term no longer fixes the
+/// sorting key's first column, so an `ORDER BY` on the next key columns
+/// reads `Default` instead of `InOrder` and sorts the whole result before
+/// its first row. The request-path settings root of each of the four
+/// signals sends it; this is the passage the others cite.
 fn metrics_read_settings(
     read_max_memory_bytes: u64,
     skip_unavailable_shards: bool,
@@ -4441,7 +4467,8 @@ fn metrics_read_settings(
             .set("max_memory_usage", read_max_memory_bytes)
             .set("max_bytes_before_external_group_by", 0u64)
             .set("max_block_size", CH_DEFAULT_MAX_BLOCK_SIZE)
-            .set("empty_result_for_aggregation_by_empty_set", 0u64),
+            .set("empty_result_for_aggregation_by_empty_set", 0u64)
+            .set("optimize_empty_string_comparisons", 0u64),
         max_replica_delay_secs,
     )
 }
@@ -4740,6 +4767,7 @@ fn bucket_ends(p: &MetricQueryParams, w: i64, gu: i64) -> MetricQueryParams {
         start_ms: -(-p.start_ms).div_euclid(w) * w,
         end_ms: gu,
         step_ms: w,
+        peer_view: p.peer_view.clone(),
     }
 }
 
@@ -6736,6 +6764,7 @@ mod tests {
                 start_ms: 0,
                 end_ms: 0,
                 step_ms: 0,
+                peer_view: None,
             }
             .plan_params(false, DEFAULT_LOOKBACK_MS);
             pulsus_promql::plan(&expr, params)
@@ -7164,6 +7193,39 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// Every metrics settings root, and every builder over it, turns off
+    /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
+    /// its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_metrics_read_keeps_the_empty_tenant_in_key_order() {
+        use ExemplarStatement::{Count, Rows, Series, Thinned};
+        for distributed in [false, true] {
+            let mut builders: Vec<(String, QuerySettings)> = vec![
+                (
+                    "metrics_read_settings".to_string(),
+                    metrics_read_settings(TEST_READ_MEM, false, 5),
+                ),
+                (
+                    "series_read_settings".to_string(),
+                    series_read_settings(TEST_READ_MEM, distributed, false, 5),
+                ),
+            ];
+            for st in [Count, Rows, Thinned, Series] {
+                builders.push((
+                    format!("exemplar_settings({st:?})"),
+                    exemplar_settings(st, TEST_READ_MEM, distributed, false, 5),
+                ));
+            }
+            for (builder, s) in &builders {
+                assert_eq!(
+                    s.get("optimize_empty_string_comparisons"),
+                    Some("0"),
+                    "{builder}, distributed {distributed}"
+                );
             }
         }
     }
@@ -9145,6 +9207,7 @@ mod instant_routing_tests {
             start_ms: t,
             end_ms: t,
             step_ms: 0,
+            peer_view: None,
         };
         let got = |q: &str| {
             let plan = pulsus_promql::plan(

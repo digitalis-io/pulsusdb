@@ -931,6 +931,7 @@ mod tests {
             start_ms: 0,
             end_ms: 0,
             step_ms: 0,
+            peer_view: None,
         };
 
         // Flag off (the default): rejected by name at plan time.

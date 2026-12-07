@@ -1414,6 +1414,9 @@ fn search_settings(config: &TraceReadConfig) -> QuerySettings {
         // (`reader.traceql_read_max_memory_bytes`), throw-not-spill.
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        // A default-tenant read in key order, for the reason on
+        // `metrics::exec::metrics_read_settings`.
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// The settings the span-name and narrowed-values reads carry (issue #598
@@ -1586,6 +1589,8 @@ fn catalog_settings(config: &TraceReadConfig) -> QuerySettings {
         // produced the measured `500` that opened #398.
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        // Same key-order setting as `search_settings`.
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// The trace fetch's Layer-1 settings (issue #587): a **third root**
@@ -1628,6 +1633,7 @@ fn fetch_settings(config: &TraceReadConfig) -> QuerySettings {
         .set("max_query_size", crate::querytext::MAX_QUERY_TEXT_BYTES)
         .set("max_memory_usage", config.read_max_memory_bytes)
         .set("max_bytes_before_external_group_by", 0u64)
+        .set("optimize_empty_string_comparisons", 0u64)
 }
 
 /// `final = 1`, with each partition merged on its own (issue #594 part 1):
@@ -2271,6 +2277,7 @@ mod tests {
             // would pass against a config that carried something else.
             ("max_memory_usage", mem.as_str()),
             ("max_bytes_before_external_group_by", "0"),
+            ("optimize_empty_string_comparisons", "0"),
         ]
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -2300,6 +2307,7 @@ mod tests {
             "max_query_size",
             "max_memory_usage",
             "max_bytes_before_external_group_by",
+            "optimize_empty_string_comparisons",
         ]);
         assert_eq!(local, want_local);
     }
@@ -3085,6 +3093,98 @@ mod tests {
                         "catalog_settings, distributed {distributed}, skip {skip}: {name}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Every trace settings builder, the catalogue reads' included, turns
+    /// off `optimize_empty_string_comparisons`, so a default-tenant read
+    /// keeps its `org_id = ''` term and reads in key order.
+    #[test]
+    fn every_trace_read_keeps_the_empty_tenant_in_key_order() {
+        for distributed in [false, true] {
+            let config = TraceReadConfig {
+                distributed,
+                ..cfg()
+            };
+            let mut builders = vec![
+                ("search_settings".to_string(), search_settings(&config)),
+                (
+                    "tag_store_settings".to_string(),
+                    tag_store_settings(&config),
+                ),
+                ("catalog_settings".to_string(), catalog_settings(&config)),
+                ("fetch_settings".to_string(), fetch_settings(&config)),
+                ("metrics_settings".to_string(), metrics_settings(&config)),
+                (
+                    "statement_settings".to_string(),
+                    statement_settings(&config, false),
+                ),
+                (
+                    "statement_settings final".to_string(),
+                    statement_settings(&config, true),
+                ),
+                ("graph_settings".to_string(), graph_settings(&config)),
+            ];
+            // The wrappers each read path calls: a search statement with
+            // and without `final`, a metrics statement with and without a
+            // `!` demand, and the narrowed tag reads with and without one.
+            for q in ["{ status = error }", "{ nestedSetParent > 0 }"] {
+                let request = crate::traces::spans::search::SearchRequest {
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_003_600_000_000_000,
+                    limit: 20,
+                    spss: 3,
+                    query: pulsus_traceql::parse(q).expect("parses"),
+                };
+                let stmt = crate::traces::spans::search::plan_statement_sliced(
+                    crate::traces::tenant_scope::empty_term(),
+                    &request,
+                    "spans",
+                    "traces",
+                    "resources",
+                    64,
+                    &[],
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{q}: {e}"));
+                let s = super::newest_first::search_statement_settings(&config, &stmt);
+                builders.push((
+                    format!("search statement {q}, final {:?}", s.get("final")),
+                    s,
+                ));
+            }
+            let demand = ["expression (!span.x) expected a boolean".to_string()];
+            for demands in [&demand[..], &[][..]] {
+                for keeps_final in [false, true] {
+                    builders.push((
+                        format!(
+                            "metrics statement, final {keeps_final}, {} demands",
+                            demands.len()
+                        ),
+                        super::metrics_statement::metric_statement_settings(
+                            &config,
+                            keeps_final,
+                            demands,
+                        ),
+                    ));
+                }
+            }
+            let w = super::super::window_sql::WindowSql::start_closed_end_open(
+                1_700_000_000_000_000_000,
+                1_700_003_600_000_000_000,
+            );
+            for q in ["{ !span.x }", r#"{span.a="x"}"#] {
+                let n = tag_narrowing(q, w);
+                builders.push((format!("tag values {q}"), tag_values_settings(&config, &n)));
+                builders.push((format!("span names {q}"), span_names_settings(&config, &n)));
+            }
+            for (builder, s) in &builders {
+                assert_eq!(
+                    s.get("optimize_empty_string_comparisons"),
+                    Some("0"),
+                    "{builder}, distributed {distributed}"
+                );
             }
         }
     }

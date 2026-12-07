@@ -175,7 +175,17 @@ impl Drop for Server {
 }
 
 impl Server {
+    /// [`Server::launch`], then [`Server::wait_ready`].
     fn spawn(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Self {
+        let mut server = Self::launch(port, db, env);
+        Self::wait_ready(&mut [&mut server]);
+        server
+    }
+
+    /// Starts the process and returns at once: a member of a cluster is
+    /// ready only once the others list it, so a rig launches every server
+    /// before it waits.
+    fn launch(port: u16, db: &live_db::ScopedDb, env: &[(String, String)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_pulsusdb"));
         cmd.env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
@@ -188,24 +198,34 @@ impl Server {
             cmd.env(k, v);
         }
         let child = cmd.spawn().expect("spawn pulsusdb");
-        let mut server = Server {
+        Server {
             child,
             port,
             ready_ms: 0,
-        };
+        }
+    }
+
+    /// Waits until every one of `servers` answers `/ready` 200 (60 s), and
+    /// records when each first did.
+    fn wait_ready(servers: &mut [&mut Server]) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if try_http(port, "GET", "/ready", &[], b"").map(|r| r.status) == Some(200) {
-                break;
+        while servers.iter().any(|s| s.ready_ms == 0) {
+            for s in servers.iter_mut().filter(|s| s.ready_ms == 0) {
+                if try_http(s.port, "GET", "/ready", &[], b"").map(|r| r.status) == Some(200) {
+                    s.ready_ms = now_ms();
+                }
             }
+            let waiting: Vec<u16> = servers
+                .iter()
+                .filter(|s| s.ready_ms == 0)
+                .map(|s| s.port)
+                .collect();
             assert!(
                 Instant::now() < deadline,
-                "port {port}: /ready never reached 200"
+                "ports {waiting:?}: /ready never reached 200"
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        server.ready_ms = now_ms();
-        server
     }
 
     /// A gauge or counter of `/metrics` whose labels include every pair of
@@ -476,17 +496,17 @@ impl Rig {
     }
 }
 
-/// A, B, C and Z over `db`; returns once every server has been ready for
-/// 105 s.
+/// A, B, C and Z over `db`, launched together; returns once every server
+/// has been ready for 105 s.
 fn rig(db: live_db::ScopedDb, ports: Ports, extra: [Vec<(String, String)>; 3]) -> Rig {
-    let servers: [Option<Server>; 3] = std::array::from_fn(|i| {
-        Some(Server::spawn(
-            ports.api[i],
-            &db,
-            &Rig::env(&ports, i, &extra[i]),
-        ))
-    });
-    let z = Server::spawn(ports.z, &db, &[]);
+    let mut abc: [Server; 3] =
+        std::array::from_fn(|i| Server::launch(ports.api[i], &db, &Rig::env(&ports, i, &extra[i])));
+    let mut z = Server::launch(ports.z, &db, &[]);
+    {
+        let [a, b, c] = &mut abc;
+        Server::wait_ready(&mut [a, b, c, &mut z]);
+    }
+    let servers: [Option<Server>; 3] = abc.map(Some);
     let latest = servers
         .iter()
         .flatten()
@@ -864,13 +884,13 @@ async fn s8_a_restarted_server_vouches_only_after_its_start() {
     let summaries = |r: &Rig| {
         r.a().metric(
             "pulsus_peer_calls_total",
-            &[("peer", "b"), ("call", "summary"), ("result", "ok")],
+            &[("peer", "b"), ("call", "members"), ("result", "ok")],
         )
     };
     r.restart(1);
     let b_ready = r.server(1).ready_ms;
     let s0 = summaries(&r);
-    wait_for("a summary from the new B", || summaries(&r) > s0);
+    wait_for("a members reply from the new B", || summaries(&r) > s0);
     let t = now_ms();
     push(r.a().port, &remote_write(&f50(t - 40_000, 8)));
     declined(&r, S1_QUERY, t, "incomplete", Some(1)).await;
@@ -880,9 +900,10 @@ async fn s8_a_restarted_server_vouches_only_after_its_start() {
     served(&r, S1_QUERY, t).await;
 }
 
-/// **S25**: a server whose peer list differs is not asked.
+/// **S25** (issue #948, L4): a server whose peer list differs, naming a
+/// server that never started, is still asked: lists need not agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s25_a_server_with_another_peer_list_is_not_asked() {
+async fn s25_a_server_with_another_peer_list_is_still_asked() {
     skip_unless_live!();
     let a_port: u16 = 31_345;
     let b_port: u16 = 31_346;
@@ -913,7 +934,7 @@ async fn s25_a_server_with_another_peer_list_is_not_asked() {
     );
     let t = now_ms();
     load_thirds(&r, t);
-    declined(&r, S1_QUERY, t, "peers", Some(1)).await;
+    served(&r, S1_QUERY, t).await;
 }
 
 /// A statement that ended in an exception is one of the request's
