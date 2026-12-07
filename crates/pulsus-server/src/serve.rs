@@ -532,6 +532,34 @@ pub(crate) async fn start_membership_with(
     timings: pulsus_recent::members::Timings,
     incarnation: Option<u64>,
 ) -> Result<Option<Membership>, ServeError> {
+    start_membership_on(
+        config,
+        store,
+        roots,
+        tls,
+        drained,
+        read_cache,
+        timings,
+        incarnation,
+        None,
+    )
+    .await
+}
+
+/// [`start_membership_with`] serving on `listener` when one is given,
+/// already bound, else binding the configured address.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_membership_on(
+    config: &Config,
+    store: Option<&Arc<PromqlStore>>,
+    roots: Option<rustls::RootCertStore>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    drained: pulsus_recent::peer::Drained,
+    read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    timings: pulsus_recent::members::Timings,
+    incarnation: Option<u64>,
+    listener: Option<TcpListener>,
+) -> Result<Option<Membership>, ServeError> {
     let Some(store) = store else {
         return Ok(None);
     };
@@ -548,7 +576,10 @@ pub(crate) async fn start_membership_with(
         config.reader.recent_request_limit_bytes.0,
         read_cache,
     );
-    let listener = crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?;
+    let listener = match listener {
+        Some(l) => crate::peer_api::serve_on(l, tls, state),
+        None => crate::peer_api::bind_and_serve(&peer_listen(config), tls, state).await?,
+    };
     Ok(Some((
         Arc::clone(&peers),
         vec![peers.spawn_pull(), listener],

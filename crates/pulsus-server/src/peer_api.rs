@@ -94,7 +94,16 @@ async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
         (axum::http::Method::POST, MEMBERS_PATH) => members(&state, req.into_body()).await,
         (axum::http::Method::POST, LEAVE_PATH) => {
             let answer = state.peers.handle_leave();
-            json_answer(answer.status, answer.body)
+            let body = serde_json::to_vec(&answer.body).expect("a JSON value serialises");
+            (
+                StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                [
+                    (header::CONTENT_ENCODING, "gzip"),
+                    (header::CONTENT_TYPE, "application/json"),
+                ],
+                wire::gzip(&body),
+            )
+                .into_response()
         }
         (axum::http::Method::POST, SAMPLES_PATH) => {
             let (parts, body) = req.into_parts();
@@ -117,6 +126,16 @@ pub(crate) async fn bind_and_serve(
             addr: addr.to_string(),
             source,
         })?;
+    Ok(serve_on(listener, tls, state))
+}
+
+/// Serves [`router`] on `listener`, already bound, over TLS when `tls` is
+/// set.
+pub(crate) fn serve_on(
+    listener: TcpListener,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    state: PeerState,
+) -> JoinHandle<()> {
     let app = router(state);
     // The asking servers' calls run over HTTP/2: over TLS this listener
     // prefers `h2` in ALPN, and still offers HTTP/1.1.
@@ -125,7 +144,7 @@ pub(crate) async fn bind_and_serve(
         t.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Arc::new(t)
     });
-    Ok(tokio::spawn(async move {
+    tokio::spawn(async move {
         let served = match tls {
             Some(tls) => axum::serve(no_nagle_tls(listener, tls), app).await,
             None => axum::serve(no_nagle(listener), app).await,
@@ -133,7 +152,7 @@ pub(crate) async fn bind_and_serve(
         if let Err(err) = served {
             tracing::error!(error = %err, "the peer listener exited with an error");
         }
-    }))
+    })
 }
 
 /// `listener`, every accepted connection without Nagle: an HTTP/2 answer is
@@ -1117,6 +1136,59 @@ mod tests {
             let resp = router(st.clone()).oneshot(post).await.expect("a response");
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}: answered");
         }
+    }
+
+    /// The peer leave answer is gzipped JSON with `Content-Encoding`: `202`
+    /// `{"state":"leaving"}`, then `409` `{"state":"left"}` once left.
+    #[tokio::test]
+    async fn the_leave_answer_is_gzipped_json() {
+        use pulsus_recent::peer::LEAVE_PATH;
+        let st = state(1 << 20);
+        let post = || {
+            axum::http::Request::post(LEAVE_PATH)
+                .body(Body::empty())
+                .expect("a request")
+        };
+        let read = |resp: Response| async move {
+            let status = resp.status();
+            let encoding = resp.headers().get(header::CONTENT_ENCODING).cloned();
+            let zipped = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("the body");
+            let raw = wire::gunzip(&zipped, 1 << 20).expect("gzip");
+            let json: serde_json::Value = serde_json::from_slice(&raw).expect("JSON");
+            (status, encoding, json)
+        };
+        let (status, encoding, json) = read(
+            router(st.clone())
+                .oneshot(post())
+                .await
+                .expect("a response"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            encoding.as_ref().and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(json, serde_json::json!({"state": "leaving"}));
+        let later = wall_ms() + 60_000;
+        st.peers
+            .with_members(|m| m.tick(later, None, true))
+            .expect("seam");
+        let (status, encoding, json) = read(
+            router(st.clone())
+                .oneshot(post())
+                .await
+                .expect("a response"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            encoding.as_ref().and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(json, serde_json::json!({"state": "left"}));
     }
 
     /// A samples call with `expiry` as its header, when given.

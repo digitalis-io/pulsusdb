@@ -737,17 +737,25 @@ impl Peers {
                     let req = http::Request::post(format!("{}{LEAVE_PATH}", self.base(&addr)))
                         .body(Full::new(Bytes::new()))
                         .ok()?;
-                    self.client
-                        .request(req)
+                    let resp = self.client.request(req).await.ok()?;
+                    let status = resp.status().as_u16();
+                    let zipped = Limited::new(resp.into_body(), MEMBERS_MAX_BYTES as usize)
+                        .collect()
                         .await
-                        .ok()
-                        .map(|r| r.status().as_u16())
+                        .ok()?
+                        .to_bytes();
+                    let raw = crate::wire::gunzip(&zipped, MEMBERS_MAX_BYTES).ok()?;
+                    let body: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+                    Some((status, body))
                 };
-                let status = tokio::time::timeout(self.timings.call_timeout, asked)
+                let answered = tokio::time::timeout(self.timings.call_timeout, asked)
                     .await
                     .ok()
                     .flatten();
-                if status == Some(202) {
+                // Asked to leave: `202` with its gzipped `{"state":"leaving"}`.
+                if answered
+                    .is_some_and(|(status, body)| status == 202 && body["state"] == "leaving")
+                {
                     LeaveAnswer {
                         status: 202,
                         body: serde_json::json!({ "name": name, "state": "leaving" }),

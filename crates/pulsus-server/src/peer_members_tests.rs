@@ -12,7 +12,7 @@ use pulsus_recent::peer::{Drained, PeerConfig, Peers};
 use pulsus_recent::promql::{Committed, PromqlStore, Value};
 use tokio::task::JoinHandle;
 
-use crate::serve::{recent_store_for, start_membership, start_membership_with};
+use crate::serve::{recent_store_for, start_membership, start_membership_on};
 
 fn wall_ms() -> i64 {
     std::time::SystemTime::now()
@@ -20,10 +20,27 @@ fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
-/// A loopback address no listener holds now.
+/// Listeners bound by [`free_addr`] and not yet served: each address
+/// stays held from the moment it is drawn, so no other test can take it.
+static RESERVED: Mutex<Vec<std::net::TcpListener>> = Mutex::new(Vec::new());
+
+/// A loopback address this process holds a listener on, kept in
+/// [`RESERVED`] until a node serves on it.
 fn free_addr() -> String {
     let l = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port");
-    format!("127.0.0.1:{}", l.local_addr().expect("its address").port())
+    let addr = format!("127.0.0.1:{}", l.local_addr().expect("its address").port());
+    RESERVED.lock().expect("reserved").push(l);
+    addr
+}
+
+/// The listener [`free_addr`] holds for `addr`, taken out of [`RESERVED`].
+fn take_reserved(addr: &str) -> Option<std::net::TcpListener> {
+    let mut held = RESERVED.lock().expect("reserved");
+    let at = held.iter().position(|l| {
+        l.local_addr()
+            .is_ok_and(|a| format!("127.0.0.1:{}", a.port()) == addr)
+    })?;
+    Some(held.swap_remove(at))
 }
 
 /// Whether `f` holds within `within`, checked every 10 ms.
@@ -70,7 +87,14 @@ impl Node {
         let drained = Arc::new(AtomicBool::new(true));
         let d = Arc::clone(&drained);
         let drained_fn: Drained = Arc::new(move || d.load(Ordering::SeqCst));
-        let (peers, tasks) = start_membership_with(
+        // The address's listener, held since it was drawn; a restart binds
+        // the address again.
+        let own = list.iter().find(|(n, _)| n == me).map(|(_, a)| a.as_str());
+        let listener = own.and_then(take_reserved).map(|l| {
+            l.set_nonblocking(true).expect("nonblocking");
+            tokio::net::TcpListener::from_std(l).expect("a listener")
+        });
+        let (peers, tasks) = start_membership_on(
             &cfg,
             Some(&store),
             None,
@@ -79,6 +103,7 @@ impl Node {
             &Arc::new(OnceLock::new()),
             Timings::for_tests(),
             incarnation,
+            listener,
         )
         .await
         .expect("the listener binds")
@@ -440,34 +465,65 @@ async fn c4_an_operator_removes_a_stopped_server() {
     drop(d2);
 }
 
+/// A running member asked to leave by an operator on another member
+/// leaves gracefully: the member forwards the call, and decodes the gzipped
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c4b_an_operator_asks_a_running_server_to_leave() {
+    let (abc, all) = three().await;
+    let d = Node::start("d", &all, None).await;
+    assert!(
+        within(Duration::from_secs(1), || d.accepted()
+            && abc[0].peers.last_ok_ms("d") > 0)
+        .await,
+        "D accepted and answering A"
+    );
+    let answer = abc[0].peers.leave(Some("d")).await;
+    assert_eq!(answer.status, 202, "forwarded: {:?}", answer.body);
+    assert_eq!(answer.body["state"], "leaving", "{:?}", answer.body);
+    assert_eq!(d.peers.own().state, State::Leaving, "D leaves");
+}
+
 /// **C5**: a single server runs membership, through `start_membership`
 /// exactly as `run` calls it, is accepted at its first tick, and a second
 /// server joins it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c5_a_single_server_runs_membership_and_grows() {
-    let a_addr = free_addr();
-    let dir = std::env::temp_dir().join(format!("pulsus-c5-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("a directory");
-    let path = dir.join("c5.yaml");
-    std::fs::write(
-        &path,
-        format!("mode: all\npeers: [\"a={a_addr}\"]\npeer_self: a\n"),
-    )
-    .expect("the file");
-    let cfg = pulsus_config::parse(Some(&path), None).expect("parses");
-    pulsus_config::validate(&cfg).expect("validates");
-    let _ = std::fs::remove_dir_all(&dir);
-    let store = recent_store_for(&cfg).expect("the store is on");
-    let started = start_membership(
-        &cfg,
-        Some(&store),
-        None,
-        None,
-        Arc::new(|| true),
-        &Arc::new(OnceLock::new()),
-    )
-    .await
-    .expect("binds");
+    // `start_membership` binds the configured address itself, so the held
+    // listener is let go just before; another address is drawn when the
+    // port was taken in between.
+    let mut attempt = 0;
+    let (a_addr, started) = loop {
+        attempt += 1;
+        let a_addr = free_addr();
+        let dir = std::env::temp_dir().join(format!("pulsus-c5-{}-{attempt}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let path = dir.join("c5.yaml");
+        std::fs::write(
+            &path,
+            format!("mode: all\npeers: [\"a={a_addr}\"]\npeer_self: a\n"),
+        )
+        .expect("the file");
+        let cfg = pulsus_config::parse(Some(&path), None).expect("parses");
+        pulsus_config::validate(&cfg).expect("validates");
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = recent_store_for(&cfg).expect("the store is on");
+        drop(take_reserved(&a_addr));
+        match start_membership(
+            &cfg,
+            Some(&store),
+            None,
+            None,
+            Arc::new(|| true),
+            &Arc::new(OnceLock::new()),
+        )
+        .await
+        {
+            Ok(started) => break (a_addr, started),
+            Err(e) if attempt < 5 => eprintln!("{a_addr}: {e}; another address"),
+            Err(e) => panic!("binds: {e}"),
+        }
+    };
     let Some((a, _tasks)) = started else {
         panic!("a single server runs no membership");
     };

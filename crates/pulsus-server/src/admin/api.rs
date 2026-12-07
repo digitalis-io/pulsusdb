@@ -114,7 +114,10 @@ pub(crate) async fn cluster_leave(State(state): State<AppState>, body: Bytes) ->
     let Some(peers) = state.recent.as_ref().and_then(|r| r.peers()) else {
         return membership_off();
     };
+    // An unknown field is refused before anything changes: a misspelt
+    // `name` must not make this server leave.
     #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct Leave {
         name: Option<String>,
     }
@@ -134,4 +137,80 @@ pub(crate) async fn cluster_leave(State(state): State<AppState>, body: Bytes) ->
     };
     let answer = peers.leave(leave.name.as_deref()).await;
     crate::peer_api::json_answer(answer.status, answer.body)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use pulsus_config::Config;
+    use pulsus_recent::members::State;
+    use pulsus_recent::peer::{PeerConfig, Peers};
+    use tower::ServiceExt;
+
+    /// The admin router of a server whose membership is on.
+    fn admin(peers: &Arc<Peers>) -> axum::Router {
+        crate::admin::router(&Config::default(), None)
+            .with_state(crate::app::test_state_with_recent(peers))
+    }
+
+    fn peers() -> Arc<Peers> {
+        Peers::new(PeerConfig::new(
+            "a",
+            vec![("a".to_string(), "127.0.0.1:1".to_string())],
+            None,
+            "test",
+        ))
+    }
+
+    /// `admin:admin`.
+    const PAIR: &str = "Basic YWRtaW46YWRtaW4=";
+
+    async fn call(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let res = app.oneshot(req).await.expect("a response");
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("the body");
+        (status, serde_json::from_slice(&body).expect("a JSON body"))
+    }
+
+    fn leave(body: &str) -> Request<Body> {
+        Request::post("/admin/api/v1/cluster/leave")
+            .header(header::AUTHORIZATION, PAIR)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("a request")
+    }
+
+    /// With membership on, `GET /admin/api/v1/cluster` answers the map.
+    #[tokio::test]
+    async fn the_cluster_view_answers_with_membership_on() {
+        let p = peers();
+        let req = Request::get("/admin/api/v1/cluster")
+            .header(header::AUTHORIZATION, PAIR)
+            .body(Body::empty())
+            .expect("a request");
+        let (status, json) = call(admin(&p), req).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["self"], "a", "{json}");
+        assert_eq!(json["state"], "active", "{json}");
+        assert_eq!(json["members"][0]["name"], "a", "{json}");
+    }
+
+    /// A leave with an unknown field is `400`, and this server does not
+    /// leave; `{}` makes it leave.
+    #[tokio::test]
+    async fn a_leave_with_an_unknown_field_changes_nothing() {
+        let p = peers();
+        let (status, json) = call(admin(&p), leave(r#"{"member":"c"}"#)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(p.own().state, State::Active, "left on a misspelt field");
+        let (status, json) = call(admin(&p), leave("{}")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert_eq!(json["state"], "leaving", "{json}");
+        assert_eq!(p.own().state, State::Leaving, "this server leaves");
+    }
 }
