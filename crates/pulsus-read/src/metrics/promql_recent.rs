@@ -1251,8 +1251,13 @@ impl MetricsEngine {
                 let prefixes: Vec<u32> = reads.iter().map(|r| r.name_prefix).collect();
                 let clock = route.clock();
                 let sent = *first_send.get_or_insert_with(|| clock.now());
-                let mut calls =
-                    peers.samples(body, limit, now_ms() + PEER_DEADLINE.as_millis() as i64);
+                // Each call carries when the route stops waiting for it: the
+                // time left before the shared deadline, or the request's own
+                // expiry when that comes first.
+                let left = (sent + PEER_DEADLINE).saturating_duration_since(clock.now());
+                let expiry = now_ms().saturating_add(left.as_millis() as i64);
+                let expiry = self.request_expiry_ms.map_or(expiry, |r| expiry.min(r));
+                let mut calls = peers.samples(body, limit, expiry);
                 let mut pending = vec![true; calls.len()];
                 if let Some(hook) = &self.recent_peer_hook {
                     hook(PeerEvent::Sent);

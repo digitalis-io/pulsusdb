@@ -68,6 +68,10 @@ async fn engine_for(
         Some(request) => engine.with_request(request),
         None => engine,
     };
+    let engine = match options.expiry_ms {
+        Some(ms) => engine.with_request_expiry(ms),
+        None => engine,
+    };
     // Issue #917: an instant request or range evaluation that may be answered
     // from memory.
     Ok(match &state.recent {
@@ -87,6 +91,9 @@ pub(super) struct EngineOptions {
     pub(super) request: Option<pulsus_read::MetricQueryParams>,
     /// Issue #917: the request may be answered from this server's memory.
     pub(super) recent: bool,
+    /// Issue #917: when the request's deadline passes, in unix
+    /// milliseconds.
+    pub(super) expiry_ms: Option<i64>,
 }
 
 impl From<Option<i64>> for EngineOptions {
@@ -96,6 +103,7 @@ impl From<Option<i64>> for EngineOptions {
             lookback_ms,
             request: None,
             recent: false,
+            expiry_ms: None,
         }
     }
 }

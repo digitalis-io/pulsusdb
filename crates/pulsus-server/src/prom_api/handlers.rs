@@ -192,6 +192,9 @@ async fn query_impl(
         step_ms: 0,
     };
     let server_deadline = state.config.query_timeout.0;
+    // Issue #917: when the request's deadline passes, for the memory route's
+    // calls to other servers.
+    let expiry_ms = expiry_of(requested, server_deadline);
     if let Some(cache) = state.read_cache.get() {
         cache.record_bypass(read_cache::BypassReason::Instant);
     }
@@ -207,6 +210,7 @@ async fn query_impl(
         opts,
         at_ms,
         recent,
+        expiry_ms,
     );
     // `run_under_request_deadline` owns the strictly-shorter rule; the
     // handler cannot read a `Duration` out of a `RequestedTimeout`, so it
@@ -286,6 +290,7 @@ async fn query_range_impl(
         step_ms,
     };
     let server_deadline = state.config.query_timeout.0;
+    let expiry_ms = expiry_of(requested, server_deadline);
     let work = run_range_query(
         &state,
         lookback_ms,
@@ -295,6 +300,7 @@ async fn query_range_impl(
         &query_params,
         opts,
         end_ms,
+        expiry_ms,
     );
     match params::run_under_request_deadline(requested, server_deadline, work).await {
         Ok(res) => res,
@@ -302,6 +308,13 @@ async fn query_range_impl(
             expired,
         ))),
     }
+}
+
+/// Issue #917: when a request arriving now passes its deadline, in unix
+/// milliseconds: `PULSUS_QUERY_TIMEOUT`, or the shorter `timeout` parameter.
+fn expiry_of(requested: Option<params::RequestedTimeout>, server: std::time::Duration) -> i64 {
+    let effective = requested.map_or(server, |r| r.effective(server));
+    params::now_ms().saturating_add(i64::try_from(effective.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// How a `query`/`query_range` answer is asked for beyond its expression
@@ -350,6 +363,7 @@ async fn run_query(
     opts: ResponseOptions,
     at_ms: i64,
     recent: bool,
+    expiry_ms: i64,
 ) -> Result<Response, ApiError> {
     // Issue #917: an instant request on a server with a memory route that
     // may not use it is counted here; one that may is counted by the route.
@@ -364,6 +378,7 @@ async fn run_query(
         lookback_ms,
         request: None,
         recent,
+        expiry_ms: Some(expiry_ms),
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -503,6 +518,7 @@ async fn run_range_query(
     p: &MetricQueryParams,
     opts: ResponseOptions,
     at_ms: i64,
+    expiry_ms: i64,
 ) -> Result<Response, ApiError> {
     let cache = state.read_cache.get().cloned();
     let cache = match cache {
@@ -521,6 +537,7 @@ async fn run_range_query(
                 opts,
                 at_ms,
                 !opts.explain && !opts.stats_requested,
+                expiry_ms,
             )
             .await?;
             return Ok(with_read_cache_headers(
@@ -538,6 +555,7 @@ async fn run_range_query(
         lookback_ms,
         request: Some(*p),
         recent,
+        expiry_ms: Some(expiry_ms),
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
