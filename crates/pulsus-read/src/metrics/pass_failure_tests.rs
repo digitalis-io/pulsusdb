@@ -190,7 +190,7 @@ async fn a_failed_feed_keeps_the_header_and_the_next_feed_reads_from_the_old_wat
     );
     assert!(
         third[0].contains(&format!(
-            "if(kind = 2, received_ms, 0) >= {}",
+            "(received_ms >= {} OR received_ms < ",
             watermark - 30_000
         )),
         "pass 3's fresh range starts 30 s before pass 1's watermark: {}",

@@ -3522,7 +3522,7 @@ fn the_rollup_levels_render_from_one_template() {
             let landing = create_of(&ctx, "metric_landing");
             assert_eq!(
                 line_of(&landing, "ORDER BY "),
-                "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, received_ms, 0), metric_name, fingerprint, unix_milli)",
+                "ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, intDiv(received_ms, 60000), 0), metric_name, fingerprint, unix_milli)",
                 "{what}: metric_landing is keyed by the 5-minute block"
             );
         }
@@ -3949,22 +3949,22 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
     // which gives `metric_labels` 256-row granules, with issue #931,
     // which gives the first rollup level its last-sample rows, and with
     // issue #913 part 3, which gives `metric_samples` 2,048-row granules,
-    // and with issue #913 part 4, which puts `if(kind = 2, received_ms, 0)`
-    // in `metric_landing`'s key.
+    // and with issue #913 part 4, which puts `if(kind = 2,
+    // intDiv(received_ms, 60000), 0)` in `metric_landing`'s key.
     let cases = [
         (
             "single-node",
             vec![],
             vec!["--mode", "single"],
             single(),
-            "4fb1ab9677fb87e5c96c6d45fa3dd8047724e66b3190953346f46af79f468cba",
+            "16f57757e48d67bf7de89dc162ec14fe1db773546281548d51464cbbccb365d1",
         ),
         (
             "clustered",
             vec![("PULSUS_CLUSTER", "prod")],
             vec![],
             clustered(),
-            "d3ee0d71cdea0f6e412caea6ff9481d7f4e1ee55d2066d5d61eb44314b97fc29",
+            "d4fafde10582d4ae0138bf7b4d5fd4ed5feec9edf339bc91c27847400b7cadac",
         ),
         (
             "clustered with a storage policy",
@@ -3974,7 +3974,7 @@ fn with_no_cold_volume_the_schema_renders_as_it_did_before_743() {
             ],
             vec![],
             tiered_ctx,
-            "8e7379e2c76b51785021532c1f68352db43aaa871d71fc6de1e098ab0c44d474",
+            "dceacff382405d272b1bec4736f1f558d893c50fdf50920ab185a1b4d15d6590",
         ),
     ];
     for (what, extra, args, ctx, digest) in cases {

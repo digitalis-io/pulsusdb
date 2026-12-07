@@ -2416,8 +2416,9 @@ WHERE org_id = 'tenant-q'
                          WHERE kind = 2\n\
                          \x20 AND org_id = {org}\n\
                          \x20 AND received_ms >= 1788823320000\n\
-                         \x20 AND (if(kind = 2, received_ms, 0) >= 1788823590000\n\
-                         \x20   OR (if(kind = 2, received_ms, 0) >= 1788823320000 AND if(kind = 2, received_ms, 0) < 1788823380000))"
+                         \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= 29813726\n\
+                         \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= 29813722 AND if(kind = 2, intDiv(received_ms, 60000), 0) <= 29813722))\n\
+                         \x20 AND (received_ms >= 1788823590000 OR received_ms < 1788823380000)"
                     )
                 );
             }
