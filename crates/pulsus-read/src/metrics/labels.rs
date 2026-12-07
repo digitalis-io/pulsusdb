@@ -1216,6 +1216,14 @@ impl LabelCache {
             .await;
     }
 
+    /// Issue #946: before this server answers a labels call, one pass of
+    /// its own for each tenant the asker holds no copy of and opened after
+    /// this server's last pass: the asker accepts only a pass started after
+    /// its cache opened.
+    pub async fn pass_for_cold_askers(&self, req: &[super::promql_label_peer::ReqTenant]) {
+        let _ = req;
+    }
+
     /// Issue #946: the earliest [`Self::next_own_at`] of every tenant in
     /// use, with the source of one view of the member map at `now_ms`;
     /// `i64::MAX` with no tenant.

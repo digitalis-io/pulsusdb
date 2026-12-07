@@ -196,7 +196,12 @@ impl Server {
 
     /// Waits until every one of `servers` answers `/ready` 200 (60 s).
     fn wait_ready(servers: &[&Server]) {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        Self::wait_ready_within(servers, Duration::from_secs(60));
+    }
+
+    /// [`Server::wait_ready`] with its own bound.
+    fn wait_ready_within(servers: &[&Server], within: Duration) {
+        let deadline = Instant::now() + within;
         loop {
             let waiting: Vec<u16> = servers
                 .iter()
@@ -354,6 +359,8 @@ struct Rig {
     db: live_db::ScopedDb,
     /// Per server, the order of its list, as indexes into [`NAMES`].
     orders: [[usize; 3]; 3],
+    /// Every server's environment beyond the rig's own.
+    extra: Vec<(String, String)>,
 }
 
 impl Rig {
@@ -368,12 +375,27 @@ impl Rig {
     /// server is launched before any is waited for: a member is ready only
     /// once the others list it.
     fn start_ordered(db: live_db::ScopedDb, base: u16, orders: [[usize; 3]; 3]) -> Rig {
+        Self::start_with(db, base, orders, Vec::new(), Duration::from_secs(60))
+    }
+
+    /// [`Rig::start_ordered`] with `extra` in every server's environment,
+    /// Z's included, waiting up to `within` for every server to be ready.
+    fn start_with(
+        db: live_db::ScopedDb,
+        base: u16,
+        orders: [[usize; 3]; 3],
+        extra: Vec<(String, String)>,
+        within: Duration,
+    ) -> Rig {
         let api = [base, base + 1, base + 2];
         let peer = [base + 3, base + 4, base + 5];
-        let abc: [Server; 3] =
-            std::array::from_fn(|i| Server::launch(api[i], &db, &Self::env(&peer, i, &orders[i])));
-        let z = Server::launch(base + 6, &db, &[]);
-        Server::wait_ready(&[&abc[0], &abc[1], &abc[2], &z]);
+        let abc: [Server; 3] = std::array::from_fn(|i| {
+            let mut env = Self::env(&peer, i, &orders[i]);
+            env.extend(extra.iter().cloned());
+            Server::launch(api[i], &db, &env)
+        });
+        let z = Server::launch(base + 6, &db, &extra);
+        Server::wait_ready_within(&[&abc[0], &abc[1], &abc[2], &z], within);
         Rig {
             servers: abc.map(Some),
             z,
@@ -381,6 +403,7 @@ impl Rig {
             peer,
             db,
             orders,
+            extra,
         }
     }
 
@@ -406,11 +429,9 @@ impl Rig {
     /// answers `/ready`.
     fn restart(&mut self, i: usize) {
         self.servers[i] = None;
-        self.servers[i] = Some(Server::spawn(
-            self.api[i],
-            &self.db,
-            &Self::env(&self.peer, i, &self.orders[i]),
-        ));
+        let mut env = Self::env(&self.peer, i, &self.orders[i]);
+        env.extend(self.extra.iter().cloned());
+        self.servers[i] = Some(Server::spawn(self.api[i], &self.db, &env));
     }
 
     /// Every running server, Z last.
@@ -705,4 +726,67 @@ async fn a_follower_sends_what_its_source_sends_per_query() {
             sent[0]
         );
     }
+}
+
+/// **L5 (issue #946, addendum 5).** At the default TTL, D joins listing
+/// only A, ten seconds after A's pass: it is ready within 15 s of its
+/// launch, sends no build, and lists what A lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_joining_at_the_default_ttl_is_ready_within_15_s() {
+    skip_unless_live!();
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l5_it")).await;
+    let base = 32_160;
+    let ttl = vec![("PULSUS_CACHE_TTL".to_string(), "60s".to_string())];
+    // Two TTLs and a minute: on the old start-up a follower waited for a
+    // pass its source started after it.
+    let r = Rig::start_with(
+        db,
+        base,
+        [[0, 1, 2]; 3],
+        ttl.clone(),
+        Duration::from_secs(180),
+    );
+    let before = r.server(0).refreshes();
+    r.load();
+    // A's next pass lists the fixture.
+    within("A's pass", Duration::from_secs(75), || {
+        if r.server(0).refreshes() > before {
+            listed(&[r.server(0)], &FIXTURE)
+        } else {
+            Err("no pass yet".to_string())
+        }
+    });
+    std::thread::sleep(Duration::from_secs(10));
+
+    let (d_api, d_peer) = (base + 7, base + 8);
+    let mut env = vec![
+        (
+            "PULSUS_PEERS".to_string(),
+            format!("a=127.0.0.1:{},d=127.0.0.1:{d_peer}", r.peer[0]),
+        ),
+        ("PULSUS_PEER_SELF".to_string(), "d".to_string()),
+    ];
+    env.extend(ttl);
+    let from = now_ms().div_euclid(1000);
+    let launched = Instant::now();
+    let d = Server::launch(d_api, &r.db, &env);
+    loop {
+        if try_http(d_api, "GET", "/ready", &[], b"").map(|x| x.status) == Some(200) {
+            break;
+        }
+        assert!(
+            launched.elapsed() < Duration::from_secs(15),
+            "D not ready 15 s after its launch"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let took = launched.elapsed();
+    let to = now_ms().div_euclid(1000) + 1;
+    let (builds, _) = label_stmts(r.db.name(), from, to).await;
+    assert_eq!(builds, 0, "builds over D's join ({took:?})");
+    assert_eq!(d.tsdb(), r.server(0).tsdb(), "D lists what A lists");
+    assert_eq!(
+        d.tsdb(),
+        FIXTURE.iter().map(|(m, n)| (m.to_string(), *n)).collect()
+    );
 }

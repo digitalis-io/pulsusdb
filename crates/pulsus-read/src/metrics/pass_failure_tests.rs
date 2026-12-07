@@ -280,8 +280,8 @@ mod follow {
     use super::{cache_config, e_series, stub_client};
     use crate::metrics::labels::{LabelCache, TenantCache};
     use crate::metrics::promql_label_peer::{
-        DELTA, FULL, Header, Record, ReqTenant, Section, apply_answer, decode_request,
-        encode_request_tenants, request_of, write_answer,
+        BEHIND, DELTA, FULL, Header, Record, ReqTenant, Section, answer_labels, apply_answer,
+        decode_answer, decode_request, encode_request_tenants, request_of, write_answer,
     };
     use crate::metrics::refresh::now_unix_ms;
     use crate::metrics::stub_server::{Mode, StubServer};
@@ -765,6 +765,140 @@ mod follow {
             requests[0].starts_with("SELECT fingerprint, metric_name, unix_milli"),
             "the feed: {}",
             requests[0]
+        );
+    }
+
+    /// A source over `ch` with TTL 60 s, its empty tenant warm from a pass
+    /// that started at `w`.
+    async fn source_at(ch: &StubServer, w: i64) -> Arc<LabelCache> {
+        let cache = Arc::new(LabelCache::new(stub_client(&[ch]).await, cache_config()));
+        let slot = cache.tenant_cache(&empty());
+        slot.write_index()
+            .commit(w, crate::metrics::refresh::lower_bound_ms(w, 3_600_000));
+        cache
+    }
+
+    /// `cache`'s answer to `req`, as the labels call makes it: one section.
+    fn section_for(cache: &LabelCache, req: &[ReqTenant]) -> Section {
+        let zipped =
+            answer_labels(cache, &encode_request_tenants(req), 1 << 30).expect("an answer");
+        let raw = pulsus_recent::wire::gunzip(&zipped, 1 << 30).expect("gzip");
+        let mut sections = decode_answer(&mut &raw[..]).expect("an answer");
+        assert_eq!(sections.len(), 1);
+        sections.remove(0)
+    }
+
+    /// **T9 (issue #946, addendum 5).** A source asked by a tenant with no
+    /// copy that opened after the source's last pass runs one pass of its
+    /// own first, and answers it; an asker holding a position, or a second
+    /// asker served by the same pass, sends nothing to ClickHouse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cold_asker_gets_a_pass_started_after_it() {
+        let now = now_unix_ms();
+        let cold = |watermark_ms| ReqTenant {
+            tenant: empty(),
+            position: None,
+            watermark_ms,
+        };
+
+        let ch = StubServer::start(Mode::Script(vec![e_series(), e_series()]));
+        let cache = source_at(&ch, now - 30_000).await;
+        let req = [cold(now - 1_000)];
+        cache.pass_for_cold_askers(&req).await;
+        let requests = ch.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("SELECT fingerprint, metric_name, unix_milli"),
+            "a feed: {}",
+            requests[0]
+        );
+        let s = section_for(&cache, &req);
+        assert_eq!(s.status, FULL);
+        assert!(s.header.expect("a header").watermark_ms >= now - 1_000);
+
+        let generation = cache.tenant_cache(&empty()).read_index().generation;
+        let held = [ReqTenant {
+            tenant: empty(),
+            position: Some((cache.epoch, generation)),
+            watermark_ms: now_unix_ms() + 1_000,
+        }];
+        cache.pass_for_cold_askers(&held).await;
+        assert_eq!(ch.answered(), 1, "an asker holding a position: none");
+        assert_eq!(section_for(&cache, &held).status, BEHIND);
+
+        let ch = StubServer::start(Mode::Script(vec![e_series(), e_series()]));
+        let cache = source_at(&ch, now - 30_000).await;
+        let req = [cold(now - 1_000)];
+        tokio::join!(
+            cache.pass_for_cold_askers(&req),
+            cache.pass_for_cold_askers(&req)
+        );
+        assert_eq!(
+            ch.answered(),
+            1,
+            "two askers, one pass: {:?}",
+            ch.requests()
+        );
+        assert_eq!(section_for(&cache, &req).status, FULL);
+        assert_eq!(section_for(&cache, &req).status, FULL);
+    }
+
+    /// **T10 (issue #946, addendum 5).** The real refresh loop of `b`,
+    /// whose one listed peer `a` takes the membership call and never
+    /// answers: before the first round ends, nothing is sent to
+    /// ClickHouse; after it, with no member fresh, `b` is its own source
+    /// and builds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_label_loop_sends_nothing_before_the_first_round_ends() {
+        let (addr, _) = stub_peer(None, Vec::new()).await;
+        let mut cfg = PeerConfig::new(
+            "b",
+            vec![
+                ("a".to_string(), addr),
+                ("b".to_string(), "127.0.0.1:1".to_string()),
+            ],
+            None,
+            "test",
+        );
+        cfg.timings = pulsus_recent::members::Timings {
+            call_timeout: Duration::from_secs(1),
+            ..pulsus_recent::members::Timings::for_tests()
+        };
+        let peers = Peers::new(cfg);
+        let ch = StubServer::start(Mode::Script(vec![e_series()]));
+        let cache = follower(
+            &ch,
+            &peers,
+            Duration::from_secs(60),
+            now_unix_ms(),
+            Duration::from_secs(5),
+        )
+        .await;
+        let pull = peers.spawn_pull();
+        let refresh = crate::metrics::refresh::spawn_refresh_loop(
+            Arc::clone(&cache),
+            Duration::from_secs(60),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let early = ch.requests();
+        let early_warm = cache.is_warm();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while ch.answered() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let late = ch.requests();
+        pull.abort();
+        refresh.abort();
+        assert!(
+            early.is_empty(),
+            "sent before the first round ended: {early:?}"
+        );
+        assert!(!early_warm, "warm before the first round ended");
+        assert_eq!(late.len(), 1, "{late:?}");
+        assert!(
+            late[0].starts_with("SELECT fingerprint, metric_name, last_seen"),
+            "the build: {}",
+            late[0]
         );
     }
 }

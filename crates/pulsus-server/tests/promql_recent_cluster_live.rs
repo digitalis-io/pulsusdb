@@ -1013,11 +1013,15 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
     assert_eq!(sa.len(), 1, "A's statements: {sa:?}");
     assert!(sa[0].contains(&grid(241)), "A: {}", sa[0]);
 
-    let served_ok = |r: &Rig| {
-        r.a()
-            .metric("pulsus_peer_served_total", &[("result", "ok")])
+    // B's own cache calls to A: A's served total also counts the label
+    // cache's background polls.
+    let copied_ok = |r: &Rig| {
+        r.server(1).metric(
+            "pulsus_peer_calls_total",
+            &[("peer", "a"), ("call", "cache"), ("result", "ok")],
+        )
     };
-    let ok_before = served_ok(&r);
+    let ok_before = copied_ok(&r);
     let rb = ask(r.server(1));
     assert_eq!(rb.status, 200, "B: {}", rb.body);
     assert_eq!(rb.header("x-pulsus-read-cache"), Some("hit"), "B");
@@ -1030,7 +1034,7 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
         1,
         "B copied one entry"
     );
-    assert_eq!(served_ok(&r), ok_before + 1, "A sent its entry");
+    assert_eq!(copied_ok(&r), ok_before + 1, "B copied A's entry");
 
     let rz = ask(&r.z);
     assert_eq!(rz.status, 200, "Z: {}", rz.body);
