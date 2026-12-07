@@ -44,10 +44,11 @@ const MEMORY_PORT: u16 = 31_562;
 const LOGQL_PORT: u16 = 31_563;
 
 /// Every `cause` label value.
-const CAUSES: [&str; 7] = [
+const CAUSES: [&str; 8] = [
     "clickhouse",
     "eval",
     "encode",
+    "client",
     "eval_slot",
     "memory_slot",
     "peers",
@@ -206,24 +207,24 @@ fn fields(line: &str) -> BTreeMap<String, String> {
         let key_start = line[..i + eq].rfind(' ').map_or(0, |s| s + 1);
         let key = line[key_start..i + eq].to_string();
         let mut j = i + eq + 1;
-        let mut value = String::new();
+        let mut value: Vec<u8> = Vec::new();
         if b.get(j) == Some(&b'"') {
             j += 1;
             while j < b.len() && b[j] != b'"' {
                 if b[j] == b'\\' && j + 1 < b.len() {
                     j += 1;
                 }
-                value.push(b[j] as char);
+                value.push(b[j]);
                 j += 1;
             }
             j += 1;
         } else {
             while j < b.len() && b[j] != b' ' {
-                value.push(b[j] as char);
+                value.push(b[j]);
                 j += 1;
             }
         }
-        out.insert(key, value);
+        out.insert(key, String::from_utf8_lossy(&value).into_owned());
         i = j;
     }
     out
@@ -479,13 +480,36 @@ fn assert_common(f: &BTreeMap<String, String>, r: &Resp, route: &str) {
     assert_eq!(text(f, "status"), r.status.to_string(), "{f:?}");
     assert_eq!(num(f, "response_bytes"), r.body.len() as u64, "{f:?}");
     assert!(CAUSES.contains(&text(f, "cause")), "{f:?}");
+    // The parts do not overlap, and with `other_ms` they make the total:
+    // each is rounded down to whole milliseconds, so the sum is at most the
+    // total and short of it by less than one millisecond per part.
     let total = num(f, "total_ms");
-    let parts = num(f, "eval_slot_ms")
-        + num(f, "memory_slot_ms")
-        + num(f, "eval_ms")
-        + num(f, "encode_ms")
-        + num(f, "other_ms");
-    assert!(parts <= total + 5, "the parts fit the total: {f:?}");
+    assert!(total >= 1, "a request takes time: {f:?}");
+    let ch = num(f, "ch_ms");
+    assert!(ch <= total, "ClickHouse's time is within the total: {f:?}");
+    let parts = [
+        "ch_ms",
+        "eval_ms",
+        "encode_ms",
+        "client_ms",
+        "eval_slot_ms",
+        "memory_slot_ms",
+        "peers_ms",
+        "other_ms",
+    ];
+    let sum: u64 = parts.iter().map(|k| num(f, k)).sum();
+    assert!(
+        sum <= total && sum + parts.len() as u64 >= total,
+        "the parts and other_ms make the total ({sum} of {total}): {f:?}"
+    );
+}
+
+/// Every `pulsus_slow_queries_total` count, by cause.
+fn causes(s: &Server) -> Vec<(&'static str, f64)> {
+    CAUSES
+        .iter()
+        .map(|c| (*c, s.metric(&format!("pulsus_slow_queries_total{{cause=\"{c}\"}}"))))
+        .collect()
 }
 
 // -- the cases ------------------------------------------------------------
@@ -501,6 +525,7 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_slow_query_ch_it")).await;
     let s = Server::spawn(CH_PORT, &db, &[]);
     let path = load_range(&s);
+    let before = causes(&s);
     let r = s.get(&path);
     assert_eq!(r.status, 200, "{}", r.body);
     let id = r.id();
@@ -526,11 +551,13 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
         vec![id.clone()],
         "the statement is in the query log under its id"
     );
+    // The request counts once, under its cause and no other.
     let cause = text(&f, "cause");
-    assert!(
-        s.metric(&format!("pulsus_slow_queries_total{{cause=\"{cause}\"}}")) >= 1.0,
-        "counted under {cause}"
-    );
+    let after = causes(&s);
+    for ((c, b), (_, a)) in before.iter().zip(&after) {
+        let want = if *c == cause { 1.0 } else { 0.0 };
+        assert_eq!(a - b, want, "{c}: before {before:?}, after {after:?}");
+    }
 }
 
 /// The same range request twice: the second is a read-cache hit, and its

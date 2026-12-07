@@ -548,4 +548,24 @@ mod tests {
             "the counter must never regress below the seed through the real accumulation path"
         );
     }
+
+    /// Issue #956 review: a wait for the eval slot that the request
+    /// deadline ends is noted, so the slow query line names the slot.
+    #[tokio::test]
+    async fn a_slot_wait_the_deadline_ends_is_noted() {
+        use pulsus_clickhouse::request_record::{RequestRecord, scope};
+        let gate = EvalGate::new(1);
+        let _held = gate.acquire().await;
+        let record = Arc::new(RequestRecord::new("t".to_string()));
+        let ended = scope(Arc::clone(&record), async {
+            tokio::time::timeout(std::time::Duration::from_millis(80), gate.acquire()).await
+        })
+        .await;
+        assert!(ended.is_err(), "the deadline ended the wait");
+        let waited = record.notes().eval_slot_wait;
+        assert!(
+            waited >= std::time::Duration::from_millis(80),
+            "the wait is noted: {waited:?}"
+        );
+    }
 }

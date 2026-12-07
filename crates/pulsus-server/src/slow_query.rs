@@ -86,6 +86,10 @@ pub(crate) const QUERY_ROUTES: &[&str] = &[
     "/tempo/api/traces/{traceId}",
 ];
 
+/// The most bytes of query text one line carries; past it, the text is
+/// cut and ends with `…`.
+const MAX_QUERY_BYTES: usize = 1024;
+
 /// The most statement ids one line lists; past it, `+<n>`.
 const MAX_QUERY_IDS: usize = 32;
 
@@ -474,24 +478,24 @@ mod tests {
             let key_start = line[..i + eq].rfind(' ').map_or(0, |s| s + 1);
             let key = line[key_start..i + eq].to_string();
             let mut j = i + eq + 1;
-            let mut value = String::new();
+            let mut value: Vec<u8> = Vec::new();
             if b.get(j) == Some(&b'"') {
                 j += 1;
                 while j < b.len() && b[j] != b'"' {
                     if b[j] == b'\\' && j + 1 < b.len() {
                         j += 1;
                     }
-                    value.push(b[j] as char);
+                    value.push(b[j]);
                     j += 1;
                 }
                 j += 1;
             } else {
                 while j < b.len() && b[j] != b' ' {
-                    value.push(b[j] as char);
+                    value.push(b[j]);
                     j += 1;
                 }
             }
-            out.insert(key, value);
+            out.insert(key, String::from_utf8_lossy(&value).into_owned());
             i = j;
         }
         out
@@ -645,6 +649,157 @@ mod tests {
                 "{r} is not a mounted template"
             );
         }
+    }
+
+    /// `s` percent-encoded for a URL.
+    fn enc(s: &str) -> String {
+        s.bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    }
+
+    /// Issue #956 review: every query route, the compatibility paths
+    /// included, writes its line when reached through the router; and the
+    /// trace lookups under `/json` and the profile renders under
+    /// `/pyroscope/` are listed.
+    #[tokio::test]
+    async fn every_query_route_logs_through_the_router() {
+        for r in [
+            "/api/traces/v1/trace/{traceId}/json",
+            "/api/traces/{traceId}/json",
+            "/api/profiles/v1/pyroscope/render",
+            "/api/profiles/v1/pyroscope/render-diff",
+        ] {
+            assert!(QUERY_ROUTES.contains(&r), "{r} is listed");
+        }
+        let (captured, _guard) = capture();
+        let config = Config {
+            slow_query_threshold: Some(HumanDuration(Duration::ZERO)),
+            compat_endpoints: true,
+            ..Config::default()
+        };
+        let app = build_router(test_state(&config), &config).expect("the router builds");
+        for route in QUERY_ROUTES {
+            let path = route.replace("{traceId}", "0123456789abcdef0123456789abcdef");
+            let uri = format!("{path}?query=up");
+            let before = captured.slow_lines().len();
+            send(&app, get(&uri)).await;
+            if captured.slow_lines().len() == before {
+                let post = Request::post(&uri)
+                    .header("X-Scope-OrgID", "team-a")
+                    .body(Body::empty())
+                    .unwrap();
+                send(&app, post).await;
+            }
+            let lines = captured.slow_lines();
+            assert_eq!(lines.len(), before + 1, "{route}: {lines:?}");
+            let f = fields(&lines[before]);
+            assert_eq!(f.get("route").map(String::as_str), Some(*route), "{f:?}");
+        }
+    }
+
+    /// Issue #956 review: credentials in the query text are not logged.
+    #[tokio::test]
+    async fn credentials_in_the_query_are_redacted() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        let query = r#"{job="a"} |= "Authorization: Bearer sekret-token-123" |= "password=hunter2""#;
+        let uri = format!(
+            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
+            enc(query)
+        );
+        send(&app, get(&uri)).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("sekret-token-123"), "{}", lines[0]);
+        assert!(!lines[0].contains("hunter2"), "{}", lines[0]);
+        let f = fields(&lines[0]);
+        let logged = f.get("query").expect("a query field");
+        assert!(logged.contains("<redacted>"), "{logged}");
+        assert!(logged.starts_with(r#"{job="a"} |= "#), "{logged}");
+    }
+
+    /// Issue #956 review: a long query is cut to a fixed length, ends with
+    /// an ellipsis, and the line gives its length.
+    #[tokio::test]
+    async fn a_long_query_is_cut_and_its_length_given() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        let query = format!("up{{a=\"{}\"}}", "x".repeat(5_000));
+        let uri = format!(
+            "/api/v1/query?query={}",
+            enc(&query)
+        );
+        send(&app, get(&uri)).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1);
+        let f = fields(&lines[0]);
+        let logged = f.get("query").expect("a query field");
+        assert!(logged.ends_with('…'), "{}", &logged[logged.len() - 20..]);
+        assert!(
+            logged.len() <= MAX_QUERY_BYTES + '…'.len_utf8(),
+            "{}",
+            logged.len()
+        );
+        assert!(logged.starts_with("up{a=\"xxx"), "{}", &logged[..20]);
+        assert_eq!(f.get("query_bytes"), Some(&query.len().to_string()));
+    }
+
+    /// Issue #956 review: a tenant that fails validation is logged as `-`.
+    #[tokio::test]
+    async fn an_invalid_tenant_is_logged_as_a_dash() {
+        let (captured, _guard) = capture();
+        let app = router(Some(Duration::ZERO));
+        let req = Request::get("/api/v1/query?query=up")
+            .header("X-Scope-OrgID", "bad tenant!")
+            .body(Body::empty())
+            .unwrap();
+        send(&app, req).await;
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("bad tenant"), "{}", lines[0]);
+        assert_eq!(fields(&lines[0]).get("tenant").map(String::as_str), Some("-"));
+    }
+
+    /// Issue #956 review: time spent waiting for a slow client is
+    /// `client_ms`, not `encode_ms`, and is the cause when it is the
+    /// largest part.
+    #[tokio::test]
+    async fn a_slow_client_is_client_time_not_encode_time() {
+        let (captured, _guard) = capture();
+        let config = Config::default();
+        let app = apply(
+            Router::new().route(
+                "/api/v1/query",
+                axum::routing::get(|| async {
+                    let chunks = [&b"a"[..], &b"b"[..], &b"c"[..]]
+                        .map(|c| Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(c)));
+                    Body::from_stream(futures::stream::iter(chunks))
+                }),
+            ),
+            Some(Duration::ZERO),
+        )
+        .with_state(test_state(&config));
+        let res = app.oneshot(get("/api/v1/query?query=up")).await.unwrap();
+        let mut body = res.into_body().into_data_stream();
+        use futures::StreamExt;
+        while body.next().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(body);
+        let lines = captured.slow_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let f = fields(&lines[0]);
+        let ms = |k: &str| -> u64 { f.get(k).unwrap_or_else(|| panic!("{k}: {f:?}")).parse().unwrap() };
+        assert!(ms("client_ms") >= 250, "{f:?}");
+        assert!(ms("encode_ms") < 100, "{f:?}");
+        assert_eq!(f.get("cause").map(String::as_str), Some("client"), "{f:?}");
     }
 
     /// The cause is the largest part; the unmeasured rest is `other`.

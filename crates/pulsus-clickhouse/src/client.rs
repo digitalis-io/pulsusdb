@@ -1068,4 +1068,51 @@ mod tests {
         c.rebind_avoiding(Some(0));
         assert_eq!(c.lease_read().await.expect("lease").endpoint(), 1);
     }
+
+    /// Issue #956 review: a statement's time is the time spent waiting on
+    /// ClickHouse. A reader that does local work between rows, here 150 ms
+    /// after each of three rows, does not add that work to it.
+    #[tokio::test]
+    async fn a_statement_s_time_leaves_out_local_work_between_rows() {
+        use crate::request_record::{RequestRecord, scope};
+        use crate::stub_server::{Mode, Reply, StubServer};
+        let stub = StubServer::start(Mode::Script(vec![Reply::Strings(
+            "s",
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        )]));
+        let client = ChClient::new(ChConnConfig {
+            server: "127.0.0.1".to_string(),
+            http_port: stub.addr.port(),
+            database: "default".to_string(),
+            proto: crate::ChProto::Http,
+            pool_size: 2,
+            query_timeout: Duration::from_secs(10),
+            ..ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the stub");
+        let record = Arc::new(RequestRecord::new("t".to_string()));
+        scope(Arc::clone(&record), async {
+            let mut rows = client
+                .query_stream::<StringRow>("SELECT s FROM t", &QuerySettings::new())
+                .await
+                .expect("the statement");
+            let mut n = 0;
+            while let Some(row) = rows.next().await {
+                row.expect("a row");
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            assert_eq!(n, 3);
+        })
+        .await;
+        let statements = record.notes().statements;
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(statements[0].rows, 3);
+        assert!(
+            statements[0].elapsed < Duration::from_millis(150),
+            "the 450 ms of local work is not ClickHouse's: {:?}",
+            statements[0].elapsed
+        );
+    }
 }
