@@ -1130,8 +1130,8 @@ mod tests {
         let app = router(Some(Duration::ZERO));
         let query = concat!(
             r#"{job="a", password="hunter2"}"#,
-            r#" |= "Authorization: Digest username="alice", realm="api", "#,
-            r#"response="6629fae49393a05397450978507c4ef1"""#,
+            r#" |= "Authorization: Digest username=\"alice\", realm=\"api\", "#,
+            r#"response=\"6629fae49393a05397450978507c4ef1\"""#,
             r#" |= `Authorization: Digest username="bob", response="deadbeefcafe"`"#,
             r#" |= "connection reset""#,
         );
