@@ -267,6 +267,12 @@ impl<S> tower::Layer<S> for RequestDeadlineLayer {
     }
 }
 
+/// Issue #917: when a request's server deadline passes, in unix
+/// milliseconds: set by [`RequestDeadline`] as the request enters, before
+/// its body is read, so a handler's expiry is fixed at entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestDeadlineAt(pub(crate) i64);
+
 /// The per-request deadline service (issue #471 M2).
 #[derive(Debug, Clone)]
 pub(crate) struct RequestDeadline<S> {
@@ -991,6 +997,55 @@ mod tests {
     /// The live `prom_deadline_live` leg observes the same property
     /// against a real stalled backend, but only wins the race about half
     /// the time; **this test is the deterministic one.**
+    /// Issue #917: the server deadline a handler reads is the one set when
+    /// the request entered: a handler that starts 66 ms late, as one whose
+    /// POST body arrives late does, still reads entry + 150 ms.
+    #[tokio::test]
+    async fn the_server_deadline_is_fixed_when_the_request_enters() {
+        use axum::body::Body;
+        use axum::routing::get;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        async fn read_late(at: Option<axum::Extension<RequestDeadlineAt>>) -> String {
+            tokio::time::sleep(Duration::from_millis(66)).await;
+            at.map_or_else(|| "none".to_string(), |a| a.0.0.to_string())
+        }
+        let wall = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64)
+        };
+        let cfg = Config {
+            query_timeout: pulsus_config::HumanDuration(Duration::from_millis(150)),
+            ..Config::default()
+        };
+        let router: axum::Router = axum::Router::new()
+            .route("/api/v1/query", get(read_late))
+            .layer(timeout_layer(&cfg));
+        let before = wall();
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after = wall();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_ne!(text, "none", "no deadline reached the handler");
+        let at: i64 = text.parse().expect("a deadline");
+        assert!(
+            before + 150 <= at && at + 66 <= after + 150,
+            "the deadline {at} was not set at entry: entry window {before}..{after}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_deadline_wins_a_tie_against_an_inner_timeout_of_the_same_duration() {
         use axum::body::Body;

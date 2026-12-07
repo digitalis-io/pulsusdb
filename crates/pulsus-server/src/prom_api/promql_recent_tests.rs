@@ -1436,8 +1436,27 @@ async fn s13g_a_window_below_the_bound_declines_without_waiting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s13h_a_query_for_clickhouse_does_not_wait_for_a_slot() {
     skip_unless_live!();
+    answered_with_every_slot_taken(&promql_recent_dbs::S13H, r#"count({__name__=~"m|never"})"#)
+        .await;
+}
+
+/// **S13i** (b5): a regex on an ordinary label that only the database can
+/// decide declines before it waits for a slot, as S13h's name does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s13i_a_storage_only_regex_does_not_wait_for_a_slot() {
+    skip_unless_live!();
+    answered_with_every_slot_taken(
+        &promql_recent_dbs::S13I,
+        r#"count(m{job=~"\\p{Alphabetic}"})"#,
+    )
+    .await;
+}
+
+/// With all four slots held by served evaluations, `query` declines
+/// (`resolution`) and ClickHouse answers it within 5 s.
+async fn answered_with_every_slot_taken(db: &pulsus_testkit::TestDb, query: &str) {
     let t = anchor();
-    let mut h = h2(&promql_recent_dbs::S13H, 4, now_ms() - 3_600_000).await;
+    let mut h = h2(db, 4, now_ms() - 3_600_000).await;
     h.push(&f50(t)).await;
     h.settle().await;
     let h = Arc::new(h);
@@ -1459,13 +1478,7 @@ async fn s13h_a_query_for_clickhouse_does_not_wait_for_a_slot() {
         .await;
     let answered = tokio::time::timeout(
         Duration::from_secs(5),
-        h.declined(
-            r#"count({__name__=~"m|never"})"#,
-            t,
-            LOOKBACK_15S,
-            Outcome::Resolution,
-            None,
-        ),
+        h.declined(query, t, LOOKBACK_15S, Outcome::Resolution, None),
     )
     .await;
     // Released before asserting, so a failure does not leave the held
@@ -1490,7 +1503,7 @@ async fn s13h_a_query_for_clickhouse_does_not_wait_for_a_slot() {
             expect: Expect::Served,
         });
     }
-    answered.expect("answered while every slot was taken");
+    answered.unwrap_or_else(|_| panic!("{query}: answered while every slot was taken"));
     let h = Arc::try_unwrap(h).ok().expect("one owner");
     h.finish().await;
 }
@@ -3161,6 +3174,60 @@ async fn s30b_the_second_attempt_keeps_the_first_deadline() {
         r: rc,
         o: oc,
         expect: Expect::DeclinedAsO,
+    });
+    h.finish().await;
+}
+
+/// **S30c** (b7): a request whose own deadline comes before the 200 ms of
+/// its peer calls sends that deadline: every call a peer receives carries
+/// an expiry no later than the request's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s30c_a_peer_call_carries_the_request_deadline_when_it_comes_first() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2c(&promql_recent_dbs::S30C, Opts::default()).await;
+    h.push_spread(&f50(t)).await;
+    h.h.settle().await;
+    let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
+    let before = outcomes(&h.h.route);
+    // An 80 ms API timeout, set when the request arrived.
+    let expiry = now_ms() + 80;
+    let r = H2::ask(
+        &h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+            .await
+            .with_request_expiry(expiry),
+        &h.h.tenant,
+        S1_QUERY,
+        t,
+        None,
+    )
+    .await;
+    let after = outcomes(&h.h.route);
+    assert_eq!(moved(&before, &after), [("served", 1)]);
+    for (name, node) in [("B", &h.b), ("C", &h.c)] {
+        let got = node.probe.expiries.lock().expect("the probe").clone();
+        assert_eq!(got.len(), 1, "{name}'s calls: {got:?}");
+        let sent = got[0].expect("the call's expiry");
+        assert!(
+            sent <= expiry,
+            "{name} was sent an expiry {} ms past the request's",
+            sent - expiry
+        );
+    }
+    let o = H2::ask(
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.tenant,
+        S1_QUERY,
+        t,
+        None,
+    )
+    .await;
+    assert!(r == o, "R and O differ\nR: {}\nO: {}", r.text(), o.text());
+    h.h.sent.lock().expect("sent").push(Sent {
+        query: S1_QUERY.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::Served,
     });
     h.finish().await;
 }
