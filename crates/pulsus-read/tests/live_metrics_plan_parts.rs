@@ -533,15 +533,14 @@ impl Harness {
              CAST([0, 0, 0, 0, 1, 1], 'Array(UInt16)') AS parts"
         );
         format!(
-            "({with}\n\
+            "{with}\n\
              SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, \
              unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
              FROM metric_samples\n\
              WHERE org_id = '' AND unix_milli > {lo} AND unix_milli <= {hi} AND has(ids, fingerprint)\n\
-             ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+             ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
              UNION ALL\n\
-             ({with}\n\
-             SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, \
+             (SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, \
              hs.unix_milli AS t, 0., [CAST(({}), '{tuple}')]\n\
              FROM metric_hist_samples AS hs\n\
              WHERE hs.org_id = '' AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND has(ids, hs.fingerprint)\n\

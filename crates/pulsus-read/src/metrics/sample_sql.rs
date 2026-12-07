@@ -1035,15 +1035,14 @@ mod tests {
             CAST([1, 3, 2], 'Array(UInt64)') AS masks0, \
             CAST(['101'], 'Array(UInt128)') AS ids1, CAST([4], 'Array(UInt64)') AS masks1";
         let want = format!(
-            "({with}\n\
+            "{with}\n\
 SELECT toUInt16(p) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM metric_samples\n\
 ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(unix_milli > 1000 AND unix_milli <= 301000, transform(fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(unix_milli > 1000 AND unix_milli <= 601000, transform(fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
 WHERE org_id = '' AND ((unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint)) OR (unix_milli > 1000 AND unix_milli <= 601000 AND has(ids1, fingerprint)))\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-({with}\n\
-SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+(SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
 FROM metric_hist_samples AS hs\n\
 ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(hs.unix_milli > 1000 AND hs.unix_milli <= 301000, transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(hs.unix_milli > 1000 AND hs.unix_milli <= 601000, transform(hs.fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
 WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 1000 AND hs.unix_milli <= 601000 AND has(ids1, hs.fingerprint)))\n\
@@ -1071,14 +1070,13 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
         let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids, \
             CAST([0, 0, 1], 'Array(UInt16)') AS parts";
         let want = format!(
-            "({with}\n\
+            "{with}\n\
 SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM metric_samples\n\
 WHERE org_id = '' AND unix_milli > 1000 AND unix_milli <= 301000 AND has(ids, fingerprint)\n\
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-({with}\n\
-SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+(SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
 FROM metric_hist_samples AS hs\n\
 WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids, hs.fingerprint)\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"

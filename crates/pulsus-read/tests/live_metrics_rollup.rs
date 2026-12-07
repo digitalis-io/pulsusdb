@@ -7713,6 +7713,79 @@ async fn listed_reads_of_one_request_are_one_statement() {
         }
     }
 
+    // (k) three merged reads over three windows of the same 60 series,
+    // grouped one at a time and all at once: the same rows and answers.
+    let k_reads = ["o904_a", "o904_a offset 1m", "o904_a offset 2m"];
+    let k_q = k_reads.join(" + ");
+    let mut k_alone_rows = Vec::new();
+    let mut k_alone = Vec::new();
+    let c_k_alone = comment("kalone");
+    for q in k_reads {
+        let (probe, rows) = split_probe();
+        let e = built
+            .pushed_engine(Some(&c_k_alone))
+            .await
+            .with_split_probe(probe);
+        k_alone.push(by_labels(&ask(&e, &t, q, &instant).await));
+        k_alone_rows.push(
+            rows.lock()
+                .expect("the probe's rows")
+                .remove(&0)
+                .unwrap_or_default(),
+        );
+    }
+    let k_want: BTreeMap<String, u64> = k_alone[0]
+        .iter()
+        .filter_map(|(key, x)| {
+            let y = k_alone[1].get(key)?;
+            let z = k_alone[2].get(key)?;
+            Some((key.clone(), (x + y + z).to_bits()))
+        })
+        .collect();
+    let mut k_results = Vec::new();
+    for permits in [1, 64] {
+        let c_k = comment(&format!("k{permits}g"));
+        let (probe, rows) = split_probe();
+        let e = built
+            .pushed_engine(Some(&c_k))
+            .await
+            .with_eval_gate(Arc::new(pulsus_read::EvalGate::new(permits)))
+            .with_split_probe(probe);
+        let answer = ask(&e, &t, &k_q, &instant).await;
+        let got: BTreeMap<String, u64> = by_labels(&answer)
+            .into_iter()
+            .map(|(key, v)| (key, v.to_bits()))
+            .collect();
+        if k_want.len() != 60 || got != k_want {
+            failures.push(format!(
+                "(k) gate {permits}: {} series, want the bits of {} Alone sums",
+                got.len(),
+                k_want.len()
+            ));
+        }
+        let rows = rows.lock().expect("the probe's rows").clone();
+        for (sel, alone) in k_alone_rows.iter().enumerate() {
+            if alone.is_empty() || rows.get(&sel) != Some(alone) {
+                failures.push(format!(
+                    "(k) gate {permits}, selector {sel}: {} rows after the split, {} alone",
+                    rows.get(&sel).map_or(0, Vec::len),
+                    alone.len()
+                ));
+            }
+        }
+        let sent = statements(&built.admin, &c_k).await;
+        if sent.len() != 1 || !sent[0].0.contains("AS part") {
+            failures.push(format!(
+                "(k) gate {permits}: {} statements, want 1 with `AS part`",
+                sent.len()
+            ));
+        }
+        k_results.push(format!("{:?}", answer.result));
+    }
+    if k_results[0] != k_results[1] {
+        failures.push("(k) the two gates' answers differ".to_string());
+    }
+
     built.finish().await;
     assert!(
         failures.is_empty(),
