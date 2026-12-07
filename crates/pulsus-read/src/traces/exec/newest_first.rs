@@ -229,7 +229,10 @@ impl TraceEngine {
 }
 
 /// [`TraceEngine::statement_settings`], on the engine's configuration.
-fn search_statement_settings(config: &TraceReadConfig, stmt: &SearchStatement) -> QuerySettings {
+pub(super) fn search_statement_settings(
+    config: &TraceReadConfig,
+    stmt: &SearchStatement,
+) -> QuerySettings {
     let settings = super::search_settings(config);
     let settings = if stmt.keeps_final() {
         with_final(settings)

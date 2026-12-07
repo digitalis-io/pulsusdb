@@ -24,6 +24,10 @@
 //! podman rm -f pulsus-ch-test
 //! ```
 
+#[path = "query_log_wait/mod.rs"]
+mod query_log_wait;
+use query_log_wait::settle_query_log;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1953,6 +1957,177 @@ async fn explain_carries_the_real_generated_sample_fetch_sql() {
     assert!(fetch_stage.sql.contains("AND fingerprint IN ('"));
     let resolution_stage = stage(&explain, "series_resolution");
     assert!(resolution_stage.sql.contains("matching series"));
+
+    drop_database(&bootstrap, db).await;
+}
+
+/// One logged read of `metric_samples`: its text, and the value it sent for
+/// `optimize_empty_string_comparisons` (`""` when it sent none).
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct LoggedSampleRead {
+    query: String,
+    empty_string_rewrite: String,
+}
+
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct ExplainLine {
+    explain: String,
+}
+
+/// A default-tenant sample read keeps read-in-order. The engine answers a
+/// range query for the empty tenant; each statement it sent to
+/// `metric_samples` is read back from `system.query_log` with the
+/// `optimize_empty_string_comparisons` value it carried, and its
+/// `EXPLAIN PLAN` under that value must read the table `InOrder`, and the
+/// value must be `0` as sent, not a server default. Under the
+/// server default the term `org_id = ''` becomes `empty(org_id)`, the read
+/// type is `Default`, and the whole result is sorted before the first row.
+#[tokio::test]
+async fn a_default_tenant_sample_read_keeps_read_in_order() {
+    use futures::StreamExt;
+    skip_unless_live!();
+
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_engine_in_order");
+    init_db(&bootstrap, db).await;
+    let client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (target db)");
+    let cache_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (cache client)");
+    let engine_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (engine client)");
+
+    let now = now_ms();
+    let recent_bucket = (now / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+    seed_series(
+        &client,
+        &[SeedSeriesRow {
+            metric_name: "up".to_string(),
+            fingerprint: 1,
+            unix_milli: recent_bucket,
+            labels: r#"{"job":"api"}"#.to_string(),
+        }],
+    )
+    .await;
+    let samples: Vec<SeedSampleRow> = (0..30)
+        .map(|i| SeedSampleRow {
+            org_id: String::new(),
+            fingerprint: 1,
+            unix_milli: now - i * 60_000,
+            value: 1.0,
+        })
+        .collect();
+    seed_samples(&client, &samples).await;
+
+    let cache = Arc::new(LabelCache::new(
+        cache_client,
+        cache_config(db, 24 * 3_600_000),
+    ));
+    cache.refresh().await.expect("refresh");
+    let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
+    let params = MetricQueryParams {
+        start_ms: now - 30 * 60_000,
+        end_ms: now,
+        step_ms: 60_000,
+        peer_view: None,
+    };
+    // The database name repeats across runs, and the log keeps earlier
+    // runs' rows: this run's statements are the ones started from here.
+    let started_ms = now_ms();
+    engine
+        .query(
+            &no_tenant(),
+            &parse("rate(up[5m])").expect("parse"),
+            &params,
+        )
+        .await
+        .expect("query");
+
+    let filter = format!(
+        "has(databases, '{db}') AND has(tables, '{db}.metric_samples') AND query_kind = 'Select' \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started_ms}))"
+    );
+    settle_query_log(&[&bootstrap], &filter, 1).await;
+    let mut stream = bootstrap
+        .query_stream::<LoggedSampleRead>(
+            &format!(
+                "SELECT query, Settings['optimize_empty_string_comparisons'] AS empty_string_rewrite \
+                 FROM system.query_log \
+                 WHERE type = 'QueryFinish' AND {filter} \
+                 ORDER BY query_start_time_microseconds"
+            ),
+            &QuerySettings::new(),
+        )
+        .await
+        .expect("query_log");
+    let mut reads = Vec::new();
+    while let Some(row) = stream.next().await {
+        reads.push(row.expect("decode"));
+    }
+    assert!(!reads.is_empty(), "no read of metric_samples was logged");
+
+    let table = format!("ReadFromMergeTree ({db}.metric_samples)");
+    for read in &reads {
+        let text = match read
+            .query
+            .rfind("\nFORMAT ")
+            .or(read.query.rfind(" FORMAT "))
+        {
+            Some(at) => &read.query[..at],
+            None => read.query.as_str(),
+        };
+        let mut settings = QuerySettings::new();
+        if !read.empty_string_rewrite.is_empty() {
+            let value: u64 = read.empty_string_rewrite.parse().expect("a number");
+            settings = settings.set("optimize_empty_string_comparisons", value);
+        }
+        let mut lines = client
+            .query_stream::<ExplainLine>(
+                &format!("EXPLAIN PLAN actions = 1 {text}").replace('?', "??"),
+                &settings,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN failed: {e}\n{text}"));
+        let mut plan = Vec::new();
+        while let Some(line) = lines.next().await {
+            plan.push(line.expect("decode").explain);
+        }
+        let at = plan
+            .iter()
+            .position(|l| l.contains(&table))
+            .unwrap_or_else(|| panic!("no {table} in the plan:\n{}", plan.join("\n")));
+        // The table node's own lines: every line after its header up to the
+        // next node header, which is the only kind of line holding "──".
+        let read_type = plan[at + 1..]
+            .iter()
+            .take_while(|l| !l.contains("──"))
+            .map(|l| l.trim_start_matches(|c: char| c.is_whitespace() || "│├└─".contains(c)))
+            .find(|l| l.starts_with("Read type:") || l.starts_with("ReadType:"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "no read type in the {table} node of the plan:\n{}",
+                    plan.join("\n")
+                )
+            });
+        assert!(
+            read_type.ends_with("InOrder"),
+            "the default-tenant sample read is not read in order \
+             (optimize_empty_string_comparisons sent: {:?}): {read_type}\n{text}\n{}",
+            read.empty_string_rewrite,
+            plan.join("\n")
+        );
+        // The engine sends the value itself, not a server default that
+        // happens to be the same.
+        assert_eq!(
+            read.empty_string_rewrite, "0",
+            "the sample read did not send optimize_empty_string_comparisons = 0\n{text}"
+        );
+    }
 
     drop_database(&bootstrap, db).await;
 }
