@@ -1706,6 +1706,37 @@ where
     })
 }
 
+/// Issue #914: what the cache would do with a range request now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangePreview {
+    /// Refused for the reason; the whole range is evaluated.
+    Bypass(BypassReason),
+    /// No usable entry; the whole range is evaluated.
+    Miss,
+    /// An entry's kept points serve the range's start; `tail` is evaluated.
+    Hit { tail: MetricQueryParams },
+    /// An entry's kept points serve the whole range; nothing is evaluated.
+    Covered,
+}
+
+impl RangePreview {
+    /// The `read_cache` value of an explain-only answer.
+    pub fn label(&self) -> String {
+        match self {
+            RangePreview::Bypass(r) => format!("bypass:{}", r.as_str()),
+            RangePreview::Miss => "miss".to_string(),
+            RangePreview::Hit { .. } => "hit".to_string(),
+            RangePreview::Covered => "covered".to_string(),
+        }
+    }
+}
+
+/// Issue #914: [`answer_range`]'s decision for `req`, with nothing counted,
+/// stored, evicted or made recent.
+pub fn preview_range(_cache: &ReadCache, _req: &RangeRequest<'_>) -> RangePreview {
+    RangePreview::Miss
+}
+
 /// A range request through the cache, evaluated by `engine`. Nothing is
 /// stored once `engine` has a server failure, read after each evaluation
 /// (issue #803).
@@ -4040,5 +4071,51 @@ mod tests {
         );
         assert_eq!(counts(&calls), (0, 0), "(tail, full): nothing evaluated");
         assert_eq!(peers.asks.load(Ordering::SeqCst), 1, "asked once");
+    }
+
+    // ---- issue #914: the preview ----
+
+    /// U7: a preview answers the cache's own decision and touches nothing:
+    /// no counter moves, and the entry it read is not made recent, so the
+    /// next eviction still takes it.
+    #[test]
+    fn a_preview_decides_as_the_cache_and_changes_nothing() {
+        let step = 15_000;
+        let c1 = 40 * step;
+        let p = params(0, c1 + 2 * step, step);
+        let k = |q: &str| key_for(q, &p);
+        let mut e = Entry {
+            c0_ms: 0,
+            c1_ms: c1,
+            first_fill_ms: V,
+            ..small_entry()
+        };
+        shrink_entry(&mut e);
+        let unit = charge(&k("qa"), &e);
+        // Room for two entries and not three.
+        let r = rig_with(unit * 5 / 2, 100, false);
+        r.cache.record_identity(V, vec!["db".to_string()]);
+        let g = r.cache.generation();
+        assert!(published(r.cache.store(k("qa"), e.clone(), g)));
+        assert!(published(r.cache.store(k("qb"), e.clone(), g)));
+        let counters = r.cache.snapshot();
+
+        match preview_range(&r.cache, &request("qa", p)) {
+            RangePreview::Hit { tail } => {
+                assert_eq!(tail.start_ms, c1 + step, "the tail starts after c1");
+                assert_eq!(tail.end_ms, p.end_ms);
+            }
+            other => panic!("a hit: {other:?}"),
+        }
+        assert_eq!(
+            preview_range(&r.cache, &request("qa", params(0, c1, step))),
+            RangePreview::Covered,
+            "a range ending at c1 is covered"
+        );
+        assert_eq!(r.cache.snapshot(), counters, "no counter moved");
+
+        assert!(published(r.cache.store(k("qc"), e.clone(), g)));
+        assert!(r.cache.lookup(&k("qa")).is_none(), "A, the oldest, evicted");
+        assert!(r.cache.lookup(&k("qb")).is_some(), "B kept");
     }
 }

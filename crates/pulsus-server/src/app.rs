@@ -1340,4 +1340,106 @@ mod tests {
             assert!(body.is_empty(), "{method} {path} answered a body: {body:?}");
         }
     }
+
+    /// U4 (issue #914): `X-Pulsus-Explain: only` is refused `400` on every
+    /// route that cannot withhold its statements yet, after authentication.
+    #[tokio::test]
+    async fn explain_only_is_refused_on_every_route_not_built_for_it() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let router = admin_router(&pairs(true, true));
+        let data = basic("q:r");
+        let admin = basic("a:b");
+        async fn only(
+            router: &Router,
+            method: &str,
+            path: &str,
+            auth: Option<&str>,
+        ) -> (StatusCode, String) {
+            let mut builder = Request::builder()
+                .uri(path)
+                .method(method)
+                .header("x-pulsus-explain", "only");
+            if let Some(value) = auth {
+                builder = builder.header(axum::http::header::AUTHORIZATION, value);
+            }
+            if method == "POST" {
+                builder = builder.header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                );
+            }
+            let res = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+        let refused = |pattern: &str| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("X-Pulsus-Explain: only is not supported on {pattern}"),
+            )
+        };
+        let cells: [(&str, &str, Option<&str>, (StatusCode, String)); 10] = [
+            (
+                "GET",
+                "/api/v1/labels",
+                Some(&data),
+                refused("/api/v1/labels"),
+            ),
+            (
+                "POST",
+                "/api/v1/labels",
+                Some(&data),
+                refused("/api/v1/labels"),
+            ),
+            (
+                "GET",
+                "/api/v1/label/job/values",
+                Some(&data),
+                refused("/api/v1/label/{name}/values"),
+            ),
+            ("GET", "/ready", None, refused("/ready")),
+            ("GET", "/metrics", None, refused("/metrics")),
+            (
+                "GET",
+                "/admin/",
+                None,
+                (StatusCode::UNAUTHORIZED, String::new()),
+            ),
+            ("GET", "/admin/", Some(&admin), refused("/admin/")),
+            (
+                "GET",
+                "/admin/api/v1/status",
+                None,
+                (StatusCode::UNAUTHORIZED, String::new()),
+            ),
+            (
+                "GET",
+                "/admin/api/v1/status",
+                Some(&admin),
+                refused("/admin/api/v1/status"),
+            ),
+            (
+                "GET",
+                "/api/v1/labels",
+                None,
+                (StatusCode::UNAUTHORIZED, String::new()),
+            ),
+        ];
+        for (method, path, auth, (want_status, want_body)) in cells {
+            let (status, body) = only(&router, method, path, auth).await;
+            assert_eq!(status, want_status, "{method} {path} with {auth:?}: {body}");
+            if want_status == StatusCode::BAD_REQUEST {
+                assert_eq!(body, want_body, "{method} {path}");
+            }
+        }
+    }
 }

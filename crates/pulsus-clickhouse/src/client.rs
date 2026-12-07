@@ -63,6 +63,15 @@ enum InsertPhase {
     MayHaveSent,
 }
 
+/// Issue #914: one statement a withholding client built and did not send:
+/// the body it would POST and every URL parameter of the request, in the
+/// order sent, a repeated key kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithheldStatement {
+    pub sql: String,
+    pub params: Vec<(String, String)>,
+}
+
 pub struct ChClient {
     pool: Arc<ChPool>,
     /// The endpoint every read of this client goes to (issue #803): bound
@@ -70,6 +79,9 @@ pub struct ChClient {
     read_binding: ReadBinding,
     default_timeout: Duration,
     consistency: ConsistencyConfig,
+    /// Issue #914: `Some` on a withholding client, the statements it built
+    /// and did not send.
+    withheld: Option<Arc<std::sync::Mutex<Vec<WithheldStatement>>>>,
 }
 
 impl ChClient {
@@ -92,6 +104,7 @@ impl ChClient {
             read_binding,
             default_timeout,
             consistency,
+            withheld: None,
         })
     }
 
@@ -118,7 +131,28 @@ impl ChClient {
             read_binding,
             default_timeout: query_timeout,
             consistency: ConsistencyConfig::default(),
+            withheld: None,
         }
+    }
+
+    /// Issue #914: a withholding client over `pool` (see [`Self::withhold`]).
+    pub fn withholding_from_shared_pool(pool: Arc<ChPool>, query_timeout: Duration) -> Self {
+        Self::from_shared_pool(pool, query_timeout)
+    }
+
+    /// Issue #914: this client builds each statement and sends nothing.
+    pub fn withhold(self) -> Self {
+        self
+    }
+
+    /// Issue #914: whether this client withholds its statements.
+    pub fn withholding(&self) -> bool {
+        false
+    }
+
+    /// Issue #914: the statements this client withheld, in the order built.
+    pub fn withheld(&self) -> Vec<WithheldStatement> {
+        Vec::new()
     }
 
     /// The first server failure a read of this client met since it was
@@ -1012,5 +1046,61 @@ mod tests {
         crate::pool::promote_for_test(&pool, 0);
         c.rebind_avoiding(Some(0));
         assert_eq!(c.lease_read().await.expect("lease").endpoint(), 1);
+    }
+
+    // ---- issue #914: a withholding client sends nothing ----
+
+    /// U2: every statement path other than a read is refused before it
+    /// reaches the pool, and nothing is recorded for it.
+    #[tokio::test]
+    async fn a_withholding_client_sends_no_write_execute_or_ping() {
+        let pool = pool3();
+        let c = ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let before = counts(&pool);
+        let executed = c
+            .execute(
+                "SELECT 1",
+                &QuerySettings::new(),
+                Idempotency::NonIdempotent,
+            )
+            .await;
+        assert!(
+            matches!(executed, Err(ChError::NotSent)),
+            "execute: {executed:?}"
+        );
+        let selected = c.insert_select("SELECT 1", &QuerySettings::new()).await;
+        assert!(
+            matches!(selected, Err(ChError::NotSent)),
+            "insert_select: {selected:?}"
+        );
+        let inserted = c.insert_block::<StringRow>("t", &[]).await;
+        assert!(
+            matches!(inserted, Err(ChError::NotSent)),
+            "insert_block: {inserted:?}"
+        );
+        let pinged = c.ping().await;
+        assert!(matches!(pinged, Err(ChError::NotSent)), "ping: {pinged:?}");
+        assert_eq!(counts(&pool), before, "no lease was taken");
+        assert_eq!(c.withheld(), Vec::new(), "nothing recorded");
+    }
+
+    /// U10: building a withholding client leaves the read rotation where
+    /// it was, so the next ordinary request binds where it would have.
+    #[test]
+    fn a_withholding_client_leaves_the_read_rotation_alone() {
+        let x = {
+            let pool = pool2();
+            let x = pool.bind_read();
+            let _w =
+                ChClient::withholding_from_shared_pool(Arc::clone(&pool), Duration::from_secs(5));
+            let y = pool.bind_read();
+            assert_ne!(y, x, "the next bind takes the endpoint after {x}");
+            x
+        };
+        // Control: an ordinary client between the two binds moves it.
+        let pool = pool2();
+        assert_eq!(pool.bind_read(), x);
+        let _c = client(&pool);
+        assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
     }
 }

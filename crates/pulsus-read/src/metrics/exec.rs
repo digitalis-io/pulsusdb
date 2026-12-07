@@ -583,6 +583,18 @@ pub struct MetricsEngine {
     /// reports whatever the reads met.
     #[cfg(test)]
     injected_failure: Option<pulsus_clickhouse::ServerFailure>,
+    /// Issue #914: how this engine reads the label cache; `Preview` on an
+    /// explain-only engine.
+    pub(super) access: super::labels::Access,
+}
+
+/// Issue #914: an explain-only answer: the trace, every statement the run
+/// built before it stopped, sorted by text, and the memory route's verdict.
+#[derive(Debug, Clone)]
+pub struct ExplainOnly {
+    pub explain: PlanExplain,
+    pub statements: Vec<pulsus_clickhouse::WithheldStatement>,
+    pub memory: super::promql_recent::Memory,
 }
 
 /// TEST SEAM (issue #917): where the memory route's evaluation is when
@@ -682,7 +694,31 @@ impl MetricsEngine {
             evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
+            access: super::labels::Access::Serve,
         }
+    }
+
+    /// Issue #914: this engine withholds every statement and reads the
+    /// label cache without registering anything.
+    pub fn explain_only(self) -> Self {
+        self
+    }
+
+    /// Issue #914: the statements `expr` over `p` would send first, none
+    /// sent, with the memory route's verdict when `route` is given.
+    pub async fn query_explain_only(
+        &self,
+        _tenant: &Tenant,
+        _expr: &Expr,
+        _p: &MetricQueryParams,
+        _route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
+        _stats: bool,
+    ) -> Result<ExplainOnly, ReadError> {
+        Ok(ExplainOnly {
+            explain: PlanExplain::new("metrics"),
+            statements: Vec::new(),
+            memory: super::promql_recent::Memory::Off,
+        })
     }
 
     /// Issue #917: instant queries and range evaluations this engine runs

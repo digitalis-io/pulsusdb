@@ -476,6 +476,22 @@ pub(crate) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Issue #914: what `X-Pulsus-Explain` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExplainMode {
+    /// No explain.
+    Off,
+    /// `1`: the answer and its explain object.
+    On,
+    /// `only`: the statements the request would send, none sent.
+    Only,
+}
+
+/// Issue #914: the request's [`ExplainMode`].
+pub(crate) fn explain_mode(_headers: &axum::http::HeaderMap) -> ExplainMode {
+    ExplainMode::Off
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,6 +1207,38 @@ mod tests {
             229_359,
             "level 7 gives 229,359 bytes on zlib-rs 0.6.8 and 238,988 on miniz_oxide; \
              a zlib-rs update in Cargo.lock may move the first figure"
+        );
+    }
+
+    /// U3 (issue #914): `only` anywhere among the values is `Only`; else
+    /// the first value exactly `1` is `On`; anything else is `Off`.
+    #[test]
+    fn explain_mode_reads_the_header_values() {
+        fn mode(values: &[&str]) -> ExplainMode {
+            let mut h = axum::http::HeaderMap::new();
+            for v in values {
+                h.append("x-pulsus-explain", HeaderValue::from_str(v).expect("value"));
+            }
+            explain_mode(&h)
+        }
+        let got = [
+            mode(&[]),
+            mode(&["1"]),
+            mode(&["only"]),
+            mode(&["0"]),
+            mode(&["ONLY"]),
+            mode(&["1", "only"]),
+        ];
+        assert_eq!(
+            got,
+            [
+                ExplainMode::Off,
+                ExplainMode::On,
+                ExplainMode::Only,
+                ExplainMode::Off,
+                ExplainMode::Off,
+                ExplainMode::Only,
+            ]
         );
     }
 }

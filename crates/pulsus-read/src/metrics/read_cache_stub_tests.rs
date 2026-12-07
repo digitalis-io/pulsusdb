@@ -164,7 +164,7 @@ async fn a_poll_reads_all_its_statements_on_one_server() {
     assert_eq!(y.answered(), 0, "Y: {:?}", y.requests());
 }
 
-fn metrics_config() -> MetricsConfig {
+pub(super) fn metrics_config() -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,

@@ -1429,6 +1429,86 @@ async fn s13g_a_window_below_the_bound_declines_without_waiting() {
     h.finish().await;
 }
 
+/// Issue #914 (M1): an explain-only request the memory route would take
+/// is a `candidate`, and the verdict counts nothing and registers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_explain_only_names_a_candidate_and_counts_nothing() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::XO1, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let e = h
+        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None, None)
+        .await
+        .explain_only();
+    let (outcomes_before, metrics_before) = (
+        outcomes(&h.route),
+        h.cache.as_ref().expect("settled").metrics(),
+    );
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let answer = e
+        .query_explain_only(
+            &h.tenant,
+            &pulsus_promql::parse(S1_QUERY).expect("parse"),
+            &p,
+            Some(&h.route),
+            false,
+        )
+        .await
+        .expect("explained");
+    assert_eq!(answer.memory, pulsus_read::Memory::Candidate);
+    assert_eq!(outcomes(&h.route), outcomes_before, "no outcome counted");
+    assert_eq!(
+        h.cache.as_ref().expect("settled").metrics(),
+        metrics_before,
+        "no label-cache counter moved"
+    );
+    h.finish().await;
+}
+
+/// Issue #914 (M2): an explain-only request a check sends to ClickHouse
+/// names the check: a selector whose metric name only the database can
+/// decide declines (`resolution`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m2_explain_only_names_the_declining_check() {
+    skip_unless_live!();
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::XO2, 4, now_ms() - 3_600_000).await;
+    h.push(&f50(t)).await;
+    h.settle().await;
+    let e = h
+        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None, None)
+        .await
+        .explain_only();
+    let before = outcomes(&h.route);
+    let p = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+    };
+    let answer = e
+        .query_explain_only(
+            &h.tenant,
+            &pulsus_promql::parse(r#"count({__name__=~"m|never"})"#).expect("parse"),
+            &p,
+            Some(&h.route),
+            false,
+        )
+        .await
+        .expect("explained");
+    assert_eq!(
+        answer.memory,
+        pulsus_read::Memory::Declined(Outcome::Resolution)
+    );
+    assert_eq!(outcomes(&h.route), before, "no outcome counted");
+    h.finish().await;
+}
+
 /// **S13h** (b5): a query that will decline without reading the label
 /// cache, here a selector with no single metric name, declines before it
 /// waits for a slot: with every slot taken it is answered by ClickHouse at

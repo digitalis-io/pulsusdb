@@ -106,6 +106,31 @@ impl Outcome {
     }
 }
 
+/// Issue #914: what the memory route would do with an explain-only request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    /// The server has no memory route.
+    Off,
+    /// Nothing is evaluated, or the plan reads no selector.
+    NoSelector,
+    /// Every check passes: the route runs, and its own run decides.
+    Candidate,
+    /// A check sends the request to ClickHouse.
+    Declined(Outcome),
+}
+
+impl Memory {
+    /// The `memory` value of an explain-only answer.
+    pub fn label(self) -> String {
+        match self {
+            Memory::Off => "off".to_string(),
+            Memory::NoSelector => "none".to_string(),
+            Memory::Candidate => "candidate".to_string(),
+            Memory::Declined(o) => format!("declined:{}", o.label()),
+        }
+    }
+}
+
 /// The memory route: the store, its slots and its limit, and the outcome
 /// counts. One per process.
 pub struct RecentRoute {

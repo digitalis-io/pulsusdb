@@ -1335,6 +1335,66 @@ impl LabelCache {
     }
 }
 
+/// Issue #914: how a read reaches the label cache. `Serve` is a served
+/// request's; `Preview` (explain-only) registers no tenant, keeps no
+/// pattern in a tenant's table and moves no counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Serve,
+    Preview,
+}
+
+impl LabelCache {
+    /// Issue #914: [`Self::resolve_labelled`] with `access`.
+    pub fn resolve_labelled_in(
+        &self,
+        _access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+    ) -> LabelledResolution {
+        self.resolve_labelled(tenant, metric_name, matchers, window)
+    }
+
+    /// Issue #914: [`Self::with_snapshot`] with `access`.
+    pub fn with_snapshot_in<R>(
+        &self,
+        _access: Access,
+        tenant: &Tenant,
+        f: impl FnOnce(&LabelSnapshot<'_>) -> R,
+    ) -> R {
+        self.with_snapshot(tenant, f)
+    }
+
+    /// Issue #914: [`Self::resolve_multi_metric`] with `access`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_multi_metric_in(
+        &self,
+        _access: Access,
+        tenant: &Tenant,
+        name_matchers: &[LabelMatcher],
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        fanout_cap: u64,
+        scan_budget: u64,
+    ) -> MultiMetricResolution {
+        self.resolve_multi_metric(
+            tenant,
+            name_matchers,
+            matchers,
+            window,
+            fanout_cap,
+            scan_budget,
+        )
+    }
+
+    /// Issue #914: [`Self::sweep_time_ms`] with `access`.
+    pub fn sweep_time_ms_in(&self, _access: Access, tenant: &Tenant) -> Option<i64> {
+        self.sweep_time_ms(tenant)
+    }
+}
+
 /// Issue #89 (plan v3/v4): a narrow, `#[doc(hidden)]` test seam letting the
 /// isolated allocation-gate binary (`tests/multi_metric_scan_alloc.rs`)
 /// reach the `pub(crate)` resolver core without exposing it as public API.
@@ -3302,5 +3362,105 @@ mod tests {
         assert!(!snap.excluded("m", &ms, &[m(9)]), "not listed");
         assert!(!snap.excluded("m", &ms, &[n0]), "another metric's id");
         assert!(snap.excluded("m", &ms, &[]), "nothing to check");
+    }
+
+    // ---- issue #914: the preview access ----
+
+    fn tenant_named(name: &'static str) -> Tenant {
+        Tenant::from_header(Some(&http::HeaderValue::from_static(name)), false)
+            .expect("a valid tenant")
+    }
+
+    /// U6: a preview of an unseen tenant registers no tenant and moves no
+    /// counter, and resolves as a cold cache; a served read registers the
+    /// tenant and counts the cold miss.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_registers_no_tenant_and_counts_nothing() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+
+        let stub = StubServer::start(Mode::Code(60));
+        let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
+        let unseen = tenant_named("u914");
+        let tenants = cache.tenants_in_use();
+        let metrics = cache.metrics();
+
+        let res = cache.resolve_labelled_in(Access::Preview, &unseen, "m", &[], window(0, 1_000));
+        assert!(
+            matches!(
+                res,
+                LabelledResolution::SqlFallback {
+                    reason: FallbackReason::ColdCache,
+                    ..
+                }
+            ),
+            "{res:?}"
+        );
+        cache.with_snapshot_in(Access::Preview, &unseen, |snap| {
+            let _ = snap.resolve_labelled("m", &[], window(0, 1_000));
+        });
+        assert_eq!(cache.sweep_time_ms_in(Access::Preview, &unseen), None);
+        assert_eq!(cache.tenants_in_use(), tenants, "no tenant registered");
+        assert_eq!(cache.metrics(), metrics, "no counter moved");
+
+        // Control: the served read registers the tenant and counts.
+        let _ = cache.resolve_labelled_in(Access::Serve, &unseen, "m", &[], window(0, 1_000));
+        assert!(cache.tenants_in_use().contains(&unseen), "registered");
+        assert_eq!(
+            cache.metrics().miss_cold_total,
+            metrics.miss_cold_total + 1,
+            "the served read counts its cold miss"
+        );
+    }
+
+    /// U6b: a preview resolves a regex in process without taking a place in
+    /// the tenant's pattern table, so the place is left for a served read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_preview_takes_no_place_in_the_pattern_table() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+
+        let stub = StubServer::start(Mode::Code(60));
+        let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
+        let t = tenant_named("t914");
+        let slot = cache.tenant_cache(&t);
+        let (a, b) = (Fingerprint::from_raw(1), Fingerprint::from_raw(2));
+        *slot.write_index() = snapshot(
+            vec![("m", a, &[("job", "a")]), ("m", b, &[("job", "b")])],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        for i in 0..REGEX_CACHE_CAPACITY - 1 {
+            slot.regex_cache
+                .compiled(&format!("p{i}"))
+                .expect("a plain pattern compiles");
+        }
+        let kept = || slot.regex_cache.compiled.lock().expect("table").len();
+        assert_eq!(kept(), REGEX_CACHE_CAPACITY - 1);
+        let re = |v: &str| LabelMatcher {
+            key: "job".to_string(),
+            op: MatchOp::Re,
+            value: v.to_string(),
+        };
+
+        let previewed =
+            cache.resolve_labelled_in(Access::Preview, &t, "m", &[re("a|x")], window(0, 1_000));
+        match previewed {
+            LabelledResolution::Series(pairs) => {
+                assert_eq!(pairs, vec![(a, labels(&[("job", "a")]))])
+            }
+            other => panic!("the preview answers in process: {other:?}"),
+        }
+        assert_eq!(kept(), REGEX_CACHE_CAPACITY - 1, "one free place left");
+
+        let served =
+            cache.resolve_labelled_in(Access::Serve, &t, "m", &[re("b|y")], window(0, 1_000));
+        match served {
+            LabelledResolution::Series(pairs) => {
+                assert_eq!(pairs, vec![(b, labels(&[("job", "b")]))])
+            }
+            other => panic!("the served read answers in process: {other:?}"),
+        }
     }
 }

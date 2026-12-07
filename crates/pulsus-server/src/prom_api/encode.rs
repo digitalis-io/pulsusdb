@@ -409,6 +409,16 @@ fn explain_json(e: &PlanExplain) -> String {
     serde_json::to_string(&wire).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Issue #914: the `X-Pulsus-Explain: only` answer: `data` holds exactly
+/// `resultType` (`"explain"`) and `explain`; `read_cache` is the read
+/// cache's decision on `query_range` with the cache built.
+pub(crate) fn explain_only_response(
+    _answer: &pulsus_read::ExplainOnly,
+    _read_cache: Option<&str>,
+) -> Response {
+    json_response(Body::from("{}"))
+}
+
 fn explain_suffix(mut suffix: String, explain: Option<&PlanExplain>) -> String {
     if let Some(e) = explain {
         suffix.push_str(",\"explain\":");
@@ -1724,6 +1734,56 @@ mod tests {
         assert_eq!(
             body,
             r#"{"status":"success","data":{"resultType":"scalar","result":[1,"2"],"explain":{"result_type":"scalar","exactness":"raw-exact","stages":[{"name":"literal","sql":"SELECT 2","note":null}]}}}"#
+        );
+    }
+
+    /// U8 (issue #914): the explain-only fields and the routing decision
+    /// leave the `X-Pulsus-Explain: 1` object byte for byte as it was.
+    #[tokio::test]
+    async fn the_explain_object_does_not_carry_the_explain_only_fields() {
+        let mut explain = PlanExplain::new("scalar");
+        explain.push("literal", "SELECT 2", None);
+        explain.undetermined.push("u".to_string());
+        explain.fetch_started = true;
+        explain.set_routing(pulsus_read::RoutingDecision {
+            chosen: pulsus_read::RouteChoice::Raw,
+            reason: "r".to_string(),
+        });
+        let res = query_response(QueryResult::Scalar(2.0), Some(explain), 1_000, false);
+        let body = body_string(res).await;
+        assert_eq!(
+            body,
+            r#"{"status":"success","data":{"resultType":"scalar","result":[1,"2"],"explain":{"result_type":"scalar","exactness":"raw-exact","stages":[{"name":"literal","sql":"SELECT 2","note":null}]}}}"#
+        );
+    }
+
+    /// U5 (issue #914): the explain-only answer, byte for byte.
+    #[tokio::test]
+    async fn the_explain_only_answer_is_byte_exact() {
+        let mut explain = PlanExplain::new("metrics");
+        explain.set_routing(pulsus_read::RoutingDecision {
+            chosen: pulsus_read::RouteChoice::Raw,
+            reason: "r".to_string(),
+        });
+        explain.push("sample_fetch", "S", None);
+        explain.undetermined.push("u".to_string());
+        let answer = pulsus_read::ExplainOnly {
+            explain,
+            statements: vec![pulsus_clickhouse::WithheldStatement {
+                sql: "S".to_string(),
+                params: vec![
+                    ("a".to_string(), "1".to_string()),
+                    ("b".to_string(), "x".to_string()),
+                ],
+            }],
+            memory: pulsus_read::Memory::Off,
+        };
+        let res = explain_only_response(&answer, Some("hit"));
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_string(res).await;
+        assert_eq!(
+            body,
+            r#"{"status":"success","data":{"resultType":"explain","explain":{"result_type":"metrics","routing":{"chosen":"raw","reason":"r"},"stages":[{"name":"sample_fetch","sql":"S","note":null}],"statements":[{"sql":"S","settings":[["a","1"],["b","x"]]}],"undetermined":["u"],"memory":"off","read_cache":"hit"}}}"#
         );
     }
 
