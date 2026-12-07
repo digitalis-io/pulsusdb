@@ -1001,6 +1001,15 @@ mod tests {
         v
     }
 
+    /// One row of P1: this server, the others with their builds, the fresh
+    /// ones, and the source.
+    type SourceRow<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [&'a str],
+        Option<&'a str>,
+    );
+
     /// **P1 (issue #946, addendum 3).** The label cache's source is the
     /// first fresh member, by name, whose name sorts before this server's;
     /// with none, this server is its own.
@@ -1008,8 +1017,7 @@ mod tests {
     fn label_source_is_the_first_fresh_name_before_this_one() {
         let now = 1_000_000;
         let t = "test";
-        // (me, the others with their builds, the fresh ones, the source)
-        let rows: [(&str, &[(&str, &str)], &[&str], Option<&str>); 7] = [
+        let rows: [SourceRow<'_>; 7] = [
             ("a", &[("b", t), ("c", t)], &["b", "c"], None),
             ("b", &[("a", t), ("c", t)], &["a"], Some("a")),
             ("c", &[("a", t), ("b", t)], &["b"], Some("b")),
@@ -1075,17 +1083,13 @@ mod tests {
                         .expect("a name")
                 })
             };
-            for start in 0..names.len() {
+            for (start, first) in names.iter().enumerate() {
                 let mut at = start;
                 let mut steps = 0;
                 while let Some(next) = source_of(at) {
                     at = next;
                     steps += 1;
-                    assert!(
-                        steps <= 4,
-                        "from {}: a cycle under choice {code:#x}",
-                        names[start]
-                    );
+                    assert!(steps <= 4, "from {first}: a cycle under choice {code:#x}");
                 }
             }
         }
