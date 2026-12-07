@@ -584,7 +584,8 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        let due = opened + 4_000;
+        // 2 × TTL, half a 2 s tick early.
+        let due = opened + 3_000;
         let (mut checked_before, mut checked_after) = (0, false);
         let deadline = Instant::now() + Duration::from_secs(15);
         while !checked_after {
@@ -686,7 +687,7 @@ mod follow {
             .write()
             .expect("tenants")
             .insert(b.clone(), Arc::new(TenantCache::new(64, now - 200_000)));
-        warm(&cache, &[full(now - 4_100), full(now - 3_500)]);
+        warm(&cache, &[full(now - 3_100), full(now - 2_500)]);
         let failures = cache.metrics.snapshot().refresh_failures_total;
         cache.tick(now_unix_ms()).await;
         assert_eq!(
@@ -746,7 +747,7 @@ mod follow {
             Duration::from_secs(5),
         )
         .await;
-        warm(&cache, &[full(now - 3_000)]);
+        warm(&cache, &[full(now - 2_000)]);
         let started = Instant::now();
         cache.tick(now_unix_ms()).await;
         let took = started.elapsed();

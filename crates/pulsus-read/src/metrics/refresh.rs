@@ -70,7 +70,8 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(5);
 /// slot opened, and one that has from its watermark; a server that is its
 /// own source passes one interval later, at once when cold, and a server
 /// that copies another's cache two. After a failed pass it waits one
-/// interval from when that pass returned.
+/// interval from when that pass returned. Every deadline is half of
+/// `tick_ms`, the loop's interval, early.
 pub(crate) fn next_own_at(
     generation: u64,
     watermark_ms: i64,
@@ -80,7 +81,6 @@ pub(crate) fn next_own_at(
     tick_ms: i64,
     is_source: bool,
 ) -> i64 {
-    let _ = tick_ms;
     let from = if generation == 0 {
         opened_ms
     } else {
@@ -94,7 +94,10 @@ pub(crate) fn next_own_at(
         from.saturating_add(ttl_ms.saturating_mul(2))
     };
     let retry_at = failed_at_ms.map_or(i64::MIN, |t| t.saturating_add(ttl_ms));
-    due_at.max(retry_at)
+    // A pass's watermark is its start, a few milliseconds after its tick,
+    // so a deadline counted from it falls just after the matching tick.
+    // Half a tick early puts it before that tick and after the one before.
+    due_at.max(retry_at).saturating_sub(tick_ms / 2)
 }
 
 /// Which statement a pass sends.
