@@ -15,6 +15,7 @@ PulsusDB is configured by environment variables, optionally layered over a YAML 
 | `PULSUS_COMPAT_ENDPOINTS` | `false` | mount third-party-compatible query aliases and ingest receivers ([api.md §8](api.md)); the PulsusDB API and OTLP ingestion are always on |
 | `PULSUS_CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` value |
 | `PULSUS_QUERY_TIMEOUT` | `2m` | hard per-query timeout |
+| `PULSUS_SLOW_QUERY_THRESHOLD` | `2s` | a query request (PromQL `query` and `query_range`, LogQL `query` and `query_range`, TraceQL search, metrics and trace lookup, and the profile queries) that takes at least this long, from arriving to the last byte of its answer, writes one `slow_query` warning to the log saying where its time went: its route, tenant, request id, range and step, query text, the read cache's and the memory route's outcome, the other servers' answers, the waits for the evaluation and memory slots, each ClickHouse statement's `query_id` with the statements' count, time, rows and bytes returned, evaluation and encoding time, and the answer's series, points and bytes. It also counts once in `pulsus_slow_queries_total{cause}`, `cause` the largest part of its time: `clickhouse`, `eval`, `encode`, `eval_slot`, `memory_slot`, `peers` or `other`. A duration; `0s` logs every query request, and `off` none |
 | `PULSUS_TLS_CERT` | unset | path to a PEM certificate chain (leaf first) for the HTTP listener. Both `PULSUS_TLS_CERT` and `PULSUS_TLS_KEY` set ⇒ the single `PULSUS_HOST:PULSUS_PORT` listener terminates TLS and is **TLS-only** (health probes and every client must use `https`); both unset ⇒ plaintext; exactly one set ⇒ startup error (fail closed). Policy is rustls's safe defaults — TLS 1.2 minimum, safe ciphers, ALPN `http/1.1`, then `h2` for gRPC clients — with no tuning knobs; certificate rotation requires a restart. An empty-string value counts as unset, like every variable |
 | `PULSUS_TLS_KEY` | unset | path to the matching PEM private key (PKCS#8, PKCS#1, or SEC1). Missing/unreadable/malformed cert or key — or a key that doesn't match the certificate — fails startup before the listener binds. See `PULSUS_TLS_CERT` for the pairing rule |
 
@@ -421,6 +422,7 @@ admin_password: admin            # secret: never appears in redacted output; cha
 compat_endpoints: false
 cors_origin: "*"
 query_timeout: 2m
+slow_query_threshold: 2s         # a duration, or off
 tls_cert: null                   # PEM cert chain path; with tls_key set, the one listener is TLS-only
 tls_key: null                    # PEM private key path; one-sided => startup error
 storage_policy: null

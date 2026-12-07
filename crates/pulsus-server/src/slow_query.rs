@@ -2,21 +2,225 @@
 //! takes at least `PULSUS_SLOW_QUERY_THRESHOLD` writes one `slow_query` log
 //! line saying where its time went, and counts once in
 //! `pulsus_slow_queries_total{cause}`.
+//!
+//! [`apply`] wraps each query route. A request on one runs inside a
+//! [`RequestRecord`], which the places that already measure something write
+//! to (`pulsus_clickhouse::request_record`). Its response body counts its
+//! bytes, and when the body is dropped the request's time is compared with
+//! the threshold; only then is anything read back or formatted. With the log
+//! `off`, no route is wrapped.
+//!
+//! The line's fields:
+//!
+//! - `total_ms`: from the request reaching the layer to its body's end.
+//! - `route`, `status`, `tenant`, `query_id` (the request's id).
+//! - `range`, `step`: where the handler noted them (PromQL and LogQL
+//!   `query_range`), else `-`.
+//! - `query`: the handler's query text, else the URL's `query` or `q`,
+//!   else `-`.
+//! - `read_cache`: `hit`, `miss` or `bypass(<reason>)`; `memory`: `served`
+//!   or `declined(<outcome>)`; `peers`: `<answered>/<asked> <ending>` or
+//!   `not_ready`, with `peers_ms`; each `-` when not reached.
+//! - `eval_slot_ms`, `memory_slot_ms`: the waits for the two slots.
+//! - `ch_statements`, `ch_ms` (summed), `ch_rows` (rows returned),
+//!   `ch_bytes` (response bytes received) and `ch_query_ids`: each
+//!   statement's `query_id`, at most [`MAX_QUERY_IDS`] of them.
+//! - `eval_ms`: PromQL evaluation on the blocking pool.
+//! - `encode_ms`: from the handler's answer to the body's end, which takes
+//!   in compression and the client reading it.
+//! - `other_ms`: the total less every measured part.
+//! - `series`, `points`, `response_bytes` (before compression).
+//! - `cause`: the largest part ([`cause`]).
 
-use std::time::Duration;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::Router;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{MatchedPath, Request};
+use axum::http::{HeaderValue, Uri};
+use axum::middleware::Next;
+use axum::response::Response;
+use pulsus_clickhouse::request_record::{self, Decision, Notes, RequestRecord};
+use pulsus_read::QueryResult;
 
 use crate::app::AppState;
 
-/// The query routes the log covers, one per template.
-pub(crate) const QUERY_ROUTES: &[&str] = &[];
+/// The query routes the log covers, in byte order (binary-searched).
+pub(crate) const QUERY_ROUTES: &[&str] = &[
+    "/api/logs/v1/query",
+    "/api/logs/v1/query_range",
+    "/api/metrics/query",
+    "/api/metrics/query_range",
+    "/api/profiles/v1/merge",
+    "/api/profiles/v1/querier.v1.QuerierService/Diff",
+    "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap",
+    "/api/profiles/v1/querier.v1.QuerierService/SelectMergeProfile",
+    "/api/profiles/v1/querier.v1.QuerierService/SelectMergeStacktraces",
+    "/api/profiles/v1/querier.v1.QuerierService/SelectSeries",
+    "/api/profiles/v1/render",
+    "/api/profiles/v1/render-diff",
+    "/api/profiles/v1/select_series",
+    "/api/search",
+    "/api/traces/v1/metrics/query",
+    "/api/traces/v1/metrics/query_range",
+    "/api/traces/v1/search",
+    "/api/traces/v1/trace/{traceId}",
+    "/api/traces/{traceId}",
+    "/api/v1/query",
+    "/api/v1/query_range",
+    "/api/v2/traces/{traceId}",
+    "/loki/api/v1/query",
+    "/loki/api/v1/query_range",
+    "/pyroscope/render",
+    "/pyroscope/render-diff",
+    "/querier.v1.QuerierService/Diff",
+    "/querier.v1.QuerierService/SelectHeatmap",
+    "/querier.v1.QuerierService/SelectMergeProfile",
+    "/querier.v1.QuerierService/SelectMergeStacktraces",
+    "/querier.v1.QuerierService/SelectSeries",
+    "/tempo/api/metrics/query",
+    "/tempo/api/metrics/query_range",
+    "/tempo/api/traces/{traceId}",
+];
+
+/// The most statement ids one line lists; past it, `+<n>`.
+const MAX_QUERY_IDS: usize = 32;
 
 /// `router` with the slow query log on its query routes, unless
 /// `threshold` is `None`.
 pub(crate) fn apply(router: Router<AppState>, threshold: Option<Duration>) -> Router<AppState> {
-    let _ = threshold;
-    router
+    match threshold {
+        None => router,
+        Some(t) => router.layer(axum::middleware::from_fn(move |req, next| {
+            observe(t, req, next)
+        })),
+    }
+}
+
+/// Runs a query route's request inside a record and wraps its body.
+async fn observe(threshold: Duration, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|m| QUERY_ROUTES.binary_search(&m.as_str()).ok())
+        .map(|i| QUERY_ROUTES[i]);
+    let Some(route) = route else {
+        return next.run(req).await;
+    };
+    let start = Instant::now();
+    let record = Arc::new(RequestRecord::new(crate::request_id::current_or_new()));
+    let tenant = req.headers().get(pulsus_model::TENANT_HEADER).cloned();
+    let uri = req.uri().clone();
+    let res = request_record::scope(Arc::clone(&record), next.run(req)).await;
+    let seen = Seen {
+        threshold,
+        start,
+        answered: Instant::now(),
+        record,
+        route,
+        status: res.status().as_u16(),
+        tenant,
+        uri,
+    };
+    res.map(|inner| {
+        Body::new(SlowBody {
+            inner,
+            bytes: 0,
+            seen: Some(seen),
+        })
+    })
+}
+
+/// Notes the request's query text and, for a range request, its range and
+/// step in milliseconds.
+pub(crate) fn note_query(query: &str, range_ms: Option<(i64, i64)>) {
+    request_record::note(|n| {
+        n.query = Some(query.to_string());
+        n.range_ms = range_ms;
+    });
+}
+
+/// Notes the answer's series and points.
+pub(crate) fn note_answer(result: &QueryResult) {
+    if !request_record::active() {
+        return;
+    }
+    let (series, points) = match result {
+        QueryResult::Streams { items, .. } => {
+            (items.len(), items.iter().map(|s| s.entries.len()).sum())
+        }
+        QueryResult::Vector(v) => (v.len(), v.len()),
+        QueryResult::VectorHist(v) => (v.len(), v.len()),
+        QueryResult::Matrix(m) => (m.len(), m.iter().map(|s| s.points.len()).sum()),
+        QueryResult::MatrixHist(m) => (m.len(), m.iter().map(|s| s.points.len()).sum()),
+        QueryResult::Scalar(_) | QueryResult::String(_) => (1, 1),
+    };
+    request_record::note(|n| {
+        n.series = Some(series as u64);
+        n.points = Some(points as u64);
+    });
+}
+
+/// What the layer saw of a request before its body.
+struct Seen {
+    threshold: Duration,
+    start: Instant,
+    /// When the handler answered.
+    answered: Instant,
+    record: Arc<RequestRecord>,
+    route: &'static str,
+    status: u16,
+    tenant: Option<HeaderValue>,
+    uri: Uri,
+}
+
+pin_project_lite::pin_project! {
+    /// The response body: counts its bytes, and checks the request's time
+    /// when it is dropped.
+    struct SlowBody {
+        #[pin]
+        inner: Body,
+        bytes: u64,
+        seen: Option<Seen>,
+    }
+    impl PinnedDrop for SlowBody {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            if let Some(seen) = this.seen.take() {
+                seen.finish(*this.bytes);
+            }
+        }
+    }
+}
+
+impl HttpBody for SlowBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.project();
+        let frame = std::task::ready!(this.inner.poll_frame(cx));
+        if let Some(Ok(f)) = &frame
+            && let Some(data) = f.data_ref()
+        {
+            *this.bytes += data.len() as u64;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// The measured parts of one request's time.
@@ -31,10 +235,172 @@ pub(crate) struct Parts {
     pub(crate) peers: Duration,
 }
 
-/// The `cause` label: the largest part of the request's time.
+impl Parts {
+    /// The total less every measured part, at least 0.
+    fn other(&self) -> Duration {
+        self.total
+            .saturating_sub(self.clickhouse)
+            .saturating_sub(self.eval)
+            .saturating_sub(self.encode)
+            .saturating_sub(self.eval_slot)
+            .saturating_sub(self.memory_slot)
+            .saturating_sub(self.peers)
+    }
+}
+
+/// The `cause` label: the largest part of the request's time, the
+/// unmeasured rest counting as `other`. Bounded: seven values.
 pub(crate) fn cause(parts: &Parts) -> &'static str {
-    let _ = parts;
-    "other"
+    [
+        (parts.clickhouse, "clickhouse"),
+        (parts.eval, "eval"),
+        (parts.encode, "encode"),
+        (parts.eval_slot, "eval_slot"),
+        (parts.memory_slot, "memory_slot"),
+        (parts.peers, "peers"),
+        (parts.other(), "other"),
+    ]
+    .into_iter()
+    .fold((Duration::ZERO, "other"), |best, (d, name)| {
+        if d > best.0 { (d, name) } else { best }
+    })
+    .1
+}
+
+impl Seen {
+    /// Writes the line and counts the request when it took at least the
+    /// threshold; nothing otherwise.
+    fn finish(self, response_bytes: u64) {
+        let total = self.start.elapsed();
+        if total < self.threshold {
+            return;
+        }
+        let notes = self.record.notes();
+        let peers = notes.peers.map_or(Duration::ZERO, |p| p.wait);
+        let parts = Parts {
+            total,
+            clickhouse: notes.statements.iter().map(|s| s.elapsed).sum(),
+            eval: notes.eval,
+            encode: self.answered.elapsed(),
+            eval_slot: notes.eval_slot_wait,
+            memory_slot: notes.memory_slot_wait,
+            peers,
+        };
+        let cause = cause(&parts);
+        let tenant = self
+            .tenant
+            .as_ref()
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+            .unwrap_or_default();
+        let query = notes
+            .query
+            .clone()
+            .or_else(|| url_query(&self.uri))
+            .unwrap_or_else(|| "-".to_string());
+        let (range, step) = notes
+            .range_ms
+            .map_or(("-".to_string(), "-".to_string()), |(r, s)| {
+                (duration_text(r), duration_text(s))
+            });
+        tracing::warn!(
+            total_ms = ms(total),
+            route = %self.route,
+            status = self.status,
+            tenant = ?tenant,
+            query_id = %self.record.id(),
+            range = %range,
+            step = %step,
+            query = ?query,
+            read_cache = %decision_text(notes.read_cache),
+            memory = %decision_text(notes.memory),
+            peers = ?peers_text(&notes),
+            peers_ms = ms(peers),
+            eval_slot_ms = ms(parts.eval_slot),
+            memory_slot_ms = ms(parts.memory_slot),
+            ch_statements = notes.statements.len(),
+            ch_ms = ms(parts.clickhouse),
+            ch_rows = notes.statements.iter().map(|s| s.rows).sum::<u64>(),
+            ch_bytes = notes.statements.iter().map(|s| s.bytes).sum::<u64>(),
+            ch_query_ids = %query_ids_text(&notes),
+            eval_ms = ms(parts.eval),
+            encode_ms = ms(parts.encode),
+            other_ms = ms(parts.other()),
+            series = %count_text(notes.series),
+            points = %count_text(notes.points),
+            response_bytes,
+            cause = %cause,
+            "slow_query"
+        );
+        metrics::counter!("pulsus_slow_queries_total", "cause" => cause).increment(1);
+    }
+}
+
+fn ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// `ms` in the largest of `h`, `m`, `s` and `ms` that divides it.
+fn duration_text(ms: i64) -> String {
+    match ms {
+        0 => "0s".to_string(),
+        m if m % 3_600_000 == 0 => format!("{}h", m / 3_600_000),
+        m if m % 60_000 == 0 => format!("{}m", m / 60_000),
+        m if m % 1_000 == 0 => format!("{}s", m / 1_000),
+        m => format!("{m}ms"),
+    }
+}
+
+fn decision_text(d: Option<Decision>) -> String {
+    match d {
+        None => "-".to_string(),
+        Some(Decision {
+            outcome,
+            reason: None,
+        }) => outcome.to_string(),
+        Some(Decision {
+            outcome,
+            reason: Some(r),
+        }) => format!("{outcome}({r})"),
+    }
+}
+
+fn peers_text(notes: &Notes) -> String {
+    match notes.peers {
+        None => "-".to_string(),
+        Some(p) if p.ending == "not_ready" => p.ending.to_string(),
+        Some(p) => format!("{}/{} {}", p.answered, p.asked, p.ending),
+    }
+}
+
+fn query_ids_text(notes: &Notes) -> String {
+    if notes.statements.is_empty() {
+        return "-".to_string();
+    }
+    let mut out: Vec<&str> = notes
+        .statements
+        .iter()
+        .take(MAX_QUERY_IDS)
+        .map(|s| s.query_id.as_str())
+        .collect();
+    let more = notes.statements.len().saturating_sub(MAX_QUERY_IDS);
+    let extra = format!("+{more}");
+    if more > 0 {
+        out.push(&extra);
+    }
+    out.join(",")
+}
+
+fn count_text(n: Option<u64>) -> String {
+    n.map_or_else(|| "-".to_string(), |n| n.to_string())
+}
+
+/// The URL's `query` or `q` parameter, decoded.
+fn url_query(uri: &Uri) -> Option<String> {
+    let pairs = crate::prom_api::params::parse_pairs(uri.query()?);
+    pairs
+        .into_iter()
+        .find(|(k, v)| (k == "query" || k == "q") && !v.is_empty())
+        .map(|(_, v)| v)
 }
 
 #[cfg(test)]
@@ -269,6 +635,10 @@ mod tests {
     #[test]
     fn every_query_route_is_a_mounted_template() {
         assert!(QUERY_ROUTES.len() >= 30, "{}", QUERY_ROUTES.len());
+        assert!(
+            QUERY_ROUTES.windows(2).all(|w| w[0] < w[1]),
+            "in byte order, for the binary search"
+        );
         for r in QUERY_ROUTES {
             assert!(
                 crate::request_metrics::ROUTE_TEMPLATES.contains(r),

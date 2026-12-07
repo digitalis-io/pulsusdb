@@ -652,5 +652,7 @@ async fn a_logql_range_request_logs_where_its_time_went() {
     let ids: Vec<String> = (1..=n).map(|i| format!("{id}-s{i}")).collect();
     assert_eq!(text(&f, "ch_query_ids"), ids.join(","), "{f:?}");
     assert_eq!(num(&f, "series"), 1, "{f:?}");
-    assert_eq!(num(&f, "points"), 5, "{f:?}");
+    let entries = r.body.matches("\"line ").count() as u64;
+    assert!(entries > 0, "{}", r.body);
+    assert_eq!(num(&f, "points"), entries, "{f:?}");
 }

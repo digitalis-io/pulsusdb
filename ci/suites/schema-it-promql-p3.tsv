@@ -13,3 +13,7 @@ promql_recent_coverage_alloc	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HT
 # Issue #917 part 2: three `pulsusdb` processes that answer instant queries
 # from each other's memory, and one without, bodies compared byte for byte.
 promql_recent_cluster_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_recent_cluster_live -p pulsus-server --test promql_recent_cluster_live
+# Issue #956: the slow query log's line, through the binary, for a PromQL
+# range request, a read-cache hit, an instant request from memory and a
+# LogQL range request.
+slow_query_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run slow_query_live -p pulsus-server --test slow_query_live

@@ -199,6 +199,11 @@ pub(crate) fn build_router(state: AppState, config: &Config) -> Result<Router, S
         authed = authed.layer(auth);
     }
 
+    // Issue #956: the slow query log, outside the deadline so a request it
+    // ends is still logged, and inside the request id, which its statements'
+    // `query_id`s are numbered under.
+    authed = crate::slow_query::apply(authed, config.slow_query_threshold.map(|t| t.0));
+
     // Issue #614: outside the deadline and the authentication layer, so
     // their `503`, `408` and `401` carry the request's id as well.
     authed = authed.layer(axum::middleware::from_fn(crate::request_id::stamp));

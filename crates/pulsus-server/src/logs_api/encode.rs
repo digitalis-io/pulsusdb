@@ -1462,6 +1462,7 @@ pub(crate) fn query_response_warned(
     encoding_flags: &[String],
 ) -> Response {
     let warns = warnings_suffix(warnings);
+    crate::slow_query::note_answer(&result);
     match result {
         QueryResult::Streams { mut items, partial } => {
             items.sort_by(|a, b| {

@@ -750,6 +750,12 @@ impl ReadCache {
         if let Some(r) = reason {
             self.metrics.bypass_reasons[r.index()].fetch_add(1, Ordering::Relaxed);
         }
+        // Issue #956: the request's outcome, for the slow query log.
+        let decision = pulsus_clickhouse::request_record::Decision {
+            outcome: header.as_str(),
+            reason: reason.map(BypassReason::as_str),
+        };
+        pulsus_clickhouse::request_record::note(|n| n.read_cache = Some(decision));
     }
 
     /// Counts a request that bypassed the cache before reaching it.

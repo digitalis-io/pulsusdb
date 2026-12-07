@@ -42,8 +42,10 @@ pub struct Config {
     pub compat_endpoints: bool,
     pub cors_origin: String,
     pub query_timeout: HumanDuration,
-    /// `PULSUS_SLOW_QUERY_THRESHOLD` (issue #956).
-    #[serde(skip)]
+    /// `PULSUS_SLOW_QUERY_THRESHOLD` (issue #956): a query request that
+    /// takes at least this long writes one `slow_query` log line; `None`
+    /// (`off`) writes none.
+    #[serde(with = "crate::units::off_or_duration")]
     pub slow_query_threshold: Option<HumanDuration>,
     /// `PULSUS_TLS_CERT` (issue #174): path to a PEM certificate chain
     /// (leaf first) for the HTTP listener. Both `tls_cert` and `tls_key`

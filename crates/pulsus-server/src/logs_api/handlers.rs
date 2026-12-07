@@ -373,6 +373,13 @@ async fn query_range_impl(
     // 400 at request parsing with Loki's exact message (the engine keeps its
     // `MetricBuckets` guard as a defense-in-depth backstop).
     params::ensure_range_resolution(start_ns, end_ns, step_ns)?;
+    crate::slow_query::note_query(
+        query,
+        Some((
+            (end_ns - start_ns) / 1_000_000,
+            (step_ns / 1_000_000) as i64,
+        )),
+    );
     let limit = params::parse_limit(params::get(&pairs, "limit"))?;
     let direction = params::parse_direction(params::get(&pairs, "direction"))?;
     let query_params = QueryParams {
@@ -447,6 +454,7 @@ async fn query_impl(
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
     let expr = super::parse_logql(query)?;
+    crate::slow_query::note_query(query, None);
     let at_ns = match params::get(&pairs, "time") {
         Some(v) => params::parse_ts(v)?,
         None => params::now_ns(),

@@ -710,6 +710,7 @@ pub(crate) fn query_response_annotated(
         annotations.plain_warning(TRUNCATION_WARNING);
     }
     let annos = annotations_suffix(query, &annotations, shape.stats_requested);
+    crate::slow_query::note_answer(&result);
     match result {
         QueryResult::Vector(mut items) => {
             if !ordered {

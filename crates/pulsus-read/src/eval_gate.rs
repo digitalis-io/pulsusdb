@@ -127,7 +127,10 @@ impl EvalGate {
             .acquire_owned()
             .await
             .expect("eval-gate semaphore is never closed");
-        self.add_wait_nanos(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        let waited = started.elapsed();
+        self.add_wait_nanos(waited.as_nanos().min(u128::from(u64::MAX)) as u64);
+        // Issue #956: the request's own wait, for the slow query log.
+        pulsus_clickhouse::request_record::note(|n| n.eval_slot_wait += waited);
         drop(guard);
         permit
     }
@@ -157,11 +160,20 @@ impl EvalGate {
         T: Send + 'static,
     {
         let permit = self.acquire().await;
-        tokio::task::spawn_blocking(move || {
+        // Issue #956: the evaluation's time, for the slow query log; one
+        // clock read each side, only inside a slow-query record.
+        let started = pulsus_clickhouse::request_record::current()
+            .map(|record| (record, std::time::Instant::now()));
+        let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             f()
         })
-        .await
+        .await;
+        if let Some((record, started)) = started {
+            let took = started.elapsed();
+            record.note(|n| n.eval += took);
+        }
+        result
     }
 
     /// Snapshots the gate for `/metrics` (see [`EvalGateSnapshot`]).

@@ -180,6 +180,7 @@ async fn query_impl(
     deadline_at: Option<i64>,
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
+    crate::slow_query::note_query(query, None);
     let expr = pulsus_promql::parse(query)?;
     let at_ms = match params::nonempty(&pairs, "time") {
         Some(v) => params::parse_time(v)?,
@@ -290,6 +291,7 @@ async fn query_range_impl(
         params::parse_step(params::get(&pairs, "step").ok_or(ParamError::MissingParam("step"))?)?;
     // Checked before any engine/ClickHouse call (architect plan AC).
     params::check_range(start_ms, end_ms, step_ms)?;
+    crate::slow_query::note_query(query, Some((end_ms - start_ms, step_ms)));
     // Issue #471 M2 — see `query_impl` for why this is parsed here.
     let requested = match params::nonempty(&pairs, "timeout") {
         Some(v) => Some(params::parse_timeout(v)?),

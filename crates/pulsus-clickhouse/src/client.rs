@@ -428,11 +428,28 @@ impl ChClient {
         sql: &str,
         s: &QuerySettings,
     ) -> Result<ChRowStream<'_, R>, ChError> {
+        // Issue #956: inside a slow-query record, the statement is timed from
+        // its lease request and given a `query_id` when it has none.
+        let noted = crate::request_record::current().map(|record| {
+            let query_id = s
+                .get("query_id")
+                .map_or_else(|| record.next_query_id(), str::to_string);
+            NotedStatement {
+                record,
+                query_id,
+                started: std::time::Instant::now(),
+                ended: None,
+            }
+        });
         let conn = self.lease_read().await?;
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
         // single testable `read_settings_of`.
         let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
+        let settings = match &noted {
+            Some(n) if s.get("query_id").is_none() => settings.set("query_id", n.query_id.as_str()),
+            _ => settings,
+        };
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch::<R>()?;
@@ -442,6 +459,7 @@ impl ChClient {
             done: false,
             timeout: self.default_timeout,
             conn,
+            noted,
         })
     }
 
@@ -563,9 +581,46 @@ pub struct ChRowStream<'a, R> {
     done: bool,
     timeout: Duration,
     conn: PooledConn<'a>,
+    /// Issue #956: the statement, when a slow-query record is in scope;
+    /// noted when the stream is dropped.
+    noted: Option<NotedStatement>,
+}
+
+/// A statement sent inside a slow-query record.
+struct NotedStatement {
+    record: Arc<crate::request_record::RequestRecord>,
+    query_id: String,
+    started: std::time::Instant,
+    /// When the last row, an error or the deadline ended the stream.
+    ended: Option<std::time::Instant>,
+}
+
+impl<R> Drop for ChRowStream<'_, R> {
+    fn drop(&mut self) {
+        if let Some(n) = self.noted.take() {
+            let statement = crate::request_record::Statement {
+                query_id: n.query_id,
+                elapsed: n
+                    .ended
+                    .unwrap_or_else(std::time::Instant::now)
+                    .saturating_duration_since(n.started),
+                rows: self.cursor.returned_rows(),
+                bytes: self.cursor.received_bytes(),
+            };
+            n.record.note(|notes| notes.statements.push(statement));
+        }
+    }
 }
 
 impl<R> ChRowStream<'_, R> {
+    /// The stream is over: its last row, an error or the deadline.
+    fn finish(&mut self) {
+        self.done = true;
+        if let Some(n) = &mut self.noted {
+            n.ended.get_or_insert_with(std::time::Instant::now);
+        }
+    }
+
     /// The server-reported number of bytes read by the query so far,
     /// from ClickHouse's `X-ClickHouse-Summary` (`Option::None` until a
     /// summary frame has been observed). The clickhouse 0.15.1 crate
@@ -601,7 +656,7 @@ where
         // interrupt a stalled read even if the cursor itself would never
         // wake the task on its own.
         if this.deadline.as_mut().poll(cx).is_ready() {
-            this.done = true;
+            this.finish();
             return Poll::Ready(Some(Err(ChError::Timeout(format!(
                 "query_stream exceeded {:?}",
                 this.timeout
@@ -612,7 +667,7 @@ where
         match Stream::poll_next(cursor, cx) {
             Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(Ok(row))),
             Poll::Ready(Some(Err(e))) => {
-                this.done = true;
+                this.finish();
                 let err = ChError::from(e);
                 // A server failure mid-stream demotes this endpoint and marks
                 // the read request (issue #803; no-op for timeouts, decode
@@ -624,7 +679,7 @@ where
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(None) => {
-                this.done = true;
+                this.finish();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
