@@ -183,7 +183,7 @@ A run's rows reach the level's stage in the same insert block, so they share one
 The first level reads `metric_landing` by sample time, so landing is keyed by the 5-minute block of the sample time, `intDiv(unix_milli, 300000)`, after `kind`, whatever the set (`schema/schema.sql:291`):
 
 ```sql
-ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, received_ms, 0), metric_name, fingerprint, unix_milli)
+ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, intDiv(received_ms, 60000), 0), metric_name, fingerprint, unix_milli)
 ```
 
 Its partition and expiry are those it had before. The cost is §6.1's: landing is 1.30 times its size on the earlier key, `(org_id, kind, metric_name, fingerprint, unix_milli)`, at a 15 s scrape and 2.73 times at 60 s.

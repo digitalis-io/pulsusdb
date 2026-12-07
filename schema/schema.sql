@@ -288,7 +288,7 @@ CREATE TABLE IF NOT EXISTS {{db}}.metric_landing{{on_cluster}}
 --@single  ENGINE = MergeTree
 --@cluster ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/{{db}}.metric_landing', '{replica}')
 PARTITION BY toStartOfHour(fromUnixTimestamp64Milli(received_ms))
-ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, received_ms, 0), metric_name, fingerprint, unix_milli)
+ORDER BY (kind, intDiv(unix_milli, 300000), org_id, if(kind = 2, intDiv(received_ms, 60000), 0), metric_name, fingerprint, unix_milli)
 TTL toDateTime(least(intDiv(received_ms, 1000) + ({{metrics_landing_retention_hours}} * 3600), 4294967295))
 --@single  SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600, index_granularity = 8192, min_columns_to_activate_adaptive_write_buffer = 1, non_replicated_deduplication_window = {{metrics_dedup_window}}{{storage_policy_local}};
 --@cluster SETTINGS old_parts_lifetime = 60, min_compressed_bytes_to_fsync_after_merge = 1, min_compressed_bytes_to_fsync_after_fetch = 1, ttl_only_drop_parts = 1, merge_with_ttl_timeout = 3600, index_granularity = 8192, min_columns_to_activate_adaptive_write_buffer = 1, replicated_deduplication_window = {{metrics_dedup_window}}, replicated_deduplication_window_seconds = {{dedup_window_seconds}}{{storage_policy_local}};
