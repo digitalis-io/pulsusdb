@@ -188,6 +188,14 @@ async fn a_failed_feed_keeps_the_header_and_the_next_feed_reads_from_the_old_wat
         "pass 3 reads from pass 1's watermark less the overlap: {}",
         third[0]
     );
+    assert!(
+        third[0].contains(&format!(
+            "(received_ms >= {} OR received_ms < ",
+            watermark - 30_000
+        )),
+        "pass 3's fresh range starts 30 s before pass 1's watermark: {}",
+        third[0]
+    );
 }
 
 fn l0() -> Levels {

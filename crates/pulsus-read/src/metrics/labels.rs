@@ -87,9 +87,9 @@ pub struct LabelCacheConfig {
     /// rows — the series registrations — every pass after the build reads
     /// (issue #880).
     pub landing_table: String,
-    /// How far before its watermark a feed starts reading (issue #880):
-    /// `CLAIM_INSERT_BOUND + PULSUS_QUERY_TIMEOUT + 60 s`, the bound on how
-    /// late a registration becomes readable after the writer stamps it.
+    /// How far before its watermark a feed starts reading, and how far behind the pass its
+    /// settled slice runs (issues #880, #913): `CLAIM_INSERT_BOUND + PULSUS_QUERY_TIMEOUT + 60 s`,
+    /// the bound on how late a registration becomes readable after the writer stamps it.
     pub feed_overlap_ms: i64,
 }
 
