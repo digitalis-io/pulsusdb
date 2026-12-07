@@ -95,6 +95,11 @@ pub(crate) fn next_own_at(
     due_at.max(retry_at)
 }
 
+/// Issue #946: how often a follower's refresh loop polls its source.
+pub(crate) fn poll_every(ttl: Duration) -> Duration {
+    ttl.min(FOLLOW_EVERY).max(Duration::from_millis(1))
+}
+
 /// Issue #946: when the refresh loop next wakes, unix milliseconds: the
 /// next poll, or the earliest tenant's [`next_own_at`] when that comes
 /// first; a time already past (`now_ms` or before) wakes it at once.
@@ -370,7 +375,7 @@ pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<(
     tokio::spawn(async move {
         if let Some(peers) = cache.peers.as_ref().map(|link| Arc::clone(&link.peers)) {
             peers.wait_first_round().await;
-            let poll_ms = ttl.min(FOLLOW_EVERY).as_millis().max(1) as i64;
+            let poll_ms = poll_every(ttl).as_millis().max(1) as i64;
             let mut next_poll = now_unix_ms();
             loop {
                 let now = now_unix_ms();
@@ -560,6 +565,43 @@ mod tests {
                 generation += 1;
                 watermark = now + 3;
                 starts.push(watermark);
+            }
+        }
+    }
+
+    /// **U20 (issue #946, addendum 4).** The source passes every TTL + 3
+    /// ms, each pass committing 100 ms after it starts. A follower polls
+    /// every [`poll_every`] from any phase, and at each poll copies the
+    /// newest committed pass, the copy taking 50 ms. At every poll its
+    /// copy is younger than 2 × TTL, so it never falls due.
+    #[test]
+    fn a_follower_copies_before_its_deadline_at_any_poll_phase() {
+        let (d, c) = (100, 50);
+        for ttl in [2_000i64, 60_000] {
+            let poll = poll_every(Duration::from_millis(ttl as u64)).as_millis() as i64;
+            let period = ttl + 3;
+            let end = 20 * period;
+            for phase in (0..poll).step_by(10) {
+                // The watermark the follower holds, and when its copy lands.
+                let mut held: Option<(i64, i64)> = None;
+                let mut t = phase;
+                while t <= end {
+                    if let Some((w, landed)) = held {
+                        if landed <= t {
+                            assert!(
+                                t - w < 2 * ttl,
+                                "TTL {ttl}, phase {phase}: at {t} the copy of {w} is {} ms old",
+                                t - w
+                            );
+                        }
+                    }
+                    // The newest pass committed by now: started at 3 + k * period.
+                    if t >= 3 + d {
+                        let k = (t - 3 - d) / period;
+                        held = Some((3 + k * period, t + c));
+                    }
+                    t += poll;
+                }
             }
         }
     }
