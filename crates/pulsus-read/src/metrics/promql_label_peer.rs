@@ -102,8 +102,8 @@ pub enum SectionOutcome {
     /// A delta raised a series this server does not hold: nothing was
     /// committed and the next ask is for all of it.
     Missing,
-    /// The source's covered-from edge is after this server's window: the
-    /// copy is not applied, and this tenant reads ClickHouse itself.
+    /// The source's cache window is not this server's: the copy is not
+    /// applied, and this tenant reads ClickHouse itself.
     Narrow,
     /// The section did not decode, or the answer it came in was refused.
     Failed,
@@ -546,7 +546,8 @@ enum Read1 {
     Pending(Header, Kind),
     /// A delta raised a series this server does not hold.
     Missing,
-    /// The copy does not cover this server's window; nothing was applied.
+    /// The source's cache window is not this server's; nothing was
+    /// applied.
     Narrow,
 }
 
@@ -557,8 +558,10 @@ enum Read1 {
 /// With no position asked, only absent, behind or a full copy is
 /// accepted; with one, an unchanged must name that pass and a delta a
 /// later pass of the same epoch. A copy must start no earlier than the
-/// asker's watermark. A copy whose covered-from edge is after
-/// `window_ms` before its watermark is read but not applied.
+/// asker's watermark. A copy from a source whose cache window is not
+/// `window_ms`, this server's, is read but not applied: a narrower one
+/// lacks series this server lists, and a wider one holds series it does
+/// not.
 fn read_section(
     slot: &TenantCache,
     asked: &ReqTenant,
@@ -592,8 +595,7 @@ fn read_section(
     } else {
         Kind::Delta
     };
-    let covers =
-        header.covered_from_ms <= super::refresh::lower_bound_ms(header.watermark_ms, window_ms);
+    let covers = header.window_ms == window_ms;
     let declared = read_u32(r)?;
     let mut left = declared as usize;
     let mut batch: Vec<Record> = Vec::with_capacity(left.min(APPLY_BATCH_ROWS));

@@ -999,9 +999,8 @@ pub(crate) struct TenantCache {
     pub(crate) failed_at_ms: std::sync::atomic::AtomicI64,
     /// Issue #946: when this tenant's cache was opened, unix milliseconds.
     pub(crate) opened_ms: i64,
-    /// Issue #946: the source's last copy did not cover this server's
-    /// window, so this tenant reads ClickHouse itself on a source's
-    /// schedule.
+    /// Issue #946: the source's last copy came from another cache window,
+    /// so this tenant reads ClickHouse itself on a source's schedule.
     pub(crate) own_only: std::sync::atomic::AtomicBool,
 }
 
@@ -1248,8 +1247,8 @@ impl LabelCache {
     }
 
     /// Issue #946: when `slot` next reads ClickHouse itself
-    /// ([`super::refresh::next_own_at`]); a tenant whose source's copy did
-    /// not cover this server's window passes as a source does.
+    /// ([`super::refresh::next_own_at`]); a tenant whose source's copy came
+    /// from another cache window passes as a source does.
     pub(crate) fn next_own_at(&self, slot: &TenantCache, is_source: bool) -> i64 {
         let is_source = is_source || slot.own_only.load(Ordering::Relaxed);
         let (generation, watermark_ms) = {
