@@ -589,14 +589,14 @@ mod tests {
                 let mut held: Option<(i64, i64)> = None;
                 let mut t = phase;
                 while t <= end {
-                    if let Some((w, landed)) = held {
-                        if landed <= t {
-                            assert!(
-                                t - w < 2 * ttl,
-                                "TTL {ttl}, phase {phase}: at {t} the copy of {w} is {} ms old",
-                                t - w
-                            );
-                        }
+                    if let Some((w, landed)) = held
+                        && landed <= t
+                    {
+                        assert!(
+                            t - w < 2 * ttl,
+                            "TTL {ttl}, phase {phase}: at {t} the copy of {w} is {} ms old",
+                            t - w
+                        );
                     }
                     // The newest pass committed by now: started at 3 + k * period.
                     if t >= 3 + d {
