@@ -49,7 +49,7 @@ use super::compile;
 use super::labels::{LabelledResolution, MetricSeriesGroup, MultiMetricResolution};
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::sample_rows::{
-    HistSampleRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow, SampleRow,
+    HistSampleRow, MergedPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow, SampleRow,
 };
 use super::sample_sql;
 use crate::compile::fold::Pred;
@@ -1943,13 +1943,32 @@ impl MetricsEngine {
         // concurrently with every other selector's fetch. Their rows are
         // charged to the SAME `budget`, per drained row, inside the
         // same drain loop.
-        let fetches = plan
-            .selectors
-            .iter()
-            .zip(fetch_plans)
-            .map(|(sel, fetch_plan)| {
-                self.execute_fetch_plan(tenant, sel, fetch_plan, budget, scope)
-            });
+        // Issue #904 part 4: a request of listed reads sends them as one
+        // statement first; each such read then takes its rows from it.
+        let mut merged = self
+            .read_listed_together(
+                tenant,
+                &fetch_plans,
+                !pending.is_empty(),
+                budget,
+                explain.as_deref_mut(),
+            )
+            .await?;
+        let fetches =
+            plan.selectors
+                .iter()
+                .zip(fetch_plans)
+                .enumerate()
+                .map(|(i, (sel, fetch_plan))| {
+                    self.execute_fetch_plan(
+                        tenant,
+                        sel,
+                        fetch_plan,
+                        merged[i].take(),
+                        budget,
+                        scope,
+                    )
+                });
         let pushes = pending.into_iter().map(|p| self.run_push(p, budget));
         let (fetched, pushed) = join(join_all(fetches), join_all(pushes)).await;
 
@@ -2105,6 +2124,7 @@ impl MetricsEngine {
                     tenant,
                     &plan.selectors[*selector],
                     fetch_plan,
+                    None,
                     budget,
                     scope,
                 )
@@ -2713,6 +2733,61 @@ impl MetricsEngine {
         ))
     }
 
+    /// Issue #904 part 4: a request's listed reads as one statement
+    /// ([`merged_listed_read`]). One entry per plan: `None` for a read sent
+    /// as today, else the read's paired rows, in the statement's order —
+    /// `Some` and empty for a read that returned none, so it is not sent
+    /// again. Every row is charged to `budget`, a row two reads hold twice.
+    async fn read_listed_together(
+        &self,
+        tenant: &Tenant,
+        plans: &[SelectorFetchPlan],
+        pushed: bool,
+        budget: &SampleBudget,
+        explain: Option<&mut PlanExplain>,
+    ) -> Result<Vec<Option<Vec<PairedSampleRow>>>, ReadError> {
+        let mut out: Vec<Option<Vec<PairedSampleRow>>> = (0..plans.len()).map(|_| None).collect();
+        let Some((selectors, sql)) = merged_listed_read(
+            tenant,
+            &self.config.samples_table,
+            &self.config.hist_samples_table,
+            plans,
+            pushed,
+            self.statement_cap,
+        ) else {
+            return Ok(out);
+        };
+        for &selector in &selectors {
+            out[selector] = Some(Vec::new());
+        }
+        if let Some(e) = explain {
+            e.push(
+                "combined_read",
+                sql.clone(),
+                Some(format!(
+                    "issue #904 part 4: {} listed reads in one statement",
+                    selectors.len()
+                )),
+            );
+        }
+        let rows = self
+            .fetch_sample_rows::<MergedPairedRow>(sql, budget)
+            .await?;
+        for row in rows {
+            let (part, paired) = row.into_paired();
+            let Some(read) = selectors
+                .get(usize::from(part))
+                .and_then(|&selector| out[selector].as_mut())
+            else {
+                return Err(ReadError::NamelessSelectorUnresolvable {
+                    reason: "issue #904 part 4: a merged row names no read".into(),
+                });
+            };
+            read.push(paired);
+        }
+        Ok(out)
+    }
+
     /// Executes one selector's already-built [`SelectorFetchPlan`]: the
     /// cache-hit path fetches every chunk's pre-built SQL concurrently;
     /// the `SqlFallback` path issues the single nested-subquery sample
@@ -2730,6 +2805,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         sel: &SelectorSpec,
         fetch_plan: SelectorFetchPlan,
+        read: Option<Vec<PairedSampleRow>>,
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<FetchedWithTrace, ReadError> {
@@ -2756,11 +2832,20 @@ impl MetricsEngine {
                 let metric_name = concrete_name(sel)?;
                 // #835 addendum: each statement holds both parts; past the
                 // text limit the chunks run concurrently, merged in
-                // dispatch order, which is fingerprint order.
-                let paired = fetch_all_concurrently(sqls, |sql| {
-                    self.fetch_sample_rows::<PairedSampleRow>(sql, budget)
-                })
-                .await?;
+                // dispatch order, which is fingerprint order. Issue #904
+                // part 4: or the request's merged statement read them.
+                let paired = match read {
+                    Some(rows) => rows,
+                    None => {
+                        fetch_all_concurrently(sqls, |sql| {
+                            self.fetch_sample_rows::<PairedSampleRow>(sql, budget)
+                        })
+                        .await?
+                    }
+                };
+                if let Some(p) = &self.split_probe {
+                    p(sel.id, &paired)
+                }
                 let (rows, hist_rows) = split_paired(paired);
                 group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
             }
@@ -2853,8 +2938,10 @@ impl MetricsEngine {
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
-                        let paired: Vec<PairedSampleRow> =
-                            self.fetch_rows_with(sql, &settings, Some(budget)).await?;
+                        let paired: Vec<PairedSampleRow> = match read {
+                            Some(rows) => rows,
+                            None => self.fetch_rows_with(sql, &settings, Some(budget)).await?,
+                        };
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
@@ -5433,18 +5520,75 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Issue #904 part 4: the most listed reads one statement carries, one bit
+/// each of a series' `UInt64` mask.
+const MAX_MERGED_READS: usize = 64;
+
 /// Issue #904 part 4: a request's listed reads as one statement — each
-/// part's selector and the statement's text — or `None` when the request
-/// is sent as today.
+/// part's selector and [`sample_sql::paired_fetch_merged`]'s text — or
+/// `None` when the request is sent as today: a pushed node is pending, a
+/// read is not one listed statement (`Empty` reads and listed reads with
+/// no series are left out), fewer than 2 or more than
+/// [`MAX_MERGED_READS`] reads remain, or the text reaches `cap`.
 fn merged_listed_read(
-    _tenant: &Tenant,
-    _samples_table: &str,
-    _hist_table: &str,
-    _plans: &[SelectorFetchPlan],
-    _pushed: bool,
-    _cap: u64,
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_table: &str,
+    plans: &[SelectorFetchPlan],
+    pushed: bool,
+    cap: u64,
 ) -> Option<(Vec<SelectorId>, String)> {
-    None
+    if pushed {
+        return None;
+    }
+    let sorted = |fps: Vec<Fingerprint>| {
+        let mut fps = fps;
+        fps.sort_unstable();
+        sql_literals(&fps)
+    };
+    let mut selectors: Vec<SelectorId> = Vec::new();
+    let mut lists: Vec<(Vec<FpLiteral>, (i64, i64))> = Vec::new();
+    for (selector, plan) in plans.iter().enumerate() {
+        match plan {
+            SelectorFetchPlan::Empty => continue,
+            SelectorFetchPlan::Chunks { sqls, .. } if sqls.is_empty() => continue,
+            SelectorFetchPlan::Chunks {
+                sqls,
+                labels_by_fp,
+                window,
+            } if sqls.len() == 1 => {
+                lists.push((sorted(labels_by_fp.keys().copied().collect()), *window));
+            }
+            SelectorFetchPlan::Multi {
+                sql: MultiSql::One(_),
+                labels_by,
+                nested: false,
+                window,
+            } => {
+                lists.push((sorted(labels_by.keys().copied().collect()), *window));
+            }
+            _ => return None,
+        }
+        selectors.push(selector);
+        if lists.len() > MAX_MERGED_READS {
+            return None;
+        }
+    }
+    if lists.len() < 2 {
+        return None;
+    }
+    let parts: Vec<sample_sql::PairedPart<'_>> = lists
+        .iter()
+        .map(
+            |(fps, (lower_excl_ms, upper_incl_ms))| sample_sql::PairedPart {
+                fps,
+                lower_excl_ms: *lower_excl_ms,
+                upper_incl_ms: *upper_incl_ms,
+            },
+        )
+        .collect();
+    let sql = sample_sql::paired_fetch_merged(tenant, samples_table, hist_table, &parts);
+    fits_text(&sql, cap).then_some((selectors, sql))
 }
 
 /// #835 addendum: the statements a listed selector's read sends: one paired

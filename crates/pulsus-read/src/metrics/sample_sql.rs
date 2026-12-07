@@ -243,14 +243,158 @@ pub struct PairedPart<'a> {
     pub upper_incl_ms: i64,
 }
 
-/// Issue #904 part 4: a request's listed reads as one statement.
+/// Issue #904 part 4: a request's listed reads as one statement — one
+/// float branch and one histogram branch, each with [`paired_fetch`]'s
+/// order, each scanning every window's series over that window once.
+/// Every row carries `part`, the position in `parts` of a read that holds
+/// its series and whose window holds its time; a row two reads hold is
+/// returned once for each.
+///
+/// The windows are numbered `w` in first-appearance order; `ids{w}` is the
+/// ascending union of its reads' series. **Parts form**, with one window
+/// and no series in two reads: `ids` and `parts`, each series' read, and
+/// the tag `transform(fingerprint, ids, parts, toUInt16(0))`. **Mask
+/// form**, otherwise: `masks{w}`, a `UInt64` per series of `ids{w}` with
+/// bit `k` set for each read `k` of window `w` that holds it, and an
+/// `ARRAY JOIN` over the set bits of the row's mask.
 pub fn paired_fetch_merged(
-    _tenant: &Tenant,
-    _samples_table: &str,
-    _hist_table: &str,
-    _parts: &[PairedPart<'_>],
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_table: &str,
+    parts: &[PairedPart<'_>],
 ) -> String {
-    String::new()
+    use std::collections::BTreeMap;
+
+    use super::rollup::HIST_TUPLE;
+    let org = tenant.sql_literal();
+    let hist_columns = HIST_VALUE_COLUMNS
+        .split(", ")
+        .map(|c| format!("hs.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Each window and the reads of it, by series: bit `k` for read `k`.
+    let mut windows: Vec<((i64, i64), BTreeMap<FpLiteral, u64>)> = Vec::new();
+    for (k, part) in parts.iter().enumerate() {
+        let window = (part.lower_excl_ms, part.upper_incl_ms);
+        let at = match windows.iter().position(|(w, _)| *w == window) {
+            Some(at) => at,
+            None => {
+                windows.push((window, BTreeMap::new()));
+                windows.len() - 1
+            }
+        };
+        for lit in part.fps {
+            *windows[at].1.entry(*lit).or_default() |= 1u64 << k;
+        }
+    }
+    let ids = |series: &BTreeMap<FpLiteral, u64>| {
+        render_fingerprint_array(&series.keys().copied().collect::<Vec<_>>())
+    };
+    let numbers = |values: Vec<String>| values.join(", ");
+    let in_window = |col: &str, (lo, hi): (i64, i64)| format!("{col} > {lo} AND {col} <= {hi}");
+
+    if let [(window, series)] = windows.as_slice()
+        && series.values().all(|m| m.count_ones() == 1)
+    {
+        let with = format!(
+            "WITH {} AS ids, CAST([{}], 'Array(UInt16)') AS parts",
+            ids(series),
+            numbers(
+                series
+                    .values()
+                    .map(|m| m.trailing_zeros().to_string())
+                    .collect()
+            )
+        );
+        let float_window = in_window("unix_milli", *window);
+        let hist_window = in_window("hs.unix_milli", *window);
+        return format!(
+            "({with}\n\
+SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM {samples_table}\n\
+WHERE org_id = {org} AND {float_window} AND has(ids, fingerprint)\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+({with}\n\
+SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+FROM {hist_table} AS hs\n\
+WHERE hs.org_id = {org} AND {hist_window} AND has(ids, hs.fingerprint)\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+        );
+    }
+
+    let with = format!(
+        "WITH {}",
+        windows
+            .iter()
+            .enumerate()
+            .map(|(w, (_, series))| {
+                format!(
+                    "{} AS ids{w}, CAST([{}], 'Array(UInt64)') AS masks{w}",
+                    ids(series),
+                    numbers(series.values().map(u64::to_string).collect())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    // The row's mask, `bitOr` left to right over the windows, and the
+    // filter, the `OR` over the windows; `prefix` is the table's alias.
+    let mask = |prefix: &str| {
+        let id_col = format!("{prefix}fingerprint");
+        let time = format!("{prefix}unix_milli");
+        windows
+            .iter()
+            .enumerate()
+            .map(|(w, (window, _))| {
+                format!(
+                    "if({}, transform({id_col}, ids{w}, masks{w}, toUInt64(0)), toUInt64(0))",
+                    in_window(&time, *window)
+                )
+            })
+            .reduce(|a, b| format!("bitOr({a}, {b})"))
+            .unwrap_or_else(|| "toUInt64(0)".to_string())
+    };
+    let filter = |prefix: &str| {
+        let id_col = format!("{prefix}fingerprint");
+        let time = format!("{prefix}unix_milli");
+        windows
+            .iter()
+            .enumerate()
+            .map(|(w, (window, _))| {
+                format!("({} AND has(ids{w}, {id_col}))", in_window(&time, *window))
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    let n = parts.len();
+    let (float_mask, float_filter) = (mask(""), filter(""));
+    let (hist_mask, hist_filter) = (mask("hs."), filter("hs."));
+    let float_filter = if windows.len() == 1 {
+        float_filter
+    } else {
+        format!("({float_filter})")
+    };
+    let hist_filter = if windows.len() == 1 {
+        hist_filter
+    } else {
+        format!("({hist_filter})")
+    };
+    format!(
+        "({with}\n\
+SELECT toUInt16(p) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM {samples_table}\n\
+ARRAY JOIN arrayFilter(k -> bitTest({float_mask}, k), range({n})) AS p\n\
+WHERE org_id = {org} AND {float_filter}\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+({with}\n\
+SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+FROM {hist_table} AS hs\n\
+ARRAY JOIN arrayFilter(k -> bitTest({hist_mask}, k), range({n})) AS p\n\
+WHERE hs.org_id = {org} AND {hist_filter}\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+    )
 }
 
 /// The 13 `metric_hist_samples` value columns, order-locked to the catalog

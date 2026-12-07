@@ -161,3 +161,32 @@ pub struct PairedSampleRow {
     pub v: f64,
     pub h: Vec<super::rollup::HistTuple>,
 }
+
+/// Issue #904 part 4: one row of a request's merged listed read
+/// ([`super::sample_sql::paired_fetch_merged`]): a [`PairedSampleRow`] and
+/// `part`, the position of the read it is returned for.
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct MergedPairedRow {
+    pub part: u16,
+    pub arm: u8,
+    pub fingerprint: Fingerprint,
+    pub t: i64,
+    pub v: f64,
+    pub h: Vec<super::rollup::HistTuple>,
+}
+
+impl MergedPairedRow {
+    /// The read's position and its paired row.
+    pub fn into_paired(self) -> (u16, PairedSampleRow) {
+        (
+            self.part,
+            PairedSampleRow {
+                arm: self.arm,
+                fingerprint: self.fingerprint,
+                t: self.t,
+                v: self.v,
+                h: self.h,
+            },
+        )
+    }
+}

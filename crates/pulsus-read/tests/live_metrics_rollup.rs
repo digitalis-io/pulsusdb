@@ -7369,12 +7369,12 @@ fn series_of(key: &str) -> f64 {
 /// One paired row as the split probe records it.
 type ProbeRow = (u8, pulsus_model::Fingerprint, i64, u64);
 
-/// A split probe and the rows it was told, by selector.
-fn split_probe() -> (
-    pulsus_read::metrics::exec::SplitProbe,
-    Arc<std::sync::Mutex<BTreeMap<usize, Vec<ProbeRow>>>>,
-) {
-    let seen: Arc<std::sync::Mutex<BTreeMap<usize, Vec<ProbeRow>>>> = Arc::default();
+/// The rows a split probe was told, by selector.
+type ProbeRows = Arc<std::sync::Mutex<BTreeMap<usize, Vec<ProbeRow>>>>;
+
+/// A split probe and the rows it was told.
+fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
+    let seen: ProbeRows = Arc::default();
     let sink = Arc::clone(&seen);
     let probe: pulsus_read::metrics::exec::SplitProbe = Arc::new(move |sel, rows| {
         sink.lock()
