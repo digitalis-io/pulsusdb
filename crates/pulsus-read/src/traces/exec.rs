@@ -3107,19 +3107,78 @@ mod tests {
                 distributed,
                 ..cfg()
             };
-            let builders = [
-                ("search_settings", search_settings(&config)),
-                ("tag_store_settings", tag_store_settings(&config)),
-                ("catalog_settings", catalog_settings(&config)),
-                ("fetch_settings", fetch_settings(&config)),
-                ("metrics_settings", metrics_settings(&config)),
-                ("statement_settings", statement_settings(&config, false)),
+            let mut builders = vec![
+                ("search_settings".to_string(), search_settings(&config)),
                 (
-                    "statement_settings final",
+                    "tag_store_settings".to_string(),
+                    tag_store_settings(&config),
+                ),
+                ("catalog_settings".to_string(), catalog_settings(&config)),
+                ("fetch_settings".to_string(), fetch_settings(&config)),
+                ("metrics_settings".to_string(), metrics_settings(&config)),
+                (
+                    "statement_settings".to_string(),
+                    statement_settings(&config, false),
+                ),
+                (
+                    "statement_settings final".to_string(),
                     statement_settings(&config, true),
                 ),
-                ("graph_settings", graph_settings(&config)),
+                ("graph_settings".to_string(), graph_settings(&config)),
             ];
+            // The wrappers each read path calls: a search statement with
+            // and without `final`, a metrics statement with and without a
+            // `!` demand, and the narrowed tag reads with and without one.
+            for q in ["{ status = error }", "{ nestedSetParent > 0 }"] {
+                let request = crate::traces::spans::search::SearchRequest {
+                    start_ns: 1_700_000_000_000_000_000,
+                    end_ns: 1_700_003_600_000_000_000,
+                    limit: 20,
+                    spss: 3,
+                    query: pulsus_traceql::parse(q).expect("parses"),
+                };
+                let stmt = crate::traces::spans::search::plan_statement_sliced(
+                    crate::traces::tenant_scope::empty_term(),
+                    &request,
+                    "spans",
+                    "traces",
+                    "resources",
+                    64,
+                    &[],
+                    None,
+                )
+                .unwrap_or_else(|e| panic!("{q}: {e}"));
+                let s = super::newest_first::search_statement_settings(&config, &stmt);
+                builders.push((
+                    format!("search statement {q}, final {:?}", s.get("final")),
+                    s,
+                ));
+            }
+            let demand = ["expression (!span.x) expected a boolean".to_string()];
+            for demands in [&demand[..], &[][..]] {
+                for keeps_final in [false, true] {
+                    builders.push((
+                        format!(
+                            "metrics statement, final {keeps_final}, {} demands",
+                            demands.len()
+                        ),
+                        super::metrics_statement::metric_statement_settings(
+                            &config,
+                            keeps_final,
+                            demands,
+                        ),
+                    ));
+                }
+            }
+            let w = super::super::window_sql::WindowSql::start_closed_end_open(
+                1_700_000_000_000_000_000,
+                1_700_003_600_000_000_000,
+            );
+            for q in ["{ !span.x }", r#"{span.a="x"}"#] {
+                let n = tag_narrowing(q, w);
+                builders.push((format!("tag values {q}"), tag_values_settings(&config, &n)));
+                builders.push((format!("span names {q}"), span_names_settings(&config, &n)));
+            }
             for (builder, s) in &builders {
                 assert_eq!(
                     s.get("optimize_empty_string_comparisons"),

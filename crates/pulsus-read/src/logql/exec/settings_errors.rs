@@ -580,11 +580,38 @@ mod tests {
 
     /// Every LogQL read, in the budget and the paging form, turns off
     /// `optimize_empty_string_comparisons`, so a default-tenant read keeps
-    /// its `org_id = ''` term and reads in key order.
-    #[test]
-    fn every_logs_read_keeps_the_empty_tenant_in_key_order() {
-        let budget = read_query_settings(1024, TEST_READ_MEM, false);
-        let paging = read_query_settings(1024, TEST_READ_MEM, false).set("wait_end_of_query", 1);
+    /// its `org_id = ''` term and reads in key order. Both forms come from
+    /// the engine's own builders, over a stub server that answers only the
+    /// connection check.
+    #[tokio::test]
+    async fn every_logs_read_keeps_the_empty_tenant_in_key_order() {
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let stub = StubServer::start(Mode::Code(60));
+        let client = crate::metrics::pass_failure_tests::stub_client(&[&stub]).await;
+        let config = super::super::EngineConfig {
+            db: "default".to_string(),
+            streams_idx: "log_streams_idx".to_string(),
+            streams: "log_streams".to_string(),
+            samples: "log_samples".to_string(),
+            rollup_table: "log_metrics_5s".to_string(),
+            patterns_table: "log_patterns".to_string(),
+            rollup_res_ns: 5_000_000_000,
+            scan_budget_bytes: 1024,
+            read_max_memory_bytes: TEST_READ_MEM,
+            max_streams: 100,
+            pipeline_scan_factor: 1,
+            distributed: false,
+            skip_unavailable_shards: false,
+        };
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let engine = super::super::LogQlEngine::new(client, config, tenant);
+        let budget = engine.budget_settings();
+        let paging = engine.paging_settings(1024);
+        assert_eq!(
+            paging.get("wait_end_of_query"),
+            Some("1"),
+            "the paging form"
+        );
         for (form, s) in [("budget", &budget), ("paging", &paging)] {
             assert_eq!(
                 s.get("optimize_empty_string_comparisons"),

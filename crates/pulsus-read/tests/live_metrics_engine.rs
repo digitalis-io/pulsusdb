@@ -1978,7 +1978,8 @@ struct ExplainLine {
 /// range query for the empty tenant; each statement it sent to
 /// `metric_samples` is read back from `system.query_log` with the
 /// `optimize_empty_string_comparisons` value it carried, and its
-/// `EXPLAIN PLAN` under that value must read the table `InOrder`. Under the
+/// `EXPLAIN PLAN` under that value must read the table `InOrder`, and the
+/// value must be `0` as sent, not a server default. Under the
 /// server default the term `org_id = ''` becomes `empty(org_id)`, the read
 /// type is `Default`, and the whole result is sorted before the first row.
 #[tokio::test]
@@ -2100,17 +2101,31 @@ async fn a_default_tenant_sample_read_keeps_read_in_order() {
             .iter()
             .position(|l| l.contains(&table))
             .unwrap_or_else(|| panic!("no {table} in the plan:\n{}", plan.join("\n")));
-        let read_type = plan[at..]
+        // The table node's own lines: every line after its header up to the
+        // next node header, which is the only kind of line holding "──".
+        let read_type = plan[at + 1..]
             .iter()
+            .take_while(|l| !l.contains("──"))
             .map(|l| l.trim_start_matches(|c: char| c.is_whitespace() || "│├└─".contains(c)))
             .find(|l| l.starts_with("Read type:") || l.starts_with("ReadType:"))
-            .unwrap_or_else(|| panic!("no read type in the plan:\n{}", plan.join("\n")));
+            .unwrap_or_else(|| {
+                panic!(
+                    "no read type in the {table} node of the plan:\n{}",
+                    plan.join("\n")
+                )
+            });
         assert!(
             read_type.ends_with("InOrder"),
             "the default-tenant sample read is not read in order \
              (optimize_empty_string_comparisons sent: {:?}): {read_type}\n{text}\n{}",
             read.empty_string_rewrite,
             plan.join("\n")
+        );
+        // The engine sends the value itself, not a server default that
+        // happens to be the same.
+        assert_eq!(
+            read.empty_string_rewrite, "0",
+            "the sample read did not send optimize_empty_string_comparisons = 0\n{text}"
         );
     }
 
