@@ -412,6 +412,7 @@ mod follow {
                 generation,
                 watermark_ms: watermark,
                 covered_from_ms: crate::metrics::refresh::lower_bound_ms(watermark, 3_600_000),
+                window_ms: 3_600_000,
             }),
             records,
         }

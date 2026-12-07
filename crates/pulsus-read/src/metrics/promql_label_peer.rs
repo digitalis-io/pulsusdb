@@ -10,11 +10,13 @@
 //! without), and the asker's watermark (i64: its slot's opening time while
 //! cold).
 //!
-//! **Answer**, raw then gzip: one section per requested tenant, in request
-//! order, then nothing. A section is its status (u8: 0 absent, 1 behind, 2
-//! unchanged, 3 delta, 4 full); for 2, 3 and 4 the epoch (i64), the
-//! generation (u64), the watermark and the covered-from edge (i64 each);
-//! for 3 and 4 the record count (u32) and the records. A record is a tag
+//! **Answer**, raw then gzip: the section count (u32), then one section per
+//! requested tenant, in request order, then nothing. A section is its
+//! status (u8: 0 absent, 1 behind, 2 unchanged, 3 delta, 4 full); for 2, 3
+//! and 4 the epoch (i64), the generation (u64), the watermark, the
+//! covered-from edge and the source's cache window in milliseconds (i64
+//! each); for 3 and 4 the record count (u32), the records, and the record
+//! count again (u32). A record is a tag
 //! (u8): 0, a series: its fingerprint (16 bytes), its bucket index (u32,
 //! `bucket_ms / ACTIVITY_BUCKET_MS`), its metric name (string) and its
 //! labels (u32 count, each key then value, strings, in stored order); 1, a
@@ -57,6 +59,8 @@ pub struct Header {
     pub generation: u64,
     pub watermark_ms: i64,
     pub covered_from_ms: i64,
+    /// The source's `PULSUS_CACHE_WINDOW`, milliseconds.
+    pub window_ms: i64,
 }
 
 /// One record of a section.
@@ -266,7 +270,8 @@ fn put_header(out: &mut impl Write, h: &Header) -> std::io::Result<()> {
     out.write_all(&h.epoch.to_le_bytes())?;
     out.write_all(&h.generation.to_le_bytes())?;
     out.write_all(&h.watermark_ms.to_le_bytes())?;
-    out.write_all(&h.covered_from_ms.to_le_bytes())
+    out.write_all(&h.covered_from_ms.to_le_bytes())?;
+    out.write_all(&h.window_ms.to_le_bytes())
 }
 
 fn read_header(r: &mut impl Read) -> Result<Header, WireError> {
@@ -275,6 +280,7 @@ fn read_header(r: &mut impl Read) -> Result<Header, WireError> {
         generation: read_u64(r)?,
         watermark_ms: read_i64(r)?,
         covered_from_ms: read_i64(r)?,
+        window_ms: read_i64(r)?,
     })
 }
 
@@ -424,6 +430,7 @@ fn put_series(
 pub(crate) fn encode_section(
     slot: &TenantCache,
     epoch: i64,
+    window_ms: i64,
     req: &ReqTenant,
     out: &mut impl Write,
 ) -> std::io::Result<()> {
@@ -439,6 +446,7 @@ pub(crate) fn encode_section(
         generation: index.generation,
         watermark_ms: index.watermark_ms,
         covered_from_ms: index.covered_from_ms,
+        window_ms,
     };
     let since = match req.position {
         Some((e, g)) if e == epoch && g == index.generation => {
@@ -519,7 +527,7 @@ pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u
     put_u32(&mut enc, req.len() as u32).map_err(past)?;
     for t in &req {
         let slot = cache.tenant_cache(&t.tenant);
-        encode_section(&slot, cache.epoch, t, &mut enc).map_err(past)?;
+        encode_section(&slot, cache.epoch, cache.config.window_ms, t, &mut enc).map_err(past)?;
     }
     let enc = enc.into_inner().map_err(|_| Refusal::OverLimit)?;
     Ok(enc.finish().map_err(past)?.out)
@@ -850,7 +858,7 @@ mod tests {
     fn ask_at(l: &TenantCache, epoch: i64, f: &TenantCache) -> (Section, SectionOutcome) {
         let req = request_of(f, &empty(), 0);
         let mut out = Vec::new();
-        encode_section(l, epoch, &req, &mut out).expect("encode");
+        encode_section(l, epoch, WINDOW, &req, &mut out).expect("encode");
         let section = decode_section(&mut &out[..]).expect("a section");
         let outcome = apply_section(f, 0, &req, WINDOW, &mut &out[..]);
         (section, outcome)
@@ -1018,7 +1026,7 @@ mod tests {
                 watermark_ms: 0,
             };
             let mut out = Vec::new();
-            encode_section(&l, L_EPOCH, &req, &mut out).expect("encode");
+            encode_section(&l, L_EPOCH, WINDOW, &req, &mut out).expect("encode");
             let s = decode_section(&mut &out[..]).expect("a section");
             assert_eq!(s.status, want, "{position:?}");
         }
@@ -1107,6 +1115,7 @@ mod tests {
             generation: 3,
             watermark_ms: 77,
             covered_from_ms: 66,
+            window_ms: 3_600_000,
         };
         let records = vec![
             Record::Series {
@@ -1179,7 +1188,7 @@ mod tests {
         .expect("write");
         // The one record's tag follows the section count, the status, the
         // header and the record count.
-        let at = 4 + 1 + 8 + 8 + 8 + 8 + 4;
+        let at = 4 + 1 + 8 + 8 + 8 + 8 + 8 + 4;
         assert_eq!(bad_tag[at], 1, "the raise's tag");
         bad_tag[at] = 2;
         assert!(decode_answer(&mut &bad_tag[..]).is_err(), "tag 2");
@@ -1209,7 +1218,7 @@ mod tests {
             watermark_ms: 0,
         };
         let mut out = Vec::new();
-        encode_section(&l, L_EPOCH, &req, &mut out).expect("encode");
+        encode_section(&l, L_EPOCH, WINDOW, &req, &mut out).expect("encode");
         let s = decode_section(&mut &out[..]).expect("a section");
         assert_eq!(s.status, DELTA);
         assert_eq!(
@@ -1367,6 +1376,7 @@ mod tests {
             generation: 1,
             watermark_ms: H1 + 30 * MIN,
             covered_from_ms: H0,
+            window_ms: WINDOW,
         }
     }
 
@@ -1387,7 +1397,7 @@ mod tests {
             crate::metrics::stub_server::Mode::Code(60),
         );
         let head = l0_head();
-        let variants: [(&str, Vec<u8>); 3] = [
+        let variants: [(&str, Vec<u8>); 4] = [
             (
                 "b's section carries a record past its count",
                 raw_answer(
@@ -1408,6 +1418,13 @@ mod tests {
                     ],
                 ),
             ),
+            ("a byte after a correctly counted last section", {
+                let mut raw = 2u32.to_le_bytes().to_vec();
+                raw.extend(raw_section(FULL, &head, 1, &[rec(0)], 1));
+                raw.extend(raw_section(FULL, &head, 1, &[rec(1)], 1));
+                raw.push(0);
+                pulsus_recent::wire::gzip(&raw)
+            }),
             (
                 "the section count is 1",
                 raw_answer(
@@ -1459,6 +1476,7 @@ mod tests {
             generation,
             watermark_ms,
             covered_from_ms: H0,
+            window_ms: WINDOW,
         };
         for (what, section) in [
             (
@@ -1494,15 +1512,21 @@ mod tests {
         }
     }
 
-    /// **U19.**
+    /// **U19.** A follower takes a copy only from a source whose cache
+    /// window equals its own: a 24 h follower refuses a 1 h source, and a
+    /// 1 h follower refuses a 24 h source holding a series last active six
+    /// hours ago, which the follower's own build would not list. Equal
+    /// windows copy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_copy_from_a_shorter_window_is_refused() {
+    async fn a_copy_from_another_window_is_refused() {
         use crate::metrics::pass_failure_tests::{cache_config, stub_client};
         use crate::metrics::refresh::lower_bound_ms;
         let ch = crate::metrics::stub_server::StubServer::start(
             crate::metrics::stub_server::Mode::Code(60),
         );
         let day = 24 * 3_600_000;
+        // A source keeping `window_ms`, built at `H1 + 30 min`: 10 series at
+        // H1 and one whose newest hour is six hours before H1.
         let source = |window_ms: i64| {
             let ch = &ch;
             async move {
@@ -1513,35 +1537,65 @@ mod tests {
                 let now = H1 + 30 * MIN;
                 let lb = lower_bound_ms(now, window_ms);
                 let mut rows: Vec<RegistrationRow> = (0..10).map(|k| f0_row(0, k, H1)).collect();
+                rows.push(f0_row(1, 0, H1 - 6 * H));
                 apply_batch(&slot, &mut rows, true, now, lb);
                 commit(&slot, now, lb);
                 l
             }
         };
-        // L keeps one hour, F 24.
-        let l = source(WINDOW).await;
-        let f = follower(&ch, day, false).await;
-        let (slots, asked) = asked_of(&f);
-        let zipped =
-            answer_labels(&l, &encode_request_tenants(&asked), 1 << 30).expect("an answer");
-        let outcomes = apply_answer(&f, 0, &slots, &asked, &zipped);
-        assert_eq!(outcomes[0].1, SectionOutcome::Narrow);
-        let slot = &slots[0].1;
-        assert_eq!(generation(slot), 0, "F cold");
-        assert!(
-            slot.own_only.load(Ordering::Relaxed),
-            "F reads ClickHouse itself"
+        let copy = |l: Arc<LabelCache>, f: Arc<LabelCache>| async move {
+            let (slots, asked) = asked_of(&f);
+            let zipped =
+                answer_labels(&l, &encode_request_tenants(&asked), 1 << 30).expect("an answer");
+            let outcome = apply_answer(&f, 0, &slots, &asked, &zipped)[0].1;
+            (outcome, Arc::clone(&slots[0].1))
+        };
+        assert_eq!(
+            source(day).await.tenant_cache(&empty()).read_index().len(),
+            11
         );
-        assert_eq!(f.next_own_at(slot, false), i64::MIN, "and builds at once");
-        // L keeps 24 hours, F one.
-        let l = source(day).await;
-        let f = follower(&ch, WINDOW, false).await;
-        let (slots, asked) = asked_of(&f);
-        let zipped =
-            answer_labels(&l, &encode_request_tenants(&asked), 1 << 30).expect("an answer");
-        let outcomes = apply_answer(&f, 0, &slots, &asked, &zipped);
-        assert_eq!(outcomes[0].1, SectionOutcome::Copied(Kind::Full));
-        assert_eq!(generation(&slots[0].1), 1, "the copy commits");
+        assert_eq!(
+            source(WINDOW)
+                .await
+                .tenant_cache(&empty())
+                .read_index()
+                .len(),
+            10
+        );
+        for (what, l_window, f_window) in [
+            ("a 24 h follower, a 1 h source", WINDOW, day),
+            ("a 1 h follower, a 24 h source", day, WINDOW),
+        ] {
+            let f = follower(&ch, f_window, false).await;
+            let (outcome, slot) = copy(Arc::new(source(l_window).await), Arc::clone(&f)).await;
+            assert_eq!(outcome, SectionOutcome::Narrow, "{what}");
+            assert_eq!(generation(&slot), 0, "{what}: F cold");
+            assert!(slot.read_index().is_empty(), "{what}: nothing applied");
+            assert!(
+                slot.own_only.load(Ordering::Relaxed),
+                "{what}: F reads ClickHouse itself"
+            );
+            assert_eq!(
+                f.next_own_at(&slot, false),
+                i64::MIN,
+                "{what}: and builds at once"
+            );
+        }
+        for window in [WINDOW, day] {
+            let f = follower(&ch, window, false).await;
+            let (outcome, slot) = copy(Arc::new(source(window).await), Arc::clone(&f)).await;
+            assert_eq!(
+                outcome,
+                SectionOutcome::Copied(Kind::Full),
+                "equal windows {window}"
+            );
+            assert_eq!(
+                generation(&slot),
+                1,
+                "equal windows {window}: the copy commits"
+            );
+            assert!(!slot.own_only.load(Ordering::Relaxed));
+        }
     }
 
     /// **U13.**
