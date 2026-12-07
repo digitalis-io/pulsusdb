@@ -1815,6 +1815,7 @@ impl Node {
             slots: Arc::clone(&self.slots),
             limit,
             hold: self.hold.clone(),
+            probe: Some(Default::default()),
             read_cache: Arc::clone(&self.read_cache),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)

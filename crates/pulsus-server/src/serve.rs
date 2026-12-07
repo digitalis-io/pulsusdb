@@ -283,16 +283,13 @@ pub async fn run(config: Config) -> ExitCode {
     if let (Some(peers), Some(store)) = (&peers, &peer_store) {
         recent_tasks.push(peers.spawn_pull());
         let listen = peer_listen(&config);
-        let state = crate::peer_api::PeerState {
-            store: Arc::clone(store),
-            peers: Arc::clone(peers),
-            slots: Arc::new(tokio::sync::Semaphore::new(
-                config.reader.peer_max_concurrent,
-            )),
-            limit: config.reader.recent_request_limit_bytes.0,
-            hold: None,
-            read_cache: Arc::clone(&read_cache_slot),
-        };
+        let state = crate::peer_api::listener_state(
+            store,
+            peers,
+            config.reader.peer_max_concurrent,
+            config.reader.recent_request_limit_bytes.0,
+            &read_cache_slot,
+        );
         match crate::peer_api::bind_and_serve(&listen, tls_config.clone(), state).await {
             Ok(handle) => recent_tasks.push(handle),
             Err(err) => {

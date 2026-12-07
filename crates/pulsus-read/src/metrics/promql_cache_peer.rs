@@ -11,9 +11,15 @@
 //! **Entry**, raw then gzip, little-endian: `c0`, `c1` and the first fill
 //! (i64 each); the reads (u8: 0 all routed, 1 mixed, 2 unrouted); the series
 //! (u32 count; per series its labels as a u32 count of u32-length key and
-//! value bytes, then a u32 point count and per point the time (i64) and the
-//! value's bits (u64)). A body cut short or with bytes left over is
-//! malformed.
+//! value bytes, then a kind (u8) and a u32 point count). Kind 0, floats: per
+//! point the time (i64) and the value's bits (u64). Kind 1, a series with
+//! native histogram points: per point the time (i64) and a tag (u8): 0, the
+//! value's bits (u64); 1, a histogram: its reset hint (u8), schema (i32),
+//! zero threshold, zero count, count and sum (u64 bits each), the positive
+//! and the negative spans (each a u32 count of offset i32 and length u32),
+//! then the positive buckets, the negative buckets and the custom values
+//! (each a u32 count of u64 bits). A body cut short, with bytes left over,
+//! or with a kind, tag or hint it does not know is malformed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +38,8 @@ use super::read_cache::{
     CacheKey, CopyPastLimit, ENTRY_MAX_AGE_MS, ENTRY_OVERHEAD_BYTES, Entry, PeerAsk, PeerLookup,
     Points, ReadCache,
 };
+use crate::logql::HistOrFloat;
+use pulsus_model::{CounterResetHint, FloatHistogram, Span};
 
 /// A decoded ask.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +64,10 @@ fn put_u64(out: &mut Vec<u8>, v: u64) {
 }
 
 fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i32(out: &mut Vec<u8>, v: i32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
@@ -89,6 +101,10 @@ impl<'a> Cursor<'a> {
 
     fn u32(&mut self) -> Result<u32, WireError> {
         Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn i32(&mut self) -> Result<i32, WireError> {
+        Ok(i32::from_le_bytes(self.array()?))
     }
 
     fn u64(&mut self) -> Result<u64, WireError> {
@@ -190,7 +206,7 @@ fn reads_code(r: ReadMix) -> u8 {
     }
 }
 
-/// A series' float points; `None` for a native histogram's.
+/// A series' float points; `None` for one with native histogram points.
 fn floats(p: &Points) -> Option<&[(i64, f64)]> {
     match p {
         Points::Float(v) => Some(v),
@@ -199,10 +215,54 @@ fn floats(p: &Points) -> Option<&[(i64, f64)]> {
     }
 }
 
-/// The raw entry; `None` when a series holds a native histogram point.
-/// Never longer than the entry's [`super::read_cache::charge`].
-pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(encoded_len(e)?);
+/// A float series' kind byte; and one with native histogram points.
+const KIND_FLOAT: u8 = 0;
+const KIND_MIXED: u8 = 1;
+/// A mixed series' point tags.
+const TAG_FLOAT: u8 = 0;
+const TAG_HIST: u8 = 1;
+
+/// The raw length of one histogram point after its time and tag.
+fn hist_len(h: &FloatHistogram) -> usize {
+    1 + 4
+        + 32
+        + 4
+        + 8 * h.positive_spans.len()
+        + 4
+        + 8 * h.negative_spans.len()
+        + 4
+        + 8 * h.positive_buckets.len()
+        + 4
+        + 8 * h.negative_buckets.len()
+        + 4
+        + 8 * h.custom_values.len()
+}
+
+fn put_hist(out: &mut Vec<u8>, h: &FloatHistogram) {
+    out.push(h.counter_reset_hint.as_u8());
+    put_i32(out, h.schema);
+    for v in [h.zero_threshold, h.zero_count, h.count, h.sum] {
+        put_u64(out, v.to_bits());
+    }
+    for spans in [&h.positive_spans, &h.negative_spans] {
+        put_u32(out, spans.len() as u32);
+        for sp in spans {
+            put_i32(out, sp.offset);
+            put_u32(out, sp.length);
+        }
+    }
+    for v in [&h.positive_buckets, &h.negative_buckets, &h.custom_values] {
+        put_u32(out, v.len() as u32);
+        for x in v {
+            put_u64(out, x.to_bits());
+        }
+    }
+}
+
+/// The raw entry. Never longer than the entry's
+/// [`super::read_cache::charge`].
+pub fn encode_entry(e: &Entry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(encoded_len(e));
     for v in [e.c0_ms, e.c1_ms, e.first_fill_ms] {
         put_i64(&mut out, v);
     }
@@ -214,28 +274,64 @@ pub fn encode_entry(e: &Entry) -> Option<Vec<u8>> {
             put_bytes(&mut out, k.as_bytes());
             put_bytes(&mut out, v.as_bytes());
         }
-        let points = floats(p)?;
-        put_u32(&mut out, points.len() as u32);
-        for (t, v) in points {
-            put_i64(&mut out, *t);
-            put_u64(&mut out, v.to_bits());
+        match (floats(p), p) {
+            (Some(points), _) => {
+                out.push(KIND_FLOAT);
+                put_u32(&mut out, points.len() as u32);
+                for (t, v) in points {
+                    put_i64(&mut out, *t);
+                    put_u64(&mut out, v.to_bits());
+                }
+            }
+            (None, Points::Mixed(points)) => {
+                out.push(KIND_MIXED);
+                put_u32(&mut out, points.len() as u32);
+                for (t, v) in points {
+                    put_i64(&mut out, *t);
+                    match v {
+                        HistOrFloat::Float(x) => {
+                            out.push(TAG_FLOAT);
+                            put_u64(&mut out, x.to_bits());
+                        }
+                        HistOrFloat::Hist(h) => {
+                            out.push(TAG_HIST);
+                            put_hist(&mut out, h);
+                        }
+                    }
+                }
+            }
+            // A flat range past its allocation: no points.
+            (None, _) => {
+                out.push(KIND_FLOAT);
+                put_u32(&mut out, 0);
+            }
         }
     }
-    Some(out)
+    out
 }
 
-/// The length of [`encode_entry`]'s output, without encoding; `None` for
-/// an entry with a native histogram point.
-fn encoded_len(e: &Entry) -> Option<usize> {
+/// The length of [`encode_entry`]'s output, without encoding.
+fn encoded_len(e: &Entry) -> usize {
     let mut len = 29;
     for (labels, p) in &e.series {
-        len += 8 + 16 * floats(p)?.len();
+        len += 9;
+        len += match (floats(p), p) {
+            (Some(points), _) => 16 * points.len(),
+            (None, Points::Mixed(points)) => points
+                .iter()
+                .map(|(_, v)| match v {
+                    HistOrFloat::Float(_) => 17,
+                    HistOrFloat::Hist(h) => 9 + hist_len(h),
+                })
+                .sum(),
+            (None, _) => 0,
+        };
         len += labels
             .iter()
             .map(|(k, v)| 8 + k.len() + v.len())
             .sum::<usize>();
     }
-    Some(len)
+    len
 }
 
 /// The fixed head of a raw entry: `c0`, `c1`, the first fill, the reads and
@@ -262,11 +358,117 @@ fn skip_labels(c: &mut Cursor<'_>) -> Result<(usize, usize), WireError> {
     Ok((n, bytes))
 }
 
-/// A series' point count and its points' bytes.
+/// A float series' point count and its points' bytes.
 fn points_of<'a>(c: &mut Cursor<'a>) -> Result<(usize, &'a [u8]), WireError> {
     let n = c.count()?;
     let bytes = n.checked_mul(16).ok_or(CUT)?;
     Ok((n, c.take(bytes)?))
+}
+
+/// One histogram, after its point's time and tag.
+fn read_hist(c: &mut Cursor<'_>) -> Result<FloatHistogram, WireError> {
+    let hint = c.u8()?;
+    if hint > 3 {
+        return Err(WireError("not a reset hint"));
+    }
+    let schema = c.i32()?;
+    let [zero_threshold, zero_count, count, sum] =
+        [c.u64()?, c.u64()?, c.u64()?, c.u64()?].map(f64::from_bits);
+    // Each vector built at its length: the charge counts capacity.
+    let mut spans = || -> Result<Vec<Span>, WireError> {
+        let n = c.count()?;
+        let bytes = c.take(n.checked_mul(8).ok_or(CUT)?)?;
+        let mut out = Vec::with_capacity(n);
+        for b in bytes.chunks_exact(8) {
+            out.push(Span {
+                offset: i32::from_le_bytes(b[..4].try_into().map_err(|_| CUT)?),
+                length: u32::from_le_bytes(b[4..].try_into().map_err(|_| CUT)?),
+            });
+        }
+        Ok(out)
+    };
+    let (positive_spans, negative_spans) = (spans()?, spans()?);
+    let mut values = || -> Result<Vec<f64>, WireError> {
+        let n = c.count()?;
+        let bytes = c.take(n.checked_mul(8).ok_or(CUT)?)?;
+        let mut out = Vec::with_capacity(n);
+        for b in bytes.chunks_exact(8) {
+            out.push(f64::from_bits(u64::from_le_bytes(
+                b.try_into().map_err(|_| CUT)?,
+            )));
+        }
+        Ok(out)
+    };
+    let (positive_buckets, negative_buckets, custom_values) = (values()?, values()?, values()?);
+    Ok(FloatHistogram {
+        counter_reset_hint: CounterResetHint::from_u8(hint),
+        schema,
+        zero_threshold,
+        zero_count,
+        count,
+        sum,
+        positive_spans,
+        negative_spans,
+        positive_buckets,
+        negative_buckets,
+        custom_values,
+    })
+}
+
+/// Skips one histogram; returns the bytes it holds once built, as
+/// [`FloatHistogram::bytes`] counts them.
+fn skip_hist(c: &mut Cursor<'_>) -> Result<usize, WireError> {
+    use std::mem::size_of;
+    if c.u8()? > 3 {
+        return Err(WireError("not a reset hint"));
+    }
+    c.take(4 + 32)?;
+    let mut held = size_of::<FloatHistogram>();
+    for _ in 0..2 {
+        let n = c.count()?;
+        c.take(n.checked_mul(8).ok_or(CUT)?)?;
+        held += n * size_of::<Span>();
+    }
+    for _ in 0..3 {
+        let n = c.count()?;
+        c.take(n.checked_mul(8).ok_or(CUT)?)?;
+        held += n * size_of::<f64>();
+    }
+    Ok(held)
+}
+
+/// A mixed series' point count and the bytes its points hold once built.
+fn skip_mixed(c: &mut Cursor<'_>) -> Result<(usize, usize), WireError> {
+    use std::mem::size_of;
+    let n = c.count()?;
+    let mut held = n.checked_mul(size_of::<(i64, HistOrFloat)>()).ok_or(CUT)?;
+    for _ in 0..n {
+        c.i64()?;
+        match c.u8()? {
+            TAG_FLOAT => {
+                c.u64()?;
+            }
+            TAG_HIST => held += skip_hist(c)?,
+            _ => return Err(WireError("not a point tag")),
+        }
+    }
+    Ok((n, held))
+}
+
+/// A mixed series' points, each vector at its length.
+fn read_mixed(c: &mut Cursor<'_>) -> Result<Vec<(i64, HistOrFloat)>, WireError> {
+    let n = c.count()?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = c.i64()?;
+        let v = match c.u8()? {
+            TAG_FLOAT => HistOrFloat::Float(f64::from_bits(c.u64()?)),
+            TAG_HIST => HistOrFloat::Hist(Box::new(read_hist(c)?)),
+            _ => return Err(WireError("not a point tag")),
+        };
+        out.push((t, v));
+    }
+    Ok(out)
 }
 
 /// A raw entry decoded under `key`. The counts and lengths are read once
@@ -292,13 +494,19 @@ pub fn decode_entry(
         let (labels, label_bytes) = skip_labels(&mut c)?;
         charged += size_of::<(Vec<(String, String)>, Points)>();
         charged += labels * size_of::<(String, String)>() + label_bytes;
-        let (n, _) = points_of(&mut c)?;
-        // The shared allocation is charged on each series whose range
-        // starts it, as `charge` counts it.
-        if total == 0 {
-            at_start += 1;
+        match c.u8()? {
+            KIND_FLOAT => {
+                let (n, _) = points_of(&mut c)?;
+                // The shared allocation is charged on each series whose
+                // range starts it, as `charge` counts it.
+                if total == 0 {
+                    at_start += 1;
+                }
+                total += n;
+            }
+            KIND_MIXED => charged += skip_mixed(&mut c)?.1,
+            _ => return Err(WireError("not a series kind")),
         }
-        total += n;
     }
     c.end()?;
     charged += at_start * (total * size_of::<(i64, f64)>() + 16);
@@ -316,6 +524,10 @@ pub fn decode_entry(
         let mut labels = Vec::with_capacity(n);
         for _ in 0..n {
             labels.push((c.str()?.to_owned(), c.str()?.to_owned()));
+        }
+        if c.u8()? == KIND_MIXED {
+            series.push((labels, Points::Mixed(read_mixed(&mut c)?)));
+            continue;
         }
         let (n, bytes) = points_of(&mut c)?;
         for (slot, p) in slots[at..at + n].iter_mut().zip(bytes.chunks_exact(16)) {
@@ -336,6 +548,10 @@ pub fn decode_entry(
     let mut at = 0usize;
     for (_, points) in series.iter_mut() {
         skip_labels(&mut c)?;
+        if c.u8()? == KIND_MIXED {
+            skip_mixed(&mut c)?;
+            continue;
+        }
         let (n, _) = points_of(&mut c)?;
         *points = Points::Flat(Arc::clone(&all), at..at + n);
         at += n;
@@ -354,7 +570,7 @@ pub fn decode_entry(
 }
 
 /// The raw entry `cache` keeps for `ask`, when the asker can use it
-/// (A1-A5); `None` otherwise. An entry whose encoding is longer than `limit`,
+/// (A1-A4); `None` otherwise. An entry whose encoding is longer than `limit`,
 /// this server's `PULSUS_RECENT_REQUEST_LIMIT_BYTES`, is refused before
 /// it is encoded.
 pub fn answer_ask(
@@ -385,17 +601,14 @@ pub fn answer_ask(
     if cache.now_ms() - e.first_fill_ms >= ENTRY_MAX_AGE_MS {
         return Ok(None);
     }
-    // A5: no native histogram point.
-    let Some(len) = encoded_len(&e) else {
-        return Ok(None);
-    };
+    let len = encoded_len(&e);
     // Past this server's own limit: refused before it is encoded. Within
     // it, however large: the asking server holds it within its own limit or
     // refuses the request.
     if len as u64 > limit {
         return Err(CopyPastLimit { limit });
     }
-    Ok(encode_entry(&e))
+    Ok(Some(encode_entry(&e)))
 }
 
 /// The other servers, asked as a [`PeerLookup`].
@@ -590,8 +803,34 @@ mod tests {
         Reserve::new(Arc::new(AtomicU64::new(0)), u64::MAX, u64::MAX)
     }
 
-    /// One series' labels and its points, floats by bits.
-    type SeriesBits = (Vec<(String, String)>, Vec<(i64, u64)>);
+    /// One series' labels and its points, floats by bits: a float point is
+    /// `[0, bits]`, a histogram `[1, hint, schema, ...]` with every field.
+    type SeriesBits = (Vec<(String, String)>, Vec<(i64, Vec<u64>)>);
+
+    /// A histogram's every field, its reset hint among them, floats by
+    /// bits.
+    fn hist_bits(h: &pulsus_model::FloatHistogram) -> Vec<u64> {
+        let mut out = vec![
+            1,
+            u64::from(h.counter_reset_hint.as_u8()),
+            h.schema as u32 as u64,
+            h.zero_threshold.to_bits(),
+            h.zero_count.to_bits(),
+            h.count.to_bits(),
+            h.sum.to_bits(),
+        ];
+        for spans in [&h.positive_spans, &h.negative_spans] {
+            out.push(spans.len() as u64);
+            for sp in spans {
+                out.extend([sp.offset as u32 as u64, u64::from(sp.length)]);
+            }
+        }
+        for v in [&h.positive_buckets, &h.negative_buckets, &h.custom_values] {
+            out.push(v.len() as u64);
+            out.extend(v.iter().map(|x| x.to_bits()));
+        }
+        out
+    }
 
     /// Every field but `bytes`, floats by bits.
     #[derive(Debug, PartialEq)]
@@ -609,13 +848,17 @@ mod tests {
                 .series
                 .iter()
                 .map(|(labels, p)| {
-                    let points: Vec<(i64, u64)> = match p {
-                        Points::Float(v) => v.iter().map(|(t, x)| (*t, x.to_bits())).collect(),
-                        Points::Flat(all, r) => all[r.clone()]
+                    let float = |(t, x): &(i64, f64)| (*t, vec![0, x.to_bits()]);
+                    let points: Vec<(i64, Vec<u64>)> = match p {
+                        Points::Float(v) => v.iter().map(float).collect(),
+                        Points::Flat(all, r) => all[r.clone()].iter().map(float).collect(),
+                        Points::Mixed(v) => v
                             .iter()
-                            .map(|(t, x)| (*t, x.to_bits()))
+                            .map(|(t, p)| match p {
+                                HistOrFloat::Float(x) => (*t, vec![0, x.to_bits()]),
+                                HistOrFloat::Hist(h) => (*t, hist_bits(h)),
+                            })
                             .collect(),
-                        Points::Mixed(_) => panic!("a histogram point"),
                     };
                     (labels.clone(), points)
                 })
@@ -657,7 +900,7 @@ mod tests {
             ..three_series(start, 15_000, start + 120_000, start + 7)
         };
         let k = key("t1", 15_000);
-        let raw = encode_entry(&e).expect("an entry with no histogram");
+        let raw = encode_entry(&e);
         assert!(
             raw.len() as u64 <= charge(&k, &e),
             "raw {} past the charge {}",
@@ -791,10 +1034,11 @@ mod tests {
         assert!(matches!(mixed.series[0].1, Points::Mixed(_)));
         cache.store(hk.clone(), mixed, cache.generation());
         assert!(cache.lookup(&hk).is_some(), "stored");
-        assert!(
-            some(&ask(s, &["db"], u64::MAX, &hk)).is_none(),
-            "a histogram point (A5)"
-        );
+        // Sent, every histogram field and its reset hint as stored.
+        let got = some(&ask(s, &["db"], u64::MAX, &hk)).expect("an entry with a histogram point");
+        let (d, _h) = decode_entry(&got, &hk, &free_reserve()).expect("decodes");
+        let kept = cache.lookup(&hk).expect("stored");
+        assert_eq!(bits(&d), bits(&kept), "the histogram entry sent");
         // A4, with the identity fresh at each time.
         let at = f + ENTRY_MAX_AGE_MS - 1;
         clock.store(at, Ordering::SeqCst);
@@ -877,7 +1121,7 @@ mod tests {
         let k = key("", 15_000);
         let s = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
         let e = three_series(s, 15_000, s + 600_000, now - 1_000);
-        let n = encode_entry(&e).expect("raw").len() as u64;
+        let n = encode_entry(&e).len() as u64;
         cache.store(k.clone(), e, cache.generation());
         let ask = Ask {
             allowance: u64::MAX,
@@ -895,6 +1139,128 @@ mod tests {
             answer_ask(&cache, &ask, n).map(|r| r.map(|raw| raw.len() as u64)),
             Ok(Some(n)),
             "at the limit"
+        );
+    }
+
+    /// **A-T2 (b14)**: float, mixed and flat series round trip, every
+    /// histogram field and reset hint kept, the flat points in one
+    /// allocation, the charge reserved exactly, and a body one byte short or
+    /// long refused.
+    #[test]
+    fn e1b_float_mixed_flat_series_round_trip() {
+        use pulsus_model::{CounterResetHint, FloatHistogram, Span};
+        let h1 = FloatHistogram {
+            counter_reset_hint: CounterResetHint::CounterReset,
+            schema: 1,
+            zero_threshold: 0.001,
+            zero_count: 2.0,
+            count: 9.0,
+            sum: -3.25,
+            positive_spans: vec![
+                Span {
+                    offset: -2,
+                    length: 2,
+                },
+                Span {
+                    offset: 1,
+                    length: 1,
+                },
+            ],
+            negative_spans: vec![Span {
+                offset: 0,
+                length: 1,
+            }],
+            positive_buckets: vec![1.0, 2.5, 3.0],
+            negative_buckets: vec![0.5],
+            custom_values: vec![],
+        };
+        let h2 = FloatHistogram {
+            counter_reset_hint: CounterResetHint::Gauge,
+            schema: -53,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count: 4.0,
+            sum: 10.0,
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 3,
+            }],
+            negative_spans: vec![],
+            positive_buckets: vec![1.0, 2.0, 1.0],
+            negative_buckets: vec![],
+            custom_values: vec![0.5, 1.0, 2.5],
+        };
+        let k = key("", 15_000);
+        let label = |v: &str| vec![("job".to_string(), v.to_string())];
+        let e = Entry {
+            series: vec![
+                (
+                    label("float"),
+                    Points::Float(vec![(0, 1.0), (15_000, f64::NAN), (30_000, -0.0)]),
+                ),
+                (
+                    label("mixed"),
+                    Points::Mixed(vec![
+                        (0, HistOrFloat::Float(1.5)),
+                        (15_000, HistOrFloat::Hist(Box::new(h1))),
+                        (30_000, HistOrFloat::Float(-0.0)),
+                        (45_000, HistOrFloat::Hist(Box::new(h2))),
+                    ]),
+                ),
+                (
+                    label("flat"),
+                    Points::Flat(Arc::from(vec![(0, 7.0), (15_000, 8.0)]), 0..2),
+                ),
+            ],
+            c0_ms: 0,
+            c1_ms: 45_000,
+            first_fill_ms: 1,
+            bytes: 0,
+            reads: ReadMix::Unrouted,
+        };
+        let raw = encode_entry(&e);
+        let reserve = free_reserve();
+        let (d, _hold) = decode_entry(&raw, &k, &reserve).expect("decodes");
+        assert_eq!(bits(&d), bits(&e), "every point by bits, every hint");
+        let hints: Vec<CounterResetHint> = match &d.series[1].1 {
+            Points::Mixed(v) => v
+                .iter()
+                .filter_map(|(_, p)| match p {
+                    HistOrFloat::Hist(h) => Some(h.counter_reset_hint),
+                    HistOrFloat::Float(_) => None,
+                })
+                .collect(),
+            other => panic!("series 1 is {other:?}"),
+        };
+        assert_eq!(
+            hints,
+            [CounterResetHint::CounterReset, CounterResetHint::Gauge],
+            "the reset hints"
+        );
+        match (&d.series[0].1, &d.series[2].1) {
+            (Points::Flat(a, ra), Points::Flat(b, rb)) => {
+                assert_eq!((ra.clone(), rb.clone()), (0..3, 3..5), "the ranges");
+                assert!(Arc::ptr_eq(a, b), "one allocation");
+                assert_eq!(a.len(), 5, "of five points");
+            }
+            other => panic!("series 0 and 2 are {other:?}"),
+        }
+        assert_eq!(reserve.peak(), charge(&k, &d), "the charge reserved");
+        assert!(
+            raw.len() as u64 <= charge(&k, &e),
+            "{} raw bytes past the charge {}",
+            raw.len(),
+            charge(&k, &e)
+        );
+        assert!(
+            decode_entry(&raw[..raw.len() - 1], &k, &free_reserve()).is_err(),
+            "one byte short"
+        );
+        let mut long = raw.clone();
+        long.push(0);
+        assert!(
+            decode_entry(&long, &k, &free_reserve()).is_err(),
+            "one byte long"
         );
     }
 
@@ -1177,7 +1543,7 @@ mod tests {
         let start = (now - 1_800_000).div_euclid(15_000) * 15_000 + 5_000;
         let aged = three_series(start, 15_000, start + 60_000, now - ENTRY_MAX_AGE_MS);
         let usable = three_series(start, 15_000, start + 90_000, now - 60_000);
-        let zipped = |e: &Entry| wire::gzip(&encode_entry(e).expect("raw"));
+        let zipped = |e: &Entry| wire::gzip(&encode_entry(e));
         let gates: Vec<Arc<Barrier>> = (0..4).map(|_| Arc::new(Barrier::new(2))).collect();
         // Each stub's second reply is held until the test ends: the second
         // ask can only end at its deadline.
@@ -1452,7 +1818,7 @@ mod tests {
                 .map(|g| {
                     reply(
                         200,
-                        wire::gzip(&encode_entry(&e).expect("raw")),
+                        wire::gzip(&encode_entry(&e)),
                         Held::Whole(Arc::clone(g)),
                     )
                 })
