@@ -281,6 +281,7 @@ impl Fixture {
             start_ms: t,
             end_ms: t,
             step_ms: 0,
+            peer_view: None,
         }
     }
 
@@ -745,6 +746,7 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
         start_ms: t0 + 2 * MINUTE_MS,
         end_ms: t0 + 6 * MINUTE_MS + 30_000,
         step_ms: 270_000,
+        peer_view: None,
     };
     let marker = server_marker(&fx.admin).await;
     assert_eq!(
@@ -780,6 +782,7 @@ async fn a_warm_cache_answers_each_tenant_its_own_members() {
         start_ms: t0 + MINUTE_MS,
         end_ms: t0 + 7 * MINUTE_MS,
         step_ms: 6 * MINUTE_MS,
+        peer_view: None,
     };
     assert_eq!(
         query(&engine, &q, w4, &w4_params, t0).await,

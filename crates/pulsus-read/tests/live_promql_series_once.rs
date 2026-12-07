@@ -347,6 +347,7 @@ fn range(t: i64) -> MetricQueryParams {
         start_ms: t - HOUR,
         end_ms: t,
         step_ms: MINUTE,
+        peer_view: None,
     }
 }
 
@@ -355,6 +356,7 @@ fn instant(t: i64) -> MetricQueryParams {
         start_ms: t,
         end_ms: t,
         step_ms: 0,
+        peer_view: None,
     }
 }
 
@@ -729,6 +731,7 @@ async fn a_small_metric_reads_its_own_label_rows() {
         start_ms: t - 30 * MINUTE,
         end_ms: t,
         step_ms: MINUTE,
+        peer_view: None,
     };
     let c = comment(db, "l4");
     let cold = engine(db, false, Some(&c)).await;
