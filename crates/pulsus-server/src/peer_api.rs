@@ -38,9 +38,10 @@ pub(crate) struct PeerState {
     /// in production.
     #[doc(hidden)]
     pub hold: Option<Arc<tokio::sync::Notify>>,
-    /// TEST SEAM (issue #917 b6): what the samples calls did.
+    /// TEST SEAM (issue #917 b6): what the samples calls did. `None` as the
+    /// server runs: it keeps nothing per call.
     #[doc(hidden)]
-    pub probe: Arc<PeerProbe>,
+    pub probe: Option<Arc<PeerProbe>>,
     /// Issue #917 stage 3: the read cache a cache call is answered from,
     /// set once the reconnect loop builds it.
     pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
@@ -61,7 +62,7 @@ pub(crate) fn listener_state(
         slots: Arc::new(Semaphore::new(max_concurrent)),
         limit,
         hold: None,
-        probe: Default::default(),
+        probe: None,
         read_cache: Arc::clone(read_cache),
     }
 }
@@ -248,10 +249,12 @@ async fn samples(state: PeerState, headers: axum::http::HeaderMap, body: Body) -
         .get(EXPIRY_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<i64>().ok());
-    state.probe.expiries.lock().expect("the probe").push(expiry);
+    if let Some(probe) = &state.probe {
+        probe.expiries.lock().expect("the probe").push(expiry);
+    }
     let slot = match expiry.map(|e| slot_wait(e, listener_wall_ms())) {
         Some(wait) if !wait.is_zero() => {
-            let _waiting = Waiting::new(&state.probe);
+            let _waiting = state.probe.as_ref().map(Waiting::new);
             tokio::time::timeout(wait, Arc::clone(&state.slots).acquire_owned())
                 .await
                 .ok()
@@ -271,10 +274,9 @@ async fn samples(state: PeerState, headers: axum::http::HeaderMap, body: Body) -
         }
     };
     if let Some(hold) = &state.hold {
-        state
-            .probe
-            .held
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(probe) = &state.probe {
+            probe.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         hold.notified().await;
     }
     let st = state.clone();
@@ -453,7 +455,7 @@ mod tests {
             slots: Arc::new(Semaphore::new(1)),
             limit,
             hold: None,
-            probe: Default::default(),
+            probe: Some(Default::default()),
             read_cache: Arc::new(OnceLock::new()),
         }
     }
@@ -1197,7 +1199,7 @@ mod tests {
         let st = state(1 << 20);
         let (slots, probe, served) = (
             Arc::clone(&st.slots),
-            Arc::clone(&st.probe),
+            st.probe.clone().expect("the test probe"),
             Arc::clone(&st.peers),
         );
         let server = bind_and_serve(&backend, None, st).await.expect("binds");
@@ -1289,7 +1291,9 @@ mod tests {
 
     /// What the listener keeps from its samples calls.
     fn kept(st: &PeerState) -> usize {
-        st.probe.expiries.lock().expect("the probe").len()
+        st.probe
+            .as_ref()
+            .map_or(0, |p| p.expiries.lock().expect("the probe").len())
     }
 
     /// The listener as the server runs it keeps nothing per samples call.
