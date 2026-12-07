@@ -434,11 +434,23 @@ async fn labels(state: PeerState, body: Body) -> Response {
             return StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
     };
+    let (raw, req) = match labels_request(&state, &body) {
+        Ok(asked) => asked,
+        Err((result, status)) => {
+            state.peers.served(result);
+            return status.into_response();
+        }
+    };
+    // A tenant the asker opened after this server's last pass gets a pass
+    // of its own first, while the call holds its slot.
+    if let Some(cache) = state.label_cache.get() {
+        cache.pass_for_cold_askers(&req).await;
+    }
     let st = state.clone();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let cpu = thread_cpu_ns();
-        let built = labels_answer(&st, &body);
+        let built = labels_answer(&st, &raw);
         st.peers
             .serve_cpu()
             .observe(thread_cpu_ns().saturating_sub(cpu));
@@ -457,19 +469,36 @@ async fn labels(state: PeerState, body: Body) -> Response {
     response
 }
 
-/// One labels answer, gzipped as it is built. A malformed request is `400`
-/// before a missing label cache is `404`.
-fn labels_answer(state: &PeerState, body: &[u8]) -> CacheBuilt {
-    use pulsus_read::metrics::promql_label_peer::{Refusal, answer_labels, decode_request};
+/// A labels call's request: unzipped and decoded, `400` when it does not
+/// decode, `413` past this server's limit.
+type LabelsRequest = (
+    Vec<u8>,
+    Vec<pulsus_read::metrics::promql_label_peer::ReqTenant>,
+);
+
+fn labels_request(
+    state: &PeerState,
+    body: &[u8],
+) -> Result<LabelsRequest, (ServedResult, StatusCode)> {
+    use pulsus_read::metrics::promql_label_peer::decode_request;
     let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
     let past = (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE);
     let raw = wire::gunzip(body, state.limit)
         .map_err(|e| if e == wire::PAST_LIMIT { past } else { bad })?;
+    let req = decode_request(&raw).map_err(|_| bad)?;
+    Ok((raw, req))
+}
+
+/// One labels answer to the unzipped request `raw`, gzipped as it is
+/// built; `404` while the label cache is not built.
+fn labels_answer(state: &PeerState, raw: &[u8]) -> CacheBuilt {
+    use pulsus_read::metrics::promql_label_peer::{Refusal, answer_labels};
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let past = (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE);
     let Some(cache) = state.label_cache.get() else {
-        decode_request(&raw).map_err(|_| bad)?;
         return Err((ServedResult::Absent, StatusCode::NOT_FOUND));
     };
-    let zipped = answer_labels(cache, &raw, state.limit).map_err(|r| match r {
+    let zipped = answer_labels(cache, raw, state.limit).map_err(|r| match r {
         Refusal::Malformed => bad,
         Refusal::OverLimit => past,
     })?;

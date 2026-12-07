@@ -1220,8 +1220,40 @@ impl LabelCache {
     /// its own for each tenant the asker holds no copy of and opened after
     /// this server's last pass: the asker accepts only a pass started after
     /// its cache opened.
+    ///
+    /// The tenants are chosen, then rechecked under the one-pass lock, so
+    /// an asker served by another asker's pass, or by this server's own
+    /// tick, waits for it and sends nothing more. A failed pass is logged;
+    /// the answer then says behind.
     pub async fn pass_for_cold_askers(&self, req: &[super::promql_label_peer::ReqTenant]) {
-        let _ = req;
+        let stale = |r: &super::promql_label_peer::ReqTenant| {
+            if r.position.is_some() {
+                return false;
+            }
+            let slot = self.tenant_cache(&r.tenant);
+            let index = slot.read_index();
+            index.generation >= 1 && index.watermark_ms < r.watermark_ms
+        };
+        if !req.iter().any(stale) {
+            return;
+        }
+        let _one_pass = self.pass.lock().await;
+        let mut tenants: Vec<Tenant> = req
+            .iter()
+            .filter(|r| stale(r))
+            .map(|r| r.tenant.clone())
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        if tenants.is_empty() {
+            return;
+        }
+        if let Err(err) = self.pass_locked(&tenants).await {
+            tracing::warn!(
+                error = %err,
+                "label cache pass for a server copying it failed; it is answered behind"
+            );
+        }
     }
 
     /// Issue #946: the earliest [`Self::next_own_at`] of every tenant in
