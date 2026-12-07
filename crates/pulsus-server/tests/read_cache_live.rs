@@ -2441,7 +2441,8 @@ async fn w3_a_recreated_database_is_read_whole() {
 /// decision and changes nothing: a range the kept points cover lists no
 /// statement, a hit lists the tail's statements whether or not `stats` is
 /// set, and the plain request after them is still a hit that extends the
-/// entry.
+/// entry. A's label cache lists tenant `a`'s series before the first
+/// request, so every tail reads the listed series in one statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l28_explain_only_follows_the_cache() {
     use explain_only::{check_s, explain_of, listed, plain_statements, rows_of};
@@ -2484,8 +2485,36 @@ async fn l28_explain_only_follows_the_cache() {
             .collect()
     };
 
-    // 1: the plain request is kept through c1.
     let range = r.times.l1("rate(rc_total[5m])");
+    // 0: tenant `a` is in use on A and A's label cache lists its 20
+    // `rc_total` series. Until a pass has committed for the tenant the
+    // cache is cold, and a tail resolves by the fallback read and then
+    // reads labels: two statements, decided by timing. Warm, it is one.
+    let warm = format!(
+        "/api/v1/query?query=rc_total&time={}",
+        secs(range.end + STEP)
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let probe = http(
+            r.a.port,
+            "GET",
+            &warm,
+            &[("X-Scope-OrgID", "a"), ("X-Pulsus-Explain", "1")],
+            b"",
+        );
+        if probe.status == 200 && probe.body.contains("label cache: 20 matching series") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "step 0: A's label cache never listed tenant a's series: {}",
+            probe.body
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    // 1: the plain request is kept through c1.
     let first = send(range, false);
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.cache(), "miss", "step 1");
@@ -2524,15 +2553,25 @@ async fn l28_explain_only_follows_the_cache() {
     );
     let sent = plain_statements(&r.db, &id(&plain)).await;
     let listed3 = listed(&e3);
+    // The cache lists the tail's series, so the plain tail is one read and
+    // the preview lists it with nothing undetermined.
     assert_eq!(
         sent.len(),
-        2,
-        "step 5's plain tail: fallback read, then label read (#904 part 5): {sent:?}"
+        1,
+        "step 5's plain tail: one read of the listed series: {sent:?}"
     );
     check_s("step 3", &listed3, &id(&hit), &sent, &id(&plain), 1);
+    assert!(
+        e3["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .any(|st| st["sql"] == "label cache: 20 matching series"),
+        "step 3: {e3}"
+    );
     assert_eq!(
         explain_only::undetermined(&e3),
-        ["selector 0: what it sends after this statement depends on its rows"],
+        Vec::<String>::new(),
         "step 3: {e3}"
     );
 
