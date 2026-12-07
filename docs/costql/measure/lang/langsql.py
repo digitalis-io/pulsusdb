@@ -1,7 +1,7 @@
 """langsql.py: the reference rendering of tid-language.md's statements. statements() returns {label: text};
 the document shows these texts, and run_language.py runs them as the document writes them."""
 import re
-DDL = open(__import__('os').path.dirname(__file__) + '/../../tid-ingest.md').read()
+DDL = open(__import__('os').path.dirname(__file__) + '/../../archive/tid-ingest.md').read()
 cols = re.findall(r'^    ([A-Z][A-Za-z]+) (LowCardinality\((?:Nullable\()?String\)?\)|(?:Nullable\()?String\)?)', DDL, re.M)
 JSONCOLS = {'AllocatedMethodDetails', 'CommitmentProgramEligibilityDetails', 'ContractApplied', 'SkuPriceDetails'}
 STRLABELS = sorted({c for c, _ in cols if c not in JSONCOLS and c != 'ServiceProviderName'})

@@ -1,3 +1,5 @@
+Archived 2026-12-07: replaced by the CostQL functional design (wiki `costql-functional-design`).
+
 # CostQL: high-level design
 
 **Design only. Nothing in this document is built.** Issue #922, part of the epic #921. The technical

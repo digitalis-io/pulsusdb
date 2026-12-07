@@ -1,3 +1,5 @@
+Archived 2026-12-07: replaced by the CostQL functional design (wiki `costql-functional-design`).
+
 # CostQL technical design: bill ingest
 
 **Design only. Nothing in this document is built.** Part of #923 (epic #921), one of three documents
@@ -8,7 +10,7 @@ overwrite and append, push, collection, the stage and publication. The high-leve
 
 Every SQL statement and DDL block below carries a label such as `[I7]`. Each was run, as shown with its
 placeholders filled, on a single node and on a two-shard cluster of ClickHouse 26.8.21.10; the run and
-its results are in [`measure/ingest/`](measure/ingest/) (§10).
+its results are in [`measure/ingest/`](../measure/ingest/) (§10).
 
 ## 1. Tables
 
@@ -673,7 +675,7 @@ SELECT _path, _size, _time FROM {listing} ORDER BY _path
 
 ## 10. Measurement record
 
-[`measure/ingest/`](measure/ingest/) holds the runner, `run_ingest.py`, which reads this document,
+[`measure/ingest/`](../measure/ingest/) holds the runner, `run_ingest.py`, which reads this document,
 extracts every labelled statement, fills its placeholders from one table per scenario, runs it on the
 single node and on the cluster, and writes `statements-single.txt` and `statements-cluster.txt`: label,
 the statement as sent in full, and the result. Its scenarios produce `publish-*.txt`, `cas-*.txt`,
