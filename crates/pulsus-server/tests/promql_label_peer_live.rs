@@ -334,7 +334,9 @@ struct Rig {
 }
 
 impl Rig {
-    /// A, B, C and Z over `db`, on `base`.. `base + 6`.
+    /// A, B, C and Z over `db`, on `base`.. `base + 6`. Each test's block
+    /// is below 32,768, where Linux's ephemeral ports start, so no
+    /// outgoing connection holds one.
     fn start(db: live_db::ScopedDb, base: u16) -> Rig {
         let api = [base, base + 1, base + 2];
         let peer = [base + 3, base + 4, base + 5];
@@ -562,7 +564,7 @@ async fn followers_send_no_label_statement_and_list_what_the_source_lists() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l1_it")).await;
     let copies = |r: &Rig, i: usize| r.server(i).copies("full") + r.server(i).copies("delta");
-    let r = Rig::start(db, 32_800);
+    let r = Rig::start(db, 32_100);
     let copied = [copies(&r, 1), copies(&r, 2)];
     let t = r.load();
     within("the fixture listed", Duration::from_secs(10), || {
@@ -595,7 +597,7 @@ async fn followers_send_no_label_statement_and_list_what_the_source_lists() {
 async fn a_follower_reads_clickhouse_when_its_source_is_gone() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l2_it")).await;
-    let (mut r, _) = loaded(db, 32_810);
+    let (mut r, _) = loaded(db, 32_110);
     let full = r.server(2).copies("full");
     r.servers[0] = None;
     let t = now_ms();
@@ -620,7 +622,7 @@ async fn a_follower_reads_clickhouse_when_its_source_is_gone() {
 async fn a_rolling_restart_builds_once() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l3_it")).await;
-    let (mut r, _) = loaded(db, 32_820);
+    let (mut r, _) = loaded(db, 32_120);
     let from = now_ms().div_euclid(1000);
     r.restart(0);
     let t = now_ms();
@@ -644,7 +646,7 @@ async fn a_rolling_restart_builds_once() {
 async fn a_follower_sends_what_its_source_sends_per_query() {
     skip_unless_live!();
     let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_label_peer_l4_it")).await;
-    let (r, _) = loaded(db, 32_830);
+    let (r, _) = loaded(db, 32_130);
     let t = now_ms();
     let q = "sum by (job) (rate(m1[1m]))";
     for range in [false, true] {
