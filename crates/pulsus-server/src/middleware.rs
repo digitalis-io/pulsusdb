@@ -296,9 +296,17 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut req: Request<Body>) -> Self::Future {
         let class = deadline_class(req.uri().path());
         let timeout = self.timeout;
+        // Issue #917: the deadline as the request enters, before its body is
+        // read, for a handler's expiry.
+        let entered_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        req.extensions_mut().insert(RequestDeadlineAt(
+            entered_ms.saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
+        ));
         // The standard tower ready-service swap: `poll_ready` was called
         // on `self.inner`, so the readiness belongs to *that* value and the
         // clone must be the one left behind, never the one driven.

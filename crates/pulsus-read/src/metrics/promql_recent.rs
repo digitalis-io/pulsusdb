@@ -852,22 +852,32 @@ impl MetricsEngine {
                 return decline(Outcome::Rollup);
             }
         }
+        // Per selector, whether its own name matchers keep its metric name:
+        // decided once, here, for the checks below and for resolution.
+        let name_match: Vec<Option<Result<bool, FallbackReason>>> = plan
+            .selectors
+            .iter()
+            .map(|sel| {
+                sel.metric_name
+                    .as_deref()
+                    .map(|name| super::labels::concrete_name_matches(&sel.name_matchers, name))
+            })
+            .collect();
         // 3b (Q3): this server's bound, before any label cache read and
         // before a slot, so a cold request resolves its selectors once and
         // never waits for a slot it cannot use.
         let bound = route.store.complete_since(tenant.as_str(), now_ms());
-        let below = plan.selectors.iter().any(|sel| {
-            let lo = match kind {
-                Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,
-                Kind::Range => sel.memory_window(&plan.params).0,
-            };
-            sel.metric_name.as_deref().is_some_and(|name| {
-                !matches!(
-                    super::labels::concrete_name_matches(&sel.name_matchers, name),
-                    Ok(false)
-                )
-            }) && lo < bound
-        });
+        let below = plan
+            .selectors
+            .iter()
+            .zip(&name_match)
+            .any(|(sel, matched)| {
+                let lo = match kind {
+                    Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,
+                    Kind::Range => sel.memory_window(&plan.params).0,
+                };
+                matched.as_ref().is_some_and(|m| !matches!(m, Ok(false))) && lo < bound
+            });
         if below {
             return decline(Outcome::Incomplete);
         }
@@ -879,19 +889,25 @@ impl MetricsEngine {
             return decline(Outcome::Peers);
         }
         // 5a (Q1), before the slot and with no label read: a selector with
-        // no single metric name, or whose name matchers only the database
+        // no single metric name, whose name matchers only the database can
+        // decide, or that reads its metric with a regex only the database
         // can decide, declines (`resolution`), so a query ClickHouse answers
         // never waits for a slot. A pattern past the regex compile ceiling is
         // refused in resolution.
-        let nameless = plan.selectors.iter().any(|sel| {
-            sel.metric_name.as_deref().is_none_or(|name| {
-                matches!(
-                    super::labels::concrete_name_matches(&sel.name_matchers, name),
-                    Err(reason) if !matches!(reason, FallbackReason::RegexTooLarge { .. })
-                )
-            })
-        });
-        if nameless {
+        let for_clickhouse = plan
+            .selectors
+            .iter()
+            .zip(&name_match)
+            .any(|(sel, matched)| match matched {
+                None => true,
+                Some(Err(FallbackReason::RegexTooLarge { .. })) | Some(Ok(false)) => false,
+                Some(Err(_)) => true,
+                Some(Ok(true)) => {
+                    super::re2_authority::first_matcher_requiring_re2_authority(&sel.matchers)
+                        .is_some()
+                }
+            });
+        if for_clickhouse {
             return decline(Outcome::Resolution);
         }
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
@@ -923,8 +939,8 @@ impl MetricsEngine {
             let mut refused: Option<ReadError> = None;
             let resolved = self.resolver.with_snapshot(tenant, |snap| {
                 let mut selected = Vec::with_capacity(plan.selectors.len());
-                for sel in &plan.selectors {
-                    let Some(name) = sel.metric_name.as_deref() else {
+                for (sel, matched) in plan.selectors.iter().zip(&name_match) {
+                    let (Some(name), Some(matched)) = (sel.metric_name.as_deref(), matched) else {
                         return Err(Outcome::Resolution);
                     };
                     let (lo, hi) = super::exec::read_window(sel, &plan.params, None);
@@ -940,61 +956,59 @@ impl MetricsEngine {
                     // resolution: resolution and the check of the other
                     // servers' ids below both use it, and a pattern past the
                     // compile ceiling is refused though no series reaches it.
-                    let (pairs, name_prefix, compiled) =
-                        match super::labels::concrete_name_matches(&sel.name_matchers, name) {
-                            Ok(true) => {
-                                let compiled = match snap.compile(&sel.matchers) {
-                                    Ok(c) => c,
-                                    Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                                        // Refused here, so the label cache's
-                                        // own resolution never counts it.
-                                        snap.count_regex_unsupported();
-                                        refused = Some(too_large(detail));
+                    let (pairs, name_prefix, compiled) = match matched.clone() {
+                        Ok(true) => {
+                            let compiled = match snap.compile(&sel.matchers) {
+                                Ok(c) => c,
+                                Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                                    // Refused here, so the label cache's
+                                    // own resolution never counts it.
+                                    snap.count_regex_unsupported();
+                                    refused = Some(too_large(detail));
+                                    return Err(Outcome::Error);
+                                }
+                                Err(_) => return Err(Outcome::Resolution),
+                            };
+                            match snap.resolve_compiled(
+                                name,
+                                &compiled,
+                                DataWindow {
+                                    start_ms: lo,
+                                    end_ms: hi,
+                                },
+                            ) {
+                                LabelledResolution::Series(pairs) => {
+                                    // The read path's `info()` cap, refused
+                                    // as it refuses it, before any read.
+                                    if sel.info_family
+                                        && let Some(reason) = super::exec::info_cardinality_bound(
+                                            pairs.len(),
+                                            self.config.max_info_series,
+                                        )
+                                    {
+                                        refused = Some(ReadError::QueryTooBroad(reason));
                                         return Err(Outcome::Error);
                                     }
-                                    Err(_) => return Err(Outcome::Resolution),
-                                };
-                                match snap.resolve_compiled(
-                                    name,
-                                    &compiled,
-                                    DataWindow {
-                                        start_ms: lo,
-                                        end_ms: hi,
-                                    },
-                                ) {
-                                    LabelledResolution::Series(pairs) => {
-                                        // The read path's `info()` cap, refused
-                                        // as it refuses it, before any read.
-                                        if sel.info_family
-                                            && let Some(reason) =
-                                                super::exec::info_cardinality_bound(
-                                                    pairs.len(),
-                                                    self.config.max_info_series,
-                                                )
-                                        {
-                                            refused = Some(ReadError::QueryTooBroad(reason));
-                                            return Err(Outcome::Error);
-                                        }
-                                        (
-                                            pairs,
-                                            Some(pulsus_model::series_name_prefix(name)),
-                                            Some(compiled),
-                                        )
-                                    }
-                                    LabelledResolution::SqlFallback { .. } => {
-                                        return Err(Outcome::Resolution);
-                                    }
+                                    (
+                                        pairs,
+                                        Some(pulsus_model::series_name_prefix(name)),
+                                        Some(compiled),
+                                    )
+                                }
+                                LabelledResolution::SqlFallback { .. } => {
+                                    return Err(Outcome::Resolution);
                                 }
                             }
-                            // The selector reads no series.
-                            Ok(false) => (Vec::new(), None, None),
-                            Err(FallbackReason::RegexTooLarge { detail, .. }) => {
-                                snap.count_regex_unsupported();
-                                refused = Some(too_large(detail));
-                                return Err(Outcome::Error);
-                            }
-                            Err(_) => return Err(Outcome::Resolution),
-                        };
+                        }
+                        // The selector reads no series.
+                        Ok(false) => (Vec::new(), None, None),
+                        Err(FallbackReason::RegexTooLarge { detail, .. }) => {
+                            snap.count_regex_unsupported();
+                            refused = Some(too_large(detail));
+                            return Err(Outcome::Error);
+                        }
+                        Err(_) => return Err(Outcome::Resolution),
+                    };
                     let mut ids: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
                     ids.sort_unstable();
                     selected.push(Selected {
