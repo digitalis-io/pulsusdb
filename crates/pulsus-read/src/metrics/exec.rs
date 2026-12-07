@@ -573,6 +573,10 @@ pub struct MetricsEngine {
     /// Issue #917: the request's query text, for the memory route's
     /// warning log line; set by the handler.
     query_text: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// Issue #917: when the API request's deadline passes, in unix
+    /// milliseconds; the memory route's calls to other servers carry it when
+    /// it comes before their own deadline. Set by the handler.
+    pub(super) request_expiry_ms: Option<i64>,
     /// Issue #917: the evaluations this engine ran.
     evaluations: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// TEST SEAM (issue #778): a server failure [`MetricsEngine::server_failure`]
@@ -674,6 +678,7 @@ impl MetricsEngine {
             recent_peer_hook: None,
             recent_outcome: std::sync::Arc::new(std::sync::OnceLock::new()),
             query_text: std::sync::Arc::new(std::sync::OnceLock::new()),
+            request_expiry_ms: None,
             evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
@@ -718,6 +723,13 @@ impl MetricsEngine {
         hook: std::sync::Arc<dyn Fn(PeerEvent) + Send + Sync>,
     ) -> Self {
         self.recent_peer_hook = Some(hook);
+        self
+    }
+
+    /// Issue #917: when the API request's deadline passes, in unix
+    /// milliseconds.
+    pub fn with_request_expiry(mut self, expiry_ms: i64) -> Self {
+        self.request_expiry_ms = Some(expiry_ms);
         self
     }
 
@@ -4472,7 +4484,7 @@ fn probe_fanout_bound(returned: usize, cap: u64) -> Option<TooBroadReason> {
 /// guard — `total_series as u64 > cap` — is provable at the max
 /// config-accepted cap (`pulsus_config::PROMQL_MAX_INFO_SERIES_CEILING`)
 /// with a synthetic count.
-fn info_cardinality_bound(total_series: usize, cap: u64) -> Option<TooBroadReason> {
+pub(super) fn info_cardinality_bound(total_series: usize, cap: u64) -> Option<TooBroadReason> {
     (total_series as u64 > cap).then_some(TooBroadReason::InfoCardinality {
         matched: total_series,
         cap,

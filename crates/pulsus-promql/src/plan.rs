@@ -7164,24 +7164,6 @@ mod tests {
         }
     }
 
-    /// **S15u (issue #917): `has_subquery_or_info` finds a subquery or an
-    /// `info()` call anywhere in the tree.**
-    #[test]
-    fn has_subquery_or_info_finds_either_anywhere() {
-        let found = |q: &str| {
-            crate::has_subquery_or_info(
-                &plan(&parse(q).unwrap(), params_experimental())
-                    .unwrap()
-                    .root,
-            )
-        };
-        assert!(!found("rate(m[5m])"));
-        assert!(found("max_over_time(rate(m[1m])[5m:1m])"));
-        assert!(found("sum_over_time(vector(1)[1h:1s])"));
-        assert!(found("info(m)"));
-        assert!(found("sum(m) + on() group_left info(m)"));
-    }
-
     /// Issue #917 (W1): a range evaluation from memory reads each
     /// selector's window up to the last grid step, not the request's end;
     /// a range selector neither anchored nor smoothed reaches back its

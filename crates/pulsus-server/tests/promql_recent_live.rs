@@ -897,9 +897,10 @@ async fn s14_the_memory_route_has_no_sample_budget() {
     assert_eq!(statements_of(&r.db, &query_id(&ra)).await.len(), 0);
 }
 
-/// **S15**: a subquery or `info()` declines (`shape`).
+/// **S15**: a subquery and `info()` are served from memory (b10): A
+/// answers `200` with Z's body and sends no statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s15_a_subquery_or_info_declines() {
+async fn s15_a_subquery_or_info_is_served() {
     skip_unless_live!();
     let a_port: u16 = 31_953;
     let z_port: u16 = 31_954;
@@ -908,8 +909,8 @@ async fn s15_a_subquery_or_info_declines() {
     let exp = [("PULSUS_PROMQL_EXPERIMENTAL_FUNCTIONS", "true")];
     let r = rig(db, a_port, z_port, &exp, &exp, WAIT_MS);
     let t = load_f50(&r, &[]);
-    declined(&r, "max_over_time(sum(m)[30s:5s])", t, "shape", None).await;
-    declined(&r, "info(m)", t, "shape", None).await;
+    served(&r, "max_over_time(sum(m)[30s:5s])", t, "").await;
+    served(&r, "info(m)", t, "").await;
 }
 
 /// **S16**: before its start plus 60 s the store vouches for nothing, so a

@@ -22,6 +22,13 @@ pub const SUMMARY_PATH: &str = "/peer/v1/summary";
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
 /// The read cache call (issue #917 stage 3).
 pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
+/// Issue #917 b6: on a samples call, when the asking server stops waiting
+/// for the answer, as unix milliseconds.
+pub const EXPIRY_HEADER: &str = "x-pulsus-peer-expiry-ms";
+/// How long before that expiry the answering server stops waiting for a
+/// slot: the answer's way back, and the difference between the servers'
+/// wall clocks.
+pub const EXPIRY_ALLOWANCE: Duration = Duration::from_millis(20);
 
 /// Issue #917: on a samples answer refused for its size (`413`), the bytes
 /// the asking server would have held with it, when the answering server
@@ -416,11 +423,13 @@ impl Peers {
     /// One samples call per other peer, all sent at once, each answer read
     /// to at most `limit` bytes and gunzipped. Each future yields its
     /// peer's index in [`Peers::others`]. Nothing is recorded: the caller
-    /// records each call's result with [`Peers::record`].
+    /// records each call's result with [`Peers::record`]. Each call
+    /// carries `expiry_ms`, when this server stops waiting for the answers.
     pub fn samples(
         &self,
         body: Bytes,
         limit: u64,
+        expiry_ms: i64,
     ) -> FuturesUnordered<BoxFuture<'static, (usize, Result<Bytes, PeerFailure>)>> {
         self.others
             .iter()
@@ -437,6 +446,7 @@ impl Peers {
                             let sent = body.len() as u64;
                             let req = http::Request::post(uri)
                                 .header(http::header::CONTENT_ENCODING, "gzip")
+                                .header(EXPIRY_HEADER, expiry_ms)
                                 .body(Full::new(body))
                                 .map_err(|_| PeerFailure::Transport)?;
                             let resp = client
@@ -868,7 +878,11 @@ mod tests {
     /// The one call's outcome, asking with `limit`.
     async fn call(peers: &Peers, limit: u64) -> Result<Bytes, PeerFailure> {
         use futures::StreamExt;
-        let mut calls = peers.samples(Bytes::from(crate::wire::gzip(b"ask")), limit);
+        let mut calls = peers.samples(
+            Bytes::from(crate::wire::gzip(b"ask")),
+            limit,
+            wall_ms() + 200,
+        );
         calls.next().await.expect("one call").1
     }
 
@@ -973,7 +987,7 @@ mod tests {
         });
         peers.pull_one(0).await;
         let _ = peers
-            .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20)
+            .samples(Bytes::from(crate::wire::gzip(b"ask")), 1 << 20, 0)
             .next()
             .await;
         let reserve = Arc::new(Reserve::new(

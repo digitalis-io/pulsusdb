@@ -4,6 +4,7 @@
 //! stays in `pulsus-read`/`pulsus-promql` (issue #32 architect plan,
 //! mirroring `logs_api::handlers`'s own contract).
 
+use axum::Extension;
 use axum::body::Bytes;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, header};
@@ -15,6 +16,7 @@ use pulsus_read::metrics::read_cache;
 use pulsus_read::{DataWindow, DiscoveryFilter, MetricQueryParams};
 
 use crate::app::AppState;
+use crate::middleware::RequestDeadlineAt;
 
 use super::encode;
 use super::engine::{EngineOptions, with_engine};
@@ -133,6 +135,7 @@ fn parse_match_selectors(raw_matches: &[&str]) -> Result<Vec<DiscoveryFilter>, A
 
 pub(crate) async fn query(
     State(state): State<AppState>,
+    deadline: Option<Extension<RequestDeadlineAt>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -141,7 +144,7 @@ pub(crate) async fn query(
         Err(e) => return e.into_response(),
     };
     let pairs = params::parse_pairs(raw.as_deref().unwrap_or(""));
-    match query_impl(state, &tenant, &headers, pairs).await {
+    match query_impl(state, &tenant, &headers, pairs, deadline.map(|d| d.0.0)).await {
         Ok(res) => res,
         Err(e) => e.into_response(),
     }
@@ -149,6 +152,7 @@ pub(crate) async fn query(
 
 pub(crate) async fn query_post(
     State(state): State<AppState>,
+    deadline: Option<Extension<RequestDeadlineAt>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
     body: Bytes,
@@ -158,10 +162,12 @@ pub(crate) async fn query_post(
         Err(e) => return e.into_response(),
     };
     match read_form_pairs(&headers, raw.as_deref(), body).await {
-        Ok(pairs) => match query_impl(state, &tenant, &headers, pairs).await {
-            Ok(res) => res,
-            Err(e) => e.into_response(),
-        },
+        Ok(pairs) => {
+            match query_impl(state, &tenant, &headers, pairs, deadline.map(|d| d.0.0)).await {
+                Ok(res) => res,
+                Err(e) => e.into_response(),
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -171,6 +177,7 @@ async fn query_impl(
     tenant: &Tenant,
     headers: &HeaderMap,
     pairs: Vec<(String, String)>,
+    deadline_at: Option<i64>,
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
     let expr = pulsus_promql::parse(query)?;
@@ -192,6 +199,9 @@ async fn query_impl(
         step_ms: 0,
     };
     let server_deadline = state.config.query_timeout.0;
+    // Issue #917: when the request's deadline passes, for the memory route's
+    // calls to other servers.
+    let expiry_ms = expiry_of(requested, server_deadline, deadline_at);
     if let Some(cache) = state.read_cache.get() {
         cache.record_bypass(read_cache::BypassReason::Instant);
     }
@@ -207,6 +217,7 @@ async fn query_impl(
         opts,
         at_ms,
         recent,
+        expiry_ms,
     );
     // `run_under_request_deadline` owns the strictly-shorter rule; the
     // handler cannot read a `Duration` out of a `RequestedTimeout`, so it
@@ -225,6 +236,7 @@ async fn query_impl(
 
 pub(crate) async fn query_range(
     State(state): State<AppState>,
+    deadline: Option<Extension<RequestDeadlineAt>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
@@ -233,7 +245,7 @@ pub(crate) async fn query_range(
         Err(e) => return e.into_response(),
     };
     let pairs = params::parse_pairs(raw.as_deref().unwrap_or(""));
-    match query_range_impl(state, &tenant, &headers, pairs).await {
+    match query_range_impl(state, &tenant, &headers, pairs, deadline.map(|d| d.0.0)).await {
         Ok(res) => res,
         Err(e) => e.into_response(),
     }
@@ -241,6 +253,7 @@ pub(crate) async fn query_range(
 
 pub(crate) async fn query_range_post(
     State(state): State<AppState>,
+    deadline: Option<Extension<RequestDeadlineAt>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
     body: Bytes,
@@ -250,10 +263,12 @@ pub(crate) async fn query_range_post(
         Err(e) => return e.into_response(),
     };
     match read_form_pairs(&headers, raw.as_deref(), body).await {
-        Ok(pairs) => match query_range_impl(state, &tenant, &headers, pairs).await {
-            Ok(res) => res,
-            Err(e) => e.into_response(),
-        },
+        Ok(pairs) => {
+            match query_range_impl(state, &tenant, &headers, pairs, deadline.map(|d| d.0.0)).await {
+                Ok(res) => res,
+                Err(e) => e.into_response(),
+            }
+        }
         Err(e) => e.into_response(),
     }
 }
@@ -263,6 +278,7 @@ async fn query_range_impl(
     tenant: &Tenant,
     headers: &HeaderMap,
     pairs: Vec<(String, String)>,
+    deadline_at: Option<i64>,
 ) -> Result<Response, ApiError> {
     let query = params::get(&pairs, "query").ok_or(ParamError::MissingQuery)?;
     let expr = pulsus_promql::parse(query)?;
@@ -286,6 +302,7 @@ async fn query_range_impl(
         step_ms,
     };
     let server_deadline = state.config.query_timeout.0;
+    let expiry_ms = expiry_of(requested, server_deadline, deadline_at);
     let work = run_range_query(
         &state,
         lookback_ms,
@@ -295,6 +312,7 @@ async fn query_range_impl(
         &query_params,
         opts,
         end_ms,
+        expiry_ms,
     );
     match params::run_under_request_deadline(requested, server_deadline, work).await {
         Ok(res) => res,
@@ -350,6 +368,7 @@ async fn run_query(
     opts: ResponseOptions,
     at_ms: i64,
     recent: bool,
+    expiry_ms: i64,
 ) -> Result<Response, ApiError> {
     // Issue #917: an instant request on a server with a memory route that
     // may not use it is counted here; one that may is counted by the route.
@@ -364,6 +383,7 @@ async fn run_query(
         lookback_ms,
         request: None,
         recent,
+        expiry_ms: Some(expiry_ms),
     };
     // Issue #68 (M6-05): a sort-rooted INSTANT query's wire order is the
     // evaluator's own (that ordering is the function's whole point);
@@ -503,6 +523,7 @@ async fn run_range_query(
     p: &MetricQueryParams,
     opts: ResponseOptions,
     at_ms: i64,
+    expiry_ms: i64,
 ) -> Result<Response, ApiError> {
     let cache = state.read_cache.get().cloned();
     let cache = match cache {
@@ -521,6 +542,7 @@ async fn run_range_query(
                 opts,
                 at_ms,
                 !opts.explain && !opts.stats_requested,
+                expiry_ms,
             )
             .await?;
             return Ok(with_read_cache_headers(
@@ -538,6 +560,7 @@ async fn run_range_query(
         lookback_ms,
         request: Some(*p),
         recent,
+        expiry_ms: Some(expiry_ms),
     };
     let (answer, outcome, evaluated) = with_engine(state, engine_options, |engine| {
         let cache = std::sync::Arc::clone(&cache);
@@ -1000,8 +1023,111 @@ async fn status_tsdb_impl(
     Ok(encode::status_tsdb_response(status))
 }
 
+/// Issue #917: when the request passes its deadline, in unix milliseconds.
+/// The server's `PULSUS_QUERY_TIMEOUT` runs from when the request entered
+/// (`deadline_at`, set before its body was read); a shorter `timeout`
+/// parameter runs from now, where its own timer starts.
+fn expiry_of(
+    requested: Option<params::RequestedTimeout>,
+    server: std::time::Duration,
+    deadline_at: Option<i64>,
+) -> i64 {
+    let ms = |d: std::time::Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+    let now = params::now_ms();
+    let server_at = deadline_at.unwrap_or_else(|| now.saturating_add(ms(server)));
+    let expiry = match requested {
+        Some(r) => server_at.min(now.saturating_add(ms(r.effective(server)))),
+        None => server_at,
+    };
+    #[cfg(test)]
+    LAST_EXPIRY.set(Some(expiry));
+    expiry
+}
+
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #917): the last expiry [`expiry_of`] computed on
+    /// this thread.
+    static LAST_EXPIRY: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 mod tests {
+    /// Issue #917: the server deadline set at entry is the expiry, however
+    /// late the handler computes it; a shorter `timeout` runs from now.
+    #[test]
+    fn the_expiry_keeps_the_entry_deadline() {
+        // The server deadline is 10 s from entry, far from the 80 ms the
+        // request asks for, so only the requested expiry passes the second
+        // assertion.
+        let server = std::time::Duration::from_secs(10);
+        let entered = params::now_ms() - 66;
+        assert_eq!(
+            expiry_of(None, server, Some(entered + 10_000)),
+            entered + 10_000
+        );
+        let short = params::parse_timeout("80ms").expect("a timeout");
+        let now = params::now_ms();
+        let got = expiry_of(Some(short), server, Some(entered + 10_000));
+        assert!(
+            (now + 80..=now + 1_000).contains(&got),
+            "{got} is not the requested 80 ms from {now}"
+        );
+        let long = params::parse_timeout("20s").expect("a timeout");
+        assert_eq!(
+            expiry_of(Some(long), server, Some(entered + 10_000)),
+            entered + 10_000
+        );
+    }
+
+    /// Issue #917: through the mounted router and the request-deadline
+    /// layer, a POST whose body arrives 66 ms late, to `query` and to
+    /// `query_range`, gets the expiry its server deadline set at entry:
+    /// 150 ms from entry, not 150 ms from when the body was read.
+    #[tokio::test]
+    async fn a_late_post_body_keeps_the_entry_deadline() {
+        use tower::ServiceExt;
+        let timeout = std::time::Duration::from_millis(150);
+        let cfg = Config {
+            query_timeout: pulsus_config::HumanDuration(timeout),
+            ..Config::default()
+        };
+        for (path, form) in [
+            ("/api/v1/query", "query=up&time=1000"),
+            (
+                "/api/v1/query_range",
+                "query=up&start=1000&end=2000&step=10",
+            ),
+        ] {
+            let mut state = test_state();
+            state.config = Arc::new(cfg.clone());
+            let router = super::super::router()
+                .with_state(state)
+                .layer(crate::middleware::timeout_layer(&cfg));
+            let body = axum::body::Body::from_stream(futures::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(66)).await;
+                Ok::<_, std::io::Error>(Bytes::from(form))
+            }));
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(body)
+                .expect("a request");
+            LAST_EXPIRY.set(None);
+            let entered = params::now_ms();
+            let _ = router.oneshot(request).await.expect("a response");
+            let got = LAST_EXPIRY
+                .get()
+                .unwrap_or_else(|| panic!("{path}: no expiry"));
+            assert!(
+                got <= entered + 150 + 30,
+                "{path}: expiry {} ms after entry, past the 150 ms deadline",
+                got - entered
+            );
+        }
+    }
+
     use super::*;
 
     use axum::body::to_bytes;
@@ -1558,6 +1684,7 @@ mod tests {
     async fn query_without_a_pool_is_503_unavailable() {
         let res = query(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up".to_string())),
         )
@@ -1569,7 +1696,7 @@ mod tests {
 
     #[tokio::test]
     async fn query_missing_query_param_is_400_bad_data() {
-        let res = query(State(test_state()), HeaderMap::new(), RawQuery(None)).await;
+        let res = query(State(test_state()), None, HeaderMap::new(), RawQuery(None)).await;
         let (status, json) = status_and_body(res).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(json["errorType"], "bad_data");
@@ -1579,6 +1706,7 @@ mod tests {
     async fn query_malformed_promql_is_400_bad_data() {
         let res = query(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up{".to_string())),
         )
@@ -1596,6 +1724,7 @@ mod tests {
         headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         let res = query_post(
             State(test_state()),
+            None,
             headers,
             RawQuery(None),
             Bytes::from_static(b"{}"),
@@ -1610,6 +1739,7 @@ mod tests {
     async fn query_range_missing_start_is_400_bad_data() {
         let res = query_range(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&end=100&step=10".to_string())),
         )
@@ -1631,6 +1761,7 @@ mod tests {
         // cap would not be "checked before any engine/DB call".
         let res = query_range(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&start=0&end=11001&step=1".to_string())),
         )
@@ -1653,6 +1784,7 @@ mod tests {
         // reference serves and we used to reject.
         let res = query_range(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&start=0&end=11000&step=1".to_string())),
         )
@@ -1665,6 +1797,7 @@ mod tests {
     async fn query_range_end_before_start_is_400_bad_data() {
         let res = query_range(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&start=1000&end=0&step=1".to_string())),
         )
@@ -1681,6 +1814,7 @@ mod tests {
     async fn query_range_with_extreme_timestamps_is_400_not_a_panic() {
         let res = query_range(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&start=-1e300&end=1e300&step=1".to_string())),
         )
@@ -2056,6 +2190,7 @@ mod tests {
         headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         let res = query_post(
             State(test_state()),
+            None,
             headers,
             RawQuery(Some("query=up".to_string())),
             Bytes::from_static(b"{}"),
@@ -2074,6 +2209,7 @@ mod tests {
     async fn a_post_with_url_only_parameters_reaches_the_pool_check() {
         let res = query_post(
             State(test_state()),
+            None,
             form_headers(),
             RawQuery(Some("query=up".to_string())),
             Bytes::new(),
@@ -2107,6 +2243,7 @@ mod tests {
         for raw in ["abc", "1ns", "0", "-1"] {
             let res = query(
                 State(test_state()),
+                None,
                 HeaderMap::new(),
                 RawQuery(Some(format!("query=up&timeout={raw}"))),
             )
@@ -2118,6 +2255,7 @@ mod tests {
         for raw in ["abc", "1ns"] {
             let res = query_range(
                 State(test_state()),
+                None,
                 HeaderMap::new(),
                 RawQuery(Some(format!(
                     "query=up&start=0&end=100&step=1&timeout={raw}"
@@ -2138,6 +2276,7 @@ mod tests {
     async fn a_valid_timeout_does_not_short_circuit_the_request() {
         let res = query(
             State(test_state()),
+            None,
             HeaderMap::new(),
             RawQuery(Some("query=up&timeout=0.001".to_string())),
         )

@@ -156,7 +156,7 @@ fn a_copied_entry_is_held_within_its_allowance() {
     let k = key();
     let e = entry();
     let c = charge(&k, &e);
-    let raw = encode_entry(&e).expect("a float entry");
+    let raw = encode_entry(&e);
     let zipped_src = gzip(&raw);
     drop(e);
     let (zipped, unzipped) = (zipped_src.len() as u64, raw.len() as u64);
@@ -242,7 +242,7 @@ fn a_copied_entry_is_stored_within_its_allowance() {
     let k = key();
     let e = entry_of(6);
     let c = charge(&k, &e);
-    let raw = encode_entry(&e).expect("a float entry");
+    let raw = encode_entry(&e);
     let zipped_src = gzip(&raw);
     drop(e);
     let (zipped, unzipped) = (zipped_src.len() as u64, raw.len() as u64);
@@ -284,7 +284,7 @@ fn a_copied_entry_is_stored_within_its_allowance() {
 fn an_answer_past_the_limit_allocates_nothing_of_its_size() {
     let k = key();
     let e = entry();
-    let n = encode_entry(&e).expect("a float entry").len() as u64;
+    let n = encode_entry(&e).len() as u64;
     let cache = ReadCache::new(ReadCacheConfig {
         budget_bytes: 1 << 30,
         tenant_share_pct: 100,

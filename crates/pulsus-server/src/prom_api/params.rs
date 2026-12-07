@@ -449,6 +449,14 @@ pub(crate) fn parse_timeout(raw: &str) -> Result<RequestedTimeout, ParamError> {
     Ok(RequestedTimeout(Duration::from_millis(ms as u64)))
 }
 
+impl RequestedTimeout {
+    /// The request's deadline: this timeout when it is shorter than the
+    /// server's, `server` otherwise.
+    pub(crate) fn effective(self, server: Duration) -> Duration {
+        self.0.min(server)
+    }
+}
+
 fn timeout_ms(raw: &str) -> Result<i64, String> {
     if let Ok(secs) = raw.parse::<f64>() {
         if !secs.is_finite() {
