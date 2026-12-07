@@ -493,6 +493,9 @@ impl Peers {
                     () = me.wake.notified() => {}
                 }
                 me.round().await;
+                if !me.first_round_done.swap(true, Ordering::SeqCst) {
+                    me.first_round.notify_waiters();
+                }
             }
         })
     }
@@ -608,7 +611,15 @@ impl Peers {
 
     /// Issue #946: returns once the first [`Peers::round`] has returned,
     /// each of its calls answered or past its timeout.
-    pub async fn wait_first_round(&self) {}
+    pub async fn wait_first_round(&self) {
+        let notified = self.first_round.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.first_round_done.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
 
     /// The current view of the member map.
     pub fn view(&self) -> Arc<View> {

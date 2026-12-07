@@ -182,8 +182,12 @@ impl View {
 /// first asked member, by name, whose name sorts before `me` and that is
 /// fresh. `None`: this server reads ClickHouse itself.
 pub fn label_source(view: &View, me: &str, now_ms: i64) -> Option<usize> {
-    let _ = me;
-    (0..view.asked.len()).find(|&i| view.fresh_one(i, now_ms))
+    view.asked
+        .iter()
+        .enumerate()
+        .take_while(|(_, a)| a.name.as_str() < me)
+        .find(|&(i, _)| view.fresh_one(i, now_ms))
+        .map(|(i, _)| i)
 }
 
 /// The body of `POST /peer/v1/members`.
