@@ -12,8 +12,9 @@
 //! asks for a pass started after it opened (u8: 1 when the tenant has
 //! never committed and does not read ClickHouse itself, else 0).
 //!
-//! **Answer**, raw then gzip: the section count (u32), then one section per
-//! requested tenant, in request order, then nothing. A section is its
+//! **Answer**, raw then gzip: the section count (u32), the source's cache
+//! window in milliseconds (i64), then one section per requested tenant, in
+//! request order, then nothing. A section is its
 //! status (u8: 0 absent, 1 behind, 2 unchanged, 3 delta, 4 full); for 2, 3
 //! and 4 the epoch (i64), the generation (u64), the watermark, the
 //! covered-from edge and the source's cache window in milliseconds (i64
@@ -384,9 +385,15 @@ pub fn write_section(out: &mut impl Write, section: &Section) -> std::io::Result
     Ok(())
 }
 
-/// Writes `sections` as a whole answer: their count, then each.
-pub fn write_answer(out: &mut impl Write, sections: &[Section]) -> std::io::Result<()> {
+/// Writes `sections` as a whole answer from a source with cache window
+/// `window_ms`: their count, the window, then each.
+pub fn write_answer(
+    out: &mut impl Write,
+    window_ms: i64,
+    sections: &[Section],
+) -> std::io::Result<()> {
     put_u32(out, sections.len() as u32)?;
+    out.write_all(&window_ms.to_le_bytes())?;
     for s in sections {
         write_section(out, s)?;
     }
@@ -422,14 +429,16 @@ pub fn decode_section(r: &mut impl Read) -> Result<Section, WireError> {
     })
 }
 
-/// Reads a whole answer: the section count, each section, then the end.
-pub fn decode_answer(r: &mut impl Read) -> Result<Vec<Section>, WireError> {
+/// Reads a whole answer: the section count, the source's cache window,
+/// each section, then the end.
+pub fn decode_answer(r: &mut impl Read) -> Result<(i64, Vec<Section>), WireError> {
     let n = read_u32(r)?;
+    let window_ms = read_i64(r)?;
     let sections = (0..n)
         .map(|_| decode_section(r))
         .collect::<Result<Vec<_>, _>>()?;
     read_end(r)?;
-    Ok(sections)
+    Ok((window_ms, sections))
 }
 
 /// Writes series `id` of `index` as a series record.
@@ -554,6 +563,8 @@ pub fn answer_labels(cache: &LabelCache, raw: &[u8], limit: u64) -> Result<Vec<u
         ),
     );
     put_u32(&mut enc, req.tenants.len() as u32).map_err(past)?;
+    enc.write_all(&cache.config.window_ms.to_le_bytes())
+        .map_err(past)?;
     for t in &req.tenants {
         let slot = cache.tenant_cache(&t.tenant);
         encode_section(&slot, cache.epoch, cache.config.window_ms, t, &mut enc).map_err(past)?;
@@ -742,6 +753,7 @@ pub(crate) fn apply_answer(
         if read_u32(&mut r)? as usize != tenants.len() || asked.len() != tenants.len() {
             return Err(SECTIONS);
         }
+        let _source_window_ms = read_i64(&mut r)?;
         let reads = tenants
             .iter()
             .zip(asked)
@@ -1202,8 +1214,11 @@ mod tests {
             },
         ];
         let mut raw = Vec::new();
-        write_answer(&mut raw, &sections).expect("write");
-        assert_eq!(decode_answer(&mut &raw[..]), Ok(sections.clone()));
+        write_answer(&mut raw, 3_600_000, &sections).expect("write");
+        assert_eq!(
+            decode_answer(&mut &raw[..]),
+            Ok((3_600_000, sections.clone()))
+        );
         assert!(
             decode_answer(&mut &raw[..raw.len() - 1]).is_err(),
             "cut short"
@@ -1212,12 +1227,13 @@ mod tests {
         extra.push(0);
         assert!(decode_answer(&mut &extra[..]).is_err(), "a byte extra");
         assert!(
-            decode_answer(&mut &[1u8, 0, 0, 0, 5][..]).is_err(),
+            decode_answer(&mut &[1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5][..]).is_err(),
             "status 5 is not listed"
         );
         let mut bad_tag = Vec::new();
         write_answer(
             &mut bad_tag,
+            3_600_000,
             &[Section {
                 status: DELTA,
                 header: Some(head),
@@ -1228,9 +1244,9 @@ mod tests {
             }],
         )
         .expect("write");
-        // The one record's tag follows the section count, the status, the
-        // header and the record count.
-        let at = 4 + 1 + 8 + 8 + 8 + 8 + 8 + 4;
+        // The one record's tag follows the section count, the window, the
+        // status, the header and the record count.
+        let at = 4 + 8 + 1 + 8 + 8 + 8 + 8 + 8 + 4;
         assert_eq!(bad_tag[at], 1, "the raise's tag");
         bad_tag[at] = 2;
         assert!(decode_answer(&mut &bad_tag[..]).is_err(), "tag 2");
@@ -1397,6 +1413,7 @@ mod tests {
     /// `sections` behind a section count of `count`, gzipped.
     fn raw_answer(count: u32, sections: &[Vec<u8>]) -> Vec<u8> {
         let mut raw = count.to_le_bytes().to_vec();
+        raw.extend_from_slice(&WINDOW.to_le_bytes());
         for s in sections {
             raw.extend_from_slice(s);
         }
@@ -1645,6 +1662,22 @@ mod tests {
             );
             assert!(!slot.own_only.load(Ordering::Relaxed));
         }
+    }
+
+    /// **U21 (issue #946, code review r6).** A tenant asks for a pass only
+    /// while it has never committed and does not read ClickHouse itself.
+    #[test]
+    fn a_tenant_wants_a_pass_only_while_cold_and_copying() {
+        let cold = slot(H0);
+        assert!(
+            request_of(&cold, &empty(), "a").wants_pass,
+            "never committed"
+        );
+        let warm = l0();
+        assert!(!request_of(&warm, &empty(), "a").wants_pass, "warm");
+        let own = slot(H0);
+        own.own_only.store(true, Ordering::Relaxed);
+        assert!(!request_of(&own, &empty(), "a").wants_pass, "own_only");
     }
 
     /// **U13.**

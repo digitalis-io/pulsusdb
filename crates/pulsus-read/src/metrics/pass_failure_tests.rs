@@ -433,7 +433,7 @@ mod follow {
     /// `sections`, as an answer crosses the network.
     fn answer(sections: &[Section]) -> Vec<u8> {
         let mut raw = Vec::new();
-        write_answer(&mut raw, sections).expect("write");
+        write_answer(&mut raw, 3_600_000, sections).expect("write");
         pulsus_recent::wire::gzip(&raw)
     }
 
@@ -801,21 +801,21 @@ mod follow {
     fn section_for(cache: &LabelCache, req: &LabelsRequest) -> Section {
         let zipped = answer_labels(cache, &encode_request(req), 1 << 30).expect("an answer");
         let raw = pulsus_recent::wire::gunzip(&zipped, 1 << 30).expect("gzip");
-        let mut sections = decode_answer(&mut &raw[..]).expect("an answer");
+        let (_, mut sections) = decode_answer(&mut &raw[..]).expect("an answer");
         assert_eq!(sections.len(), 1);
         sections.remove(0)
     }
 
     /// **T9 (issue #946, addendum 6).** A source runs a pass of its own for
     /// an asker only when the asker wants one (never warm, not reading for
-    /// itself), its window is no wider than the source's, it opened after
+    /// itself), its window equals the source's, it opened after
     /// the source's last pass and not in the source's future, and no pass
     /// failed within a TTL; and never waits for a pass already running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_asker_gets_a_pass_started_after_it() {
         let now = now_unix_ms();
         // (what, the request, the feeds it sends, the status answered)
-        let rows: [(&str, LabelsRequest, usize, u8); 4] = [
+        let rows: [(&str, LabelsRequest, usize, u8); 5] = [
             ("wants a pass", asking(DAY, now - 1_000, true), 1, FULL),
             (
                 "does not want one",
@@ -826,6 +826,12 @@ mod follow {
             (
                 "a wider window",
                 asking(2 * DAY, now - 1_000, true),
+                0,
+                BEHIND,
+            ),
+            (
+                "a narrower window",
+                asking(DAY / 24, now - 1_000, true),
                 0,
                 BEHIND,
             ),
@@ -852,6 +858,16 @@ mod follow {
             assert_eq!(s.status, status, "{what}");
             if status == FULL {
                 assert!(s.header.expect("a header").watermark_ms >= now - 1_000);
+                // Asked again, the pass just run already covers the
+                // asker: no further statement, and the same full copy.
+                cache.pass_for_cold_askers(&req).await;
+                assert_eq!(
+                    ch.answered(),
+                    feeds,
+                    "{what}, asked again: {:?}",
+                    ch.requests()
+                );
+                assert_eq!(section_for(&cache, &req).status, FULL, "{what}, again");
             }
         }
 
@@ -907,6 +923,51 @@ mod follow {
         cache.pass_for_cold_askers(&held).await;
         assert_eq!(ch.answered(), 0, "an asker holding a position");
         assert_eq!(section_for(&cache, &held).status, BEHIND);
+    }
+
+    /// **T11 (issue #946, code review r6).** A cold follower whose window is
+    /// 24 h asks a source whose window is 1 h; the source answers behind,
+    /// with its window. In that one tick the follower takes the tenant as
+    /// its own and builds it: it does not wait for a copy it would refuse.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_follower_with_another_window_builds_within_one_poll() {
+        let now = now_unix_ms();
+        let ch = StubServer::start(Mode::Script(vec![e_series()]));
+        let mut raw = Vec::new();
+        write_answer(
+            &mut raw,
+            3_600_000,
+            &[Section {
+                status: BEHIND,
+                header: None,
+                records: Vec::new(),
+            }],
+        )
+        .expect("write");
+        let (addr, asked) = stub_peer(Some(200), pulsus_recent::wire::gzip(&raw)).await;
+        let (peers, view) = peers("b", "a", &addr);
+        let mut config = cache_config();
+        config.window_ms = DAY;
+        let cache = Arc::new(
+            LabelCache::new(stub_client(&[&ch]).await, config)
+                .with_epoch_for_test(now)
+                .with_peers(Arc::clone(&peers), 1 << 30, Duration::from_secs(5)),
+        );
+        cache.tick_with_view(now_unix_ms(), &view).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "one labels call");
+        let slot = cache.tenant_cache(&empty());
+        assert!(
+            slot.own_only.load(Ordering::Relaxed),
+            "the tenant reads ClickHouse itself"
+        );
+        let requests = ch.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("SELECT fingerprint, metric_name, last_seen"),
+            "the build: {}",
+            requests[0]
+        );
+        assert!(cache.is_warm(), "ready after one poll");
     }
 
     /// **T10 (issue #946, addendum 5).** The real refresh loop of `b`,

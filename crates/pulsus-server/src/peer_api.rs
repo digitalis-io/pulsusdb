@@ -731,7 +731,7 @@ mod tests {
             if what == "labels" {
                 assert_eq!(status, StatusCode::OK, "{what}");
                 let raw = wire::gunzip(&body, 1 << 30).expect("gzip");
-                let sections = decode_answer(&mut &raw[..]).expect("an answer");
+                let (_, sections) = decode_answer(&mut &raw[..]).expect("an answer");
                 assert_eq!(sections[0].status, BEHIND, "{what}");
             } else {
                 assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
