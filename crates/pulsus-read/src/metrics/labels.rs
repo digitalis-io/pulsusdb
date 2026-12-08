@@ -1296,7 +1296,8 @@ impl LabelCache {
     /// Issue #946: before this server answers a labels call, one pass of
     /// its own for each requested tenant that is eligible: the asker wants
     /// a pass (its tenant has never committed and does not read ClickHouse
-    /// itself); this server's window is no narrower than the asker's; the
+    /// itself); this server's window equals the asker's, so the asker can
+    /// use the copy; the
     /// tenant is warm here and its last pass started before the asker
     /// opened; the asker did not open in this server's future; and no pass
     /// of the tenant failed within the last TTL. The pass is a feed.
@@ -1309,7 +1310,7 @@ impl LabelCache {
     pub async fn pass_for_cold_askers(&self, req: &super::promql_label_peer::LabelsRequest) {
         let ttl_ms = self.config.ttl.as_millis() as i64;
         let eligible = |r: &super::promql_label_peer::ReqTenant, now_ms: i64| {
-            if !r.wants_pass || self.config.window_ms < req.window_ms || r.watermark_ms > now_ms {
+            if !r.wants_pass || self.config.window_ms != req.window_ms || r.watermark_ms > now_ms {
                 return false;
             }
             let slot = self.tenant_cache(&r.tenant);

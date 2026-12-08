@@ -737,7 +737,8 @@ pub(crate) fn apply_section(
 /// encoded from `tenants`. Every section is read and its records applied
 /// first; only when the section count matches the request, every section
 /// decoded and passed its checks, and nothing follows the last, is each
-/// saved ([`finish`]) and each copy counted. Otherwise nothing is saved,
+/// saved ([`finish`]) and each copy counted; when the answer's window is
+/// not this server's, every tenant is saved as narrow. Otherwise nothing is saved,
 /// every outcome is `Failed`, and the records applied stay, as a failed
 /// pass's rows do.
 pub(crate) fn apply_answer(
@@ -749,20 +750,20 @@ pub(crate) fn apply_answer(
 ) -> Vec<(Tenant, SectionOutcome)> {
     let mut r = std::io::BufReader::with_capacity(64 * 1024, flate2::read::GzDecoder::new(zipped));
     let window_ms = cache.config.window_ms;
-    let read = (|| -> Result<Vec<Read1>, WireError> {
+    let read = (|| -> Result<(i64, Vec<Read1>), WireError> {
         if read_u32(&mut r)? as usize != tenants.len() || asked.len() != tenants.len() {
             return Err(SECTIONS);
         }
-        let _source_window_ms = read_i64(&mut r)?;
+        let source_window_ms = read_i64(&mut r)?;
         let reads = tenants
             .iter()
             .zip(asked)
             .map(|((_, slot), ask)| read_section(slot, ask, window_ms, &mut r))
             .collect::<Result<Vec<_>, _>>()?;
         read_end(&mut r)?;
-        Ok(reads)
+        Ok((source_window_ms, reads))
     })();
-    let Ok(reads) = read else {
+    let Ok((source_window_ms, reads)) = read else {
         return tenants
             .iter()
             .map(|(t, _)| (t.clone(), SectionOutcome::Failed))
@@ -772,6 +773,14 @@ pub(crate) fn apply_answer(
         .iter()
         .zip(reads)
         .map(|((tenant, slot), read)| {
+            // A source with another window: whatever its sections say,
+            // none can be copied, so every tenant reads ClickHouse itself
+            // now, not once a copy is due.
+            let read = if source_window_ms == window_ms {
+                read
+            } else {
+                Read1::Narrow
+            };
             let outcome = finish(slot, peer, read);
             if let SectionOutcome::Copied(kind) = outcome {
                 let series = slot.read_index().len() as u64;
