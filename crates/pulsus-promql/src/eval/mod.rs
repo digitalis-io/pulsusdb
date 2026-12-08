@@ -12285,13 +12285,12 @@ mod tests {
 
     // -- issue #964 part 1: label sets shared, counter drops found once --
 
+    /// Series by metric name (`""` for a selector without one).
+    type ByName<'a> = Vec<(&'a str, Vec<FetchedSeries>)>;
+
     /// The plan of `q` on `p`, each selector given the series listed under
-    /// its metric name (`""` for a selector without one).
-    fn planned_named(
-        q: &str,
-        p: PlanParams,
-        by_name: &[(&str, Vec<FetchedSeries>)],
-    ) -> (QueryPlan, SeriesData) {
+    /// its metric name.
+    fn planned_named(q: &str, p: PlanParams, by_name: &ByName<'_>) -> (QueryPlan, SeriesData) {
         let planned = plan(&crate::parser::parse(q).unwrap(), p).expect("plan");
         let mut data = SeriesData::new();
         for sel in &planned.selectors {
@@ -12530,7 +12529,7 @@ mod tests {
     fn duplicate_errors_keep_their_text() {
         let p = params(0, 30_000, 15_000);
         let every = |v: f64| (0..3i64).map(|k| s(k * 15_000, v)).collect::<Vec<_>>();
-        let cases: [(&str, Vec<(&str, Vec<FetchedSeries>)>, &str); 3] = [
+        let cases: [(&str, ByName<'_>, &str); 3] = [
             (
                 r#"label_replace(m, "a", "z", "a", ".*")"#,
                 vec![(
@@ -12612,7 +12611,7 @@ mod tests {
         let (planned, data) = planned_named(
             q,
             params(60_000, 90_000, 15_000),
-            &[
+            &vec![
                 (
                     "h",
                     vec![
