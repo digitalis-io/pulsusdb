@@ -407,7 +407,7 @@ pub(crate) fn combine(
             let Some(series) = by_sig.get(&sig) else {
                 continue;
             };
-            for (key, value) in &series.labels.0 {
+            for (key, value) in series.labels.0.iter() {
                 // Not among the specified data label matchers (when any
                 // are specified) — key-presence only, exactly upstream.
                 if !data_matchers.is_empty() && !data_matchers.iter().any(|(k, _)| k == key) {

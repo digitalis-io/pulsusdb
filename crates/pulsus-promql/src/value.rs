@@ -4,6 +4,7 @@
 //! module is as pure as the rest of the crate.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pulsus_model::{Fingerprint, FloatHistogram, STALE_NAN_BITS};
 
@@ -140,8 +141,12 @@ fn hist_opt_eq(a: &Option<Box<FloatHistogram>>, b: &Option<Box<FloatHistogram>>)
 /// result's series labels never carry the metric name as a plain label —
 /// docs/architecture.md §2.3's canonical label model, mirrored here for
 /// query output).
+///
+/// Issue #964: the pairs sit behind an [`Arc`], so a clone shares them and
+/// a write copies them first ([`Labels::make_mut`]). Equality, hashing,
+/// ordering and `Debug` work on the pairs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
-pub struct Labels(pub Vec<(String, String)>);
+pub struct Labels(pub Arc<Vec<(String, String)>>);
 
 impl Labels {
     /// Builds a [`Labels`] from `pairs`, sorting by key and dropping any
@@ -150,7 +155,29 @@ impl Labels {
         let mut v: Vec<(String, String)> =
             pairs.into_iter().filter(|(k, _)| k != "__name__").collect();
         v.sort();
-        Labels(v)
+        Labels(Arc::new(v))
+    }
+
+    /// Wraps pairs already sorted and without `__name__`.
+    pub fn from_vec(v: Vec<(String, String)>) -> Self {
+        Labels(Arc::new(v))
+    }
+
+    /// The pairs to write to, copied first when another clone shares them.
+    pub fn make_mut(&mut self) -> &mut Vec<(String, String)> {
+        Arc::make_mut(&mut self.0)
+    }
+
+    /// The pairs, copied only when another clone shares them.
+    pub fn into_vec(self) -> Vec<(String, String)> {
+        Arc::unwrap_or_clone(self.0)
+    }
+
+    /// What a memory charge counts for the pairs: a slot per pair and each
+    /// key's and value's length.
+    pub fn held_bytes(&self) -> usize {
+        self.0.len() * std::mem::size_of::<(String, String)>()
+            + self.0.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -162,7 +189,7 @@ impl Labels {
 
     /// The label set retaining only `keys` — the `by (...)` matching set.
     pub fn only(&self, keys: &[String]) -> Labels {
-        Labels(
+        Labels::from_vec(
             self.0
                 .iter()
                 .filter(|(k, _)| keys.contains(k))
@@ -174,7 +201,7 @@ impl Labels {
     /// The label set dropping `keys` — the `without (...)`/`ignoring (...)`
     /// matching set.
     pub fn without(&self, keys: &[String]) -> Labels {
-        Labels(
+        Labels::from_vec(
             self.0
                 .iter()
                 .filter(|(k, _)| !keys.contains(k))
@@ -199,13 +226,14 @@ impl Labels {
             key != "__name__",
             "__name__ is carried outside Labels — write metric_name instead"
         );
-        match self.0.iter().position(|(k, _)| *k == key) {
-            Some(i) => self.0[i].1 = val,
+        let v = self.make_mut();
+        match v.iter().position(|(k, _)| *k == key) {
+            Some(i) => v[i].1 = val,
             None => {
                 // Keys are unique, so key-sorted insertion preserves the
                 // full `(key, value)` sort invariant.
-                let pos = self.0.partition_point(|(k, _)| *k < key);
-                self.0.insert(pos, (key, val));
+                let pos = v.partition_point(|(k, _)| *k < key);
+                v.insert(pos, (key, val));
             }
         }
     }
@@ -612,7 +640,7 @@ mod tests {
             ("env".to_string(), "prod".to_string()),
         ]);
         assert_eq!(
-            labels.0,
+            *labels.0,
             vec![
                 ("env".to_string(), "prod".to_string()),
                 ("job".to_string(), "api".to_string()),
@@ -634,7 +662,7 @@ mod tests {
             ("env".to_string(), "prod".to_string()),
         ]);
         let only = labels.only(&["job".to_string()]);
-        assert_eq!(only.0, vec![("job".to_string(), "api".to_string())]);
+        assert_eq!(*only.0, vec![("job".to_string(), "api".to_string())]);
     }
 
     #[test]
@@ -644,7 +672,7 @@ mod tests {
             ("env".to_string(), "prod".to_string()),
         ]);
         let rest = labels.without(&["job".to_string()]);
-        assert_eq!(rest.0, vec![("env".to_string(), "prod".to_string())]);
+        assert_eq!(*rest.0, vec![("env".to_string(), "prod".to_string())]);
     }
 
     #[test]

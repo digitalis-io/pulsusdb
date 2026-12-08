@@ -735,9 +735,16 @@ fn emit_pair(
         // `Metadata{}.SetToLabels` deletes `__type__`/`__unit__` too —
         // the single metadata drop that stays eager under delayed
         // removal (see `eval::METADATA_LABEL_KEYS`'s doc).
-        labels
+        // Issue #964: copied only when a metadata label is there to remove.
+        if labels
             .0
-            .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
+            .iter()
+            .any(|(k, _)| super::METADATA_LABEL_KEYS.contains(&k.as_str()))
+        {
+            labels
+                .make_mut()
+                .retain(|(k, _)| !super::METADATA_LABEL_KEYS.contains(&k.as_str()));
+        }
     }
     if let Some(include) = ctx.include {
         for ln in include {
@@ -759,7 +766,9 @@ fn emit_pair(
 
     // Issue #579 part 5 (B4a): the reference removes an empty-valued
     // label from every result before its identity and the aggregate.
-    labels.0.retain(|(_, v)| !v.is_empty());
+    if labels.0.iter().any(|(_, v)| v.is_empty()) {
+        labels.make_mut().retain(|(_, v)| !v.is_empty());
+    }
 
     // Duplicate detection — BEFORE the keep filter (upstream registers the
     // signature/identity even for a filtered-out comparison). Issue #93
