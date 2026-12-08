@@ -47,10 +47,16 @@ const W: i64 = 7_200_000;
 
 static DB: pulsus_testkit::TestDb =
     pulsus_testkit::TestDb::new("pulsus_read_it_promql_rollup_statement");
+/// The same rows in several active parts per partition, merges stopped.
+static DB_PARTS: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_promql_rollup_statement_parts");
 
-/// The fixture, built once; held for the whole of each test so the CPU
-/// gate never runs beside the differential.
-static FIXTURE: tokio::sync::Mutex<Option<Fixture>> = tokio::sync::Mutex::const_new(None);
+/// How many inserts write each level's data rows in the unmerged state.
+const PARTS: u64 = 4;
+
+/// The two fixtures, merged and unmerged, built once; held for the whole
+/// of each test so the CPU gate never runs beside the differential.
+static FIXTURE: tokio::sync::Mutex<Vec<Fixture>> = tokio::sync::Mutex::const_new(Vec::new());
 
 const MODES: [&str; 8] = [
     "idle", "iowait", "irq", "nice", "softirq", "steal", "system", "user",
@@ -130,19 +136,37 @@ where
 /// The database with the plan's fixture (section 5.5) and `_dist` tables
 /// over the server's one-shard `default` cluster.
 struct Fixture {
+    /// `merged` (each level `OPTIMIZE`d to one part per partition) or
+    /// `parts` ([`PARTS`] active parts per partition, merges stopped).
+    state: &'static str,
+    db: String,
     client: ChClient,
     end: i64,
     /// Series `n`'s fingerprint.
     fps: std::collections::BTreeMap<u64, u128>,
 }
 
-/// The rows of one level, the plan's section 5.5.
-fn level_insert(db: &str, res: i64, n_rows: i64, lag: i64, end: i64) -> [String; 3] {
+/// The rows of one level, the plan's section 5.5. Merged: one insert,
+/// then `OPTIMIZE … FINAL`. Unmerged: merges stopped, then [`PARTS`]
+/// inserts, each of every `PARTS`-th row, so every partition holds
+/// `PARTS` active parts.
+fn level_insert(db: &str, res: i64, n_rows: i64, lag: i64, end: i64, merged: bool) -> Vec<String> {
     let table = format!("metric_samples_{}s", res / 1000);
     let jitter = (res - 1).min(15_000);
     let scale = res / 60_000;
-    [
-        format!(
+    let slices: Vec<String> = if merged {
+        vec![String::new()]
+    } else {
+        (0..PARTS)
+            .map(|i| format!(" AND k % {PARTS} = {i}"))
+            .collect()
+    };
+    let mut out = Vec::new();
+    if !merged {
+        out.push(format!("SYSTEM STOP MERGES {db}.{table}"));
+    }
+    for slice in slices {
+        out.push(format!(
             "INSERT INTO {db}.{table}
 SELECT 0 AS kind, '' AS org_id, fp, t_end, t_last, last, 0., 0., 0., toUInt32(1), inc, flags, toInt64(0)
 FROM (
@@ -160,19 +184,22 @@ FROM (
    toUInt8(multiIf(empty_row, 1, nan_row, 2, 0)) AS flags
  FROM (SELECT number AS n FROM numbers(2048)) AS s
  CROSS JOIN (SELECT number AS k, toUInt64({n_rows} - 1) - number AS j FROM numbers({n_rows})) AS t
- WHERE NOT (edge AND (cpu = 0 AND j BETWEEN 100 AND 119 OR cpu = 1 AND j < 200 OR cpu = 2 AND j > 300 OR cpu = 7 AND j % 7 != 0))
+ WHERE NOT (edge AND (cpu = 0 AND j BETWEEN 100 AND 119 OR cpu = 1 AND j < 200 OR cpu = 2 AND j > 300 OR cpu = 7 AND j % 7 != 0)){slice}
 )"
-        ),
-        format!(
-            "INSERT INTO {db}.{table} SELECT 1, '', toUInt128(0), toInt64({end}) - {lag}, toInt64({end}) - {n_rows} * {res}, \
-             0., 0., 0., 0., toUInt32(0), 0., toUInt8(0), toInt64(0)"
-        ),
-        format!("OPTIMIZE TABLE {db}.{table} FINAL"),
-    ]
+        ));
+    }
+    out.push(format!(
+        "INSERT INTO {db}.{table} SELECT 1, '', toUInt128(0), toInt64({end}) - {lag}, toInt64({end}) - {n_rows} * {res}, \
+         0., 0., 0., 0., toUInt32(0), 0., toUInt8(0), toInt64(0)"
+    ));
+    if merged {
+        out.push(format!("OPTIMIZE TABLE {db}.{table} FINAL"));
+    }
+    out
 }
 
-async fn build_fixture() -> Fixture {
-    let db = DB.name().to_string();
+async fn build_fixture(merged: bool) -> Fixture {
+    let db = if merged { DB.name() } else { DB_PARTS.name() }.to_string();
     let bootstrap = ChClient::new(test_config("default"))
         .await
         .expect("connect (bootstrap)");
@@ -228,10 +255,27 @@ async fn build_fixture() -> Fixture {
         (T, 3_600, 1_440_000),
         (W, 720, 7_200_000),
     ] {
-        for sql in level_insert(&db, res, n_rows, lag, end) {
+        for sql in level_insert(&db, res, n_rows, lag, end, merged) {
             exec(&client, &sql).await;
         }
     }
+    // The fewest active parts in any partition of the three level tables.
+    let fewest = rows::<StrRow>(
+        &client,
+        &format!(
+            "SELECT toString(min(c)) AS s FROM (SELECT table, partition, count() AS c FROM system.parts \
+             WHERE database = '{db}' AND active AND table IN ('metric_samples_60s', 'metric_samples_720s', 'metric_samples_7200s') \
+             GROUP BY table, partition)"
+        ),
+    )
+    .await
+    .remove(0)
+    .s;
+    let want = if merged { 1 } else { PARTS };
+    assert!(
+        fewest.parse::<u64>().expect("a count") >= want,
+        "{db}: a partition with {fewest} active parts, at least {want} expected"
+    );
     let fp_of = |n: &str| {
         format!("bitShiftLeft(toUInt128(cityHash64({n})), 64) + toUInt128(cityHash64({n}, 1))")
     };
@@ -257,14 +301,22 @@ async fn build_fixture() -> Fixture {
     .into_iter()
     .map(|r| (r.n, r.fp.parse::<u128>().expect("a fingerprint")))
     .collect();
-    Fixture { client, end, fps }
+    eprintln!("{db}: at least {fewest} active parts in every level partition");
+    Fixture {
+        state: if merged { "merged" } else { "parts" },
+        db,
+        client,
+        end,
+        fps,
+    }
 }
 
-/// The fixture, built on first use.
-async fn fixture() -> tokio::sync::MutexGuard<'static, Option<Fixture>> {
+/// Both fixtures, built on first use.
+async fn fixtures() -> tokio::sync::MutexGuard<'static, Vec<Fixture>> {
     let mut guard = FIXTURE.lock().await;
-    if guard.is_none() {
-        *guard = Some(build_fixture().await);
+    if guard.is_empty() {
+        guard.push(build_fixture(true).await);
+        guard.push(build_fixture(false).await);
     }
     guard
 }
@@ -545,61 +597,66 @@ fn sentinel(gid: &[(String, String)]) -> bool {
 /// **D1 (issue #967): the level statement answers as before.** For each
 /// case, (a) the whole statements' rows, ordered, the same values to the
 /// bit; (b) the level steps' `fingerprint, gi, v` the same; (c) the data
-/// rows the plan's count; (d) the new statement is the rows form.
+/// rows the plan's count; (d) the new statement is the rows form. Each on
+/// both fixtures: merged, and in several active parts per partition.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_statement_answers_as_before() {
     skip_unless_live!();
-    let guard = fixture().await;
-    let fx = guard.as_ref().expect("the fixture");
+    let guard = fixtures().await;
     let all = cases();
     assert_eq!(all.len(), 68, "the plan's 68 cases");
     let mut failures = Vec::new();
-    let mut data_rows = 0;
-    for (i, (c, want)) in all.iter().enumerate() {
-        let case = i + 1;
-        let r = render(fx, c);
-        let ordered = |s: &str| {
-            format!(
-                "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
-            )
-        };
-        let a: Vec<AggRow> = rows(&fx.client, &ordered(&r.before)).await;
-        let b: Vec<AggRow> = rows(&fx.client, &ordered(&r.after)).await;
-        if a != b {
-            let first = a
-                .iter()
-                .zip(&b)
-                .position(|(x, y)| x != y)
-                .unwrap_or(a.len().min(b.len()));
-            failures.push(format!(
-                "case {case} (a): {} rows before, {} after; first difference at row {first}: {:?} / {:?}",
+    for fx in guard.iter() {
+        let state = fx.state;
+        let mut data_rows = 0;
+        for (i, (c, want)) in all.iter().enumerate() {
+            let case = i + 1;
+            let r = render(fx, c);
+            let ordered = |s: &str| {
+                format!(
+                    "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
+                )
+            };
+            let a: Vec<AggRow> = rows(&fx.client, &ordered(&r.before)).await;
+            let b: Vec<AggRow> = rows(&fx.client, &ordered(&r.after)).await;
+            if a != b {
+                let first = a
+                    .iter()
+                    .zip(&b)
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(a.len().min(b.len()));
+                failures.push(format!(
+                "{state} case {case} (a): {} rows before, {} after; first difference at row {first}: {:?} / {:?}",
                 a.len(),
                 b.len(),
                 a.get(first),
                 b.get(first)
             ));
+            }
+            let sa: Vec<StepRow> = rows(&fx.client, &r.steps_before).await;
+            let sb: Vec<StepRow> = rows(&fx.client, &r.steps_after).await;
+            if sa != sb {
+                failures.push(format!(
+                    "{state} case {case} (b): {} steps before, {} after",
+                    sa.len(),
+                    sb.len()
+                ));
+            }
+            let data = b.iter().filter(|x| !sentinel(&x.gid)).count();
+            data_rows += data;
+            if data != *want {
+                failures.push(format!(
+                    "{state} case {case} (c): {data} data rows, {want} expected"
+                ));
+            }
+            if !r.after.contains("AS ft") {
+                failures.push(format!(
+                    "{state} case {case} (d): the new statement has no `AS ft`"
+                ));
+            }
         }
-        let sa: Vec<StepRow> = rows(&fx.client, &r.steps_before).await;
-        let sb: Vec<StepRow> = rows(&fx.client, &r.steps_after).await;
-        if sa != sb {
-            failures.push(format!(
-                "case {case} (b): {} steps before, {} after",
-                sa.len(),
-                sb.len()
-            ));
-        }
-        let data = b.iter().filter(|x| !sentinel(&x.gid)).count();
-        data_rows += data;
-        if data != *want {
-            failures.push(format!(
-                "case {case} (c): {data} data rows, {want} expected"
-            ));
-        }
-        if !r.after.contains("AS ft") {
-            failures.push(format!("case {case} (d): the new statement has no `AS ft`"));
-        }
+        eprintln!("D1 {state}: 68 cases, {data_rows} data rows");
     }
-    eprintln!("D1: 68 cases, {data_rows} data rows");
     assert!(failures.is_empty(), "D1:\n{}", failures.join("\n"));
 }
 
@@ -650,13 +707,33 @@ const ROUNDS: usize = 9;
 /// in the instant scan's `WHERE`, read 323,993 bytes on Q5 against today's
 /// 287,561 (+12.7 %), and this check is what catches such a read. Q3 and Q8
 /// local, whose bytes vary from run to run on an unchanged statement: the
-/// median after at most the median before plus before's own spread.
+/// median after at most the median before plus before's own spread. Each
+/// on both fixtures: merged, and in several active parts per partition with
+/// merges stopped, the layout recent data is read in.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_statement_spends_less_cpu() {
     skip_unless_live!();
-    let guard = fixture().await;
-    let fx = guard.as_ref().expect("the fixture");
-    let db = DB.name();
+    let guard = fixtures().await;
+    let mut failures = Vec::new();
+    let mut tables = Vec::new();
+    for fx in guard.iter() {
+        let (f, t) = gate(fx).await;
+        failures.extend(f);
+        tables.extend(t);
+    }
+    eprintln!("C1:\n{}", tables.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "C1:\n{}\n\n{}",
+        failures.join("\n"),
+        tables.join("\n")
+    );
+}
+
+/// C1's rules on one fixture: the failures and the table.
+async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
+    let db = &fx.db;
+    let state = fx.state;
     let since = rows::<StrRow>(&fx.client, "SELECT toString(now64(6)) AS s")
         .await
         .remove(0)
@@ -684,11 +761,19 @@ async fn the_level_statement_spends_less_cpu() {
                     .unwrap_or_else(|e| panic!("{e}"));
             }
         };
-        run(&r.before, format!("967_warm_{q}_{path}_before")).await;
-        run(&r.after, format!("967_warm_{q}_{path}_after")).await;
+        run(&r.before, format!("967_warm_{state}_{q}_{path}_before")).await;
+        run(&r.after, format!("967_warm_{state}_{q}_{path}_after")).await;
         for round in 0..ROUNDS {
-            run(&r.before, format!("967_cpu_{q}_{path}_before_{round}")).await;
-            run(&r.after, format!("967_cpu_{q}_{path}_after_{round}")).await;
+            run(
+                &r.before,
+                format!("967_cpu_{state}_{q}_{path}_before_{round}"),
+            )
+            .await;
+            run(
+                &r.after,
+                format!("967_cpu_{state}_{q}_{path}_after_{round}"),
+            )
+            .await;
             sent += 2;
         }
     }
@@ -713,14 +798,14 @@ async fn the_level_statement_spends_less_cpu() {
     assert_eq!(log.len(), sent as usize, "one finished row per statement");
     let mut failures = Vec::new();
     let mut table = vec![
-        "query | path | CPU ms before → after (ratio) | planning ms before → after (ratio) | read_rows | read_bytes median before → after (before's spread)".to_string(),
+        "state | query | path | CPU ms before → after (ratio) | planning ms before → after (ratio) | read_rows | read_bytes median before → after (before's spread)".to_string(),
     ];
     for (q, dist) in &queries {
         let path = if *dist { "dist" } else { "local" };
         let of = |side: &str| -> Vec<&LogRow> {
             (0..ROUNDS)
                 .map(|round| {
-                    let c = format!("967_cpu_{q}_{path}_{side}_{round}");
+                    let c = format!("967_cpu_{state}_{q}_{path}_{side}_{round}");
                     log.iter()
                         .find(|r| r.log_comment == c)
                         .unwrap_or_else(|| panic!("no row for {c}"))
@@ -744,7 +829,7 @@ async fn the_level_statement_spends_less_cpu() {
         let spread = bytes_b.iter().max().unwrap() - bytes_b.iter().min().unwrap();
         let (rows_b, rows_a) = (col(&b, |r| r.read_rows), col(&a, |r| r.read_rows));
         table.push(format!(
-            "{q} | {path} | {:.1} → {:.1} ({:.2}) | {:.1} → {:.1} ({:.2}) | {:?} → {:?} | {} → {} ({spread})",
+            "{state} | {q} | {path} | {:.1} → {:.1} ({:.2}) | {:.1} → {:.1} ({:.2}) | {:?} → {:?} | {} → {} ({spread})",
             cpu_b / 1000.0,
             cpu_a / 1000.0,
             cpu_a / cpu_b,
@@ -782,11 +867,5 @@ async fn the_level_statement_spends_less_cpu() {
             failures.push(format!("read_bytes median above before's spread: {line}"));
         }
     }
-    eprintln!("C1:\n{}", table.join("\n"));
-    assert!(
-        failures.is_empty(),
-        "C1:\n{}\n\n{}",
-        failures.join("\n"),
-        table.join("\n")
-    );
+    (failures, table)
 }
