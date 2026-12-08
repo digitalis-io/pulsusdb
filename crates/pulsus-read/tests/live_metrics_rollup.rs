@@ -64,6 +64,7 @@ static DB_Q14: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_Q15: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q15");
 static DB_Q18: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_q18");
 static DB_W904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_w904");
+static DB_O904: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_o904");
 
 /// The default levels and their switch points: 60 s first, the resolution
 /// from 3 h; a shorter range reads raw (owner, 2026-10-31).
@@ -7262,6 +7263,645 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
 
     built.finish().await;
     assert!(failures.is_empty(), "L1 (#904):\n{}", failures.join("\n"));
+}
+
+// ------------------------------------------------------- issue #904, part 4
+
+/// Issue #904 part 4: the metrics of L1, each `(name, series)`, every
+/// series labelled `{instance="i<s>", job="api", k1="a<s % 3>"}`.
+const O904_METRICS: [(&str, u32); 7] = [
+    ("o904_a", 60),
+    ("o904_b", 40),
+    ("o904_c", 60),
+    ("o904_q", 60),
+    ("o904_d", 6),
+    ("o904_h", 3),
+    ("o904_e", 5),
+];
+
+/// Issue #904 part 4, L1's fixture over the 6 hours before `end`: the
+/// series of [`O904_METRICS`] with hourly registrations, and a sample
+/// every 15 s at `end − 6 h + 15 s × i`, `i` from 1 to 1,440. `o904_d`
+/// has a second row, 0.5 higher, at `T`, `T − 5 min` and `T − 30 min`
+/// (`T = end − 1 min`, `i` = 1,436, 1,416 and 1,316), and its series 0
+/// ends with a stale marker at `T − 60 s`. `o904_h` is native histograms
+/// of count `10 + s`; `o904_e` has no sample.
+fn o904_land(db: &str, end: i64) -> Vec<String> {
+    let from = end - 6 * HOUR;
+    let metrics = O904_METRICS
+        .iter()
+        .map(|(m, n)| format!("('{m}', {n})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let samples = |metric: &str, value: &str, filter: &str| {
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, \
+                    toInt64({from}) + 15000 * toInt64(i), toFloat64({value}) \
+             FROM {db}.o904_series, (SELECT number AS i FROM numbers(1, 1440)) AS n \
+             WHERE metric = '{metric}' AND ({filter})"
+        )
+    };
+    vec![
+        format!(
+            "CREATE TABLE {db}.o904_series ENGINE = Memory AS \
+             SELECT toUInt32(n) AS s, metric, \
+                    concat('{{\"instance\":\"i', toString(s), '\",\"job\":\"api\",\"k1\":\"a', toString(s % 3), '\"}}') AS labels, \
+                    bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+                          bitAnd(bitOr(bitShiftLeft(toUInt128(cityHash64(metric, s)), 64), toUInt128(xxHash64(metric, s))), \
+                                 bitShiftLeft(toUInt128(1), 96) - 1)) AS fp \
+             FROM (SELECT tupleElement(m, 1) AS metric, arrayJoin(range(tupleElement(m, 2))) AS n \
+                   FROM (SELECT arrayJoin([{metrics}]) AS m))"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                    toInt64({from}) + toInt64(n.number) * {HOUR} + 1000, labels, 0 \
+             FROM {db}.o904_series, numbers(7) AS n"
+        ),
+        samples("o904_a", "1 + s % 4", "1"),
+        samples("o904_b", "2", "1"),
+        samples("o904_c", "i * (1 + s % 4)", "1"),
+        samples("o904_q", "i * i * (1 + s % 4)", "1"),
+        samples("o904_d", "1 + s + i", "s != 0 OR i < 1432"),
+        samples(
+            "o904_d",
+            &format!("reinterpretAsFloat64(toUInt64({STALE_BITS}))"),
+            "s = 0 AND i = 1432",
+        ),
+        samples(
+            "o904_d",
+            "1.5 + s + i",
+            "i IN (1316, 1416, 1436) AND (s != 0 OR i < 1432)",
+        ),
+        format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, count, sum) \
+             SELECT '', fp, toInt64({from}) + 15000 * toInt64(i), 0, 0., 0, 10 + s, 1. \
+             FROM {db}.o904_series, (SELECT number AS i FROM numbers(1, 1440)) AS n \
+             WHERE metric = 'o904_h'"
+        ),
+    ]
+}
+
+/// A vector answer's samples by their labels less `__name__`, sorted.
+fn by_labels(x: &Answer) -> BTreeMap<String, f64> {
+    let QueryResult::Vector(v) = &x.result else {
+        panic!("not a vector: {:?}", x.result);
+    };
+    v.iter()
+        .map(|s| {
+            let mut l: Vec<(String, String)> = s
+                .labels
+                .iter()
+                .filter(|(k, _)| k != "__name__")
+                .cloned()
+                .collect();
+            l.sort();
+            (format!("{l:?}"), s.value)
+        })
+        .collect()
+}
+
+/// A series' `s` from its labels' key in [`by_labels`].
+fn series_of(key: &str) -> f64 {
+    let label = "(\"instance\", \"i";
+    let at = key.find(label).expect("an instance label") + label.len();
+    let digits: String = key[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().expect("the series number")
+}
+
+/// An answer as the wire carries it, in its own order: each series' labels
+/// in order, then each point's time and value bits. `pulsus-server`'s
+/// encoder is crate-private and `pulsus-read` cannot depend on it, so this
+/// is the input that encoder is a pure function of.
+fn wire_bytes(result: &QueryResult) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut series = |labels: &[(String, String)], points: &mut dyn Iterator<Item = (i64, u64)>| {
+        for (k, v) in labels {
+            out.extend_from_slice(k.as_bytes());
+            out.push(0);
+            out.extend_from_slice(v.as_bytes());
+            out.push(0);
+        }
+        out.push(1);
+        for (t, v) in points {
+            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(2);
+    };
+    match result {
+        QueryResult::Vector(v) => {
+            for s in v {
+                series(&s.labels, &mut std::iter::once((0, s.value.to_bits())));
+            }
+        }
+        QueryResult::Matrix(m) => {
+            for s in m {
+                series(
+                    &s.labels,
+                    &mut s.points.iter().map(|(t, v)| (*t, v.to_bits())),
+                );
+            }
+        }
+        other => panic!("unexpected result shape: {other:?}"),
+    }
+    out
+}
+
+/// Issue #904 part 4: a merged statement names its first window's series
+/// `ids0` and carries no per-row mask.
+fn merged(sql: &str) -> bool {
+    sql.contains("has(ids0,") && !sql.contains("AS mask")
+}
+
+/// One paired row as the split probe records it.
+type ProbeRow = (u8, pulsus_model::Fingerprint, i64, u64);
+
+/// The rows a split probe was told, by selector.
+type ProbeRows = Arc<std::sync::Mutex<BTreeMap<usize, Vec<ProbeRow>>>>;
+
+/// A split probe and the rows it was told.
+fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
+    let seen: ProbeRows = Arc::default();
+    let sink = Arc::clone(&seen);
+    let probe: pulsus_read::metrics::exec::SplitProbe = Arc::new(move |sel, rows| {
+        sink.lock()
+            .expect("the probe's rows")
+            .entry(sel)
+            .or_default()
+            .extend(
+                rows.iter()
+                    .map(|r| (r.arm, r.fingerprint, r.t, r.v.to_bits())),
+            );
+    });
+    (probe, seen)
+}
+
+/// **L1 (issue #904 part 4): a request's listed reads are one statement.**
+/// Each case's answer is its literal value or the engine's own answer to
+/// each read asked alone (one read, a route part 4 does not change, sent
+/// under its own comment); each merged case sends one statement, which
+/// names `ids0`, with no per-row mask and no `ARRAY JOIN`, each sample
+/// returned once and assigned to its reads by the reader. (f)
+/// keeps a pushed node's two statements; (g) charges a series read by two
+/// reads twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn listed_reads_of_one_request_are_one_statement() {
+    skip_unless_live!();
+    let db = DB_O904.name();
+    let end = p_end();
+    let built = build(db, DEFAULTS, &o904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    let t = no_tenant();
+    let at = end - MIN;
+    let instant = range(at, at, 0);
+    let mut failures = Vec::new();
+    let mut n = 0;
+    let mut comment = |what: &str| {
+        n += 1;
+        format!("{db}_o904{what}{n}_{}", now_ms())
+    };
+
+    // The merged cases' one statement each, checked after the answers.
+    let mut one: Vec<(&str, String)> = Vec::new();
+
+    // (a) no series shared.
+    let c_a = comment("a");
+    let a = ask(
+        &built.pushed_engine(Some(&c_a)).await,
+        &t,
+        "sum(o904_a) / sum(o904_b)",
+        &instant,
+    )
+    .await;
+    if by_labels(&a).values().copied().collect::<Vec<_>>() != vec![1.875] {
+        failures.push(format!("(a) {:?}", by_labels(&a)));
+    }
+    one.push(("a", c_a));
+
+    // (b) every series of the left read is read by the right too.
+    let c_b = comment("b");
+    let b = ask(
+        &built.pushed_engine(Some(&c_b)).await,
+        &t,
+        "o904_a{k1=\"a0\"} / o904_a",
+        &instant,
+    )
+    .await;
+    let b_values = by_labels(&b);
+    if b_values.len() != 20 || b_values.values().any(|v| *v != 1.0) {
+        failures.push(format!("(b) {} series: {b_values:?}", b_values.len()));
+    }
+    one.push(("b", c_b));
+
+    // (c) one series set over two windows.
+    let (q5, q10) = (
+        "rate(o904_q{k1=\"a0\"}[5m])",
+        "rate(o904_q{k1=\"a0\"}[10m])",
+    );
+    let c_c = comment("c");
+    let (probe, merged_rows) = split_probe();
+    let c_engine = built
+        .pushed_engine(Some(&c_c))
+        .await
+        .with_split_probe(probe);
+    let c = by_labels(&ask(&c_engine, &t, &format!("{q5} / {q10}"), &instant).await);
+    let c_alone = comment("calone");
+    let mut alone_rows = Vec::new();
+    let mut alone = Vec::new();
+    for q in [q5, q10] {
+        let (probe, rows) = split_probe();
+        let e = built
+            .pushed_engine(Some(&c_alone))
+            .await
+            .with_split_probe(probe);
+        alone.push(by_labels(&ask(&e, &t, q, &instant).await));
+        let rows = rows
+            .lock()
+            .expect("the probe's rows")
+            .remove(&0)
+            .unwrap_or_default();
+        alone_rows.push(rows);
+    }
+    let want: BTreeMap<String, f64> = alone[0]
+        .iter()
+        .filter_map(|(k, x)| alone[1].get(k).map(|y| (k.clone(), x / y)))
+        .collect();
+    if c.len() != 20
+        || want.len() != 20
+        || c.iter()
+            .any(|(k, v)| want.get(k).map(|w| w.to_bits()) != Some(v.to_bits()))
+        || c.values().any(|v| *v <= 1.005)
+    {
+        failures.push(format!("(c) {c:?}\nwant {want:?}"));
+    }
+    {
+        let merged = merged_rows.lock().expect("the probe's rows");
+        for (sel, (len, alone)) in [(800, &alone_rows[0]), (1_200, &alone_rows[1])]
+            .into_iter()
+            .enumerate()
+        {
+            let got = merged.get(&sel).map_or(0, Vec::len);
+            if alone.len() != len || merged.get(&sel) != Some(alone) {
+                failures.push(format!(
+                    "(c) selector {sel}: {got} rows after the split, {} alone, want {len} equal",
+                    alone.len()
+                ));
+            }
+        }
+    }
+    let alone_sent = statements(&built.admin, &c_alone).await;
+    let alone_sum: u64 = alone_sent.iter().map(|(_, r)| r).sum();
+    let c_sent = statements(&built.admin, &c_c).await;
+    let bounds = [
+        format!("unix_milli > {} AND unix_milli <= {at}", at - 600_000),
+        format!("unix_milli > {} AND unix_milli <= {at}", at - 900_000),
+    ];
+    if alone_sent.len() != 2
+        || alone_sum != 2_000
+        || c_sent.len() != 1
+        || c_sent[0].1 != 1_200
+        || bounds.iter().any(|b| !c_sent[0].0.contains(b.as_str()))
+    {
+        failures.push(format!(
+            "(c) alone {} statements, {alone_sum} rows; merged {:?}",
+            alone_sent.len(),
+            c_sent
+                .iter()
+                .map(|(q, r)| (
+                    r,
+                    q.contains("ARRAY JOIN"),
+                    bounds
+                        .iter()
+                        .map(|b| q.contains(b.as_str()))
+                        .collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>()
+        ));
+    }
+    one.push(("c", c_c));
+
+    // (d) a histogram read beside a float read.
+    let c_d = comment("d");
+    let d = ask(
+        &built.pushed_engine(Some(&c_d)).await,
+        &t,
+        "sum(histogram_count(o904_h)) + sum(o904_a)",
+        &instant,
+    )
+    .await;
+    if by_labels(&d).values().copied().collect::<Vec<_>>() != vec![183.0] {
+        failures.push(format!("(d) {:?}", by_labels(&d)));
+    }
+    one.push(("d", c_d));
+
+    // (e) a range query whose value changes at every step: `o904_c` is
+    // `i × (1 + s % 4)`, so at a step `t` on the grid the sum is `150 i`,
+    // with `i = (t − (end − 6 h)) / 15 s`; a sample out of order changes it.
+    let c_e = comment("e");
+    let hour = range(at - HOUR, at, MIN);
+    let e = ask(
+        &built.pushed_engine(Some(&c_e)).await,
+        &t,
+        "sum(o904_c) / sum(o904_b)",
+        &hour,
+    )
+    .await;
+    let e_points = e.points();
+    let e_wrong: Vec<_> = e_points
+        .iter()
+        .filter(|((_, at), v)| {
+            let i = ((at - (end - 6 * HOUR)) / 15_000) as f64;
+            v.to_bits() != (150.0 * i / 80.0).to_bits()
+        })
+        .collect();
+    if e_points.len() != 61 || !e_wrong.is_empty() {
+        failures.push(format!(
+            "(e) {} points, {} wrong: {e_wrong:?}",
+            e_points.len(),
+            e_wrong.len()
+        ));
+    }
+    one.push(("e", c_e));
+
+    // (h) duplicate and stale rows, `offset` and `@`.
+    let pinned = (at - 30 * MIN) / 1000;
+    for (right, i) in [
+        ("o904_d".to_string(), 1436.0),
+        ("o904_d offset 5m".to_string(), 1416.0),
+        (format!("o904_d @ {pinned}"), 1316.0),
+    ] {
+        let q = format!("1000 * o904_d{{k1=\"a0\"}} + {right}");
+        let c_h = comment("h");
+        let got = by_labels(&ask(&built.pushed_engine(Some(&c_h)).await, &t, &q, &instant).await);
+        let c_h_alone = comment("halone");
+        let e = built.pushed_engine(Some(&c_h_alone)).await;
+        let left = by_labels(&ask(&e, &t, "o904_d{k1=\"a0\"}", &instant).await);
+        let right_v = by_labels(&ask(&e, &t, &right, &instant).await);
+        let fixture = |key: &str, v: f64, i: f64| {
+            let s = series_of(key);
+            v == 1.0 + s + i || v == 1.5 + s + i
+        };
+        for (k, v) in &left {
+            if !fixture(k, *v, 1436.0) {
+                failures.push(format!("(h) {q}: the left read's {k} is {v}"));
+            }
+        }
+        for (k, v) in &right_v {
+            if !fixture(k, *v, i) {
+                failures.push(format!("(h) {q}: the right read's {k} is {v}"));
+            }
+        }
+        let want: BTreeMap<String, u64> = left
+            .iter()
+            .filter_map(|(k, l)| {
+                right_v
+                    .get(k)
+                    .map(|r| (k.clone(), (1000.0 * l + r).to_bits()))
+            })
+            .collect();
+        let got_bits: BTreeMap<String, u64> =
+            got.iter().map(|(k, v)| (k.clone(), v.to_bits())).collect();
+        if want.is_empty() || got_bits != want {
+            failures.push(format!("(h) {q}: {got:?}, want the bits of {want:?}"));
+        }
+        one.push(("h", c_h));
+    }
+
+    // (j) a read with listed series and no sample, beside one with rows.
+    let c_j = comment("j");
+    let j = ask(
+        &built.pushed_engine(Some(&c_j)).await,
+        &t,
+        "sum(o904_a) + sum(o904_e)",
+        &instant,
+    )
+    .await;
+    if !by_labels(&j).is_empty() {
+        failures.push(format!("(j) {:?}", by_labels(&j)));
+    }
+    one.push(("j", c_j));
+
+    for (case, c) in &one {
+        let sent = statements(&built.admin, c).await;
+        if sent.len() != 1 || !merged(&sent[0].0) {
+            let heads: Vec<&str> = sent
+                .iter()
+                .map(|(q, _)| q.lines().next().unwrap_or(""))
+                .collect();
+            failures.push(format!(
+                "({case}) {} statements, want 1 with `has(ids0,` and no `AS mask`: {heads:?}",
+                sent.len()
+            ));
+            continue;
+        }
+        if sent[0].0.contains("ARRAY JOIN") {
+            failures.push(format!("({case}) the statement holds an ARRAY JOIN"));
+        }
+    }
+
+    // (f) a pushed node: today's statements.
+    let c_f = comment("f");
+    ask(
+        &built.pushed_engine(Some(&c_f)).await,
+        &t,
+        "sum(rate(o904_c[5m])) / count(o904_a)",
+        &hour,
+    )
+    .await;
+    let sent = statements(&built.admin, &c_f).await;
+    if sent.len() != 2 || sent.iter().any(|(q, _)| q.contains("has(ids0,")) {
+        failures.push(format!(
+            "(f) {} statements, want 2 without `has(ids0,`",
+            sent.len()
+        ));
+    }
+
+    // (i) four reads, a large request: one statement.
+    let c_i = comment("i");
+    let long = range(at - 2 * HOUR - 55 * MIN, at, MIN);
+    let i = ask(
+        &built.pushed_engine(Some(&c_i)).await,
+        &t,
+        "sum(o904_a) / sum(o904_b) + 0 * sum(o904_c) + 0 * sum(o904_q)",
+        &long,
+    )
+    .await;
+    let i_points = i.points();
+    if i_points.len() != 176 || i_points.values().any(|v| *v != 1.875) {
+        failures.push(format!("(i) {} points", i_points.len()));
+    }
+    let sent = statements(&built.admin, &c_i).await;
+    if sent.len() != 1 || !merged(&sent[0].0) {
+        failures.push(format!(
+            "(i) {} statements, want 1 with `has(ids0,` and no `AS mask`",
+            sent.len()
+        ));
+    }
+
+    // (g) a series read by two reads is charged twice: 20 × 20 + 60 × 20.
+    for (cap, refused) in [(1_600, false), (1_599, true)] {
+        let engine = MetricsEngine::new(
+            built.client().await,
+            Arc::clone(&built.cache),
+            pulsus_read::MetricsConfig {
+                max_samples: cap,
+                ..engine_config(db, true)
+            },
+        )
+        .with_rollup_levels(Arc::clone(&built.slot));
+        let expr = parse("o904_a{k1=\"a0\"} / o904_a").expect("parse");
+        match (engine.query_explained(&t, &expr, &instant).await, refused) {
+            (Ok((result, _, explain)), false) => {
+                let g = by_labels(&Answer { result, explain });
+                if g != b_values {
+                    failures.push(format!("(g) at {cap}: {g:?}"));
+                }
+            }
+            (
+                Err(pulsus_read::ReadError::QueryTooBroad(
+                    pulsus_read::logql::TooBroadReason::MetricSamples { cap: c },
+                )),
+                true,
+            ) if c == cap => {}
+            (Ok(_), _) => failures.push(format!("(g) at {cap}: answered")),
+            (Err(e), _) => failures.push(format!("(g) at {cap}: {e:?}")),
+        }
+    }
+
+    // (k) three merged reads over three windows of the same 60 series,
+    // grouped one at a time and all at once: the same rows and answers.
+    let k_reads = ["o904_a", "o904_a offset 1m", "o904_a offset 2m"];
+    let k_q = k_reads.join(" + ");
+    let mut k_alone_rows = Vec::new();
+    let mut k_alone = Vec::new();
+    let c_k_alone = comment("kalone");
+    for q in k_reads {
+        let (probe, rows) = split_probe();
+        let e = built
+            .pushed_engine(Some(&c_k_alone))
+            .await
+            .with_split_probe(probe);
+        k_alone.push(by_labels(&ask(&e, &t, q, &instant).await));
+        k_alone_rows.push(
+            rows.lock()
+                .expect("the probe's rows")
+                .remove(&0)
+                .unwrap_or_default(),
+        );
+    }
+    let k_want: BTreeMap<String, u64> = k_alone[0]
+        .iter()
+        .filter_map(|(key, x)| {
+            let y = k_alone[1].get(key)?;
+            let z = k_alone[2].get(key)?;
+            Some((key.clone(), (x + y + z).to_bits()))
+        })
+        .collect();
+    let mut k_results: Vec<Vec<u8>> = Vec::new();
+    for permits in [1, 64] {
+        let gate = Arc::new(pulsus_read::EvalGate::new(permits));
+        let c_k = comment(&format!("k{permits}g"));
+        let (probe, rows) = split_probe();
+        let e = built
+            .pushed_engine(Some(&c_k))
+            .await
+            .with_eval_gate(Arc::clone(&gate))
+            .with_split_probe(probe);
+        let answer = ask(&e, &t, &k_q, &instant).await;
+        let got: BTreeMap<String, u64> = by_labels(&answer)
+            .into_iter()
+            .map(|(key, v)| (key, v.to_bits()))
+            .collect();
+        if k_want.len() != 60 || got != k_want {
+            failures.push(format!(
+                "(k) gate {permits}: {} series, want the bits of {} Alone sums",
+                got.len(),
+                k_want.len()
+            ));
+        }
+        let rows = rows.lock().expect("the probe's rows").clone();
+        for (sel, alone) in k_alone_rows.iter().enumerate() {
+            if alone.is_empty() || rows.get(&sel) != Some(alone) {
+                failures.push(format!(
+                    "(k) gate {permits}, selector {sel}: {} rows after the split, {} alone",
+                    rows.get(&sel).map_or(0, Vec::len),
+                    alone.len()
+                ));
+            }
+        }
+        let sent = statements(&built.admin, &c_k).await;
+        if sent.len() != 1 || !merged(&sent[0].0) {
+            failures.push(format!(
+                "(k) gate {permits}: {} statements, want 1 with `has(ids0,` and no `AS mask`",
+                sent.len()
+            ));
+        }
+        // With one permit, the three reads' groupings ask for it at once,
+        // so at least one waits; grouped one after another on the request's
+        // task, none would.
+        let contended = gate.snapshot().contended_total;
+        if permits == 1 && contended == 0 {
+            failures.push("(k) gate 1: no grouping waited for the permit".to_string());
+        }
+        k_results.push(wire_bytes(&answer.result));
+    }
+    if k_results[0] != k_results[1] {
+        failures.push("(k) the two gates' answers differ in their bytes".to_string());
+    }
+
+    // (l) explain-only lists the merged pair as its one statement, with
+    // the lag guard's settings, and sends nothing.
+    let only = built.pushed_engine(None).await.explain_only();
+    let l = only
+        .query_explain_only(
+            &t,
+            &parse("o904_a{k1=\"a0\"} / o904_a").expect("parse"),
+            &instant,
+            None,
+            false,
+        )
+        .await
+        .expect("explain-only");
+    let combined: Vec<&str> = l
+        .explain
+        .stages
+        .iter()
+        .filter(|s| s.name == "combined_read")
+        .map(|s| s.sql.as_str())
+        .collect();
+    let params: Vec<&str> = l
+        .statements
+        .iter()
+        .flat_map(|st| st.params.iter().map(|(k, _)| k.as_str()))
+        .collect();
+    if l.statements.len() != 1
+        || !merged(&l.statements[0].sql)
+        || combined != vec![l.statements[0].sql.as_str()]
+        || [
+            "max_replica_delay_for_distributed_queries",
+            "fallback_to_stale_replicas_for_distributed_queries",
+            "prefer_localhost_replica",
+        ]
+        .iter()
+        .any(|k| !params.contains(k))
+    {
+        failures.push(format!(
+            "(l) {} statements, {} combined_read stages, params {params:?}",
+            l.statements.len(),
+            combined.len()
+        ));
+    }
+
+    built.finish().await;
+    assert!(
+        failures.is_empty(),
+        "L1 (#904 part 4):\n{}",
+        failures.join("\n")
+    );
 }
 
 /// **Issue #914**: an explain-only engine names the level its selectors

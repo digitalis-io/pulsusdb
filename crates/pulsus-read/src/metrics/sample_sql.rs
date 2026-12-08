@@ -235,6 +235,107 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     )
 }
 
+/// Issue #904 part 4: one listed read of a request — its sorted series and
+/// its `(lower_excl, upper_incl]` window.
+pub struct PairedPart<'a> {
+    pub fps: &'a [FpLiteral],
+    pub lower_excl_ms: i64,
+    pub upper_incl_ms: i64,
+}
+
+/// Issue #904 part 4: a request's listed reads as one statement — one
+/// float branch and one histogram branch, each with [`paired_fetch`]'s
+/// columns and order, each scanning every window's series over that window
+/// once. Every row is returned once; the reader assigns it to each read
+/// that holds its series and whose window holds its time.
+///
+/// The windows are numbered `w` in first-appearance order; `ids{w}` is the
+/// ascending union of its reads' series. The lists are rendered once, in
+/// one `WITH` in front of the float branch; `enable_global_with_statement`
+/// (on by default) carries it into the histogram branch.
+pub fn paired_fetch_merged(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_table: &str,
+    parts: &[PairedPart<'_>],
+) -> String {
+    use std::collections::BTreeMap;
+
+    use super::rollup::HIST_TUPLE;
+    let org = tenant.sql_literal();
+    let hist_columns = HIST_VALUE_COLUMNS
+        .split(", ")
+        .map(|c| format!("hs.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Each window and the reads of it, by series: bit `k` for read `k`;
+    // only the keys, each window's series, reach the statement.
+    let mut windows: Vec<((i64, i64), BTreeMap<FpLiteral, u64>)> = Vec::new();
+    for (k, part) in parts.iter().enumerate() {
+        let window = (part.lower_excl_ms, part.upper_incl_ms);
+        let at = match windows.iter().position(|(w, _)| *w == window) {
+            Some(at) => at,
+            None => {
+                windows.push((window, BTreeMap::new()));
+                windows.len() - 1
+            }
+        };
+        for lit in part.fps {
+            *windows[at].1.entry(*lit).or_default() |= 1u64 << k;
+        }
+    }
+    let ids = |series: &BTreeMap<FpLiteral, u64>| {
+        render_fingerprint_array(&series.keys().copied().collect::<Vec<_>>())
+    };
+    let in_window = |col: &str, (lo, hi): (i64, i64)| format!("{col} > {lo} AND {col} <= {hi}");
+
+    let with = format!(
+        "WITH {}",
+        windows
+            .iter()
+            .enumerate()
+            .map(|(w, (_, series))| format!("{} AS ids{w}", ids(series)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    // The filter, the `OR` over the windows; `prefix` is the table's alias.
+    let filter = |prefix: &str| {
+        let id_col = format!("{prefix}fingerprint");
+        let time = format!("{prefix}unix_milli");
+        windows
+            .iter()
+            .enumerate()
+            .map(|(w, (window, _))| {
+                format!("({} AND has(ids{w}, {id_col}))", in_window(&time, *window))
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    };
+    let (float_filter, hist_filter) = (filter(""), filter("hs."));
+    let float_filter = if windows.len() == 1 {
+        float_filter
+    } else {
+        format!("({float_filter})")
+    };
+    let hist_filter = if windows.len() == 1 {
+        hist_filter
+    } else {
+        format!("({hist_filter})")
+    };
+    format!(
+        "{with}\n\
+SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM {samples_table}\n\
+WHERE org_id = {org} AND {float_filter}\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
+UNION ALL\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+FROM {hist_table} AS hs\n\
+WHERE hs.org_id = {org} AND {hist_filter}\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+    )
+}
+
 /// The 13 `metric_hist_samples` value columns, order-locked to the catalog
 /// `CREATE` (id-23, plus the id-27 additive `counter_reset_hint` — LAST,
 /// issue #125) and [`super::sample_rows::HistSampleRow`]. Appended
@@ -836,5 +937,89 @@ mod tests {
             pulsus_model::Fingerprint::from_raw(7).sql_literal(),
         ];
         assert_eq!(pulsus_model::FpSet(&two).rendered_len(), 46);
+    }
+
+    /// The `metric_hist_samples` columns of a paired read's histogram
+    /// branch, written out.
+    const HS_COLUMNS: &str = "hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, \
+        hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, \
+        hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint";
+
+    /// **U1 (issue #904 part 4): a request's listed reads render as one
+    /// statement.** Each window's series once, in one `WITH`, and the
+    /// paired columns, each row returned once.
+    #[test]
+    fn listed_reads_render_one_statement() {
+        use super::super::rollup::HIST_TUPLE;
+        let t = no_tenant();
+        let (a, b, c) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
+        let parts = [
+            PairedPart {
+                fps: &a,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &b,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &c,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 601000,
+            },
+        ];
+        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids0, \
+            CAST(['101'], 'Array(UInt128)') AS ids1";
+        let want = format!(
+            "{with}\n\
+SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM metric_samples\n\
+WHERE org_id = '' AND ((unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint)) OR (unix_milli > 1000 AND unix_milli <= 601000 AND has(ids1, fingerprint)))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
+UNION ALL\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+FROM metric_hist_samples AS hs\n\
+WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 1000 AND hs.unix_milli <= 601000 AND has(ids1, hs.fingerprint)))\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+        );
+        assert_eq!(
+            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            want,
+            "two windows"
+        );
+
+        let (d, e) = ([fp(101), fp(205)], [fp(990)]);
+        let parts = [
+            PairedPart {
+                fps: &d,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+            PairedPart {
+                fps: &e,
+                lower_excl_ms: 1000,
+                upper_incl_ms: 301000,
+            },
+        ];
+        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids0";
+        let want = format!(
+            "{with}\n\
+SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+FROM metric_samples\n\
+WHERE org_id = '' AND (unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint))\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
+UNION ALL\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+FROM metric_hist_samples AS hs\n\
+WHERE hs.org_id = '' AND (hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint))\n\
+ORDER BY hs.fingerprint, hs.unix_milli)"
+        );
+        assert_eq!(
+            paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
+            want,
+            "one window"
+        );
     }
 }

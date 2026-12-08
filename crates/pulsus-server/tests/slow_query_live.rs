@@ -534,7 +534,8 @@ fn causes(s: &Server) -> Vec<(&'static str, f64)> {
 /// tenant, query, range and step, the read-cache miss, no memory route,
 /// one statement whose `query_id` is in the database's query log under the
 /// request's id, the rows and bytes it returned, and the answer's size;
-/// the request counts once under its cause.
+/// the request counts once under its cause. A request of two listed reads
+/// logs its one merged statement the same way (issue #904 part 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
     skip_unless_live!();
@@ -575,6 +576,27 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
         let want = if *c == cause { 1.0 } else { 0.0 };
         assert_eq!(a - b, want, "{c}: before {before:?}, after {after:?}");
     }
+    // Issue #904 part 4: two listed reads are one merged statement, read
+    // row by row as it is decoded; it is timed and named as any other.
+    let merged = path.replace(
+        &encode("sum(slow_q)"),
+        &encode("slow_q{job=\"a\"} / slow_q"),
+    );
+    assert_ne!(merged, path, "the merged pair's request");
+    let r = s.get(&merged);
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id = r.id();
+    let f = s.slow_line(&id);
+    assert_eq!(num(&f, "ch_statements"), 1, "{f:?}");
+    let qid = text(&f, "ch_query_ids").to_string();
+    assert!(qid != "-" && !qid.contains(','), "{f:?}");
+    assert!(num(&f, "ch_rows") > 0, "{f:?}");
+    assert!(num(&f, "ch_bytes") > 0, "{f:?}");
+    assert_eq!(
+        finished(&db, &qid).await,
+        vec![id],
+        "the merged statement is in the query log under its id"
+    );
 }
 
 /// The same range request twice: the second is a read-cache hit, and its

@@ -940,8 +940,9 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
 /// every selector fetch at entry until released, so a `sum(foo) +
 /// sum(bar)` query's two selector fetches can only both be observed
 /// in-flight (`FetchProbe::in_flight() == 2`) if `query_inner`'s
-/// `join_all` (`metrics/exec.rs:597-602`) truly dispatched them
-/// concurrently — under a regression to a sequential per-selector loop,
+/// `join_all` (`metrics/exec.rs:597-602`) processed them concurrently;
+/// since issue #904 part 4 two listed reads are one statement, sent before
+/// this point — under a regression to a sequential per-selector loop,
 /// the second selector's fetch is never even constructed until the first
 /// completes, so `in_flight` can never reach 2 and the rendezvous below
 /// times out. This is a causal proof, not a timing inference: it holds
