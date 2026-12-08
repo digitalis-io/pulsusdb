@@ -2945,6 +2945,7 @@ impl MetricsEngine {
         &self,
         sql: String,
         budget: &SampleBudget,
+        nameless: bool,
     ) -> Result<Labelled, ReadError> {
         let _statement = match &self.statement_probe {
             Some(p) => Some(p.enter().await),
@@ -2968,7 +2969,17 @@ impl MetricsEngine {
                             reason: "issue #904 part 5: a label row without its text".into(),
                         }
                     })?;
-                    got.labels.push((row.fingerprint, text));
+                    // Parsed as it arrives, overlapping the decode of the
+                    // rows still to come (addendum 1).
+                    let (name, labels) = if nameless {
+                        nameless_label_row(&text)?
+                    } else {
+                        (
+                            String::new(),
+                            crate::canonical_labels::parse_canonical_label_set(&text),
+                        )
+                    };
+                    got.labels.push((row.fingerprint, name, labels));
                     return Ok(());
                 }
                 budget.charge_one().map_err(ReadError::QueryTooBroad)?;
@@ -3188,7 +3199,7 @@ impl MetricsEngine {
             SelectorFetchPlan::Fallback { sql, info_cap } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
-                let got = self.read_labelled(sql, budget).await?;
+                let got = self.read_labelled(sql, budget, false).await?;
                 // Issue #82: over `info()`'s cap the statement read no
                 // sample; its `cap + 1` label rows name the refusal.
                 if let Some(cap) = info_cap
@@ -3206,12 +3217,7 @@ impl MetricsEngine {
                 let labels_by_fp: HashMap<Fingerprint, LabelSet> = got
                     .labels
                     .into_iter()
-                    .map(|(fp, text)| {
-                        (
-                            fp,
-                            crate::canonical_labels::parse_canonical_label_set(&text),
-                        )
-                    })
+                    .map(|(fp, _, labels)| (fp, labels))
                     .collect();
                 group_merged_rows(rows, hist_rows, &labels_by_fp, concrete_name(sel)?)
             }
@@ -3219,7 +3225,7 @@ impl MetricsEngine {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
-                let got = self.read_labelled(sql, budget).await?;
+                let got = self.read_labelled(sql, budget, true).await?;
                 if got.labels.len() as u64 > cap {
                     return Err(ReadError::NamelessSelectorUnresolvable {
                         reason: format!(
@@ -3236,7 +3242,11 @@ impl MetricsEngine {
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
-                let labels_by = nameless_labels_by(got.labels)?;
+                let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
+                    .labels
+                    .into_iter()
+                    .map(|(fp, name, labels)| (fp, (name, labels)))
+                    .collect();
                 let (rows, hist_rows) = split_paired_multi(got.paired);
                 let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
                 sort_fan_out(&mut series);
@@ -6119,30 +6129,24 @@ fn multi_statements(
 /// sample rows and each series' label text.
 struct Labelled {
     paired: Vec<PairedSampleRow>,
-    labels: Vec<(Fingerprint, String)>,
+    /// Each series' name (empty for a concrete-name read) and labels,
+    /// parsed as its row arrived.
+    labels: Vec<(Fingerprint, String, LabelSet)>,
 }
 
-/// Issue #904 part 5: the names and label sets of a name-less read's
-/// label rows, each text `labels` then a newline then the name.
-fn nameless_labels_by(
-    rows: Vec<(Fingerprint, String)>,
-) -> Result<HashMap<Fingerprint, (String, LabelSet)>, ReadError> {
-    rows.into_iter()
-        .map(|(fp, text)| {
-            let (labels, name) =
-                text.split_once('\n')
-                    .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
-                        reason: "issue #904 part 5: a series row without its name".into(),
-                    })?;
-            Ok((
-                fp,
-                (
-                    name.to_string(),
-                    crate::canonical_labels::parse_canonical_label_set(labels),
-                ),
-            ))
-        })
-        .collect()
+/// Issue #904 part 5: the name and label set of one name-less label row,
+/// its text `labels` then a newline then the name. Canonical JSON escapes
+/// every control character, so the first newline ends the labels.
+fn nameless_label_row(text: &str) -> Result<(String, LabelSet), ReadError> {
+    let (labels, name) =
+        text.split_once('\n')
+            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                reason: "issue #904 part 5: a series row without its name".into(),
+            })?;
+    Ok((
+        name.to_string(),
+        crate::canonical_labels::parse_canonical_label_set(labels),
+    ))
 }
 
 /// [`split_paired`] for the multi-name read's grouping.
@@ -9346,27 +9350,20 @@ mod tests {
     /// all; a text with none is refused.
     #[test]
     fn a_series_row_splits_at_its_first_newline() {
-        let fp = Fingerprint::from_raw;
-        let got = nameless_labels_by(vec![
-            (fp(1), "{\"job\":\"a\"}\nup".to_string()),
-            (fp(2), "{}\nname\nwith a newline".to_string()),
-        ])
-        .expect("two series rows");
-        assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(
-            got.get(&fp(1)),
-            Some(&(
+            nameless_label_row("{\"job\":\"a\"}\nup").expect("a series row"),
+            (
                 "up".to_string(),
                 crate::canonical_labels::parse_canonical_label_set("{\"job\":\"a\"}")
-            ))
+            )
         );
         assert_eq!(
-            got.get(&fp(2)),
-            Some(&("name\nwith a newline".to_string(), LabelSet::default()))
+            nameless_label_row("{}\nname\nwith a newline").expect("a series row"),
+            ("name\nwith a newline".to_string(), LabelSet::default())
         );
         assert!(
             matches!(
-                nameless_labels_by(vec![(fp(3), "{}".to_string())]),
+                nameless_label_row("{}"),
                 Err(ReadError::NamelessSelectorUnresolvable { .. })
             ),
             "a text with no newline"
