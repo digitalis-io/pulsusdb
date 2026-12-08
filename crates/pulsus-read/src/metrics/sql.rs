@@ -354,12 +354,26 @@ pub(super) fn nameless_ids_query(
 /// (`ids_sql`) selects, capped at `cap + 1` rows: the labels branch of a
 /// name-less selector's one statement.
 pub(super) fn nameless_series_labels(
-    _tenant: &Tenant,
-    _labels_table: &str,
-    _ids_sql: &str,
-    _cap: u64,
+    tenant: &Tenant,
+    labels_table: &str,
+    ids_sql: &str,
+    cap: u64,
 ) -> String {
-    String::new()
+    format!(
+        "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
+         FROM (\n\
+         \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
+         \x20 FROM {labels_table}\n\
+         \x20 WHERE org_id = {}\n\
+         \x20   AND fingerprint IN (\n\
+         {ids_sql}\n\
+         \x20   )\n\
+         )\n\
+         GROUP BY fingerprint\n\
+         LIMIT {}",
+        tenant.sql_literal(),
+        cap.saturating_add(1)
+    )
 }
 
 /// Issue #579 part 3: the IDs of the series a selector with no concrete

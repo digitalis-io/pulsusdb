@@ -665,7 +665,8 @@ Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)"
 
 /// Issue #904 part 5: [`HIST_TUPLE`] with one more element, a `String`
 /// that carries a series' label text on the labels branch of a raw read.
-pub const HIST_TUPLE_L: &str = "";
+pub const HIST_TUPLE_L: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
+Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)";
 
 /// Issue #810 (D11): one routed selector's one statement, and whether it
 /// names its series by `ids` (with the labels arm) rather than `known`.
