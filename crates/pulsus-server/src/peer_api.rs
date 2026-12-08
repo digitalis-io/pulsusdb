@@ -1,7 +1,7 @@
 //! Issue #917: where this server answers the other members, on
 //! `PULSUS_PEER_LISTEN`: the member map (issue #948), the samples its
-//! recent store holds for a PromQL query, and the points its read cache
-//! keeps for a range query.
+//! recent store holds for a PromQL query, the points its read cache
+//! keeps for a range query, and (issue #946) its label cache.
 
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
@@ -11,10 +11,11 @@ use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
+use pulsus_read::LabelCache;
 use pulsus_read::metrics::read_cache::ReadCache;
 use pulsus_recent::peer::{
-    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, LEAVE_PATH, MEMBERS_MAX_BYTES, MEMBERS_PATH,
-    Peers, SAMPLES_PATH, ServedResult,
+    CACHE_PATH, EXPIRY_ALLOWANCE, EXPIRY_HEADER, LABELS_PATH, LEAVE_PATH, MEMBERS_MAX_BYTES,
+    MEMBERS_PATH, Peers, SAMPLES_PATH, ServedResult,
 };
 use pulsus_recent::promql::{Gathered, PromqlStore};
 use pulsus_recent::wire;
@@ -46,6 +47,9 @@ pub(crate) struct PeerState {
     /// Issue #917 stage 3: the read cache a cache call is answered from,
     /// set once the reconnect loop builds it.
     pub read_cache: Arc<OnceLock<Arc<ReadCache>>>,
+    /// Issue #946: the label cache a labels call is answered from, set once
+    /// the reconnect loop builds it.
+    pub label_cache: Arc<OnceLock<Arc<LabelCache>>>,
 }
 
 /// The listener's state as the server runs it: `max_concurrent` answers at
@@ -56,6 +60,7 @@ pub(crate) fn listener_state(
     max_concurrent: usize,
     limit: u64,
     read_cache: &Arc<OnceLock<Arc<ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
 ) -> PeerState {
     PeerState {
         store: Arc::clone(store),
@@ -65,6 +70,7 @@ pub(crate) fn listener_state(
         hold: None,
         probe: None,
         read_cache: Arc::clone(read_cache),
+        label_cache: Arc::clone(label_cache),
     }
 }
 
@@ -78,7 +84,7 @@ pub(crate) struct PeerProbe {
     pub expiries: std::sync::Mutex<Vec<Option<i64>>>,
 }
 
-/// The listener: one handler for its three calls, so none of them is a
+/// The listener: one handler for its five calls, so none of them is a
 /// route of the API's router. No call is authenticated: the servers rely
 /// on their private network.
 pub(crate) fn router(state: PeerState) -> axum::Router {
@@ -86,7 +92,8 @@ pub(crate) fn router(state: PeerState) -> axum::Router {
 }
 
 /// `POST /peer/v1/members`, `POST /peer/v1/members/leave`,
-/// `POST /peer/v1/promql/samples`, `POST /peer/v1/promql/cache`; anything
+/// `POST /peer/v1/promql/samples`, `POST /peer/v1/promql/cache`,
+/// `POST /peer/v1/promql/labels`; anything
 /// else is `404`.
 async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
@@ -110,6 +117,7 @@ async fn dispatch(State(state): State<PeerState>, req: Request) -> Response {
             samples(state, parts.headers, body).await
         }
         (axum::http::Method::POST, CACHE_PATH) => cache(state, req.into_body()).await,
+        (axum::http::Method::POST, LABELS_PATH) => labels(state, req.into_body()).await,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -409,6 +417,94 @@ async fn cache(state: PeerState, body: Body) -> Response {
     response
 }
 
+/// Issue #946: this server's label cache, for each tenant of the request,
+/// as the asking server can use it.
+async fn labels(state: PeerState, body: Body) -> Response {
+    // A call that finds every slot taken waits for one up to the peer
+    // deadline.
+    let slot = tokio::time::timeout(PEER_DEADLINE, Arc::clone(&state.slots).acquire_owned()).await;
+    let Ok(Ok(permit)) = slot else {
+        state.peers.served(ServedResult::Busy);
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let body = match Limited::new(body, state.limit as usize).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            state.peers.served(ServedResult::OverLimit);
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+    };
+    let (raw, req) = match labels_request(&state, &body) {
+        Ok(asked) => asked,
+        Err((result, status)) => {
+            state.peers.served(result);
+            return status.into_response();
+        }
+    };
+    // A tenant the asker opened after this server's last pass gets a pass
+    // of its own first, while the call holds its slot.
+    if let Some(cache) = state.label_cache.get() {
+        cache.pass_for_cold_askers(&req).await;
+    }
+    let st = state.clone();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let cpu = thread_cpu_ns();
+        let built = labels_answer(&st, &raw);
+        st.peers
+            .serve_cpu()
+            .observe(thread_cpu_ns().saturating_sub(cpu));
+        built
+    })
+    .await;
+    let (result, response) = match built {
+        Ok(Ok((result, body))) => (result, gzipped(body)),
+        Ok(Err((result, status))) => (result, status.into_response()),
+        Err(_) => (
+            ServedResult::Error,
+            StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        ),
+    };
+    state.peers.served(result);
+    response
+}
+
+/// A labels call's request: unzipped and decoded, `400` when it does not
+/// decode, `413` past this server's limit.
+type LabelsRequest = (
+    Vec<u8>,
+    pulsus_read::metrics::promql_label_peer::LabelsRequest,
+);
+
+fn labels_request(
+    state: &PeerState,
+    body: &[u8],
+) -> Result<LabelsRequest, (ServedResult, StatusCode)> {
+    use pulsus_read::metrics::promql_label_peer::decode_request;
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let past = (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE);
+    let raw = wire::gunzip(body, state.limit)
+        .map_err(|e| if e == wire::PAST_LIMIT { past } else { bad })?;
+    let req = decode_request(&raw).map_err(|_| bad)?;
+    Ok((raw, req))
+}
+
+/// One labels answer to the unzipped request `raw`, gzipped as it is
+/// built; `404` while the label cache is not built.
+fn labels_answer(state: &PeerState, raw: &[u8]) -> CacheBuilt {
+    use pulsus_read::metrics::promql_label_peer::{Refusal, answer_labels};
+    let bad = (ServedResult::Error, StatusCode::BAD_REQUEST);
+    let past = (ServedResult::OverLimit, StatusCode::PAYLOAD_TOO_LARGE);
+    let Some(cache) = state.label_cache.get() else {
+        return Err((ServedResult::Absent, StatusCode::NOT_FOUND));
+    };
+    let zipped = answer_labels(cache, raw, state.limit).map_err(|r| match r {
+        Refusal::Malformed => bad,
+        Refusal::OverLimit => past,
+    })?;
+    Ok((ServedResult::Ok, zipped))
+}
+
 /// A cache answer, or a refusal.
 type CacheBuilt = Result<(ServedResult, Vec<u8>), (ServedResult, StatusCode)>;
 
@@ -480,6 +576,11 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
     }
 }
 
+/// The stub ClickHouse the label call's tests run a pass against.
+#[cfg(test)]
+#[path = "../../pulsus-clickhouse/tests/common/stub_server.rs"]
+mod stub_server;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -508,7 +609,168 @@ mod tests {
             hold: None,
             probe: Some(Default::default()),
             read_cache: Arc::new(OnceLock::new()),
+            label_cache: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// **S2 (issue #946, addendum 6).** With two slots, one labels call
+    /// runs a pass that ClickHouse never answers; four more labels calls
+    /// wanting a pass and one cache call each return within 300 ms, the
+    /// labels calls behind and the cache call `404`, none `503`: no call
+    /// waits for the pass in flight while holding a slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pass_in_flight_does_not_take_every_slot() {
+        use pulsus_read::metrics::promql_cache_peer::encode_ask;
+        use pulsus_read::metrics::promql_label_peer::{
+            BEHIND, LabelsRequest, ReqTenant, decode_answer, encode_request,
+        };
+        use pulsus_read::metrics::read_cache::CacheKey;
+        use stub_server::{Mode, StubServer};
+
+        let ch = StubServer::start(Mode::Silent);
+        let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: ch.addr.port(),
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(30),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the stub");
+        let day = 86_400_000;
+        let cache = LabelCache::new(
+            client,
+            pulsus_read::LabelCacheConfig {
+                db: "default".to_string(),
+                series_table: "metric_series".to_string(),
+                labels_table: "metric_labels".to_string(),
+                window_ms: day,
+                cache_max_series: 1_000,
+                ttl: std::time::Duration::from_secs(60),
+                staleness_multiplier: pulsus_read::DEFAULT_STALENESS_MULTIPLIER,
+                read_max_memory_bytes: 1 << 30,
+                landing_table: "metric_landing".to_string(),
+                feed_overlap_ms: 300_000,
+            },
+        );
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let now = wall_ms();
+        cache.warm_for_test(&tenant, now - 30_000);
+        let mut st = state(1 << 20);
+        st.slots = Arc::new(Semaphore::new(2));
+        let _ = st.label_cache.set(Arc::new(cache));
+
+        let labels = || {
+            let raw = encode_request(&LabelsRequest {
+                window_ms: day,
+                tenants: vec![ReqTenant {
+                    tenant: tenant.clone(),
+                    position: None,
+                    watermark_ms: now - 1_000,
+                    wants_pass: true,
+                }],
+            });
+            axum::http::Request::post(LABELS_PATH)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(wire::gzip(&raw)))
+                .expect("a request")
+        };
+        let first = tokio::spawn(router(st.clone()).oneshot(labels()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ch.answered() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(ch.answered(), 1, "the first call's pass is running");
+
+        let key = CacheKey {
+            tenant: tenant.clone(),
+            query: Arc::from("sum(m)"),
+            step_ms: 15_000,
+            phase_ms: 0,
+            lookback_ms: 300_000,
+            resolution_ms: 0,
+            levels_id: 0,
+        };
+        let cache_call = axum::http::Request::post(CACHE_PATH)
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Body::from(wire::gzip(&encode_ask(
+                &key,
+                now - 600_000,
+                &["db".to_string()],
+                u64::MAX,
+            ))))
+            .expect("a request");
+        let mut calls: Vec<(&str, axum::http::Request<Body>)> =
+            (0..4).map(|_| ("labels", labels())).collect();
+        calls.push(("cache", cache_call));
+        let answers = futures::future::join_all(calls.into_iter().map(|(what, req)| {
+            let st = st.clone();
+            async move {
+                let started = std::time::Instant::now();
+                let resp = router(st).oneshot(req).await.expect("a response");
+                let took = started.elapsed();
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("the body");
+                (what, took, status, body)
+            }
+        }))
+        .await;
+        first.abort();
+        for (what, took, status, body) in answers {
+            assert!(
+                took <= std::time::Duration::from_millis(300),
+                "{what} took {took:?} ({status})"
+            );
+            assert_ne!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            if what == "labels" {
+                assert_eq!(status, StatusCode::OK, "{what}");
+                let raw = wire::gunzip(&body, 1 << 30).expect("gzip");
+                let (_, sections) = decode_answer(&mut &raw[..]).expect("an answer");
+                assert_eq!(sections[0].status, BEHIND, "{what}");
+            } else {
+                assert_eq!(status, StatusCode::NOT_FOUND, "{what}");
+            }
+        }
+    }
+
+    /// **S1 (issue #946).** A labels call is answered `404` until the label
+    /// cache exists, counted `absent`; a malformed one is `400`.
+    #[tokio::test]
+    async fn a_labels_call_is_404_until_the_label_cache_exists() {
+        use pulsus_read::metrics::promql_label_peer::{LabelsRequest, ReqTenant, encode_request};
+        let st = state(1 << 20);
+        let call = |raw: Vec<u8>| {
+            axum::http::Request::post(LABELS_PATH)
+                .header(header::CONTENT_ENCODING, "gzip")
+                .body(Body::from(wire::gzip(&raw)))
+                .expect("a request")
+        };
+        let good = encode_request(&LabelsRequest {
+            window_ms: 86_400_000,
+            tenants: vec![ReqTenant {
+                tenant: pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
+                position: None,
+                watermark_ms: 1,
+                wants_pass: true,
+            }],
+        });
+        let resp = router(st.clone())
+            .oneshot(call(good))
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "no label cache yet");
+        assert_eq!(st.peers.served_total(ServedResult::Absent), 1);
+        let resp = router(st.clone())
+            .oneshot(call(vec![1, 2, 3]))
+            .await
+            .expect("a response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "malformed");
     }
 
     /// A request body within the limit zipped and past it unzipped is
@@ -1423,6 +1685,7 @@ mod tests {
             &unit.peers,
             4,
             1 << 20,
+            &Arc::new(OnceLock::new()),
             &Arc::new(OnceLock::new()),
         );
         let expiry = (wall_ms() + 200).to_string();

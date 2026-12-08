@@ -16,7 +16,7 @@
 //! [`LabelIndex`] with no `ChClient`/network dependency at all — only
 //! [`LabelCache::new`]/[`LabelCache::refresh`] need a ClickHouse connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -1022,6 +1022,31 @@ pub struct LabelCache {
     pass: tokio::sync::Mutex<()>,
     /// The patterns each tenant's compiled-regex table keeps.
     regex_capacity: usize,
+    /// Issue #946: when this cache was built, unix milliseconds. A server
+    /// copying this one's cache copies all of it after this changes.
+    pub(crate) epoch: i64,
+    /// Issue #946: the other servers of `PULSUS_PEERS`, when there are any.
+    pub(crate) peers: Option<PeerLink>,
+}
+
+/// Issue #946: the other servers a label cache may copy, and the bounds of
+/// one call.
+pub(crate) struct PeerLink {
+    pub(crate) peers: Arc<pulsus_recent::peer::Peers>,
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES`.
+    pub(crate) limit: u64,
+    /// `PULSUS_QUERY_TIMEOUT`.
+    pub(crate) timeout: Duration,
+}
+
+/// Issue #946: the server a tenant's cache last copied, and the pass of its
+/// cache that copy carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Position {
+    /// The member's name.
+    pub(crate) peer: String,
+    pub(crate) epoch: i64,
+    pub(crate) generation: u64,
 }
 
 /// One tenant's resident cache (issue #635 part 4): its index, kept
@@ -1029,14 +1054,50 @@ pub struct LabelCache {
 pub(crate) struct TenantCache {
     pub(crate) index: RwLock<LabelIndex>,
     pub(crate) regex_cache: RegexCache,
+    /// Issue #946: the server and pass this tenant's cache last copied.
+    pub(crate) follow: Mutex<Option<Position>>,
+    /// Issue #946: when this tenant's last pass failed, unix milliseconds;
+    /// `i64::MIN` when none has since it last committed.
+    pub(crate) failed_at_ms: std::sync::atomic::AtomicI64,
+    /// Issue #946: when this tenant's cache was opened, unix milliseconds.
+    pub(crate) opened_ms: i64,
+    /// Issue #946: the source's last copy came from another cache window,
+    /// so this tenant reads ClickHouse itself on a source's schedule.
+    pub(crate) own_only: std::sync::atomic::AtomicBool,
 }
 
 impl TenantCache {
-    fn new(regex_capacity: usize) -> Self {
+    pub(crate) fn new(regex_capacity: usize, opened_ms: i64) -> Self {
         TenantCache {
             index: RwLock::new(LabelIndex::default()),
             regex_cache: RegexCache::new(regex_capacity),
+            follow: Mutex::new(None),
+            failed_at_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+            opened_ms,
+            own_only: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The position this tenant's cache copied from, if any.
+    pub(crate) fn position(&self) -> Option<Position> {
+        match self.follow.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Stores the position this tenant's cache copied from.
+    pub(crate) fn set_position(&self, position: Option<Position>) {
+        *match self.follow.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        } = position;
+    }
+
+    /// When this tenant's last pass failed, if it has not committed since.
+    pub(crate) fn failed_at(&self) -> Option<i64> {
+        let t = self.failed_at_ms.load(Ordering::Relaxed);
+        (t != i64::MIN).then_some(t)
     }
 
     /// The index for reading. Never held across an `.await`.
@@ -1062,10 +1123,11 @@ impl LabelCache {
     /// until the first successful [`super::refresh::spawn_refresh_loop`]
     /// sweep.
     pub fn new(client: ChClient, cfg: LabelCacheConfig) -> Self {
+        let now = super::refresh::now_unix_ms();
         let mut tenants = HashMap::new();
         tenants.insert(
             Tenant::from_header(None, false).expect("the empty tenant"),
-            Arc::new(TenantCache::new(REGEX_CACHE_CAPACITY)),
+            Arc::new(TenantCache::new(REGEX_CACHE_CAPACITY, now)),
         );
         LabelCache {
             client,
@@ -1074,7 +1136,287 @@ impl LabelCache {
             metrics: CacheMetrics::default(),
             pass: tokio::sync::Mutex::new(()),
             regex_capacity: REGEX_CACHE_CAPACITY,
+            epoch: now,
+            peers: None,
         }
+    }
+
+    /// Issue #946: the other servers of `PULSUS_PEERS`, whose label caches
+    /// this one copies ([`LabelCache::tick`]). `limit` is
+    /// `PULSUS_RECENT_REQUEST_LIMIT_BYTES` and `timeout`
+    /// `PULSUS_QUERY_TIMEOUT`.
+    pub fn with_peers(
+        mut self,
+        peers: Arc<pulsus_recent::peer::Peers>,
+        limit: u64,
+        timeout: Duration,
+    ) -> Self {
+        self.peers = Some(PeerLink {
+            peers,
+            limit,
+            timeout,
+        });
+        self
+    }
+
+    /// TEST SEAM (issue #946): `tenant`'s cache commits an empty pass that
+    /// started at `watermark_ms`, covering this cache's window.
+    #[doc(hidden)]
+    pub fn warm_for_test(&self, tenant: &Tenant, watermark_ms: i64) {
+        let lower = super::refresh::lower_bound_ms(watermark_ms, self.config.window_ms);
+        self.tenant_cache(tenant)
+            .write_index()
+            .commit(watermark_ms, lower);
+    }
+
+    /// TEST SEAM (issue #946): this cache was built at `ms`, and so was the
+    /// empty tenant's slot. Call before the first read.
+    #[doc(hidden)]
+    pub fn with_epoch_for_test(mut self, ms: i64) -> Self {
+        self.epoch = ms;
+        let capacity = self.regex_capacity;
+        let tenants = self.tenants.get_mut().unwrap_or_else(|p| p.into_inner());
+        for t in tenants.values_mut() {
+            *t = Arc::new(TenantCache::new(capacity, ms));
+        }
+        self
+    }
+
+    /// Issue #946: one tick of the refresh loop with membership on: one
+    /// [`Self::tick_with_view`] over the current view of the member map.
+    /// Without peers it is [`Self::refresh`].
+    pub async fn tick(self: &Arc<Self>, now_ms: i64) {
+        match self.peers.as_ref() {
+            Some(link) => {
+                let view = link.peers.view();
+                self.tick_with_view(now_ms, &view).await;
+            }
+            None => {
+                if let Err(err) = self.refresh().await {
+                    tracing::warn!(
+                        error = %err,
+                        "label cache pass failed; answering from what the cache holds"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One tick over `view`, under the one-pass lock throughout. (1) The
+    /// source is [`pulsus_recent::members::label_source`] of `view` at
+    /// `now_ms`, read once for the whole tick. (2) Each tenant whose own pass is due
+    /// ([`Self::next_own_at`]) runs it, each at most once this tick. (3)
+    /// With another server as the source, one labels call carries every
+    /// tenant, bounded by the time to the first untried tenant's own pass,
+    /// and each section is applied. (4) Step 2 again, for the tenants the
+    /// call did not commit. Public for the tests that hand it a view.
+    #[doc(hidden)]
+    pub async fn tick_with_view(
+        self: &Arc<Self>,
+        now_ms: i64,
+        view: &pulsus_recent::members::View,
+    ) {
+        let Some(link) = self.peers.as_ref() else {
+            return;
+        };
+        let _one_pass = self.pass.lock().await;
+        let slots: Vec<(Tenant, Arc<TenantCache>)> = self
+            .tenants_in_use()
+            .into_iter()
+            .map(|t| {
+                let slot = self.tenant_cache(&t);
+                (t, slot)
+            })
+            .collect();
+        let src = pulsus_recent::members::label_source(view, link.peers.me(), now_ms);
+        let is_source = src.is_none();
+        let mut tried: HashSet<Tenant> = HashSet::new();
+        let t_check = self
+            .own_passes(&slots, is_source, &mut tried, &HashSet::new())
+            .await;
+        let mut committed: HashSet<Tenant> = HashSet::new();
+        if let Some(i) = src {
+            let name = view.asked[i].name.clone();
+            let timeout = slots
+                .iter()
+                .filter(|(t, _)| !tried.contains(t))
+                .map(|(_, slot)| self.next_own_at(slot, false).saturating_sub(t_check))
+                .min()
+                .map_or(link.timeout, |ms| {
+                    Duration::from_millis(ms.max(0) as u64).min(link.timeout)
+                });
+            let asked: Vec<super::promql_label_peer::ReqTenant> = slots
+                .iter()
+                .map(|(t, slot)| super::promql_label_peer::request_of(slot, t, &name))
+                .collect();
+            let body = pulsus_recent::peer::Bytes::from(pulsus_recent::wire::gzip(
+                &super::promql_label_peer::encode_request(
+                    &super::promql_label_peer::LabelsRequest {
+                        window_ms: self.config.window_ms,
+                        tenants: asked.clone(),
+                    },
+                ),
+            ));
+            match link.peers.labels(view, i, body, link.limit, timeout).await {
+                Ok(zipped) => {
+                    let (cache, sections) = (Arc::clone(self), slots.clone());
+                    let applied = tokio::task::spawn_blocking(move || {
+                        super::promql_label_peer::apply_answer(
+                            &cache, &name, &sections, &asked, &zipped,
+                        )
+                    })
+                    .await;
+                    let result = match applied {
+                        Ok(outcomes) => {
+                            let whole = outcomes.len() == slots.len()
+                                && outcomes.iter().all(|(_, o)| {
+                                    *o != super::promql_label_peer::SectionOutcome::Failed
+                                });
+                            committed.extend(outcomes.into_iter().filter_map(|(t, o)| {
+                                matches!(o, super::promql_label_peer::SectionOutcome::Copied(_))
+                                    .then_some(t)
+                            }));
+                            if whole {
+                                pulsus_recent::peer::CallResult::Ok
+                            } else {
+                                pulsus_recent::peer::CallResult::Error
+                            }
+                        }
+                        Err(_) => pulsus_recent::peer::CallResult::Error,
+                    };
+                    link.peers.record_labels(view, i, result);
+                }
+                Err(result) => link.peers.record_labels(view, i, result),
+            }
+        }
+        self.own_passes(&slots, is_source, &mut tried, &committed)
+            .await;
+    }
+
+    /// Issue #946: before this server answers a labels call, one pass of
+    /// its own for each requested tenant that is eligible: the asker wants
+    /// a pass (its tenant has never committed and does not read ClickHouse
+    /// itself); this server's window equals the asker's, so the asker can
+    /// use the copy; the
+    /// tenant is warm here and its last pass started before the asker
+    /// opened; the asker did not open in this server's future; and no pass
+    /// of the tenant failed within the last TTL. The pass is a feed.
+    ///
+    /// No call waits for a pass: when one is already running (this
+    /// server's own tick, or another asker's), this returns at once, the
+    /// answer says behind, and the asker asks again at its next poll. The
+    /// conditions are checked again under the one-pass lock; a failed pass
+    /// stamps the tenant's failure, so it is not retried within a TTL.
+    pub async fn pass_for_cold_askers(&self, req: &super::promql_label_peer::LabelsRequest) {
+        let ttl_ms = self.config.ttl.as_millis() as i64;
+        let eligible = |r: &super::promql_label_peer::ReqTenant, now_ms: i64| {
+            if !r.wants_pass || self.config.window_ms != req.window_ms || r.watermark_ms > now_ms {
+                return false;
+            }
+            let slot = self.tenant_cache(&r.tenant);
+            if slot
+                .failed_at()
+                .is_some_and(|t| now_ms < t.saturating_add(ttl_ms))
+            {
+                return false;
+            }
+            let index = slot.read_index();
+            index.generation >= 1 && index.watermark_ms < r.watermark_ms
+        };
+        let now_ms = super::refresh::now_unix_ms();
+        if !req.tenants.iter().any(|r| eligible(r, now_ms)) {
+            return;
+        }
+        let Ok(_one_pass) = self.pass.try_lock() else {
+            return;
+        };
+        let now_ms = super::refresh::now_unix_ms();
+        let mut tenants: Vec<Tenant> = req
+            .tenants
+            .iter()
+            .filter(|r| eligible(r, now_ms))
+            .map(|r| r.tenant.clone())
+            .collect();
+        tenants.sort();
+        tenants.dedup();
+        if tenants.is_empty() {
+            return;
+        }
+        if let Err(err) = self.pass_locked(&tenants).await {
+            tracing::warn!(
+                error = %err,
+                "label cache pass for a server copying it failed; it is answered behind"
+            );
+        }
+    }
+
+    /// Issue #946: the earliest [`Self::next_own_at`] of every tenant in
+    /// use, with the source of one view of the member map at `now_ms`;
+    /// `i64::MAX` with no tenant.
+    pub(crate) fn earliest_next_own_at(&self, now_ms: i64) -> i64 {
+        let is_source = self.peers.as_ref().is_none_or(|link| {
+            let view = link.peers.view();
+            pulsus_recent::members::label_source(&view, link.peers.me(), now_ms).is_none()
+        });
+        self.tenants_in_use()
+            .iter()
+            .map(|t| self.next_own_at(&self.tenant_cache(t), is_source))
+            .min()
+            .unwrap_or(i64::MAX)
+    }
+
+    /// Steps 2 and 4 of [`Self::tick`]: until none is left, one pass over
+    /// every tenant of `slots` not in `tried` or `skip` whose own pass is
+    /// due; each tenant passed goes to `tried`. Returns the time of the
+    /// last check, which found none due.
+    async fn own_passes(
+        &self,
+        slots: &[(Tenant, Arc<TenantCache>)],
+        is_source: bool,
+        tried: &mut HashSet<Tenant>,
+        skip: &HashSet<Tenant>,
+    ) -> i64 {
+        loop {
+            let t_check = super::refresh::now_unix_ms();
+            let due: Vec<Tenant> = slots
+                .iter()
+                .filter(|(t, slot)| {
+                    !tried.contains(t)
+                        && !skip.contains(t)
+                        && t_check >= self.next_own_at(slot, is_source)
+                })
+                .map(|(t, _)| t.clone())
+                .collect();
+            if due.is_empty() {
+                return t_check;
+            }
+            if let Err(err) = self.pass_locked(&due).await {
+                tracing::warn!(
+                    error = %err,
+                    "label cache pass failed; answering from what the cache holds"
+                );
+            }
+            tried.extend(due);
+        }
+    }
+
+    /// Issue #946: when `slot` next reads ClickHouse itself
+    /// ([`super::refresh::next_own_at`]); a tenant whose source's copy came
+    /// from another cache window passes as a source does.
+    pub(crate) fn next_own_at(&self, slot: &TenantCache, is_source: bool) -> i64 {
+        let is_source = is_source || slot.own_only.load(Ordering::Relaxed);
+        let (generation, watermark_ms) = {
+            let index = slot.read_index();
+            (index.generation, index.watermark_ms)
+        };
+        super::refresh::next_own_at(
+            generation,
+            watermark_ms,
+            slot.opened_ms,
+            slot.failed_at(),
+            self.config.ttl.as_millis() as i64,
+            is_source,
+        )
     }
 
     /// TEST SEAM (issue #917): each tenant's compiled-regex table keeps at
@@ -1084,7 +1426,7 @@ impl LabelCache {
         self.regex_capacity = capacity;
         let tenants = self.tenants.get_mut().unwrap_or_else(|p| p.into_inner());
         for t in tenants.values_mut() {
-            *t = Arc::new(TenantCache::new(capacity));
+            *t = Arc::new(TenantCache::new(capacity, t.opened_ms));
         }
         self
     }
@@ -1119,12 +1461,17 @@ impl LabelCache {
             let series_count = {
                 let mut index = slot.write_index();
                 index.commit(stamp.now_ms, stamp.lower_bound_ms);
+                slot.failed_at_ms.store(i64::MIN, Ordering::Relaxed);
                 index.len() as u64
             };
             self.metrics
                 .record_refresh(series_count, self.config.cache_max_series);
         }
-        for _ in &outcome.failed {
+        let returned = super::refresh::now_unix_ms();
+        for tenant in &outcome.failed {
+            self.tenant_cache(tenant)
+                .failed_at_ms
+                .store(returned, Ordering::Relaxed);
             self.metrics.record_refresh_failure();
         }
         outcome.first_error.map_or(Ok(()), Err)
@@ -1138,6 +1485,11 @@ impl LabelCache {
     /// each is a registration the store holds.
     async fn refresh_pass(&self, tenants: &[Tenant]) -> Result<(), pulsus_clickhouse::ChError> {
         let _one_pass = self.pass.lock().await;
+        self.pass_locked(tenants).await
+    }
+
+    /// [`Self::refresh_pass`] with the one-pass lock already held.
+    async fn pass_locked(&self, tenants: &[Tenant]) -> Result<(), pulsus_clickhouse::ChError> {
         let client = &self.client;
         let config = &self.config;
         let slots: Vec<(Tenant, Arc<TenantCache>)> = tenants
@@ -1161,7 +1513,11 @@ impl LabelCache {
         match outcome {
             Ok(outcome) => self.commit_sweep(outcome),
             Err(err) => {
-                for _ in tenants {
+                let returned = super::refresh::now_unix_ms();
+                for tenant in tenants {
+                    self.tenant_cache(tenant)
+                        .failed_at_ms
+                        .store(returned, Ordering::Relaxed);
                     self.metrics.record_refresh_failure();
                 }
                 Err(err)
@@ -1195,11 +1551,12 @@ impl LabelCache {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        Arc::clone(
-            guard
-                .entry(tenant.clone())
-                .or_insert_with(|| Arc::new(TenantCache::new(self.regex_capacity))),
-        )
+        Arc::clone(guard.entry(tenant.clone()).or_insert_with(|| {
+            Arc::new(TenantCache::new(
+                self.regex_capacity,
+                super::refresh::now_unix_ms(),
+            ))
+        }))
     }
 
     /// `true` once at least one pass has committed (task-manager
@@ -1394,10 +1751,12 @@ impl LabelCache {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-                guard
-                    .get(tenant)
-                    .cloned()
-                    .unwrap_or_else(|| Arc::new(TenantCache::new(self.regex_capacity)))
+                guard.get(tenant).cloned().unwrap_or_else(|| {
+                    Arc::new(TenantCache::new(
+                        self.regex_capacity,
+                        super::refresh::now_unix_ms(),
+                    ))
+                })
             }
         }
     }
@@ -1766,7 +2125,7 @@ impl LabelPassProbe {
     #[doc(hidden)]
     pub fn new_for_test() -> Self {
         LabelPassProbe {
-            slot: TenantCache::new(REGEX_CACHE_CAPACITY),
+            slot: TenantCache::new(REGEX_CACHE_CAPACITY, 0),
         }
     }
 

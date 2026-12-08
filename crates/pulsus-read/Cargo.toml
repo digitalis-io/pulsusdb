@@ -53,6 +53,7 @@ hashbrown.workspace = true
 # pipeline — cost bounded to rows that already passed line-filter
 # pushdown.
 serde_json.workspace = true
+flate2.workspace = true
 # Go template engine (issue #230): IANA zone offsets for the `time`
 # function family (`date`/`toDate`/`toDateInZone`/`__timestamp__`
 # methods) — versions pinned by the existing workspace lock.
@@ -93,7 +94,6 @@ bytes.workspace = true
 # Issue #828: the pprof tests encode and decode the built profile.
 prost.workspace = true
 # Issue #831: the ad hoc fixtures are gzipped pprof files.
-flate2.workspace = true
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #320: the shared live-gate guard for the environment-gated
 # suites in this crate — with `PULSUS_TEST_CLICKHOUSE` absent they used to

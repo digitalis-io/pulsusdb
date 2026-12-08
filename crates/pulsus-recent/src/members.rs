@@ -178,6 +178,18 @@ impl View {
     }
 }
 
+/// Issue #946: the member this server copies its label cache from: the
+/// first asked member, by name, whose name sorts before `me` and that is
+/// fresh. `None`: this server reads ClickHouse itself.
+pub fn label_source(view: &View, me: &str, now_ms: i64) -> Option<usize> {
+    view.asked
+        .iter()
+        .enumerate()
+        .take_while(|(_, a)| a.name.as_str() < me)
+        .find(|&(i, _)| view.fresh_one(i, now_ms))
+        .map(|(i, _)| i)
+}
+
 /// The body of `POST /peer/v1/members`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallBody {
@@ -965,5 +977,121 @@ mod tests {
         a.tick(t + 960_000, None, true);
         assert!(a.entry("c").is_none(), "dropped at t + 960 s");
         assert_eq!(a.view().floor_ms, i64::MIN, "no floor once dropped");
+    }
+
+    /// A view from `me`'s side over `members` (`(name, build)`), each
+    /// fresh when in `fresh`, as `View::fixed` builds one, by name.
+    fn view_of(members: &[(&str, &str)], fresh: &[&str]) -> View {
+        let mut asked: Vec<Asked> = members
+            .iter()
+            .map(|(n, b)| Asked {
+                name: n.to_string(),
+                addr: format!("{n}:1"),
+                build: b.to_string(),
+                last_ok_ms: Arc::new(AtomicI64::new(if fresh.contains(n) {
+                    i64::MAX
+                } else {
+                    i64::MIN
+                })),
+            })
+            .collect();
+        asked.sort_by(|x, y| x.name.cmp(&y.name));
+        let mut v = View::fixed("test", &[]);
+        v.asked = asked;
+        v
+    }
+
+    /// One row of P1: this server, the others with their builds, the fresh
+    /// ones, and the source.
+    type SourceRow<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [&'a str],
+        Option<&'a str>,
+    );
+
+    /// **P1 (issue #946, addendum 3).** The label cache's source is the
+    /// first fresh member, by name, whose name sorts before this server's;
+    /// with none, this server is its own.
+    #[test]
+    fn label_source_is_the_first_fresh_name_before_this_one() {
+        let now = 1_000_000;
+        let t = "test";
+        let rows: [SourceRow<'_>; 7] = [
+            ("a", &[("b", t), ("c", t)], &["b", "c"], None),
+            ("b", &[("a", t), ("c", t)], &["a"], Some("a")),
+            ("c", &[("a", t), ("b", t)], &["b"], Some("b")),
+            ("c", &[("a", t), ("b", t)], &[], None),
+            ("b", &[("a", t), ("c", t)], &["c"], None),
+            ("c", &[("a", t), ("b", t)], &["a", "b"], Some("a")),
+            ("c", &[("a", "another"), ("b", t)], &["a", "b"], Some("b")),
+        ];
+        for (me, members, fresh, want) in rows {
+            let view = view_of(members, fresh);
+            let got = label_source(&view, me, now).map(|i| view.asked[i].name.as_str());
+            assert_eq!(got, want, "me {me}, fresh {fresh:?}, members {members:?}");
+        }
+    }
+
+    /// **P4 (issue #946, addendum 3).** Whichever members each server finds
+    /// fresh, following each server's source reaches a server that is its
+    /// own source within four steps: no choice forms a cycle.
+    #[test]
+    fn no_choice_of_fresh_members_forms_a_cycle() {
+        let names = ["a", "b", "c", "d", "e"];
+        let now = 1_000_000;
+        // Every server's own subset of fresh others: 2^4 per server, drawn
+        // independently, by a counter over 4 bits per server.
+        let subsets = |me: usize, code: u32| -> Vec<&str> {
+            let others: Vec<&str> = names
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != me)
+                .map(|(_, n)| *n)
+                .collect();
+            (0..4)
+                .filter(|b| code >> (4 * me as u32 + b) & 1 == 1)
+                .map(|b| others[b as usize])
+                .collect()
+        };
+        // 2^20 joint choices is too many; every server's 16 subsets against
+        // every other server's, in 4,096 draws by a fixed generator, and
+        // every subset for each server alone.
+        let mut x: u64 = 0x946;
+        let mut codes: Vec<u32> = (0..16u32)
+            .flat_map(|c| (0..5).map(move |me| c << (4 * me)))
+            .collect();
+        for _ in 0..4_096 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            codes.push((x & 0xF_FFFF) as u32);
+        }
+        for code in codes {
+            let source_of = |me: usize| -> Option<usize> {
+                let members: Vec<(&str, &str)> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != me)
+                    .map(|(_, n)| (*n, "test"))
+                    .collect();
+                let view = view_of(&members, &subsets(me, code));
+                label_source(&view, names[me], now).map(|i| {
+                    names
+                        .iter()
+                        .position(|n| *n == view.asked[i].name)
+                        .expect("a name")
+                })
+            };
+            for (start, first) in names.iter().enumerate() {
+                let mut at = start;
+                let mut steps = 0;
+                while let Some(next) = source_of(at) {
+                    at = next;
+                    steps += 1;
+                    assert!(steps <= 4, "from {first}: a cycle under choice {code:#x}");
+                }
+            }
+        }
     }
 }

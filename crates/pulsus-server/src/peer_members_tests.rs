@@ -101,6 +101,7 @@ impl Node {
             None,
             drained_fn,
             &Arc::new(OnceLock::new()),
+            &Arc::new(OnceLock::new()),
             Timings::for_tests(),
             incarnation,
             listener,
@@ -516,6 +517,7 @@ async fn c5_a_single_server_runs_membership_and_grows() {
             None,
             Arc::new(|| true),
             &Arc::new(OnceLock::new()),
+            &Arc::new(OnceLock::new()),
         )
         .await
         {
@@ -652,4 +654,66 @@ async fn c6_readiness_rows() {
         .await
         .expect("the body");
     assert_eq!(&body[..], b"cluster: leaving", "/ready's body");
+}
+
+/// The member `node` copies its label cache from, by name, at `now`;
+/// `None` when it reads ClickHouse itself.
+fn label_source_of(node: &Node, now: i64) -> Option<String> {
+    let view = node.peers.view();
+    pulsus_recent::members::label_source(&view, &node.name, now).map(|i| view.asked[i].name.clone())
+}
+
+/// **P2 (issue #946, addendum 3).** A lists `b,a` and B lists `a,b`: the
+/// order of the lists plays no part, and only A reads ClickHouse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_lists_in_different_orders_pick_one_source() {
+    let all = list(&["a", "b"]);
+    let (a_at, b_at) = (all[0].clone(), all[1].clone());
+    let a = Node::start("a", &[b_at.clone(), a_at.clone()], None).await;
+    let b = Node::start("b", &[a_at, b_at], None).await;
+    let settled = within(Duration::from_secs(3), || {
+        let now = wall_ms();
+        a.accepted()
+            && b.accepted()
+            && label_source_of(&b, now).as_deref() == Some("a")
+            && label_source_of(&a, now).is_none()
+    })
+    .await;
+    let now = wall_ms();
+    assert!(
+        settled,
+        "A's source {:?}, B's source {:?}",
+        label_source_of(&a, now),
+        label_source_of(&b, now)
+    );
+}
+
+/// **P3 (issue #946, addendum 3).** C lists only B and joins through it;
+/// once accepted, its source is A, which no list of C's names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_in_no_list_follows_by_name() {
+    let all = list(&["a", "b", "c"]);
+    let ab = sub(&all, &["a", "b"]);
+    let a = Node::start("a", &ab, None).await;
+    let b = Node::start("b", &ab, None).await;
+    assert!(
+        within(Duration::from_secs(3), || a.accepted() && b.accepted()).await,
+        "A and B accepted"
+    );
+    let c = Node::start("c", &sub(&all, &["b", "c"]), None).await;
+    let settled = within(Duration::from_secs(3), || {
+        let now = wall_ms();
+        c.accepted()
+            && label_source_of(&c, now).as_deref() == Some("a")
+            && label_source_of(&a, now).is_none()
+    })
+    .await;
+    let now = wall_ms();
+    assert!(
+        settled,
+        "C accepted {}, C's source {:?}, A's source {:?}",
+        c.accepted(),
+        label_source_of(&c, now),
+        label_source_of(&a, now)
+    );
 }

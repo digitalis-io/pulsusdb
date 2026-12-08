@@ -23,6 +23,8 @@ use crate::members::{CallBody, Entry, Members, Removal, Reply, State, Timings, V
 pub const SAMPLES_PATH: &str = "/peer/v1/promql/samples";
 /// The read cache call (issue #917 stage 3).
 pub const CACHE_PATH: &str = "/peer/v1/promql/cache";
+/// The label cache call (issue #946).
+pub const LABELS_PATH: &str = "/peer/v1/promql/labels";
 /// Issue #917 b6: on a samples call, when the asking server stops waiting
 /// for the answer, as unix milliseconds.
 pub const EXPIRY_HEADER: &str = "x-pulsus-peer-expiry-ms";
@@ -155,23 +157,26 @@ pub enum PeerFailure {
     Decode,
 }
 
-/// The three calls.
+/// The four calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Call {
     /// `POST /peer/v1/members`.
     Members,
     Samples,
     Cache,
+    /// `POST /peer/v1/promql/labels` (issue #946).
+    Labels,
 }
 
 impl Call {
-    pub const ALL: [Call; 3] = [Call::Members, Call::Samples, Call::Cache];
+    pub const ALL: [Call; 4] = [Call::Members, Call::Samples, Call::Cache, Call::Labels];
 
     pub fn label(self) -> &'static str {
         match self {
             Call::Members => "members",
             Call::Samples => "samples",
             Call::Cache => "cache",
+            Call::Labels => "labels",
         }
     }
 }
@@ -274,7 +279,7 @@ pub const MEMBERS_MAX_BYTES: u64 = 64 * 1024;
 type HttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 /// Per [`Call`], per [`CallResult`], one member's calls.
-type CallCounts = [[AtomicU64; 8]; 3];
+type CallCounts = [[AtomicU64; 8]; 4];
 
 /// The counters a call's future updates after the call returns.
 struct Counters {
@@ -334,6 +339,9 @@ pub struct Peers {
     client: HttpClient,
     counters: Arc<Counters>,
     seams: Seams,
+    /// Issue #946: set once the first [`Peers::round`] has returned.
+    first_round_done: AtomicBool,
+    first_round: tokio::sync::Notify,
 }
 
 fn wall_ms() -> i64 {
@@ -430,6 +438,8 @@ impl Peers {
             client,
             counters,
             seams: Seams::default(),
+            first_round_done: AtomicBool::new(false),
+            first_round: tokio::sync::Notify::new(),
         })
     }
 
@@ -483,6 +493,9 @@ impl Peers {
                     () = me.wake.notified() => {}
                 }
                 me.round().await;
+                if !me.first_round_done.swap(true, Ordering::SeqCst) {
+                    me.first_round.notify_waiters();
+                }
             }
         })
     }
@@ -589,6 +602,23 @@ impl Peers {
 
     fn count(&self, name: &str, call: Call, result: CallResult) {
         self.counters.of(name)[call as usize][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Issue #946: this server's name.
+    pub fn me(&self) -> &str {
+        &self.me
+    }
+
+    /// Issue #946: returns once the first [`Peers::round`] has returned,
+    /// each of its calls answered or past its timeout.
+    pub async fn wait_first_round(&self) {
+        let notified = self.first_round.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.first_round_done.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
     }
 
     /// The current view of the member map.
@@ -1033,6 +1063,75 @@ impl Peers {
         }
     }
 
+    /// Issue #946: one label cache call to the member `view.asked[i]`,
+    /// ended after `timeout`. On `200` the answer, read to at most `limit`
+    /// bytes, is returned as it came, zipped. Nothing is recorded: the
+    /// caller records the call with [`Peers::record_labels`].
+    pub async fn labels(
+        &self,
+        view: &View,
+        i: usize,
+        body: Bytes,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<Bytes, CallResult> {
+        let asked = view.asked.get(i).ok_or(CallResult::Error)?;
+        let started = Instant::now();
+        let call = async {
+            let sent = body.len() as u64;
+            let req = http::Request::post(format!("{}{LABELS_PATH}", self.base(&asked.addr)))
+                .header(http::header::CONTENT_ENCODING, "gzip")
+                .body(Full::new(body))
+                .map_err(|_| CallResult::Error)?;
+            let resp = self
+                .client
+                .request(req)
+                .await
+                .map_err(|_| CallResult::Error)?;
+            // Sent: the peer answered, so it read the body.
+            self.counters.bytes_sent.fetch_add(sent, Ordering::Relaxed);
+            match resp.status().as_u16() {
+                200 => {}
+                404 => return Err(CallResult::Absent),
+                413 => return Err(CallResult::OverLimit),
+                503 => return Err(CallResult::Busy),
+                _ => return Err(CallResult::Error),
+            }
+            let zipped = Limited::new(resp.into_body(), limit as usize)
+                .collect()
+                .await
+                .map_err(|e| {
+                    if e.downcast_ref::<http_body_util::LengthLimitError>()
+                        .is_some()
+                    {
+                        CallResult::OverLimit
+                    } else {
+                        CallResult::Error
+                    }
+                })?
+                .to_bytes();
+            self.counters
+                .bytes_received
+                .fetch_add(zipped.len() as u64, Ordering::Relaxed);
+            Ok(zipped)
+        };
+        let answer = tokio::time::timeout(timeout, call)
+            .await
+            .unwrap_or(Err(CallResult::Timeout))?;
+        self.counters
+            .call_seconds
+            .observe(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        Ok(answer)
+    }
+
+    /// Counts one label cache call to the member `view.asked[i]` with
+    /// `result`.
+    pub fn record_labels(&self, view: &View, i: usize, result: CallResult) {
+        if let Some(a) = view.asked.get(i) {
+            self.count(&a.name, Call::Labels, result);
+        }
+    }
+
     /// `pulsus_peer_calls_total{peer, call, result}`.
     pub fn calls_total(&self, peer: &str, call: Call, result: CallResult) -> u64 {
         self.counters
@@ -1426,6 +1525,51 @@ mod tests {
             Some(PeerFailure::OverLimit {
                 would_hold: Some(38_400)
             })
+        );
+    }
+
+    /// **P5 (issue #946, addendum 3).** The label loop's wait resolves once
+    /// the first round has returned: its one call goes to a member that
+    /// never answers, so not before the call's timeout, and within it and
+    /// 100 ms.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_label_loop_waits_for_the_first_round() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr").to_string();
+        // Accepts and never answers.
+        let held = tokio::spawn(async move {
+            let mut socks = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                socks.push(sock);
+            }
+        });
+        let mut cfg = PeerConfig::new(
+            "a",
+            vec![
+                ("a".to_string(), "127.0.0.1:1".to_string()),
+                ("b".to_string(), addr),
+            ],
+            None,
+            "test",
+        );
+        cfg.timings = Timings::for_tests();
+        let call_timeout = cfg.timings.call_timeout;
+        let peers = Peers::new(cfg);
+        let started = Instant::now();
+        let pull = peers.spawn_pull();
+        peers.wait_first_round().await;
+        let took = started.elapsed();
+        pull.abort();
+        held.abort();
+        assert!(
+            took >= call_timeout,
+            "resolved after {took:?}, before the round's {call_timeout:?} call ended"
+        );
+        assert!(
+            took <= call_timeout + Duration::from_millis(100),
+            "resolved after {took:?}, past the round"
         );
     }
 
