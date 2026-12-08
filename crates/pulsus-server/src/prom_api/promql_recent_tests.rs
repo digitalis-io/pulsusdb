@@ -5374,9 +5374,7 @@ impl MNode {
 
     /// (Re)binds the listener.
     async fn serve(&mut self) {
-        let server = std::mem::replace(&mut self.server, tokio::spawn(async {}));
-        server.abort();
-        let _ = server.await;
+        self.close_listener().await;
         let state = crate::peer_api::PeerState {
             store: Arc::clone(&self.store),
             peers: Arc::clone(&self.peers),
@@ -5394,10 +5392,29 @@ impl MNode {
 
     /// Its listener and call loop stop.
     async fn stop(&mut self) {
-        for task in [&mut self.pull, &mut self.server] {
-            let task = std::mem::replace(task, tokio::spawn(async {}));
-            task.abort();
-            let _ = task.await;
+        let pull = std::mem::replace(&mut self.pull, tokio::spawn(async {}));
+        pull.abort();
+        let _ = pull.await;
+        self.close_listener().await;
+    }
+
+    /// The listener stops, and every connection it accepted has closed.
+    /// Aborting the accept loop leaves each open connection served by its
+    /// own task until that task shuts it down, so the asking servers'
+    /// pooled HTTP/2 connections would still be answered. Each connection
+    /// holds the listener's state, and with it a clone of `read_cache`.
+    async fn close_listener(&mut self) {
+        let server = std::mem::replace(&mut self.server, tokio::spawn(async {}));
+        server.abort();
+        let _ = server.await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.read_cache) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "{}: a connection to the stopped listener stayed open",
+                self.name
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -5604,18 +5621,28 @@ async fn l3_a_removed_server_sends_earlier_windows_to_clickhouse() {
         .await;
     m.node_mut("c").stop().await;
     let a = Arc::clone(&m.node("a").peers);
-    let removed = loop {
+    // C is stopped, so A answers `409` until C has been silent for
+    // `suspect_ms`, then removes it: `202` `left`. A `leaving` answer is
+    // C's own, and means C still answered after it was stopped.
+    let timings = pulsus_recent::members::Timings::for_tests();
+    let attempt_ms = timings.suspect_ms + timings.call_timeout.as_millis() as i64;
+    let deadline = Instant::now() + Duration::from_millis(10 * attempt_ms as u64);
+    loop {
         let answer = a.leave(Some("c")).await;
-        match answer.status {
-            202 => break answer,
-            409 => tokio::time::sleep(Duration::from_millis(50)).await,
-            s => panic!("leave: {s} {:?}", answer.body),
+        match (answer.status, answer.body["state"].as_str()) {
+            (202, Some("left")) => break,
+            (202, Some("leaving")) => panic!("the stopped C answered the leave: {answer:?}"),
+            (409, _) => {
+                assert!(Instant::now() < deadline, "C was never removed: {answer:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (s, _) => panic!("leave: {s} {:?}", answer.body),
         }
-    };
+    }
     let gone = a
         .member("c")
         .and_then(|e| e.gone_ms)
-        .unwrap_or_else(|| panic!("c not left: {removed:?}"));
+        .expect("C, removed, has its gone_ms");
     let samples = || {
         CallResult::ALL
             .iter()
