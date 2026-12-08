@@ -12492,7 +12492,7 @@ mod tests {
         let after = alloc_meter::live();
         assert_eq!(after, before, "a clone allocates nothing");
         let mut c = a.clone();
-        c.set("z".into(), "1".into());
+        c.set(String::from("z"), "1".into());
         assert_eq!(a.0.len(), 10, "the original keeps its pairs");
         assert_eq!(a.get("z"), None, "the original has no z");
         assert_eq!(c.get("z"), Some("1"));
