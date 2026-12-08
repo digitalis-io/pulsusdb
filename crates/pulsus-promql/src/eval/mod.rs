@@ -455,6 +455,21 @@ struct EvalCounts {
     aggregate_group_capacity: u64,
 }
 
+impl EvalCounts {
+    /// Issue #964 part 2: the aggregate nodes' counts, summed.
+    fn add_nodes(&mut self, caches: &EvalCaches) {
+        for n in caches.agg_nodes.borrow().values() {
+            self.aggregate_selected_steps += n.selected_steps;
+            self.aggregate_cached_steps += n.cached_steps;
+            self.aggregate_addresses_off += u64::from(n.addresses_off());
+            self.aggregate_address_capacity += n.address_capacity() as u64;
+            self.aggregate_groups_kept += n.groups_kept() as u64;
+            self.aggregate_group_capacity =
+                self.aggregate_group_capacity.max(n.group_capacity() as u64);
+        }
+    }
+}
+
 /// [`evaluate`] plus [`EvalCounts`] and the drained [`Annotations`] sink —
 /// the never-cancelled shape used by every existing caller (corpus, count-
 /// gate tests, benches).
@@ -523,6 +538,7 @@ fn evaluate_counted_with(
         // (engine.go:2166) — the sort-in-range-query warning gate, seeded
         // with the TOP evaluator's horizon (subquery prep re-scopes it).
         range_query: Cell::new(p.start_ms != p.end_ms),
+        node_state: allow_direct,
         ..EvalCaches::default()
     };
     let mut counts = EvalCounts::default();
@@ -580,6 +596,7 @@ fn evaluate_counted_with(
             StepValue::String(s) => QueryValue::String(s),
         };
         counts.step_invariant_evals = caches.step_invariant_evals.get();
+        counts.add_nodes(&caches);
         // Issue #130 Δ2: emit the horizon-wide limit_ratio cap warnings
         // BEFORE the annotations drain below.
         flush_ratio_warnings(&caches);
@@ -796,6 +813,7 @@ fn evaluate_counted_with(
     flush_ratio_warnings(&caches);
 
     counts.step_invariant_evals = caches.step_invariant_evals.get();
+    counts.add_nodes(&caches);
     if saw_scalar && !saw_vector {
         return Ok((
             QueryValue::Matrix(vec![RangeSeries {
@@ -1189,6 +1207,11 @@ struct EvalCaches {
     /// [`eval_step`] holds `&EvalCaches` (the `step_invariant_evals`
     /// precedent).
     range_query: Cell<bool>,
+    /// Issue #964 part 2: each `Aggregate` node's state, by node address.
+    agg_nodes: RefCell<HashMap<*const PlanExpr, Box<agg_state::AggNode>>>,
+    /// Issue #964 part 2: whether `agg_nodes` is used. `allow_direct`, so the
+    /// step-loop route of the tests is today's code.
+    node_state: bool,
 }
 
 /// The evaluation grid a node will be stepped over: the closed
@@ -4168,6 +4191,36 @@ fn eval_step(
                 }
                 return Ok(StepValue::Vector(v.to_vec()));
             }
+            // Issue #964 part 2: the node keeps its groups from step to
+            // step. Over a plain selector it reads the fetched series
+            // directly (`reduce_selected`); over any other child it folds
+            // the child's vector into its kept groups (`reduce`). A
+            // histogram member hands the node back to the code below.
+            let kept = caches.node_state && param.is_none() && agg_state::folds(*op);
+            if kept
+                && let PlanExpr::Selector(id) = &**input
+                && let sel = &selectors[*id]
+                && !sel.smoothed
+                && sel.fill.is_none()
+                && !sel.histogram_stats
+            {
+                let (eff_t, _, tail) = window_end(sel, t_ms);
+                let mut nodes = caches.agg_nodes.borrow_mut();
+                let node = nodes.entry(expr as *const PlanExpr).or_default();
+                if !node.declined
+                    && let Some(out) = node.reduce_selected(
+                        *op,
+                        sel,
+                        data.get_read(*id, tail),
+                        grouping.as_ref(),
+                        eff_t,
+                        lookback_ms,
+                        t_ms,
+                    )
+                {
+                    return Ok(StepValue::Vector(out));
+                }
+            }
             let StepValue::Vector(v) =
                 eval_step(input, selectors, data, t_ms, lookback_ms, caches)?
             else {
@@ -4193,6 +4246,15 @@ fn eval_step(
             // disposition (compute for sum/avg, skip+info for min/max/
             // stddev/stdvar/quantile/topk/bottomk, type-agnostic for
             // count/group) — the A5a blanket reject is gone.
+            if kept {
+                let mut nodes = caches.agg_nodes.borrow_mut();
+                let node = nodes.entry(expr as *const PlanExpr).or_default();
+                if !node.declined
+                    && let Some(out) = node.reduce(*op, &v, grouping.as_ref())
+                {
+                    return Ok(StepValue::Vector(out));
+                }
+            }
             let out = {
                 let mut annos = caches.annotations.borrow_mut();
                 aggregation::aggregate(
@@ -12759,6 +12821,9 @@ mod tests {
         (new_peak, old_peak)
     }
 
+    /// `(t, v)` points.
+    type P2Points = Vec<(i64, f64)>;
+
     /// The `(t, v)` points of a one-series matrix.
     fn p2_points(r: &Routed) -> Vec<(i64, f64)> {
         let Ok((QueryValue::Matrix(m), _, _)) = r else {
@@ -12859,7 +12924,7 @@ mod tests {
     #[test]
     fn p2_t4_the_selected_sample_follows_the_selector() {
         let stale = f64::from_bits(STALE_NAN_BITS);
-        let cases: [(&str, PlanParams, Vec<Sample>, Vec<(i64, f64)>, u64); 3] = [
+        let cases: [(&str, PlanParams, Vec<Sample>, P2Points, u64); 3] = [
             (
                 "sum(m)",
                 params(0, 60_000, 15_000),
@@ -13025,7 +13090,7 @@ mod tests {
         let Ok((QueryValue::Matrix(m), _, _)) = &r else {
             panic!("a matrix: {r:?}");
         };
-        let got: Vec<(Option<&str>, Vec<(i64, f64)>)> = m
+        let got: Vec<(Option<&str>, P2Points)> = m
             .iter()
             .map(|s| {
                 (

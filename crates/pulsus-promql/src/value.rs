@@ -173,6 +173,11 @@ impl Labels {
         Arc::unwrap_or_clone(self.0)
     }
 
+    /// The address of the shared pairs: equal for two clones of one set.
+    pub fn ptr(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     /// What a memory charge counts for the pairs: a slot per pair and each
     /// key's and value's length.
     pub fn held_bytes(&self) -> usize {
