@@ -524,7 +524,7 @@ fn judge_value(
             let actual: Vec<(LabelsVec, Val)> = actual
                 .iter()
                 .map(|s| {
-                    let mut labels: LabelsVec = s.labels.0.clone();
+                    let mut labels: LabelsVec = (*s.labels.0).clone();
                     if let Some(name) = &s.metric_name {
                         labels.push(("__name__".to_string(), name.clone()));
                     }
@@ -854,7 +854,7 @@ fn compare_matrix(
     let actual_by_labels: Vec<(LabelsVec, Vec<(i64, Val)>)> = actual
         .iter()
         .map(|s| {
-            let mut labels: LabelsVec = s.labels.0.clone();
+            let mut labels: LabelsVec = (*s.labels.0).clone();
             if let Some(name) = &s.metric_name {
                 labels.push(("__name__".to_string(), name.clone()));
             }

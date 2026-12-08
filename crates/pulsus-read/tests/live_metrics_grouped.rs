@@ -2133,7 +2133,7 @@ async fn the_group_key_rule_matches_the_evaluator() {
             drop(stream);
             let (want, name) = group_key_of(&labels, Some("m"), grouping.as_ref());
             assert_eq!(name, None, "{json} {grouping:?}");
-            assert_eq!(got, want.0, "{json} {grouping:?}: {sql}");
+            assert_eq!(got, *want.0, "{json} {grouping:?}: {sql}");
         }
     }
 }

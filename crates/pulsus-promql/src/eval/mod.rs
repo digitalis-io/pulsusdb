@@ -362,16 +362,10 @@ fn map_table_bytes(capacity: usize, slot: usize) -> usize {
 }
 
 /// Issue #917: what a series' labels and name hold, as the memory route
-/// counts them: the pair slots by capacity, each key's and value's
-/// capacity, and the name's.
+/// counts them: [`Labels::held_bytes`] (by length, issue #964) and the
+/// name's capacity.
 fn held_label_bytes(labels: &Labels, name: Option<&String>) -> usize {
-    labels.0.capacity() * std::mem::size_of::<(String, String)>()
-        + labels
-            .0
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>()
-        + name.map_or(0, String::capacity)
+    labels.held_bytes() + name.map_or(0, String::capacity)
 }
 
 /// Evaluates `plan` against `data` — pure, no I/O. Returns the value
@@ -897,9 +891,15 @@ pub(crate) const METADATA_LABEL_KEYS: [&str; 2] = ["__type__", "__unit__"];
 /// `--enable-feature=promql-delayed-name-removal` so live parity is
 /// validated under matching flag state (#86 adjudication).
 fn strip_metadata_labels(drop_name: bool, labels: &mut Labels) {
-    if drop_name {
-        labels
+    // Issue #964: copied only when a metadata label is there to remove.
+    if drop_name
+        && labels
             .0
+            .iter()
+            .any(|(k, _)| METADATA_LABEL_KEYS.contains(&k.as_str()))
+    {
+        labels
+            .make_mut()
             .retain(|(k, _)| !METADATA_LABEL_KEYS.contains(&k.as_str()));
     }
 }
@@ -10972,16 +10972,10 @@ mod tests {
         }
     }
 
-    /// What `label_bytes` counts for a series' labels and name: the pair
-    /// slots by capacity, each key's and value's capacity, and the name's.
+    /// What `label_bytes` counts for a series' labels and name:
+    /// [`Labels::held_bytes`] and the name's capacity.
     pub(super) fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
-        (labels.0.capacity() * std::mem::size_of::<(String, String)>()
-            + labels
-                .0
-                .iter()
-                .map(|(k, v)| k.capacity() + v.capacity())
-                .sum::<usize>()
-            + name.map_or(0, String::capacity)) as u64
+        (labels.held_bytes() + name.map_or(0, String::capacity)) as u64
     }
 
     /// P1's input: two float series of 20 samples every 5 s from 100 s, and

@@ -508,7 +508,7 @@ fn without_metadata(labels: &Labels) -> Cow<'_, Labels> {
         .iter()
         .any(|(k, _)| METADATA_LABEL_KEYS.contains(&k.as_str()))
     {
-        Cow::Owned(Labels(
+        Cow::Owned(Labels::from_vec(
             labels
                 .0
                 .iter()
