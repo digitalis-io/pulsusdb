@@ -7373,6 +7373,12 @@ fn series_of(key: &str) -> f64 {
     digits.parse().expect("the series number")
 }
 
+/// Issue #904 part 4: a merged statement names its first window's series
+/// `ids0` and carries no per-row mask.
+fn merged(sql: &str) -> bool {
+    sql.contains("has(ids0,") && !sql.contains("AS mask")
+}
+
 /// One paired row as the split probe records it.
 type ProbeRow = (u8, pulsus_model::Fingerprint, i64, u64);
 
@@ -7400,7 +7406,8 @@ fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
 /// Each case's answer is its literal value or the engine's own answer to
 /// each read asked alone (one read, a route part 4 does not change, sent
 /// under its own comment); each merged case sends one statement, which
-/// carries `mask` and no `ARRAY JOIN`, each sample returned once. (f)
+/// names `ids0`, with no per-row mask and no `ARRAY JOIN`, each sample
+/// returned once and assigned to its reads by the reader. (f)
 /// keeps a pushed node's two statements; (g) charges a series read by two
 /// reads twice.
 #[tokio::test(flavor = "multi_thread")]
@@ -7628,13 +7635,13 @@ async fn listed_reads_of_one_request_are_one_statement() {
 
     for (case, c) in &one {
         let sent = statements(&built.admin, c).await;
-        if sent.len() != 1 || !sent[0].0.contains("AS mask") {
+        if sent.len() != 1 || !merged(&sent[0].0) {
             let heads: Vec<&str> = sent
                 .iter()
                 .map(|(q, _)| q.lines().next().unwrap_or(""))
                 .collect();
             failures.push(format!(
-                "({case}) {} statements, want 1 with `AS mask`: {heads:?}",
+                "({case}) {} statements, want 1 with `has(ids0,` and no `AS mask`: {heads:?}",
                 sent.len()
             ));
             continue;
@@ -7654,9 +7661,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
     )
     .await;
     let sent = statements(&built.admin, &c_f).await;
-    if sent.len() != 2 || sent.iter().any(|(q, _)| q.contains("AS mask")) {
+    if sent.len() != 2 || sent.iter().any(|(q, _)| q.contains("has(ids0,")) {
         failures.push(format!(
-            "(f) {} statements, want 2 without `AS mask`",
+            "(f) {} statements, want 2 without `has(ids0,`",
             sent.len()
         ));
     }
@@ -7676,9 +7683,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
         failures.push(format!("(i) {} points", i_points.len()));
     }
     let sent = statements(&built.admin, &c_i).await;
-    if sent.len() != 1 || !sent[0].0.contains("AS mask") {
+    if sent.len() != 1 || !merged(&sent[0].0) {
         failures.push(format!(
-            "(i) {} statements, want 1 with `AS mask`",
+            "(i) {} statements, want 1 with `has(ids0,` and no `AS mask`",
             sent.len()
         ));
     }
@@ -7774,9 +7781,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
             }
         }
         let sent = statements(&built.admin, &c_k).await;
-        if sent.len() != 1 || !sent[0].0.contains("AS mask") {
+        if sent.len() != 1 || !merged(&sent[0].0) {
             failures.push(format!(
-                "(k) gate {permits}: {} statements, want 1 with `AS mask`",
+                "(k) gate {permits}: {} statements, want 1 with `has(ids0,` and no `AS mask`",
                 sent.len()
             ));
         }
