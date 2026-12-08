@@ -2960,9 +2960,15 @@ impl MetricsEngine {
         let mut got = Labelled {
             paired: Vec::new(),
             labels: Vec::new(),
+            ids_seen: None,
         };
         self.dispatch
             .fetch_rows_each::<LabelledPairedRow>(sql, &settings, |row| {
+                if row.arm == 4 {
+                    // Neither charged nor kept: the count of series IDs.
+                    got.ids_seen = Some(u64::try_from(row.t).unwrap_or(0));
+                    return Ok(());
+                }
                 if row.arm == 2 {
                     let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
                         ReadError::NamelessSelectorUnresolvable {
@@ -3200,15 +3206,21 @@ impl MetricsEngine {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
                 let got = self.read_labelled(sql, budget, false).await?;
-                // Issue #82: over `info()`'s cap the statement read no
-                // sample; its `cap + 1` label rows name the refusal.
-                if let Some(cap) = info_cap
-                    && got.labels.len() as u64 > cap
-                {
-                    return Err(ReadError::QueryTooBroad(TooBroadReason::InfoCardinality {
-                        matched: got.labels.len(),
-                        cap,
-                    }));
+                // Issue #82: the cap is judged on the series IDs the
+                // statement counted (addendum 2, note 5); over it no sample
+                // was read.
+                if let Some(cap) = info_cap {
+                    let ids =
+                        got.ids_seen
+                            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                                reason: "issue #904 part 5: the info() count row is missing".into(),
+                            })?;
+                    if ids > cap {
+                        return Err(ReadError::QueryTooBroad(TooBroadReason::InfoCardinality {
+                            matched: usize::try_from(ids).unwrap_or(usize::MAX),
+                            cap,
+                        }));
+                    }
                 }
                 let (rows, hist_rows) = split_paired(got.paired);
                 if rows.is_empty() && hist_rows.is_empty() {
@@ -6132,6 +6144,9 @@ struct Labelled {
     /// Each series' name (empty for a concrete-name read) and labels,
     /// parsed as its row arrived.
     labels: Vec<(Fingerprint, String, LabelSet)>,
+    /// `info()`'s series-ID count, from the guarded statement's `arm` 4
+    /// row; `None` when the statement has no such row.
+    ids_seen: Option<u64>,
 }
 
 /// Issue #904 part 5: the name and label set of one name-less label row,

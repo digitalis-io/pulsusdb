@@ -289,15 +289,21 @@ pub fn labelled_paired_fetch(
     use super::rollup::HIST_TUPLE_L;
     // `info()`'s cap, checked inside both sample branches before they read
     // (D5): over it the filter is the constant `0`.
-    let (guard_line, labels_limit) = match guard {
-        Some(cap) => (
-            format!(
-                "  AND (SELECT count() FROM (\n{}\n)) <= {cap}",
-                super::sql::info_series_cardinality_probe(ids, cap)
-            ),
-            format!("\nLIMIT {}", cap.saturating_add(1)),
-        ),
-        None => (String::new(), String::new()),
+    // The count also comes back on its own row, `arm` 4: the reader judges
+    // the cap on the series IDs, not the label rows (addendum 2, note 5).
+    // A scalar sub-query is `Nullable`; `ifNull` keeps the column `Int64`.
+    let (guard_line, labels_limit, count_branch) = match guard {
+        Some(cap) => {
+            let probe = super::sql::info_series_cardinality_probe(ids, cap);
+            (
+                format!("  AND (SELECT count() FROM (\n{probe}\n)) <= {cap}"),
+                format!("\nLIMIT {}", cap.saturating_add(1)),
+                format!(
+                    "\nUNION ALL\n(SELECT toUInt8(4), toUInt128(0), toInt64(ifNull((SELECT count() FROM (\n{probe}\n)), 0)), 0., CAST([], 'Array({HIST_TUPLE_L})'))"
+                ),
+            )
+        }
+        None => (String::new(), String::new(), String::new()),
     };
     let paired = paired_fetch_as(
         tenant,
@@ -316,7 +322,7 @@ UNION ALL\n\
 (SELECT toUInt8(2), fingerprint, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, {label_text}), '{HIST_TUPLE_L}')]\n\
 FROM (\n\
 {labels_sql}{labels_limit}\n\
-))"
+)){count_branch}"
     )
 }
 
@@ -1174,9 +1180,9 @@ SELECT fingerprint, labels FROM l\n\
             guarded.ends_with(&format!(
                 "SELECT fingerprint, labels FROM l\nLIMIT 3\n))\n\
 UNION ALL\n\
-(SELECT toUInt8(4), toUInt128(0), toInt64((SELECT count() FROM (\n\
+(SELECT toUInt8(4), toUInt128(0), toInt64(ifNull((SELECT count() FROM (\n\
 SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fingerprint\nLIMIT 3\n\
-))), 0., CAST([], 'Array({tl})'))"
+)), 0)), 0., CAST([], 'Array({tl})'))"
             )),
             "the labels capped at cap + 1, then the series-ID count:\n{guarded}"
         );
