@@ -1339,6 +1339,44 @@ mod tests {
             r#"{job="api"} |= "Proxy-Authorization: paz-531tuv""#,
             &["paz-531tuv"],
         ),
+        // A quoted value is one value, spaces included: in a backtick
+        // literal, and escaped inside a double-quoted one.
+        (
+            "quoted value, backtick",
+            r#"{job="api"} |= `password="winter holiday"`"#,
+            &["winter", "holiday"],
+        ),
+        (
+            "quoted value, escaped",
+            r#"{job="api"} |= "secret=\"summer breeze\"""#,
+            &["summer", "breeze"],
+        ),
+        (
+            "quoted value, single quotes",
+            r#"{job="api"} |= `token='autumn leaves'`"#,
+            &["autumn", "leaves"],
+        ),
+        // Outside every literal: a comment, to the end of its line.
+        (
+            "outside: key=value",
+            "{job=\"api\"} # pwd=out-hunter2\n",
+            &["out-hunter2"],
+        ),
+        (
+            "outside: Bearer",
+            "{job=\"api\"} # Bearer out-bearer-tok\n",
+            &["out-bearer-tok"],
+        ),
+        (
+            "outside: Digest through the line",
+            "{job=\"api\"} # Digest username=\"alice2\", response=\"abcdef12\"\n",
+            &["alice2", "abcdef12"],
+        ),
+        (
+            "outside: email",
+            "{job=\"api\"} # carol@example.org\n",
+            &["carol@"],
+        ),
         // A literal compared against a credential-named label.
         (
             "named label",
@@ -1378,8 +1416,8 @@ mod tests {
         ),
         (
             "AWS4-HMAC-SHA256",
-            r#"{job="api"} |= "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830""#,
-            &["AKIDEXAMPLE"],
+            r#"{job="api"} |= "AWS4-HMAC-SHA256 akid4example0830""#,
+            &["akid4example0830"],
         ),
         (
             "SCRAM",
@@ -1451,6 +1489,9 @@ mod tests {
     async fn the_masking_rules_mask_each_secret_and_keep_plain_text() {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
+        // Every row is run and every failure listed, so removing one rule
+        // names each row that only that rule masks.
+        let mut failed: Vec<String> = Vec::new();
         for (rule, query, secrets) in MASKING_ROWS {
             let query = format!(r#"{query} |= "connection reset""#);
             let uri = format!(
@@ -1464,14 +1505,23 @@ mod tests {
             let line = &lines[before];
             let logged = fields(line).get("query").cloned().unwrap_or_default();
             for secret in *secrets {
-                assert!(!line.contains(secret), "{rule}: {secret} in {logged}");
+                if line.contains(secret) {
+                    failed.push(format!("{rule}: {secret} in {logged}"));
+                }
             }
-            assert!(logged.contains("<redacted>"), "{rule}: {logged}");
-            assert!(
-                logged.ends_with(r#"|= "connection reset""#),
-                "{rule}: the plain literal is kept: {logged}"
-            );
+            if !logged.contains("<redacted>") {
+                failed.push(format!("{rule}: nothing masked in {logged}"));
+            }
+            if !logged.ends_with(r#"|= "connection reset""#) {
+                failed.push(format!("{rule}: the plain literal is lost: {logged}"));
+            }
         }
+        assert!(
+            failed.is_empty(),
+            "{} failures:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
     }
 
     /// Issue #956 review r4: an explain-only request is not served, so it
