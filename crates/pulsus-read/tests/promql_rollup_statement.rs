@@ -709,7 +709,8 @@ const ROUNDS: usize = 9;
 /// local, whose bytes vary from run to run on an unchanged statement: the
 /// median after at most the median before plus before's own spread. Each
 /// on both fixtures: merged, and in several active parts per partition with
-/// merges stopped, the layout recent data is read in.
+/// merges stopped, the layout recent data is read in. In the unmerged state
+/// every query and path takes the spread rule for bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_statement_spends_less_cpu() {
     skip_unless_live!();
@@ -856,7 +857,11 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         if rows_a.iter().chain(&rows_b).any(|r| *r != rows_b[0]) {
             failures.push(format!("read_rows differ: {line}"));
         }
-        let exact = *dist || !matches!(*q, "Q3" | "Q8");
+        // The merged state: exact bytes except Q3 and Q8 local, whose bytes
+        // vary on an unchanged statement (plan 6.3). The unmerged state:
+        // the spread rule on every query and path (addendum 1), since which
+        // statements vary depends on the part layout.
+        let exact = state == "merged" && (*dist || !matches!(*q, "Q3" | "Q8"));
         if exact {
             if bytes_a != bytes_b {
                 failures.push(format!(
