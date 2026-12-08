@@ -502,7 +502,9 @@ async fn a_statement_reads_its_labels_once() {
         (
             "b",
             r#"rate(f913_wide_total{k="v0"}[5m])"#,
-            &["(SELECT toUInt8(3) AS arm", "SELECT fingerprint, any(name)"][..],
+            // Issue #904 part 5: the cold cache's read is one statement,
+            // its samples and its labels.
+            &["(SELECT toUInt8(3) AS arm"][..],
             &[
                 (&[("i", "0"), ("job", "api"), ("k", "v0")][..], 1.0 / 15.0),
                 (&[("i", "2"), ("job", "api"), ("k", "v0")][..], 3.0 / 15.0),

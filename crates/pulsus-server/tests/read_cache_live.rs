@@ -2488,8 +2488,9 @@ async fn l28_explain_only_follows_the_cache() {
     let range = r.times.l1("rate(rc_total[5m])");
     // 0: tenant `a` is in use on A and A's label cache lists its 20
     // `rc_total` series. Until a pass has committed for the tenant the
-    // cache is cold, and a tail resolves by the fallback read and then
-    // reads labels: two statements, decided by timing. Warm, it is one.
+    // cache is cold, and the tail reads by the fallback's one statement,
+    // whose text is not the listed read's. Step 3 compares texts, so the
+    // cache is made warm first.
     let warm = format!(
         "/api/v1/query?query=rc_total&time={}",
         secs(range.end + STEP)
