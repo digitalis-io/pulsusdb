@@ -84,6 +84,11 @@ const ROWS: &[Row] = &[
         check: |c| c.query_timeout.0 == Duration::from_secs(45),
     },
     Row {
+        var: "PULSUS_SLOW_QUERY_THRESHOLD",
+        value: "250ms",
+        check: |c| c.slow_query_threshold == Some(HumanDuration(Duration::from_millis(250))),
+    },
+    Row {
         var: "PULSUS_TLS_CERT",
         value: "/row/server.crt",
         check: |c| c.tls_cert.as_deref() == Some("/row/server.crt"),
@@ -1099,4 +1104,42 @@ fn the_profile_body_cap_defaults_to_256_mib_and_zero_turns_it_off() {
     let cfg = pulsus_config::parse(None, None).expect("0 parses");
     assert_eq!(cfg.writer.profile_max_body_bytes, ByteSize(0));
     support::clear_all();
+}
+
+/// `PULSUS_SLOW_QUERY_THRESHOLD` (issue #956): 2 s by default, `0s` logs
+/// every read request, and `off` logs none, from the environment and from
+/// YAML.
+#[test]
+fn the_slow_query_threshold_defaults_to_2s_and_off_turns_it_off() {
+    let _guard = support::lock_env();
+    support::clear_all();
+    let cfg = pulsus_config::parse(None, None).expect("defaults parse");
+    assert_eq!(
+        cfg.slow_query_threshold,
+        Some(HumanDuration(Duration::from_secs(2)))
+    );
+    support::set("PULSUS_SLOW_QUERY_THRESHOLD", "0s");
+    let cfg = pulsus_config::parse(None, None).expect("0s parses");
+    assert_eq!(
+        cfg.slow_query_threshold,
+        Some(HumanDuration(Duration::ZERO))
+    );
+    support::set("PULSUS_SLOW_QUERY_THRESHOLD", "off");
+    let cfg = pulsus_config::parse(None, None).expect("off parses");
+    assert_eq!(cfg.slow_query_threshold, None);
+    support::set("PULSUS_SLOW_QUERY_THRESHOLD", "soon");
+    assert!(pulsus_config::parse(None, None).is_err(), "soon is refused");
+    support::clear_all();
+    for (yaml, want) in [
+        ("slow_query_threshold: off\n", None),
+        (
+            "slow_query_threshold: 750ms\n",
+            Some(HumanDuration(Duration::from_millis(750))),
+        ),
+    ] {
+        let path = support::write_temp_yaml("slow_query_threshold.yaml", yaml);
+        let cfg =
+            pulsus_config::parse(Some(&path), None).unwrap_or_else(|e| panic!("{yaml:?}: {e}"));
+        assert_eq!(cfg.slow_query_threshold, want, "{yaml:?}");
+    }
 }

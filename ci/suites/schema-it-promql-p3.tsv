@@ -19,3 +19,7 @@ promql_label_peer_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_POR
 # Issue #914 part 1: `X-Pulsus-Explain: only` on `/api/v1/query` and
 # `/api/v1/query_range`: the listed statements are the plain run's, and none is sent.
 promql_explain_only_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run promql_explain_only_live -p pulsus-server --test promql_explain_only_live
+# Issue #956: the slow query log's line, through the binary, for a PromQL
+# range request, a read-cache hit, an instant request from memory and a
+# LogQL range request.
+slow_query_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run slow_query_live -p pulsus-server --test slow_query_live

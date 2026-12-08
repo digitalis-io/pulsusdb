@@ -28,6 +28,7 @@
 #compat_endpoints: false
 #cors_origin: "*"
 #query_timeout: 2m
+#slow_query_threshold: 2s         # a duration, or off
 #tls_cert: null                   # PEM cert chain path; with tls_key set, the one listener is TLS-only
 #tls_key: null                    # PEM private key path; one-sided => startup error
 #storage_policy: null

@@ -130,6 +130,8 @@ async fn search_impl(
     .await?;
     // Issue #803: the response is encoded from the accepted run only, so
     // the counters encoding records count it once.
+    // Issue #956: writing it is timed for the slow query log.
+    let _writing = crate::slow_query::Meter::timing().timer();
     let Some(explain) = explain else {
         return Ok((StatusCode::OK, Json(search_response::render(&output))).into_response());
     };

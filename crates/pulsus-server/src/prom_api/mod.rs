@@ -33,7 +33,7 @@ pub(crate) mod encode;
 mod engine;
 mod error;
 mod handlers;
-mod params;
+pub(crate) mod params;
 
 use axum::Router;
 use axum::routing::get;

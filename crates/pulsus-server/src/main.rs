@@ -29,6 +29,7 @@ mod refused_push;
 mod request_id;
 mod request_metrics;
 mod serve;
+mod slow_query;
 mod subsystems;
 mod tls;
 mod traces_api;

@@ -75,4 +75,21 @@ impl QuerySummary {
         let fields: HashMap<String, String> = serde_json::from_str(raw).ok()?;
         Some(Self { fields })
     }
+
+    /// PATCH §7 (pulsus #956): `summary` with the `X-ClickHouse-Query-Id`
+    /// header's value under the key `query_id`, read by [`get`](Self::get);
+    /// a summary of that key alone when the response stated no summary.
+    pub(crate) fn with_query_id(summary: Option<Self>, query_id: Option<&str>) -> Option<Self> {
+        let Some(id) = query_id else {
+            return summary;
+        };
+        let mut summary = summary.unwrap_or_else(|| Self {
+            fields: HashMap::new(),
+        });
+        summary
+            .fields
+            .entry("query_id".to_string())
+            .or_insert_with(|| id.to_string());
+        Some(summary)
+    }
 }

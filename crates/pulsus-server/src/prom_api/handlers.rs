@@ -62,6 +62,9 @@ async fn read_form_pairs(
             content_type.to_string(),
         )));
     }
+    // Issue #956: shared with the slow query log, which reads the query
+    // text from it only when the request is logged.
+    crate::slow_query::note_form(&body);
     let text =
         std::str::from_utf8(&body).map_err(|_| ApiError::Param(ParamError::InvalidFormBody))?;
     let mut pairs = params::parse_pairs(text);
@@ -300,6 +303,7 @@ pub(super) async fn query_range_impl(
         params::parse_step(params::get(&pairs, "step").ok_or(ParamError::MissingParam("step"))?)?;
     // Checked before any engine/ClickHouse call (architect plan AC).
     params::check_range(start_ms, end_ms, step_ms)?;
+    crate::slow_query::note_range(end_ms.saturating_sub(start_ms), step_ms);
     // Issue #471 M2 — see `query_impl` for why this is parsed here.
     let requested = match params::nonempty(&pairs, "timeout") {
         Some(v) => Some(params::parse_timeout(v)?),

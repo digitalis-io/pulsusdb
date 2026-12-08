@@ -1750,6 +1750,7 @@ dependencies = [
 name = "pulsus-clickhouse"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "clickhouse",
  "clickhouse-types",
  "futures",
@@ -2001,6 +2002,7 @@ dependencies = [
  "pulsus-traceql",
  "pulsus-write",
  "rcgen",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-pemfile",

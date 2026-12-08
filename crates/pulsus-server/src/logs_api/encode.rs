@@ -1461,6 +1461,10 @@ pub(crate) fn query_response_warned(
     warnings: &Warnings,
     encoding_flags: &[String],
 ) -> Response {
+    // Issue #956: the slow query log's count of the answer and time to
+    // write it, taken as it is written.
+    let meter = crate::slow_query::Meter::accept();
+    let _writing = meter.timer();
     let warns = warnings_suffix(warnings);
     match result {
         QueryResult::Streams { mut items, partial } => {
@@ -1507,7 +1511,10 @@ pub(crate) fn query_response_warned(
             json_response(stream_array(
                 prefix,
                 items,
-                move |s: &StreamResult| item_chunk(item, s),
+                meter.render(
+                    |s: &StreamResult| s.entries.len(),
+                    move |s: &StreamResult| item_chunk(item, s),
+                ),
                 suffix,
             ))
         }
@@ -1522,7 +1529,12 @@ pub(crate) fn query_response_warned(
                     .to_vec();
             let suffix = explain_suffix(format!("],\"stats\":{stats_json}"), explain.as_ref());
             let suffix = format!("{suffix}}}{warns}}}").into_bytes();
-            json_response(stream_array(prefix, items, render_matrix_item, suffix))
+            json_response(stream_array(
+                prefix,
+                items,
+                meter.render(|s: &MatrixSeries| s.points.len(), render_matrix_item),
+                suffix,
+            ))
         }
         QueryResult::Vector(mut items) => {
             // Skip the label re-sort for a terminal sort/sort_desc instant
@@ -1542,7 +1554,7 @@ pub(crate) fn query_response_warned(
             json_response(stream_array(
                 prefix,
                 items,
-                move |s: &VectorSample| render_vector_item(s, at_ns),
+                meter.render(|_| 1, move |s: &VectorSample| render_vector_item(s, at_ns)),
                 suffix,
             ))
         }
@@ -1554,6 +1566,7 @@ pub(crate) fn query_response_warned(
         // this arm is unreachable from any request today, but keeps
         // `QueryResult` matches exhaustive and correct for when it lands.
         QueryResult::Scalar(v) => {
+            meter.add(1, 1);
             let body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"scalar\",\"result\":[{},{}]}}",
