@@ -49,7 +49,7 @@ use super::compile;
 use super::labels::{LabelledResolution, MetricSeriesGroup, MultiMetricResolution};
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::sample_rows::{
-    HistSampleRow, MergedPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow, SampleRow,
+    HistSampleRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow, SampleRow,
 };
 use super::sample_sql;
 use crate::compile::fold::Pred;
@@ -2940,11 +2940,53 @@ impl MetricsEngine {
         let unnamed = || ReadError::NamelessSelectorUnresolvable {
             reason: "issue #904 part 4: a merged row names no read".into(),
         };
-        // Each row goes to every read whose bit is set as it is decoded,
-        // copied for all but the last, and charged once per copy.
+        // Bit `k` of a series' entry for each read `k` that lists it, and
+        // each read's window.
+        let mut held: HashMap<Fingerprint, u64> = HashMap::new();
+        let mut windows: Vec<(i64, i64)> = Vec::with_capacity(selectors.len());
+        for (k, &selector) in selectors.iter().enumerate() {
+            let (fps, window): (Vec<Fingerprint>, (i64, i64)) = match &plans[selector] {
+                SelectorFetchPlan::Chunks {
+                    labels_by_fp,
+                    window,
+                    ..
+                } => (labels_by_fp.keys().copied().collect(), *window),
+                SelectorFetchPlan::Multi {
+                    labels_by, window, ..
+                } => (labels_by.keys().copied().collect(), *window),
+                _ => return Err(unnamed()),
+            };
+            for fp in fps {
+                *held.entry(fp).or_default() |= 1u64 << k;
+            }
+            windows.push(window);
+        }
+        // A series' rows arrive together in each branch, so its entry is
+        // looked up once per series.
+        let mut last_fp: Option<(Fingerprint, u64)> = None;
+        // Each row goes, as it is decoded, to every read that holds its
+        // series and whose window holds its time, copied for all but the
+        // last and charged once per copy.
         self.dispatch
-            .fetch_rows_each::<MergedPairedRow>(sql, &settings, |row| {
-                let (mask, paired) = row.into_paired();
+            .fetch_rows_each::<PairedSampleRow>(sql, &settings, |paired| {
+                let bits = match last_fp {
+                    Some((fp, bits)) if fp == paired.fingerprint => bits,
+                    _ => {
+                        let bits = *held.get(&paired.fingerprint).ok_or_else(unnamed)?;
+                        last_fp = Some((paired.fingerprint, bits));
+                        bits
+                    }
+                };
+                let mut mask = 0u64;
+                let mut rest = bits;
+                while rest != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    let (lo, hi) = windows[k];
+                    if paired.t > lo && paired.t <= hi {
+                        mask |= 1u64 << k;
+                    }
+                }
                 if mask == 0 {
                     return Err(unnamed());
                 }

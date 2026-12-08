@@ -245,20 +245,14 @@ pub struct PairedPart<'a> {
 
 /// Issue #904 part 4: a request's listed reads as one statement — one
 /// float branch and one histogram branch, each with [`paired_fetch`]'s
-/// order, each scanning every window's series over that window once.
-/// Every row is returned once and carries `mask`, a `UInt64` with bit `k`
-/// set for each read `k` that holds its series and whose window holds its
-/// time; the reader copies it to each of them.
+/// columns and order, each scanning every window's series over that window
+/// once. Every row is returned once; the reader assigns it to each read
+/// that holds its series and whose window holds its time.
 ///
 /// The windows are numbered `w` in first-appearance order; `ids{w}` is the
-/// ascending union of its reads' series and `masks{w}` each series' bits
-/// for the reads of window `w`. With one window the mask is
-/// `transform(fingerprint, ids0, masks0, toUInt64(0))`; with more, the
-/// `bitOr` of each window's `if(<window w>, transform(…), toUInt64(0))`.
-///
-/// The lists are rendered once, in one `WITH` in front of the float
-/// branch; `enable_global_with_statement` (on by default) carries it into
-/// the histogram branch.
+/// ascending union of its reads' series. The lists are rendered once, in
+/// one `WITH` in front of the float branch; `enable_global_with_statement`
+/// (on by default) carries it into the histogram branch.
 pub fn paired_fetch_merged(
     tenant: &Tenant,
     samples_table: &str,
@@ -274,7 +268,8 @@ pub fn paired_fetch_merged(
         .map(|c| format!("hs.{}", c.trim()))
         .collect::<Vec<_>>()
         .join(", ");
-    // Each window and the reads of it, by series: bit `k` for read `k`.
+    // Each window and the reads of it, by series: bit `k` for read `k`;
+    // only the keys, each window's series, reach the statement.
     let mut windows: Vec<((i64, i64), BTreeMap<FpLiteral, u64>)> = Vec::new();
     for (k, part) in parts.iter().enumerate() {
         let window = (part.lower_excl_ms, part.upper_incl_ms);
@@ -292,7 +287,6 @@ pub fn paired_fetch_merged(
     let ids = |series: &BTreeMap<FpLiteral, u64>| {
         render_fingerprint_array(&series.keys().copied().collect::<Vec<_>>())
     };
-    let numbers = |values: Vec<String>| values.join(", ");
     let in_window = |col: &str, (lo, hi): (i64, i64)| format!("{col} > {lo} AND {col} <= {hi}");
 
     let with = format!(
@@ -300,37 +294,11 @@ pub fn paired_fetch_merged(
         windows
             .iter()
             .enumerate()
-            .map(|(w, (_, series))| {
-                format!(
-                    "{} AS ids{w}, CAST([{}], 'Array(UInt64)') AS masks{w}",
-                    ids(series),
-                    numbers(series.values().map(u64::to_string).collect())
-                )
-            })
+            .map(|(w, (_, series))| format!("{} AS ids{w}", ids(series)))
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // The row's mask, a `transform` over one window and a `bitOr` of
-    // `if`s, left to right, over several; and the
-    // filter, the `OR` over the windows; `prefix` is the table's alias.
-    let mask = |prefix: &str| {
-        let id_col = format!("{prefix}fingerprint");
-        let time = format!("{prefix}unix_milli");
-        if windows.len() == 1 {
-            return format!("transform({id_col}, ids0, masks0, toUInt64(0))");
-        }
-        windows
-            .iter()
-            .enumerate()
-            .map(|(w, (window, _))| {
-                format!(
-                    "if({}, transform({id_col}, ids{w}, masks{w}, toUInt64(0)), toUInt64(0))",
-                    in_window(&time, *window)
-                )
-            })
-            .reduce(|a, b| format!("bitOr({a}, {b})"))
-            .unwrap_or_else(|| "toUInt64(0)".to_string())
-    };
+    // The filter, the `OR` over the windows; `prefix` is the table's alias.
     let filter = |prefix: &str| {
         let id_col = format!("{prefix}fingerprint");
         let time = format!("{prefix}unix_milli");
@@ -343,8 +311,7 @@ pub fn paired_fetch_merged(
             .collect::<Vec<_>>()
             .join(" OR ")
     };
-    let (float_mask, float_filter) = (mask(""), filter(""));
-    let (hist_mask, hist_filter) = (mask("hs."), filter("hs."));
+    let (float_filter, hist_filter) = (filter(""), filter("hs."));
     let float_filter = if windows.len() == 1 {
         float_filter
     } else {
@@ -357,12 +324,12 @@ pub fn paired_fetch_merged(
     };
     format!(
         "{with}\n\
-SELECT {float_mask} AS mask, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM {samples_table}\n\
 WHERE org_id = {org} AND {float_filter}\n\
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-(SELECT {hist_mask}, toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
 FROM {hist_table} AS hs\n\
 WHERE hs.org_id = {org} AND {hist_filter}\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"
