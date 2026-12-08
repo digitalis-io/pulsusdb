@@ -46,6 +46,7 @@ const LOGQL_PORT: u16 = 31_573;
 /// its address.
 const MEMORY_PEER_PORT: u16 = 31_574;
 const TRACE_PORT: u16 = 31_575;
+const EXPLAIN_PORT: u16 = 31_576;
 
 /// Every `cause` label value.
 const CAUSES: [&str; 8] = [
@@ -752,4 +753,49 @@ async fn a_trace_lookup_logs_the_trace_it_wrote() {
     assert!(num(&f, "ch_statements") >= 1, "{f:?}");
     assert_eq!(num(&f, "series"), 1, "{f:?}");
     assert_eq!(num(&f, "points"), 3, "{f:?}");
+}
+
+/// Issue #956 review r4: with the slow query log on at 0 s, an explain-only
+/// request lists each statement with the `query_id` the plain run sends,
+/// and is neither logged nor counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_explain_only_request_lists_the_query_id_and_is_not_logged() {
+    skip_unless_live!();
+    let db =
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_slow_query_explain_it")).await;
+    let s = Server::spawn(EXPLAIN_PORT, &db, &[]);
+    let path = load_range(&s);
+    let before = causes(&s);
+    let r = http(s.port, "GET", &path, &[("X-Pulsus-Explain", "only")], b"");
+    assert_eq!(r.status, 200, "{}", r.body);
+    let id = r.id();
+    let body: serde_json::Value = serde_json::from_str(&r.body).expect("JSON");
+    let statements = body["data"]["explain"]["statements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("statements in {}", r.body));
+    assert!(!statements.is_empty(), "{}", r.body);
+    for (i, st) in statements.iter().enumerate() {
+        let want = serde_json::json!(["query_id", format!("{id}-s{}", i + 1)]);
+        let settings = st["settings"].as_array().expect("settings");
+        assert!(
+            settings.contains(&want),
+            "statement {i}: {want} in {settings:?}"
+        );
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let needle = format!("query_id={id}");
+    let logged: Vec<String> = s
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.contains("slow_query") && l.split(' ').any(|w| w == needle))
+        .cloned()
+        .collect();
+    assert_eq!(
+        logged,
+        Vec::<String>::new(),
+        "an explain-only request is not logged"
+    );
+    assert_eq!(causes(&s), before, "an explain-only request is not counted");
 }

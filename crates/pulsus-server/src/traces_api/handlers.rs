@@ -357,31 +357,39 @@ mod tests {
         }
     }
 
-    /// Issue #956 review r3: writing a trace is timed while it is written:
-    /// a delay inside the write is in the slow query log's encode time.
+    /// Issue #956 review r4: writing a trace is timed while each encoder
+    /// runs: an encoder that takes 60 ms adds 60 ms to the encode time,
+    /// for the JSON and the protobuf encoder each.
     #[tokio::test]
     async fn writing_a_trace_is_timed_while_it_is_written() {
         use pulsus_clickhouse::request_record::{RequestRecord, scope};
-        let record = std::sync::Arc::new(RequestRecord::new("t".to_string()));
-        WRITING_DELAY.with(|d| d.set(std::time::Duration::from_millis(60)));
+        const DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+        fn slow_json(t: &super::AssembledTrace) -> Result<Vec<u8>, serde_json::Error> {
+            std::thread::sleep(DELAY);
+            super::assemble::encode_json(t)
+        }
+        fn slow_protobuf(t: &super::AssembledTrace) -> Vec<u8> {
+            std::thread::sleep(DELAY);
+            super::assemble::encode_protobuf(t)
+        }
         for wants in [super::Wants::Json, super::Wants::Protobuf] {
+            let record = std::sync::Arc::new(RequestRecord::new("t".to_string()));
             scope(std::sync::Arc::clone(&record), async {
                 super::write_trace(
                     &super::AssembledTrace::empty(),
                     wants,
-                    super::assemble::encode_json,
-                    super::assemble::encode_protobuf,
+                    slow_json,
+                    slow_protobuf,
                 )
                 .expect("written");
             })
             .await;
+            assert!(
+                record.encode() >= std::time::Duration::from_millis(50),
+                "{wants:?}: the encoder's time is encode time: {:?}",
+                record.encode()
+            );
         }
-        WRITING_DELAY.with(|d| d.set(std::time::Duration::ZERO));
-        assert!(
-            record.encode() >= std::time::Duration::from_millis(100),
-            "both writes' delay is encode time: {:?}",
-            record.encode()
-        );
     }
 
     use super::super::error::testutil::error_body;

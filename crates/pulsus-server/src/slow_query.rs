@@ -1131,103 +1131,279 @@ mod tests {
         }
     }
 
-    /// Issue #956 review: credentials in the query text are not logged.
+    /// The masking rules (`docs/configuration.md`, the slow query log's
+    /// masking), one row per rule: a LogQL query carrying the secret and a
+    /// plain literal. The secret, and each listed fragment of it, is absent
+    /// from the line; the plain literal is kept; the line says `<redacted>`.
+    const MASKING_ROWS: &[(&str, &str, &[&str])] = &[
+        // key=value and key: value, the key in any case and with `_`, `-`
+        // and `.` alike.
+        ("pwd", r#"{job="api"} |= "pwd=hunter2""#, &["hunter2"]),
+        (
+            "password",
+            r#"{job="api"} |= "Password: hunter2""#,
+            &["hunter2"],
+        ),
+        (
+            "passwd",
+            r#"{job="api"} |= "passwd=Tr0ub4dor""#,
+            &["Tr0ub4dor"],
+        ),
+        ("pass", r#"{job="api"} |= "pass=letmein42""#, &["letmein42"]),
+        (
+            "secret",
+            r#"{job="api"} |= "secret=s3kr1tv4l""#,
+            &["s3kr1tv4l"],
+        ),
+        (
+            "client_secret",
+            r#"{job="api"} |= "client.secret: cs-9f8e7d""#,
+            &["cs-9f8e7d"],
+        ),
+        (
+            "token",
+            r#"{job="api"} |= "token=tok123abc""#,
+            &["tok123abc"],
+        ),
+        (
+            "access_token",
+            r#"{job="api"} |= "access-token=at-777xyz""#,
+            &["at-777xyz"],
+        ),
+        (
+            "refresh_token",
+            r#"{job="api"} |= "refresh_token=rt-555qrs""#,
+            &["rt-555qrs"],
+        ),
+        (
+            "id_token",
+            r#"{job="api"} |= "ID_TOKEN=idt-333mno""#,
+            &["idt-333mno"],
+        ),
+        (
+            "api_key",
+            r#"{job="api"} |= "api.key=ak-111def""#,
+            &["ak-111def"],
+        ),
+        (
+            "apikey",
+            r#"{job="api"} |= "apikey: ak-222ghi""#,
+            &["ak-222ghi"],
+        ),
+        (
+            "x-api-key",
+            r#"{job="api"} |= "X-Api-Key: xak-444jkl""#,
+            &["xak-444jkl"],
+        ),
+        ("auth", r#"{job="api"} |= "auth=au-666pqr""#, &["au-666pqr"]),
+        (
+            "credential",
+            r#"{job="api"} |= "credential=cr-888stu""#,
+            &["cr-888stu"],
+        ),
+        (
+            "credentials",
+            r#"{job="api"} |= "credentials: crs-999vwx""#,
+            &["crs-999vwx"],
+        ),
+        (
+            "private_key",
+            r#"{job="api"} |= "private_key=pk-123yza""#,
+            &["pk-123yza"],
+        ),
+        (
+            "session",
+            r#"{job="api"} |= "session=sess-456bcd""#,
+            &["sess-456bcd"],
+        ),
+        (
+            "sessionid",
+            r#"{job="api"} |= "SESSIONID=sid-789efg""#,
+            &["sid-789efg"],
+        ),
+        (
+            "cookie",
+            r#"{job="api"} |= "cookie: ck-246hij""#,
+            &["ck-246hij"],
+        ),
+        (
+            "set-cookie",
+            r#"{job="api"} |= "Set-Cookie: sc-135klm""#,
+            &["sc-135klm"],
+        ),
+        (
+            "signature",
+            r#"{job="api"} |= "signature=sg-864nop""#,
+            &["sg-864nop"],
+        ),
+        ("sig", r#"{job="api"} |= "sig=deadbeef99""#, &["deadbeef99"]),
+        (
+            "authorization",
+            r#"{job="api"} |= "authorization=az-975qrs""#,
+            &["az-975qrs"],
+        ),
+        (
+            "proxy-authorization",
+            r#"{job="api"} |= "Proxy-Authorization: paz-531tuv""#,
+            &["paz-531tuv"],
+        ),
+        // A literal compared against a credential-named label.
+        (
+            "named label",
+            r#"{job="api", password="hunter2"}"#,
+            &["hunter2"],
+        ),
+        // Authorization schemes.
+        (
+            "Basic",
+            r#"{job="api"} |= "Authorization: Basic dXNlcjpzZWNyZXQ=""#,
+            &["dXNlcjpzZWNyZXQ"],
+        ),
+        (
+            "Bearer",
+            r#"{job="api"} |= "Bearer abc.def-ghi_jkl""#,
+            &["abc.def-ghi_jkl"],
+        ),
+        (
+            "Digest, escaped quotes",
+            r#"{job="api"} |= "Authorization: Digest username=\"alice\", realm=\"api\", response=\"6629fae49393a053\"""#,
+            &["alice", "6629fae49393a053"],
+        ),
+        (
+            "Digest, backtick",
+            r#"{job="api"} |= `Digest username="bob", response="deadbeefcafe"`"#,
+            &["bob", "deadbeefcafe"],
+        ),
+        (
+            "Negotiate",
+            r#"{job="api"} |= "Negotiate YIIGhgYGKwYB""#,
+            &["YIIGhgYGKwYB"],
+        ),
+        (
+            "NTLM",
+            r#"{job="api"} |= "NTLM TlRMTVNTUAAB""#,
+            &["TlRMTVNTUAAB"],
+        ),
+        (
+            "AWS4-HMAC-SHA256",
+            r#"{job="api"} |= "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830""#,
+            &["AKIDEXAMPLE"],
+        ),
+        (
+            "SCRAM",
+            r#"{job="api"} |= "SCRAM-SHA-256 c=biws,r=rOprNGfwEbeRWgbNEkqO""#,
+            &["rOprNGfwEbeRWgbNEkqO"],
+        ),
+        // Token shapes.
+        (
+            "JWT",
+            r#"{job="api"} |= "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl""#,
+            &["eyJhbGciOiJIUzI1NiJ9", "c2lnbmF0dXJl"],
+        ),
+        (
+            "AKIA",
+            r#"{job="api"} |= "AKIAIOSFODNN7EXAMPLE""#,
+            &["IOSFODNN7EXAMPLE"],
+        ),
+        (
+            "ASIA",
+            r#"{job="api"} |= "ASIAIOSFODNN7EXAMPLE""#,
+            &["IOSFODNN7EXAMPLE"],
+        ),
+        (
+            "GitHub ghp_",
+            r#"{job="api"} |= "ghp_abcdefghijklmnopqrstuvwxyz0123456789""#,
+            &["abcdefghijklmnopqrstuvwxyz0123456789"],
+        ),
+        (
+            "GitHub github_pat_",
+            r#"{job="api"} |= "github_pat_11ABCDEFG0123456789_abcdefghij""#,
+            &["11ABCDEFG0123456789_abcdefghij"],
+        ),
+        (
+            "Slack",
+            r#"{job="api"} |= "xoxb-1234567890-abcdefghijkl""#,
+            &["1234567890-abcdefghijkl"],
+        ),
+        (
+            "Google",
+            r#"{job="api"} |= "AIzaSyA1234567890abcdefghijklmnopqrstuv""#,
+            &["SyA1234567890abcdefghijklmnopqrstuv"],
+        ),
+        (
+            "PEM",
+            r#"{job="api"} |= "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----""#,
+            &["MIIEowIBAAKCAQEA"],
+        ),
+        // Personal data.
+        (
+            "email",
+            r#"{job="api"} |= "alice.smith@example.com""#,
+            &["alice.smith"],
+        ),
+        (
+            "card",
+            r#"{job="api"} |= "4111 1111 1111 1111""#,
+            &["4111 1111", "1111 1111"],
+        ),
+        (
+            "URL user:password",
+            r#"{job="api"} |= "https://bob:s3cretpw@example.com/x""#,
+            &["s3cretpw", "bob:"],
+        ),
+    ];
+
+    /// Issue #956, the owner's decision of 2026-12-07: the logged query is
+    /// masked by the documented rule set, inside literals and outside.
     #[tokio::test]
-    async fn credentials_in_the_query_are_redacted() {
+    async fn the_masking_rules_mask_each_secret_and_keep_plain_text() {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
-        let query =
-            r#"{job="a"} |= "Authorization: Bearer sekret-token-123" |= "password=hunter2""#;
-        let uri = format!(
-            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
-            enc(query)
-        );
-        send(&app, get(&uri)).await;
-        let lines = captured.slow_lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(!lines[0].contains("sekret-token-123"), "{}", lines[0]);
-        assert!(!lines[0].contains("hunter2"), "{}", lines[0]);
-        let f = fields(&lines[0]);
-        let logged = f.get("query").expect("a query field");
-        assert!(logged.contains("<redacted>"), "{logged}");
-        assert!(logged.starts_with(r#"{job="a"} |= "#), "{logged}");
+        for (rule, query, secrets) in MASKING_ROWS {
+            let query = format!(r#"{query} |= "connection reset""#);
+            let uri = format!(
+                "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
+                enc(&query)
+            );
+            let before = captured.slow_lines().len();
+            send(&app, get(&uri)).await;
+            let lines = captured.slow_lines();
+            assert_eq!(lines.len(), before + 1, "{rule}: {lines:?}");
+            let line = &lines[before];
+            let logged = fields(line).get("query").cloned().unwrap_or_default();
+            for secret in *secrets {
+                assert!(!line.contains(secret), "{rule}: {secret} in {logged}");
+            }
+            assert!(logged.contains("<redacted>"), "{rule}: {logged}");
+            assert!(
+                logged.ends_with(r#"|= "connection reset""#),
+                "{rule}: the plain literal is kept: {logged}"
+            );
+        }
     }
 
-    /// Issue #956 review r2: the credential after any authorization
-    /// scheme word is redacted, not only after `Bearer`.
+    /// Issue #956 review r4: an explain-only request is not served, so it
+    /// is neither logged nor counted, at a threshold of 0 too.
     #[tokio::test]
-    async fn the_credential_after_any_scheme_is_redacted() {
+    async fn an_explain_only_request_is_not_logged() {
         let (captured, _guard) = capture();
         let app = router(Some(Duration::ZERO));
-        let query = concat!(
-            r#"{job="a"} |= "Authorization: Basic dXNlcjpzZWNyZXQ=""#,
-            r#" |= "Basic Zm9vOmJhcg==""#,
-            r#" |= "Digest a1b2c3d4e5f6""#,
-            r#" |= "Authorization: Negotiate YIIGhgYGKwYB""#,
-        );
-        let uri = format!(
-            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
-            enc(query)
-        );
-        send(&app, get(&uri)).await;
-        let lines = captured.slow_lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        for secret in [
-            "dXNlcjpzZWNyZXQ",
-            "Zm9vOmJhcg",
-            "a1b2c3d4e5f6",
-            "YIIGhgYGKwYB",
+        for path in [
+            "/api/v1/query?query=up",
+            "/api/v1/query_range?query=up&start=0&end=60&step=15",
         ] {
-            assert!(!lines[0].contains(secret), "{secret} in {}", lines[0]);
+            let req = Request::get(path)
+                .header("X-Pulsus-Explain", "only")
+                .body(Body::empty())
+                .unwrap();
+            send(&app, req).await;
         }
-        let f = fields(&lines[0]);
-        assert!(f.get("query").unwrap().contains("<redacted>"), "{f:?}");
-    }
-
-    /// Issue #956 review r3: a string literal in the query that holds a
-    /// credential marker is replaced whole, its embedded quotes included,
-    /// whether quoted with `"` (escapes respected) or a backtick; a literal
-    /// after a credential-named matcher is replaced too; a literal with no
-    /// marker is kept.
-    #[tokio::test]
-    async fn a_literal_holding_a_credential_is_redacted_whole() {
-        let (captured, _guard) = capture();
-        let app = router(Some(Duration::ZERO));
-        let query = concat!(
-            r#"{job="a", password="hunter2"}"#,
-            r#" |= "Authorization: Digest username=\"alice\", realm=\"api\", "#,
-            r#"response=\"6629fae49393a05397450978507c4ef1\"""#,
-            r#" |= `Authorization: Digest username="bob", response="deadbeefcafe"`"#,
-            r#" |= "connection reset""#,
-        );
-        let uri = format!(
-            "/api/logs/v1/query_range?query={}&start=0&end=60000000000",
-            enc(query)
-        );
-        send(&app, get(&uri)).await;
-        let lines = captured.slow_lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let line = &lines[0];
-        for fragment in [
-            "alice",
-            "6629fae49393a05397450978507c4ef1",
-            "bob",
-            "deadbeefcafe",
-            "hunter2",
-            "Digest",
-            "username",
-        ] {
-            assert!(!line.contains(fragment), "{fragment} in {line}");
-        }
-        let f = fields(line);
-        let logged = f.get("query").expect("a query field");
+        assert_eq!(captured.slow_lines(), Vec::<String>::new());
+        send(&app, get("/api/v1/query?query=up")).await;
         assert_eq!(
-            logged,
-            concat!(
-                r#"{job="a", password="<redacted>"}"#,
-                r#" |= "<redacted>" |= "<redacted>" |= "connection reset""#,
-            ),
-            "{line}"
+            captured.slow_lines().len(),
+            1,
+            "the same route logs without the header"
         );
     }
 

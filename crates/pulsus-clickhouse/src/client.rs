@@ -1285,4 +1285,39 @@ mod tests {
         let _c = client(&pool);
         assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
     }
+
+    /// Issue #956 review r4: inside a slow-query record, a withheld read
+    /// lists the same `query_id` the read would send, numbered as reads
+    /// are, so an explain-only answer names every parameter of the request.
+    #[tokio::test]
+    async fn a_withheld_read_lists_the_query_id_a_sent_read_carries() {
+        use crate::request_record::{RequestRecord, scope};
+        let pool = pool3();
+        let c = ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let record = Arc::new(RequestRecord::new("abc".to_string()));
+        scope(Arc::clone(&record), async {
+            for _ in 0..2 {
+                let r = c
+                    .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
+                    .await;
+                assert!(matches!(r, Err(ChError::NotSent)), "withheld");
+            }
+        })
+        .await;
+        let ids: Vec<Option<String>> = c
+            .withheld()
+            .iter()
+            .map(|w| {
+                w.params
+                    .iter()
+                    .find(|(k, _)| k == "query_id")
+                    .map(|(_, v)| v.clone())
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![Some("abc-s1".to_string()), Some("abc-s2".to_string())]
+        );
+        assert!(record.notes().statements.is_empty(), "nothing was sent");
+    }
 }
