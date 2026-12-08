@@ -61,6 +61,55 @@ pub(crate) const CACHE_MAX_REPLICA_DELAY_SECS: u64 = 30;
 /// receive-to-readable time a normal insert stays within.
 pub(crate) const FEED_FRESH_MS: i64 = CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000;
 
+/// Issue #946: how often a server whose label cache copies another's asks
+/// for what changed.
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(5);
+
+/// Issue #946: when a tenant next reads ClickHouse itself, unix
+/// milliseconds. A tenant that has never committed counts from when its
+/// slot opened, and one that has from its watermark; a server that is its
+/// own source passes one interval later, at once when cold, and a server
+/// that copies another's cache two. After a failed pass it waits one
+/// interval from when that pass returned.
+pub(crate) fn next_own_at(
+    generation: u64,
+    watermark_ms: i64,
+    opened_ms: i64,
+    failed_at_ms: Option<i64>,
+    ttl_ms: i64,
+    is_source: bool,
+) -> i64 {
+    let from = if generation == 0 {
+        opened_ms
+    } else {
+        watermark_ms
+    };
+    let due_at = if is_source && generation == 0 {
+        i64::MIN
+    } else if is_source {
+        from.saturating_add(ttl_ms)
+    } else {
+        from.saturating_add(ttl_ms.saturating_mul(2))
+    };
+    let retry_at = failed_at_ms.map_or(i64::MIN, |t| t.saturating_add(ttl_ms));
+    due_at.max(retry_at)
+}
+
+/// Issue #946: how often a follower's refresh loop polls its source:
+/// half a TTL, at most [`FOLLOW_EVERY`], at least 1 ms. A copy is then at
+/// most a source period, its commit, half a TTL and the call old when the
+/// next lands, under the 2 × TTL deadline.
+pub(crate) fn poll_every(ttl: Duration) -> Duration {
+    (ttl / 2).min(FOLLOW_EVERY).max(Duration::from_millis(1))
+}
+
+/// Issue #946: when the refresh loop next wakes, unix milliseconds: the
+/// next poll, or the earliest tenant's [`next_own_at`] when that comes
+/// first; a time already past (`now_ms` or before) wakes it at once.
+pub(crate) fn next_wake_ms(now_ms: i64, next_poll_ms: i64, earliest_due_ms: i64) -> i64 {
+    next_poll_ms.min(earliest_due_ms).max(now_ms)
+}
+
 /// Which statement a pass sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PassKind {
@@ -318,8 +367,37 @@ pub(crate) fn sweep_settings(read_max_memory_bytes: u64) -> QuerySettings {
 /// again. `tokio::time::interval`'s first tick fires immediately, so the
 /// cache starts warming as soon as this task is spawned, not after the
 /// first full `ttl` elapses.
+///
+/// Issue #946: with membership on ([`LabelCache::with_peers`]), the loop
+/// first waits for the first round of membership calls, then runs
+/// [`LabelCache::tick`] at each poll ([`poll_every`]), and also as soon as
+/// a tenant's own pass falls due
+/// ([`next_wake_ms`]), so a source passes one `ttl` after its last pass
+/// started at any poll interval.
 pub fn spawn_refresh_loop(cache: Arc<LabelCache>, ttl: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(peers) = cache.peers.as_ref().map(|link| Arc::clone(&link.peers)) {
+            peers.wait_first_round().await;
+            let poll_ms = poll_every(ttl).as_millis().max(1) as i64;
+            let mut next_poll = now_unix_ms();
+            loop {
+                let now = now_unix_ms();
+                let wake = next_wake_ms(now, next_poll, cache.earliest_next_own_at(now));
+                if wake > now {
+                    tokio::time::sleep(Duration::from_millis((wake - now) as u64)).await;
+                }
+                let woke = now_unix_ms();
+                if woke >= next_poll {
+                    // A poll missed while a tick ran is not made up: the
+                    // next one comes an interval after this wake.
+                    next_poll += poll_ms;
+                    if next_poll <= woke {
+                        next_poll = woke + poll_ms;
+                    }
+                }
+                cache.tick(woke).await;
+            }
+        }
         let mut interval = tokio::time::interval(ttl);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -442,6 +520,116 @@ mod tests {
             fresh_from_ms,
             w - CACHE_MAX_REPLICA_DELAY_SECS as i64 * 1000
         );
+    }
+
+    /// **U11 (issue #946).** A source reads ClickHouse one interval after
+    /// its last pass started, at once when cold; a follower two intervals
+    /// after, counting a cold tenant from when its slot opened; a failed
+    /// pass waits one interval from when it returned.
+    #[test]
+    fn next_own_at_reads_clickhouse_only_when_its_copy_is_old() {
+        let ttl = 60_000;
+        let due = |generation, watermark, opened, failed, is_source, now: i64| {
+            now >= next_own_at(generation, watermark, opened, failed, ttl, is_source)
+        };
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, true), i64::MIN);
+        assert_eq!(next_own_at(0, 0, 5_000, None, ttl, false), 125_000);
+        let w = 1_000_000;
+        assert!(!due(3, w, 0, None, true, w + 59_999));
+        assert!(due(3, w, 0, None, true, w + 60_000));
+        assert!(!due(3, w, 0, None, false, w + 119_999));
+        assert!(due(3, w, 0, None, false, w + 120_000));
+        // The pass started at 0 and committed at 1,000: the watermark is its
+        // start.
+        assert_eq!(next_own_at(1, 0, 0, None, ttl, true), 60_000);
+        assert_eq!(next_own_at(1, 0, 0, Some(70_000), ttl, true), 130_000);
+        assert_eq!(next_own_at(2, 75_000, 0, None, ttl, true), 135_000);
+    }
+
+    /// The refresh loop's schedule for one tenant over 20 polls: polls at
+    /// `k * tick`, a wake also at each [`next_own_at`] ([`next_wake_ms`]),
+    /// and a pass at a wake when the tenant is due, whose watermark is the
+    /// wake time + 3 ms. Returns each pass's start.
+    fn schedule(ttl: i64, tick: i64, is_source: bool, generation: u64, watermark: i64) -> Vec<i64> {
+        let (mut generation, mut watermark) = (generation, watermark);
+        let last_poll = 19 * tick;
+        let (mut next_poll, mut now) = (0, 0);
+        let mut starts = Vec::new();
+        loop {
+            let due = next_own_at(generation, watermark, 0, None, ttl, is_source);
+            now = next_wake_ms(now, next_poll, due);
+            if now > last_poll {
+                return starts;
+            }
+            if now >= next_poll {
+                next_poll += tick;
+            }
+            if now >= due {
+                generation += 1;
+                watermark = now + 3;
+                starts.push(watermark);
+            }
+        }
+    }
+
+    /// **U20 (issue #946, addendum 4).** The source passes every TTL + 3
+    /// ms, each pass committing 100 ms after it starts. A follower polls
+    /// every [`poll_every`] from any phase, and at each poll copies the
+    /// newest committed pass, the copy taking 50 ms. At every poll its
+    /// copy is younger than 2 × TTL, so it never falls due.
+    #[test]
+    fn a_follower_copies_before_its_deadline_at_any_poll_phase() {
+        let (d, c) = (100, 50);
+        for ttl in [2_000i64, 60_000] {
+            let poll = poll_every(Duration::from_millis(ttl as u64)).as_millis() as i64;
+            let period = ttl + 3;
+            let end = 20 * period;
+            for phase in (0..poll).step_by(10) {
+                // The watermark the follower holds, and when its copy lands.
+                let mut held: Option<(i64, i64)> = None;
+                let mut t = phase;
+                while t <= end {
+                    if let Some((w, landed)) = held
+                        && landed <= t
+                    {
+                        assert!(
+                            t - w < 2 * ttl,
+                            "TTL {ttl}, phase {phase}: at {t} the copy of {w} is {} ms old",
+                            t - w
+                        );
+                    }
+                    // The newest pass committed by now: started at 3 + k * period.
+                    if t >= 3 + d {
+                        let k = (t - 3 - d) / period;
+                        held = Some((3 + k * period, t + c));
+                    }
+                    t += poll;
+                }
+            }
+        }
+    }
+
+    /// **U16 (issue #946, addendum 2).** A source passes every TTL whatever
+    /// the poll interval, and a follower whose source stopped passes two
+    /// TTLs after its last copy, before the three-TTL recency gate.
+    #[test]
+    fn a_source_passes_on_every_ttl_tick() {
+        let every = |ttl: i64, tick: i64| -> Vec<i64> {
+            let mut out = vec![3];
+            while out[out.len() - 1] + ttl <= 19 * tick {
+                out.push(out[out.len() - 1] + ttl + 3);
+            }
+            out
+        };
+        assert_eq!(schedule(2_000, 2_000, true, 0, 0), every(2_000, 2_000));
+        assert_eq!(schedule(2_000, 2_000, true, 0, 0)[..3], [3, 2_006, 4_009]);
+        assert_eq!(schedule(60_000, 5_000, true, 0, 0), vec![3, 60_006]);
+        assert_eq!(schedule(10_000, 5_000, true, 0, 0), every(10_000, 5_000));
+        assert_eq!(schedule(7_000, 5_000, true, 0, 0), every(7_000, 5_000));
+        let w = 1_000;
+        let first = schedule(7_000, 5_000, false, 1, w)[0];
+        assert_eq!(first, w + 2 * 7_000 + 3);
+        assert!(first < w + 3 * 7_000);
     }
 
     #[test]

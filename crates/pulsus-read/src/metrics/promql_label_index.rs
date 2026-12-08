@@ -281,6 +281,11 @@ pub struct LabelIndex {
     metric: SegVec<u32>,
     /// The newest activity bucket, `bucket_ms / ACTIVITY_BUCKET_MS`.
     last_hour: SegVec<u32>,
+    /// Issue #946: the generation the pass that inserted the series
+    /// committed as, or would have.
+    added_gen: SegVec<u32>,
+    /// Issue #946: the same for the pass that last inserted or raised it.
+    changed_gen: SegVec<u32>,
     /// `(segment << 20) | offset` into `lab`.
     lab_at: SegVec<u32>,
     lab_len: SegVec<u32>,
@@ -307,6 +312,8 @@ impl Default for LabelIndex {
             fps: SegVec::default(),
             metric: SegVec::default(),
             last_hour: SegVec::default(),
+            added_gen: SegVec::default(),
+            changed_gen: SegVec::default(),
             lab_at: SegVec::default(),
             lab_len: SegVec::default(),
             lab_n: SegVec::default(),
@@ -376,10 +383,17 @@ impl LabelIndex {
         if let Some(id) = self.find(fp) {
             if hour > self.last_hour.get(id as usize) {
                 self.last_hour.set(id as usize, hour);
+                self.changed_gen.set(id as usize, self.tag());
             }
             return;
         }
         self.insert(fp, metric_name, &labels(), hour);
+    }
+
+    /// Issue #946: the generation the running pass commits as, which every
+    /// series it inserts or raises is stamped with.
+    fn tag(&self) -> u32 {
+        self.generation.saturating_add(1) as u32
     }
 
     fn insert(&mut self, fp: Fingerprint, metric_name: &str, labels: &LabelSet, hour: u32) {
@@ -400,6 +414,9 @@ impl LabelIndex {
         self.fps.push(fp);
         self.metric.push(metric);
         self.last_hour.push(hour);
+        let tag = self.tag();
+        self.added_gen.push(tag);
+        self.changed_gen.push(tag);
         push_id(self.by_metric.entry(metric).or_default(), id);
         let h = self.fp_hash(fp);
         let (fps, hasher) = (&self.fps, &self.fp_hasher);
@@ -437,6 +454,47 @@ impl LabelIndex {
 
     pub(crate) fn fingerprint(&self, id: SeriesId) -> Fingerprint {
         self.fps.get(id as usize)
+    }
+
+    /// Issue #946: `id`'s metric name.
+    pub(crate) fn metric_name(&self, id: SeriesId) -> &str {
+        self.symbols.get(self.metric.get(id as usize))
+    }
+
+    /// Issue #946: `id`'s newest activity bucket, `bucket_ms /
+    /// ACTIVITY_BUCKET_MS`.
+    pub(crate) fn hour(&self, id: SeriesId) -> u32 {
+        self.last_hour.get(id as usize)
+    }
+
+    /// Issue #946: `id`'s labels as `(name, value)`, in stored order.
+    pub(crate) fn label_pairs(&self, id: SeriesId) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.pairs(id)
+            .map(|(k, v)| (self.symbols.get(k), self.symbols.get(v)))
+    }
+
+    /// Issue #946: raises resident `fp`'s newest hour to `bucket_ms`'s, as
+    /// [`Self::apply`] does; `false` when `fp` is not resident.
+    pub(crate) fn raise(&mut self, fp: Fingerprint, bucket_ms: i64) -> bool {
+        let Some(id) = self.find(fp) else {
+            return false;
+        };
+        let hour =
+            u32::try_from(bucket_ms.div_euclid(ACTIVITY_BUCKET_MS).max(0)).unwrap_or(u32::MAX);
+        if hour > self.last_hour.get(id as usize) {
+            self.last_hour.set(id as usize, hour);
+            self.changed_gen.set(id as usize, self.tag());
+        }
+        true
+    }
+
+    /// Issue #946: the generation `id` was inserted at, and the one it was
+    /// last inserted or raised at.
+    pub(crate) fn generations(&self, id: SeriesId) -> (u32, u32) {
+        (
+            self.added_gen.get(id as usize),
+            self.changed_gen.get(id as usize),
+        )
     }
 
     /// `id`'s labels, as the [`LabelSet`] its registration carried.
@@ -662,6 +720,8 @@ impl LabelIndex {
                 self.fps.set(w, self.fps.get(i));
                 self.metric.set(w, self.metric.get(i));
                 self.last_hour.set(w, self.last_hour.get(i));
+                self.added_gen.set(w, self.added_gen.get(i));
+                self.changed_gen.set(w, self.changed_gen.get(i));
                 self.lab_n.set(w, self.lab_n.get(i));
             }
             let rseg = (at >> ARENA_OFFSET_BITS) as usize;
@@ -705,6 +765,8 @@ impl LabelIndex {
         self.fps.truncate(w);
         self.metric.truncate(w);
         self.last_hour.truncate(w);
+        self.added_gen.truncate(w);
+        self.changed_gen.truncate(w);
         self.lab_at.truncate(w);
         self.lab_len.truncate(w);
         self.lab_n.truncate(w);
