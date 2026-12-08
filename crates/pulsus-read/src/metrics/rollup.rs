@@ -663,6 +663,10 @@ pub fn hist_part(series: &str, (rlo, rhi): (i64, i64)) -> String {
 pub const HIST_TUPLE: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
 Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)";
 
+/// Issue #904 part 5: [`HIST_TUPLE`] with one more element, a `String`
+/// that carries a series' label text on the labels branch of a raw read.
+pub const HIST_TUPLE_L: &str = "";
+
 /// Issue #810 (D11): one routed selector's one statement, and whether it
 /// names its series by `ids` (with the labels arm) rather than `known`.
 /// `known` is used when the statement it renders is under `text_cap`,
@@ -866,6 +870,51 @@ impl<'de> Deserialize<'de> for HistTuple {
             }
         }
         d.deserialize_tuple(13, V)
+    }
+}
+
+/// Issue #904 part 5: one element of a raw read's `h` read as
+/// [`HIST_TUPLE_L`]: a histogram sample and the label text the labels
+/// branch carries in its last element (`''` on a sample row).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LabelledHistTuple {
+    pub hist: HistTuple,
+    pub labels: String,
+}
+
+impl<'de> Deserialize<'de> for LabelledHistTuple {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LabelledHistTuple;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a histogram sample tuple of 14 elements")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LabelledHistTuple, A::Error> {
+                let missing = |i| serde::de::Error::invalid_length(i, &self);
+                let hist = HistTuple {
+                    schema: a.next_element()?.ok_or_else(|| missing(0))?,
+                    zero_threshold: a.next_element()?.ok_or_else(|| missing(1))?,
+                    zero_count: a.next_element()?.ok_or_else(|| missing(2))?,
+                    count: a.next_element()?.ok_or_else(|| missing(3))?,
+                    sum: a.next_element()?.ok_or_else(|| missing(4))?,
+                    pos_span_offsets: a.next_element()?.ok_or_else(|| missing(5))?,
+                    pos_span_lengths: a.next_element()?.ok_or_else(|| missing(6))?,
+                    pos_bucket_deltas: a.next_element()?.ok_or_else(|| missing(7))?,
+                    neg_span_offsets: a.next_element()?.ok_or_else(|| missing(8))?,
+                    neg_span_lengths: a.next_element()?.ok_or_else(|| missing(9))?,
+                    neg_bucket_deltas: a.next_element()?.ok_or_else(|| missing(10))?,
+                    custom_values: a.next_element()?.ok_or_else(|| missing(11))?,
+                    counter_reset_hint: a.next_element()?.ok_or_else(|| missing(12))?,
+                };
+                let labels = a.next_element()?.ok_or_else(|| missing(13))?;
+                Ok(LabelledHistTuple { hist, labels })
+            }
+        }
+        d.deserialize_tuple(14, V)
     }
 }
 
@@ -2196,5 +2245,15 @@ mod tests {
         assert_eq!(duration_text(60_000), "1m");
         assert_eq!(duration_text(5_000), "5s");
         assert_eq!(duration_text(300_000), "5m");
+    }
+
+    /// **U5 (issue #904 part 5): the labelled tuple is the histogram tuple
+    /// and a string.**
+    #[test]
+    fn the_labelled_tuple_is_the_histogram_tuple_and_a_string() {
+        assert_eq!(
+            HIST_TUPLE_L,
+            format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1])
+        );
     }
 }

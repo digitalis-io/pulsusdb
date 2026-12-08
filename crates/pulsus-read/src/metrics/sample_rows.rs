@@ -161,3 +161,15 @@ pub struct PairedSampleRow {
     pub v: f64,
     pub h: Vec<super::rollup::HistTuple>,
 }
+
+/// Issue #904 part 5: one row of a raw read with its labels branch
+/// ([`super::sample_sql::labelled_paired_fetch`]): a sample row (`arm` 3 or
+/// 1) or a series' label row (`arm` 2, its text in `h`'s one element).
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct LabelledPairedRow {
+    pub arm: u8,
+    pub fingerprint: Fingerprint,
+    pub t: i64,
+    pub v: f64,
+    pub h: Vec<super::rollup::LabelledHistTuple>,
+}

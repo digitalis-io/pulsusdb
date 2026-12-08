@@ -600,7 +600,7 @@ fn example() -> Vec<Matcher> {
     vec![("job", MatchOp::Eq, "api"), ("status", MatchOp::Re, "5..")]
 }
 
-/// **P1 and P2: the name-less selectors answer, in three statements.**
+/// **P1 and P2: the name-less selectors answer, each in one statement.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
     skip_unless_live!();
@@ -627,28 +627,23 @@ async fn p1_p2_name_less_selectors_answer_through_the_label_index() {
         }
     }
 
-    // P2: the example's range query sends exactly two statements:
-    // statement R, then the one read of both sample tables (#835).
+    // P2: exactly one statement: samples and labels (issue #904 part 5).
     let marker = fx.marker().await;
     run(&fx.pushed, EXAMPLE, &fx.range())
         .await
         .expect("the example");
     let statements = fx.statements_since(&marker).await;
     let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
-    assert_eq!(statements.len(), 2, "{queries:#?}");
-    let resolution: Vec<&LoggedStatement> = statements
-        .iter()
-        .filter(|s| reads_label_index(s) && ends_with_limit(&s.query, 50_001))
-        .collect();
-    assert_eq!(resolution.len(), 1, "statement R: {queries:#?}");
-    let samples: Vec<&LoggedStatement> = statements
-        .iter()
-        .filter(|s| {
-            s.query.contains("FROM metric_samples") || s.query.contains("FROM metric_hist_samples")
-        })
-        .collect();
-    assert_eq!(samples.len(), 1, "the sample statement: {queries:#?}");
-    for s in samples {
+    assert_eq!(statements.len(), 1, "{queries:#?}");
+    for s in &statements {
+        assert!(
+            reads_label_index(s)
+                && s.query.contains("LIMIT 50001")
+                && s.query.contains("FROM metric_samples")
+                && s.query.contains("FROM metric_hist_samples")
+                && s.query.contains("toUInt8(2)"),
+            "the one statement: {queries:#?}"
+        );
         assert!(
             s.query.contains("fingerprint IN (\nSELECT fingerprint\n"),
             "{}",

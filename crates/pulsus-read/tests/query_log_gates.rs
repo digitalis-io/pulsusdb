@@ -16368,8 +16368,9 @@ mod one_raw_statement {
         h.finish().await;
     }
 
-    /// **R2: a selector the cache cannot list** is its pair, then its
-    /// labels; **R2b**: with no sample in the window, the pair alone.
+    /// **R2: a selector the cache cannot list** is one statement, its
+    /// samples and its labels; **R2b**: with no sample in the window, the
+    /// same one statement (issue #904 part 5).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r2_an_unlisted_selector_is_its_pair_then_its_labels() {
         skip_unless_live!();
@@ -16381,7 +16382,12 @@ mod one_raw_statement {
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &p).await;
         record("R2", t, &answer);
         assert!(!answer.is_empty());
-        assert_eq!(s.len(), 2, "R2: {:#?}", brief(&s));
+        assert_eq!(s.len(), 1, "R2: {:#?}", brief(&s));
+        assert!(
+            s[0].query.contains("toUInt8(2)") && s[0].query.contains("FROM metric_labels"),
+            "R2: the samples and the labels in one statement: {:#?}",
+            brief(&s)
+        );
         let empty = MetricQueryParams {
             start_ms: t - 3 * 3_600_000 - 600_000,
             end_ms: t - 3 * 3_600_000,
@@ -16391,11 +16397,17 @@ mod one_raw_statement {
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &empty).await;
         assert!(answer.is_empty(), "R2b: no sample in the window");
         assert_eq!(s.len(), 1, "R2b: {:#?}", brief(&s));
+        assert!(
+            s[0].query.contains("toUInt8(2)"),
+            "R2b: the same one statement: {:#?}",
+            brief(&s)
+        );
         h.finish().await;
     }
 
     /// **R3: an `info()` metadata selector the cache cannot list, under
-    /// its cap**: its probe, its pair, its labels.
+    /// its cap**: one statement per selector, the metadata cap checked
+    /// inside its statement (issue #904 part 5).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_an_info_selector_is_its_probe_pair_and_labels() {
         skip_unless_live!();
@@ -16412,10 +16424,37 @@ mod one_raw_statement {
             .filter(|x| x.query.contains("'target_info'"))
             .collect();
         assert_eq!(
+            s.len(),
+            2,
+            "R3: one statement per selector {:#?}",
+            brief(&s)
+        );
+        assert_eq!(
             info.len(),
-            3,
+            1,
             "R3: target_info's statements {:#?}",
             brief(&s)
+        );
+        assert!(
+            info[0].query.contains(")) <= 100000") && info[0].query.contains("LIMIT 100001"),
+            "R3: the cap checked inside the statement: {:#?}",
+            brief(&s)
+        );
+        let stages = Harness::run(&engine, "info(ra)", &p).await.stages;
+        assert!(
+            stages
+                .iter()
+                .all(|(_, sql)| !sql.starts_with("SELECT DISTINCT fingerprint")),
+            "R3: the probe is not a stage of its own: {stages:#?}"
+        );
+        let resolution: Vec<&String> = stages
+            .iter()
+            .filter(|(name, sql)| name == "series_resolution" && sql.contains("'target_info'"))
+            .map(|(_, sql)| sql)
+            .collect();
+        assert!(
+            resolution.len() == 1 && resolution[0].starts_with("SELECT fingerprint"),
+            "R3: target_info's series_resolution stage: {resolution:#?}"
         );
         h.finish().await;
     }
@@ -16435,7 +16474,8 @@ mod one_raw_statement {
         h.finish().await;
     }
 
-    /// **R5: a selector with no name** is statement R, then one statement.
+    /// **R5: a selector with no name** is one statement (issue #904 part
+    /// 5).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r5_a_nameless_selector_is_its_resolution_then_one_statement() {
         skip_unless_live!();
@@ -16446,7 +16486,38 @@ mod one_raw_statement {
         let (answer, s) = sent(&h, &h.unpushed, r#"{job="x"}"#, &p).await;
         record("R5", t, &answer);
         assert_eq!(answer.len(), 9);
-        assert_eq!(s.len(), 2, "R5: {:#?}", brief(&s));
+        assert_eq!(s.len(), 1, "R5: {:#?}", brief(&s));
+        assert!(
+            s[0].query.contains("FROM metric_label_index")
+                && s[0].query.contains("toUInt8(2)")
+                && s[0].query.contains("LIMIT 50001"),
+            "R5: the samples and the series in one statement: {:#?}",
+            brief(&s)
+        );
+        h.finish().await;
+    }
+
+    /// **R2c (issue #904 part 5): a selector the cache cannot list answers
+    /// as a listed one.** Ten float series whose values differ by series
+    /// and one native-histogram series: the engine over its cache's cap of
+    /// 5 reads them by the one statement, the unpushed engine by the
+    /// cache's list; the answers are equal, and the first sends one
+    /// statement per query.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r2c_an_unlisted_selector_answers_as_a_listed_one() {
+        skip_unless_live!();
+        let t = anchor();
+        let db = pulsus_testkit::test_db("pulsus_read_it_qlog_904_r2c");
+        let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
+        let engine = engine_with_cache(&db, 5, false).await;
+        let p = h.ten_minutes(60_000);
+        for q in ["cpu_seconds", "rate(cpu_seconds[5m])"] {
+            let (fallback, s) = sent(&h, &engine, q, &p).await;
+            let listed = Harness::run(&h.unpushed, q, &p).await.answer;
+            assert_eq!(fallback.len(), 11, "R2c {q}: {fallback:#?}");
+            assert_eq!(fallback, listed, "R2c {q}: the two routes' answers");
+            assert_eq!(s.len(), 1, "R2c {q}: {:#?}", brief(&s));
+        }
         h.finish().await;
     }
 

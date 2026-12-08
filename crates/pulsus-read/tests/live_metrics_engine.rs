@@ -1518,6 +1518,124 @@ async fn info_cardinality_cap_rejects_over_cap_on_the_degraded_sql_fallback_path
     drop_database(&bootstrap, db).await;
 }
 
+/// Issue #904 part 5 (L9): `info()`'s metadata selector over its series
+/// cap, on the degraded path, is refused by that cap and not by the sample
+/// budget: the cap is checked before any metadata sample is read. The
+/// fixture of the test above, with a sample budget of 2, below the 3
+/// metadata samples.
+#[tokio::test]
+async fn info_over_its_cap_names_the_series_cap_not_the_sample_cap() {
+    skip_unless_live!();
+
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_info_cap_before_samples");
+    init_db(&bootstrap, db).await;
+    let client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (target db)");
+    let cache_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (cache client)");
+    let engine_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (engine client)");
+
+    let now = now_ms();
+    let bucket = ACTIVITY_BUCKET_MS;
+    // 2 days ago: outside the 24h cache window below (forcing
+    // `SqlFallback`), safely inside the 7-day raw retention TTL — the
+    // `count_by_job_up_historical_variant_routes_through_metric_series`
+    // precedent.
+    let two_days_ms = 2 * 24 * 3_600_000;
+    let last_week_bucket = ((now - two_days_ms) / bucket) * bucket;
+
+    let info_series: Vec<SeedSeriesRow> = (0..3u64)
+        .map(|i| SeedSeriesRow {
+            metric_name: "target_info".to_string(),
+            fingerprint: u128::from(900_000_000_000_001_000 + i),
+            unix_milli: last_week_bucket,
+            labels: format!(r#"{{"instance":"i{i}","job":"j"}}"#),
+        })
+        .collect();
+    seed_series(&client, &info_series).await;
+    let info_samples: Vec<SeedSampleRow> = info_series
+        .iter()
+        .map(|s| SeedSampleRow {
+            org_id: String::new(),
+            fingerprint: s.fingerprint,
+            unix_milli: last_week_bucket,
+            value: 1.0,
+        })
+        .collect();
+    seed_samples(&client, &info_samples).await;
+
+    let base = SeedSeriesRow {
+        metric_name: "metric".to_string(),
+        fingerprint: 900_000_000_000_001_100,
+        unix_milli: last_week_bucket,
+        labels: r#"{"instance":"i0","job":"j"}"#.to_string(),
+    };
+    seed_series(&client, std::slice::from_ref(&base)).await;
+    seed_samples(
+        &client,
+        &[SeedSampleRow {
+            org_id: String::new(),
+            fingerprint: base.fingerprint,
+            unix_milli: last_week_bucket,
+            value: 1.0,
+        }],
+    )
+    .await;
+
+    let cache = Arc::new(LabelCache::new(
+        cache_client,
+        cache_config(db, 24 * 3_600_000),
+    ));
+    cache.refresh().await.expect("refresh");
+    assert!(cache.is_warm());
+
+    let engine = MetricsEngine::new(
+        engine_client,
+        cache,
+        MetricsConfig {
+            // Issue #398: the per-query ClickHouse memory ceiling; the
+            // production default, so this fixture keeps today's behaviour.
+            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
+            experimental_functions: true,
+            max_info_series: 2,
+            // The metadata selector's 3 samples would pass this budget if
+            // they were read before the cap is checked.
+            max_samples: 2,
+            ..engine_config(db)
+        },
+    );
+
+    let expr = parse("info(metric)").expect("parse");
+    let params = MetricQueryParams {
+        start_ms: last_week_bucket,
+        end_ms: last_week_bucket,
+        step_ms: 0,
+        peer_view: None,
+    };
+    let err = engine
+        .query(&no_tenant(), &expr, &params)
+        .await
+        .expect_err("3 target_info series over a cap of 2 must be rejected");
+    assert!(
+        matches!(
+            err,
+            pulsus_read::ReadError::QueryTooBroad(
+                pulsus_read::logql::TooBroadReason::InfoCardinality { matched: 3, cap: 2 }
+            )
+        ),
+        "the series cap, not the sample cap: {err:?}"
+    );
+
+    drop_database(&bootstrap, db).await;
+}
+
 /// Issue #138 AC8: the per-query evaluation sample budget
 /// (`reader.promql_max_samples` → `MetricsConfig::max_samples`) fires on
 /// the real read path. One series with N=5 samples, routed through the

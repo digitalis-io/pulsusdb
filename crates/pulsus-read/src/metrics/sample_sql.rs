@@ -235,6 +235,23 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     )
 }
 
+/// Issue #904 part 5: a read naming its series by an ID statement, and
+/// its series' labels, as one statement.
+#[allow(clippy::too_many_arguments)]
+pub fn labelled_paired_fetch(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_table: &str,
+    _ids: &str,
+    _labels_sql: &str,
+    _label_text: &str,
+    _guard: Option<u64>,
+    _lower_excl_ms: i64,
+    _upper_incl_ms: i64,
+) -> String {
+    String::new()
+}
+
 /// Issue #904 part 4: one listed read of a request — its sorted series and
 /// its `(lower_excl, upper_incl]` window.
 pub struct PairedPart<'a> {
@@ -1020,6 +1037,74 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
             paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
             want,
             "one window"
+        );
+    }
+
+    /// **U1 (issue #904 part 5): a read and its labels render one
+    /// statement**: the paired read over the ID statement with the
+    /// labelled tuple type, then the labels branch; with the name-less
+    /// label text; and with `info()`'s cap checked inside both sample
+    /// branches. `paired_fetch`'s text is unchanged (the tests above).
+    #[test]
+    fn a_read_and_its_labels_render_one_statement() {
+        use super::super::rollup::HIST_TUPLE;
+        let tl = format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1]);
+        let t = no_tenant();
+        let render = |label_text: &str, guard: Option<u64>| {
+            labelled_paired_fetch(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                "SELECT fingerprint FROM i",
+                "SELECT fingerprint, labels FROM l",
+                label_text,
+                guard,
+                1000,
+                301000,
+            )
+        };
+        let want = format!(
+            "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({tl})') AS h\n\
+FROM metric_samples\n\
+WHERE org_id = '' AND unix_milli > 1000 AND unix_milli <= 301000\n\
+\x20 AND fingerprint IN (\n\
+SELECT fingerprint FROM i\n\
+\x20 )\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}, ''), '{tl}')]\n\
+FROM metric_hist_samples AS hs\n\
+WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 301000\n\
+\x20 AND hs.fingerprint IN (\n\
+SELECT fingerprint FROM i\n\
+\x20 )\n\
+ORDER BY hs.fingerprint, hs.unix_milli)\n\
+UNION ALL\n\
+(SELECT toUInt8(2), fingerprint, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, labels), '{tl}')]\n\
+FROM (\n\
+SELECT fingerprint, labels FROM l\n\
+))"
+        );
+        assert_eq!(render("labels", None), want, "a listed name's read");
+
+        let nameless = render("concat(labels, '\\n', metric_name)", None);
+        assert!(
+            nameless.ends_with(&format!(
+                ", 0, concat(labels, '\\n', metric_name)), '{tl}')]\nFROM (\nSELECT fingerprint, labels FROM l\n))"
+            )),
+            "the name-less label text, a backslash and an `n` in the SQL:\n{nameless}"
+        );
+
+        let guarded = render("labels", Some(2));
+        let guard = "\n  AND (SELECT count() FROM (\nSELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fingerprint\nLIMIT 3\n)) <= 2\nORDER BY";
+        assert_eq!(
+            guarded.matches(guard).count(),
+            2,
+            "both sample branches:\n{guarded}"
+        );
+        assert!(
+            guarded.ends_with("SELECT fingerprint, labels FROM l\nLIMIT 3\n))"),
+            "the labels capped at cap + 1:\n{guarded}"
         );
     }
 }

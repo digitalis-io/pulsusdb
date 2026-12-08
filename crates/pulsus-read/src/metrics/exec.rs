@@ -3044,6 +3044,7 @@ impl MetricsEngine {
         };
         let series = match fetch_plan {
             SelectorFetchPlan::Empty => Ok(Vec::new()),
+            SelectorFetchPlan::Nameless { .. } => Ok(Vec::new()),
             SelectorFetchPlan::Rollup(plan) => {
                 return self.fetch_rollup(sel, *plan, budget, scope).await;
             }
@@ -5498,6 +5499,13 @@ enum SelectorFetchPlan {
         /// reads by it.
         window: (i64, i64),
     },
+    /// Issue #904 part 5: a selector with no metric name, its samples and
+    /// its series' names and labels in one statement.
+    Nameless {
+        sql: String,
+        cap: u64,
+        info_cap: Option<u64>,
+    },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
     /// or a fan-out that matched zero metric names.
@@ -6027,6 +6035,14 @@ fn multi_statements(
             upper_incl_ms,
         )?,
     })
+}
+
+/// Issue #904 part 5: the names and label sets of a name-less read's
+/// label rows, each text `labels` then a newline then the name.
+fn nameless_labels_by(
+    _rows: Vec<(Fingerprint, String)>,
+) -> Result<HashMap<Fingerprint, (String, LabelSet)>, ReadError> {
+    Ok(HashMap::new())
 }
 
 /// [`split_paired`] for the multi-name read's grouping.
@@ -9130,6 +9146,19 @@ mod tests {
                 CAP,
             ),
             ("at the text cap", vec![listed(), listed()], false, 1),
+            (
+                "a name-less read",
+                vec![
+                    listed(),
+                    SelectorFetchPlan::Nameless {
+                        sql: "SELECT 1".to_string(),
+                        cap: 1,
+                        info_cap: None,
+                    },
+                ],
+                false,
+                CAP,
+            ),
         ];
         for (what, plans, pushed, cap) in none_cases {
             assert!(merge(&plans, pushed, cap).is_none(), "{what}: merged");
@@ -9210,6 +9239,39 @@ mod tests {
         let before = collected();
         assert!(merge(&[listed(), listed()]).is_some(), "two listed reads");
         assert_eq!(collected(), before + 2, "two listed reads: both collected");
+    }
+
+    /// **U3 (issue #904 part 5): a series row splits at its first
+    /// newline**: canonical JSON escapes every control character, so the
+    /// first newline ends the labels and the rest is the name, newlines and
+    /// all; a text with none is refused.
+    #[test]
+    fn a_series_row_splits_at_its_first_newline() {
+        let fp = Fingerprint::from_raw;
+        let got = nameless_labels_by(vec![
+            (fp(1), "{\"job\":\"a\"}\nup".to_string()),
+            (fp(2), "{}\nname\nwith a newline".to_string()),
+        ])
+        .expect("two series rows");
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(
+            got.get(&fp(1)),
+            Some(&(
+                "up".to_string(),
+                crate::canonical_labels::parse_canonical_label_set("{\"job\":\"a\"}")
+            ))
+        );
+        assert_eq!(
+            got.get(&fp(2)),
+            Some(&("name\nwith a newline".to_string(), LabelSet::default()))
+        );
+        assert!(
+            matches!(
+                nameless_labels_by(vec![(fp(3), "{}".to_string())]),
+                Err(ReadError::NamelessSelectorUnresolvable { .. })
+            ),
+            "a text with no newline"
+        );
     }
 }
 
