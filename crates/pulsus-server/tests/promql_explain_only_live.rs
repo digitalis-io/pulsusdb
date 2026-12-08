@@ -503,8 +503,10 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         p4.body
     );
     let plain4 = plain_statements(&db, &p4.id()).await;
-    assert_eq!(plain4.len(), 2, "L4's plain run: {plain4:?}");
+    assert_eq!(plain4.len(), 1, "L4's plain run: {plain4:?}");
     check_s("L4", &listed(&e4), &l4.id(), &plain4, &p4.id(), 1);
+    // Issue #904 part 5: the samples and the labels in one statement.
+    assert!(listed(&e4)[0].sql.contains("toUInt8(2)"), "{e4}");
     assert!(
         e4["stages"]
             .as_array()
@@ -515,30 +517,37 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
                 .is_some_and(|n| n.contains("OutOfWindow"))),
         "{e4}"
     );
-    assert_eq!(
-        undetermined(&e4),
-        ["selector 0: what it sends after this statement depends on its rows"]
-    );
+    assert!(undetermined(&e4).is_empty(), "{e4}");
 
     // L5.
     let e5 = explain_of(l5.status, &l5.body);
     let p5 = s.query("ta914", r#"{job="api"}"#, t, &[]);
     let plain5 = plain_statements(&db, &p5.id()).await;
-    assert_eq!(plain5.len(), 2, "L5's plain run: {plain5:?}");
+    assert_eq!(plain5.len(), 1, "L5's plain run: {plain5:?}");
     let listed5 = listed(&e5);
     check_s("L5", &listed5, &l5.id(), &plain5, &p5.id(), 1);
-    let resolution = e5["stages"]
-        .as_array()
-        .expect("stages")
-        .iter()
-        .find(|st| st["name"] == "series_resolution")
-        .unwrap_or_else(|| panic!("a series_resolution stage: {e5}"));
-    assert_eq!(resolution["sql"].as_str(), Some(listed5[0].sql.as_str()));
+    let stage = |name: &str| {
+        e5["stages"]
+            .as_array()
+            .expect("stages")
+            .iter()
+            .find(|st| st["name"] == name)
+            .unwrap_or_else(|| panic!("a {name} stage: {e5}"))
+            .clone()
+    };
+    // Issue #904 part 5: statement R is not sent; the series are read in
+    // the sample statement.
+    let resolution = stage("series_resolution");
+    assert_eq!(
+        resolution["sql"].as_str(),
+        Some("label index: read in the sample statement (name-less selector, cap 50000)")
+    );
     assert_eq!(resolution["note"], Value::Null);
     assert_eq!(
-        undetermined(&e5),
-        ["statements after these depend on their rows"]
+        stage("sample_fetch")["sql"].as_str(),
+        Some(listed5[0].sql.as_str())
     );
+    assert!(undetermined(&e5).is_empty(), "{e5}");
 
     // L6.
     let e6 = explain_of(l6.status, &l6.body);

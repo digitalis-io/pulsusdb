@@ -350,6 +350,32 @@ pub(super) fn nameless_ids_query(
     discovery_read(tenant, &nameless_filter(matchers), window).ids(t)
 }
 
+/// Issue #904 part 5: the names and label sets of the series statement 1
+/// (`ids_sql`) selects, capped at `cap + 1` rows: the labels branch of a
+/// name-less selector's one statement.
+pub(super) fn nameless_series_labels(
+    tenant: &Tenant,
+    labels_table: &str,
+    ids_sql: &str,
+    cap: u64,
+) -> String {
+    format!(
+        "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
+         FROM (\n\
+         \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
+         \x20 FROM {labels_table}\n\
+         \x20 WHERE org_id = {}\n\
+         \x20   AND fingerprint IN (\n\
+         {ids_sql}\n\
+         \x20   )\n\
+         )\n\
+         GROUP BY fingerprint\n\
+         LIMIT {}",
+        tenant.sql_literal(),
+        cap.saturating_add(1)
+    )
+}
+
 /// Issue #579 part 3: the IDs of the series a selector with no concrete
 /// metric name and at least one `__name__` matcher selects in `window`, as
 /// the sub-query a pushed shape-A statement nests.
@@ -2131,6 +2157,49 @@ WHERE org_id = 'tenant-q'
     ))) AS fingerprint
   )",
             "statement 1"
+        );
+    }
+
+    /// **U2 (issue #904 part 5): the name-less label read nests statement
+    /// 1**, capped at `cap + 1`, with no `ORDER BY`.
+    #[test]
+    fn the_nameless_label_read_nests_statement_1() {
+        let t = SeriesTables {
+            series: "metric_series",
+            labels: "metric_labels",
+            label_index: Some("metric_label_index"),
+            label_values: Some("metric_label_values"),
+        };
+        let matchers = [
+            eq("job", "api"),
+            LabelMatcher {
+                key: "status".to_string(),
+                op: MatchOp::Re,
+                value: "5..".to_string(),
+            },
+        ];
+        let header = http::HeaderValue::from_static("tenant-q");
+        let tenant_q = Tenant::from_header(Some(&header), false).expect("a tenant");
+        let window = DataWindow {
+            start_ms: 1_791_408_060_000,
+            end_ms: 1_791_409_260_000,
+        };
+        let ids = nameless_ids_query(&tenant_q, t, &matchers, window);
+        assert_eq!(
+            nameless_series_labels(&tenant_q, "metric_labels", &ids, 50_000),
+            format!(
+                "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels
+FROM (
+  SELECT fingerprint, metric_name AS name, labels AS label_text
+  FROM metric_labels
+  WHERE org_id = 'tenant-q'
+    AND fingerprint IN (
+{ids}
+    )
+)
+GROUP BY fingerprint
+LIMIT 50001"
+            )
         );
     }
 
