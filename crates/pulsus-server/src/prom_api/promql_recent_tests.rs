@@ -5374,9 +5374,7 @@ impl MNode {
 
     /// (Re)binds the listener.
     async fn serve(&mut self) {
-        let server = std::mem::replace(&mut self.server, tokio::spawn(async {}));
-        server.abort();
-        let _ = server.await;
+        self.close_listener().await;
         let state = crate::peer_api::PeerState {
             store: Arc::clone(&self.store),
             peers: Arc::clone(&self.peers),
@@ -5394,10 +5392,29 @@ impl MNode {
 
     /// Its listener and call loop stop.
     async fn stop(&mut self) {
-        for task in [&mut self.pull, &mut self.server] {
-            let task = std::mem::replace(task, tokio::spawn(async {}));
-            task.abort();
-            let _ = task.await;
+        let pull = std::mem::replace(&mut self.pull, tokio::spawn(async {}));
+        pull.abort();
+        let _ = pull.await;
+        self.close_listener().await;
+    }
+
+    /// The listener stops, and every connection it accepted has closed.
+    /// Aborting the accept loop leaves each open connection served by its
+    /// own task until that task shuts it down, so the asking servers'
+    /// pooled HTTP/2 connections would still be answered. Each connection
+    /// holds the listener's state, and with it a clone of `read_cache`.
+    async fn close_listener(&mut self) {
+        let server = std::mem::replace(&mut self.server, tokio::spawn(async {}));
+        server.abort();
+        let _ = server.await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.read_cache) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "{}: a connection to the stopped listener stayed open",
+                self.name
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
