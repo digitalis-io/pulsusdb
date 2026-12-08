@@ -1009,8 +1009,8 @@ mod tests {
         hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint";
 
     /// **U1 (issue #904 part 4): a request's listed reads render as one
-    /// statement.** Two windows and a shared `205` take the mask form; two
-    /// reads of one window with no series shared take the parts form.
+    /// statement.** Each row carries a `UInt64` mask of the reads that hold
+    /// it: a `bitOr` over two windows, and a `transform` over one.
     #[test]
     fn listed_reads_render_one_statement() {
         use super::super::rollup::HIST_TUPLE;
@@ -1038,22 +1038,20 @@ mod tests {
             CAST(['101'], 'Array(UInt128)') AS ids1, CAST([4], 'Array(UInt64)') AS masks1";
         let want = format!(
             "{with}\n\
-SELECT toUInt16(p) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+SELECT bitOr(if(unix_milli > 1000 AND unix_milli <= 301000, transform(fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(unix_milli > 1000 AND unix_milli <= 601000, transform(fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))) AS mask, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM metric_samples\n\
-ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(unix_milli > 1000 AND unix_milli <= 301000, transform(fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(unix_milli > 1000 AND unix_milli <= 601000, transform(fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
 WHERE org_id = '' AND ((unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint)) OR (unix_milli > 1000 AND unix_milli <= 601000 AND has(ids1, fingerprint)))\n\
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-(SELECT toUInt16(p), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+(SELECT bitOr(if(hs.unix_milli > 1000 AND hs.unix_milli <= 301000, transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(hs.unix_milli > 1000 AND hs.unix_milli <= 601000, transform(hs.fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
 FROM metric_hist_samples AS hs\n\
-ARRAY JOIN arrayFilter(k -> bitTest(bitOr(if(hs.unix_milli > 1000 AND hs.unix_milli <= 301000, transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt64(0)), if(hs.unix_milli > 1000 AND hs.unix_milli <= 601000, transform(hs.fingerprint, ids1, masks1, toUInt64(0)), toUInt64(0))), k), range(3)) AS p\n\
 WHERE hs.org_id = '' AND ((hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 1000 AND hs.unix_milli <= 601000 AND has(ids1, hs.fingerprint)))\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
             paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
             want,
-            "the mask form"
+            "two windows: a bitOr mask"
         );
 
         let (d, e) = ([fp(101), fp(205)], [fp(990)]);
@@ -1069,24 +1067,24 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
                 upper_incl_ms: 301000,
             },
         ];
-        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids, \
-            CAST([0, 0, 1], 'Array(UInt16)') AS parts";
+        let with = "WITH CAST(['101', '205', '990'], 'Array(UInt128)') AS ids0, \
+            CAST([1, 1, 2], 'Array(UInt64)') AS masks0";
         let want = format!(
             "{with}\n\
-SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+SELECT transform(fingerprint, ids0, masks0, toUInt64(0)) AS mask, toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
 FROM metric_samples\n\
-WHERE org_id = '' AND unix_milli > 1000 AND unix_milli <= 301000 AND has(ids, fingerprint)\n\
+WHERE org_id = '' AND (unix_milli > 1000 AND unix_milli <= 301000 AND has(ids0, fingerprint))\n\
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
 UNION ALL\n\
-(SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
+(SELECT transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}), '{HIST_TUPLE}')]\n\
 FROM metric_hist_samples AS hs\n\
-WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids, hs.fingerprint)\n\
+WHERE hs.org_id = '' AND (hs.unix_milli > 1000 AND hs.unix_milli <= 301000 AND has(ids0, hs.fingerprint))\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"
         );
         assert_eq!(
             paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
             want,
-            "the parts form"
+            "one window: a transform mask"
         );
     }
 }

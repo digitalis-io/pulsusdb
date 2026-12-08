@@ -517,8 +517,8 @@ impl Harness {
     }
 
     /// Issue #904 part 4: a request's listed reads in one statement, written
-    /// out by hand: the two selectors' sets over one window, so the parts
-    /// form — `ids` and each series' read in `parts`.
+    /// out by hand: the two selectors' sets over one window, so one
+    /// `transform` mask, each series' reads as the bits of `masks0`.
     fn merged_read(&self, back: i64) -> String {
         let p = self.range();
         let (lo, hi) = (p.start_ms - back, p.end_ms);
@@ -529,21 +529,21 @@ impl Harness {
             .map(|c| format!("hs.{c}"))
             .collect();
         let with = format!(
-            "WITH CAST([{FPS_SQL}, {ERROR_FPS_SQL}], 'Array(UInt128)') AS ids, \
-             CAST([0, 0, 0, 0, 1, 1], 'Array(UInt16)') AS parts"
+            "WITH CAST([{FPS_SQL}, {ERROR_FPS_SQL}], 'Array(UInt128)') AS ids0, \
+             CAST([1, 1, 1, 1, 2, 2], 'Array(UInt64)') AS masks0"
         );
         format!(
             "{with}\n\
-             SELECT transform(fingerprint, ids, parts, toUInt16(0)) AS part, toUInt8(3) AS arm, fingerprint, \
+             SELECT transform(fingerprint, ids0, masks0, toUInt64(0)) AS mask, toUInt8(3) AS arm, fingerprint, \
              unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
              FROM metric_samples\n\
-             WHERE org_id = '' AND unix_milli > {lo} AND unix_milli <= {hi} AND has(ids, fingerprint)\n\
+             WHERE org_id = '' AND (unix_milli > {lo} AND unix_milli <= {hi} AND has(ids0, fingerprint))\n\
              ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\n\
              UNION ALL\n\
-             (SELECT transform(hs.fingerprint, ids, parts, toUInt16(0)), toUInt8(1), hs.fingerprint AS fingerprint, \
+             (SELECT transform(hs.fingerprint, ids0, masks0, toUInt64(0)), toUInt8(1), hs.fingerprint AS fingerprint, \
              hs.unix_milli AS t, 0., [CAST(({}), '{tuple}')]\n\
              FROM metric_hist_samples AS hs\n\
-             WHERE hs.org_id = '' AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND has(ids, hs.fingerprint)\n\
+             WHERE hs.org_id = '' AND (hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND has(ids0, hs.fingerprint))\n\
              ORDER BY hs.fingerprint, hs.unix_milli)",
             hs.join(", ")
         )

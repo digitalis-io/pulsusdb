@@ -7400,8 +7400,9 @@ fn split_probe() -> (pulsus_read::metrics::exec::SplitProbe, ProbeRows) {
 /// Each case's answer is its literal value or the engine's own answer to
 /// each read asked alone (one read, a route part 4 does not change, sent
 /// under its own comment); each merged case sends one statement, which
-/// carries `part`. (f) keeps a pushed node's two statements; (g) charges a
-/// series read by two reads twice.
+/// carries `mask` and no `ARRAY JOIN`, each sample returned once. (f)
+/// keeps a pushed node's two statements; (g) charges a series read by two
+/// reads twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn listed_reads_of_one_request_are_one_statement() {
     skip_unless_live!();
@@ -7516,8 +7517,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
     if alone_sent.len() != 2
         || alone_sum != 2_000
         || c_sent.len() != 1
-        || c_sent[0].1 != 2_000
-        || !c_sent[0].0.contains("ARRAY JOIN")
+        || c_sent[0].1 != 1_200
         || bounds.iter().any(|b| !c_sent[0].0.contains(b.as_str()))
     {
         failures.push(format!(
@@ -7628,20 +7628,19 @@ async fn listed_reads_of_one_request_are_one_statement() {
 
     for (case, c) in &one {
         let sent = statements(&built.admin, c).await;
-        if sent.len() != 1 || !sent[0].0.contains("AS part") {
+        if sent.len() != 1 || !sent[0].0.contains("AS mask") {
             let heads: Vec<&str> = sent
                 .iter()
                 .map(|(q, _)| q.lines().next().unwrap_or(""))
                 .collect();
             failures.push(format!(
-                "({case}) {} statements, want 1 with `AS part`: {heads:?}",
+                "({case}) {} statements, want 1 with `AS mask`: {heads:?}",
                 sent.len()
             ));
             continue;
         }
-        let array_join = sent[0].0.contains("ARRAY JOIN");
-        if (*case == "b" && !array_join) || (*case == "a" && array_join) {
-            failures.push(format!("({case}) ARRAY JOIN: {array_join}"));
+        if sent[0].0.contains("ARRAY JOIN") {
+            failures.push(format!("({case}) the statement holds an ARRAY JOIN"));
         }
     }
 
@@ -7655,9 +7654,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
     )
     .await;
     let sent = statements(&built.admin, &c_f).await;
-    if sent.len() != 2 || sent.iter().any(|(q, _)| q.contains("AS part")) {
+    if sent.len() != 2 || sent.iter().any(|(q, _)| q.contains("AS mask")) {
         failures.push(format!(
-            "(f) {} statements, want 2 without `AS part`",
+            "(f) {} statements, want 2 without `AS mask`",
             sent.len()
         ));
     }
@@ -7677,9 +7676,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
         failures.push(format!("(i) {} points", i_points.len()));
     }
     let sent = statements(&built.admin, &c_i).await;
-    if sent.len() != 1 || !sent[0].0.contains("AS part") {
+    if sent.len() != 1 || !sent[0].0.contains("AS mask") {
         failures.push(format!(
-            "(i) {} statements, want 1 with `AS part`",
+            "(i) {} statements, want 1 with `AS mask`",
             sent.len()
         ));
     }
@@ -7775,9 +7774,9 @@ async fn listed_reads_of_one_request_are_one_statement() {
             }
         }
         let sent = statements(&built.admin, &c_k).await;
-        if sent.len() != 1 || !sent[0].0.contains("AS part") {
+        if sent.len() != 1 || !sent[0].0.contains("AS mask") {
             failures.push(format!(
-                "(k) gate {permits}: {} statements, want 1 with `AS part`",
+                "(k) gate {permits}: {} statements, want 1 with `AS mask`",
                 sent.len()
             ));
         }
