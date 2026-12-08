@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Seven patches across four files**: §1
+**Seven patches across five files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -16,7 +16,8 @@ for the decision this copy implements, and issue #382 for the measurements.
 others in `src/lib.rs`'s `settings` module, and §6 (`Query::preview_fetch`
 and the `visit_url_pairs` function `Query::do_execute` now calls, issue
 #914) in `src/query.rs`, and §7 (the `X-ClickHouse-Query-Id` header kept
-on the summary, issue #956) in `src/response.rs` and `src/query_summary.rs`. One
+on the summary, issue #956) in `src/response.rs`, `src/query_summary.rs` and
+`src/cursors/raw.rs`. One
 test-support export joins them in `src/lib.rs`'s `_priv` module and is
 named in §3; it is not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
@@ -665,13 +666,20 @@ the log off sends.
 
 `QuerySummary::with_query_id` adds the header's value to the summary under
 the key `query_id`, read by `QuerySummary::get`, making a summary of that
-key alone when the response stated none. The response path calls it where
-it reads the summary header. Nothing else changes: no field, getter or
-behaviour of the summary is altered, and a response with no
-`X-ClickHouse-Query-Id` header gives the same summary as before.
+key alone when the response stated none. The response future now yields
+the summary beside the result rather than inside it, so an error response
+keeps the statement's id as well: `collect_response` reads the header first
+and returns it on both paths, `RawCursor` stores the summary whether or not
+the response was an error, and `Response::finish` drops it as before. A
+response with no `X-ClickHouse-Query-Id` header gives the same summary as
+before, and no error or result changes.
 
 ### Gates
 
+- **Hermetic** (`pulsus-clickhouse/tests/withheld_request.rs`):
+  `a_record_adds_nothing_to_a_sent_request` reads a statement the stub
+  answers with an error and `X-ClickHouse-Query-Id`; the statement is
+  named by that id.
 - **Live** (`pulsus-server/tests/slow_query_live.rs`): the statement id on
   a slow request's line is in `system.query_log` with the request's
   `log_comment`.
