@@ -540,11 +540,14 @@ fn query_text(form: Option<&Bytes>, uri: &Uri) -> Option<String> {
 ///
 /// 1. a private-key PEM block;
 /// 2. the `user:password` part of a URL;
-/// 3. the whole parameter list after `Digest`;
+/// 3. the whole parameter list after `Digest`: to the end of the literal
+///    inside one, to the end of the line outside ([`DIGEST`], in [`redact`]);
 /// 4. the credential after `Basic`, `Bearer`, `Negotiate`, `NTLM`,
 ///    `AWS4-HMAC-SHA256` or `SCRAM-*`;
 /// 5. the value of a `key=value` or `key: value` pair whose key is one of
-///    [`MASKED_KEYS`], in any case, `_`, `-` and `.` alike;
+///    [`MASKED_KEYS`], in any case, `_`, `-` and `.` alike; a quoted value
+///    (`"…"`, `'…'`, `` `…` ``, or `\"…\"` inside a literal) is one value,
+///    quotes and spaces included;
 /// 6. a JSON web token; an AWS access key id (`AKIA…`, `ASIA…`); a GitHub
 ///    token (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`); a Slack token
 ///    (`xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-`); a Google API key
@@ -578,7 +581,7 @@ static RULES: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
         ),
         (
             re(&format!(
-                r#"(?i)\b({keys})\b(\\?["'`]?\s*[=:]\s*(?:\\?["'`])?)[^\s"'`\\,;&|(){{}}]+"#
+                r#"(?i)\b({keys})\b(\\?["'`]?\s*[=:]\s*)(?:\\"(?:[^"\\]|\\[^"])*\\"|"[^"]*"|'[^']*'|`[^`]*`|[^\s"'`\\,;&|(){{}}]+)"#
             )),
             "${1}${2}<redacted>",
         ),
@@ -636,6 +639,10 @@ const MASKED_KEYS: &[&str] = &[
 static CARD: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"\b\d(?:[ \-]?\d){12,18}\b").expect("a valid pattern"));
 
+/// `Digest` and the start of its parameter list, outside a literal.
+static DIGEST: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"(?i)\b(digest\s+)\S").expect("a valid pattern"));
+
 /// A credential-named label and a comparison just before a string literal,
 /// as in `password="…"` or `token=~"…"`: the literal is replaced whole.
 static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -658,7 +665,22 @@ static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
 fn redact(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
-    while let Some(start) = rest.find(['"', '\'', '`']) {
+    loop {
+        let next = rest.find(['"', '\'', '`']);
+        // Outside a literal, a Digest parameter list runs to the end of its
+        // line, across any quotes in it.
+        if let Some(c) = DIGEST.captures(&rest[..next.unwrap_or(rest.len())]) {
+            let (whole, word) = (c.get(0).expect("a match"), c.get(1).expect("the word"));
+            out.push_str(&mask(&rest[..whole.start()]));
+            out.push_str(word.as_str());
+            out.push_str("<redacted>");
+            let line_end = rest[whole.start()..]
+                .find('\n')
+                .map_or(rest.len(), |i| whole.start() + i);
+            rest = &rest[line_end..];
+            continue;
+        }
+        let Some(start) = next else { break };
         let (text, from) = rest.split_at(start);
         let (end, closed) = literal_end(from);
         out.push_str(&mask(text));
