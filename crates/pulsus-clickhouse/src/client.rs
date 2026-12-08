@@ -503,11 +503,27 @@ impl ChClient {
         sql: &str,
         s: &QuerySettings,
     ) -> Result<ChRowStream<'_, R>, ChError> {
+        // Issue #956: inside a slow-query record, a statement with no
+        // `query_id` gets the request's next one, numbered alike whether
+        // the statement is sent or withheld.
+        let record = crate::request_record::current();
+        let query_id = record.as_ref().map(|r| {
+            s.get("query_id")
+                .map_or_else(|| r.next_query_id(), str::to_string)
+        });
+        let with_query_id = |settings: QuerySettings| match &query_id {
+            Some(id) if s.get("query_id").is_none() => settings.set("query_id", id.as_str()),
+            _ => settings,
+        };
         // Issue #914: a withholding client builds the request this read
         // would send, from the same settings and the same vendored
         // assembly, records it, and sends nothing.
         if let Some(withheld) = &self.withheld {
-            let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
+            let settings = with_query_id(Self::read_settings_of(
+                &self.consistency,
+                s,
+                self.default_timeout,
+            ));
             let (sql, params) = settings
                 .apply_to_query(self.pool.bound_client(&self.read_binding).query(sql))
                 .preview_fetch::<R>()?;
@@ -518,29 +534,25 @@ impl ChClient {
             return Err(ChError::NotSent);
         }
         // Issue #956: inside a slow-query record, the statement's wait on
-        // ClickHouse is timed from its lease request, and it is given a
-        // `query_id` when it has none.
+        // ClickHouse is timed from its lease request.
         let started = std::time::Instant::now();
-        let mut noted = crate::request_record::current().map(|record| {
-            let query_id = s
-                .get("query_id")
-                .map_or_else(|| record.next_query_id(), str::to_string);
-            NotedStatement {
+        let mut noted = record
+            .zip(query_id.clone())
+            .map(|(record, query_id)| NotedStatement {
                 record,
                 query_id,
                 waited: Duration::ZERO,
                 pending_since: None,
-            }
-        });
+            });
         let conn = self.lease_read().await?;
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
         // single testable `read_settings_of`.
-        let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
-        let settings = match &noted {
-            Some(n) if s.get("query_id").is_none() => settings.set("query_id", n.query_id.as_str()),
-            _ => settings,
-        };
+        let settings = with_query_id(Self::read_settings_of(
+            &self.consistency,
+            s,
+            self.default_timeout,
+        ));
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch::<R>()?;

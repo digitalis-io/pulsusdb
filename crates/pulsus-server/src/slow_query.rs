@@ -20,8 +20,8 @@
 //! - `range`, `step`: where the handler noted them (PromQL and LogQL
 //!   `query_range`), else `-`.
 //! - `query`: the form body's or the URL's `query` or `q`, credentials
-//!   replaced by `<redacted>`, a string literal holding one replaced
-//!   whole ([`redact`]), quoted and escaped, the whole
+//!   masked by the documented rule set ([`RULES`], [`redact`]), quoted and
+//!   escaped, the whole
 //!   field at most [`MAX_QUERY_BYTES`] with `…` when cut
 //!   ([`escaped_field`]); `query_bytes`: its length as sent.
 //! - `read_cache`: `hit`, `miss` or `bypass(<reason>)`; `memory`: `served`
@@ -129,6 +129,13 @@ async fn observe(threshold: Duration, req: Request, next: Next) -> Response {
     let Some(route) = route else {
         return next.run(req).await;
     };
+    // Issue #914: an explain-only request is not served, so it is neither
+    // logged nor counted; its statements are still numbered as the served
+    // request's are.
+    if crate::middleware::explain_mode(req.headers()) == crate::middleware::ExplainMode::Only {
+        let record = Arc::new(RequestRecord::new(crate::request_id::current_or_new()));
+        return request_record::scope(record, next.run(req)).await;
+    }
     let start = Instant::now();
     let record = Arc::new(RequestRecord::new(crate::request_id::current_or_new()));
     let mut tenants = req.headers().get_all(pulsus_model::TENANT_HEADER).iter();
@@ -526,122 +533,207 @@ fn query_text(form: Option<&Bytes>, uri: &Uri) -> Option<String> {
         .map(|(_, v)| v)
 }
 
-/// What looks like a credential, each replaced by `<redacted>`, in this
-/// order:
+/// The masking rules for the logged query text (`docs/configuration.md`,
+/// the slow query log's masking): the common set, each applied to the text
+/// inside each string literal and to the text outside them, each match's
+/// secret becoming `<redacted>`. In order:
 ///
-/// - an authorization header's whole value, whatever its scheme, to the
-///   end of its quoted string or line;
-/// - the credential after an authorization scheme word (`Basic`,
-///   `Bearer`, `Digest`, `Negotiate`, `NTLM` and the other registered
-///   schemes);
-/// - the value after a password, secret, token, key, session or cookie name
-///   and `=`, `:`, `=~`, `!=` or `!~`;
-/// - a JSON web token, and an AWS access key id.
-static SECRETS: LazyLock<[(regex::Regex, &str); 5]> = LazyLock::new(|| {
+/// 1. a private-key PEM block;
+/// 2. the `user:password` part of a URL;
+/// 3. the whole parameter list after `Digest`;
+/// 4. the credential after `Basic`, `Bearer`, `Negotiate`, `NTLM`,
+///    `AWS4-HMAC-SHA256` or `SCRAM-*`;
+/// 5. the value of a `key=value` or `key: value` pair whose key is one of
+///    [`MASKED_KEYS`], in any case, `_`, `-` and `.` alike;
+/// 6. a JSON web token; an AWS access key id (`AKIA…`, `ASIA…`); a GitHub
+///    token (`ghp_`, `gho_`, `ghs_`, `ghu_`, `github_pat_`); a Slack token
+///    (`xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-`); a Google API key
+///    (`AIza…`);
+/// 7. an email address;
+/// 8. a payment card number: 13 to 19 digits, spaces or dashes between
+///    them, that pass the Luhn check ([`CARD`], masked by [`mask`]).
+static RULES: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
     let re = |p: &str| regex::Regex::new(p).expect("a valid pattern");
-    [
+    let keys = MASKED_KEYS
+        .iter()
+        .map(|k| k.replace(['_', '-', '.'], "[_.-]"))
+        .collect::<Vec<_>>()
+        .join("|");
+    vec![
         (
-            re(
-                r#"(?i)(\b(?:proxy-)?authorization["']?\s*(?:=~|!~|!=|=|:)\s*["'`]?)[^"'`\r\n&|)}]+"#,
-            ),
-            "${1}<redacted>",
-        ),
-        (
-            re(concat!(
-                r"(?i)(\b(?:basic|bearer|digest|negotiate|ntlm|hoba|mutual|vapid|",
-                r#"scram-sha-1|scram-sha-256|aws4-hmac-sha256)\s+)[^\s"'`,;&|)}]+"#
-            )),
-            "${1}<redacted>",
-        ),
-        (
-            re(concat!(
-                r#"(?i)((?:passw(?:or)?d|pwd|secret|token|api[_-]?key|"#,
-                r#"access[_-]?key|private[_-]?key|session|cookie)[a-z0-9_\-]*["']?\s*"#,
-                r#"(?:=~|!~|!=|=|:)\s*["'`]?)[^"'`\s,})&;|]+"#
-            )),
-            "${1}<redacted>",
-        ),
-        (
-            re(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?:\.[A-Za-z0-9_\-]+)?"),
+            re(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"),
             "<redacted>",
         ),
-        (re(r"\bAKIA[0-9A-Z]{16}\b"), "<redacted>"),
+        (
+            re(r#"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s:@"'`\\]+:[^/\s@"'`\\]*@"#),
+            "${1}<redacted>@",
+        ),
+        (re(r"(?i)\b(digest\s+)\S.*"), "${1}<redacted>"),
+        (
+            re(concat!(
+                r"(?i)\b(basic|bearer|negotiate|ntlm|aws4-hmac-sha256|scram-[a-z0-9\-]+)",
+                r#"(\s+)[^\s"'`\;]+"#
+            )),
+            "${1}${2}<redacted>",
+        ),
+        (
+            re(&format!(
+                r#"(?i)\b({keys})\b(\\?["'`]?\s*[=:]\s*(?:\\?["'`])?)[^\s"'`\\,;&|(){{}}]+"#
+            )),
+            "${1}${2}<redacted>",
+        ),
+        (
+            re(r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]*"),
+            "<redacted>",
+        ),
+        (re(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "<redacted>"),
+        (
+            re(r"\b(?:gh[opsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+            "<redacted>",
+        ),
+        (re(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), "<redacted>"),
+        (re(r"\bAIza[0-9A-Za-z_\-]{35}"), "<redacted>"),
+        (
+            re(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"),
+            "<redacted>",
+        ),
     ]
 });
 
-/// A credential marker inside a string literal: an authorization scheme
-/// word, a credential name, or what looks like a JSON web token.
-static MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(concat!(
-        r"(?i)\b(?:basic|bearer|digest|negotiate|ntlm|hoba|mutual|vapid|scram-[a-z0-9-]+|",
-        r"aws4-hmac-sha256)\b|authorization|passw(?:or)?d|secret|token|api[ _-]?key|",
-        r"session|cookie|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
-    ))
-    .expect("a valid pattern")
-});
+/// The keys whose `key=value` and `key: value` values are masked; `_`, `-`
+/// and `.` in them match one another, and case is ignored. Longer keys come
+/// before the keys they begin with.
+const MASKED_KEYS: &[&str] = &[
+    "proxy-authorization",
+    "authorization",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "x-api-key",
+    "api_key",
+    "apikey",
+    "set-cookie",
+    "cookie",
+    "credentials",
+    "credential",
+    "private_key",
+    "sessionid",
+    "session",
+    "signature",
+    "sig",
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "token",
+    "auth",
+];
 
-/// A credential name and a comparison just before a string literal, as in
-/// `password="…"` or `token=~"…"`.
+/// A run of 13 to 19 digits, spaces or dashes between them: a payment card
+/// number when it passes the Luhn check.
+static CARD: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\b\d(?:[ \-]?\d){12,18}\b").expect("a valid pattern"));
+
+/// A credential-named label and a comparison just before a string literal,
+/// as in `password="…"` or `token=~"…"`: the literal is replaced whole.
 static NAMED: LazyLock<regex::Regex> = LazyLock::new(|| {
-    regex::Regex::new(concat!(
-        r#"(?i)(?:authorization|passw(?:or)?d|pwd|secret|token|api[_-]?key|access[_-]?key|"#,
-        r#"private[_-]?key|session|cookie)[a-z0-9_\-]*["']?\s*(?:=~|!~|!=|=|:)\s*$"#
-    ))
-    .expect("a valid pattern")
+    let keys = MASKED_KEYS
+        .iter()
+        .map(|k| k.replace(['_', '-', '.'], "[_.-]"))
+        .collect::<Vec<_>>()
+        .join("|");
+    regex::Regex::new(&format!(r#"(?i)\b(?:{keys})["']?\s*(?:=~|!~|!=|=|:)\s*$"#))
+        .expect("a valid pattern")
 });
 
-/// `query` with what looks like a credential replaced by `<redacted>`.
+/// `query` masked for the log.
 ///
 /// The query is read as text and string literals (`"…"` and `'…'` with
-/// backslash escapes, `` `…` `` raw, an unclosed one running to the end). A
-/// literal that holds a [`MARKER`], or follows a [`NAMED`] comparison, is
-/// replaced whole by `"<redacted>"`, so nothing inside it survives,
-/// whatever its shape. A literal with neither is kept. The text between
-/// literals keeps the pattern redaction of [`SECRETS`].
+/// backslash escapes, `` `…` `` raw, an unclosed one running to the end).
+/// A literal right after a [`NAMED`] comparison is replaced whole by
+/// `"<redacted>"`. Every other literal's content, and the text between
+/// literals, is masked by [`RULES`] and [`CARD`].
 fn redact(query: &str) -> String {
     let mut out = String::with_capacity(query.len());
     let mut rest = query;
     while let Some(start) = rest.find(['"', '\'', '`']) {
         let (text, from) = rest.split_at(start);
-        let end = literal_end(from);
-        let literal = &from[..end];
-        out.push_str(&redact_text(text));
-        if MARKER.is_match(literal) || NAMED.is_match(text) {
+        let (end, closed) = literal_end(from);
+        out.push_str(&mask(text));
+        if NAMED.is_match(text) {
             out.push_str("\"<redacted>\"");
         } else {
-            out.push_str(literal);
+            let quote = &from[..1];
+            let inner = &from[1..if closed { end - 1 } else { end }];
+            out.push_str(quote);
+            out.push_str(&mask(inner));
+            if closed {
+                out.push_str(quote);
+            }
         }
         rest = &from[end..];
     }
-    out.push_str(&redact_text(rest));
+    out.push_str(&mask(rest));
     out
 }
 
 /// The length of the string literal `from` starts, its closing quote
-/// included; all of `from` when it is not closed.
-fn literal_end(from: &str) -> usize {
+/// included, and whether it is closed; all of `from` when it is not.
+fn literal_end(from: &str) -> (usize, bool) {
     let b = from.as_bytes();
     let quote = b[0];
     let mut i = 1;
     while i < b.len() {
         match b[i] {
             b'\\' if quote != b'`' => i += 2,
-            c if c == quote => return i + 1,
+            c if c == quote => return (i + 1, true),
             _ => i += 1,
         }
     }
-    b.len()
+    (b.len(), false)
 }
 
-/// `text`, outside any literal, with [`SECRETS`] replaced.
-fn redact_text(text: &str) -> String {
+/// `text` with [`RULES`] and [`CARD`] applied.
+fn mask(text: &str) -> String {
     let mut out = text.to_string();
-    for (re, with) in SECRETS.iter() {
+    for (re, with) in RULES.iter() {
         if re.is_match(&out) {
             out = re.replace_all(&out, *with).into_owned();
         }
     }
+    if CARD.is_match(&out) {
+        out = CARD
+            .replace_all(&out, |c: &regex::Captures<'_>| {
+                let digits: Vec<u32> = c[0].chars().filter_map(|ch| ch.to_digit(10)).collect();
+                if luhn(&digits) {
+                    "<redacted>".to_string()
+                } else {
+                    c[0].to_string()
+                }
+            })
+            .into_owned();
+    }
     out
+}
+
+/// Whether `digits` pass the Luhn check.
+fn luhn(digits: &[u32]) -> bool {
+    let sum: u32 = digits
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &d)| {
+            if i % 2 == 1 {
+                let x = d * 2;
+                if x > 9 { x - 9 } else { x }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum % 10 == 0
 }
 
 /// `text` as one quoted field, escaped as a log line writes a string

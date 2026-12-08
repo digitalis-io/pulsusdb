@@ -165,8 +165,6 @@ fn write_trace(
     protobuf: fn(&AssembledTrace) -> Vec<u8>,
 ) -> Result<(&'static str, Vec<u8>), ApiError> {
     let _writing = meter_trace(trace);
-    #[cfg(test)]
-    tests::while_writing();
     Ok(match wants {
         Wants::Json => (
             "application/json",
@@ -342,21 +340,6 @@ async fn trace_by_id_v2_impl(
 
 #[cfg(test)]
 mod tests {
-    thread_local! {
-        /// Test-only: how long writing a trace takes on this thread, on
-        /// top of the encoder's own time.
-        static WRITING_DELAY: std::cell::Cell<std::time::Duration> =
-            const { std::cell::Cell::new(std::time::Duration::ZERO) };
-    }
-
-    /// Test-only: the delay inside [`super::write_trace`]'s timed span.
-    pub(super) fn while_writing() {
-        let d = WRITING_DELAY.with(std::cell::Cell::get);
-        if !d.is_zero() {
-            std::thread::sleep(d);
-        }
-    }
-
     /// Issue #956 review r4: writing a trace is timed while each encoder
     /// runs: an encoder that takes 60 ms adds 60 ms to the encode time,
     /// for the JSON and the protobuf encoder each.
