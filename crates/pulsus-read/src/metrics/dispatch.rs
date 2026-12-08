@@ -474,6 +474,32 @@ mod leaf {
             drain_charged(stream, budget, self.read_max_memory_bytes, charge).await
         }
 
+        /// Issue #904 part 4: each row is handed to `each` as it is
+        /// decoded, with no `Vec` of the rows. Both `ChError` seams go
+        /// through `map_metrics_read_error`, as in
+        /// [`Self::fetch_rows_charging`]. The caller charges the budget.
+        pub(crate) async fn fetch_rows_each<R: ChRow>(
+            &self,
+            sql: String,
+            settings: &QuerySettings,
+            mut each: impl FnMut(R) -> Result<(), ReadError>,
+        ) -> Result<(), ReadError> {
+            let sql = escape_query_placeholders(&sql);
+            if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
+                return Err(ReadError::QueryTooBroad(reason));
+            }
+            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
+            let mut stream: ChRowStream<'_, R> = self
+                .client
+                .query_stream::<R>(&sql, settings)
+                .await
+                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
+            while let Some(row) = futures::StreamExt::next(&mut stream).await {
+                each(row.map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?)?;
+            }
+            Ok(())
+        }
+
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
         /// part 2): the same text checks and `log_comment`, every error
         /// through [`super::map_exemplar_read_error`], and each row charged

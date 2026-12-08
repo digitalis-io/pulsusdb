@@ -2928,21 +2928,45 @@ impl MetricsEngine {
                 )),
             );
         }
-        let rows = self
-            .fetch_sample_rows::<MergedPairedRow>(sql, budget)
+        let _statement = match &self.statement_probe {
+            Some(p) => Some(p.enter().await),
+            None => None,
+        };
+        let settings = metrics_read_settings(
+            self.config.read_max_memory_bytes,
+            self.config.skip_unavailable_shards,
+            self.config.max_replica_delay_secs,
+        );
+        let unnamed = || ReadError::NamelessSelectorUnresolvable {
+            reason: "issue #904 part 4: a merged row names no read".into(),
+        };
+        // Each row goes to every read whose bit is set as it is decoded,
+        // copied for all but the last, and charged once per copy.
+        self.dispatch
+            .fetch_rows_each::<MergedPairedRow>(sql, &settings, |row| {
+                let (mask, paired) = row.into_paired();
+                if mask == 0 {
+                    return Err(unnamed());
+                }
+                let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
+                    let read = selectors
+                        .get(k)
+                        .and_then(|&selector| out[selector].as_mut())
+                        .ok_or_else(unnamed)?;
+                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                    read.push(row);
+                    Ok(())
+                };
+                let last = 63 - mask.leading_zeros() as usize;
+                let mut rest = mask & !(1u64 << last);
+                while rest != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    push(k, paired.clone())?;
+                }
+                push(last, paired)
+            })
             .await?;
-        for row in rows {
-            let (part, paired) = row.into_paired();
-            let Some(read) = selectors
-                .get(usize::from(part))
-                .and_then(|&selector| out[selector].as_mut())
-            else {
-                return Err(ReadError::NamelessSelectorUnresolvable {
-                    reason: "issue #904 part 4: a merged row names no read".into(),
-                });
-            };
-            read.push(paired);
-        }
         Ok(out)
     }
 
