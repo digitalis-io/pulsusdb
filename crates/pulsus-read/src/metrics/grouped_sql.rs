@@ -137,18 +137,57 @@ pub fn grouped_fetch(
     upper_incl_ms: i64,
     op: GroupedOp,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
-    );
     let fp_array = sample_sql::render_fingerprint_array(fps);
     let gid_list = gids
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(", ");
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        lookback_ms,
+    } = grid;
+    let (body, _) = run_body(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        lower_excl_ms,
+        upper_incl_ms,
+        op,
+        "",
+    );
+    format!(
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \
+         {lookback_ms} AS lookback,\n\
+         \x20    {fp_array} AS fps,\n\
+         \x20    CAST([{gid_list}], 'Array(UInt32)') AS gids\n\
+         {body}\n\
+         ORDER BY gid, gi_start"
+    )
+}
 
+/// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
+/// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
+/// text, shared by [`grouped_fetch`] and, issue #904 part 6,
+/// [`grouped_fetch_by_mem`]. `guard` follows each sample read's `IN fps`.
+/// Also returns the run's flags as the `arm` 5 row carries them.
+#[allow(clippy::too_many_arguments)]
+fn run_body(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    op: GroupedOp,
+    guard: &str,
+) -> (String, &'static str) {
+    let window = format!(
+        "org_id = {} AND {}",
+        tenant.sql_literal(),
+        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
+    );
     // The four templates differ in exactly these four fragments. Every
     // other character — the union, the coverage arithmetic, the run
     // windowing — is one text for all four.
@@ -194,19 +233,14 @@ pub fn grouped_fetch(
         ),
     };
 
-    let Grid {
-        start_ms,
-        step_ms,
-        points,
-        lookback_ms,
-    } = grid;
+    let flags = if outer_tail.is_empty() {
+        "toUInt8(0)"
+    } else {
+        "flags"
+    };
 
-    format!(
-        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \
-         {lookback_ms} AS lookback,\n\
-         \x20    {fp_array} AS fps,\n\
-         \x20    CAST([{gid_list}], 'Array(UInt32)') AS gids\n\
-         SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg{outer_tail}\n\
+    let body = format!(
+        "SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg{outer_tail}\n\
          FROM (\n\
          \x20 SELECT gid, gi, agg{carried},\n\
          \x20   sum(is_new) OVER (PARTITION BY gid ORDER BY gi \
@@ -240,13 +274,13 @@ pub fn grouped_fetch(
          CAST(0, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps\n\
+         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
          \x20           UNION ALL\n\
          \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
          CAST(1, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {hist_samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps\n\
+         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
          \x20         )\n\
          \x20       )\n\
          \x20       WHERE NOT stale\n\
@@ -257,9 +291,9 @@ pub fn grouped_fetch(
          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
          \x20 )\n\
          )\n\
-         GROUP BY gid, run\n\
-         ORDER BY gid, gi_start"
-    )
+         GROUP BY gid, run"
+    );
+    (body, flags)
 }
 
 /// Issue #904 part 6: a shape-B node over a selector with no metric name as
@@ -268,39 +302,172 @@ pub fn grouped_fetch(
 /// today's `decide` would push, the raw route when it would decline.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_fetch_by_mem(
-    _tenant: &Tenant,
-    _samples_table: &str,
-    _hist_samples_table: &str,
-    _labels_table: &str,
-    _ids_sql: &str,
-    _r_sql: &str,
-    _grouping: Option<&Grouping>,
-    _name_in_key: bool,
-    _grid: Grid,
-    _lower_excl_ms: i64,
-    _upper_incl_ms: i64,
-    _op: GroupedOp,
-    _cap: u64,
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    labels_table: &str,
+    ids_sql: &str,
+    r_sql: &str,
+    grouping: Option<&Grouping>,
+    name_in_key: bool,
+    grid: Grid,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    op: GroupedOp,
+    cap: u64,
 ) -> String {
-    String::new()
+    use super::rollup::HIST_TUPLE_L;
+    let org = tenant.sql_literal();
+    let (lo, hi) = (lower_excl_ms, upper_incl_ms);
+    // Today's push (`decide`'s threshold) and today's decline.
+    let push = format!("series_n <= {cap} AND series_n >= 2 * groups_n");
+    let raw = format!("series_n <= {cap} AND series_n < 2 * groups_n");
+    let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
+    let (members, label_rows) = if id_only {
+        (
+            format!(
+                "  (SELECT groupArray(fingerprint) FROM (\n\
+                 \x20   SELECT DISTINCT fingerprint FROM (\n\
+                 {ids_sql}\n\
+                 \x20   )\n\
+                 \x20   LIMIT {}\n\
+                 \x20 )) AS fps,\n\
+                 \x20 arrayMap(x -> toUInt32(0), fps) AS gids,\n\
+                 \x20 [CAST([], 'Array(Tuple(String, String))')] AS keys,\n\
+                 \x20 length(fps) AS series_n,\n\
+                 \x20 if(series_n > 0, 1, 0) AS groups_n",
+                cap.saturating_add(1)
+            ),
+            format!(
+                "(SELECT toUInt8(2), ft.1, toInt64(0), 0., \
+                 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]\n\
+                 FROM (SELECT (fingerprint, concat(any(labels), '\\n', any(metric_name))) AS ft\n\
+                 \x20     FROM {labels_table}\n\
+                 \x20     WHERE org_id = {org} AND fingerprint IN fps AND {raw}\n\
+                 \x20     GROUP BY fingerprint))"
+            ),
+        )
+    } else {
+        let key = match grouping {
+            None => group_key_expression(None),
+            Some(g) if name_in_key => format!(
+                "arrayConcat([('__name__', name)], {})",
+                group_key_expression(Some(g))
+            ),
+            Some(g) => group_key_expression(Some(g)),
+        };
+        (
+            format!(
+                "  (SELECT (groupArray(fingerprint), groupArray(gkey), \
+                 groupArray(concat(l, '\\n', name))) FROM (\n\
+                 \x20   SELECT fingerprint, metric_name AS name, labels AS l, {key} AS gkey\n\
+                 \x20   FROM (\n\
+                 {r_sql}\n\
+                 \x20   )\n\
+                 \x20 )) AS mem,\n\
+                 \x20 mem.1 AS fps,\n\
+                 \x20 arrayDistinct(mem.2) AS keys,\n\
+                 \x20 arrayMap(x -> toUInt32(x - 1), arrayEnumerateDense(mem.2)) AS gids,\n\
+                 \x20 length(fps) AS series_n,\n\
+                 \x20 length(keys) AS groups_n"
+            ),
+            format!(
+                "(SELECT toUInt8(2), ft.1, toInt64(0), 0., \
+                 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]\n\
+                 FROM (SELECT arrayJoin(arrayZip(fps, mem.3)) AS ft)\n\
+                 WHERE {raw})"
+            ),
+        )
+    };
+    let (body, flags) = run_body(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        lo,
+        hi,
+        op,
+        &format!(" AND {push}"),
+    );
+    let hist_columns = sample_sql::HIST_VALUE_COLUMNS
+        .split(", ")
+        .map(|c| format!("hs.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        lookback_ms,
+    } = grid;
+    format!(
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\n\
+         {members}\n\
+         SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, \
+         toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n\
+         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, ''), '{HIST_TUPLE_L}')] AS h\n\
+         FROM (\n\
+         {body}\n\
+         )\n\
+         UNION ALL\n\
+         (SELECT toUInt8(3), fingerprint, unix_milli, value, CAST([], 'Array({HIST_TUPLE_L})')\n\
+         FROM {samples_table}\n\
+         WHERE org_id = {org} AND unix_milli > {lo} AND unix_milli <= {hi} AND fingerprint IN fps AND {raw}\n\
+         ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+         UNION ALL\n\
+         (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli, 0., \
+         [CAST(({hist_columns}, ''), '{HIST_TUPLE_L}')]\n\
+         FROM {hist_samples_table} AS hs\n\
+         WHERE hs.org_id = {org} AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} \
+         AND hs.fingerprint IN fps AND {raw}\n\
+         ORDER BY hs.fingerprint, hs.unix_milli)\n\
+         UNION ALL\n\
+         {label_rows}\n\
+         UNION ALL\n\
+         (SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), \
+         [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, \
+         if({push}, toJSONString(keys), '')), '{HIST_TUPLE_L}')])"
+    )
 }
 
 /// Issue #904 part 6: [`range_aggregate_fetch`] over a selector with no
 /// metric name, its members read from statement R (`r_sql`) inside it.
 #[allow(clippy::too_many_arguments)]
 pub fn range_aggregate_fetch_by_mem(
-    _tenant: &Tenant,
-    _samples_table: &str,
-    _hist_samples_table: &str,
-    _grouping: Option<&Grouping>,
-    _grid: Grid,
-    _range_ms: i64,
-    _op: RangeAggOp,
-    _func: PushedRangeFn,
-    _r_sql: &str,
-    _cap: u64,
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    grouping: Option<&Grouping>,
+    grid: Grid,
+    range_ms: i64,
+    op: RangeAggOp,
+    func: PushedRangeFn,
+    r_sql: &str,
+    cap: u64,
 ) -> String {
-    String::new()
+    range_aggregate_text(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        grouping,
+        grid,
+        range_ms,
+        op,
+        func,
+        Members::Mem { r_sql, cap },
+    )
+}
+
+/// How a shape-A statement reads its members.
+enum Members<'a> {
+    /// Issue #579 part 3: the ID statement, and the members joined from
+    /// the labels table.
+    Joined {
+        labels_table: &'a str,
+        ids_sql: &'a str,
+        members_scope: Option<&'a str>,
+    },
+    /// Issue #904 part 6: statement R inside the statement, capped.
+    Mem { r_sql: &'a str, cap: u64 },
 }
 
 /// Issue #579: one node's shape-A statement: one
@@ -353,6 +520,36 @@ pub fn range_aggregate_fetch(
     op: RangeAggOp,
     func: PushedRangeFn,
 ) -> String {
+    range_aggregate_text(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        grouping,
+        grid,
+        range_ms,
+        op,
+        func,
+        Members::Joined {
+            labels_table,
+            ids_sql,
+            members_scope,
+        },
+    )
+}
+
+/// [`range_aggregate_fetch`]'s text, its members read as `members` says.
+#[allow(clippy::too_many_arguments)]
+fn range_aggregate_text(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    grouping: Option<&Grouping>,
+    grid: Grid,
+    range_ms: i64,
+    op: RangeAggOp,
+    func: PushedRangeFn,
+    members: Members<'_>,
+) -> String {
     let (lower_excl_ms, upper_incl_ms) = range_window(grid, range_ms);
     let window = format!(
         "org_id = {} AND {}",
@@ -374,32 +571,81 @@ pub fn range_aggregate_fetch(
     };
     let agg = range_agg_expression(op);
     let gkey = group_key_expression(grouping);
-    // Issue #635 part 4: the member read is scoped to the tenant like
-    // every other metrics table read.
-    let members_where = match members_scope {
-        Some(name) => format!(
-            "WHERE org_id = {} AND metric_name = {}\n            AND fingerprint IN (",
-            tenant.sql_literal(),
-            ch_string(name)
-        ),
-        None => format!(
-            "WHERE org_id = {} AND fingerprint IN (",
-            tenant.sql_literal()
+    // The four places the two forms differ: the `WITH` list, the series
+    // predicate of both reads, the members, and the series count row.
+    let (with_tail, series_in, member_select, member_join, series_row) = match members {
+        Members::Joined {
+            labels_table,
+            ids_sql,
+            members_scope,
+        } => {
+            // Issue #635 part 4: the member read is scoped to the tenant like
+            // every other metrics table read.
+            let members_where = match members_scope {
+                Some(name) => format!(
+                    "WHERE org_id = {} AND metric_name = {}\n            AND fingerprint IN (",
+                    tenant.sql_literal(),
+                    ch_string(name)
+                ),
+                None => format!(
+                    "WHERE org_id = {} AND fingerprint IN (",
+                    tenant.sql_literal()
+                ),
+            };
+            (
+                String::new(),
+                format!("fingerprint IN (\n{ids_sql}\n)"),
+                "m.gkey AS gid, m.rank AS rank".to_string(),
+                format!(
+                    "      INNER JOIN (
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
+        FROM (
+          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
+          FROM {labels_table}
+          {members_where}
+{ids_sql}
+            )
+          GROUP BY fingerprint
+        )
+      ) AS m USING (fingerprint)"
+                ),
+                String::new(),
+            )
+        }
+        // Issue #904 part 6: the members, their order and their keys from
+        // statement R; each read guarded by the cap.
+        Members::Mem { r_sql, cap } => (
+            format!(
+                ",\n  (SELECT (groupArray(fingerprint), groupArray(gkey)) FROM (
+    SELECT fingerprint, metric_name AS name, labels AS l, {gkey} AS gkey
+    FROM (
+{r_sql}
+    )
+  )) AS mem, mem.1 AS fps, arrayDistinct(mem.2) AS keys,
+  arrayEnumerateDense(mem.2) AS gids, length(fps) AS series_n"
+            ),
+            format!("fingerprint IN fps AND series_n <= {cap}"),
+            "keys[transform(s.fingerprint, fps, gids, toUInt32(0))] AS gid, \
+             transform(s.fingerprint, fps, arrayEnumerate(fps), toUInt32(0)) AS rank"
+                .to_string(),
+            "      WHERE s.fingerprint IN fps".to_string(),
+            format!(
+                "UNION ALL\nSELECT {SERIES_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, \
+                 toFloat64(series_n) AS agg\n"
+            ),
         ),
     };
     let gather = format!(
         "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
                       FROM {samples_table}
-                      WHERE {window} AND fingerprint IN (
-{ids_sql}
-)
+                      WHERE {window} AND {series_in}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
                       GROUP BY fingerprint"
     );
     let windows = series_windows(&gather, "", "range_ms", func);
 
     format!(
-        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
 {agg}
@@ -410,32 +656,20 @@ FROM (
         st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,
 {value}
     FROM (
-      SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st
+      SELECT {member_select}, arrayJoin(s.sts) AS st
       FROM (
 {windows}
       ) AS s
-      INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
-        FROM (
-          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-          FROM {labels_table}
-          {members_where}
-{ids_sql}
-            )
-          GROUP BY fingerprint
-        )
-      ) AS m USING (fingerprint)
+{member_join}
     ){keep}
   )
   GROUP BY gid, gi
 )
 )
-UNION ALL
+{series_row}UNION ALL
 SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
   toFloat64((SELECT count() FROM {hist_samples_table}
-             WHERE {window} AND fingerprint IN (
-{ids_sql}
-))) AS agg
+             WHERE {window} AND {series_in})) AS agg
 ORDER BY gid, gi"
     )
 }
@@ -552,7 +786,7 @@ pub const HISTOGRAM_SENTINEL_KEY: &str = "CAST([('', '')], 'Array(Tuple(String, 
 
 /// Issue #904 part 6: the `gid` of the row that carries a statement-R-fed
 /// shape-A statement's series count.
-pub const SERIES_SENTINEL_KEY: &str = "";
+pub const SERIES_SENTINEL_KEY: &str = "CAST([('', 'series')], 'Array(Tuple(String, String))')";
 
 /// Issue #579 part 3: the group key of one series, computed in the
 /// statement from its stored label JSON `l` — [`pulsus_promql::group_key_of`]'s

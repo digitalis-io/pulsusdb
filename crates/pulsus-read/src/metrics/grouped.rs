@@ -844,8 +844,8 @@ pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
 
 /// Issue #904 part 6: whether a shape-A row carries a statement-R-fed
 /// statement's series count, [`super::grouped_sql::SERIES_SENTINEL_KEY`].
-pub fn is_series_sentinel(_gid: &[(String, String)]) -> bool {
-    false
+pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
+    matches!(gid, [(k, v)] if k.is_empty() && v == "series")
 }
 
 /// Issue #904 part 6: a shape-B node's push from the group keys its one
@@ -854,9 +854,43 @@ pub fn is_series_sentinel(_gid: &[(String, String)]) -> bool {
 /// `__name__` pair is the group's name channel.
 pub fn push_from_mem(
     shape: &GroupedShape,
-    _keys_json: &str,
-    _runs: Vec<(u32, u32, u32, f64, u8)>,
+    keys_json: &str,
+    runs: Vec<(u32, u32, u32, f64, u8)>,
 ) -> Result<(GroupedPush, Vec<Run>), PromqlError> {
+    let keys: Vec<Vec<(String, String)>> =
+        serde_json::from_str(keys_json).map_err(|e| PromqlError::Unsupported {
+            construct: format!("a pushed node's group keys: {e}"),
+        })?;
+    let groups = keys
+        .into_iter()
+        .map(|pairs| {
+            let mut name = None;
+            let labels = pairs
+                .into_iter()
+                .filter_map(|(k, v)| {
+                    if k == "__name__" {
+                        name = Some(v);
+                        None
+                    } else {
+                        Some((k, v))
+                    }
+                })
+                .collect::<Vec<_>>();
+            (Labels::new(labels), name)
+        })
+        .collect();
+    // `min` and `max` carry their flags; `count` and `group` none.
+    let flagged = matches!(shape.op, GroupedOp::Min | GroupedOp::Max);
+    let runs = runs
+        .into_iter()
+        .map(|(gid, gi_start, gi_end, agg, flags)| Run {
+            gid,
+            gi_start,
+            gi_end,
+            agg,
+            flags: flagged.then_some(flags),
+        })
+        .collect();
     Ok((
         GroupedPush {
             op: shape.op,
@@ -864,12 +898,12 @@ pub fn push_from_mem(
             metric_name: shape.metric_name.clone(),
             fingerprints: Vec::new(),
             gids: Vec::new(),
-            groups: Vec::new(),
+            groups,
             grid: shape.grid,
             expr_pos: shape.expr_pos,
             instant: shape.instant,
         },
-        Vec::new(),
+        runs,
     ))
 }
 
@@ -905,8 +939,9 @@ pub fn range_node(
                 histograms += row.agg.unwrap_or(0.0);
                 continue;
             }
-            // Issue #810: the statement's own counts, read by the executor.
-            if is_hist_n_sentinel(&row.gid) {
+            // Issue #810: the statement's own counts, read by the executor;
+            // issue #904 part 6: the series count, read as the rows arrive.
+            if is_hist_n_sentinel(&row.gid) || is_series_sentinel(&row.gid) {
                 continue;
             }
             let Some(agg) = row.agg else {

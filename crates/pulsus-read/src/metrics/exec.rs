@@ -1602,12 +1602,23 @@ impl MetricsEngine {
                     });
                     continue;
                 }
-                let groups = if by_index {
-                    self.resolve_nameless(tenant, sel, window, explain.as_deref_mut())
-                        .await?
-                } else {
-                    self.resolve_multi(tenant, sel, window, explain.as_deref_mut())?
-                };
+                // Issue #904 part 6: a pushed node over the label index is
+                // one statement, statement R inside it; R is not sent.
+                if by_index {
+                    self.stage_mem_push(
+                        tenant,
+                        selector_id,
+                        sel,
+                        owners.get(&selector_id),
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    );
+                    fetch_plans.push(SelectorFetchPlan::Empty);
+                    continue;
+                }
+                let groups = self.resolve_multi(tenant, sel, window, explain.as_deref_mut())?;
                 if groups.is_empty() {
                     fetch_plans.push(SelectorFetchPlan::Empty);
                     continue;
@@ -1639,30 +1650,18 @@ impl MetricsEngine {
                         // selector's own ID statement; the resolution says
                         // only whether a listed node has no series.
                         let series: usize = groups.iter().map(|g| g.series.len()).sum();
-                        let ids_sql = if by_index {
-                            super::sql::nameless_ids_query(
-                                tenant,
-                                self.series_tables(),
-                                &sel.matchers,
-                                window,
-                            )
-                        } else {
-                            super::sql::name_matcher_ids_query(
-                                tenant,
-                                &self.config.series_table,
-                                &self.config.labels_table,
-                                &sel.name_matchers,
-                                &sel.matchers,
-                                window,
-                            )
-                        };
+                        let ids_sql = super::sql::name_matcher_ids_query(
+                            tenant,
+                            &self.config.series_table,
+                            &self.config.labels_table,
+                            &sel.name_matchers,
+                            &sel.matchers,
+                            window,
+                        );
                         // F6: today's multi-name fetch, sent only if the
                         // statement counts a histogram sample.
-                        let (fallback, _) = if by_index {
-                            self.nameless_fetch_plan(tenant, sel, groups, window, None)
-                        } else {
-                            self.multi_fetch_plan(tenant, groups, lower_excl, upper_incl, None)?
-                        };
+                        let (fallback, _) =
+                            self.multi_fetch_plan(tenant, groups, lower_excl, upper_incl, None)?;
                         self.stage_range_push(
                             tenant,
                             RangeStage {
@@ -1682,17 +1681,13 @@ impl MetricsEngine {
                     }
                     Some((_, super::grouped::PushKind::Join(_))) | None => {}
                 }
-                let (fetch_plan, read) = if by_index {
-                    self.nameless_fetch_plan(tenant, sel, groups, window, explain.as_deref_mut())
-                } else {
-                    self.multi_fetch_plan(
-                        tenant,
-                        groups,
-                        lower_excl,
-                        upper_incl,
-                        explain.as_deref_mut(),
-                    )?
-                };
+                let (fetch_plan, read) = self.multi_fetch_plan(
+                    tenant,
+                    groups,
+                    lower_excl,
+                    upper_incl,
+                    explain.as_deref_mut(),
+                )?;
                 if let Some(pred) = read {
                     reads.push(compile::SelectorRead {
                         selector: selector_id,
@@ -2223,7 +2218,15 @@ impl MetricsEngine {
         // its `Level` sides' re-reads.
         let mut fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
         for result in pushed {
-            let result = result?;
+            let result = match result? {
+                // Issue #904 part 6: a node whose statement took the raw
+                // route; its selector's series are evaluated here.
+                PushResult::Raw { selector, series } => {
+                    data.insert(selector, series);
+                    continue;
+                }
+                other => other,
+            };
             // Issue #810 (D9): the node's own histogram count, and `hist_n`,
             // its `Level` sides' and the other listed routed selectors'.
             let (own, hist_n) =
@@ -2240,7 +2243,7 @@ impl MetricsEngine {
                                 (own, n)
                             }
                         }),
-                    PushResult::Instant { .. } => (0.0, 0.0),
+                    PushResult::Instant { .. } | PushResult::Raw { .. } => (0.0, 0.0),
                 };
             // `hist_n` counts the node's `Level` sides and the other listed
             // routed selectors; its own sentinel also counts a `Raw` side.
@@ -2364,7 +2367,7 @@ impl MetricsEngine {
                 kept_again.iter().map(|(pos, _)| *pos).collect();
             kept.retain(|r| match r {
                 PushResult::Range { self_pos, .. } => !reread.contains(self_pos),
-                PushResult::Instant { .. } => true,
+                PushResult::Instant { .. } | PushResult::Raw { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
@@ -2582,6 +2585,151 @@ impl MetricsEngine {
         true
     }
 
+    /// Issue #904 part 6: a pushed node over a selector with no metric name
+    /// and no `__name__` matcher, as one statement reading statement R
+    /// inside it: shape B's chooses its route itself; shape A's falls back
+    /// to part 5's read on F6.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_mem_push(
+        &self,
+        tenant: &Tenant,
+        selector_id: SelectorId,
+        sel: &SelectorSpec,
+        owner: Option<&super::grouped::PushShape>,
+        (lower_excl, upper_incl): (i64, i64),
+        mut explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        pending: &mut Vec<PendingPush>,
+    ) {
+        let window = DataWindow {
+            start_ms: lower_excl,
+            end_ms: upper_incl,
+        };
+        let cap = self.config.cache_max_series;
+        let r_sql = super::sql::nameless_resolution_query(
+            tenant,
+            self.series_tables(),
+            &sel.matchers,
+            window,
+            cap,
+        );
+        let ids =
+            super::sql::nameless_ids_query(tenant, self.series_tables(), &sel.matchers, window);
+        if let Some(e) = explain.as_mut() {
+            e.push(
+                "series_resolution",
+                format!(
+                    "label index: read in the pushed statement (name-less selector, cap {cap})"
+                ),
+                None,
+            );
+        }
+        match owner.map(|n| (n.self_pos, &n.kind)) {
+            Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
+                let name_in_key = shape
+                    .grouping
+                    .as_ref()
+                    .is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"));
+                let sql = super::grouped_sql::grouped_fetch_by_mem(
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    &self.config.labels_table,
+                    &ids,
+                    &r_sql,
+                    shape.grouping.as_ref(),
+                    name_in_key,
+                    shape.grid,
+                    lower_excl,
+                    upper_incl,
+                    shape.op,
+                    cap,
+                );
+                if let Some(e) = explain {
+                    reads.push(compile::SelectorRead {
+                        selector: selector_id,
+                        pred: compile::grouped_selector_pred(
+                            &sample_sql::window_predicate(lower_excl, upper_incl),
+                            &sample_sql::subquery_predicate(&ids),
+                        ),
+                        shape: compile::PqlShape::GroupedRuns,
+                    });
+                    e.push("grouped_fetch", sql.clone(), None);
+                }
+                pending.push(PendingPush::Mem {
+                    self_pos,
+                    selector: selector_id,
+                    shape: shape.clone(),
+                    sql,
+                    cap,
+                });
+            }
+            Some((self_pos, super::grouped::PushKind::Range(shape))) => {
+                let push = super::grouped::decide_range(shape);
+                let sql = super::grouped_sql::range_aggregate_fetch_by_mem(
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    push.grouping.as_ref(),
+                    push.grid,
+                    push.range_ms,
+                    push.op,
+                    push.func,
+                    &r_sql,
+                    cap,
+                );
+                // F6: part 5's read of the selector, sent only if the
+                // statement counts a histogram sample.
+                let labels = super::sql::nameless_series_labels(
+                    tenant,
+                    &self.config.labels_table,
+                    &ids,
+                    cap,
+                );
+                let fallback = SelectorFetchPlan::Nameless {
+                    sql: sample_sql::labelled_paired_fetch(
+                        tenant,
+                        &self.config.samples_table,
+                        &self.config.hist_samples_table,
+                        &ids,
+                        &labels,
+                        "concat(labels, '\\n', metric_name)",
+                        None,
+                        lower_excl,
+                        upper_incl,
+                    ),
+                    cap,
+                    info_cap: None,
+                };
+                if let Some(e) = explain {
+                    let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
+                    reads.push(compile::SelectorRead {
+                        selector: selector_id,
+                        pred: compile::selector_pred(
+                            None,
+                            &sample_sql::window_predicate(lo, hi),
+                            &sample_sql::subquery_predicate(&ids),
+                        ),
+                        shape: compile::PqlShape::Samples,
+                    });
+                    e.push("pushed_aggregate", sql.clone(), None);
+                }
+                pending.push(PendingPush::Range {
+                    self_pos,
+                    push,
+                    sql: Some(sql),
+                    fallbacks: vec![(selector_id, fallback)],
+                    drop_name: true,
+                    level_sides: Vec::new(),
+                    again: Vec::new(),
+                    mem_cap: Some(cap),
+                });
+            }
+            // `pushed_node` holds only for these two kinds.
+            Some((_, super::grouped::PushKind::Join(_))) | None => {}
+        }
+    }
+
     /// Issue #579: a shape-A node — its statement, its read and its
     /// explain entry, and the pending push with today's fetch as its F6
     /// fallback.
@@ -2641,6 +2789,7 @@ impl MetricsEngine {
             drop_name: true,
             level_sides: Vec::new(),
             again: Vec::new(),
+            mem_cap: None,
         });
     }
 
@@ -2743,132 +2892,6 @@ impl MetricsEngine {
             );
         }
         Ok(groups)
-    }
-
-    /// Issue #635 part 3: resolves a selector with no metric name and no
-    /// `__name__` matcher in SQL — statement R reads the names and label
-    /// sets of the series the label index selects in `window`, in
-    /// `(metric_name, fingerprint)` order, and they fold into the same
-    /// groups [`Self::resolve_multi`] answers. The label cache, its scan
-    /// budget and the name fan-out are not consulted: they bound a cache
-    /// walk this route does not do. More than `cache_max_series` series is
-    /// the cache's own error for the case, `OverCardinality`.
-    async fn resolve_nameless(
-        &self,
-        tenant: &Tenant,
-        sel: &SelectorSpec,
-        window: DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-    ) -> Result<Vec<MetricSeriesGroup>, ReadError> {
-        let cap = self.config.cache_max_series;
-        let sql = super::sql::nameless_resolution_query(
-            tenant,
-            self.series_tables(),
-            &sel.matchers,
-            window,
-            cap,
-        );
-        // Issue #914 (D8): the stage, with its statement, before the
-        // statement is sent; its note, which the rows decide, after.
-        let stage = explain.as_mut().map(|e| {
-            e.push("series_resolution", sql.clone(), None);
-            e.stages.len() - 1
-        });
-        let rows: Vec<super::rows::SeriesRow> = self.fetch_series_rows(sql).await?;
-        if rows.len() as u64 > cap {
-            return Err(ReadError::NamelessSelectorUnresolvable {
-                reason: format!(
-                    "{:?}",
-                    super::labels::FallbackReason::OverCardinality {
-                        matched: rows.len(),
-                        cap,
-                    }
-                ),
-            });
-        }
-        let total_series = rows.len();
-        let mut groups: Vec<MetricSeriesGroup> = Vec::new();
-        for row in rows {
-            let labels = crate::canonical_labels::parse_canonical_label_set(&row.labels);
-            match groups.last_mut() {
-                Some(g) if g.metric_name == row.metric_name => {
-                    g.series.push((row.fingerprint, labels));
-                }
-                _ => groups.push(MetricSeriesGroup {
-                    metric_name: row.metric_name,
-                    series: vec![(row.fingerprint, labels)],
-                }),
-            }
-        }
-        // Issue #82: the info() cap, as [`Self::resolve_multi`] applies it.
-        if sel.info_family
-            && let Some(reason) = info_cardinality_bound(total_series, self.config.max_info_series)
-        {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
-        if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-            e.stages[i].note = Some(format!(
-                "label index: {total_series} matching series across {} metric names \
-                 (name-less selector, cap {cap})",
-                groups.len()
-            ));
-        }
-        Ok(groups)
-    }
-
-    /// Issue #635 part 3: the sample fetch of a selector
-    /// [`Self::resolve_nameless`] answered — the float and histogram reads
-    /// over statement 1 as a sub-query, never a literal ID list, with each
-    /// ID's name and labels from `groups`. The reads nest the series
-    /// tables, so they run with [`series_read_settings`]. Records the
-    /// explain stages and returns the read only when `explain` is given,
-    /// as [`Self::multi_fetch_plan`] does.
-    fn nameless_fetch_plan(
-        &self,
-        tenant: &Tenant,
-        sel: &SelectorSpec,
-        groups: Vec<MetricSeriesGroup>,
-        window: DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-    ) -> (SelectorFetchPlan, Option<Pred>) {
-        let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
-        let ids =
-            super::sql::nameless_ids_query(tenant, self.series_tables(), &sel.matchers, window);
-        let mut labels_by: HashMap<Fingerprint, (String, LabelSet)> = HashMap::new();
-        for g in groups {
-            for (fp, labels) in g.series {
-                labels_by.insert(fp, (g.metric_name.clone(), labels));
-            }
-        }
-        // #835 addendum: the float and histogram parts in one statement.
-        let sql = sample_sql::paired_fetch(
-            tenant,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            sample_sql::PairedSeries::Ids(&ids),
-            lower_excl,
-            upper_incl,
-        );
-        if let Some(e) = explain.as_mut() {
-            e.push("sample_fetch", sql.clone(), None);
-        }
-        let sql = MultiSql::One(sql);
-        let read = explain.is_some().then(|| {
-            compile::selector_pred(
-                None,
-                &sample_sql::window_predicate(lower_excl, upper_incl),
-                &sample_sql::subquery_predicate(&ids),
-            )
-        });
-        (
-            SelectorFetchPlan::Multi {
-                sql,
-                labels_by,
-                nested: true,
-                window: (lower_excl, upper_incl),
-            },
-            read,
-        )
     }
 
     /// Issue #85 (M6-08c): the fan-out's ONE flat `fingerprint IN (…)`
@@ -3254,15 +3277,7 @@ impl MetricsEngine {
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
-                let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
-                    .labels
-                    .into_iter()
-                    .map(|(fp, name, labels)| (fp, (name, labels)))
-                    .collect();
-                let (rows, hist_rows) = split_paired_multi(got.paired);
-                let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
-                sort_fan_out(&mut series);
-                Ok(series)
+                nameless_series(got)
             }
             SelectorFetchPlan::Multi {
                 sql,
@@ -3499,6 +3514,7 @@ impl MetricsEngine {
             drop_name,
             level_sides,
             again,
+            mem_cap: None,
         });
         Ok(None)
     }
@@ -3871,6 +3887,41 @@ impl MetricsEngine {
                     runs,
                 })
             }
+            PendingPush::Mem {
+                self_pos,
+                selector,
+                shape,
+                sql,
+                cap,
+            } => {
+                // Issue #904 part 6: each row charged as it arrives; the
+                // cap and the route judged after the stream.
+                let _statement = match &self.statement_probe {
+                    Some(p) => Some(p.enter().await),
+                    None => None,
+                };
+                let mut charge = MemCharge::new(cap);
+                self.dispatch
+                    .fetch_rows_each::<LabelledPairedRow>(sql, &self.series_settings(), |row| {
+                        charge.row(budget, row)
+                    })
+                    .await?;
+                match charge.finish()? {
+                    MemRead::Runs { keys_json, runs } => {
+                        let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
+                            .map_err(ReadError::Promql)?;
+                        Ok(PushResult::Instant {
+                            self_pos,
+                            push,
+                            runs,
+                        })
+                    }
+                    MemRead::Raw(got) => Ok(PushResult::Raw {
+                        selector,
+                        series: nameless_series(got)?,
+                    }),
+                }
+            }
             PendingPush::Range {
                 self_pos,
                 push,
@@ -3879,11 +3930,29 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again,
+                mem_cap,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
-                let chunks = match sql {
-                    Some(sql) => vec![(
+                let chunks = match (sql, mem_cap) {
+                    // Issue #904 part 6: statement R inside it; each row
+                    // charged as it arrives, the cap judged after.
+                    (Some(sql), Some(cap)) => {
+                        let _statement = match &self.statement_probe {
+                            Some(p) => Some(p.enter().await),
+                            None => None,
+                        };
+                        let mut charge = RangeCharge::new(cap);
+                        self.dispatch
+                            .fetch_rows_each::<super::grouped_rows::RangeAggRow>(
+                                sql,
+                                &self.series_settings(),
+                                |row| charge.row(budget, row),
+                            )
+                            .await?;
+                        vec![(0u32, charge.finish()?)]
+                    }
+                    (Some(sql), None) => vec![(
                         0u32,
                         self.fetch_rows_with::<super::grouped_rows::RangeAggRow>(
                             sql,
@@ -3892,7 +3961,7 @@ impl MetricsEngine {
                         )
                         .await?,
                     )],
-                    None => Vec::new(),
+                    (None, _) => Vec::new(),
                 };
                 Ok(PushResult::Range {
                     self_pos,
@@ -5382,6 +5451,10 @@ fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
         SelectorFetchPlan::Fallback { sql, .. } => {
             e.push("sample_fetch", sql.clone(), None);
         }
+        // Issue #904 part 6: a name-less node's fallback is part 5's read.
+        SelectorFetchPlan::Nameless { sql, .. } => {
+            e.push("sample_fetch", sql.clone(), None);
+        }
         // Part 4: a `Level` side's fallback is the level route, whose
         // pieces reach explain when it runs.
         _ => {}
@@ -5530,11 +5603,29 @@ enum PendingPush {
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
+        /// Issue #904 part 6: `sql` reads statement R inside it, under
+        /// this series cap.
+        mem_cap: Option<u64>,
+    },
+    /// Issue #904 part 6: a shape-B node over a selector with no metric
+    /// name, as one statement that chooses its route itself.
+    Mem {
+        self_pos: usize,
+        selector: SelectorId,
+        shape: super::grouped::GroupedShape,
+        sql: String,
+        cap: u64,
     },
 }
 
 /// A [`PendingPush`] whose statements have run.
 enum PushResult {
+    /// Issue #904 part 6: a [`PendingPush::Mem`] node whose statement took
+    /// the raw route: its selector's series, evaluated here.
+    Raw {
+        selector: SelectorId,
+        series: Vec<FetchedSeries>,
+    },
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
@@ -5917,6 +6008,8 @@ async fn nodes_offloaded(
                     self_pos,
                     super::grouped::instant_node(&push, vec![runs], &token)?,
                 )),
+                // Taken out by the caller: its series are in the data.
+                PushResult::Raw { .. } => {}
                 PushResult::Range {
                     self_pos,
                     push,
@@ -6162,6 +6255,26 @@ enum MemRead {
     Raw(Labelled),
 }
 
+/// Today's `OverCardinality` for `matched` series past `cap`.
+fn over_cardinality(matched: u64, cap: u64) -> ReadError {
+    ReadError::NamelessSelectorUnresolvable {
+        reason: format!(
+            "{:?}",
+            super::labels::FallbackReason::OverCardinality {
+                matched: usize::try_from(matched).unwrap_or(usize::MAX),
+                cap,
+            }
+        ),
+    }
+}
+
+/// The error of a statement that returned no sentinel row.
+fn no_sentinel() -> ReadError {
+    ReadError::NamelessSelectorUnresolvable {
+        reason: "issue #904 part 6: the pushed statement returned no series count".into(),
+    }
+}
+
 /// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
 /// read and charged one at a time as they arrive. A run or sample row is
 /// charged once; a label row and the sentinel never are.
@@ -6169,7 +6282,8 @@ struct MemCharge {
     cap: u64,
     /// The sentinel's `(series_n, groups_n, keys text)`.
     sentinel: Option<(u64, u64, String)>,
-    runs: Vec<(u32, u32, u32, f64, u8)>,
+    /// Each run with its group index still in the `fingerprint` column.
+    runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
     got: Labelled,
 }
 
@@ -6187,15 +6301,80 @@ impl MemCharge {
         }
     }
 
-    fn row(&mut self, _budget: &SampleBudget, _row: LabelledPairedRow) -> Result<(), ReadError> {
+    fn row(&mut self, budget: &SampleBudget, row: LabelledPairedRow) -> Result<(), ReadError> {
+        match row.arm {
+            6 => {
+                let text = row
+                    .h
+                    .into_iter()
+                    .next()
+                    .map(|x| x.labels)
+                    .unwrap_or_default();
+                // Both counts are lengths, so whole and non-negative.
+                self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
+            }
+            2 => {
+                let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
+                    ReadError::NamelessSelectorUnresolvable {
+                        reason: "issue #904 part 5: a label row without its text".into(),
+                    }
+                })?;
+                let (name, labels) = nameless_label_row(&text)?;
+                self.got.labels.push((row.fingerprint, name, labels));
+            }
+            5 => {
+                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
+                // `t` is `gi_start · 2³² + gi_end`.
+                self.runs.push((
+                    row.fingerprint,
+                    (row.t >> 32) as u32,
+                    (row.t & 0xFFFF_FFFF) as u32,
+                    row.v,
+                    flags,
+                ));
+            }
+            _ => {
+                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                self.got.paired.push(PairedSampleRow {
+                    arm: row.arm,
+                    fingerprint: row.fingerprint,
+                    t: row.t,
+                    v: row.v,
+                    h: row.h.into_iter().map(|x| x.hist).collect(),
+                });
+            }
+        }
         Ok(())
     }
 
     /// After the stream: today's `OverCardinality` past the cap, else the
     /// route's rows.
     fn finish(self) -> Result<MemRead, ReadError> {
-        let _ = (self.cap, self.sentinel, self.runs);
-        Ok(MemRead::Raw(self.got))
+        let (series_n, groups_n, keys_json) = self.sentinel.ok_or_else(no_sentinel)?;
+        if series_n > self.cap {
+            return Err(over_cardinality(series_n, self.cap));
+        }
+        if series_n < 2 * groups_n {
+            return Ok(MemRead::Raw(self.got));
+        }
+        // The group index, read back from the `UInt128` column it rode in.
+        let gid_of: HashMap<Fingerprint, u32> = (0..u32::try_from(groups_n).unwrap_or(u32::MAX))
+            .map(|g| (Fingerprint::from_raw(u128::from(g)), g))
+            .collect();
+        let runs = self
+            .runs
+            .into_iter()
+            .map(|(fp, gi_start, gi_end, agg, flags)| {
+                gid_of
+                    .get(&fp)
+                    .map(|gid| (*gid, gi_start, gi_end, agg, flags))
+                    .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                        reason: "issue #904 part 6: a run outside the statement's groups".into(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MemRead::Runs { keys_json, runs })
     }
 }
 
@@ -6224,19 +6403,63 @@ impl RangeCharge {
 
     fn row(
         &mut self,
-        _budget: &SampleBudget,
+        budget: &SampleBudget,
         row: super::grouped_rows::RangeAggRow,
     ) -> Result<(), ReadError> {
+        if super::grouped::is_series_sentinel(&row.gid) {
+            // A count, so whole and non-negative.
+            self.series_n = Some(row.agg.unwrap_or(0.0) as u64);
+            if std::mem::take(&mut self.hist_waiting) {
+                self.charge_histograms(budget)?;
+            }
+        } else if super::grouped::is_histogram_sentinel(&row.gid) {
+            if self.series_n.is_some() {
+                self.charge_histograms(budget)?;
+            } else {
+                self.hist_waiting = true;
+            }
+        } else {
+            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+        }
         self.rows.push(row);
+        Ok(())
+    }
+
+    /// The histogram-count row, charged as today's statement charged it:
+    /// only where today sent one, with some series and none past the cap.
+    fn charge_histograms(&self, budget: &SampleBudget) -> Result<(), ReadError> {
+        if self.series_n.is_some_and(|n| n > 0 && n <= self.cap) {
+            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+        }
         Ok(())
     }
 
     /// After the stream: today's `OverCardinality` past the cap, no rows
     /// when no series matched, else the node's rows.
     fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, ReadError> {
-        let _ = (self.cap, self.series_n, self.hist_waiting);
+        let series_n = self.series_n.ok_or_else(no_sentinel)?;
+        if series_n > self.cap {
+            return Err(over_cardinality(series_n, self.cap));
+        }
+        if series_n == 0 {
+            return Ok(Vec::new());
+        }
         Ok(self.rows)
     }
+}
+
+/// Issue #904 part 5: a name-less read's series from its sample rows and
+/// each series' name and labels.
+fn nameless_series(got: Labelled) -> Result<Vec<FetchedSeries>, ReadError> {
+    let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
+        .labels
+        .into_iter()
+        .map(|(fp, name, labels)| (fp, (name, labels)))
+        .collect();
+    let (rows, hist_rows) = split_paired_multi(got.paired);
+    let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+    sort_fan_out(&mut series);
+    Ok(series)
 }
 
 /// Issue #904 part 5: the name and label set of one name-less label row,
@@ -7261,7 +7484,8 @@ mod tests {
         let err = got.expect_err("the third charge passes the budget");
         assert!(refused(&err), "{err:?}");
         assert_eq!(polls.get(), 4);
-        assert_eq!(budget.used(), 2);
+        // Two admitted, and the refused third: the counter counts each try.
+        assert_eq!(budget.used(), 3);
 
         // Over the cap: nothing charged, today's error after the stream.
         let budget = SampleBudget::new(2);
@@ -7334,7 +7558,7 @@ mod tests {
         let err = got.expect_err("the third run passes the budget");
         assert!(refused(&err), "{err:?}");
         assert_eq!(polls.get(), 5);
-        assert_eq!(budget.used(), 2);
+        assert_eq!(budget.used(), 3);
     }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;

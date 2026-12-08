@@ -1026,7 +1026,6 @@ async fn started_since(fx: &Fixture, marker: &str) -> Vec<String> {
          WHERE current_database = '{}' AND type = 'QueryStart' AND query_kind = 'Select' \
            AND query_start_time_microseconds >= toDateTime64('{marker}', 6) \
            AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%now64(6)%' \
-           AND query NOT LIKE '%count() FROM metric_%' \
          ORDER BY query_start_time_microseconds",
         fx.db
     );
