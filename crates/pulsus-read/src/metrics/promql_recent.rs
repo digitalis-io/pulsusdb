@@ -646,12 +646,7 @@ fn now_ms() -> i64 {
 }
 
 fn label_bytes(labels: &Labels) -> u64 {
-    (labels.0.capacity() * size_of::<(String, String)>()
-        + labels
-            .0
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>()) as u64
+    labels.held_bytes() as u64
 }
 
 fn name_bytes(name: &Option<String>) -> u64 {
@@ -1917,6 +1912,57 @@ mod tests {
         );
     }
 
+    /// **T2.5 (issue #964)**: the merged series' charge for 50 series of
+    /// 13 labels is at most the figure recorded before label sets were
+    /// shared.
+    #[test]
+    fn the_merge_charge_does_not_rise_with_shared_label_sets() {
+        const BASE: u64 = 70_370;
+        let name = "container_memory_working_set_bytes";
+        let mut rows = Vec::new();
+        let mut labels = HashMap::new();
+        for i in 0..50 {
+            let pod = format!("svc-{i:03}-5d8f7c9b4-x2k9p");
+            let container = format!("ctr-{i}");
+            let id = format!("/kubepods.slice/kubepods-burstable.slice/pod{i:032}.slice");
+            let node = format!("node-{}", i % 6);
+            let set = LabelSet::from_verbatim(
+                [
+                    ("cluster", "dev"),
+                    ("container", container.as_str()),
+                    ("endpoint", "https-metrics"),
+                    ("id", id.as_str()),
+                    ("image", "registry.example.com/team/app:v1.2.3"),
+                    ("instance", node.as_str()),
+                    ("job", "kubelet"),
+                    ("metrics_path", "/metrics/cadvisor"),
+                    ("name", container.as_str()),
+                    ("namespace", "team-07-apps"),
+                    ("node", node.as_str()),
+                    ("pod", pod.as_str()),
+                    ("service", "kubelet"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect::<Vec<_>>(),
+            );
+            let fp = pulsus_model::series_fingerprint(name, &set);
+            rows.push(SampleRow {
+                fingerprint: fp,
+                unix_milli: 600_000,
+                value: 3.0,
+            });
+            labels.insert(fp, set);
+        }
+        rows.sort_by_key(|r| r.fingerprint);
+        let series =
+            super::super::exec::group_merged_rows(rows, vec![], &labels, name).expect("merge");
+        assert_eq!(series.len(), 50);
+        assert!(series.iter().all(|s| s.labels.0.len() == 13));
+        let merged = merged_bytes(&series);
+        assert!(merged <= BASE, "{merged} B against {BASE} B");
+    }
+
     /// A float row.
     fn q5_float(fp: u128, t: i64, v: f64) -> SampleRow {
         SampleRow {
@@ -2063,11 +2109,26 @@ mod tests {
             // offsets' bookkeeping, a few entries per source.
             let scratch =
                 (60 * size_of::<SampleRow>() + 3 * size_of::<HistSampleRow>()) as i64 + 1_024;
+            // Issue #964: what each label set holds beyond its charge, which
+            // the charge leaves out: the shared block's two counts and
+            // vector header, and the spare capacity of its pairs and text.
+            let uncharged: i64 = series
+                .iter()
+                .map(|s| {
+                    let l = &s.labels.0;
+                    (2 * size_of::<usize>()
+                        + size_of::<Vec<(String, String)>>()
+                        + (l.capacity() - l.len()) * size_of::<(String, String)>()
+                        + l.iter()
+                            .map(|(k, v)| k.capacity() - k.len() + v.capacity() - v.len())
+                            .sum::<usize>()) as i64
+                })
+                .sum();
             assert!(
-                peak <= output + scratch,
+                peak <= output + uncharged + scratch,
                 "histograms {with_hists}: the merge's peak {peak} B beyond its input, \
-                 against its output {output} B and one series' scratch {scratch} B \
-                 (the rows are {rows} B)"
+                 against its output {output} B, its labels' uncharged {uncharged} B and \
+                 one series' scratch {scratch} B (the rows are {rows} B)"
             );
         }
     }

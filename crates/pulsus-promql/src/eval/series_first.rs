@@ -133,6 +133,14 @@ fn series_values(
 ) -> Result<Option<()>, PromqlError> {
     let mut annos = Annotations::new();
     let (mut lo, mut hi) = (0usize, 0usize);
+    // Issue #964: `rate` and `increase` find the series' counter drops
+    // once; `d` is the first position in `drops` holding a `j > lo`.
+    let drops = if matches!(func, Func::Range(RangeFn::Rate | RangeFn::Increase)) {
+        super::window::drops(samples)
+    } else {
+        Vec::new()
+    };
+    let mut d = 0usize;
     let mut k = 0usize;
     let mut t = p.start_ms;
     while t <= p.end_ms {
@@ -155,6 +163,38 @@ fn series_values(
         #[cfg(test)]
         super::tests::sf_probe::window();
         let value = match func {
+            Func::Range(r @ (RangeFn::Rate | RangeFn::Increase | RangeFn::Delta)) => {
+                // `summarize_counter` then `finish_extrapolated`, the step
+                // arm's float branch, with the corrections taken from the
+                // drops found once.
+                while d < drops.len() && drops[d] <= lo {
+                    d += 1;
+                }
+                match (window.first(), window.last()) {
+                    (Some(first), Some(last)) => {
+                        let is_counter = r != RangeFn::Delta;
+                        let mut w = super::window::WindowSummary::empty(
+                            hi - lo,
+                            (first.t_ms, first.v),
+                            (last.t_ms, last.v),
+                        );
+                        if is_counter {
+                            w.corrections =
+                                super::window::corrections(samples, &drops[d..], lo, hi);
+                        }
+                        super::window::finish_extrapolated(
+                            &w,
+                            range,
+                            lower,
+                            eff_t,
+                            is_counter,
+                            r == RangeFn::Rate,
+                        )
+                        .map(Some)
+                    }
+                    _ => None,
+                }
+            }
             Func::Range(r) => hist_range_fns::eval_range_fn_hist(
                 r,
                 window,
@@ -508,7 +548,7 @@ fn without_metadata(labels: &Labels) -> Cow<'_, Labels> {
         .iter()
         .any(|(k, _)| METADATA_LABEL_KEYS.contains(&k.as_str()))
     {
-        Cow::Owned(Labels(
+        Cow::Owned(Labels::from_vec(
             labels
                 .0
                 .iter()

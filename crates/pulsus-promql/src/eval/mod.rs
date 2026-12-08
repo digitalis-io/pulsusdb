@@ -362,16 +362,10 @@ fn map_table_bytes(capacity: usize, slot: usize) -> usize {
 }
 
 /// Issue #917: what a series' labels and name hold, as the memory route
-/// counts them: the pair slots by capacity, each key's and value's
-/// capacity, and the name's.
+/// counts them: [`Labels::held_bytes`] (by length, issue #964) and the
+/// name's capacity.
 fn held_label_bytes(labels: &Labels, name: Option<&String>) -> usize {
-    labels.0.capacity() * std::mem::size_of::<(String, String)>()
-        + labels
-            .0
-            .iter()
-            .map(|(k, v)| k.capacity() + v.capacity())
-            .sum::<usize>()
-        + name.map_or(0, String::capacity)
+    labels.held_bytes() + name.map_or(0, String::capacity)
 }
 
 /// Evaluates `plan` against `data` — pure, no I/O. Returns the value
@@ -897,9 +891,15 @@ pub(crate) const METADATA_LABEL_KEYS: [&str; 2] = ["__type__", "__unit__"];
 /// `--enable-feature=promql-delayed-name-removal` so live parity is
 /// validated under matching flag state (#86 adjudication).
 fn strip_metadata_labels(drop_name: bool, labels: &mut Labels) {
-    if drop_name {
-        labels
+    // Issue #964: copied only when a metadata label is there to remove.
+    if drop_name
+        && labels
             .0
+            .iter()
+            .any(|(k, _)| METADATA_LABEL_KEYS.contains(&k.as_str()))
+    {
+        labels
+            .make_mut()
             .retain(|(k, _)| !METADATA_LABEL_KEYS.contains(&k.as_str()));
     }
 }
@@ -10898,6 +10898,11 @@ mod tests {
         #[global_allocator]
         static METER: Meter = Meter;
 
+        /// The bytes this thread has allocated and not freed.
+        pub fn live() -> i64 {
+            LIVE.get()
+        }
+
         /// Starts watching, with the bound holding `held`.
         pub fn watch(held: u64) {
             WATCH.set(Some((LIVE.get(), held)));
@@ -10967,16 +10972,10 @@ mod tests {
         }
     }
 
-    /// What `label_bytes` counts for a series' labels and name: the pair
-    /// slots by capacity, each key's and value's capacity, and the name's.
+    /// What `label_bytes` counts for a series' labels and name:
+    /// [`Labels::held_bytes`] and the name's capacity.
     pub(super) fn p1_label_bytes(labels: &Labels, name: Option<&String>) -> u64 {
-        (labels.0.capacity() * std::mem::size_of::<(String, String)>()
-            + labels
-                .0
-                .iter()
-                .map(|(k, v)| k.capacity() + v.capacity())
-                .sum::<usize>()
-            + name.map_or(0, String::capacity)) as u64
+        (labels.held_bytes() + name.map_or(0, String::capacity)) as u64
     }
 
     /// P1's input: two float series of 20 samples every 5 s from 100 s, and
@@ -12283,4 +12282,385 @@ mod tests {
         let over = ByteBound::new(200, 100, 1_000);
         assert_eq!(over.crossed_at(), Some(200), "a base past the threshold");
     }
+
+    // -- issue #964 part 1: label sets shared, counter drops found once --
+
+    /// Series by metric name (`""` for a selector without one).
+    type ByName<'a> = Vec<(&'a str, Vec<FetchedSeries>)>;
+
+    /// The plan of `q` on `p`, each selector given the series listed under
+    /// its metric name.
+    fn planned_named(q: &str, p: PlanParams, by_name: &ByName<'_>) -> (QueryPlan, SeriesData) {
+        let planned = plan(&crate::parser::parse(q).unwrap(), p).expect("plan");
+        let mut data = SeriesData::new();
+        for sel in &planned.selectors {
+            let name = sel.metric_name.as_deref().unwrap_or("");
+            let (_, series) = by_name
+                .iter()
+                .find(|(n, _)| *n == name)
+                .expect("series for the selector");
+            data.insert(sel.id, series.clone());
+        }
+        (planned, data)
+    }
+
+    /// `q` through `evaluate_counted` and through the step loop, with the
+    /// counter-drop comparisons each made.
+    fn sf_compared(q: &str, planned: &QueryPlan, data: &SeriesData) -> (Routed, u64, u64) {
+        window::drop_probe::take();
+        let new = evaluate_counted(planned, data);
+        let new_compared = window::drop_probe::take();
+        let old = evaluate_step_loop(planned, data);
+        let old_compared = window::drop_probe::take();
+        assert_eq!(
+            sf_projection(q, &new),
+            sf_projection(q, &old),
+            "{q}: evaluate and the step loop"
+        );
+        (new, new_compared, old_compared)
+    }
+
+    /// **T4.1 (issue #964)**: the series-first route compares each adjacent
+    /// pair of a series once, not once per window.
+    #[test]
+    fn counter_drops_are_found_once_per_series() {
+        let q = "sum(increase(m[5m]))";
+        let samples = (0..100i64)
+            .map(|k| s(k * 15_000, (k % 7) as f64 + (k / 7) as f64 * 0.5))
+            .collect();
+        let (planned, data) = planned_over(
+            q,
+            params(300_000, 900_000, 15_000),
+            vec![series(1, &[("job", "a")], samples)],
+        );
+        let (r, new, old) = sf_compared(q, &planned, &data);
+        let (_, counts, _) = r.expect("evaluates");
+        assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+        assert_eq!(new, 99, "one comparison per adjacent pair");
+        assert!(old > 41 * 19, "the step loop walks each window: {old}");
+    }
+
+    /// The three series of T4.2, stale markers included: a repeating
+    /// pattern with drops, NaN and `-0.0`; the same shifted below zero;
+    /// the pattern with a stale marker every 9 samples.
+    fn drops_fixture() -> Vec<FetchedSeries> {
+        const PATTERN: [f64; 15] = [
+            10.0,
+            11.0,
+            12.0,
+            5.0,
+            6.0,
+            7.0,
+            1.0,
+            2.0,
+            3.0,
+            0.5,
+            -0.0,
+            4.0,
+            f64::NAN,
+            5.0,
+            2.0,
+        ];
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let make = |f: &dyn Fn(usize) -> f64| -> Vec<Sample> {
+            (0..120usize).map(|k| s(k as i64 * 15_000, f(k))).collect()
+        };
+        vec![
+            series(1, &[("job", "a"), ("i", "1")], make(&|k| PATTERN[k % 15])),
+            series(
+                2,
+                &[("job", "a"), ("i", "2")],
+                make(&|k| PATTERN[k % 15] - 13.5),
+            ),
+            series(
+                3,
+                &[("job", "b"), ("i", "3")],
+                make(&|k| if k % 9 == 8 { stale } else { PATTERN[k % 15] }),
+            ),
+        ]
+    }
+
+    /// **T4.2 (issue #964)**: `rate`, `increase` and `delta` answer on the
+    /// series-first route as on the step loop, at the root and under an
+    /// aggregate, with drops at every window offset.
+    #[test]
+    fn rate_increase_delta_answer_as_the_step_loop() {
+        let p = params(0, 1_800_000, 15_000);
+        for f in ["rate", "increase", "delta"] {
+            let q = format!("{f}(m[1m])");
+            let (planned, data) = planned_over(&q, p, drops_fixture());
+            let (_, counts) = sf_both(&q, &planned, &data);
+            assert_eq!(counts.series_first_roots, 1, "{q}: root taken");
+            let q = format!("sum by (job) ({f}(m[1m]))");
+            let (planned, data) = planned_over(&q, p, drops_fixture());
+            let (_, counts) = sf_both(&q, &planned, &data);
+            assert_eq!(counts.series_first_nodes, 1, "{q}: prepared");
+        }
+    }
+
+    /// **T4.3 (issue #964)**: each window's correction list, from the drops
+    /// found once, is `summarize_counter`'s, element for element.
+    #[test]
+    fn each_windows_corrections_are_summarize_counters() {
+        for fetched in drops_fixture() {
+            let samples: Vec<Sample> = fetched
+                .samples
+                .iter()
+                .filter(|x| !x.is_stale())
+                .cloned()
+                .collect();
+            let drops = window::drops(&samples);
+            for lo in 0..samples.len() {
+                for hi in lo + 1..=(lo + 6).min(samples.len()) {
+                    let got: Vec<u64> = window::corrections(&samples, &drops, lo, hi)
+                        .iter()
+                        .map(|c| c.to_bits())
+                        .collect();
+                    let want: Vec<u64> = window::summarize_counter(&samples[lo..hi])
+                        .expect("a window")
+                        .corrections
+                        .iter()
+                        .map(|c| c.to_bits())
+                        .collect();
+                    assert_eq!(got, want, "series {:?}, [{lo}, {hi})", fetched.labels);
+                }
+            }
+        }
+    }
+
+    /// **T4.5 (issue #964)**: a drop whose pair straddles the window start
+    /// is not a correction.
+    #[test]
+    fn a_drop_straddling_the_window_start_is_not_a_correction() {
+        let q = "increase(m[45s])";
+        let samples = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0]
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| s((k as i64 + 1) * 15_000, v))
+            .collect();
+        let (planned, data) = planned_over(
+            q,
+            params(45_000, 90_000, 15_000),
+            vec![series(1, &[("job", "a")], samples)],
+        );
+        let (r, new, _) = sf_compared(q, &planned, &data);
+        let (QueryValue::Matrix(m), counts, _) = r.expect("evaluates") else {
+            panic!("a matrix");
+        };
+        assert_eq!(counts.series_first_roots, 1, "{q}: root taken");
+        let at_90 = m[0]
+            .points
+            .iter()
+            .find(|p| p.t_ms == 90_000)
+            .expect("a point at 90 s");
+        assert_eq!(at_90.v.to_bits(), 3.0f64.to_bits(), "(3 - 1) x 45/30");
+        assert_eq!(new, 5, "one comparison per adjacent pair");
+    }
+
+    /// **T4.4 (issue #964)**: corrections are added in time order, which
+    /// reaches the value at `2^54`.
+    #[test]
+    fn corrections_are_added_in_time_order() {
+        let q = "increase(m[1m])";
+        let big = 2f64.powi(54);
+        let samples = vec![
+            s(15_000, big),
+            s(30_000, 0.0),
+            s(45_000, 1.0),
+            s(60_000, 0.0),
+        ];
+        let (planned, data) = planned_over(
+            q,
+            params(60_000, 60_000, 15_000),
+            vec![series(1, &[("job", "a")], samples)],
+        );
+        let (r, new, _) = sf_compared(q, &planned, &data);
+        let (_, counts, _) = r.as_ref().expect("evaluates");
+        assert_eq!(counts.series_first_roots, 1, "{q}: root taken");
+        let got: Vec<u64> = sf_values(&r).iter().map(|v| v.to_bits()).collect();
+        assert_eq!(got, vec![(1.0 * (60.0 / 45.0f64)).to_bits()]);
+        assert_eq!(new, 3, "one comparison per adjacent pair");
+    }
+
+    /// **T2.1 (issue #964)**: a label set's clone shares its pairs, and a
+    /// write to a clone leaves the original as it was.
+    #[test]
+    fn a_label_set_clone_shares_its_pairs() {
+        let a = Labels::new((0..10).map(|i| (format!("k{i}"), format!("v{i}"))));
+        let before = alloc_meter::live();
+        let b = a.clone();
+        let after = alloc_meter::live();
+        assert_eq!(after, before, "a clone allocates nothing");
+        let mut c = a.clone();
+        c.set(String::from("z"), "1".into());
+        assert_eq!(a.0.len(), 10, "the original keeps its pairs");
+        assert_eq!(a.get("z"), None, "the original has no z");
+        assert_eq!(c.get("z"), Some("1"));
+        assert_eq!(b, a);
+    }
+
+    /// **T2.2 (issue #964)**: `label_replace` rewrites each step's copy,
+    /// never the fetched series' shared labels.
+    #[test]
+    fn label_replace_never_rewrites_the_fetched_labels() {
+        let q = r#"label_replace(m, "src", "x$1", "src", "(.*)")"#;
+        let samples = (0..4i64).map(|k| s(k * 15_000, k as f64)).collect();
+        let (planned, data) = planned_over(
+            q,
+            params(0, 45_000, 15_000),
+            vec![series(1, &[("src", "a")], samples)],
+        );
+        let (r, _) = sf_both(q, &planned, &data);
+        let Ok((QueryValue::Matrix(m), _, _)) = r else {
+            panic!("a matrix: {r:?}");
+        };
+        assert_eq!(m.len(), 1, "one series: {m:?}");
+        assert_eq!(
+            m[0].labels,
+            Labels::new([("src".to_string(), "xa".to_string())])
+        );
+        assert_eq!(m[0].points.len(), 4, "every step");
+    }
+
+    /// **T2.3 (issue #964)**: the errors of a duplicate label set, a
+    /// many-to-many match and a `group_left` with two equal outputs are
+    /// today's text on both routes.
+    #[test]
+    fn duplicate_errors_keep_their_text() {
+        let p = params(0, 30_000, 15_000);
+        let every = |v: f64| (0..3i64).map(|k| s(k * 15_000, v)).collect::<Vec<_>>();
+        let cases: [(&str, ByName<'_>, &str); 3] = [
+            (
+                r#"label_replace(m, "a", "z", "a", ".*")"#,
+                vec![(
+                    "m",
+                    vec![
+                        series(1, &[("a", "1"), ("b", "x")], every(1.0)),
+                        series(2, &[("a", "2"), ("b", "x")], every(2.0)),
+                    ],
+                )],
+                T2_3_LABEL_REPLACE,
+            ),
+            (
+                "a * on (job) b",
+                vec![
+                    (
+                        "a",
+                        vec![series(1, &[("job", "x"), ("i", "1")], every(1.0))],
+                    ),
+                    (
+                        "b",
+                        vec![
+                            series(2, &[("job", "x"), ("i", "1")], every(2.0)),
+                            series(3, &[("job", "x"), ("i", "2")], every(3.0)),
+                        ],
+                    ),
+                ],
+                T2_3_MANY_TO_MANY,
+            ),
+            (
+                r#"{__name__=~"a1|a2"} * on (job) group_left b"#,
+                vec![
+                    (
+                        "",
+                        vec![
+                            named_series("a1", 1, &[("job", "x")], every(1.0)),
+                            named_series("a2", 2, &[("job", "x")], every(2.0)),
+                        ],
+                    ),
+                    ("b", vec![series(3, &[("job", "x")], every(3.0))]),
+                ],
+                T2_3_GROUP_LEFT,
+            ),
+        ];
+        for (q, by_name, want) in cases {
+            let (planned, data) = planned_named(q, p, &by_name);
+            let (r, _) = sf_both(q, &planned, &data);
+            let Err(e) = r else {
+                panic!("{q}: an error: {r:?}");
+            };
+            assert_eq!(e.to_string(), want, "{q}");
+        }
+    }
+
+    /// T2.3's error texts, recorded before label sets were shared.
+    const T2_3_LABEL_REPLACE: &str = "vector cannot contain metrics with the same labelset";
+    const T2_3_MANY_TO_MANY: &str = "found duplicate series for the match group {job=\"x\"} \
+        on the right hand-side of the operation: \
+        [{__name__=\"b\", i=\"2\", job=\"x\"}, {__name__=\"b\", i=\"1\", job=\"x\"}];\
+        many-to-many matching not allowed: matching labels must be unique on one side";
+    const T2_3_GROUP_LEFT: &str =
+        "multiple matches for labels: grouping labels must ensure unique matches";
+
+    /// **T2.4 (issue #964)**: two distinct warnings in one range query
+    /// arrive through `evaluate` in today's order and text.
+    #[test]
+    fn two_warnings_keep_their_order_and_text() {
+        let q = "sum(h) or rate(g_total[1m])";
+        let floats = (0..7i64).map(|k| s(k * 15_000, k as f64)).collect();
+        let hists = (0..7i64).map(|k| Sample::hist(k * 15_000, h1())).collect();
+        let mixed = (0..7i64)
+            .map(|k| {
+                if k % 2 == 0 {
+                    s(k * 15_000, k as f64)
+                } else {
+                    Sample::hist(k * 15_000, h1())
+                }
+            })
+            .collect();
+        let (planned, data) = planned_named(
+            q,
+            params(60_000, 90_000, 15_000),
+            &vec![
+                (
+                    "h",
+                    vec![
+                        series(1, &[("job", "f")], floats),
+                        series(2, &[("job", "h")], hists),
+                    ],
+                ),
+                ("g_total", vec![series(3, &[("job", "g")], mixed)]),
+            ],
+        );
+        let (_, annotations) = super::evaluate(&planned, &data).expect("evaluates");
+        let (warnings, infos) = annotations.as_strings(q, 10, 10);
+        assert_eq!(warnings, T2_4_WARNINGS.to_vec());
+        assert!(infos.is_empty(), "{infos:?}");
+    }
+
+    /// T2.4's warnings, recorded before label sets were shared.
+    const T2_4_WARNINGS: [&str; 2] = [
+        "PromQL warning: encountered a mix of histograms and floats for aggregation (1:5)",
+        "PromQL warning: encountered a mix of histograms and floats for metric name \"g_total\" (1:16)",
+    ];
+
+    /// **T2.5 (issue #964)**: the memory route's charge for each query is
+    /// at most the figure recorded before label sets were shared.
+    #[test]
+    fn no_charge_rises_with_shared_label_sets() {
+        let p = params_exp(0, 300_000, 15_000);
+        for (q, base) in T2_5_CHARGES {
+            let (planned, data) = planned_over(q, p, fixture_fq());
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+            evaluate_cancellable(
+                &planned,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            )
+            .expect("evaluates");
+            assert!(
+                bound.held() <= base,
+                "{q}: {} B against {base} B",
+                bound.held()
+            );
+        }
+    }
+
+    /// T2.5's charges, recorded before label sets were shared.
+    const T2_5_CHARGES: [(&str, u64); 4] = [
+        ("m", 45_494),
+        ("m * 1", 43_318),
+        ("sum by (job) (rate(m[1m]))", 25_500),
+        (r#"label_replace(m, "dst", "$1", "job", "(.*)")"#, 49_518),
+    ];
 }

@@ -6859,7 +6859,7 @@ pub(super) fn to_promql_labels(ls: &LabelSet) -> Labels {
 /// `labels_object_json` renders through a `serde_json::Map` (a `BTreeMap`),
 /// which always re-sorts keys, `__name__` included.
 fn with_metric_name(labels: Labels, metric_name: Option<String>) -> Vec<(String, String)> {
-    let mut pairs = labels.0;
+    let mut pairs = labels.into_vec();
     if let Some(name) = metric_name {
         pairs.push(("__name__".to_string(), name));
     }
@@ -8228,7 +8228,7 @@ mod tests {
     fn to_promql_labels_converts_and_sorts() {
         let labels = to_promql_labels(&ls(&[("job", "api"), ("env", "prod")]));
         assert_eq!(
-            labels.0,
+            *labels.0,
             vec![
                 ("env".to_string(), "prod".to_string()),
                 ("job".to_string(), "api".to_string()),

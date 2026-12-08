@@ -1854,7 +1854,7 @@ mod tests {
         m.into_iter()
             .map(|s| {
                 (
-                    s.labels.0,
+                    s.labels.into_vec(),
                     s.points
                         .into_iter()
                         .map(|p| (p.t_ms, p.v.to_bits()))

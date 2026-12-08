@@ -509,7 +509,7 @@ fn answer_from_result(r: QueryResult) -> Answer {
 /// against an independent copy rather than against itself.
 fn answer_from_value(v: QueryValue) -> Answer {
     fn labels_of(l: Labels, name: Option<String>) -> Vec<(String, String)> {
-        let mut pairs = l.0;
+        let mut pairs = l.into_vec();
         if let Some(n) = name {
             pairs.push(("__name__".to_string(), n));
         }

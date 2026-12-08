@@ -119,7 +119,7 @@ apart, §6), all joined by `UNION ALL` into one statement. Each part returns:
 | `open` | `Array(Tuple(String, UInt32))` | (provider, `YYYYMM`) of each billing period read whose end is after `{W}` |
 
 `crates/pulsus-read/src/costql/exec.rs` turns each leaf's rows into a `PushedNode`
-(`crates/pulsus-promql/src/value.rs:349`) installed at the leaf's position, read by the evaluator's `pushed`
+(`crates/pulsus-promql/src/value.rs:377`) installed at the leaf's position, read by the evaluator's `pushed`
 (`crates/pulsus-promql/src/eval/mod.rs:4139`) for an aggregation and by the new `CostInput` arm for a series
 leaf. The amount is multiplied by the overlap before the division: both are `Decimal(…, 0)`, and dividing
 them first would truncate the share.

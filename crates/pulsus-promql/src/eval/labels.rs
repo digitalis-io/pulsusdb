@@ -345,7 +345,7 @@ fn set_or_delete(s: &mut InstantSample, dst: &str, value: String) {
         s.drop_name = false;
         return;
     }
-    let labels = &mut s.labels.0;
+    let labels = s.labels.make_mut();
     match labels.iter().position(|(k, _)| k == dst) {
         Some(i) => {
             if value.is_empty() {
