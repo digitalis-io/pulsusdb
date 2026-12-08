@@ -975,7 +975,7 @@ impl Tagged {
 
 /// The levels from which a counter row also gives a start point (plan
 /// Q9), and under which a counter's raw samples go to the overlay (Q12).
-const START_POINT_FROM_MS: i64 = 720_000;
+pub(crate) const START_POINT_FROM_MS: i64 = 720_000;
 
 /// Whether a route of `use_` at `res_ms` reads its raw samples through
 /// the overlay (plan Q12).

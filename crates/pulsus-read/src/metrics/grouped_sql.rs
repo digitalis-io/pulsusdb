@@ -469,39 +469,65 @@ fn series_windows(gather: &str, carry: &str, range: &str, func: PushedRangeFn) -
 /// a rounded `increase`'s factor (part 4).
 fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
     match func {
-        PushedRangeFn::Rate | PushedRangeFn::Increase => {
-            let factor = if matches!(func, PushedRangeFn::Rate) {
-                format!(
-                    "((sampled + d_start + d_end) / sampled) / (toFloat64({range}) / 1000.) AS factor"
-                )
-            } else {
-                "(sampled + d_start + d_end) / sampled AS factor".to_string()
-            };
-            // Rust's shortest round-trip text of the factor, which the
-            // statement reads back as the same `Float64`.
-            let v = match scale {
-                Some(f) => format!("result * factor * {f:?} AS v"),
-                None => "result * factor AS v".to_string(),
-            };
-            format!(
-                "        i_l - i_f + 1 AS n,\n\
-                 \x20       toFloat64(t_f - (grid_start + gi * grid_step - {range})) / 1000. AS d_start_raw,\n\
-                 \x20       toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n\
-                 \x20       toFloat64(t_l - t_f) / 1000. AS sampled,\n\
-                 \x20       sampled / toFloat64(n - 1) AS avg_dur,\n\
-                 \x20       avg_dur * 1.1 AS threshold,\n\
-                 \x20       if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n\
-                 \x20       if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n\
-                 \x20       if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n\
-                 \x20       if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n\
-                 \x20       {factor},\n\
-                 \x20       {v}"
-            )
-        }
+        PushedRangeFn::Rate | PushedRangeFn::Increase => value_parts(func, range, scale)
+            .concat()
+            .iter()
+            .map(|line| format!("        {line}"))
+            .collect::<Vec<_>>()
+            .join(",\n"),
         PushedRangeFn::Irate => "        st.2.4 AS t_p, st.2.5 AS y_p,\n\
              \x20       if(y_l < y_p, y_l, y_l - y_p) / (toFloat64(t_l - t_p) / 1000.) AS v"
             .to_string(),
     }
+}
+
+/// Issue #967: [`value_text`]'s lines, unindented, cut after `avg_dur`: the
+/// rate or increase arithmetic's two parts, each caller indenting and
+/// joining them. `irate` has no first part; its second is its own lines.
+fn value_parts(func: PushedRangeFn, range: &str, scale: Option<f64>) -> [Vec<String>; 2] {
+    let factor = match func {
+        PushedRangeFn::Rate => format!(
+            "((sampled + d_start + d_end) / sampled) / (toFloat64({range}) / 1000.) AS factor"
+        ),
+        PushedRangeFn::Increase => "(sampled + d_start + d_end) / sampled AS factor".to_string(),
+        PushedRangeFn::Irate => {
+            return [
+                Vec::new(),
+                vec![
+                    "st.2.4 AS t_p, st.2.5 AS y_p".to_string(),
+                    "if(y_l < y_p, y_l, y_l - y_p) / (toFloat64(t_l - t_p) / 1000.) AS v"
+                        .to_string(),
+                ],
+            ];
+        }
+    };
+    // Rust's shortest round-trip text of the factor, which the
+    // statement reads back as the same `Float64`.
+    let v = match scale {
+        Some(f) => format!("result * factor * {f:?} AS v"),
+        None => "result * factor AS v".to_string(),
+    };
+    [
+        vec![
+            "i_l - i_f + 1 AS n".to_string(),
+            format!(
+                "toFloat64(t_f - (grid_start + gi * grid_step - {range})) / 1000. AS d_start_raw"
+            ),
+            "toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw".to_string(),
+            "toFloat64(t_l - t_f) / 1000. AS sampled".to_string(),
+            "sampled / toFloat64(n - 1) AS avg_dur".to_string(),
+        ],
+        vec![
+            "avg_dur * 1.1 AS threshold".to_string(),
+            "if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1".to_string(),
+            "if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero"
+                .to_string(),
+            "if(d_zero < d_start_1, d_zero, d_start_1) AS d_start".to_string(),
+            "if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end".to_string(),
+            factor,
+            v,
+        ],
+    ]
 }
 
 /// Issue #579 part 3: the `gid` of the row that carries the count of
@@ -756,26 +782,38 @@ pub struct SideSql<'a> {
     pub level: Option<LevelRead<'a>>,
 }
 
-/// Issue #579 part 4: `LEVEL_ROWS` — the level table's data rows of
-/// `(lo, hi]` for the selector's series, one row per series with its rows
-/// sorted. Issue #810: read only while the query has no native-histogram
+/// Issue #967: `LEVEL_SCAN` — one row per series of the level's data rows
+/// in `(lo, hi]`, sorted by `t_end`: `e`, each row `(t_end, t_last, last,
+/// inc, steps, starts)`, `steps` the grid's step ends before it and
+/// `starts` its window starts before it. A row with only stale markers
+/// (`t_last = 0`) is left out by the aggregate: in `WHERE` it changed the
+/// scan's PREWHERE and read more bytes. A series with no row left is
+/// dropped. Issue #810: read only while the query has no native-histogram
 /// sample (`hist_n = 0`, D9).
-pub fn level_rows(
+fn level_scan(
     tenant: &Tenant,
     series: &SideSeries<'_>,
-    table: &str,
-    (lo, hi): (i64, i64),
-    built: Option<BuiltCut<'_>>,
+    level: &LevelRead<'_>,
+    range: &str,
 ) -> String {
+    let (lo, hi) = level.served;
+    let table = level.table;
+    let org = tenant.sql_literal();
+    let filter = series.filter(true);
+    let e = format!(
+        "arraySort(groupArrayIf((t_end, t_last, last, inc,
+    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
+    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e"
+    );
     // Issue #836: the scan also returns the level's run rows overlapping the
     // window, so the replica answering a shard's rows answers its built
     // point: each shard's newest run-row end, the minimum over the shards,
     // `lo` when a shard has none; every row carries it.
-    if let Some(BuiltCut { shard, shards }) = built {
-        return format!(
-            "SELECT fingerprint, rows0, built FROM (
-SELECT fingerprint, rows0, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
-SELECT fingerprint, arraySort(arrayMap(x -> (x.1, x.2, x.3, x.4), groupArray((t_end, t_last, last, inc)))) AS rows0,
+    match level.built {
+        Some(BuiltCut { shard, shards }) => format!(
+            "SELECT fingerprint, e, built FROM (
+SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
+SELECT fingerprint, {e},
   if(fingerprint = 0,
      if(length(arrayDistinct(groupArray(shard))) < {shards}, toInt64({lo}),
         arrayMin(arrayMap(h -> arrayMax(arrayFilter((e, k) -> k = h, groupArray(t_end), groupArray(shard))),
@@ -784,96 +822,106 @@ SELECT fingerprint, arraySort(arrayMap(x -> (x.1, x.2, x.3, x.4), groupArray((t_
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
   FROM {table}
-  WHERE kind = 0 AND org_id = {} AND t_end > {lo} AND t_end <= {hi} AND {} AND hist_n = 0
+  WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
      OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
 )
 GROUP BY fingerprint
 )
 )
-WHERE fingerprint != 0",
-            tenant.sql_literal(),
-            series.filter(true),
-        );
+WHERE fingerprint != 0 AND notEmpty(e)"
+        ),
+        None => format!(
+            "SELECT fingerprint, {e}
+FROM {table}
+WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+GROUP BY fingerprint
+HAVING notEmpty(e)"
+        ),
     }
-    format!(
-        "SELECT fingerprint, arraySort(arrayMap(x -> (x.1, x.2, x.3, x.4), groupArray((t_end, t_last, last, inc)))) AS rows0
-FROM (
-  SELECT fingerprint, t_end, t_last, last, inc
-  FROM {table}
-  WHERE kind = 0 AND org_id = {} AND t_end > {lo} AND t_end <= {hi} AND {} AND hist_n = 0
-)
-GROUP BY fingerprint",
-        tenant.sql_literal(),
-        series.filter(true),
-    )
 }
 
-/// Issue #810: `COUNTER_GATHER`'s elements — the route's level's
-/// `LEVEL_ROWS` rows as `(t_end, width, t_last, last, inc)`.
-fn counter_elements(tenant: &Tenant, series: &SideSeries<'_>, level: &LevelRead<'_>) -> String {
-    let built = if level.built.is_some() { ", built" } else { "" };
-    format!(
-        "SELECT fingerprint, arrayMap(r -> (r.1, toInt64({}), r.2, r.3, r.4), rows0) AS es{built}
-FROM (
-{}
-)",
-        level.res_ms,
-        level_rows(tenant, series, level.table, level.served, level.built)
-    )
-}
-
-/// Issue #18 part 2a: `COUNTER_GATHER` — a `Level` arm's points: one
-/// counter (`rollup::counter`) folded over the rows of every level the side
-/// reads and, from 720 s, the raw samples no level covers, each series'
-/// elements in time order. A level row adds its increase; a raw sample its
-/// step from the last value, or itself on a drop; the first row or sample
-/// with a number starts the counter. From 720 s a level row also gives a
-/// start point: the counter before the row (issue #863), or `last − inc`
-/// for the first. Each point carries its element's position and a sub-order
-/// (the start point first), so points at one time keep the fold's order.
-/// Stale markers are dropped and the groups with no point removed last.
-pub fn counter_gather(tenant: &Tenant, series: &SideSeries<'_>, level: &LevelRead<'_>) -> String {
-    let elements = counter_elements(tenant, series, level);
-    // Issue #836: the side's built point, carried to its steps.
-    let (b, out, any) = if level.built.is_some() {
-        (" built,", ", built", ", any(built) AS built")
+/// Issue #967: `LEVEL_STEPS` — a level side's `fingerprint, gi, v`, from
+/// the level rows directly. The counter `c` is one running sum of the
+/// stored `inc` from the first row with a number (`s`); `cv` is a row's
+/// value (its NaN kept). Each row gives its points as tuples `(index, time,
+/// value)`: under 720 s its last point (`lt`, also its first, `ft`); from
+/// 720 s also a start point `(t_end − res + 1, P)`, counted unless it
+/// repeats the point before it. A step's first and last tuple are placed
+/// by the rows' step indexes `e.5`/`e.6` (issue #913 part 5's scatter), its
+/// resets summed after the `arrayJoin`, and the rate or increase
+/// arithmetic split over two SELECTs. With a built point, no step after
+/// it. A level side is `rate` or `increase`.
+fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
+    let range = side.range_ms.to_string();
+    let res = level.res_ms;
+    let scan = level_scan(side.tenant, &side.series, level, &range);
+    let (b, cut) = if level.built.is_some() {
+        (" built,", "\n  WHERE grid_start + gi * grid_step <= built")
     } else {
-        ("", "", "")
+        ("", "")
     };
-    format!(
-        "SELECT fingerprint, arm, raw{out} FROM (
-SELECT fingerprint,{b} toUInt8(0) AS arm,
-  arrayMap(q -> (q.1, q.4), arraySort(arrayFilter(q -> q.4 != {STALE_NAN_DECIMAL}, arrayFlatten(arrayMap((x, i, c) ->
-    if(s = 0 OR i < s,
-       if(isNaN(x.4) AND (x.2 = 0 OR x.3 > 0), [(x.3, i, 1, reinterpretAsUInt64(x.4))], []),
-       multiIf(x.2 > 0 AND x.3 = 0, CAST([], 'Array(Tuple(Int64, UInt64, UInt8, UInt64))'),
-               isNaN(x.4), [(x.3, i, 1, reinterpretAsUInt64(x.4))],
-               x.2 >= 720000, [(x.1 - x.2 + 1, i, 0, reinterpretAsUInt64(if(i > s, cs[i - 1], c - x.5))), (x.3, i, 1, reinterpretAsUInt64(c))],
-               [(x.3, i, 1, reinterpretAsUInt64(c))])),
-    e, arrayEnumerate(e), cs))))) AS raw
-FROM (
-  SELECT fingerprint,{b} e, s,
-    arrayConcat(arrayWithConstant(toUInt64(if(s = 0, length(e), s - 1)), 0.),
-                if(s = 0, CAST([], 'Array(Float64)'),
-                   arrayCumSum(arrayMap((x, d, i) -> if(i = 1, x.4, d), arraySlice(e, s), arraySlice(ds, s), arrayEnumerate(arraySlice(e, s)))))) AS cs
-  FROM (
-    SELECT fingerprint,{b} e, s,
-      arrayMap((x, pb) -> if(x.2 > 0, x.5, if(isNaN(x.4), 0., if(x.4 >= pb, x.4 - pb, x.4))), e,
-               arrayPushFront(arrayPopBack(arrayFill((v, ok) -> ok, arrayMap(x -> x.4, e), sp)), nan)) AS ds
-    FROM (
-      SELECT fingerprint,{b} e, arrayMap(x -> (x.2 = 0 OR x.3 > 0) AND NOT isNaN(x.4), e) AS sp, arrayFirstIndex(b -> b, sp) AS s
-      FROM (
-        SELECT fingerprint, arraySort(x -> (x.1, x.2, reinterpretAsUInt64(x.4), x.3, x.5), arrayFlatten(groupArray(es))) AS e{any}
-        FROM (
-{elements}
+    let (rows, p) = if res < super::rollup::START_POINT_FROM_MS {
+        (
+            "      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,
+      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
+                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,"
+                .to_string(),
+            "",
         )
-        GROUP BY fingerprint
+    } else {
+        (
+            format!(
+                "      arrayMap((y, l, t, p, x) -> toUInt32(if(isNaN(y) OR l = t - {res} + 1 AND reinterpretAsUInt64(p) = reinterpretAsUInt64(x), 1, 2)),
+               e.3, e.2, e.1, P, c) AS np,
+      arrayCumSum(np) AS N,
+      arrayZip(N, e.2, cv) AS lt,
+      arrayZip(arrayCumSum(arrayPushFront(arrayPopBack(np), toUInt32(1))), arrayMap((y, l, t) -> if(isNaN(y), l, t - {res} + 1), e.3, e.2, e.1), P) AS ft,
+      arrayFilter(x -> x.1 > 0, arrayMap((p, x, k) -> if(x < p, (k, p), (toUInt32(0), 0.)), P, cv, N)) AS rs,"
+            ),
+            ",\n      arrayMap((y, x, i, p, inc) -> if(isNaN(y), x, if(i = s, y - inc, p)), e.3, cv, arrayEnumerate(cv), arrayPushFront(arrayPopBack(c), 0.), e.4) AS P",
+        )
+    };
+    let [first, second] = value_parts(side.func, &range, side.scale);
+    let indent = |lines: Vec<String>| {
+        lines
+            .iter()
+            .map(|line| format!("  {line}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    };
+    let (first, second) = (indent(first), indent(second));
+    format!(
+        "SELECT fingerprint, gi,
+{second}
+FROM (
+  SELECT fingerprint, gi, i_f, t_f, y_f, i_l, t_l, y_l,
+    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,
+    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,
+{first}
+  FROM (
+    SELECT fingerprint,{b} rs, toUInt32(st.3) AS gi,
+      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l
+    FROM (
+      SELECT fingerprint,{b}
+{rows}
+      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
+        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
+                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
+        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),
+                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),
+        range(grid_n)))) AS st
+      FROM (
+      SELECT fingerprint,{b} e,
+      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,
+      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,
+      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv{p}
+      FROM (
+{scan}
+      )
       )
     )
-  )
-)
-)
-WHERE notEmpty(raw)"
+  ){cut}
+)"
     )
 }
 
@@ -901,47 +949,31 @@ pub fn raw_gather_within(
 }
 
 /// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
-/// `fingerprint, gi, v`, each step taken from the arm today's route reads
-/// it from: raw where its window reaches time no level covers (the raw
-/// steps), the level elsewhere.
+/// `fingerprint, gi, v`: a level side's from its level's rows
+/// ([`level_steps`], issue #967), a raw side's from its raw samples over the
+/// grid's windows.
 pub fn series_steps(side: &SideSql<'_>, grid: Grid) -> String {
+    // Issue #967: a level side works on its level's rows.
+    if let Some(level) = &side.level {
+        return level_steps(side, level);
+    }
     let range = side.range_ms.to_string();
-    // Issue #810 (D1): a level side reads its level's rows alone; a raw
-    // side its raw samples over the grid's windows.
-    let (gather, raw) = match &side.level {
-        Some(level) => (counter_gather(side.tenant, &side.series, level), false),
-        None => {
-            let (lo, hi) = range_window(grid, side.range_ms);
-            (
-                raw_gather_within(side.tenant, side.samples_table, &side.series, &[(lo, hi)]),
-                true,
-            )
-        }
-    };
-    // Issue #836: a level side's steps after its built point are dropped.
-    let cut = side.level.as_ref().is_some_and(|l| l.built.is_some());
-    let mut keep = Vec::new();
-    if cut {
-        keep.push("grid_start + gi * grid_step <= built".to_string());
-    }
-    if raw {
-        keep.push(format!(
-            "arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, {})]))",
-            grid.points
-        ));
-    }
+    // Issue #810 (D1): a raw side reads its raw samples over the grid's
+    // windows.
+    let (lo, hi) = range_window(grid, side.range_ms);
+    let gather = raw_gather_within(side.tenant, side.samples_table, &side.series, &[(lo, hi)]);
+    let mut keep = vec![format!(
+        "arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, {})]))",
+        grid.points
+    )];
     if matches!(side.func, PushedRangeFn::Irate) {
         keep.push(format!(
             "t_p > grid_start + gi * grid_step - {range} AND t_l != t_p"
         ));
     }
-    let keep = if keep.is_empty() {
-        String::new()
-    } else {
-        format!("\nWHERE {}", keep.join(" AND "))
-    };
+    let keep = format!("\nWHERE {}", keep.join(" AND "));
     let value = value_text(side.func, &range, side.scale);
-    let carry = if cut { " arm, built," } else { " arm," };
+    let carry = " arm,";
     let windows = series_windows(&gather, carry, &range, side.func);
     format!(
         "SELECT fingerprint, toUInt32(st.4) AS gi,
