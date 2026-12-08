@@ -106,7 +106,7 @@ pub struct WindowSummary {
 impl WindowSummary {
     /// A summary with only `n`, `first` and `last` filled; the narrow
     /// summarizers fill the rest they need.
-    fn empty(n: usize, first: (i64, f64), last: (i64, f64)) -> WindowSummary {
+    pub(crate) fn empty(n: usize, first: (i64, f64), last: (i64, f64)) -> WindowSummary {
         WindowSummary {
             n,
             first,
@@ -265,19 +265,30 @@ pub(crate) mod drop_probe {
 }
 
 /// The indexes `j >= 1` with `dropped(v[j-1], v[j])`, ascending.
-pub(crate) fn drops(_samples: &[Sample]) -> Vec<usize> {
-    Vec::new()
+pub(crate) fn drops(samples: &[Sample]) -> Vec<usize> {
+    (1..samples.len())
+        .filter(|&j| dropped(samples[j - 1].v, samples[j].v))
+        .collect()
 }
 
 /// `summarize_counter(&samples[lo..hi]).corrections`, from `drops`, any
-/// ascending suffix of `drops(samples)`.
-pub(crate) fn corrections(
-    _samples: &[Sample],
-    _drops: &[usize],
-    _lo: usize,
-    _hi: usize,
-) -> Vec<f64> {
-    Vec::new()
+/// ascending suffix of `drops(samples)`: `0.0` first when
+/// `samples[lo].v < 0.0`, then `samples[j-1].v` for each `j` in `drops`
+/// with `lo < j < hi`, ascending. It filters both edges itself, so a
+/// suffix starting too early only costs skipped entries.
+pub(crate) fn corrections(samples: &[Sample], drops: &[usize], lo: usize, hi: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    if samples[lo].v < 0.0 {
+        out.push(0.0);
+    }
+    out.extend(
+        drops
+            .iter()
+            .skip_while(|&&j| j <= lo)
+            .take_while(|&&j| j < hi)
+            .map(|&j| samples[j - 1].v),
+    );
+    out
 }
 
 /// `n`, `first`, `last` and `corrections`: what `rate` and `increase`
