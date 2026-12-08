@@ -848,6 +848,8 @@ async fn writes_since(admin: &ChClient, db: &str, since_us: i64) -> Vec<String> 
 struct Answer {
     result: QueryResult,
     explain: PlanExplain,
+    /// Issue #967: the answer's annotations, empty where none was kept.
+    annotations: pulsus_promql::Annotations,
 }
 
 impl Answer {
@@ -944,11 +946,15 @@ impl Answer {
 
 async fn ask(engine: &MetricsEngine, t: &Tenant, query: &str, p: &MetricQueryParams) -> Answer {
     let expr = parse(query).expect("parse");
-    let (result, _, explain) = engine
+    let (result, annotations, explain) = engine
         .query_explained(t, &expr, p)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-    Answer { result, explain }
+    Answer {
+        result,
+        explain,
+        annotations,
+    }
 }
 
 fn range(start: i64, end: i64, step: i64) -> MetricQueryParams {
@@ -3475,6 +3481,36 @@ async fn pushed_against_in_process(
             a.declines()
         ));
     }
+    // Issue #967: a statement that reads a level table works on its rows.
+    for sql in &pushed {
+        if reads_a_level(sql)
+            && (!sql.contains("AS ft")
+                || sql.contains("arraySort(x -> (x.1, x.2, reinterpretAsUInt64(x.4)"))
+        {
+            failures.push(format!(
+                "{query} at {p:?}: a level statement not in the rows form:\n{sql}"
+            ));
+        }
+    }
+    // Issue #967: the two answers as returned, series and labels in order.
+    let (ra, rb) = (as_returned(&a.result), as_returned(&b.result));
+    if ra != rb {
+        let first = ra.iter().zip(&rb).position(|(x, y)| x != y);
+        failures.push(format!(
+            "{query} at {p:?}: not equal as returned ({} series pushed, {} in process); \
+             first difference at series {first:?}",
+            ra.len(),
+            rb.len()
+        ));
+    }
+    // Issue #967: no annotation on either route; a float `rate` or
+    // `increase` emits none.
+    let (na, nb) = (a.annotations.base_messages(), b.annotations.base_messages());
+    if na != (vec![], vec![]) || nb != (vec![], vec![]) {
+        failures.push(format!(
+            "{query} at {p:?}: annotations, pushed {na:?}, in process {nb:?}"
+        ));
+    }
     if !b.stages("rollup_route").is_empty() {
         let tables = served_tables(&b);
         if tables.is_empty() {
@@ -3495,6 +3531,60 @@ async fn pushed_against_in_process(
         }
     }
     (a, b, failures)
+}
+
+/// Issue #967: whether `sql` reads a level table, `FROM metric_samples_<n>s`.
+fn reads_a_level(sql: &str) -> bool {
+    sql.match_indices("FROM metric_samples_").any(|(i, m)| {
+        let rest = &sql[i + m.len()..];
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with('s')
+    })
+}
+
+/// Issue #967: an answer as returned: its series in order, each with its
+/// labels in order and every value by its bits.
+fn as_returned(r: &QueryResult) -> Vec<String> {
+    fn hof(v: &HistOrFloat) -> String {
+        match v {
+            HistOrFloat::Float(f) => format!("{:016x}", f.to_bits()),
+            HistOrFloat::Hist(h) => format!("{h:?}"),
+        }
+    }
+    match r {
+        QueryResult::Vector(v) => v
+            .iter()
+            .map(|s| format!("{:?} {:016x}", s.labels, s.value.to_bits()))
+            .collect(),
+        QueryResult::Matrix(m) => m
+            .iter()
+            .map(|s| {
+                let pts: Vec<String> = s
+                    .points
+                    .iter()
+                    .map(|(t, v)| format!("{t}:{:016x}", v.to_bits()))
+                    .collect();
+                format!("{:?} {}", s.labels, pts.join(","))
+            })
+            .collect(),
+        QueryResult::VectorHist(v) => v
+            .iter()
+            .map(|s| format!("{:?} {}", s.labels, hof(&s.value)))
+            .collect(),
+        QueryResult::MatrixHist(m) => m
+            .iter()
+            .map(|s| {
+                let pts: Vec<String> = s
+                    .points
+                    .iter()
+                    .map(|(t, v)| format!("{t}:{}", hof(v)))
+                    .collect();
+                format!("{:?} {}", s.labels, pts.join(","))
+            })
+            .collect(),
+        QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
+        other => panic!("unexpected result shape: {other:?}"),
+    }
 }
 
 /// Issue #18 part 2a: the level tables an answer's `rollup_piece` notes
@@ -4206,6 +4296,7 @@ async fn quiet_cells(
     vector_or_matrix(&Answer {
         result,
         explain: explain_of.explain.clone(),
+        annotations: Default::default(),
     })
 }
 
@@ -6135,6 +6226,7 @@ async fn an_in_process_routed_selector_is_one_statement() {
         answers.push(Answer {
             result,
             explain: PlanExplain::new("metrics"),
+            annotations: Default::default(),
         });
         let sent = logged(&built.admin, &comment).await;
         if sent.len() != 1 {
@@ -6499,6 +6591,7 @@ async fn a_raw_tail_answers_its_tail() {
     let a = Answer {
         result,
         explain: PlanExplain::new("metrics"),
+        annotations: Default::default(),
     };
     if a.cells() != off.cells() || off.cells().is_empty() {
         failures.push("differs from routing off over the tail".to_string());
@@ -6995,6 +7088,7 @@ async fn a_kept_node_is_read_again_over_its_tail() {
     let a = Answer {
         result,
         explain: PlanExplain::new("metrics"),
+        annotations: Default::default(),
     };
     if vector_or_matrix(&a) != vector_or_matrix(&off) || vector_or_matrix(&off).is_empty() {
         failures.push("differs from routing off over the tail".to_string());
@@ -7756,7 +7850,11 @@ async fn listed_reads_of_one_request_are_one_statement() {
         let expr = parse("o904_a{k1=\"a0\"} / o904_a").expect("parse");
         match (engine.query_explained(&t, &expr, &instant).await, refused) {
             (Ok((result, _, explain)), false) => {
-                let g = by_labels(&Answer { result, explain });
+                let g = by_labels(&Answer {
+                    result,
+                    explain,
+                    annotations: Default::default(),
+                });
                 if g != b_values {
                     failures.push(format!("(g) at {cap}: {g:?}"));
                 }

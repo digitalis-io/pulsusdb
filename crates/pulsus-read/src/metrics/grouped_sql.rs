@@ -1994,45 +1994,155 @@ mod tests {
             .1
     }
 
-    /// **U3 (issue #18 part 2a, issue #810): the counter gather renders its
-    /// text byte for byte**: (a) a 720 s side; (b) a 60 s side's steps;
-    /// (c) a 60 s side, part 4's case. Each reads its route's level alone.
-    #[test]
-    fn the_counter_gather_renders_the_plans_text() {
-        let tenant = no_tenant();
-        let ids = t11_ids("p_rx_total");
-        let a = LevelRead {
-            table: "metric_samples_720s",
-            res_ms: 720_000,
-            ..t11_level()
-        };
-        assert_eq!(
-            counter_gather(&tenant, &SideSeries::Ids { ids: &ids }, &a),
-            join_section("counter_gather 720s"),
-            "(a)"
-        );
-        let side = SideSql {
-            tenant: &tenant,
+    /// One `p_rx_total` side over `level`, its series by T11's ID statement.
+    fn t11_side<'a>(tenant: &'a Tenant, ids: &'a str, level: LevelRead<'a>) -> SideSql<'a> {
+        SideSql {
+            tenant,
             samples_table: "metric_samples",
             labels_table: "metric_labels",
-            series: SideSeries::Ids { ids: &ids },
+            series: SideSeries::Ids { ids },
             metric_name: "p_rx_total",
             func: PushedRangeFn::Rate,
             range_ms: 300_000,
             scale: None,
             window: T11_WINDOW,
-            level: Some(t11_level()),
-        };
+            level: Some(level),
+        }
+    }
+
+    /// **U1 (issue #967): a level side renders the rows form**, byte for
+    /// byte the text of the plan's section 2: (a) a 60 s side; (b) a 720 s
+    /// side; (c) a 60 s side with its built point over two shards.
+    #[test]
+    fn a_level_side_renders_the_rows_form() {
+        let tenant = no_tenant();
+        let ids = t11_ids("p_rx_total");
+        let a = t11_side(&tenant, &ids, t11_level());
         assert_eq!(
-            series_steps(&side, t11_grid()),
-            join_section("series_steps 60s"),
+            series_steps(&a, t11_grid()),
+            join_section("level_steps 60s"),
+            "(a)"
+        );
+        let b = t11_side(
+            &tenant,
+            &ids,
+            LevelRead {
+                table: "metric_samples_720s",
+                res_ms: 720_000,
+                ..t11_level()
+            },
+        );
+        assert_eq!(
+            series_steps(&b, t11_grid()),
+            join_section("level_steps 720s"),
             "(b)"
         );
+        let c = t11_side(
+            &tenant,
+            &ids,
+            LevelRead {
+                built: Some(BuiltCut {
+                    shard: "_shard_num",
+                    shards: 2,
+                }),
+                ..t11_level()
+            },
+        );
         assert_eq!(
-            counter_gather(&tenant, &SideSeries::Ids { ids: &ids }, &t11_level()),
-            join_section("counter_gather 60s"),
+            series_steps(&c, t11_grid()),
+            join_section("level_steps 60s built"),
             "(c)"
         );
+    }
+
+    /// **U4 (issue #967): the level statement is small.** The findings'
+    /// panel, 8 known series, `sum by (mode) (rate[5m])` at 5 steps of 2 m
+    /// with a built point, at 60 s and at 720 s: at most 20 `SELECT`s and
+    /// 16 lambdas (19 at 720 s), and none of the old sample-stream text.
+    #[test]
+    fn the_level_statement_is_small() {
+        use pulsus_model::LabelSet;
+        let sets: Vec<LabelSet> = (0..8)
+            .map(|cpu| {
+                LabelSet::from_verbatim([
+                    ("cpu".to_string(), format!("{cpu}")),
+                    ("instance".to_string(), "i3".to_string()),
+                    ("job".to_string(), "node".to_string()),
+                    ("mode".to_string(), "iowait".to_string()),
+                ])
+            })
+            .collect();
+        let fps: Vec<FpLiteral> = (1..=8u128)
+            .map(|n| Fingerprint::from_raw(n).sql_literal())
+            .collect();
+        let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
+        let members = members_known(&pairs);
+        let list = sample_sql::render_fingerprint_list(&fps);
+        let tenant = no_tenant();
+        let grid = Grid {
+            start_ms: T11_START,
+            step_ms: 120_000,
+            points: 5,
+            lookback_ms: 300_000,
+        };
+        let mode = grouping_of("by (mode)");
+        let window = (T11_START - 300_000, T11_START + 4 * 120_000);
+        let hist_where = format!(
+            "org_id = '' AND ({})",
+            crate::metrics::rollup::hist_part(&list, window)
+        );
+        let counts = Counts {
+            hist_where: Some(&hist_where),
+        };
+        for (table, res_ms, selects, lambdas) in [
+            ("metric_samples_60s", 60_000, 20, 16),
+            ("metric_samples_720s", 720_000, 20, 19),
+        ] {
+            let side = SideSql {
+                tenant: &tenant,
+                samples_table: "metric_samples",
+                labels_table: "metric_labels",
+                series: SideSeries::Known {
+                    list: &list,
+                    members: &members,
+                },
+                metric_name: "node_cpu_seconds_total",
+                func: PushedRangeFn::Rate,
+                range_ms: 300_000,
+                scale: None,
+                window,
+                level: Some(LevelRead {
+                    table,
+                    res_ms,
+                    served: window,
+                    built: Some(BuiltCut {
+                        shard: "1",
+                        shards: 1,
+                    }),
+                }),
+            };
+            let sql = level_aggregate_fetch(
+                &side,
+                "metric_hist_samples",
+                mode.as_ref(),
+                grid,
+                RangeAggOp::Sum,
+                &counts,
+            );
+            let counted = (sql.matches("SELECT").count(), sql.matches("->").count());
+            assert!(
+                counted.0 <= selects && counted.1 <= lambdas,
+                "{table}: {} SELECTs and {} lambdas, at most {selects} and {lambdas}:\n{sql}",
+                counted.0,
+                counted.1
+            );
+            for old in [
+                "arraySort(x -> (x.1, x.2, reinterpretAsUInt64(x.4)",
+                "AS keep",
+            ] {
+                assert!(!sql.contains(old), "{table}: the old text {old:?}:\n{sql}");
+            }
+        }
     }
 
     /// **U1 (issue #18 part 2c): a known side names its series**: the
