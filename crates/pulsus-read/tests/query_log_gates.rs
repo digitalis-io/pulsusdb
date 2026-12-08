@@ -16497,6 +16497,35 @@ mod one_raw_statement {
         h.finish().await;
     }
 
+    /// **R5b (issue #904 part 5): a selector with no name answers as the
+    /// same series named by the label cache.** `{job="x"}` reads its series'
+    /// names and labels from its one statement; `{__name__=~".+",job="x"}`
+    /// takes them from the cache's list. Instant and range, the answers are
+    /// equal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r5b_a_nameless_selector_answers_as_a_listed_one() {
+        skip_unless_live!();
+        let t = anchor();
+        let db = pulsus_testkit::test_db("pulsus_read_it_qlog_904_r5b");
+        let h = harness_sql(&db, t, &small_corpus_sql(t)).await;
+        let range = h.ten_minutes(60_000);
+        let instant = MetricQueryParams {
+            start_ms: range.end_ms,
+            end_ms: range.end_ms,
+            step_ms: 0,
+            peer_view: None,
+        };
+        for p in [range, instant] {
+            let nameless = Harness::run(&h.unpushed, r#"{job="x"}"#, &p).await.answer;
+            let listed = Harness::run(&h.unpushed, r#"{__name__=~".+",job="x"}"#, &p)
+                .await
+                .answer;
+            assert_eq!(nameless.len(), 9, "R5b: {nameless:#?}");
+            assert_eq!(nameless, listed, "R5b: the two routes' answers");
+        }
+        h.finish().await;
+    }
+
     /// **R2c (issue #904 part 5): a selector the cache cannot list answers
     /// as a listed one.** Ten float series whose values differ by series
     /// and one native-histogram series: the engine over its cache's cap of
