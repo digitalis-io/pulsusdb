@@ -1171,8 +1171,14 @@ SELECT fingerprint, labels FROM l\n\
             "both sample branches:\n{guarded}"
         );
         assert!(
-            guarded.ends_with("SELECT fingerprint, labels FROM l\nLIMIT 3\n))"),
-            "the labels capped at cap + 1:\n{guarded}"
+            guarded.ends_with(&format!(
+                "SELECT fingerprint, labels FROM l\nLIMIT 3\n))\n\
+UNION ALL\n\
+(SELECT toUInt8(4), toUInt128(0), toInt64((SELECT count() FROM (\n\
+SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fingerprint\nLIMIT 3\n\
+))), 0., CAST([], 'Array({tl})'))"
+            )),
+            "the labels capped at cap + 1, then the series-ID count:\n{guarded}"
         );
     }
 }

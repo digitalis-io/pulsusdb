@@ -16516,15 +16516,23 @@ mod one_raw_statement {
             peer_view: None,
         };
         for p in [range, instant] {
-            let nameless = Harness::run(&h.unpushed, r#"{job="x"}"#, &p).await.answer;
-            let listed = Harness::run(&h.unpushed, r#"{__name__=~".+",job="x"}"#, &p)
-                .await
-                .answer;
+            let (nameless, nameless_notes) =
+                Harness::run_ordered(&h.unpushed, r#"{job="x"}"#, &p).await;
+            let (listed, listed_notes) =
+                Harness::run_ordered(&h.unpushed, r#"{__name__=~".+",job="x"}"#, &p).await;
             assert_eq!(nameless.len(), 9, "R5b: {nameless:#?}");
-            assert_eq!(nameless, listed, "R5b: the two routes' answers");
+            assert_eq!(nameless, listed, "R5b: the two routes' answers, in order");
+            assert_eq!(
+                nameless_notes, listed_notes,
+                "R5b: the two routes' annotations"
+            );
         }
         h.finish().await;
     }
+
+    /// The warning a `sum` over float and native-histogram series carries.
+    const MIXED_WARNING: &str =
+        "PromQL warning: encountered a mix of histograms and floats for aggregation";
 
     /// **R2c (issue #904 part 5): a selector the cache cannot list answers
     /// as a listed one.** Ten float series whose values differ by series
@@ -16540,11 +16548,31 @@ mod one_raw_statement {
         let h = harness_sql(&db, t, &scale_corpus_sql(t, 10, true)).await;
         let engine = engine_with_cache(&db, 5, false).await;
         let p = h.ten_minutes(60_000);
-        for q in ["cpu_seconds", "rate(cpu_seconds[5m])"] {
-            let (fallback, s) = sent(&h, &engine, q, &p).await;
-            let listed = Harness::run(&h.unpushed, q, &p).await.answer;
-            assert_eq!(fallback.len(), 11, "R2c {q}: {fallback:#?}");
-            assert_eq!(fallback, listed, "R2c {q}: the two routes' answers");
+        for q in [
+            "cpu_seconds",
+            "rate(cpu_seconds[5m])",
+            "sum(rate(cpu_seconds[5m]))",
+        ] {
+            let marker = server_marker(&h.admin).await;
+            let (fallback, fallback_notes) = Harness::run_ordered(&engine, q, &p).await;
+            let s = statements_since(&h.admin, &h.db, &marker).await;
+            let (listed, listed_notes) = Harness::run_ordered(&h.unpushed, q, &p).await;
+            if q.starts_with("sum(") {
+                assert!(
+                    fallback_notes.iter().any(|n| n.contains(MIXED_WARNING)),
+                    "R2c {q}: the histogram series feeds the sum: {fallback_notes:#?}"
+                );
+            } else {
+                assert_eq!(fallback.len(), 11, "R2c {q}: {fallback:#?}");
+            }
+            assert_eq!(
+                fallback, listed,
+                "R2c {q}: the two routes' answers, in order"
+            );
+            assert_eq!(
+                fallback_notes, listed_notes,
+                "R2c {q}: the two routes' annotations"
+            );
             assert_eq!(s.len(), 1, "R2c {q}: {:#?}", brief(&s));
         }
         h.finish().await;
