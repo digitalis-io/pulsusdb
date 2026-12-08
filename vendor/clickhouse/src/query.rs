@@ -202,6 +202,25 @@ impl Query {
         )
     }
 
+    /// PulsusDB patch §6 (`PATCHES.md`): the request [`Self::fetch`] would
+    /// send, built and not sent — the body it would POST and every URL
+    /// parameter, in order, from the same assembly [`Self::do_execute`]
+    /// uses.
+    pub fn preview_fetch<T: Row>(mut self) -> Result<(String, Vec<(String, String)>)> {
+        let format = if self.client.get_validation() {
+            formats::ROW_BINARY_WITH_NAMES_AND_TYPES
+        } else {
+            formats::ROW_BINARY
+        };
+        let mut params = Vec::new();
+        visit_url_pairs(&self.client, Some(format), |k, v| {
+            params.push((k.to_string(), v.to_string()));
+        });
+        self.sql.bind_fields::<T>();
+        let query = self.sql.finish()?;
+        Ok((query, params))
+    }
+
     pub(crate) fn do_execute(self, default_format: Option<&str>) -> Result<Response> {
         let query = self.sql.finish()?;
 
@@ -209,45 +228,11 @@ impl Query {
             Url::parse(&self.client.url).map_err(|err| Error::InvalidParams(Box::new(err)))?;
         let mut pairs = url.query_pairs_mut();
         pairs.clear();
-
-        if let Some(format) = default_format {
-            pairs.append_pair(settings::DEFAULT_FORMAT, format);
-        }
-
-        if let Some(database) = &self.client.database {
-            pairs.append_pair(settings::DATABASE, database);
-        }
-
-        if self.client.compression.is_enabled() {
-            #[cfg(feature = "zstd")]
-            if matches!(self.client.compression, crate::Compression::Zstd(_)) {
-                pairs.append_pair(settings::ENABLE_HTTP_COMPRESSION, "1");
-            } else {
-                pairs.append_pair(settings::COMPRESS, "1");
-            }
-
-            #[cfg(not(feature = "zstd"))]
-            pairs.append_pair(settings::COMPRESS, "1");
-        }
-
-        for (name, value) in &self.client.settings {
-            pairs.append_pair(name, value);
-        }
-
-        // PulsusDB patch §5 (`PATCHES.md`): `compress=1` replies are decoded
-        // as LZ4 only, so name the codec rather than take the server's
-        // default, which is ZSTD from ClickHouse 26.10. Appended after the
-        // client's own settings so nothing can override it.
-        let lz4_reply = self.client.compression.is_enabled();
-        #[cfg(feature = "zstd")]
-        let lz4_reply =
-            lz4_reply && !matches!(self.client.compression, crate::Compression::Zstd(_));
-        if lz4_reply {
-            pairs.append_pair(settings::NETWORK_COMPRESSION_METHOD, "lz4");
-        }
-
-        pairs.extend_pairs(self.client.roles.iter().map(|role| (settings::ROLE, role)));
-
+        // PulsusDB patch §6: one assembly, shared with `preview_fetch`; the
+        // sending path appends each pair as it is visited.
+        visit_url_pairs(&self.client, default_format, |k, v| {
+            pairs.append_pair(k, v);
+        });
         drop(pairs);
 
         let mut builder = Request::builder().method(Method::POST).uri(url.as_str());
@@ -337,5 +322,50 @@ impl Query {
         } else {
             self.with_setting(format!("param_{name}"), param)
         }
+    }
+}
+
+/// PulsusDB patch §6 (`PATCHES.md`): every URL parameter of a query
+/// request, in the order it is sent — the response format, the database,
+/// the compression flags, the client's settings, the LZ4 reply codec
+/// (patch §5) and the roles — each passed to `f`.
+fn visit_url_pairs(client: &Client, default_format: Option<&str>, mut f: impl FnMut(&str, &str)) {
+    if let Some(format) = default_format {
+        f(settings::DEFAULT_FORMAT, format);
+    }
+
+    if let Some(database) = &client.database {
+        f(settings::DATABASE, database);
+    }
+
+    if client.compression.is_enabled() {
+        #[cfg(feature = "zstd")]
+        if matches!(client.compression, crate::Compression::Zstd(_)) {
+            f(settings::ENABLE_HTTP_COMPRESSION, "1");
+        } else {
+            f(settings::COMPRESS, "1");
+        }
+
+        #[cfg(not(feature = "zstd"))]
+        f(settings::COMPRESS, "1");
+    }
+
+    for (name, value) in &client.settings {
+        f(name, value);
+    }
+
+    // PulsusDB patch §5 (`PATCHES.md`): `compress=1` replies are decoded
+    // as LZ4 only, so name the codec rather than take the server's
+    // default, which is ZSTD from ClickHouse 26.10. Appended after the
+    // client's own settings so nothing can override it.
+    let lz4_reply = client.compression.is_enabled();
+    #[cfg(feature = "zstd")]
+    let lz4_reply = lz4_reply && !matches!(client.compression, crate::Compression::Zstd(_));
+    if lz4_reply {
+        f(settings::NETWORK_COMPRESSION_METHOD, "lz4");
+    }
+
+    for role in &client.roles {
+        f(settings::ROLE, role);
     }
 }

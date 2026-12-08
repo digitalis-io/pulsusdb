@@ -437,7 +437,7 @@ among rows of that version. A free scope has none (version 0). It changes only b
 2. If more than 60 s have passed since `r`, read again. Otherwise `[I8]` inserts one row with version
    `v + 1` and `changed_by` the attempt id, under the token `cost-scope/<hex of compose128 over the
    scope>/<v + 1>`. The insert passes no `async_insert` setting, so the `0` that
-   `insert_settings_with` (`crates/pulsus-clickhouse/src/client.rs:231`) sets stays. On a cluster it is a quorum insert.
+   `insert_settings_with` (`crates/pulsus-clickhouse/src/client.rs:304`) sets stays. On a cluster it is a quorum insert.
 3. `[I9]` reads back every row of version `v + 1`, every 200 ms for at most 30 s. The write is won only
    if every row it returns is this attempt's.
 

@@ -259,7 +259,8 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             | ChError::Server { .. }
             | ChError::Decode(_)
             | ChError::Config(_)
-            | ChError::InsertUncertain(_) => {
+            | ChError::InsertUncertain(_)
+            | ChError::NotSent => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
             }
         },

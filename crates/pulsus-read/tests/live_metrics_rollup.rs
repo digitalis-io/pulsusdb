@@ -739,6 +739,7 @@ static D60_2: Shared = Shared::new(
         "a_range_below_the_first_level_reads_raw",
         "queries_off_the_lattice_keep_the_request_grid",
         "a_query_that_reads_the_step_time_keeps_its_steps",
+        "explain_only_lists_the_level_read_and_its_routing",
     ],
 );
 static P: Shared = Shared::new(
@@ -7792,4 +7793,70 @@ async fn listed_reads_of_one_request_are_one_statement() {
         "L1 (#904 part 4):\n{}",
         failures.join("\n")
     );
+}
+
+/// **Issue #914**: an explain-only engine names the level its selectors
+/// read, from the planned reads, and lists the level read it would send
+/// with its stage pushed before it. Corpus D's last two days at step 1 h.
+#[tokio::test(flavor = "multi_thread")]
+async fn explain_only_lists_the_level_read_and_its_routing() {
+    skip_unless_live!();
+    let (built, day0) = D60_2
+        .lease("explain_only_lists_the_level_read_and_its_routing")
+        .await;
+    let end = day0 + 8 * DAY;
+    let only = built.engine(true, None).await.explain_only();
+    let explained = |query: &'static str, p: MetricQueryParams| {
+        let only = &only;
+        async move {
+            only.query_explain_only(&no_tenant(), &parse(query).expect("parse"), &p, None, false)
+                .await
+                .unwrap_or_else(|e| panic!("{query}: {e:?}"))
+        }
+    };
+    let routing = |e: &PlanExplain| {
+        let r = e.routing.as_ref().expect("a routing decision");
+        (r.chosen, r.reason.clone())
+    };
+
+    let a = explained("rate(c_normal[1h])", range(end - 2 * DAY, end, HOUR)).await;
+    assert_eq!(
+        routing(&a.explain),
+        (
+            pulsus_read::RouteChoice::Rollup,
+            "level 720000 ms for every selector, read at its bucket ends".to_string()
+        )
+    );
+    assert_eq!(a.statements.len(), 1, "{:?}", a.statements);
+    let piece = a
+        .explain
+        .stages
+        .iter()
+        .find(|s| s.name == "rollup_piece")
+        .unwrap_or_else(|| panic!("a rollup_piece stage: {:?}", a.explain.stages));
+    assert_eq!(piece.sql, a.statements[0].sql, "the stage is the statement");
+    assert_eq!(piece.note, None, "no rows were read");
+
+    let b = explained(r#"rate({s="1"}[1h])"#, range(end - 2 * DAY, end, HOUR)).await;
+    assert_eq!(
+        routing(&b.explain),
+        (
+            pulsus_read::RouteChoice::Raw,
+            "no selector reads a level".to_string()
+        )
+    );
+
+    let c = explained(
+        "rate(c_normal[2m15s]) / irate(c_normal[2m15s])",
+        range(end - 2 * DAY, end, 2 * MIN),
+    )
+    .await;
+    assert_eq!(
+        routing(&c.explain),
+        (
+            pulsus_read::RouteChoice::Rollup,
+            "level 60000 ms for 1 of 2 selectors; the rest raw".to_string()
+        )
+    );
+    built.finish().await;
 }

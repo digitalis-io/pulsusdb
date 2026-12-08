@@ -18,6 +18,8 @@
 //! PULSUS_TEST_CLICKHOUSE=1 cargo test -p pulsus-server --test promql_recent_cluster_live
 //! ```
 
+#[path = "support/explain_only.rs"]
+mod explain_only;
 #[path = "support/live_db.rs"]
 mod live_db;
 
@@ -1018,6 +1020,31 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
             .metric("pulsus_peer_served_total", &[("result", "ok")])
     };
     let ok_before = served_ok(&r);
+    // Issue #914: B's explain-only preview misses locally, lists the whole
+    // range, and says another server may hold the points; it asks no
+    // other server and copies nothing.
+    let only = |s: &Server| http(s.port, "GET", &path, &[("X-Pulsus-Explain", "only")], b"");
+    let pb = only(r.server(1));
+    let eb = explain_only::explain_of(pb.status, &pb.body);
+    assert_eq!(eb["read_cache"], "miss", "B's preview: {eb}");
+    assert_eq!(
+        explain_only::undetermined(&eb).last().map(String::as_str),
+        Some(pulsus_read::metrics::read_cache::PEER_ENTRY),
+        "B's preview: {eb}"
+    );
+    let lb = explain_only::listed(&eb);
+    assert_eq!(lb.len(), 1, "B's preview: {eb}");
+    assert!(lb[0].sql.contains(&grid(241)), "B's preview: {}", lb[0].sql);
+    assert_eq!(
+        statements_of(&r.db, &query_id(&pb)).await,
+        Vec::<String>::new(),
+        "B's preview sent nothing"
+    );
+    assert_eq!(
+        r.server(1).metric("pulsus_read_cache_copies_total", &[]),
+        0,
+        "B's preview copied nothing"
+    );
     let rb = ask(r.server(1));
     assert_eq!(rb.status, 200, "B: {}", rb.body);
     assert_eq!(rb.header("x-pulsus-read-cache"), Some("hit"), "B");
@@ -1032,6 +1059,16 @@ async fn s11_http_a_server_copies_the_points_another_kept() {
     );
     assert_eq!(served_ok(&r), ok_before + 1, "A sent its entry");
 
+    // Issue #914: Z lists no other server, so its preview has no peer entry.
+    let pz = only(&r.z);
+    let ez = explain_only::explain_of(pz.status, &pz.body);
+    assert_eq!(ez["read_cache"], "miss", "Z's preview: {ez}");
+    assert!(
+        !explain_only::undetermined(&ez)
+            .iter()
+            .any(|u| u == pulsus_read::metrics::read_cache::PEER_ENTRY),
+        "Z's preview: {ez}"
+    );
     let rz = ask(&r.z);
     assert_eq!(rz.status, 200, "Z: {}", rz.body);
     assert_eq!(rz.header("x-pulsus-read-cache"), Some("miss"), "Z");
