@@ -10,13 +10,11 @@
 //! and the time it took. Outside a scope [`note`] does nothing, and costs
 //! one failed task-local lookup.
 //!
-//! A statement sent inside a scope with no `query_id` of its own gets
-//! `<request id>-s<n>`, numbered from 1 in the order the statements are
-//! sent, so each statement on the log line can be found in
-//! `system.query_log`.
+//! Each statement is named by the `query_id` the server states for it, so
+//! it can be found in `system.query_log`; nothing is added to the request.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,6 +27,7 @@ tokio::task_local! {
 /// One statement the request sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement {
+    /// As the server stated it; `-` when no response arrived.
     pub query_id: String,
     /// The time spent waiting on ClickHouse: for the lease and the send,
     /// then for each response read that was not already buffered. Local
@@ -77,12 +76,11 @@ pub struct Notes {
     pub statements: Vec<Statement>,
 }
 
-/// One request's notes, the prefix of its statements' `query_id`s, and
-/// what the encoder counts as it writes the answer.
+/// One request's notes, its id, and what the encoder counts as it writes
+/// the answer.
 #[derive(Debug)]
 pub struct RequestRecord {
     id: String,
-    seq: AtomicU32,
     notes: Mutex<Notes>,
     answered: AtomicBool,
     series: AtomicU64,
@@ -100,7 +98,6 @@ impl RequestRecord {
     pub fn new(id: String) -> Self {
         RequestRecord {
             id,
-            seq: AtomicU32::new(0),
             notes: Mutex::new(Notes::default()),
             answered: AtomicBool::new(false),
             series: AtomicU64::new(0),
@@ -115,12 +112,6 @@ impl RequestRecord {
     /// The request's id.
     pub fn id(&self) -> &str {
         &self.id
-    }
-
-    /// The next statement's `query_id`: `<id>-s<n>`, `n` from 1.
-    pub fn next_query_id(&self) -> String {
-        let n = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("{}-s{n}", self.id)
     }
 
     /// Applies `f` to the notes.
@@ -243,13 +234,6 @@ impl Drop for Wait {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn query_ids_count_from_one_under_the_request_id() {
-        let r = RequestRecord::new("abc".to_string());
-        assert_eq!(r.next_query_id(), "abc-s1");
-        assert_eq!(r.next_query_id(), "abc-s2");
-    }
 
     #[tokio::test]
     async fn a_note_lands_only_inside_a_scope() {

@@ -503,27 +503,11 @@ impl ChClient {
         sql: &str,
         s: &QuerySettings,
     ) -> Result<ChRowStream<'_, R>, ChError> {
-        // Issue #956: inside a slow-query record, a statement with no
-        // `query_id` gets the request's next one, numbered alike whether
-        // the statement is sent or withheld.
-        let record = crate::request_record::current();
-        let query_id = record.as_ref().map(|r| {
-            s.get("query_id")
-                .map_or_else(|| r.next_query_id(), str::to_string)
-        });
-        let with_query_id = |settings: QuerySettings| match &query_id {
-            Some(id) if s.get("query_id").is_none() => settings.set("query_id", id.as_str()),
-            _ => settings,
-        };
         // Issue #914: a withholding client builds the request this read
         // would send, from the same settings and the same vendored
         // assembly, records it, and sends nothing.
         if let Some(withheld) = &self.withheld {
-            let settings = with_query_id(Self::read_settings_of(
-                &self.consistency,
-                s,
-                self.default_timeout,
-            ));
+            let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
             let (sql, params) = settings
                 .apply_to_query(self.pool.bound_client(&self.read_binding).query(sql))
                 .preview_fetch::<R>()?;
@@ -534,25 +518,21 @@ impl ChClient {
             return Err(ChError::NotSent);
         }
         // Issue #956: inside a slow-query record, the statement's wait on
-        // ClickHouse is timed from its lease request.
+        // ClickHouse is timed from its lease request. Its `query_id` is the
+        // one the server states (vendored patch §7): nothing is added to the
+        // request, so a sent read and a withheld one carry the same
+        // parameters.
         let started = std::time::Instant::now();
-        let mut noted = record
-            .zip(query_id.clone())
-            .map(|(record, query_id)| NotedStatement {
-                record,
-                query_id,
-                waited: Duration::ZERO,
-                pending_since: None,
-            });
+        let mut noted = crate::request_record::current().map(|record| NotedStatement {
+            record,
+            waited: Duration::ZERO,
+            pending_since: None,
+        });
         let conn = self.lease_read().await?;
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
         // single testable `read_settings_of`.
-        let settings = with_query_id(Self::read_settings_of(
-            &self.consistency,
-            s,
-            self.default_timeout,
-        ));
+        let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch::<R>()?;
@@ -697,7 +677,6 @@ pub struct ChRowStream<'a, R> {
 /// A statement sent inside a slow-query record.
 struct NotedStatement {
     record: Arc<crate::request_record::RequestRecord>,
-    query_id: String,
     /// The lease and the send, then every read that waited on the
     /// response. A read answered from what is already buffered takes no
     /// clock, and local work between reads is not counted.
@@ -710,7 +689,12 @@ impl<R> Drop for ChRowStream<'_, R> {
     fn drop(&mut self) {
         if let Some(n) = self.noted.take() {
             let statement = crate::request_record::Statement {
-                query_id: n.query_id,
+                query_id: self
+                    .cursor
+                    .summary()
+                    .and_then(|s| s.get("query_id"))
+                    .unwrap_or("-")
+                    .to_string(),
                 elapsed: n.waited
                     + n.pending_since
                         .map_or(Duration::ZERO, |since| since.elapsed()),
@@ -1298,37 +1282,30 @@ mod tests {
         assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
     }
 
-    /// Issue #956 review r4: inside a slow-query record, a withheld read
-    /// lists the same `query_id` the read would send, numbered as reads
-    /// are, so an explain-only answer names every parameter of the request.
+    /// Issue #956: inside a slow-query record, a withheld read lists the
+    /// same parameters as outside one: the record adds nothing to a
+    /// request, so an explain-only listing is what a plain request sends.
     #[tokio::test]
-    async fn a_withheld_read_lists_the_query_id_a_sent_read_carries() {
+    async fn a_record_adds_nothing_to_a_withheld_read() {
         use crate::request_record::{RequestRecord, scope};
         let pool = pool3();
-        let c = ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        async fn read(c: ChClient) -> Vec<WithheldStatement> {
+            let r = c
+                .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
+                .await;
+            assert!(matches!(r, Err(ChError::NotSent)), "withheld");
+            c.withheld()
+        }
+        let withholding =
+            || ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let outside = read(withholding()).await;
         let record = Arc::new(RequestRecord::new("abc".to_string()));
-        scope(Arc::clone(&record), async {
-            for _ in 0..2 {
-                let r = c
-                    .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
-                    .await;
-                assert!(matches!(r, Err(ChError::NotSent)), "withheld");
-            }
-        })
-        .await;
-        let ids: Vec<Option<String>> = c
-            .withheld()
-            .iter()
-            .map(|w| {
-                w.params
-                    .iter()
-                    .find(|(k, _)| k == "query_id")
-                    .map(|(_, v)| v.clone())
-            })
-            .collect();
-        assert_eq!(
-            ids,
-            vec![Some("abc-s1".to_string()), Some("abc-s2".to_string())]
+        let inside = scope(Arc::clone(&record), read(withholding())).await;
+        assert_eq!(inside[0].params, outside[0].params);
+        assert!(
+            inside[0].params.iter().all(|(k, _)| k != "query_id"),
+            "{:?}",
+            inside[0].params
         );
         assert!(record.notes().statements.is_empty(), "nothing was sent");
     }

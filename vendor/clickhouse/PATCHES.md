@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Six patches across three files**: §1
+**Seven patches across four files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -15,7 +15,8 @@ for the decision this copy implements, and issue #382 for the measurements.
 (`Query::do_execute`) in `src/query.rs`, with the setting's name beside the
 others in `src/lib.rs`'s `settings` module, and §6 (`Query::preview_fetch`
 and the `visit_url_pairs` function `Query::do_execute` now calls, issue
-#914) in `src/query.rs`. One
+#914) in `src/query.rs`, and §7 (the `X-ClickHouse-Query-Id` header kept
+on the summary, issue #956) in `src/response.rs` and `src/query_summary.rs`. One
 test-support export joins them in `src/lib.rs`'s `_priv` module and is
 named in §3; it is not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
@@ -640,3 +641,41 @@ the SQL text, and returns `(text, pairs)` without a request.
 version's parameter assembly into `visit_url_pairs` again, or drop this
 patch if upstream offers a way to build a request without sending it.
 
+## 7. The response's `X-ClickHouse-Query-Id` is kept on the summary
+
+Issue #956.
+
+### What upstream does
+
+The response headers are read for the exception code, the exception tag and
+`X-ClickHouse-Summary`, and then dropped. A statement sent without a
+`query_id` setting is given one by the server, which states it in
+`X-ClickHouse-Query-Id`; nothing hands it to the caller.
+
+### Why that is a defect for us
+
+The slow query log names each statement of a slow request by its
+`query_id`, so it can be found in `system.query_log`. Setting a `query_id`
+on every statement instead puts a per-request value into each statement's
+parameters, so the statements `X-Pulsus-Explain: only` lists for one query
+would differ from request to request, and from what a plain request with
+the log off sends.
+
+### The change
+
+`QuerySummary::with_query_id` adds the header's value to the summary under
+the key `query_id`, read by `QuerySummary::get`, making a summary of that
+key alone when the response stated none. The response path calls it where
+it reads the summary header. Nothing else changes: no field, getter or
+behaviour of the summary is altered, and a response with no
+`X-ClickHouse-Query-Id` header gives the same summary as before.
+
+### Gates
+
+- **Live** (`pulsus-server/tests/slow_query_live.rs`): the statement id on
+  a slow request's line is in `system.query_log` with the request's
+  `log_comment`.
+
+**Re-vendor rule (§7):** on any `clickhouse` version bump, check whether
+upstream exposes the response's query id. If it does, read it there and
+drop this patch.

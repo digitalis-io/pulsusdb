@@ -100,8 +100,14 @@ async fn collect_response(
             .headers()
             .get("X-ClickHouse-Summary")
             .and_then(|v| v.to_str().ok())
-            .and_then(QuerySummary::from_header)
-            .map(Box::new); // More likely to be successful, start streaming.
+            .and_then(QuerySummary::from_header);
+        // PATCH §7 (pulsus #956): the statement's `query_id` as the server
+        // states it, kept beside the summary under the key `query_id`.
+        let query_id = response
+            .headers()
+            .get("X-ClickHouse-Query-Id")
+            .and_then(|v| v.to_str().ok());
+        let summary = QuerySummary::with_query_id(summary, query_id).map(Box::new); // More likely to be successful, start streaming.
         // It still can fail, but we'll handle it in `DetectDbException`.
         Ok((Chunks::new(response.into_body(), compression, tag), summary))
     } else {

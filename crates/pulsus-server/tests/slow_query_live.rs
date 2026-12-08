@@ -556,8 +556,9 @@ async fn a_range_request_clickhouse_answers_logs_where_its_time_went() {
     assert_eq!(text(&f, "memory"), "-", "{f:?}");
     assert_eq!(text(&f, "peers"), "-", "{f:?}");
     assert_eq!(num(&f, "ch_statements"), 1, "{f:?}");
-    let qid = format!("{id}-s1");
-    assert_eq!(text(&f, "ch_query_ids"), qid, "{f:?}");
+    // The statement's id as the server stated it.
+    let qid = text(&f, "ch_query_ids").to_string();
+    assert!(qid != "-" && !qid.contains(','), "{f:?}");
     assert!(num(&f, "ch_rows") > 0, "{f:?}");
     assert!(num(&f, "ch_bytes") > 0, "{f:?}");
     assert_eq!(num(&f, "series"), 1, "{f:?}");
@@ -694,8 +695,18 @@ async fn a_logql_range_request_logs_where_its_time_went() {
     assert_eq!(text(&f, "memory"), "-", "{f:?}");
     let n = num(&f, "ch_statements");
     assert!(n >= 1, "{f:?}");
-    let ids: Vec<String> = (1..=n).map(|i| format!("{id}-s{i}")).collect();
-    assert_eq!(text(&f, "ch_query_ids"), ids.join(","), "{f:?}");
+    let ids: Vec<String> = text(&f, "ch_query_ids")
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert_eq!(ids.len() as u64, n, "{f:?}");
+    for qid in &ids {
+        assert_eq!(
+            finished(&db, qid).await,
+            vec![id.clone()],
+            "{qid} is in the query log under the request's id"
+        );
+    }
     assert_eq!(num(&f, "series"), 1, "{f:?}");
     let entries = r.body.matches("\"line ").count() as u64;
     assert!(entries > 0, "{}", r.body);
@@ -755,11 +766,11 @@ async fn a_trace_lookup_logs_the_trace_it_wrote() {
     assert_eq!(num(&f, "points"), 3, "{f:?}");
 }
 
-/// Issue #956 review r4: with the slow query log on at 0 s, an explain-only
-/// request lists each statement with the `query_id` the plain run sends,
-/// and is neither logged nor counted.
+/// Issue #956: with the slow query log on at 0 s, an explain-only request
+/// lists each statement with nothing the log adds, and is neither logged
+/// nor counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_explain_only_request_lists_the_query_id_and_is_not_logged() {
+async fn an_explain_only_request_adds_nothing_and_is_not_logged() {
     skip_unless_live!();
     let db =
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_slow_query_explain_it")).await;
@@ -774,12 +785,13 @@ async fn an_explain_only_request_lists_the_query_id_and_is_not_logged() {
         .as_array()
         .unwrap_or_else(|| panic!("statements in {}", r.body));
     assert!(!statements.is_empty(), "{}", r.body);
+    // The record adds nothing to a request: no statement carries a
+    // `query_id`, so the listing is what a plain request sends.
     for (i, st) in statements.iter().enumerate() {
-        let want = serde_json::json!(["query_id", format!("{id}-s{}", i + 1)]);
         let settings = st["settings"].as_array().expect("settings");
         assert!(
-            settings.contains(&want),
-            "statement {i}: {want} in {settings:?}"
+            settings.iter().all(|p| p[0] != "query_id"),
+            "statement {i}: {settings:?}"
         );
     }
     std::thread::sleep(Duration::from_secs(2));
