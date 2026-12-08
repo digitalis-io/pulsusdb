@@ -189,6 +189,7 @@ pub async fn run(config: Config) -> ExitCode {
         tls_config.clone(),
         drained,
         &read_cache_slot,
+        &label_cache_slot,
     )
     .await
     {
@@ -506,6 +507,7 @@ pub(crate) async fn start_membership(
     tls: Option<Arc<rustls::ServerConfig>>,
     drained: pulsus_recent::peer::Drained,
     read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
 ) -> Result<Option<Membership>, ServeError> {
     start_membership_with(
         config,
@@ -514,6 +516,7 @@ pub(crate) async fn start_membership(
         tls,
         drained,
         read_cache,
+        label_cache,
         pulsus_recent::members::Timings::production(),
         None,
     )
@@ -529,6 +532,7 @@ pub(crate) async fn start_membership_with(
     tls: Option<Arc<rustls::ServerConfig>>,
     drained: pulsus_recent::peer::Drained,
     read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
     timings: pulsus_recent::members::Timings,
     incarnation: Option<u64>,
 ) -> Result<Option<Membership>, ServeError> {
@@ -539,6 +543,7 @@ pub(crate) async fn start_membership_with(
         tls,
         drained,
         read_cache,
+        label_cache,
         timings,
         incarnation,
         None,
@@ -556,6 +561,7 @@ pub(crate) async fn start_membership_on(
     tls: Option<Arc<rustls::ServerConfig>>,
     drained: pulsus_recent::peer::Drained,
     read_cache: &Arc<OnceLock<Arc<pulsus_read::metrics::read_cache::ReadCache>>>,
+    label_cache: &Arc<OnceLock<Arc<LabelCache>>>,
     timings: pulsus_recent::members::Timings,
     incarnation: Option<u64>,
     listener: Option<TcpListener>,
@@ -575,6 +581,7 @@ pub(crate) async fn start_membership_on(
         config.reader.peer_max_concurrent,
         config.reader.recent_request_limit_bytes.0,
         read_cache,
+        label_cache,
     );
     let listener = match listener {
         Some(l) => crate::peer_api::serve_on(l, tls, state),
@@ -855,7 +862,17 @@ fn spawn_reconnect_loop(
                         // installs the consistency policy (fallible). Same
                         // non-self-healing termination as the writer above.
                         let cache = match build_label_cache(Arc::clone(&pool), &config) {
-                            Ok(c) => Arc::new(c),
+                            // Issue #946: with membership on, the label
+                            // cache copies its source's
+                            // (`members::label_source`).
+                            Ok(c) => Arc::new(match &peers {
+                                Some(peers) => c.with_peers(
+                                    Arc::clone(peers),
+                                    config.reader.recent_request_limit_bytes.0,
+                                    config.query_timeout.0,
+                                ),
+                                None => c,
+                            }),
                             Err(e) => {
                                 tracing::error!(
                                     error = %e,

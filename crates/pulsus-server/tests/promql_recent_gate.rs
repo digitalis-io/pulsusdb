@@ -2962,10 +2962,15 @@ struct RollRec {
     peer_calls_moved: Vec<String>,
 }
 
-/// `pulsus_peer_calls_total` of the samples and cache calls, by label set.
+/// `pulsus_peer_calls_total` of the samples and cache calls, by label set:
+/// a follower's label cache calls are its own, not a request's.
 fn query_peer_calls(body: &str) -> BTreeMap<String, f64> {
     body.lines()
-        .filter(|l| l.starts_with("pulsus_peer_calls_total{") && !l.contains("call=\"members\""))
+        .filter(|l| {
+            l.starts_with("pulsus_peer_calls_total{")
+                && !l.contains("call=\"members\"")
+                && !l.contains("call=\"labels\"")
+        })
         .filter_map(|l| {
             let (series, v) = l.rsplit_once(' ')?;
             Some((series.to_string(), v.parse::<f64>().ok()?))

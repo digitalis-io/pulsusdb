@@ -1926,6 +1926,7 @@ impl Node {
             hold: self.hold.clone(),
             probe: Some(Arc::clone(&self.probe)),
             read_cache: Arc::clone(&self.read_cache),
+            label_cache: Arc::new(std::sync::OnceLock::new()),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, self.tls.clone(), state)
             .await
@@ -5384,6 +5385,7 @@ impl MNode {
             hold: self.hold.clone(),
             probe: None,
             read_cache: Arc::clone(&self.read_cache),
+            label_cache: Arc::new(std::sync::OnceLock::new()),
         };
         self.server = crate::peer_api::bind_and_serve(&self.addr, None, state)
             .await
@@ -5734,6 +5736,7 @@ async fn c5b_a_copy_through_the_production_listener() {
         None,
         Arc::new(|| true),
         &b_slot,
+        &Arc::new(std::sync::OnceLock::new()),
         pulsus_recent::members::Timings::for_tests(),
         None,
     )

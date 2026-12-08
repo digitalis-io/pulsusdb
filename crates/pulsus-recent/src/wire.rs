@@ -95,7 +95,7 @@ const LOW_MASK: u128 = (1u128 << 96) - 1;
 
 /// The id's value, through the one route the type leaves open: `Hash`
 /// hands it to a hasher as one `u128`.
-fn raw(id: Fingerprint) -> u128 {
+pub fn raw(id: Fingerprint) -> u128 {
     use std::hash::{Hash, Hasher};
     struct Capture(u128);
     impl Hasher for Capture {
