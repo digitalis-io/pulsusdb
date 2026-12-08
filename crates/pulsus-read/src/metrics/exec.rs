@@ -5878,43 +5878,46 @@ fn merged_listed_read(
     if pushed {
         return None;
     }
-    let sorted = |fps: Vec<Fingerprint>| {
-        #[cfg(test)]
-        LISTS_COLLECTED.with(|n| n.set(n.get() + 1));
-        let mut fps = fps;
-        fps.sort_unstable();
-        sql_literals(&fps)
-    };
+    // Which reads merge, decided before any series is touched: a request
+    // that sends as today pays nothing here.
     let mut selectors: Vec<SelectorId> = Vec::new();
-    let mut lists: Vec<(Vec<FpLiteral>, (i64, i64))> = Vec::new();
     for (selector, plan) in plans.iter().enumerate() {
         match plan {
             SelectorFetchPlan::Empty => continue,
             SelectorFetchPlan::Chunks { sqls, .. } if sqls.is_empty() => continue,
-            SelectorFetchPlan::Chunks {
-                sqls,
-                labels_by_fp,
-                window,
-            } if sqls.len() == 1 => {
-                lists.push((sorted(labels_by_fp.keys().copied().collect()), *window));
-            }
+            SelectorFetchPlan::Chunks { sqls, .. } if sqls.len() == 1 => {}
             SelectorFetchPlan::Multi {
                 sql: MultiSql::One(_),
-                labels_by,
                 nested: false,
-                window,
-            } => {
-                lists.push((sorted(labels_by.keys().copied().collect()), *window));
-            }
+                ..
+            } => {}
             _ => return None,
         }
         selectors.push(selector);
-        if lists.len() > MAX_MERGED_READS {
+        if selectors.len() > MAX_MERGED_READS {
             return None;
         }
     }
-    if lists.len() < 2 {
+    if selectors.len() < 2 {
         return None;
+    }
+    let mut lists: Vec<(Vec<FpLiteral>, (i64, i64))> = Vec::with_capacity(selectors.len());
+    for &selector in &selectors {
+        let (mut fps, window): (Vec<Fingerprint>, (i64, i64)) = match &plans[selector] {
+            SelectorFetchPlan::Chunks {
+                labels_by_fp,
+                window,
+                ..
+            } => (labels_by_fp.keys().copied().collect(), *window),
+            SelectorFetchPlan::Multi {
+                labels_by, window, ..
+            } => (labels_by.keys().copied().collect(), *window),
+            _ => return None,
+        };
+        #[cfg(test)]
+        LISTS_COLLECTED.with(|n| n.set(n.get() + 1));
+        fps.sort_unstable();
+        lists.push((sql_literals(&fps), window));
     }
     let parts: Vec<sample_sql::PairedPart<'_>> = lists
         .iter()
