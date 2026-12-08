@@ -1393,5 +1393,19 @@ mod tests {
             "the merged read reads both tables:\n{sql}"
         );
         assert!(one_table_per_access(&sql), "{sql}");
+        // The settings step every metrics read goes through keeps the
+        // three lag guard settings on it.
+        let sent = rows_with_settings(
+            &sql,
+            &crate::metrics::exec::lag_guard(QuerySettings::new(), 7),
+            Some("c"),
+        );
+        for (key, value) in [
+            ("max_replica_delay_for_distributed_queries", "7"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+            ("prefer_localhost_replica", "1"),
+        ] {
+            assert_eq!(sent.get(key), Some(value), "{key}");
+        }
     }
 }

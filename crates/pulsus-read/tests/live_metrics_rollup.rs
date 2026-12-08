@@ -7373,6 +7373,45 @@ fn series_of(key: &str) -> f64 {
     digits.parse().expect("the series number")
 }
 
+/// An answer as the wire carries it, in its own order: each series' labels
+/// in order, then each point's time and value bits. `pulsus-server`'s
+/// encoder is crate-private and `pulsus-read` cannot depend on it, so this
+/// is the input that encoder is a pure function of.
+fn wire_bytes(result: &QueryResult) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut series = |labels: &[(String, String)], points: &mut dyn Iterator<Item = (i64, u64)>| {
+        for (k, v) in labels {
+            out.extend_from_slice(k.as_bytes());
+            out.push(0);
+            out.extend_from_slice(v.as_bytes());
+            out.push(0);
+        }
+        out.push(1);
+        for (t, v) in points {
+            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(2);
+    };
+    match result {
+        QueryResult::Vector(v) => {
+            for s in v {
+                series(&s.labels, &mut std::iter::once((0, s.value.to_bits())));
+            }
+        }
+        QueryResult::Matrix(m) => {
+            for s in m {
+                series(
+                    &s.labels,
+                    &mut s.points.iter().map(|(t, v)| (*t, v.to_bits())),
+                );
+            }
+        }
+        other => panic!("unexpected result shape: {other:?}"),
+    }
+    out
+}
+
 /// Issue #904 part 4: a merged statement names its first window's series
 /// `ids0` and carries no per-row mask.
 fn merged(sql: &str) -> bool {
@@ -7559,19 +7598,32 @@ async fn listed_reads_of_one_request_are_one_statement() {
     }
     one.push(("d", c_d));
 
-    // (e) a range query.
+    // (e) a range query whose value changes at every step: `o904_c` is
+    // `i × (1 + s % 4)`, so at a step `t` on the grid the sum is `150 i`,
+    // with `i = (t − (end − 6 h)) / 15 s`; a sample out of order changes it.
     let c_e = comment("e");
     let hour = range(at - HOUR, at, MIN);
     let e = ask(
         &built.pushed_engine(Some(&c_e)).await,
         &t,
-        "sum(o904_a) / sum(o904_b)",
+        "sum(o904_c) / sum(o904_b)",
         &hour,
     )
     .await;
     let e_points = e.points();
-    if e_points.len() != 61 || e_points.values().any(|v| *v != 1.875) {
-        failures.push(format!("(e) {} points: {e_points:?}", e_points.len()));
+    let e_wrong: Vec<_> = e_points
+        .iter()
+        .filter(|((_, at), v)| {
+            let i = ((at - (end - 6 * HOUR)) / 15_000) as f64;
+            v.to_bits() != (150.0 * i / 80.0).to_bits()
+        })
+        .collect();
+    if e_points.len() != 61 || !e_wrong.is_empty() {
+        failures.push(format!(
+            "(e) {} points, {} wrong: {e_wrong:?}",
+            e_points.len(),
+            e_wrong.len()
+        ));
     }
     one.push(("e", c_e));
 
@@ -7749,14 +7801,15 @@ async fn listed_reads_of_one_request_are_one_statement() {
             Some((key.clone(), (x + y + z).to_bits()))
         })
         .collect();
-    let mut k_results = Vec::new();
+    let mut k_results: Vec<Vec<u8>> = Vec::new();
     for permits in [1, 64] {
+        let gate = Arc::new(pulsus_read::EvalGate::new(permits));
         let c_k = comment(&format!("k{permits}g"));
         let (probe, rows) = split_probe();
         let e = built
             .pushed_engine(Some(&c_k))
             .await
-            .with_eval_gate(Arc::new(pulsus_read::EvalGate::new(permits)))
+            .with_eval_gate(Arc::clone(&gate))
             .with_split_probe(probe);
         let answer = ask(&e, &t, &k_q, &instant).await;
         let got: BTreeMap<String, u64> = by_labels(&answer)
@@ -7787,10 +7840,60 @@ async fn listed_reads_of_one_request_are_one_statement() {
                 sent.len()
             ));
         }
-        k_results.push(format!("{:?}", answer.result));
+        // With one permit, the three reads' groupings ask for it at once,
+        // so at least one waits; grouped one after another on the request's
+        // task, none would.
+        let contended = gate.snapshot().contended_total;
+        if permits == 1 && contended == 0 {
+            failures.push("(k) gate 1: no grouping waited for the permit".to_string());
+        }
+        k_results.push(wire_bytes(&answer.result));
     }
     if k_results[0] != k_results[1] {
-        failures.push("(k) the two gates' answers differ".to_string());
+        failures.push("(k) the two gates' answers differ in their bytes".to_string());
+    }
+
+    // (l) explain-only lists the merged pair as its one statement, with
+    // the lag guard's settings, and sends nothing.
+    let only = built.pushed_engine(None).await.explain_only();
+    let l = only
+        .query_explain_only(
+            &t,
+            &parse("o904_a{k1=\"a0\"} / o904_a").expect("parse"),
+            &instant,
+            None,
+            false,
+        )
+        .await
+        .expect("explain-only");
+    let combined: Vec<&str> = l
+        .explain
+        .stages
+        .iter()
+        .filter(|s| s.name == "combined_read")
+        .map(|s| s.sql.as_str())
+        .collect();
+    let params: Vec<&str> = l
+        .statements
+        .iter()
+        .flat_map(|st| st.params.iter().map(|(k, _)| k.as_str()))
+        .collect();
+    if l.statements.len() != 1
+        || !merged(&l.statements[0].sql)
+        || combined != vec![l.statements[0].sql.as_str()]
+        || [
+            "max_replica_delay_for_distributed_queries",
+            "fallback_to_stale_replicas_for_distributed_queries",
+            "prefer_localhost_replica",
+        ]
+        .iter()
+        .any(|k| !params.contains(k))
+    {
+        failures.push(format!(
+            "(l) {} statements, {} combined_read stages, params {params:?}",
+            l.statements.len(),
+            combined.len()
+        ));
     }
 
     built.finish().await;

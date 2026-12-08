@@ -5850,6 +5850,13 @@ impl Drop for CancelOnDrop {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #904 part 4): how many reads' series
+    /// [`merged_listed_read`] has collected and sorted on this thread.
+    static LISTS_COLLECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Issue #904 part 4: the most listed reads one statement carries, one bit
 /// each of a series' `UInt64` mask.
 const MAX_MERGED_READS: usize = 64;
@@ -5872,6 +5879,8 @@ fn merged_listed_read(
         return None;
     }
     let sorted = |fps: Vec<Fingerprint>| {
+        #[cfg(test)]
+        LISTS_COLLECTED.with(|n| n.set(n.get() + 1));
         let mut fps = fps;
         fps.sort_unstable();
         sql_literals(&fps)
@@ -9156,6 +9165,48 @@ mod tests {
                 &[part(&lits), part(&fan)]
             )
         );
+    }
+
+    /// **Issue #904 part 4, code review r1 finding 2: a request with fewer
+    /// than two listed reads collects no series and renders nothing.** One
+    /// listed read, alone or beside an empty one, leaves the collection
+    /// count where it was; two listed reads collect both.
+    #[test]
+    fn a_single_listed_read_collects_nothing() {
+        let t = no_tenant();
+        let listed = || SelectorFetchPlan::Chunks {
+            sqls: vec!["SELECT 1".to_string()],
+            labels_by_fp: [205u128, 101]
+                .into_iter()
+                .map(|v| (Fingerprint::from_raw(v), LabelSet::default()))
+                .collect(),
+            window: (0, 300_000),
+        };
+        let collected = || LISTS_COLLECTED.with(std::cell::Cell::get);
+        let merge = |plans: &[SelectorFetchPlan]| {
+            merged_listed_read(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                plans,
+                false,
+                crate::querytext::MAX_QUERY_TEXT_BYTES,
+            )
+        };
+        for (what, plans) in [
+            ("one listed read", vec![listed()]),
+            (
+                "one listed read beside an empty one",
+                vec![listed(), SelectorFetchPlan::Empty],
+            ),
+        ] {
+            let before = collected();
+            assert!(merge(&plans).is_none(), "{what}: merged");
+            assert_eq!(collected(), before, "{what}: series collected");
+        }
+        let before = collected();
+        assert!(merge(&[listed(), listed()]).is_some(), "two listed reads");
+        assert_eq!(collected(), before + 2, "two listed reads: both collected");
     }
 }
 
