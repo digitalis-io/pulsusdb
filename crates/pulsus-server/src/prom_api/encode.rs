@@ -765,6 +765,10 @@ pub(crate) fn query_response_annotated(
     annotations: pulsus_promql::Annotations,
     shape: ResponseShape,
 ) -> Response {
+    // Issue #956: the slow query log's count of the answer and time to
+    // write it, taken as it is written.
+    let meter = crate::slow_query::Meter::accept();
+    let _writing = meter.timer();
     let ordered = shape.ordered;
     // Issue #499: `limit` cuts what the evaluator returned, as the
     // reference does — an instant vector in the evaluator's order, before
@@ -802,7 +806,10 @@ pub(crate) fn query_response_annotated(
             json_response(stream_array(
                 prefix,
                 items,
-                move |s: &VectorSample, out: &mut Vec<u8>| push_vector_item(s, at_ms, out),
+                meter.render_into(
+                    |_| 1,
+                    move |s: &VectorSample, out: &mut Vec<u8>| push_vector_item(s, at_ms, out),
+                ),
                 suffix,
             ))
         }
@@ -813,7 +820,12 @@ pub(crate) fn query_response_annotated(
                     .to_vec();
             let suffix = explain_suffix("]".to_string(), explain.as_ref());
             let suffix = format!("{suffix}}}{annos}}}").into_bytes();
-            json_response(stream_array(prefix, items, push_matrix_item, suffix))
+            json_response(stream_array(
+                prefix,
+                items,
+                meter.render_into(|s: &MatrixSeries| s.points.len(), push_matrix_item),
+                suffix,
+            ))
         }
         // M7-A5b-i: a histogram-valued instant result — same shape as the
         // `Vector` arm above, one level of indirection through
@@ -831,7 +843,12 @@ pub(crate) fn query_response_annotated(
             json_response(stream_array(
                 prefix,
                 items,
-                move |s: &HistVectorSample, out: &mut Vec<u8>| push_hist_vector_item(s, at_ms, out),
+                meter.render_into(
+                    |_| 1,
+                    move |s: &HistVectorSample, out: &mut Vec<u8>| {
+                        push_hist_vector_item(s, at_ms, out)
+                    },
+                ),
                 suffix,
             ))
         }
@@ -843,7 +860,12 @@ pub(crate) fn query_response_annotated(
                     .to_vec();
             let suffix = explain_suffix("]".to_string(), explain.as_ref());
             let suffix = format!("{suffix}}}{annos}}}").into_bytes();
-            json_response(stream_array(prefix, items, push_hist_matrix_item, suffix))
+            json_response(stream_array(
+                prefix,
+                items,
+                meter.render_into(|s: &HistMatrixSeries| s.points.len(), push_hist_matrix_item),
+                suffix,
+            ))
         }
         // Code-review round-1 fix: `explain` must nest under `data`
         // exactly like the vector/matrix arms above — the data object is
@@ -854,6 +876,7 @@ pub(crate) fn query_response_annotated(
         // before calling `explain_suffix`, which put `explain` as a
         // top-level sibling of `data` instead of nested under it.
         QueryResult::Scalar(v) => {
+            meter.add(1, 1);
             let data_body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"scalar\",\"result\":[{},{}]",
@@ -869,6 +892,7 @@ pub(crate) fn query_response_annotated(
         // with the request's evaluation time stamped here (the Scalar
         // precedent; the value variant carries no timestamp).
         QueryResult::String(s) => {
+            meter.add(1, 1);
             let data_body = explain_suffix(
                 format!(
                     "{{\"status\":\"success\",\"data\":{{\"resultType\":\"string\",\"result\":[{},{}]",

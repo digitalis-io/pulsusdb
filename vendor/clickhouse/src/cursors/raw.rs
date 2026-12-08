@@ -63,13 +63,12 @@ impl RawCursor {
         // Poll the future, but don't return the result yet.
         // In case of an error, we should replace the current state anyway
         // in order to provide proper fused behavior of the cursor.
-        let res = ready!(future.as_mut().poll(cx));
+        // PATCH §7 (pulsus #956): the summary is kept on an error too.
+        let (res, summary) = ready!(future.as_mut().poll(cx));
         let mut chunks = Chunks::empty();
-        let mut summary = None;
         let res = res
-            .map(|(c, s)| {
+            .map(|c| {
                 chunks = c;
-                summary = s;
             })
             .inspect_err(|e| e.record_in_current_span("response error"));
 

@@ -625,7 +625,6 @@ docs/benchmarks/traces-differential-ledger.md	tempodb/encoding/vparquet4/block_t
 docs/benchmarks/traces-differential-ledger.md	tempodb/encoding/vparquet4/nested_set_model.go:11-12	pinned_to_another_version
 docs/benchmarks/traces-differential-ledger.md	tempodb/encoding/vparquet4/nested_set_model.go:57	pinned_to_another_version
 docs/benchmarks/traces-differential-ledger.md	tempodb/encoding/vparquet4/schema.go:394-433	not_in_this_repository
-docs/decisions/0007-clickhouse-vendor-patch.md	src/response.rs:158-163	no_name_the_target_file_holds
 docs/decisions/0007-clickhouse-vendor-patch.md	src/response.rs:85	pinned_to_another_version
 docs/decisions/0007-clickhouse-vendor-patch.md	vendor/clickhouse/PATCHES.md:191	no_name_the_target_file_holds
 docs/decisions/0007-clickhouse-vendor-patch.md	vendor/clickhouse/PATCHES.md:241	no_name_the_target_file_holds

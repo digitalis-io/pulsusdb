@@ -168,7 +168,7 @@ Measured before issue #810: the routed reads then included the finer levels and 
 
 ### 4.2 From a running server
 
-`GET /api/v1/status/runtimeinfo` carries `rollupLevels`: the discovered levels in duration form, smallest first (`rollup_levels`, `crates/pulsus-server/src/prom_api/encode.rs:1124`; `status_runtimeinfo`, `crates/pulsus-server/src/prom_api/handlers.rs:1120`). `["1m","12m","2h","1d"]` for the default; `[]` when none are built and before the first discovery.
+`GET /api/v1/status/runtimeinfo` carries `rollupLevels`: the discovered levels in duration form, smallest first (`rollup_levels`, `crates/pulsus-server/src/prom_api/encode.rs:1148`; `status_runtimeinfo`, `crates/pulsus-server/src/prom_api/handlers.rs:1138`). `["1m","12m","2h","1d"]` for the default; `[]` when none are built and before the first discovery.
 
 | candidate | verdict |
 |---|---|

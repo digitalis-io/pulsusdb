@@ -122,12 +122,17 @@ impl EvalGate {
         self.contended_total.fetch_add(1, Ordering::Relaxed);
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let guard = WaitGuard(&self.waiting);
+        // Issue #956: the request's own wait, for the slow query log, noted
+        // also when the request deadline ends the wait.
+        let noted =
+            pulsus_clickhouse::request_record::wait(pulsus_clickhouse::request_record::Slot::Eval);
         let started = std::time::Instant::now();
         let permit = Arc::clone(&self.sem)
             .acquire_owned()
             .await
             .expect("eval-gate semaphore is never closed");
         self.add_wait_nanos(started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        drop(noted);
         drop(guard);
         permit
     }
@@ -157,11 +162,20 @@ impl EvalGate {
         T: Send + 'static,
     {
         let permit = self.acquire().await;
-        tokio::task::spawn_blocking(move || {
+        // Issue #956: the evaluation's time, for the slow query log; one
+        // clock read each side, only inside a slow-query record.
+        let started = pulsus_clickhouse::request_record::current()
+            .map(|record| (record, std::time::Instant::now()));
+        let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             f()
         })
-        .await
+        .await;
+        if let Some((record, started)) = started {
+            let took = started.elapsed();
+            record.note(|n| n.eval += took);
+        }
+        result
     }
 
     /// Snapshots the gate for `/metrics` (see [`EvalGateSnapshot`]).
@@ -534,6 +548,28 @@ mod tests {
         assert!(
             gate.snapshot().wait_nanos_total >= u64::MAX - 1,
             "the counter must never regress below the seed through the real accumulation path"
+        );
+    }
+
+    /// Issue #956 review: a wait for the eval slot that the request
+    /// deadline ends is noted, so the slow query line names the slot.
+    #[tokio::test]
+    async fn a_slot_wait_the_deadline_ends_is_noted() {
+        use pulsus_clickhouse::request_record::{RequestRecord, scope};
+        let gate = EvalGate::new(1);
+        let _held = gate.acquire().await;
+        let record = Arc::new(RequestRecord::new("t".to_string()));
+        let ended = scope(Arc::clone(&record), async {
+            tokio::time::timeout(std::time::Duration::from_millis(80), gate.acquire()).await
+        })
+        .await;
+        assert!(ended.is_err(), "the deadline ended the wait");
+        // The wait starts just after the 80 ms deadline does, and a timer
+        // may fire up to a millisecond early, so the bound is looser.
+        let waited = record.notes().eval_slot_wait;
+        assert!(
+            waited >= std::time::Duration::from_millis(50),
+            "the wait is noted: {waited:?}"
         );
     }
 }

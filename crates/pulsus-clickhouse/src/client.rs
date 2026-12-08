@@ -517,6 +517,17 @@ impl ChClient {
                 .push(WithheldStatement { sql, params });
             return Err(ChError::NotSent);
         }
+        // Issue #956: inside a slow-query record, the statement's wait on
+        // ClickHouse is timed from its lease request. Its `query_id` is the
+        // one the server states (vendored patch §7): nothing is added to the
+        // request, so a sent read and a withheld one carry the same
+        // parameters.
+        let started = std::time::Instant::now();
+        let mut noted = crate::request_record::current().map(|record| NotedStatement {
+            record,
+            waited: Duration::ZERO,
+            pending_since: None,
+        });
         let conn = self.lease_read().await?;
         // Issue #114: caller settings + (when enabled)
         // `select_sequential_consistency` + the stream deadline, as the
@@ -525,12 +536,16 @@ impl ChClient {
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
             .fetch::<R>()?;
+        if let Some(n) = &mut noted {
+            n.waited = started.elapsed();
+        }
         Ok(ChRowStream {
             cursor,
             deadline: Box::pin(tokio::time::sleep(self.default_timeout)),
             done: false,
             timeout: self.default_timeout,
             conn,
+            noted,
         })
     }
 
@@ -654,9 +669,59 @@ pub struct ChRowStream<'a, R> {
     done: bool,
     timeout: Duration,
     conn: PooledConn<'a>,
+    /// Issue #956: the statement, when a slow-query record is in scope;
+    /// noted when the stream is dropped.
+    noted: Option<NotedStatement>,
+}
+
+/// A statement sent inside a slow-query record.
+struct NotedStatement {
+    record: Arc<crate::request_record::RequestRecord>,
+    /// The lease and the send, then every read that waited on the
+    /// response. A read answered from what is already buffered takes no
+    /// clock, and local work between reads is not counted.
+    waited: Duration,
+    /// When the read in progress first found nothing buffered.
+    pending_since: Option<std::time::Instant>,
+}
+
+impl<R> Drop for ChRowStream<'_, R> {
+    fn drop(&mut self) {
+        if let Some(n) = self.noted.take() {
+            let statement = crate::request_record::Statement {
+                query_id: self
+                    .cursor
+                    .summary()
+                    .and_then(|s| s.get("query_id"))
+                    .unwrap_or("-")
+                    .to_string(),
+                elapsed: n.waited
+                    + n.pending_since
+                        .map_or(Duration::ZERO, |since| since.elapsed()),
+                rows: self.cursor.returned_rows(),
+                bytes: self.cursor.received_bytes(),
+            };
+            n.record.note(|notes| notes.statements.push(statement));
+        }
+    }
 }
 
 impl<R> ChRowStream<'_, R> {
+    /// The stream is over: its last row, an error or the deadline.
+    fn finish(&mut self) {
+        self.done = true;
+        self.read_returned();
+    }
+
+    /// Issue #956: a read that waited on the response has returned.
+    fn read_returned(&mut self) {
+        if let Some(n) = &mut self.noted
+            && let Some(since) = n.pending_since.take()
+        {
+            n.waited += since.elapsed();
+        }
+    }
+
     /// The server-reported number of bytes read by the query so far,
     /// from ClickHouse's `X-ClickHouse-Summary` (`Option::None` until a
     /// summary frame has been observed). The clickhouse 0.15.1 crate
@@ -692,7 +757,7 @@ where
         // interrupt a stalled read even if the cursor itself would never
         // wake the task on its own.
         if this.deadline.as_mut().poll(cx).is_ready() {
-            this.done = true;
+            this.finish();
             return Poll::Ready(Some(Err(ChError::Timeout(format!(
                 "query_stream exceeded {:?}",
                 this.timeout
@@ -700,10 +765,19 @@ where
         }
 
         let cursor = Pin::new(&mut this.cursor);
-        match Stream::poll_next(cursor, cx) {
-            Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(Ok(row))),
+        let polled = Stream::poll_next(cursor, cx);
+        if polled.is_pending()
+            && let Some(n) = &mut this.noted
+        {
+            n.pending_since.get_or_insert_with(std::time::Instant::now);
+        }
+        match polled {
+            Poll::Ready(Some(Ok(row))) => {
+                this.read_returned();
+                Poll::Ready(Some(Ok(row)))
+            }
             Poll::Ready(Some(Err(e))) => {
-                this.done = true;
+                this.finish();
                 let err = ChError::from(e);
                 // A server failure mid-stream demotes this endpoint and marks
                 // the read request (issue #803; no-op for timeouts, decode
@@ -715,7 +789,7 @@ where
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(None) => {
-                this.done = true;
+                this.finish();
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -1105,6 +1179,53 @@ mod tests {
         assert_eq!(c.lease_read().await.expect("lease").endpoint(), 1);
     }
 
+    /// Issue #956 review: a statement's time is the time spent waiting on
+    /// ClickHouse. A reader that does local work between rows, here 150 ms
+    /// after each of three rows, does not add that work to it.
+    #[tokio::test]
+    async fn a_statement_s_time_leaves_out_local_work_between_rows() {
+        use crate::request_record::{RequestRecord, scope};
+        use crate::stub_server::{Mode, Reply, StubServer};
+        let stub = StubServer::start(Mode::Script(vec![Reply::Strings(
+            "s",
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        )]));
+        let client = ChClient::new(ChConnConfig {
+            server: "127.0.0.1".to_string(),
+            http_port: stub.addr.port(),
+            database: "default".to_string(),
+            proto: crate::ChProto::Http,
+            pool_size: 2,
+            query_timeout: Duration::from_secs(10),
+            ..ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the stub");
+        let record = Arc::new(RequestRecord::new("t".to_string()));
+        scope(Arc::clone(&record), async {
+            let mut rows = client
+                .query_stream::<StringRow>("SELECT s FROM t", &QuerySettings::new())
+                .await
+                .expect("the statement");
+            let mut n = 0;
+            while let Some(row) = rows.next().await {
+                row.expect("a row");
+                n += 1;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            assert_eq!(n, 3);
+        })
+        .await;
+        let statements = record.notes().statements;
+        assert_eq!(statements.len(), 1, "{statements:?}");
+        assert_eq!(statements[0].rows, 3);
+        assert!(
+            statements[0].elapsed < Duration::from_millis(150),
+            "the 450 ms of local work is not ClickHouse's: {:?}",
+            statements[0].elapsed
+        );
+    }
+
     // ---- issue #914: a withholding client sends nothing ----
 
     /// U2: every statement path other than a read is refused before it
@@ -1159,5 +1280,33 @@ mod tests {
         assert_eq!(pool.bind_read(), x);
         let _c = client(&pool);
         assert_eq!(pool.bind_read(), x, "an ordinary client takes a turn");
+    }
+
+    /// Issue #956: inside a slow-query record, a withheld read lists the
+    /// same parameters as outside one: the record adds nothing to a
+    /// request, so an explain-only listing is what a plain request sends.
+    #[tokio::test]
+    async fn a_record_adds_nothing_to_a_withheld_read() {
+        use crate::request_record::{RequestRecord, scope};
+        let pool = pool3();
+        async fn read(c: ChClient) -> Vec<WithheldStatement> {
+            let r = c
+                .query_stream::<StringRow>("SELECT 'a' AS s", &QuerySettings::new())
+                .await;
+            assert!(matches!(r, Err(ChError::NotSent)), "withheld");
+            c.withheld()
+        }
+        let withholding =
+            || ChClient::from_shared_pool(Arc::clone(&pool), Duration::from_secs(30)).withhold();
+        let outside = read(withholding()).await;
+        let record = Arc::new(RequestRecord::new("abc".to_string()));
+        let inside = scope(Arc::clone(&record), read(withholding())).await;
+        assert_eq!(inside[0].params, outside[0].params);
+        assert!(
+            inside[0].params.iter().all(|(k, _)| k != "query_id"),
+            "{:?}",
+            inside[0].params
+        );
+        assert!(record.notes().statements.is_empty(), "nothing was sent");
     }
 }

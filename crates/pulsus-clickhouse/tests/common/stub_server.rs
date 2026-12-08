@@ -26,6 +26,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+/// The `X-ClickHouse-Query-Id` every answer states, as a server states the
+/// id it gave a statement (issue #956).
+pub const STUB_QUERY_ID: &str = "stub-query-id";
+
 /// One scripted answer.
 #[derive(Clone, Debug)]
 pub enum Reply {
@@ -361,7 +365,10 @@ fn header(columns: &[(&str, &str)]) -> Vec<u8> {
 
 fn write_result(sock: &mut TcpStream, block: &[u8]) -> std::io::Result<()> {
     let body = clickhouse::_priv::lz4_compress(block).expect("lz4 compress a stub block");
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
     sock.write_all(head.as_bytes())?;
     sock.write_all(&body)?;
     sock.flush()
@@ -371,7 +378,7 @@ fn write_code(sock: &mut TcpStream, code: i32) -> std::io::Result<()> {
     let body = format!("Code: {code}. DB::Exception: stub");
     let head = format!(
         "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: {code}\r\n\
-         Content-Length: {}\r\n\r\n",
+         X-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     sock.write_all(head.as_bytes())?;

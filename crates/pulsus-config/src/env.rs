@@ -29,6 +29,7 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_COMPAT_ENDPOINTS",
     "PULSUS_CORS_ORIGIN",
     "PULSUS_QUERY_TIMEOUT",
+    "PULSUS_SLOW_QUERY_THRESHOLD",
     "PULSUS_TLS_CERT",
     "PULSUS_TLS_KEY",
     "CLICKHOUSE_SERVER",
@@ -241,6 +242,10 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     }
     if let Some(v) = read("PULSUS_QUERY_TIMEOUT") {
         cfg.query_timeout = parse_dur("PULSUS_QUERY_TIMEOUT", &v)?;
+    }
+    if let Some(v) = read("PULSUS_SLOW_QUERY_THRESHOLD") {
+        cfg.slow_query_threshold = crate::units::off_or_duration::parse(&v)
+            .map_err(|e| env_err("PULSUS_SLOW_QUERY_THRESHOLD", e.to_string()))?;
     }
     if let Some(v) = read("PULSUS_TLS_CERT") {
         cfg.tls_cert = Some(v);

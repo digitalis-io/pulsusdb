@@ -3763,8 +3763,8 @@ a divergence at a public surface, found while implementing the cap.
   (`handlers.rs:256`) consumes only `parse_bounds` — `start` and `end`.
   It never reads a `query` parameter, never builds a selector and so
   never reaches the cap seam; **among POST-form carriers**
-  `pulsus_logql::parse`/`parse_selector` occur at `handlers.rs:106`
-  (`/query_range`), `:150` (`/query`), `:349` (`/series`) and
+  `pulsus_logql::parse`/`parse_selector` occur at `crates/pulsus-server/src/logs_api/handlers.rs:371`
+  (`/query_range`), `:455` (`/query`), `:763` (`/series`) and
   `detected.rs:88`, `:156` — the five carriers and nothing else. That
   exclusivity is scoped to the carrier set, not repo-wide: the server
   crate has **nine** production parse sites, and the other four —

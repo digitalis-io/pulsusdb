@@ -138,22 +138,58 @@ async fn trace_by_id_impl(
         // never just the first line.
         Some(headers) => negotiate::negotiate_from_headers(headers)?,
     };
-    let (content_type, body) = match wants {
-        Wants::Json => (
-            "application/json",
-            assemble::encode_json(&data).map_err(AssembleError::from)?,
-        ),
-        // Response Content-Type is `application/protobuf` (Tempo/OTLP-HTTP
-        // convention), deliberately asymmetric with ingest's
-        // `application/x-protobuf` — docs/api.md §4.1.
-        Wants::Protobuf => ("application/protobuf", assemble::encode_protobuf(&data)),
-    };
+    // Response Content-Type is `application/protobuf` (Tempo/OTLP-HTTP
+    // convention), deliberately asymmetric with ingest's
+    // `application/x-protobuf` — docs/api.md §4.1.
+    let (content_type, body) = write_trace(
+        &data,
+        wants,
+        assemble::encode_json,
+        assemble::encode_protobuf,
+    )?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type.to_string())],
         body,
     )
         .into_response())
+}
+
+/// The trace's content type and body, as `wants` asks, written by `json`
+/// or `protobuf`. Issue #956: counted and timed for the slow query log from
+/// before the first byte is written until after the last.
+fn write_trace(
+    trace: &AssembledTrace,
+    wants: Wants,
+    json: fn(&AssembledTrace) -> Result<Vec<u8>, serde_json::Error>,
+    protobuf: fn(&AssembledTrace) -> Vec<u8>,
+) -> Result<(&'static str, Vec<u8>), ApiError> {
+    let _writing = meter_trace(trace);
+    Ok(match wants {
+        Wants::Json => (
+            "application/json",
+            json(trace).map_err(AssembleError::from)?,
+        ),
+        Wants::Protobuf => ("application/protobuf", protobuf(trace)),
+    })
+}
+
+/// Issue #956: the slow query log counts the trace a lookup writes, one
+/// series of its spans, and times writing it until the returned value is
+/// dropped.
+fn meter_trace(trace: &AssembledTrace) -> crate::slow_query::MeterTimer {
+    let meter = crate::slow_query::Meter::accept();
+    if meter.is_on() {
+        let spans: usize = trace
+            .as_traces_data()
+            .resource_spans
+            .iter()
+            .flat_map(|r| r.scope_spans.iter())
+            .map(|s| s.spans.len())
+            .sum();
+        meter.add(usize::from(spans > 0), spans);
+    }
+    meter.timer()
 }
 
 /// Attaches the prefix to whatever the fetch path produced — the `200`
@@ -288,13 +324,12 @@ async fn trace_by_id_v2_impl(
     };
     report_missing_resources(&state, trace.missing_resources());
     let wants = negotiate::negotiate_from_headers(negotiate_headers)?;
-    let (content_type, body) = match wants {
-        Wants::Json => (
-            "application/json",
-            fetch_v2::encode_json(&trace).map_err(AssembleError::from)?,
-        ),
-        Wants::Protobuf => ("application/protobuf", fetch_v2::encode_protobuf(&trace)),
-    };
+    let (content_type, body) = write_trace(
+        &trace,
+        wants,
+        fetch_v2::encode_json,
+        fetch_v2::encode_protobuf,
+    )?;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type.to_string())],
@@ -305,6 +340,41 @@ async fn trace_by_id_v2_impl(
 
 #[cfg(test)]
 mod tests {
+    /// Issue #956 review r4: writing a trace is timed while each encoder
+    /// runs: an encoder that takes 60 ms adds 60 ms to the encode time,
+    /// for the JSON and the protobuf encoder each.
+    #[tokio::test]
+    async fn writing_a_trace_is_timed_while_it_is_written() {
+        use pulsus_clickhouse::request_record::{RequestRecord, scope};
+        const DELAY: std::time::Duration = std::time::Duration::from_millis(60);
+        fn slow_json(t: &super::AssembledTrace) -> Result<Vec<u8>, serde_json::Error> {
+            std::thread::sleep(DELAY);
+            super::assemble::encode_json(t)
+        }
+        fn slow_protobuf(t: &super::AssembledTrace) -> Vec<u8> {
+            std::thread::sleep(DELAY);
+            super::assemble::encode_protobuf(t)
+        }
+        for wants in [super::Wants::Json, super::Wants::Protobuf] {
+            let record = std::sync::Arc::new(RequestRecord::new("t".to_string()));
+            scope(std::sync::Arc::clone(&record), async {
+                super::write_trace(
+                    &super::AssembledTrace::empty(),
+                    wants,
+                    slow_json,
+                    slow_protobuf,
+                )
+                .expect("written");
+            })
+            .await;
+            assert!(
+                record.encode() >= std::time::Duration::from_millis(50),
+                "{wants:?}: the encoder's time is encode time: {:?}",
+                record.encode()
+            );
+        }
+    }
+
     use super::super::error::testutil::error_body;
     use super::*;
 

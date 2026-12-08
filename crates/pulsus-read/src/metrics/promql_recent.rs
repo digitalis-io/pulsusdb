@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt;
+use pulsus_clickhouse::request_record::{self, Decision, PeerCalls};
 use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
@@ -70,6 +71,22 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// Issue #956: the request's memory-route outcome, for the slow query
+    /// log: `served`, or `declined` with this outcome as its reason.
+    fn note(self) {
+        let decision = match self {
+            Outcome::Served => Decision {
+                outcome: "served",
+                reason: None,
+            },
+            other => Decision {
+                outcome: "declined",
+                reason: Some(other.label()),
+            },
+        };
+        request_record::note(|n| n.memory = Some(decision));
+    }
+
     /// Every outcome, in the order of [`Outcome::label`].
     pub const ALL: [Outcome; 10] = [
         Outcome::Served,
@@ -215,6 +232,7 @@ impl RecentRoute {
     /// Counts one instant request with `outcome`.
     pub fn count(&self, outcome: Outcome) {
         self.outcomes[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        outcome.note();
     }
 
     /// The instant requests counted with `outcome`.
@@ -225,6 +243,7 @@ impl RecentRoute {
     /// Counts one range evaluation with `outcome`.
     pub fn count_range(&self, outcome: Outcome) {
         self.range_outcomes[outcome.index()].fetch_add(1, Ordering::Relaxed);
+        outcome.note();
     }
 
     /// The range evaluations counted with `outcome`.
@@ -781,6 +800,40 @@ enum Step {
     Decline(Outcome),
 }
 
+/// Issue #956: the other servers' answers to one samples call, noted for
+/// the slow query log when the call ends, however it ends.
+struct PeerNote {
+    calls: PeerCalls,
+    sent: std::time::Instant,
+}
+
+impl PeerNote {
+    fn new(asked: usize) -> Self {
+        PeerNote {
+            calls: PeerCalls {
+                asked: u32::try_from(asked).unwrap_or(u32::MAX),
+                ..PeerCalls::default()
+            },
+            sent: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for PeerNote {
+    fn drop(&mut self) {
+        let mut calls = self.calls;
+        calls.wait = self.sent.elapsed();
+        if calls.ending.is_empty() {
+            calls.ending = if calls.answered == calls.asked {
+                "ok"
+            } else {
+                "failed"
+            };
+        }
+        request_record::note(|n| n.peers = Some(calls));
+    }
+}
+
 /// What the route asks of: an instant request, or one range evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -971,6 +1024,13 @@ impl MetricsEngine {
         if let Some(view) = &view
             && !view.fresh(now_ms())
         {
+            // Issue #956: for the slow query log.
+            request_record::note(|n| {
+                n.peers = Some(PeerCalls {
+                    ending: "not_ready",
+                    ..PeerCalls::default()
+                })
+            });
             return Err(Decline::Out(Outcome::Peers));
         }
         // 5a (Q1), before the slot and with no label read: a selector with
@@ -1246,9 +1306,13 @@ impl MetricsEngine {
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
+        // Issue #956: the wait, for the slow query log, noted also when the
+        // request deadline ends it.
+        let noted = request_record::wait(request_record::Slot::Memory);
         let Ok(slot) = Arc::clone(route.slots()).acquire_owned().await else {
             return decline(Outcome::Busy);
         };
+        drop(noted);
         let mut observed = RequestBytes {
             route,
             bytes: None,
@@ -1509,6 +1573,7 @@ impl MetricsEngine {
                 let expiry = self.request_expiry_ms.map_or(expiry, |r| expiry.min(r));
                 let mut calls = peers.samples(view, body, limit, expiry);
                 let mut pending = vec![true; calls.len()];
+                let mut peer_note = PeerNote::new(calls.len());
                 if let Some(hook) = &self.recent_peer_hook {
                     hook(PeerEvent::Sent);
                 }
@@ -1522,7 +1587,10 @@ impl MetricsEngine {
                             };
                             pending[peer] = false;
                             let raw = match answer {
-                                Ok(raw) => raw,
+                                Ok(raw) => {
+                                    peer_note.calls.answered += 1;
+                                    raw
+                                }
                                 Err(f) => {
                                     peers.record(view, peer, CallResult::of_failure(f));
                                     // A refusal that counted what this server would
@@ -1580,6 +1648,7 @@ impl MetricsEngine {
                             }
                         }
                         () = &mut deadline => {
+                            peer_note.calls.ending = "timeout";
                             for (peer, waiting) in pending.iter().enumerate() {
                                 if *waiting {
                                     peers.record(view, peer, CallResult::Timeout);

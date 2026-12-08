@@ -34,8 +34,10 @@ pub(crate) enum Response {
     Loading(Chunks),
 }
 
+// PATCH §7 (pulsus #956): the summary travels beside the result, so the
+// statement's `query_id` is kept on an error response as well.
 pub(crate) type ResponseFuture =
-    Pin<Box<dyn Future<Output = Result<(Chunks, Option<Box<QuerySummary>>)>> + Send>>;
+    Pin<Box<dyn Future<Output = (Result<Chunks>, Option<Box<QuerySummary>>)> + Send>>;
 
 impl Response {
     pub(crate) fn new(response: HyperResponseFuture, compression: Compression) -> Self {
@@ -63,8 +65,8 @@ impl Response {
         let chunks = loop {
             match self {
                 Self::Waiting(future) => {
-                    let (chunks, _summary) = future.await?;
-                    *self = Self::Loading(chunks);
+                    let (chunks, _summary) = future.await;
+                    *self = Self::Loading(chunks?);
                 }
                 Self::Loading(chunks) => break chunks,
             }
@@ -78,8 +80,19 @@ impl Response {
 async fn collect_response(
     response: HyperResponseFuture,
     compression: Compression,
-) -> Result<(Chunks, Option<Box<QuerySummary>>)> {
-    let response = response.await?;
+) -> (Result<Chunks>, Option<Box<QuerySummary>>) {
+    let response = match response.await {
+        Ok(response) => response,
+        Err(e) => return (Err(e.into()), None),
+    };
+    // PATCH §7 (pulsus #956): the statement's `query_id` as the server
+    // states it, kept on the summary under the key `query_id`, on a
+    // successful response and on an error alike.
+    let query_id = response
+        .headers()
+        .get("X-ClickHouse-Query-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     let status = response.status();
     let exception_code = response.headers().get("X-ClickHouse-Exception-Code");
@@ -100,10 +113,13 @@ async fn collect_response(
             .headers()
             .get("X-ClickHouse-Summary")
             .and_then(|v| v.to_str().ok())
-            .and_then(QuerySummary::from_header)
-            .map(Box::new); // More likely to be successful, start streaming.
+            .and_then(QuerySummary::from_header);
+        let summary = QuerySummary::with_query_id(summary, query_id.as_deref()).map(Box::new); // More likely to be successful, start streaming.
         // It still can fail, but we'll handle it in `DetectDbException`.
-        Ok((Chunks::new(response.into_body(), compression, tag), summary))
+        (
+            Ok(Chunks::new(response.into_body(), compression, tag)),
+            summary,
+        )
     } else {
         // An instantly failed request.
         let error = collect_bad_response(
@@ -118,7 +134,10 @@ async fn collect_response(
 
         error.record_in_current_span("response error");
 
-        Err(error)
+        (
+            Err(error),
+            QuerySummary::with_query_id(None, query_id.as_deref()).map(Box::new),
+        )
     }
 }
 

@@ -48,8 +48,8 @@ The live part B cases build the first level by the first-level view's statement 
 | `a_rate_over_the_720s_level_does_not_read_rounding_as_a_reset` (`crates/pulsus-read/tests/live_metrics_rollup.rs:3223`) | live | issue #863: the same two rows written to the 720 s level; `sum(rate(c863[24m]))` over the day at 12 min, pushed and in process, is about 0.23 at the step holding both rows and below 0.25 at every step |
 | N1 `the_setup_build_equals_the_view_build_at_the_default_levels` (`crates/pulsus-read/tests/live_metrics_rollup.rs:4832`) | live | at the default levels, test set D's last two days with a hole cut from the 60 s level's run rows, the later levels built by their views in one database and by the setup statement in another: per level 720, 7200 and 86400 s each database's run rows cover the union the hole leaves; the data rows of the two are equal, `sum` and `inc` within a relative 1e-9 and every other column as bits; each data row's bucket lies inside that union and carries `built_at` 0, and each run row its run's clock; each level holds a data row; a view run spans at most 10 buckets and a setup run one UTC day |
 | N2 `the_setup_build_equals_the_view_build_from_a_5s_level` (`crates/pulsus-read/tests/live_metrics_rollup.rs:4867`) | live | as N1 at the five levels from 5 s over six hours of test set D's last day, a hole cut from the 5 s level, per level 60, 720, 7200 and 86400 s; the 86400 s level holds no row in either database |
-| `b9_exactness_is_rollup_when_a_level_served` (`crates/pulsus-server/src/prom_api/encode.rs:1960`) | unit | `"raw-exact"` and `"rollup"` |
-| `b6_runtimeinfo_lists_the_rollup_levels` (`crates/pulsus-server/src/prom_api/handlers.rs:2242`) | unit | `rollupLevels` for two level sets, and `[]` before discovery |
+| `b9_exactness_is_rollup_when_a_level_served` (`crates/pulsus-server/src/prom_api/encode.rs:1984`) | unit | `"raw-exact"` and `"rollup"` |
+| `b6_runtimeinfo_lists_the_rollup_levels` (`crates/pulsus-server/src/prom_api/handlers.rs:2246`) | unit | `rollupLevels` for two level sets, and `[]` before discovery |
 
 ## Follow-up: the level follows the query's range
 

@@ -274,6 +274,34 @@ impl<'de> Deserialize<'de> for HumanDuration {
     }
 }
 
+/// A duration, or `off` for none (issue #956,
+/// `slow_query_threshold`). Serialises as [`HumanDuration`] does, and
+/// `None` as `off`.
+pub mod off_or_duration {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &Option<HumanDuration>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(d) => d.serialize(s),
+            None => s.serialize_str("off"),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<HumanDuration>, D::Error> {
+        let text = String::deserialize(d)?;
+        parse(&text).map_err(de::Error::custom)
+    }
+
+    /// `off`, or a duration.
+    pub fn parse(text: &str) -> Result<Option<HumanDuration>, UnitError> {
+        if text.trim() == "off" {
+            Ok(None)
+        } else {
+            parse_duration(text).map(|d| Some(HumanDuration(d)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

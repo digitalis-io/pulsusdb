@@ -20,6 +20,7 @@ mod error;
 pub mod json_column;
 mod pool;
 mod request;
+pub mod request_record;
 mod settings;
 mod tls;
 #[cfg(test)]
