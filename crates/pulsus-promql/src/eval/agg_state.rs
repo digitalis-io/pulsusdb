@@ -87,8 +87,9 @@ struct Addresses {
 }
 
 /// Over a plain selector: per fetched series, its ordinal (`NONE` until its
-/// first value, or after its group was dropped) and how many of its
-/// samples are at or before `last_t`.
+/// first value, or after its group was dropped; none kept for the
+/// ungrouped aggregate) and how many of its samples are at or before
+/// `last_t`.
 #[derive(Debug, Default)]
 struct Selected {
     read: (usize, usize),
@@ -351,7 +352,12 @@ impl AggNode {
             Some(st) if st.read == at => st,
             other => other.insert(Selected {
                 read: at,
-                group: vec![NONE; read.len()],
+                // The ungrouped aggregate reads no group number.
+                group: if grouping.is_some() {
+                    vec![NONE; read.len()]
+                } else {
+                    Vec::new()
+                },
                 upto: vec![0; read.len()],
                 last_t: i64::MIN,
             }),
