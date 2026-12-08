@@ -16,6 +16,7 @@
 //! [`functions::eval_over_time`] — those functions never have to know
 //! about staleness themselves).
 
+mod agg_state;
 pub mod aggregation;
 pub mod binop;
 pub mod datetime;
@@ -437,6 +438,21 @@ struct EvalCounts {
     /// Issue #917: range queries whose root range function was answered
     /// series by series ([`series_first::root_range`]).
     series_first_roots: u64,
+    /// Issue #964 part 2: aggregate steps answered from a plain selector's
+    /// fetched series ([`agg_state::AggNode::reduce_selected`]).
+    aggregate_selected_steps: u64,
+    /// Issue #964 part 2: aggregate steps answered through the node's
+    /// groups ([`agg_state::AggNode::reduce`]).
+    aggregate_cached_steps: u64,
+    /// Issue #964 part 2: aggregate nodes whose address map the miss rule
+    /// freed.
+    aggregate_addresses_off: u64,
+    /// Issue #964 part 2: address-map slots still allocated at the end.
+    aggregate_address_capacity: u64,
+    /// Issue #964 part 2: group keys kept at the end.
+    aggregate_groups_kept: u64,
+    /// Issue #964 part 2: the largest group-structure capacity of any node.
+    aggregate_group_capacity: u64,
 }
 
 /// [`evaluate`] plus [`EvalCounts`] and the drained [`Annotations`] sink —
@@ -10861,8 +10877,39 @@ mod tests {
             static WORST: Cell<i64> = const { Cell::new(i64::MIN) };
         }
 
+        thread_local! {
+            /// The allocations this thread has made.
+            static COUNT: Cell<u64> = const { Cell::new(0) };
+            /// The most live bytes since `peak_start`.
+            static PEAK: Cell<i64> = const { Cell::new(0) };
+        }
+
         fn add(n: i64) {
-            let _ = LIVE.try_with(|c| c.set(c.get() + n));
+            let _ = LIVE.try_with(|c| {
+                c.set(c.get() + n);
+                let _ = PEAK.try_with(|p| p.set(p.get().max(c.get())));
+            });
+            if n > 0 {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            }
+        }
+
+        /// The allocations this thread has made: every `alloc` and
+        /// `alloc_zeroed`, and each `realloc` that grows.
+        pub fn allocs() -> u64 {
+            COUNT.get()
+        }
+
+        /// Starts a peak at the live bytes now, and returns them.
+        pub fn peak_start() -> i64 {
+            let live = LIVE.get();
+            PEAK.set(live);
+            live
+        }
+
+        /// The most live bytes since `peak_start` returned `start`, above it.
+        pub fn peak_since(start: i64) -> i64 {
+            PEAK.get() - start
         }
 
         // SAFETY: delegates to the system allocator; the only side effect is
@@ -12663,4 +12710,559 @@ mod tests {
         ("sum by (job) (rate(m[1m]))", 25_500),
         (r#"label_replace(m, "dst", "$1", "job", "(.*)")"#, 49_518),
     ];
+
+    // -- issue #964 part 2: an aggregate keeps its groups from step to step --
+
+    /// Four series of `m`, `instance` `i0`…`i3`, `job` a, a, b, b; series
+    /// `j` with 80 samples at `−300 s + 15 s·k`, value `j + 1 + k`.
+    fn p2_four() -> Vec<FetchedSeries> {
+        let jobs = ["a", "a", "b", "b"];
+        (0..4u64)
+            .map(|j| {
+                let instance = format!("i{j}");
+                let samples = (0..80i64)
+                    .map(|k| s(-300_000 + 15_000 * k, (j as i64 + 1 + k) as f64))
+                    .collect();
+                series(
+                    j + 1,
+                    &[("instance", instance.as_str()), ("job", jobs[j as usize])],
+                    samples,
+                )
+            })
+            .collect()
+    }
+
+    /// The allocations of one `evaluate_counted` and of one step-loop run.
+    fn p2_allocs(planned: &QueryPlan, data: &SeriesData) -> (u64, u64) {
+        let a0 = alloc_meter::allocs();
+        let new = evaluate_counted(planned, data);
+        let a1 = alloc_meter::allocs();
+        drop(new);
+        let a2 = alloc_meter::allocs();
+        let old = evaluate_step_loop(planned, data);
+        let a3 = alloc_meter::allocs();
+        drop(old);
+        (a1 - a0, a3 - a2)
+    }
+
+    /// The most live bytes above the start during one `evaluate_counted`
+    /// and during one step-loop run.
+    fn p2_peaks(planned: &QueryPlan, data: &SeriesData) -> (i64, i64) {
+        let a = alloc_meter::peak_start();
+        let new = evaluate_counted(planned, data);
+        let new_peak = alloc_meter::peak_since(a);
+        drop(new);
+        let b = alloc_meter::peak_start();
+        let old = evaluate_step_loop(planned, data);
+        let old_peak = alloc_meter::peak_since(b);
+        drop(old);
+        (new_peak, old_peak)
+    }
+
+    /// The `(t, v)` points of a one-series matrix.
+    fn p2_points(r: &Routed) -> Vec<(i64, f64)> {
+        let Ok((QueryValue::Matrix(m), _, _)) = r else {
+            panic!("a matrix: {r:?}");
+        };
+        assert_eq!(m.len(), 1, "one series: {m:?}");
+        m[0].points.iter().map(|p| (p.t_ms, p.v)).collect()
+    }
+
+    /// **T1**: an aggregate over a plain selector reads the fetched series
+    /// and builds no vector per step.
+    #[test]
+    fn p2_t1_an_aggregate_over_a_selector_builds_no_vector() {
+        let q = "sum by (job) (m)";
+        let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+        let (_, counts) = sf_both(q, &planned, &data);
+        assert_eq!(counts.aggregate_selected_steps, 61);
+        let (new, old) = p2_allocs(&planned, &data);
+        assert!(new <= 2 * 61, "{new} allocations; the step loop {old}");
+    }
+
+    /// **T2**: an aggregate over another child finds each member's group
+    /// once, not at every step.
+    #[test]
+    fn p2_t2_an_aggregate_finds_each_group_once() {
+        let q = "sum by (job) (m * 2)";
+        let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+        let (_, counts) = sf_both(q, &planned, &data);
+        assert_eq!(counts.aggregate_cached_steps, 61);
+        let (new, old) = p2_allocs(&planned, &data);
+        assert!(
+            old.saturating_sub(new) >= 4 * 4 * 59,
+            "{new} allocations; the step loop {old}"
+        );
+    }
+
+    /// **T2b**: the ungrouped aggregate makes no key per member.
+    #[test]
+    fn p2_t2b_the_ungrouped_aggregate_makes_no_key_per_member() {
+        let q = "sum(m * 2)";
+        let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+        let (_, counts) = sf_both(q, &planned, &data);
+        assert_eq!(counts.aggregate_cached_steps, 61);
+        let (new, old) = p2_allocs(&planned, &data);
+        assert!(
+            old.saturating_sub(new) >= 4 * 61,
+            "{new} allocations; the step loop {old}"
+        );
+    }
+
+    /// **T3**: every op, grouping and child equals the step loop.
+    #[test]
+    fn p2_t3_every_op_and_grouping_equals_the_step_loop() {
+        let ops = [
+            "sum", "avg", "min", "max", "count", "group", "stddev", "stdvar",
+        ];
+        let groupings = ["", "by (job)", "without (instance)", "by (__name__, job)"];
+        let sel = r#"{__name__=~"m|n"}"#;
+        let by: ByName<'_> = vec![("", fixture_fq())];
+        let p = params(0, 300_000, 15_000);
+        let mut compared = 0;
+        for op in ops {
+            for g in groupings {
+                for (child, selected) in [(sel.to_string(), true), (format!("{sel} > -Inf"), false)]
+                {
+                    let q = format!("{op} {g} ({child})");
+                    let (planned, data) = planned_named(&q, p, &by);
+                    let (r, c) = sf_both(&q, &planned, &data);
+                    assert!(r.is_ok(), "{q}: {}", sf_projection(&q, &r));
+                    if selected {
+                        assert_eq!(c.aggregate_selected_steps, 21, "{q}");
+                    } else {
+                        assert_eq!(c.aggregate_cached_steps, 21, "{q}");
+                    }
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, 64);
+        for (q, steps) in [
+            (r#"sum by (job) ({__name__=~"m|n"} offset 1m)"#, 21),
+            (r#"sum by (job) ({__name__=~"m|n"} @ 60)"#, 1),
+            (
+                r#"max_over_time(sum by (job) ({__name__=~"m|n"})[1m:15s])"#,
+                24,
+            ),
+        ] {
+            let (planned, data) = planned_named(q, p, &by);
+            let (r, c) = sf_both(q, &planned, &data);
+            assert!(r.is_ok(), "{q}: {}", sf_projection(q, &r));
+            assert_eq!(c.aggregate_selected_steps, steps, "{q}");
+        }
+    }
+
+    /// **T4**: the selected sample follows the selector's rules: a stale
+    /// marker ends the series, the lookback's lower edge is excluded, and
+    /// the offset shifts the read.
+    #[test]
+    fn p2_t4_the_selected_sample_follows_the_selector() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let cases: [(&str, PlanParams, Vec<Sample>, Vec<(i64, f64)>, u64); 3] = [
+            (
+                "sum(m)",
+                params(0, 60_000, 15_000),
+                vec![s(0, 1.0), s(30_000, 2.0), s(45_000, stale)],
+                vec![(0, 1.0), (15_000, 1.0), (30_000, 2.0)],
+                5,
+            ),
+            (
+                "sum(m)",
+                params(0, 300_000, 150_000),
+                vec![s(0, 5.0)],
+                vec![(0, 5.0), (150_000, 5.0)],
+                3,
+            ),
+            (
+                "sum(m offset 1m)",
+                params(60_000, 120_000, 60_000),
+                vec![s(0, 1.0), s(60_000, 2.0), s(120_000, 3.0)],
+                vec![(60_000, 1.0), (120_000, 2.0)],
+                2,
+            ),
+        ];
+        for (q, p, samples, want, steps) in cases {
+            let (planned, data) = planned_over(q, p, vec![series(1, &[("job", "a")], samples)]);
+            let (r, c) = sf_both(q, &planned, &data);
+            assert_eq!(p2_points(&r), want, "{q}");
+            assert_eq!(c.aggregate_selected_steps, steps, "{q}");
+        }
+    }
+
+    /// **T5**: a histogram member hands the node back to today's code for
+    /// the rest of the evaluation, with nothing partly folded returned.
+    #[test]
+    fn p2_t5_a_histogram_hands_the_node_back() {
+        let mut ser = p2_four();
+        ser[2]
+            .samples
+            .retain(|x| x.t_ms < 90_000 || x.t_ms > 105_000);
+        ser[2].samples.push(Sample::hist(90_000, h1()));
+        ser[2].samples.sort_by_key(|x| x.t_ms);
+        ser.push(series(
+            5,
+            &[("instance", "i4"), ("job", "h")],
+            vec![Sample::hist(90_000, h1())],
+        ));
+        for (q, selected) in [("sum by (job) (m)", true), ("sum by (job) (m * 1)", false)] {
+            let (planned, data) = planned_over(q, params(0, 150_000, 15_000), ser.clone());
+            let (r, c) = sf_both(q, &planned, &data);
+            let old = evaluate_step_loop(&planned, &data);
+            let hs = |r: &Routed| -> Vec<pulsus_model::FloatHistogram> {
+                let Ok((QueryValue::Matrix(m), _, _)) = r else {
+                    panic!("a matrix: {r:?}");
+                };
+                m.iter()
+                    .filter(|s| s.labels.get("job") == Some("h"))
+                    .flat_map(|s| s.points.iter().map(|p| (**p.h.as_ref().unwrap()).clone()))
+                    .collect()
+            };
+            let (a, b) = (hs(&r), hs(&old));
+            assert_eq!(a.len(), 5, "{q}");
+            assert_eq!(b.len(), 5, "{q}");
+            for (x, y) in a.iter().zip(&b) {
+                assert!(x.bits_eq(y), "{q}");
+                assert_eq!(x.counter_reset_hint, y.counter_reset_hint, "{q}");
+                assert_eq!(
+                    (x.count.to_bits(), x.sum.to_bits()),
+                    (h1().count.to_bits(), h1().sum.to_bits()),
+                    "{q}"
+                );
+            }
+            let steps = if selected {
+                c.aggregate_selected_steps
+            } else {
+                c.aggregate_cached_steps
+            };
+            assert_eq!(steps, 6, "{q}");
+        }
+    }
+
+    /// **T6**: the outer sum folds the inner output in label order, so a
+    /// group that appears late takes its place in that order.
+    #[test]
+    fn p2_t6_a_late_group_takes_its_place() {
+        let mx = f64::MAX;
+        let every = |from: i64, v: f64| (from..6).map(|k| s(k * 15_000, v)).collect();
+        let fixtures = [
+            (
+                vec![
+                    series(1, &[("job", "a")], every(3, mx)),
+                    series(2, &[("job", "b")], every(0, mx)),
+                    series(3, &[("job", "c")], every(0, -mx)),
+                ],
+                [0.0, 0.0, 0.0, f64::INFINITY, f64::INFINITY, f64::INFINITY],
+            ),
+            (
+                vec![
+                    series(1, &[("job", "a")], every(0, mx)),
+                    series(2, &[("job", "b")], every(0, -mx)),
+                    series(3, &[("job", "c")], every(3, mx)),
+                ],
+                [0.0, 0.0, 0.0, mx, mx, mx],
+            ),
+        ];
+        for (ser, want) in fixtures {
+            for (q, selected, cached) in [
+                ("sum(sum by (job) (m))", 6, 6),
+                ("sum(sum by (job) (m * 1))", 0, 12),
+            ] {
+                let (planned, data) = planned_over(q, params(0, 75_000, 15_000), ser.clone());
+                let (r, c) = sf_both(q, &planned, &data);
+                assert_eq!(sf_values(&r), want, "{q}");
+                assert_eq!(
+                    (c.aggregate_selected_steps, c.aggregate_cached_steps),
+                    (selected, cached),
+                    "{q}"
+                );
+            }
+        }
+    }
+
+    /// **T7**: two names with one label set are one group.
+    #[test]
+    fn p2_t7_equal_keys_at_two_addresses_are_one_group() {
+        let by: ByName<'_> = vec![(
+            "",
+            vec![
+                named_series("a", 1, &[("job", "x")], vec![s(0, 1.5)]),
+                named_series("b", 2, &[("job", "x")], vec![s(0, 2.25)]),
+            ],
+        )];
+        let q = r#"sum by (job) ({__name__=~"a|b"} * 1)"#;
+        let (planned, data) = planned_named(q, params(0, 30_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        let Ok((v, _, _)) = &r else {
+            panic!("{r:?}");
+        };
+        let want = vec![(
+            Labels::new([("job".to_string(), "x".to_string())]),
+            None,
+            true,
+            [0, 15_000, 30_000]
+                .map(|t| (t, 3.75f64.to_bits(), false))
+                .to_vec(),
+        )];
+        assert_eq!(bits(v), want);
+        assert_eq!(c.aggregate_cached_steps, 3);
+    }
+
+    /// **T8**: one label set carrying two names is two groups under
+    /// `by (__name__)`.
+    #[test]
+    fn p2_t8_one_address_with_two_names_is_two_groups() {
+        let ser = vec![series(
+            1,
+            &[("job", "a")],
+            (0..3).map(|k| s(k * 15_000, 2.0)).collect(),
+        )];
+        let q =
+            r#"sum by (__name__) (label_replace(m, "__name__", "x", "", "") or on (__name__) m)"#;
+        let by: ByName<'_> = vec![("m", ser)];
+        let (planned, data) = planned_named(q, params(0, 30_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix: {r:?}");
+        };
+        let got: Vec<(Option<&str>, Vec<(i64, f64)>)> = m
+            .iter()
+            .map(|s| {
+                (
+                    s.metric_name.as_deref(),
+                    s.points.iter().map(|p| (p.t_ms, p.v)).collect(),
+                )
+            })
+            .collect();
+        let points = vec![(0, 2.0), (15_000, 2.0), (30_000, 2.0)];
+        assert_eq!(got, [(Some("m"), points.clone()), (Some("x"), points)]);
+        assert_eq!(c.aggregate_cached_steps, 3);
+    }
+
+    /// **T9**: a child whose label sets are new at every step frees the
+    /// address map, and the node then costs no more than the step loop.
+    #[test]
+    fn p2_t9_unstable_addresses_free_the_map() {
+        let q = r#"sum by (job) (label_join(m, "x", "-", "job"))"#;
+        let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.aggregate_cached_steps, 61);
+        assert_eq!(c.aggregate_addresses_off, 1);
+        assert_eq!(c.aggregate_address_capacity, 0);
+        let (new, old) = p2_allocs(&planned, &data);
+        assert!(new <= old, "{new} allocations; the step loop {old}");
+        let (new, old) = p2_peaks(&planned, &data);
+        assert!(new <= old, "peak {new} B; the step loop {old} B");
+    }
+
+    /// **T11**: an instant query takes the new routes at no more than the
+    /// node's fixed allocations over the step loop's.
+    #[test]
+    fn p2_t11_an_instant_query() {
+        for (q, selected, cached) in [
+            ("sum by (job) (m)", 1, 0),
+            ("sum by (job) (m * 2)", 0, 1),
+            ("sum(m * 2)", 0, 1),
+        ] {
+            let (planned, data) = planned_over(q, params(60_000, 60_000, 0), p2_four());
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(
+                (c.aggregate_selected_steps, c.aggregate_cached_steps),
+                (selected, cached),
+                "{q}"
+            );
+            let (new, old) = p2_allocs(&planned, &data);
+            assert!(
+                new <= old + 8,
+                "{q}: {new} allocations; the step loop {old}"
+            );
+        }
+    }
+
+    /// **T12**: the memory route charges what it charged before the node
+    /// kept state.
+    #[test]
+    fn p2_t12_no_charge_is_added_for_the_node_state() {
+        for (q, base) in P2_T12_CHARGES {
+            let (planned, data) = planned_over(q, params(0, 300_000, 15_000), fixture_fq());
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+            evaluate_cancellable(
+                &planned,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+            )
+            .expect("evaluates");
+            assert_eq!(bound.held(), base, "{q}");
+        }
+    }
+
+    /// T12's charges, recorded before the node kept state.
+    const P2_T12_CHARGES: [(&str, u64); 2] =
+        [("sum by (job) (m)", 3_768), ("sum by (job) (m * 1)", 3_768)];
+
+    /// 240 pods, pod `j` with 60 samples every 15 s from `15 s·j`; pod
+    /// names are 48 characters.
+    fn p2_rolling() -> Vec<FetchedSeries> {
+        (0..240u64)
+            .map(|j| {
+                let pod = format!("pod-{j:03}-{}", "x".repeat(40));
+                let from = 15_000 * j as i64;
+                let samples = (0..60i64)
+                    .map(|k| s(from + 15_000 * k, (j as i64 + k) as f64))
+                    .collect();
+                series(
+                    j + 1,
+                    &[("namespace", "ns"), ("pod", pod.as_str())],
+                    samples,
+                )
+            })
+            .collect()
+    }
+
+    /// **T13**: under pod turnover the node keeps only about the groups
+    /// present, and holds no more at its peak than the step loop.
+    #[test]
+    fn p2_t13_turnover_keeps_only_the_present_groups() {
+        assert_eq!(format!("pod-000-{}", "x".repeat(40)).len(), 48);
+        // Pods with a sample in (3,300 s, 3,600 s]: 162 ≤ j ≤ 239.
+        let present = 78;
+        for (q, selected, cached) in [
+            ("sum by (pod) (m)", 241, 0),
+            ("sum by (pod) (m * 1)", 0, 241),
+            ("sum(sum by (pod) (m))", 241, 241),
+            ("sum(sum by (pod) (m * 1))", 0, 482),
+        ] {
+            let (planned, data) = planned_over(q, params(0, 3_600_000, 15_000), p2_rolling());
+            let (_, c) = sf_both(q, &planned, &data);
+            assert!(c.aggregate_groups_kept <= 2 * present, "{q}: {c:?}");
+            let (new, old) = p2_peaks(&planned, &data);
+            assert!(new <= old, "{q}: peak {new} B; the step loop {old} B");
+            assert_eq!(
+                (c.aggregate_selected_steps, c.aggregate_cached_steps),
+                (selected, cached),
+                "{q}"
+            );
+        }
+    }
+
+    /// **T14**: one group over many series keeps one group, and the
+    /// ungrouped aggregate holds a fixed amount over the step loop.
+    #[test]
+    fn p2_t14_one_group_over_many_series() {
+        for n in [2_000u64, 8_000] {
+            let ser: Vec<FetchedSeries> = (0..n)
+                .map(|j| {
+                    let instance = format!("host-{j}");
+                    let samples = (0..80i64)
+                        .map(|k| s(-300_000 + 15_000 * k, k as f64))
+                        .collect();
+                    series(
+                        j + 1,
+                        &[("instance", instance.as_str()), ("job", "a")],
+                        samples,
+                    )
+                })
+                .collect();
+            for (q, grouped) in [("sum(m * 2)", false), ("sum by (job) (m * 2)", true)] {
+                let (planned, data) = planned_over(q, params(0, 900_000, 15_000), ser.clone());
+                let (_, c) = sf_both(q, &planned, &data);
+                assert!(c.aggregate_group_capacity <= 4, "{q} at {n}: {c:?}");
+                let (new, old) = p2_peaks(&planned, &data);
+                // The grouped query adds the address map, one entry per
+                // member (§2.5): an address, a `Weak` and an ordinal, a
+                // control byte, and at most 16/7 slots per entry — under
+                // 64 bytes an entry.
+                let allowed = if grouped {
+                    1_024 + 64 * n as i64
+                } else {
+                    1_024
+                };
+                assert!(
+                    new <= old + allowed,
+                    "{q} at {n}: peak {new} B; the step loop {old} B"
+                );
+                assert_eq!(c.aggregate_cached_steps, 61, "{q} at {n}");
+            }
+        }
+    }
+
+    /// **T15**: an empty step costs the node nothing.
+    #[test]
+    fn p2_t15_an_empty_step_costs_nothing() {
+        for q in ["sum(m == -1)", "sum by (job) (m == -1)", "sum(m * 2 == -1)"] {
+            let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+            let (r, c) = sf_both(q, &planned, &data);
+            let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+                panic!("a matrix: {r:?}");
+            };
+            assert!(m.is_empty(), "{q}: {m:?}");
+            let (new, old) = p2_allocs(&planned, &data);
+            assert!(
+                new <= old + 2,
+                "{q}: {new} allocations; the step loop {old}"
+            );
+            assert_eq!(c.aggregate_cached_steps, 61, "{q}");
+        }
+    }
+
+    /// Pods `p0`…`p7` in `order`, value `100(j+1) + k`, every 15 s from
+    /// −300 s. Survivors run to 885 s; the others stop at 150 s, except
+    /// `back`, which returns from 600 s.
+    fn p2_scale_down(order: &[u64], survivors: &[u64], back: u64) -> Vec<FetchedSeries> {
+        order
+            .iter()
+            .map(|&j| {
+                let pod = format!("p{j}");
+                let samples = (0..80i64)
+                    .map(|k| (k, -300_000 + 15_000 * k))
+                    .filter(|&(_, t)| {
+                        survivors.contains(&j) || t <= 150_000 || (j == back && t >= 600_000)
+                    })
+                    .map(|(k, t)| s(t, (100 * (j as i64 + 1) + k) as f64))
+                    .collect();
+                series(j + 1, &[("pod", pod.as_str())], samples)
+            })
+            .collect()
+    }
+
+    /// **T16**: each kept group keeps its own series across `compact`,
+    /// whatever the fetch order and wherever the survivors sort.
+    #[test]
+    fn p2_t16_groups_keep_their_series_across_compact() {
+        let orders: [[u64; 8]; 3] = [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            [3, 7, 1, 5, 0, 4, 2, 6],
+        ];
+        // Survivors at the start, middle and end of the key order, and
+        // spread; each with the pod that returns.
+        let sets: [(&[u64], u64); 4] = [(&[0, 1], 5), (&[3, 4], 0), (&[6, 7], 2), (&[0, 4, 7], 1)];
+        // (query, P1 route, address map freed)
+        let queries = [
+            ("sum by (pod) (m)", true, 0),
+            ("sum by (pod) (m * 1)", false, 0),
+            (r#"sum by (pod) (label_join(m, "x", "-", "pod"))"#, false, 1),
+        ];
+        let mut cases = 0;
+        for order in &orders {
+            for &(survivors, back) in &sets {
+                for &(q, selected, off) in &queries {
+                    let data = p2_scale_down(order, survivors, back);
+                    let (planned, data) = planned_over(q, params(0, 900_000, 15_000), data);
+                    let (_, c) = sf_both(q, &planned, &data);
+                    let ctx = format!("{q}, order {order:?}, survivors {survivors:?}");
+                    let steps = if selected {
+                        c.aggregate_selected_steps
+                    } else {
+                        c.aggregate_cached_steps
+                    };
+                    assert_eq!(steps, 61, "{ctx}");
+                    assert_eq!(c.aggregate_addresses_off, off, "{ctx}");
+                    assert_eq!(c.aggregate_groups_kept, survivors.len() as u64 + 1, "{ctx}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 36);
+    }
 }
