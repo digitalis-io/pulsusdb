@@ -126,14 +126,17 @@ impl AggNode {
         self.groups.keys.len()
     }
 
-    /// The largest capacity among the group structures.
+    /// The largest capacity among the group structures, the ranks and the
+    /// per-series group numbers included.
     pub(super) fn group_capacity(&self) -> usize {
         self.groups
             .keys
             .capacity()
             .max(self.groups.index.capacity())
+            .max(self.groups.rank.capacity())
             .max(self.slot.capacity())
             .max(self.members.capacity())
+            .max(self.selected.as_ref().map_or(0, |st| st.group.capacity()))
     }
 
     /// Address-map slots still allocated.

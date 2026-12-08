@@ -12956,7 +12956,9 @@ mod tests {
     }
 
     /// **T5**: a histogram member hands the node back to today's code for
-    /// the rest of the evaluation, with nothing partly folded returned.
+    /// the rest of the evaluation, with nothing partly folded returned. The
+    /// histograms at 90 s leave the lookback at 390 s; the steps after that
+    /// are float only, and the node must not take them back.
     #[test]
     fn p2_t5_a_histogram_hands_the_node_back() {
         let mut ser = p2_four();
@@ -12971,7 +12973,7 @@ mod tests {
             vec![Sample::hist(90_000, h1())],
         ));
         for (q, selected) in [("sum by (job) (m)", true), ("sum by (job) (m * 1)", false)] {
-            let (planned, data) = planned_over(q, params(0, 150_000, 15_000), ser.clone());
+            let (planned, data) = planned_over(q, params(0, 420_000, 15_000), ser.clone());
             let (r, c) = sf_both(q, &planned, &data);
             let old = evaluate_step_loop(&planned, &data);
             let hs = |r: &Routed| -> Vec<pulsus_model::FloatHistogram> {
@@ -12984,8 +12986,9 @@ mod tests {
                     .collect()
             };
             let (a, b) = (hs(&r), hs(&old));
-            assert_eq!(a.len(), 5, "{q}");
-            assert_eq!(b.len(), 5, "{q}");
+            // Group `h` from 90 s to 375 s.
+            assert_eq!(a.len(), 20, "{q}");
+            assert_eq!(b.len(), 20, "{q}");
             for (x, y) in a.iter().zip(&b) {
                 assert!(x.bits_eq(y), "{q}");
                 assert_eq!(x.counter_reset_hint, y.counter_reset_hint, "{q}");
@@ -13210,8 +13213,9 @@ mod tests {
         }
     }
 
-    /// **T14**: one group over many series keeps one group, and the
-    /// ungrouped aggregate holds a fixed amount over the step loop.
+    /// **T14**: one group over many series keeps one group, with no group
+    /// structure sized to the input, and the ungrouped aggregate holds a
+    /// fixed amount over the step loop.
     #[test]
     fn p2_t14_one_group_over_many_series() {
         for n in [2_000u64, 8_000] {
@@ -13228,7 +13232,11 @@ mod tests {
                     )
                 })
                 .collect();
-            for (q, grouped) in [("sum(m * 2)", false), ("sum by (job) (m * 2)", true)] {
+            for (q, grouped, selected) in [
+                ("sum(m * 2)", false, false),
+                ("sum by (job) (m * 2)", true, false),
+                ("sum(m)", false, true),
+            ] {
                 let (planned, data) = planned_over(q, params(0, 900_000, 15_000), ser.clone());
                 let (_, c) = sf_both(q, &planned, &data);
                 assert!(c.aggregate_group_capacity <= 4, "{q} at {n}: {c:?}");
@@ -13246,7 +13254,12 @@ mod tests {
                     new <= old + allowed,
                     "{q} at {n}: peak {new} B; the step loop {old} B"
                 );
-                assert_eq!(c.aggregate_cached_steps, 61, "{q} at {n}");
+                let steps = if selected {
+                    c.aggregate_selected_steps
+                } else {
+                    c.aggregate_cached_steps
+                };
+                assert_eq!(steps, 61, "{q} at {n}");
             }
         }
     }
