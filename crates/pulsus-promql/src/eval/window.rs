@@ -235,13 +235,58 @@ pub(crate) fn summarize_ends(samples: &[Sample]) -> Option<WindowSummary> {
     ))
 }
 
+/// Whether a counter dropped between two adjacent samples:
+/// [`summarize_counter`]'s test, and the one the series-first route uses
+/// to find a series' drops once.
+pub(crate) fn dropped(prev: f64, cur: f64) -> bool {
+    #[cfg(test)]
+    drop_probe::compared();
+    cur < prev
+}
+
+/// The tests' count of [`dropped`] calls on this thread.
+#[cfg(test)]
+pub(crate) mod drop_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPARISONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One comparison made.
+    pub(crate) fn compared() {
+        COMPARISONS.set(COMPARISONS.get() + 1);
+    }
+
+    /// The comparisons since the last call; resets the count.
+    pub(crate) fn take() -> u64 {
+        COMPARISONS.replace(0)
+    }
+}
+
+/// The indexes `j >= 1` with `dropped(v[j-1], v[j])`, ascending.
+pub(crate) fn drops(_samples: &[Sample]) -> Vec<usize> {
+    Vec::new()
+}
+
+/// `summarize_counter(&samples[lo..hi]).corrections`, from `drops`, any
+/// ascending suffix of `drops(samples)`.
+pub(crate) fn corrections(
+    _samples: &[Sample],
+    _drops: &[usize],
+    _lo: usize,
+    _hi: usize,
+) -> Vec<f64> {
+    Vec::new()
+}
+
 /// `n`, `first`, `last` and `corrections`: what `rate` and `increase`
 /// read. The loop is `eval_extrapolated`'s, starting from `0.0`.
 pub fn summarize_counter(samples: &[Sample]) -> Option<WindowSummary> {
     let mut w = summarize_ends(samples)?;
     let mut last_value = 0.0_f64;
     for s in samples {
-        if s.v < last_value {
+        if dropped(last_value, s.v) {
             w.corrections.push(last_value);
         }
         last_value = s.v;
