@@ -49,7 +49,8 @@ use super::compile;
 use super::labels::{LabelledResolution, MetricSeriesGroup, MultiMetricResolution};
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::sample_rows::{
-    HistSampleRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow, SampleRow,
+    HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
+    SampleRow,
 };
 use super::sample_sql;
 use crate::compile::fold::Pred;
@@ -1541,6 +1542,66 @@ impl MetricsEngine {
                 // R, awaited here, in phase 1) and the samples are read by
                 // a sub-query; with one, from the label cache.
                 let by_index = resolves_through_the_label_index(sel);
+                // Issue #904 part 5: unless a pushed instant or range node
+                // owns it (its statement is built from statement R's rows),
+                // the selector's samples and its series' names and labels
+                // are one statement; statement R is not sent.
+                let pushed_node = matches!(
+                    owners.get(&selector_id).map(|n| &n.kind),
+                    Some(super::grouped::PushKind::Instant(_) | super::grouped::PushKind::Range(_))
+                );
+                if by_index && !pushed_node {
+                    let cap = self.config.cache_max_series;
+                    let ids = super::sql::nameless_ids_query(
+                        tenant,
+                        self.series_tables(),
+                        &sel.matchers,
+                        window,
+                    );
+                    let labels = super::sql::nameless_series_labels(
+                        tenant,
+                        &self.config.labels_table,
+                        &ids,
+                        cap,
+                    );
+                    let sql = sample_sql::labelled_paired_fetch(
+                        tenant,
+                        &self.config.samples_table,
+                        &self.config.hist_samples_table,
+                        &ids,
+                        &labels,
+                        "concat(labels, '\\n', metric_name)",
+                        None,
+                        lower_excl,
+                        upper_incl,
+                    );
+                    if let Some(e) = explain.as_mut() {
+                        e.push(
+                            "series_resolution",
+                            format!(
+                                "label index: read in the sample statement \
+                                 (name-less selector, cap {cap})"
+                            ),
+                            None,
+                        );
+                        e.push("sample_fetch", sql.clone(), None);
+                        reads.push(compile::SelectorRead {
+                            selector: selector_id,
+                            pred: compile::selector_pred(
+                                None,
+                                &sample_sql::window_predicate(lower_excl, upper_incl),
+                                &sample_sql::subquery_predicate(&ids),
+                            ),
+                            shape: compile::PqlShape::Samples,
+                        });
+                    }
+                    fetch_plans.push(SelectorFetchPlan::Nameless {
+                        sql,
+                        cap,
+                        info_cap: sel.info_family.then_some(self.config.max_info_series),
+                    });
+                    continue;
+                }
                 let groups = if by_index {
                     self.resolve_nameless(tenant, sel, window, explain.as_deref_mut())
                         .await?
@@ -1709,10 +1770,10 @@ impl MetricsEngine {
                     ),
                     LabelledResolution::SqlFallback { sql, reason } if sel.info_family => e.push(
                         "series_resolution",
-                        super::sql::info_series_cardinality_probe(sql, self.config.max_info_series),
+                        sql.clone(),
                         Some(format!(
-                            "{reason:?}; issue #82 info() cardinality cap {} — probed \
-                             (LIMIT-bounded) before the sample fetch",
+                            "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
+                             checked inside the sample statement",
                             self.config.max_info_series
                         )),
                     ),
@@ -2072,10 +2133,7 @@ impl MetricsEngine {
                 }
             }
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
-                if matches!(
-                    fetch_plan,
-                    SelectorFetchPlan::Fallback { .. } | SelectorFetchPlan::Rollup(_)
-                ) {
+                if matches!(fetch_plan, SelectorFetchPlan::Rollup(_)) {
                     e.undetermined.push(selector_entry(i));
                 }
             }
@@ -2107,14 +2165,7 @@ impl MetricsEngine {
                 .zip(fetch_plans)
                 .enumerate()
                 .map(|(i, (sel, fetch_plan))| {
-                    self.execute_fetch_plan(
-                        tenant,
-                        sel,
-                        fetch_plan,
-                        merged[i].take(),
-                        budget,
-                        scope,
-                    )
+                    self.execute_fetch_plan(sel, fetch_plan, merged[i].take(), budget, scope)
                 });
         let pushes = pending.into_iter().map(|p| self.run_push(p, budget));
         let (fetched, pushed) = join(join_all(fetches), join_all(pushes)).await;
@@ -2275,14 +2326,7 @@ impl MetricsEngine {
         let refetched: Vec<Result<FetchedWithTrace, ReadError>> =
             join_all(fallbacks.iter_mut().map(|(selector, fallback)| {
                 let fetch_plan = std::mem::replace(fallback, SelectorFetchPlan::Empty);
-                self.execute_fetch_plan(
-                    tenant,
-                    &plan.selectors[*selector],
-                    fetch_plan,
-                    None,
-                    budget,
-                    scope,
-                )
+                self.execute_fetch_plan(&plan.selectors[*selector], fetch_plan, None, budget, scope)
             }))
             .await;
         for ((selector, _), series) in fallbacks.into_iter().zip(refetched) {
@@ -2453,13 +2497,24 @@ impl MetricsEngine {
                         shape: compile::PqlShape::Samples,
                     });
                 }
-                // #835 addendum: the float and histogram parts in one
-                // statement.
-                let fetch_sql = sample_sql::paired_fetch(
+                // Issue #904 part 5: the float and histogram parts and
+                // the series' labels in one statement; for `info()`'s
+                // metadata selector, its cap checked inside it.
+                let name = sel.metric_name.as_deref().unwrap_or_default();
+                let guard = sel.info_family.then_some(self.config.max_info_series);
+                let fetch_sql = sample_sql::labelled_paired_fetch(
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
-                    sample_sql::PairedSeries::Ids(&sql),
+                    &sql,
+                    &super::sql::series_labels_by_fingerprint(
+                        tenant,
+                        &self.config.labels_table,
+                        &[name.to_string()],
+                        &sql,
+                    ),
+                    "labels",
+                    guard,
                     lower_excl,
                     upper_incl,
                 );
@@ -2468,15 +2523,7 @@ impl MetricsEngine {
                 }
                 SelectorFetchPlan::Fallback {
                     sql: fetch_sql,
-                    ids_sql: sql.clone(),
-                    // Issue #82 (retroactive re-review, Finding 1):
-                    // the degraded-path cap probe, built now (a pure
-                    // function of the already-computed series-
-                    // selection `sql`) but executed in phase 2,
-                    // BEFORE the sample fetch above runs.
-                    info_series_probe: sel.info_family.then(|| {
-                        super::sql::info_series_cardinality_probe(&sql, self.config.max_info_series)
-                    }),
+                    info_cap: guard,
                 }
             }
         }
@@ -2891,6 +2938,70 @@ impl MetricsEngine {
         ))
     }
 
+    /// Issue #904 part 5: a [`sample_sql::labelled_paired_fetch`]
+    /// statement read row by row: its sample rows, each charged to
+    /// `budget` once, and its label rows, never charged, in arrival order.
+    async fn read_labelled(
+        &self,
+        sql: String,
+        budget: &SampleBudget,
+        nameless: bool,
+    ) -> Result<Labelled, ReadError> {
+        let _statement = match &self.statement_probe {
+            Some(p) => Some(p.enter().await),
+            None => None,
+        };
+        let settings = series_read_settings(
+            self.config.read_max_memory_bytes,
+            self.config.distributed,
+            self.config.skip_unavailable_shards,
+            self.config.max_replica_delay_secs,
+        );
+        let mut got = Labelled {
+            paired: Vec::new(),
+            labels: Vec::new(),
+            ids_seen: None,
+        };
+        self.dispatch
+            .fetch_rows_each::<LabelledPairedRow>(sql, &settings, |row| {
+                if row.arm == 4 {
+                    // Neither charged nor kept: the count of series IDs.
+                    got.ids_seen = Some(u64::try_from(row.t).unwrap_or(0));
+                    return Ok(());
+                }
+                if row.arm == 2 {
+                    let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
+                        ReadError::NamelessSelectorUnresolvable {
+                            reason: "issue #904 part 5: a label row without its text".into(),
+                        }
+                    })?;
+                    // Parsed as it arrives, overlapping the decode of the
+                    // rows still to come (addendum 1).
+                    let (name, labels) = if nameless {
+                        nameless_label_row(&text)?
+                    } else {
+                        (
+                            String::new(),
+                            crate::canonical_labels::parse_canonical_label_set(&text),
+                        )
+                    };
+                    got.labels.push((row.fingerprint, name, labels));
+                    return Ok(());
+                }
+                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                got.paired.push(PairedSampleRow {
+                    arm: row.arm,
+                    fingerprint: row.fingerprint,
+                    t: row.t,
+                    v: row.v,
+                    h: row.h.into_iter().map(|x| x.hist).collect(),
+                });
+                Ok(())
+            })
+            .await?;
+        Ok(got)
+    }
+
     /// Issue #904 part 4: a request's listed reads as one statement
     /// ([`merged_listed_read`]). One entry per plan: `None` for a read sent
     /// as today, else the read's paired rows, in the statement's order —
@@ -3026,7 +3137,6 @@ impl MetricsEngine {
     /// legitimate queries whose sample volume is under budget).
     async fn execute_fetch_plan(
         &self,
-        tenant: &Tenant,
         sel: &SelectorSpec,
         fetch_plan: SelectorFetchPlan,
         read: Option<Vec<PairedSampleRow>>,
@@ -3092,69 +3202,67 @@ impl MetricsEngine {
                     group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
                 }
             }
-            SelectorFetchPlan::Fallback {
-                sql,
-                ids_sql,
-                info_series_probe,
-            } => {
-                // Issue #82 (retroactive re-review, Finding 1): run the
-                // bounded cardinality probe FIRST and reject over-cap
-                // BEFORE `sql`/`hist_sql` (the real, unbounded sample
-                // fetch) ever executes — bounded before materialization,
-                // not a post-fetch backstop.
-                if let Some(probe_sql) = info_series_probe {
-                    let cap = self.config.max_info_series;
-                    let rows: Vec<FingerprintOnlyRow> = self.fetch_series_rows(probe_sql).await?;
-                    if rows.len() as u64 > cap {
+            SelectorFetchPlan::Fallback { sql, info_cap } => {
+                // Issue #904 part 5: the samples and the series' labels in
+                // one statement, under `series_read_settings` (issue #136).
+                let got = self.read_labelled(sql, budget, false).await?;
+                // Issue #82: the cap is judged on the series IDs the
+                // statement counted (addendum 2, note 5); over it no sample
+                // was read.
+                if let Some(cap) = info_cap {
+                    let ids =
+                        got.ids_seen
+                            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                                reason: "issue #904 part 5: the info() count row is missing".into(),
+                            })?;
+                    if ids > cap {
                         return Err(ReadError::QueryTooBroad(TooBroadReason::InfoCardinality {
-                            matched: rows.len(),
+                            matched: usize::try_from(ids).unwrap_or(usize::MAX),
                             cap,
                         }));
                     }
                 }
-                let metric_name = concrete_name(sel)?;
-                // Issue #136: the fallback fetch's `fingerprint IN (SELECT
-                // … FROM metric_series*_dist …)` shape is a
-                // double-distributed IN, rejected at analysis time under
-                // ClickHouse's default `distributed_product_mode='deny'`
-                // (Code 288) on a clustered `_dist` table set —
-                // `series_read_settings` injects the exact `'local'`
-                // rewrite ONLY here (never a blanket client-wide default).
-                let settings = series_read_settings(
-                    self.config.read_max_memory_bytes,
-                    self.config.distributed,
-                    self.config.skip_unavailable_shards,
-                    self.config.max_replica_delay_secs,
-                );
-                // #835 addendum: both parts in one statement.
-                let paired: Vec<PairedSampleRow> =
-                    self.fetch_rows_with(sql, &settings, Some(budget)).await?;
-                let (rows, hist_rows) = split_paired(paired);
+                let (rows, hist_rows) = split_paired(got.paired);
                 if rows.is_empty() && hist_rows.is_empty() {
                     return Ok((Vec::new(), None));
                 }
-                // Hydrate labels over the ID statement both reads used
-                // (issue #579 part 3, D2), so every fingerprint either read
-                // returned — a histogram-only one included (M7-A5a) — has
-                // its labels, with no list of IDs in the statement.
-                let hydrate_sql = super::sql::series_labels_by_fingerprint(
-                    tenant,
-                    &self.config.labels_table,
-                    &[metric_name.to_string()],
-                    &ids_sql,
-                );
-                let series_rows: Vec<super::rows::SeriesRow> =
-                    self.fetch_series_rows(hydrate_sql).await?;
-                let labels_by_fp: HashMap<Fingerprint, LabelSet> = series_rows
+                let labels_by_fp: HashMap<Fingerprint, LabelSet> = got
+                    .labels
                     .into_iter()
-                    .map(|r| {
-                        (
-                            r.fingerprint,
-                            crate::canonical_labels::parse_canonical_label_set(&r.labels),
-                        )
-                    })
+                    .map(|(fp, _, labels)| (fp, labels))
                     .collect();
-                group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
+                group_merged_rows(rows, hist_rows, &labels_by_fp, concrete_name(sel)?)
+            }
+            SelectorFetchPlan::Nameless { sql, cap, info_cap } => {
+                // Issue #904 part 5: the samples and the series' names and
+                // labels in one statement; statement R's checks on its
+                // label rows.
+                let got = self.read_labelled(sql, budget, true).await?;
+                if got.labels.len() as u64 > cap {
+                    return Err(ReadError::NamelessSelectorUnresolvable {
+                        reason: format!(
+                            "{:?}",
+                            super::labels::FallbackReason::OverCardinality {
+                                matched: got.labels.len(),
+                                cap,
+                            }
+                        ),
+                    });
+                }
+                if let Some(cap) = info_cap
+                    && let Some(reason) = info_cardinality_bound(got.labels.len(), cap)
+                {
+                    return Err(ReadError::QueryTooBroad(reason));
+                }
+                let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
+                    .labels
+                    .into_iter()
+                    .map(|(fp, name, labels)| (fp, (name, labels)))
+                    .collect();
+                let (rows, hist_rows) = split_paired_multi(got.paired);
+                let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+                sort_fan_out(&mut series);
+                Ok(series)
             }
             SelectorFetchPlan::Multi {
                 sql,
@@ -5463,22 +5571,15 @@ enum SelectorFetchPlan {
         window: (i64, i64),
     },
     /// `SqlFallback` path: the nested-subquery read, its float and
-    /// histogram parts in one statement (#835 addendum) — labels are
-    /// hydrated afterward from every fingerprint it returns (a
-    /// histogram-only fingerprint must still hydrate labels).
+    /// histogram parts and, issue #904 part 5, its series' labels in one
+    /// statement ([`sample_sql::labelled_paired_fetch`]).
     Fallback {
         sql: String,
-        /// The series ID statement `sql` nests, which the label lookup
-        /// reads by (issue #579 part 3, D2).
-        ids_sql: String,
-        /// Issue #82 (retroactive re-review, Finding 1): `Some` only for
-        /// an `info_family` selector — the `LIMIT cap+1`-bounded
-        /// series-selection probe [`MetricsEngine::execute_fetch_plan`]
-        /// runs and counts BEFORE issuing `sql`, so an over-cap `*_info`
-        /// fetch never materializes a single sample row. `None` for an
-        /// ordinary selector, which always fetches the complete
-        /// (unbounded) result.
-        info_series_probe: Option<String>,
+        /// Issue #82: `Some(max_info_series)` for an `info_family`
+        /// selector, whose statement checks the cap before it reads a
+        /// sample (issue #904 part 5); more label rows than the cap is
+        /// `InfoCardinality`.
+        info_cap: Option<u64>,
     },
     /// Issue #85 (M6-08c): the name-less/regex-`__name__` fan-out — one
     /// `fingerprint IN (…)` read over every resolved series ID, each ID's
@@ -5497,6 +5598,13 @@ enum SelectorFetchPlan {
         /// The read's `(lower_excl, upper_incl)`; issue #904 part 4 merges
         /// reads by it.
         window: (i64, i64),
+    },
+    /// Issue #904 part 5: a selector with no metric name, its samples and
+    /// its series' names and labels in one statement.
+    Nameless {
+        sql: String,
+        cap: u64,
+        info_cap: Option<u64>,
     },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
@@ -6027,6 +6135,33 @@ fn multi_statements(
             upper_incl_ms,
         )?,
     })
+}
+
+/// Issue #904 part 5: what [`MetricsEngine::read_labelled`] read: the
+/// sample rows and each series' label text.
+struct Labelled {
+    paired: Vec<PairedSampleRow>,
+    /// Each series' name (empty for a concrete-name read) and labels,
+    /// parsed as its row arrived.
+    labels: Vec<(Fingerprint, String, LabelSet)>,
+    /// `info()`'s series-ID count, from the guarded statement's `arm` 4
+    /// row; `None` when the statement has no such row.
+    ids_seen: Option<u64>,
+}
+
+/// Issue #904 part 5: the name and label set of one name-less label row,
+/// its text `labels` then a newline then the name. Canonical JSON escapes
+/// every control character, so the first newline ends the labels.
+fn nameless_label_row(text: &str) -> Result<(String, LabelSet), ReadError> {
+    let (labels, name) =
+        text.split_once('\n')
+            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                reason: "issue #904 part 5: a series row without its name".into(),
+            })?;
+    Ok((
+        name.to_string(),
+        crate::canonical_labels::parse_canonical_label_set(labels),
+    ))
 }
 
 /// [`split_paired`] for the multi-name read's grouping.
@@ -9072,8 +9207,7 @@ mod tests {
         // Sent as today.
         let fallback = SelectorFetchPlan::Fallback {
             sql: "SELECT 1".to_string(),
-            ids_sql: "SELECT 1".to_string(),
-            info_series_probe: None,
+            info_cap: None,
         };
         let rollup = SelectorFetchPlan::Rollup(Box::new(RollupFetch {
             route: super::super::rollup::Route {
@@ -9130,6 +9264,19 @@ mod tests {
                 CAP,
             ),
             ("at the text cap", vec![listed(), listed()], false, 1),
+            (
+                "a name-less read",
+                vec![
+                    listed(),
+                    SelectorFetchPlan::Nameless {
+                        sql: "SELECT 1".to_string(),
+                        cap: 1,
+                        info_cap: None,
+                    },
+                ],
+                false,
+                CAP,
+            ),
         ];
         for (what, plans, pushed, cap) in none_cases {
             assert!(merge(&plans, pushed, cap).is_none(), "{what}: merged");
@@ -9210,6 +9357,32 @@ mod tests {
         let before = collected();
         assert!(merge(&[listed(), listed()]).is_some(), "two listed reads");
         assert_eq!(collected(), before + 2, "two listed reads: both collected");
+    }
+
+    /// **U3 (issue #904 part 5): a series row splits at its first
+    /// newline**: canonical JSON escapes every control character, so the
+    /// first newline ends the labels and the rest is the name, newlines and
+    /// all; a text with none is refused.
+    #[test]
+    fn a_series_row_splits_at_its_first_newline() {
+        assert_eq!(
+            nameless_label_row("{\"job\":\"a\"}\nup").expect("a series row"),
+            (
+                "up".to_string(),
+                crate::canonical_labels::parse_canonical_label_set("{\"job\":\"a\"}")
+            )
+        );
+        assert_eq!(
+            nameless_label_row("{}\nname\nwith a newline").expect("a series row"),
+            ("name\nwith a newline".to_string(), LabelSet::default())
+        );
+        assert!(
+            matches!(
+                nameless_label_row("{}"),
+                Err(ReadError::NamelessSelectorUnresolvable { .. })
+            ),
+            "a text with no newline"
+        );
     }
 }
 

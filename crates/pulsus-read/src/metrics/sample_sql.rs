@@ -204,7 +204,34 @@ pub fn paired_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    use super::rollup::HIST_TUPLE;
+    paired_fetch_as(
+        tenant,
+        samples_table,
+        hist_table,
+        series,
+        lower_excl_ms,
+        upper_incl_ms,
+        super::rollup::HIST_TUPLE,
+        "",
+        "",
+    )
+}
+
+/// [`paired_fetch`]'s text with `tuple` as the histogram tuple type,
+/// `hist_tail` after the histogram columns, and `guard`, when not empty,
+/// as a line before each branch's `ORDER BY` (issue #904 part 5).
+#[allow(clippy::too_many_arguments)]
+fn paired_fetch_as(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_table: &str,
+    series: PairedSeries<'_>,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    tuple: &str,
+    hist_tail: &str,
+    guard: &str,
+) -> String {
     let org = tenant.sql_literal();
     let window = window_predicate(lower_excl_ms, upper_incl_ms);
     let (float_series, hist_series) = match series {
@@ -222,16 +249,80 @@ pub fn paired_fetch(
         .map(|c| format!("hs.{}", c.trim()))
         .collect::<Vec<_>>()
         .join(", ");
+    let guard = if guard.is_empty() {
+        String::new()
+    } else {
+        format!("\n{guard}")
+    };
     format!(
-        "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\
+        "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({tuple})') AS h\n\
 FROM {samples_table}\n\
-WHERE org_id = {org} AND {window}\n  AND {float_series}\n\
+WHERE org_id = {org} AND {window}\n  AND {float_series}{guard}\n\
 ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
 UNION ALL\n\
-(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}), '{HIST_TUPLE}')]\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({hist_columns}{hist_tail}), '{tuple}')]\n\
 FROM {hist_table} AS hs\n\
-WHERE hs.org_id = {org} AND hs.unix_milli > {lower_excl_ms} AND hs.unix_milli <= {upper_incl_ms}\n  AND {hist_series}\n\
+WHERE hs.org_id = {org} AND hs.unix_milli > {lower_excl_ms} AND hs.unix_milli <= {upper_incl_ms}\n  AND {hist_series}{guard}\n\
 ORDER BY hs.fingerprint, hs.unix_milli)"
+    )
+}
+
+/// Issue #904 part 5: a read naming its series by the ID statement `ids`,
+/// and its series' labels, as one statement: [`paired_fetch`]'s two
+/// branches with [`super::rollup::HIST_TUPLE_L`] for the tuple type and
+/// `''` as the added element, then a branch tagged `arm` 2 reading
+/// `labels_sql` with `label_text` as each series' added element. With
+/// `guard = Some(cap)` (`info()`'s metadata selector) both sample branches
+/// read nothing over `cap` series, and the labels are capped at `cap + 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn labelled_paired_fetch(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_table: &str,
+    ids: &str,
+    labels_sql: &str,
+    label_text: &str,
+    guard: Option<u64>,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+) -> String {
+    use super::rollup::HIST_TUPLE_L;
+    // `info()`'s cap, checked inside both sample branches before they read
+    // (D5): over it the filter is the constant `0`.
+    // The count also comes back on its own row, `arm` 4: the reader judges
+    // the cap on the series IDs, not the label rows (addendum 2, note 5).
+    // A scalar sub-query is `Nullable`; `ifNull` keeps the column `Int64`.
+    let (guard_line, labels_limit, count_branch) = match guard {
+        Some(cap) => {
+            let probe = super::sql::info_series_cardinality_probe(ids, cap);
+            (
+                format!("  AND (SELECT count() FROM (\n{probe}\n)) <= {cap}"),
+                format!("\nLIMIT {}", cap.saturating_add(1)),
+                format!(
+                    "\nUNION ALL\n(SELECT toUInt8(4), toUInt128(0), toInt64(ifNull((SELECT count() FROM (\n{probe}\n)), 0)), 0., CAST([], 'Array({HIST_TUPLE_L})'))"
+                ),
+            )
+        }
+        None => (String::new(), String::new(), String::new()),
+    };
+    let paired = paired_fetch_as(
+        tenant,
+        samples_table,
+        hist_table,
+        PairedSeries::Ids(ids),
+        lower_excl_ms,
+        upper_incl_ms,
+        HIST_TUPLE_L,
+        ", ''",
+        &guard_line,
+    );
+    format!(
+        "{paired}\n\
+UNION ALL\n\
+(SELECT toUInt8(2), fingerprint, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, {label_text}), '{HIST_TUPLE_L}')]\n\
+FROM (\n\
+{labels_sql}{labels_limit}\n\
+)){count_branch}"
     )
 }
 
@@ -1020,6 +1111,80 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
             paired_fetch_merged(&t, "metric_samples", "metric_hist_samples", &parts),
             want,
             "one window"
+        );
+    }
+
+    /// **U1 (issue #904 part 5): a read and its labels render one
+    /// statement**: the paired read over the ID statement with the
+    /// labelled tuple type, then the labels branch; with the name-less
+    /// label text; and with `info()`'s cap checked inside both sample
+    /// branches. `paired_fetch`'s text is unchanged (the tests above).
+    #[test]
+    fn a_read_and_its_labels_render_one_statement() {
+        use super::super::rollup::HIST_TUPLE;
+        let tl = format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1]);
+        let t = no_tenant();
+        let render = |label_text: &str, guard: Option<u64>| {
+            labelled_paired_fetch(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                "SELECT fingerprint FROM i",
+                "SELECT fingerprint, labels FROM l",
+                label_text,
+                guard,
+                1000,
+                301000,
+            )
+        };
+        let want = format!(
+            "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({tl})') AS h\n\
+FROM metric_samples\n\
+WHERE org_id = '' AND unix_milli > 1000 AND unix_milli <= 301000\n\
+\x20 AND fingerprint IN (\n\
+SELECT fingerprint FROM i\n\
+\x20 )\n\
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
+UNION ALL\n\
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST(({HS_COLUMNS}, ''), '{tl}')]\n\
+FROM metric_hist_samples AS hs\n\
+WHERE hs.org_id = '' AND hs.unix_milli > 1000 AND hs.unix_milli <= 301000\n\
+\x20 AND hs.fingerprint IN (\n\
+SELECT fingerprint FROM i\n\
+\x20 )\n\
+ORDER BY hs.fingerprint, hs.unix_milli)\n\
+UNION ALL\n\
+(SELECT toUInt8(2), fingerprint, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, labels), '{tl}')]\n\
+FROM (\n\
+SELECT fingerprint, labels FROM l\n\
+))"
+        );
+        assert_eq!(render("labels", None), want, "a listed name's read");
+
+        let nameless = render("concat(labels, '\\n', metric_name)", None);
+        assert!(
+            nameless.ends_with(&format!(
+                ", 0, concat(labels, '\\n', metric_name)), '{tl}')]\nFROM (\nSELECT fingerprint, labels FROM l\n))"
+            )),
+            "the name-less label text, a backslash and an `n` in the SQL:\n{nameless}"
+        );
+
+        let guarded = render("labels", Some(2));
+        let guard = "\n  AND (SELECT count() FROM (\nSELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fingerprint\nLIMIT 3\n)) <= 2\nORDER BY";
+        assert_eq!(
+            guarded.matches(guard).count(),
+            2,
+            "both sample branches:\n{guarded}"
+        );
+        assert!(
+            guarded.ends_with(&format!(
+                "SELECT fingerprint, labels FROM l\nLIMIT 3\n))\n\
+UNION ALL\n\
+(SELECT toUInt8(4), toUInt128(0), toInt64(ifNull((SELECT count() FROM (\n\
+SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fingerprint\nLIMIT 3\n\
+)), 0)), 0., CAST([], 'Array({tl})'))"
+            )),
+            "the labels capped at cap + 1, then the series-ID count:\n{guarded}"
         );
     }
 }

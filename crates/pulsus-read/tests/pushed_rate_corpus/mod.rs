@@ -773,8 +773,17 @@ pub fn now_ms() -> i64 {
 
 /// One answer in a form two routes can be compared in: every series as
 /// one line, labels sorted, floats as their bits so NaN equals NaN and
-/// `-0.0` is not `0.0`, histograms by their `Debug` text.
+/// `-0.0` is not `0.0`, histograms by their `Debug` text; the lines
+/// sorted.
 pub fn canonical(r: &QueryResult) -> Vec<String> {
+    let mut out = canonical_ordered(r);
+    out.sort();
+    out
+}
+
+/// [`canonical`]'s lines in the engine's own series order (issue #904
+/// part 5).
+pub fn canonical_ordered(r: &QueryResult) -> Vec<String> {
     fn labels(l: &[(String, String)]) -> String {
         let mut l = l.to_vec();
         l.sort();
@@ -786,7 +795,7 @@ pub fn canonical(r: &QueryResult) -> Vec<String> {
             HistOrFloat::Hist(h) => format!("{h:?}"),
         }
     }
-    let mut out: Vec<String> = match r {
+    let out: Vec<String> = match r {
         QueryResult::Vector(v) => v
             .iter()
             .map(|s| format!("{} {:016x}", labels(&s.labels), s.value.to_bits()))
@@ -820,7 +829,6 @@ pub fn canonical(r: &QueryResult) -> Vec<String> {
         QueryResult::Scalar(f) => vec![format!("scalar {:016x}", f.to_bits())],
         other => panic!("unexpected result shape: {other:?}"),
     };
-    out.sort();
     out
 }
 
@@ -969,6 +977,21 @@ impl Harness {
                 .map(|s| (s.name.to_string(), s.sql))
                 .collect(),
         }
+    }
+
+    /// Issue #904 part 5: `query`'s answer in the engine's own series
+    /// order, and its annotations.
+    pub async fn run_ordered(
+        engine: &MetricsEngine,
+        query: &str,
+        p: &MetricQueryParams,
+    ) -> (Vec<String>, Vec<String>) {
+        let expr = parse(query).expect("parse");
+        let (r, a) = engine
+            .query(&no_tenant(), &expr, p)
+            .await
+            .unwrap_or_else(|err| panic!("{query}: {err:?}"));
+        (canonical_ordered(&r), annotation_lines(a))
     }
 
     /// Both routes, pushed first.
