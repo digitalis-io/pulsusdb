@@ -842,6 +842,37 @@ pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "hist_n")
 }
 
+/// Issue #904 part 6: whether a shape-A row carries a statement-R-fed
+/// statement's series count, [`super::grouped_sql::SERIES_SENTINEL_KEY`].
+pub fn is_series_sentinel(_gid: &[(String, String)]) -> bool {
+    false
+}
+
+/// Issue #904 part 6: a shape-B node's push from the group keys its one
+/// statement computed (`keys_json`, `toJSONString(keys)`, indexed by group
+/// id) and its runs, `(gid, gi_start, gi_end, agg, flags)`. A key's
+/// `__name__` pair is the group's name channel.
+pub fn push_from_mem(
+    shape: &GroupedShape,
+    _keys_json: &str,
+    _runs: Vec<(u32, u32, u32, f64, u8)>,
+) -> Result<(GroupedPush, Vec<Run>), PromqlError> {
+    Ok((
+        GroupedPush {
+            op: shape.op,
+            selector: shape.selector,
+            metric_name: shape.metric_name.clone(),
+            fingerprints: Vec::new(),
+            gids: Vec::new(),
+            groups: Vec::new(),
+            grid: shape.grid,
+            expr_pos: shape.expr_pos,
+            instant: shape.instant,
+        },
+        Vec::new(),
+    ))
+}
+
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
 /// [`super::grouped_sql::MATCH_SENTINEL_KEY`].
 pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
@@ -2852,5 +2883,82 @@ mod tests {
         assert!(is_match_sentinel(&kv("", "match")));
         assert!(!is_match_sentinel(&kv("", "")));
         assert!(!is_match_sentinel(&kv("role", "match")));
+    }
+
+    /// **U3 (issue #904 part 6): the statement's group keys become the
+    /// push's groups**, a `__name__` pair as the name channel, and each run
+    /// keeps its group id.
+    #[test]
+    fn mem_keys_become_groups() {
+        let shape = GroupedShape {
+            op: GroupedOp::Count,
+            selector: 0,
+            metric_name: None,
+            grouping: Some(Grouping {
+                without: false,
+                labels: vec!["__name__".to_string(), "k1".to_string()],
+            }),
+            grid: Grid {
+                start_ms: 1_000,
+                step_ms: 10,
+                points: 3,
+                lookback_ms: DEFAULT_LOOKBACK_MS,
+            },
+            expr_pos: 0,
+            instant: false,
+        };
+        let (push, runs) = push_from_mem(
+            &shape,
+            r#"[[["__name__","a"],["k1","x"]],[["k1","y"]]]"#,
+            vec![(0, 0, 2, 3.0, 0), (1, 1, 1, 1.0, 0)],
+        )
+        .expect("keys");
+        assert_eq!(
+            push.groups,
+            vec![
+                (
+                    Labels::new([("k1".to_string(), "x".to_string())]),
+                    Some("a".to_string())
+                ),
+                (Labels::new([("k1".to_string(), "y".to_string())]), None),
+            ]
+        );
+        assert_eq!(
+            runs.iter()
+                .map(|r| (r.gid, r.gi_start, r.gi_end, r.agg.to_bits(), r.flags))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 0, 2, 3.0f64.to_bits(), None),
+                (1, 1, 1, 1.0f64.to_bits(), None)
+            ]
+        );
+    }
+
+    /// **U4 (issue #904 part 6): the series sentinel is not a group.**
+    #[test]
+    fn the_series_sentinel_is_not_a_group() {
+        let push = range_push(1);
+        let series = super::super::grouped_rows::RangeAggRow {
+            gid: vec![(String::new(), "series".to_string())],
+            gi: 0,
+            agg: Some(7.0),
+        };
+        let RangeOutcome::Node(node) = range_node(
+            &push,
+            vec![(0, vec![series, row("user", 0, 2.0)])],
+            true,
+            &CancelToken::never(),
+        )
+        .expect("read") else {
+            panic!("no histogram sample was counted");
+        };
+        assert_eq!(node.steps.len(), 1);
+        assert_eq!(node.steps[0].len(), 1, "one group: {:?}", node.steps);
+        assert_eq!(node.steps[0][0].labels.get("mode"), Some("user"));
+        assert!(
+            node.steps.iter().flatten().all(|s| s.v != 7.0),
+            "{:?}",
+            node.steps
+        );
     }
 }

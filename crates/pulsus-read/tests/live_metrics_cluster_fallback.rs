@@ -32,7 +32,7 @@ use pulsus_read::metrics::sample_sql::sample_fetch_subquery;
 use pulsus_read::metrics::sql::historical_series_subquery;
 use pulsus_read::{
     DataWindow, ExplainStage, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig,
-    MetricsEngine, PlanExplain, QueryResult, Resolution, SeriesResolver,
+    MetricsEngine, PlanExplain, QueryResult, ReadError, Resolution, SeriesResolver,
 };
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
@@ -1410,14 +1410,19 @@ async fn fingerprint_for_shard(client: &ChClient, shard: u64, from: u64) -> u128
 
 /// One series' registration through `metric_landing_dist`, sent on to its
 /// shard before the insert returns.
-async fn register_through_the_wrapper(db: &str, metric_name: &str, fingerprint: u128) {
+async fn register_through_the_wrapper(
+    db: &str,
+    metric_name: &str,
+    fingerprint: u128,
+    labels: &str,
+) {
     let now = now_ms();
     let bucket = now - now.rem_euclid(ACTIVITY_BUCKET_MS);
     let client = ChClient::new(shard1_config(db)).await.expect("connect");
     let sql = format!(
         "INSERT INTO metric_landing_dist \
          (received_ms, kind, metric_name, fingerprint, unix_milli, labels) \
-         VALUES ({now}, 2, '{metric_name}', {fingerprint}, {bucket}, '{{\"job\":\"api\"}}')"
+         VALUES ({now}, 2, '{metric_name}', {fingerprint}, {bucket}, '{labels}')"
     );
     client
         .execute(
@@ -1428,6 +1433,171 @@ async fn register_through_the_wrapper(db: &str, metric_name: &str, fingerprint: 
         .await
         .unwrap_or_else(|e| panic!("{e}\n{sql}"));
     shard1_bootstrap_sync(db).await;
+}
+
+/// The label text of a `{job="api"}` series.
+const JOB_API: &str = r#"{"job":"api"}"#;
+
+/// **C6 (issue #904 part 6): a pushed aggregate over a name-less selector
+/// reads both shards in its one statement**, and judges the cap on the
+/// series of both.
+#[tokio::test]
+async fn a_pushed_name_less_aggregate_over_two_shards() {
+    skip_unless_live!();
+    let db = &pulsus_testkit::test_db("pulsus_read_it_metrics_cluster_c6");
+    let shard1_bootstrap = init_clustered_db(db).await;
+    let t = now_ms() / 60_000 * 60_000;
+    let mut fps: Vec<u128> = Vec::new();
+    for shard in [1u64, 2] {
+        let first = fingerprint_for_shard(&shard1_bootstrap, shard, 904_600).await;
+        let first_u64 = u64::try_from(first).expect("a small id");
+        let second = fingerprint_for_shard(&shard1_bootstrap, shard, first_u64 + 1).await;
+        fps.extend([first, second]);
+    }
+    let writer = ChClient::new(shard1_config(db)).await.expect("connect");
+    for (k, fp) in fps.iter().enumerate() {
+        let i = k + 1;
+        register_through_the_wrapper(
+            db,
+            "c6_total",
+            *fp,
+            &format!(r#"{{"grp":"0","job":"c6","s":"{i}"}}"#),
+        )
+        .await;
+        let sql = format!(
+            "INSERT INTO metric_landing_dist \
+             (received_ms, kind, metric_name, fingerprint, unix_milli, value) VALUES \
+             ({now}, 0, 'c6_total', {fp}, {a}, 0), ({now}, 0, 'c6_total', {fp}, {b}, {v})",
+            now = now_ms(),
+            a = t - 120_000,
+            b = t - 60_000,
+            v = 60 * i
+        );
+        writer
+            .execute(
+                &sql,
+                &QuerySettings::new().set("distributed_foreground_insert", 1u64),
+                Idempotency::NonIdempotent,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    }
+    for table in [
+        "metric_samples",
+        "metric_series",
+        "metric_labels",
+        "metric_label_index",
+    ] {
+        shard1_bootstrap
+            .execute(
+                &format!("SYSTEM SYNC REPLICA ON CLUSTER '{CLUSTER_NAME}' {db}.{table}"),
+                &QuerySettings::new(),
+                Idempotency::Idempotent,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("sync {table}: {e}"));
+    }
+    for (shard, config) in [(1u64, shard1_config(db)), (2, shard2_config(db))] {
+        let client = ChClient::new(config).await.expect("connect");
+        let held = single_count(
+            &client,
+            &format!(
+                "SELECT toUInt64(count()) AS n FROM metric_samples WHERE fingerprint IN ({})",
+                fps.iter()
+                    .map(u128::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )
+        .await;
+        assert_eq!(held, 4, "shard {shard} holds two series' samples");
+    }
+
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(shard1_config(db)).await.expect("connect"),
+        cache_config_dist(db),
+    ));
+    let params = MetricQueryParams {
+        start_ms: t,
+        end_ms: t,
+        step_ms: 0,
+        peer_view: None,
+    };
+    let node = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect");
+    // One request: its answer, and the statements it initiated.
+    let (params, node, cache) = (&params, &node, &cache);
+    let ask = |query: String, cap: u64| {
+        let cache = Arc::clone(cache);
+        async move {
+            let comment = format!("{db}_c6_{}_{}", now_ms(), query.len());
+            let engine = MetricsEngine::new(
+                ChClient::new(shard1_config(db)).await.expect("connect"),
+                cache,
+                MetricsConfig {
+                    cache_max_series: cap,
+                    ..engine_config_dist(db)
+                },
+            )
+            .with_query_log_comment(comment.as_str());
+            let expr = parse(&query).expect("parse");
+            let got = engine.query(&no_tenant(), &expr, params).await;
+            settle_query_log(&[node], &format!("log_comment = '{comment}'"), 1).await;
+            let sent = single_count(
+                node,
+                &format!(
+                    "SELECT toUInt64(uniqExact(query_id)) AS n FROM system.query_log \
+                     WHERE is_initial_query AND type = 'QueryFinish' \
+                       AND log_comment = '{comment}'"
+                ),
+            )
+            .await;
+            assert_eq!(sent, 1, "{query}: the request's statements");
+            got.map(|(result, _)| result)
+        }
+    };
+
+    let count = ask(r#"count by (grp) ({job="c6"})"#.to_string(), 50_000)
+        .await
+        .expect("the count answers");
+    assert_eq!(
+        vector_of(&count),
+        vec![(vec![("grp".to_string(), "0".to_string())], 4.0)]
+    );
+    let sum = ask(r#"sum(rate({job="c6"}[5m]))"#.to_string(), 50_000)
+        .await
+        .expect("the sum answers");
+    let sum = single_value(&sum).expect("one value");
+    let mut parts = 0.0;
+    for i in 1..=4 {
+        let one = ask(format!(r#"sum(rate({{job="c6", s="{i}"}}[5m]))"#), 50_000)
+            .await
+            .expect("one series answers");
+        let one = single_value(&one).expect("one value");
+        assert!(one > 0.0, "series {i}: {one}");
+        parts += one;
+    }
+    assert!(sum > 0.0, "{sum}");
+    assert!(
+        ((sum - parts) / parts).abs() <= 1e-12,
+        "{sum} against the parts' {parts}"
+    );
+    for query in [
+        r#"count by (grp) ({job="c6"})"#,
+        r#"sum(rate({job="c6"}[5m]))"#,
+    ] {
+        match ask(query.to_string(), 3).await {
+            Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert!(
+                reason.contains("OverCardinality { matched: 4, cap: 3 }"),
+                "{query}: {reason}"
+            ),
+            Err(other) => panic!("{query}: expected OverCardinality, got {other:?}"),
+            Ok(_) => panic!("{query}: expected OverCardinality, got an answer"),
+        }
+    }
+
+    drop_database(&shard1_bootstrap, db).await;
 }
 
 /// Every replica catches up on the landing table and the lookup it fills.
@@ -1480,14 +1650,14 @@ async fn the_feed_reads_every_shard() {
     let a = fingerprint_for_shard(&shard1, 1, 1_000).await;
     let b = fingerprint_for_shard(&shard1, 2, 2_000).await;
 
-    register_through_the_wrapper(db, "feed_shards_a", a).await;
+    register_through_the_wrapper(db, "feed_shards_a", a, JOB_API).await;
     let cache = LabelCache::new(
         ChClient::new(shard1_config(db)).await.expect("connect"),
         cache_config_dist(db),
     );
     cache.refresh().await.expect("the build");
 
-    register_through_the_wrapper(db, "feed_shards_b", b).await;
+    register_through_the_wrapper(db, "feed_shards_b", b, JOB_API).await;
     assert_eq!(
         (
             landing_rows_on(&shard1, a).await,
@@ -1542,7 +1712,7 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
     )
     .await;
 
-    register_through_the_wrapper(db, "feed_down_a", a).await;
+    register_through_the_wrapper(db, "feed_down_a", a, JOB_API).await;
     let cache = LabelCache::new(
         client_as(db, &user).await,
         LabelCacheConfig {
@@ -1552,7 +1722,7 @@ async fn a_shard_unreadable_past_the_overlap_loses_no_series() {
     );
     cache.refresh().await.expect("the build");
 
-    register_through_the_wrapper(db, "feed_down_b", b).await;
+    register_through_the_wrapper(db, "feed_down_b", b, JOB_API).await;
     assert_eq!(landing_rows_on(&shard2, b).await, 1, "B is on shard 2");
     tokio::time::sleep(Duration::from_secs(3)).await;
     shard2

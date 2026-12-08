@@ -39,7 +39,8 @@ use pulsus_read::{
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 use pushed_rate_corpus::{
-    LoggedStatement, canonical, drop_database, server_marker, statements_since, test_config,
+    LoggedStatement, canonical, canonical_ordered, drop_database, server_marker, statements_since,
+    test_config,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -531,17 +532,32 @@ fn answer(r: &QueryResult, at: i64) -> Answer {
     }
 }
 
-/// One query's result and its explain stages, or the error it answered.
+/// One query's result, its annotations as `(warnings, infos)` and its
+/// explain stages, or the error it answered.
 struct Ran {
     result: QueryResult,
+    annotations: (Vec<String>, Vec<String>),
     stages: Vec<(String, String)>,
 }
 
 async fn run(engine: &MetricsEngine, query: &str, p: &MetricQueryParams) -> Result<Ran, ReadError> {
+    run_as(engine, "", query, p).await
+}
+
+/// [`run`] in `tenant`.
+async fn run_as(
+    engine: &MetricsEngine,
+    tenant: &str,
+    query: &str,
+    p: &MetricQueryParams,
+) -> Result<Ran, ReadError> {
     let expr = parse(query).expect("parse");
-    let (result, _, explain) = engine.query_explained(&no_tenant(), &expr, p).await?;
+    let (result, annotations, explain) = engine
+        .query_explained(&tenant_named(tenant), &expr, p)
+        .await?;
     Ok(Ran {
         result,
+        annotations: annotations.as_strings(query, 0, 0),
         stages: explain
             .stages
             .into_iter()
@@ -586,12 +602,6 @@ fn ends_with_limit(sql: &str, limit: u64) -> bool {
 
 fn reads_label_index(s: &LoggedStatement) -> bool {
     s.query.contains("metric_label_index")
-}
-
-fn is_raw_sample_fetch(s: &LoggedStatement) -> bool {
-    s.query
-        .trim_start()
-        .starts_with("SELECT fingerprint, unix_milli,")
 }
 
 const EXAMPLE: &str = r#"{job="api", status=~"5.."}"#;
@@ -723,64 +733,430 @@ async fn p4_more_series_than_the_cap_answers_over_cardinality() {
     fx.finish().await;
 }
 
-/// **P5: the pushed aggregates over a name-less selector.**
+/// The tenants of [`p6_corpus`].
+const P6_TENANTS: [&str; 2] = ["", "t2"];
+
+/// The series ID of `p6_m{s}` (`s` < 10) or `p6_h` (`s` = 10).
+fn p6_fingerprint(s: u64) -> u64 {
+    960_000 + s
+}
+
+/// Issue #904 part 6: tenants `''` and `t2` each register `p6_m{job="p6",
+/// grp="<s % 2>", s="<s>"}`, `s` = 0 to 9, one float a minute for 30
+/// minutes ending at `t_end`, and `p6_h{job="p6", grp="0", s="h"}`, one
+/// native histogram a minute over the same minutes, count `30 - k`.
+fn p6_corpus(t_end: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    for tenant in P6_TENANTS {
+        let mut series: Vec<String> = (0..10u64)
+            .map(|s| {
+                format!(
+                    "('{tenant}', toUnixTimestamp64Milli(now64(3)), 2, 'p6_m', {}, {t_end}, \
+                     '{{\"grp\":\"{}\",\"job\":\"p6\",\"s\":\"{s}\"}}', 0)",
+                    p6_fingerprint(s),
+                    s % 2
+                )
+            })
+            .collect();
+        series.push(format!(
+            "('{tenant}', toUnixTimestamp64Milli(now64(3)), 2, 'p6_h', {}, {t_end}, \
+             '{{\"grp\":\"0\",\"job\":\"p6\",\"s\":\"h\"}}', 1)",
+            p6_fingerprint(10)
+        ));
+        out.push(format!(
+            "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+             unix_milli, labels, value_type) VALUES {}",
+            series.join(", ")
+        ));
+        let (slope, base) = if tenant.is_empty() {
+            (1, 0)
+        } else {
+            (2, 10_000)
+        };
+        out.push(format!(
+            "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+             unix_milli, value) \
+             SELECT '{tenant}', toUnixTimestamp64Milli(now64(3)), 0, 'p6_m', {} + s, \
+               {t_end} - k * {MINUTE_MS}, toFloat64(100 * s + {slope} * (s + 1) * (30 - k) + {base}) \
+             FROM (SELECT number AS s FROM numbers(10)) ARRAY JOIN range(30) AS k",
+            p6_fingerprint(0)
+        ));
+        out.push(format!(
+            "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, \
+               hist_schema, hist_zero_threshold, hist_zero_count, hist_count, hist_sum, \
+               hist_pos_span_offsets, hist_pos_span_lengths, hist_pos_bucket_deltas, hist_counter_reset_hint) \
+             SELECT '{tenant}', toUnixTimestamp64Milli(now64(3)), 1, 'p6_h', {}, {t_end} - number * {MINUTE_MS}, \
+               0, 0, 0, 30 - number, 2 * (30 - number), [0], [1], [toInt64(30 - number)], 0 \
+             FROM numbers(30)",
+            p6_fingerprint(10)
+        ));
+    }
+    out
+}
+
+/// `p6_m{s}`'s value `k` minutes before the anchor, in `tenant`.
+fn p6_value(tenant: &str, s: u64, k: i64) -> f64 {
+    let (s, k) = (s as f64, k as f64);
+    if tenant.is_empty() {
+        100.0 * s + (s + 1.0) * (30.0 - k)
+    } else {
+        100.0 * s + 2.0 * (s + 1.0) * (30.0 - k) + 10_000.0
+    }
+}
+
+/// The fixture over [`p6_corpus`]; `series` is empty.
+async fn p6_fixture(db: &str) -> Fixture {
+    let db = db.to_string();
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    drop_database(&bootstrap, &db).await;
+    run_init(&bootstrap, &RenderCtx::for_tests(&db, 7))
+        .await
+        .expect("run_init");
+    let admin = ChClient::new(test_config(&db)).await.expect("connect");
+    let t_end = (chrono::Utc::now().timestamp_millis() / MINUTE_MS) * MINUTE_MS;
+    for sql in p6_corpus(t_end) {
+        exec(&admin, &sql).await;
+    }
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(test_config(&db)).await.expect("connect"),
+        cache_config(&db),
+    ));
+    cache.refresh().await.expect("refresh");
+    let pushed = engine(&db, &cache, engine_config(&db, true)).await;
+    let unpushed = engine(&db, &cache, engine_config(&db, false)).await;
+    Fixture {
+        admin,
+        bootstrap,
+        db,
+        cache,
+        pushed,
+        unpushed,
+        t_end,
+        series: Vec::new(),
+    }
+}
+
+/// A float answer: series labels (sorted) to their points.
+type Floats = BTreeMap<Vec<(String, String)>, Vec<(i64, f64)>>;
+
+/// `r` as [`Floats`]; an instant result's points carry `at`.
+fn floats(r: &QueryResult, at: i64) -> Floats {
+    match r {
+        QueryResult::Vector(v) => v
+            .iter()
+            .map(|s| (sorted(&s.labels), vec![(at, s.value)]))
+            .collect(),
+        QueryResult::Matrix(m) => m
+            .iter()
+            .map(|s| (sorted(&s.labels), s.points.clone()))
+            .collect(),
+        other => panic!("unexpected result shape: {other:?}"),
+    }
+}
+
+/// One series' labels from `pairs`.
+fn labels_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    sorted(
+        &pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The groups of `p6_m` by `grp`: the even and the odd `s`.
+fn p6_grp(g: u64) -> impl Iterator<Item = u64> {
+    (0..10u64).filter(move |s| s % 2 == g)
+}
+
+/// L1's expected answer of query `q` in `tenant` at each step `k` minutes
+/// before the anchor.
+fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
+    let mut out = Floats::new();
+    for &(at, k) in ks {
+        let values: Vec<(Vec<(String, String)>, f64)> = match q {
+            "count_by_grp" => vec![
+                (labels_of(&[("grp", "0")]), 6.0),
+                (labels_of(&[("grp", "1")]), 5.0),
+            ],
+            "max_by_grp" | "min_by_grp" => [0u64, 1]
+                .iter()
+                .map(|&g| {
+                    let vs = p6_grp(g).map(|s| p6_value(tenant, s, k));
+                    let v = if q == "max_by_grp" {
+                        vs.fold(f64::MIN, f64::max)
+                    } else {
+                        vs.fold(f64::MAX, f64::min)
+                    };
+                    (labels_of(&[("grp", &g.to_string())]), v)
+                })
+                .collect(),
+            "count_by_name" => vec![
+                (labels_of(&[("__name__", "p6_h")]), 1.0),
+                (labels_of(&[("__name__", "p6_m")]), 10.0),
+            ],
+            "count_without_s" => vec![
+                (labels_of(&[("grp", "0"), ("job", "p6")]), 6.0),
+                (labels_of(&[("grp", "1"), ("job", "p6")]), 5.0),
+            ],
+            "group" => vec![(Vec::new(), 1.0)],
+            "rate_by_grp" => [0u64, 1]
+                .iter()
+                .map(|&g| {
+                    let per_s: f64 = p6_grp(g).map(|s| (s + 1) as f64 / 60.0).sum();
+                    let scale = if tenant.is_empty() { 1.0 } else { 2.0 };
+                    (labels_of(&[("grp", &g.to_string())]), per_s * scale)
+                })
+                .collect(),
+            other => panic!("{other}"),
+        };
+        for (labels, v) in values {
+            out.entry(labels).or_default().push((at, v));
+        }
+    }
+    out
+}
+
+/// `(step time, minutes before the anchor)` of each step of `p`.
+fn p6_steps(fx: &Fixture, p: &MetricQueryParams) -> Vec<(i64, i64)> {
+    fx.steps(p)
+        .into_iter()
+        .map(|t| (t, (fx.t_end - t) / MINUTE_MS))
+        .collect()
+}
+
+/// The tenant named `name`, as a request's header builds it.
+fn tenant_named(name: &str) -> pulsus_model::Tenant {
+    if name.is_empty() {
+        return no_tenant();
+    }
+    let header = http::HeaderValue::from_str(name).expect("a header value");
+    pulsus_model::Tenant::from_header(Some(&header), false).expect("a valid tenant")
+}
+
+/// **P5 (issue #904 part 6): the pushed aggregates over a name-less
+/// selector are one statement each, statement R inside it**, in each
+/// tenant, and answer as the evaluator does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p5_pushed_aggregates_over_a_name_less_selector() {
     skip_unless_live!();
-    let fx = fixture(
-        &pulsus_testkit::test_db("pulsus_read_it_nameless_p5"),
-        false,
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p5")).await;
+    let cases = [
+        ("count_by_grp", r#"count by (grp) ({job="p6"})"#),
+        ("max_by_grp", r#"max by (grp) ({job="p6"})"#),
+        ("min_by_grp", r#"min by (grp) ({job="p6"})"#),
+        ("count_by_name", r#"count by (__name__) ({job="p6"})"#),
+        ("count_without_s", r#"count without (s) ({job="p6"})"#),
+        ("group", r#"group({job="p6"})"#),
+        (
+            "rate_by_grp",
+            r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#,
+        ),
+    ];
+    for tenant in P6_TENANTS {
+        for (case, query) in cases {
+            for p in [fx.range(), fx.instant()] {
+                let what = format!("tenant {tenant:?}, {query} at step {}", p.step_ms);
+                let marker = fx.marker().await;
+                let on = run_as(&fx.pushed, tenant, query, &p)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let statements = fx.statements_since(&marker).await;
+                let off = run_as(&fx.unpushed, tenant, query, &p)
+                    .await
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
+                assert_eq!(statements.len(), 1, "{what}: {queries:#?}");
+                assert!(
+                    !ends_with_limit(&statements[0].query, 50_001)
+                        && statements[0].query.contains("series_n"),
+                    "{what}: {queries:#?}"
+                );
+                assert_eq!(
+                    canonical_ordered(&on.result),
+                    canonical_ordered(&off.result),
+                    "{what}: the push on and off differ"
+                );
+                assert_eq!(on.annotations, off.annotations, "{what}");
+                let got = floats(&on.result, p.start_ms);
+                let want = p6_expected(case, tenant, &p6_steps(&fx, &p));
+                assert_eq!(
+                    got.keys().collect::<Vec<_>>(),
+                    want.keys().collect::<Vec<_>>(),
+                    "{what}"
+                );
+                for (labels, points) in &want {
+                    let have = &got[labels];
+                    assert_eq!(have.len(), points.len(), "{what}: {labels:?}");
+                    for ((t, v), (wt, wv)) in have.iter().zip(points) {
+                        assert_eq!(t, wt, "{what}: {labels:?}");
+                        if case == "rate_by_grp" {
+                            assert!(
+                                ((v - wv) / wv).abs() <= 1e-9,
+                                "{what}: {labels:?} at {t}: {v} against {wv}"
+                            );
+                        } else {
+                            assert_eq!(v.to_bits(), wv.to_bits(), "{what}: {labels:?} at {t}");
+                        }
+                    }
+                }
+                if let Some(op) = case
+                    .strip_suffix("_by_grp")
+                    .filter(|op| *op != "count" && *op != "rate")
+                {
+                    let info = format!("PromQL info: ignored histogram in {op} aggregation");
+                    assert!(
+                        on.annotations.1.iter().any(|i| i.starts_with(&info)),
+                        "{what}: {:?}",
+                        on.annotations
+                    );
+                }
+            }
+        }
+    }
+    fx.finish().await;
+}
+
+/// The statements started in `db` since `marker`, refused or not.
+async fn started_since(fx: &Fixture, marker: &str) -> Vec<String> {
+    let sql = format!(
+        "SELECT query AS s FROM system.query_log \
+         WHERE current_database = '{}' AND type = 'QueryStart' AND query_kind = 'Select' \
+           AND query_start_time_microseconds >= toDateTime64('{marker}', 6) \
+           AND query NOT LIKE '%system.query_log%' AND query NOT LIKE '%now64(6)%' \
+           AND query NOT LIKE '%count() FROM metric_%' \
+         ORDER BY query_start_time_microseconds",
+        fx.db
+    );
+    let mut previous: Option<usize> = None;
+    loop {
+        exec(&fx.admin, "SYSTEM FLUSH LOGS").await;
+        let got = strings(&fx.admin, &sql).await;
+        if previous == Some(got.len()) {
+            return got;
+        }
+        previous = Some(got.len());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// **P5b (issue #904 part 6): past the cap, each pushed aggregate answers
+/// `OverCardinality` from its one statement**, not the sample cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p6b_pushed_aggregates_over_the_cap() {
+    skip_unless_live!();
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p6b")).await;
+    let capped = engine(
+        &fx.db,
+        &fx.cache,
+        MetricsConfig {
+            cache_max_series: 5,
+            max_samples: 1,
+            ..engine_config(&fx.db, true)
+        },
     )
     .await;
-    for query in [
-        format!("count({EXAMPLE})"),
-        format!("count by (__name__) ({EXAMPLE})"),
-        format!("sum by (status) (rate({EXAMPLE}[5m]))"),
+    for (query, p, aggregate) in [
+        (
+            r#"count by (grp) ({job="p6"})"#,
+            fx.range(),
+            "GROUP BY gid, run",
+        ),
+        (
+            r#"count by (s) ({job="p6"})"#,
+            fx.instant(),
+            "GROUP BY gid, run",
+        ),
+        (
+            r#"sum(rate({job="p6", s=~"[0-9]"}[5m]))"#,
+            fx.instant(),
+            "AS range_ms",
+        ),
     ] {
-        for p in [fx.range(), fx.instant()] {
+        let marker = fx.marker().await;
+        match run(&capped, query, &p).await {
+            Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert!(
+                reason.contains("OverCardinality { matched: 6, cap: 5 }"),
+                "{query}: {reason}"
+            ),
+            Err(other) => panic!("{query}: expected OverCardinality, got {other:?}"),
+            Ok(_) => panic!("{query}: expected OverCardinality, got an answer"),
+        }
+        let statements = started_since(&fx, &marker).await;
+        assert_eq!(statements.len(), 1, "{query}: {statements:#?}");
+        assert!(
+            statements[0].contains("series_n <= 5") && statements[0].contains(aggregate),
+            "{query}: {statements:#?}"
+        );
+    }
+    fx.finish().await;
+}
+
+/// **P5c (issue #904 part 6): the rows charged are today's**: each route
+/// answers at its rows' count and refuses one below, in one statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p6c_charges_are_todays() {
+    skip_unless_live!();
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p6c")).await;
+    let t = fx.t_end;
+    let rows_of = |fps: &[u64]| {
+        let list = fps
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "SELECT toString(ifNull((SELECT count() FROM metric_samples WHERE org_id = '' \
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0) \
+             + ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' \
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0)) AS s",
+            lo = t - 5 * MINUTE_MS
+        )
+    };
+    let admin = &fx.admin;
+    let count = |sql: String| async move {
+        strings(admin, &sql).await[0]
+            .parse::<u64>()
+            .expect("a count")
+    };
+    let every: Vec<u64> = (0..=10).map(p6_fingerprint).collect();
+    let n = count(rows_of(&every)).await;
+    let n1 = count(rows_of(&[p6_fingerprint(5)])).await;
+    assert!(n > 11 && n1 > 1, "{n} and {n1} rows");
+    for (query, answers, series) in [
+        (r#"count by (s) ({job="p6"})"#, n, 11),
+        (r#"count by (grp) ({job="p6"})"#, 2, 2),
+        (r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#, 3, 2),
+        (r#"count({job="p6",s="5"})"#, n1, 1),
+    ] {
+        for cap in [answers, answers - 1] {
+            let capped = engine(
+                &fx.db,
+                &fx.cache,
+                MetricsConfig {
+                    max_samples: cap,
+                    ..engine_config(&fx.db, true)
+                },
+            )
+            .await;
             let marker = fx.marker().await;
-            let on = run(&fx.pushed, &query, &p)
-                .await
-                .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-            let statements = fx.statements_since(&marker).await;
-            let off = run(&fx.unpushed, &query, &p)
-                .await
-                .unwrap_or_else(|e| panic!("{query}: {e:?}"));
-            let on_answer = canonical(&on.result);
-            assert!(!on_answer.is_empty(), "{query}: an answer");
-            assert_eq!(
-                on_answer,
-                canonical(&off.result),
-                "{query} at step {}: the push on and off differ",
-                p.step_ms
-            );
-            let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
-            assert_eq!(
-                statements
-                    .iter()
-                    .filter(|s| reads_label_index(s) && ends_with_limit(&s.query, 50_001))
-                    .count(),
-                1,
-                "{query}: statement R once: {queries:#?}"
-            );
-            assert!(
-                statements.len() > 1,
-                "{query}: the pushed statements: {queries:#?}"
-            );
-            assert!(
-                !statements.iter().any(is_raw_sample_fetch),
-                "{query}: a raw sample fetch was sent: {queries:#?}"
-            );
-            assert!(
-                on.stages
-                    .iter()
-                    .any(
-                        |(name, sql)| (name == "pushed_aggregate" && sql.starts_with("WITH "))
-                            || name == "grouped_fetch"
+            let got = run(&capped, query, &fx.instant()).await;
+            if cap == answers {
+                let got = got.unwrap_or_else(|e| panic!("{query} at {cap}: {e:?}"));
+                assert_eq!(floats(&got.result, t).len(), series, "{query} at {cap}");
+            } else {
+                match got {
+                    Err(e) => assert!(
+                        format!("{e:?}").contains(&format!("MetricSamples {{ cap: {cap} }}")),
+                        "{query} at {cap}: {e:?}"
                     ),
-                "{query}: no pushed statement in the plan: {:#?}",
-                on.stages
-            );
+                    Ok(_) => panic!("{query} at {cap}: answered"),
+                }
+            }
+            let statements = started_since(&fx, &marker).await;
+            assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
         }
     }
     fx.finish().await;

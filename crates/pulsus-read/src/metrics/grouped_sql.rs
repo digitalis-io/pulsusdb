@@ -262,6 +262,47 @@ pub fn grouped_fetch(
     )
 }
 
+/// Issue #904 part 6: a shape-B node over a selector with no metric name as
+/// one statement: statement R (`r_sql`) as a scalar subquery supplies the
+/// members, their group keys and their labels; the runs route reads when
+/// today's `decide` would push, the raw route when it would decline.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_fetch_by_mem(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_samples_table: &str,
+    _labels_table: &str,
+    _ids_sql: &str,
+    _r_sql: &str,
+    _grouping: Option<&Grouping>,
+    _name_in_key: bool,
+    _grid: Grid,
+    _lower_excl_ms: i64,
+    _upper_incl_ms: i64,
+    _op: GroupedOp,
+    _cap: u64,
+) -> String {
+    String::new()
+}
+
+/// Issue #904 part 6: [`range_aggregate_fetch`] over a selector with no
+/// metric name, its members read from statement R (`r_sql`) inside it.
+#[allow(clippy::too_many_arguments)]
+pub fn range_aggregate_fetch_by_mem(
+    _tenant: &Tenant,
+    _samples_table: &str,
+    _hist_samples_table: &str,
+    _grouping: Option<&Grouping>,
+    _grid: Grid,
+    _range_ms: i64,
+    _op: RangeAggOp,
+    _func: PushedRangeFn,
+    _r_sql: &str,
+    _cap: u64,
+) -> String {
+    String::new()
+}
+
 /// Issue #579: one node's shape-A statement: one
 /// row per group per grid index, `SELECT gid, gi, agg`, where `gid` is the
 /// group's labels, and one sentinel row whose `gid` is
@@ -508,6 +549,10 @@ fn value_text(func: PushedRangeFn, range: &str, scale: Option<f64>) -> String {
 /// histogram samples in a shape-A statement's window. No series' group
 /// key can take it: no label name is empty.
 pub const HISTOGRAM_SENTINEL_KEY: &str = "CAST([('', '')], 'Array(Tuple(String, String))')";
+
+/// Issue #904 part 6: the `gid` of the row that carries a statement-R-fed
+/// shape-A statement's series count.
+pub const SERIES_SENTINEL_KEY: &str = "";
 
 /// Issue #579 part 3: the group key of one series, computed in the
 /// statement from its stored label JSON `l` — [`pulsus_promql::group_key_of`]'s
@@ -2440,6 +2485,265 @@ mod tests {
                 ),
                 want,
                 "{key}"
+            );
+        }
+    }
+
+    /// The tenant `name`, built as a request's header builds it.
+    fn tenant_named(name: &'static str) -> Tenant {
+        Tenant::from_header(Some(&http::HeaderValue::from_static(name)), false).expect("tenant")
+    }
+
+    /// The histogram branch's columns, written out.
+    const HS: &str = "hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, \
+        hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, \
+        hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint";
+
+    /// **U1 (issue #904 part 6): a run statement reads its members from
+    /// statement R.** Rendered for two tenants and two windows: the
+    /// statement of plan section 2.1, its run body today's `grouped_fetch`
+    /// body with the push guard, each tenant and window only its own.
+    #[test]
+    fn a_run_statement_reads_its_members_from_statement_r() {
+        use super::super::rollup::HIST_TUPLE_L;
+        let windows = [
+            Grid {
+                start_ms: 7_000_000_001,
+                step_ms: 60_000,
+                points: 3,
+                lookback_ms: 300_000,
+            },
+            Grid {
+                start_ms: 9_100_000_007,
+                step_ms: 1_000,
+                points: 2,
+                lookback_ms: 60_000,
+            },
+        ];
+        let bounds = |g: &Grid| {
+            (
+                g.start_ms - g.lookback_ms,
+                g.start_ms + (i64::from(g.points) - 1) * g.step_ms,
+            )
+        };
+        let by = |labels: &[&str]| Grouping {
+            without: false,
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+        };
+        let push_guard = "series_n <= 100 AND series_n >= 2 * groups_n";
+        let raw_guard = "series_n <= 100 AND series_n < 2 * groups_n";
+        for (name, other) in [("tnt-q", "tnt-r"), ("tnt-r", "tnt-q")] {
+            let tenant = tenant_named(name);
+            let own = format!("org_id = '{name}'");
+            let theirs = format!("org_id = '{other}'");
+            for (w, grid) in windows.iter().enumerate() {
+                let (lo, hi) = bounds(grid);
+                let (other_lo, other_hi) = bounds(&windows[1 - w]);
+                let render = |grouping: Option<&Grouping>, name_in_key: bool, op: GroupedOp| {
+                    grouped_fetch_by_mem(
+                        &tenant,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        "metric_labels",
+                        "SELECT 2",
+                        "SELECT 1",
+                        grouping,
+                        name_in_key,
+                        *grid,
+                        lo,
+                        hi,
+                        op,
+                        100,
+                    )
+                };
+                // Today's run body, with the push guard on both reads.
+                let today = grouped_fetch(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    &[],
+                    &[],
+                    *grid,
+                    lo,
+                    hi,
+                    GroupedOp::Count,
+                );
+                let body = today[today.find("SELECT gid, min(gi)").expect("the run body")
+                    ..today.rfind("\nORDER BY gid, gi_start").expect("its order")]
+                    .replace(
+                        "AND fingerprint IN fps",
+                        &format!("AND fingerprint IN fps AND {push_guard}"),
+                    );
+                let Grid {
+                    start_ms,
+                    step_ms,
+                    points,
+                    lookback_ms,
+                } = *grid;
+                let gkey =
+                    "arrayFilter(kv -> kv.1 IN ('k1'), JSONExtractKeysAndValues(l, 'String'))";
+                let want = format!(
+                    "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,
+  (SELECT (groupArray(fingerprint), groupArray(gkey), groupArray(concat(l, '\\n', name))) FROM (
+    SELECT fingerprint, metric_name AS name, labels AS l, {gkey} AS gkey
+    FROM (
+SELECT 1
+    )
+  )) AS mem,
+  mem.1 AS fps,
+  arrayDistinct(mem.2) AS keys,
+  arrayMap(x -> toUInt32(x - 1), arrayEnumerateDense(mem.2)) AS gids,
+  length(fps) AS series_n,
+  length(keys) AS groups_n
+SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,
+  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), '{HIST_TUPLE_L}')] AS h
+FROM (
+{body}
+)
+UNION ALL
+(SELECT toUInt8(3), fingerprint, unix_milli, value, CAST([], 'Array({HIST_TUPLE_L})')
+FROM metric_samples
+WHERE {own} AND unix_milli > {lo} AND unix_milli <= {hi} AND fingerprint IN fps AND {raw_guard}
+ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))
+UNION ALL
+(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli, 0., [CAST(({HS}, ''), '{HIST_TUPLE_L}')]
+FROM metric_hist_samples AS hs
+WHERE hs.{own} AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND hs.fingerprint IN fps AND {raw_guard}
+ORDER BY hs.fingerprint, hs.unix_milli)
+UNION ALL
+(SELECT toUInt8(2), ft.1, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]
+FROM (SELECT arrayJoin(arrayZip(fps, mem.3)) AS ft)
+WHERE {raw_guard})
+UNION ALL
+(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, if({push_guard}, toJSONString(keys), '')), '{HIST_TUPLE_L}')])"
+                );
+                let k1 = by(&["k1"]);
+                let counted = render(Some(&k1), false, GroupedOp::Count);
+                assert_eq!(counted, want, "{name}, window {w}: plan section 2.1");
+
+                let maxed = render(Some(&k1), false, GroupedOp::Max);
+                assert!(
+                    maxed.contains(
+                        "argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist)"
+                    ),
+                    "{maxed}"
+                );
+                let named = render(Some(&by(&["__name__", "k1"])), true, GroupedOp::Count);
+                assert!(
+                    named.contains("arrayConcat([('__name__', name)],"),
+                    "{named}"
+                );
+                let ungrouped = render(None, false, GroupedOp::Count);
+                assert!(
+                    ungrouped.contains(
+                        "SELECT DISTINCT fingerprint FROM (\nSELECT 2\n    )\n    LIMIT 101"
+                    ) && !ungrouped.contains("SELECT 1")
+                        && !ungrouped.contains("JSONExtractKeysAndValues"),
+                    "{ungrouped}"
+                );
+                for (what, sql, tenants) in [
+                    ("count by (k1)", &counted, 4),
+                    ("max by (k1)", &maxed, 4),
+                    ("count by (__name__, k1)", &named, 4),
+                    ("count", &ungrouped, 5),
+                ] {
+                    assert_eq!(
+                        sql.matches(own.as_str()).count(),
+                        tenants,
+                        "{name} {what}:\n{sql}"
+                    );
+                    assert_eq!(sql.matches(theirs.as_str()).count(), 0, "{name} {what}");
+                    assert_eq!(sql.matches("org_id = ''").count(), 0, "{name} {what}");
+                    assert_eq!(sql.matches(&lo.to_string()).count(), 4, "{name} {what}: lo");
+                    assert_eq!(sql.matches(&hi.to_string()).count(), 5, "{name} {what}: hi");
+                    assert_eq!(sql.matches(&other_lo.to_string()).count(), 0, "{what}");
+                    assert_eq!(sql.matches(&other_hi.to_string()).count(), 0, "{what}");
+                    assert_eq!(
+                        sql.matches(&format!("hs.unix_milli > {lo} AND hs.unix_milli <= {hi}"))
+                            .count(),
+                        1,
+                        "{what}"
+                    );
+                    assert_eq!(sql.matches(push_guard).count(), 3, "{what}: the push guard");
+                    assert_eq!(sql.matches(raw_guard).count(), 3, "{what}: the raw guard");
+                    assert_eq!(
+                        sql.matches(&format!("if({push_guard}, toJSONString(keys), '')"))
+                            .count(),
+                        1,
+                        "{what}: the sentinel"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **U2 (issue #904 part 6): a capped range statement reads its
+    /// members from statement R**, for two tenants, each only its own;
+    /// `range_aggregate_fetch` is unchanged.
+    #[test]
+    fn a_capped_range_statement_reads_its_members_from_statement_r() {
+        let grouping = Grouping {
+            without: false,
+            labels: vec!["k2".to_string()],
+        };
+        for (name, other) in [("tnt-q", "tnt-r"), ("tnt-r", "tnt-q")] {
+            let tenant = tenant_named(name);
+            let sql = range_aggregate_fetch_by_mem(
+                &tenant,
+                "metric_samples",
+                "metric_hist_samples",
+                Some(&grouping),
+                grid(),
+                300_000,
+                RangeAggOp::Sum,
+                PushedRangeFn::Rate,
+                "SELECT 1",
+                100,
+            );
+            let own = format!("org_id = '{name}'");
+            assert_eq!(sql.matches(own.as_str()).count(), 2, "{name}:\n{sql}");
+            assert_eq!(
+                sql.matches(&format!("org_id = '{other}'")).count(),
+                0,
+                "{name}"
+            );
+            assert_eq!(sql.matches("org_id = ''").count(), 0, "{name}");
+            assert_eq!(
+                sql.matches(&format!("{own} AND unix_milli > ")).count(),
+                2,
+                "{name}: the gather and the histogram count"
+            );
+            for line in sql.lines().filter(|l| l.contains(own.as_str())) {
+                assert!(
+                    line.contains("fingerprint IN fps AND series_n <= 100"),
+                    "{name}: {line}"
+                );
+            }
+            assert!(!sql.contains("INNER JOIN"), "{name}");
+            let series = sql
+                .find("SELECT CAST([('', 'series')], 'Array(Tuple(String, String))') AS gid")
+                .expect("the series sentinel");
+            let hist = sql
+                .find(HISTOGRAM_SENTINEL_KEY)
+                .expect("the histogram sentinel");
+            assert!(series < hist, "{name}: the series sentinel first");
+
+            let today = range_aggregate_fetch(
+                &tenant,
+                "metric_samples",
+                "metric_hist_samples",
+                "metric_labels",
+                "SELECT 2",
+                None,
+                Some(&grouping),
+                grid(),
+                300_000,
+                RangeAggOp::Sum,
+                PushedRangeFn::Rate,
+            );
+            assert!(
+                today.contains("INNER JOIN") && !today.contains("series_n"),
+                "{today}"
             );
         }
     }

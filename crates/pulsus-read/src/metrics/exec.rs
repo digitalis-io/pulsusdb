@@ -6149,6 +6149,96 @@ struct Labelled {
     ids_seen: Option<u64>,
 }
 
+/// Issue #904 part 6: what a statement-R-fed shape-B statement
+/// ([`super::grouped_sql::grouped_fetch_by_mem`]) read: one route's rows.
+enum MemRead {
+    /// The runs route: the group keys, `toJSONString(keys)`, and each run
+    /// as `(gid, gi_start, gi_end, agg, flags)`.
+    Runs {
+        keys_json: String,
+        runs: Vec<(u32, u32, u32, f64, u8)>,
+    },
+    /// The raw route: the sample rows and each series' name and labels.
+    Raw(Labelled),
+}
+
+/// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
+/// read and charged one at a time as they arrive. A run or sample row is
+/// charged once; a label row and the sentinel never are.
+struct MemCharge {
+    cap: u64,
+    /// The sentinel's `(series_n, groups_n, keys text)`.
+    sentinel: Option<(u64, u64, String)>,
+    runs: Vec<(u32, u32, u32, f64, u8)>,
+    got: Labelled,
+}
+
+impl MemCharge {
+    fn new(cap: u64) -> Self {
+        MemCharge {
+            cap,
+            sentinel: None,
+            runs: Vec::new(),
+            got: Labelled {
+                paired: Vec::new(),
+                labels: Vec::new(),
+                ids_seen: None,
+            },
+        }
+    }
+
+    fn row(&mut self, _budget: &SampleBudget, _row: LabelledPairedRow) -> Result<(), ReadError> {
+        Ok(())
+    }
+
+    /// After the stream: today's `OverCardinality` past the cap, else the
+    /// route's rows.
+    fn finish(self) -> Result<MemRead, ReadError> {
+        let _ = (self.cap, self.sentinel, self.runs);
+        Ok(MemRead::Raw(self.got))
+    }
+}
+
+/// Issue #904 part 6 (D3): a statement-R-fed shape-A statement's rows
+/// ([`super::grouped_sql::range_aggregate_fetch_by_mem`]), charged as they
+/// arrive: each data row once; the histogram-count row once both sentinel
+/// rows are in, and only when `0 < series_n <= cap`; the series row never.
+struct RangeCharge {
+    cap: u64,
+    series_n: Option<u64>,
+    /// The histogram-count row arrived before the series row, and is not
+    /// charged yet.
+    hist_waiting: bool,
+    rows: Vec<super::grouped_rows::RangeAggRow>,
+}
+
+impl RangeCharge {
+    fn new(cap: u64) -> Self {
+        RangeCharge {
+            cap,
+            series_n: None,
+            hist_waiting: false,
+            rows: Vec::new(),
+        }
+    }
+
+    fn row(
+        &mut self,
+        _budget: &SampleBudget,
+        row: super::grouped_rows::RangeAggRow,
+    ) -> Result<(), ReadError> {
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// After the stream: today's `OverCardinality` past the cap, no rows
+    /// when no series matched, else the node's rows.
+    fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, ReadError> {
+        let _ = (self.cap, self.series_n, self.hist_waiting);
+        Ok(self.rows)
+    }
+}
+
 /// Issue #904 part 5: the name and label set of one name-less label row,
 /// its text `labels` then a newline then the name. Canonical JSON escapes
 /// every control character, so the first newline ends the labels.
@@ -7122,6 +7212,129 @@ mod tests {
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
+    }
+
+    /// **U5 (issue #904 part 6): a charge that passes the budget stops the
+    /// drain at the refused row**; the cap and the empty answer are judged
+    /// after the stream with nothing charged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn charges_stop_the_drain_at_the_refused_row() {
+        use super::super::dispatch::drain_each;
+        use super::super::grouped_rows::RangeAggRow;
+        use futures::StreamExt;
+        use std::cell::Cell;
+
+        let range_row = |k: &str, v: &str, gi: u32, agg: f64| RangeAggRow {
+            gid: vec![(k.to_string(), v.to_string())],
+            gi,
+            agg: Some(agg),
+        };
+        let series = |n: f64| range_row("", "series", 0, n);
+        let hist = || range_row("", "", 0, 0.0);
+        let data = |gi: u32| range_row("grp", "0", gi, 1.0);
+        let failure = || ChError::Server {
+            code: 241,
+            message: "memory limit".to_string(),
+        };
+        let refused = |e: &ReadError| {
+            matches!(
+                e,
+                ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 2 })
+            )
+        };
+
+        // Refused on the second data row, the fourth poll.
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![
+            Ok(series(7.0)),
+            Ok(hist()),
+            Ok(data(0)),
+            Ok(data(1)),
+            Ok(data(2)),
+            Err(failure()),
+            Ok(data(3)),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let err = got.expect_err("the third charge passes the budget");
+        assert!(refused(&err), "{err:?}");
+        assert_eq!(polls.get(), 4);
+        assert_eq!(budget.used(), 2);
+
+        // Over the cap: nothing charged, today's error after the stream.
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![Ok(series(50_001.0)), Ok(hist())]);
+        drain_each(stream, 1, |r| charge.row(&budget, r))
+            .await
+            .expect("the drain ends normally");
+        assert_eq!(budget.used(), 0);
+        let over = format!(
+            "{:?}",
+            super::super::labels::FallbackReason::OverCardinality {
+                matched: 50_001,
+                cap: 50_000,
+            }
+        );
+        match charge.finish() {
+            Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert_eq!(reason, over),
+            other => panic!("want OverCardinality, got {other:?}"),
+        }
+
+        // No series: nothing charged, an empty answer.
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![Ok(hist()), Ok(series(0.0))]);
+        drain_each(stream, 1, |r| charge.row(&budget, r))
+            .await
+            .expect("the drain ends normally");
+        assert_eq!(budget.used(), 0);
+        assert!(charge.finish().expect("empty").is_empty());
+
+        // Shape B: refused on the third run row, the fifth poll.
+        let labelled = |arm: u8, t: i64, v: f64, text: &str| LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(9),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        };
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = MemCharge::new(50_000);
+        let stream = futures::stream::iter(vec![
+            Ok(labelled(6, 4, 1.0, "[[]]")),
+            Ok(labelled(2, 0, 0.0, "{\"k1\":\"a\"}\nm")),
+            Ok(labelled(5, 1, 1.0, "")),
+            Ok(labelled(5, 2, 1.0, "")),
+            Ok(labelled(5, 3, 1.0, "")),
+            Err(failure()),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let err = got.expect_err("the third run passes the budget");
+        assert!(refused(&err), "{err:?}");
+        assert_eq!(polls.get(), 5);
+        assert_eq!(budget.used(), 2);
     }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;
