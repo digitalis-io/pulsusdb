@@ -87,6 +87,8 @@ impl TraceEngine {
             &req.window().resources_day_clause(),
         );
         let n = TagNarrowing::default();
+        // Issue #914: an overflowed catalogue sends today's statement.
+        self.dispatch.lead();
         let mut stream = self
             .dispatch
             .query_stream::<CatalogValuesRow, _>(&sql, &tag_store_settings(&self.config), |e| {
@@ -161,6 +163,8 @@ impl TraceEngine {
             &self.config.resources_table,
             &req.window().resources_day_clause(),
         );
+        // Issue #914: a service-marked answer sends today's statement.
+        self.dispatch.lead();
         let values = self
             .stream_tag_values(
                 &sql,

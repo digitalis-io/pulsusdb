@@ -86,8 +86,71 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 /// Issue #914: the routes of this surface that answer
-/// `X-Pulsus-Explain: only`.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+/// `X-Pulsus-Explain: only`, native and compatibility, all `GET`; not
+/// `/api/echo`, which reads nothing.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::Engine;
+    use axum::http::Method;
+    &[
+        (
+            "/api/traces/v1/trace/{traceId}",
+            Method::GET,
+            Engine("trace"),
+        ),
+        (
+            "/api/traces/v1/trace/{traceId}/json",
+            Method::GET,
+            Engine("trace"),
+        ),
+        ("/api/traces/v1/search", Method::GET, Engine("search")),
+        ("/api/traces/v1/tags", Method::GET, Engine("tags")),
+        (
+            "/api/traces/v1/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        (
+            "/api/traces/v1/metrics/query_range",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        (
+            "/api/traces/v1/metrics/query",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        (
+            "/api/traces/v1/service_graph",
+            Method::GET,
+            Engine("service_graph"),
+        ),
+        ("/api/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/traces/{traceId}/json", Method::GET, Engine("trace")),
+        ("/tempo/api/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/v2/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/search", Method::GET, Engine("search")),
+        ("/api/search/tags", Method::GET, Engine("tags")),
+        ("/api/v2/search/tags", Method::GET, Engine("tags")),
+        (
+            "/api/search/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        (
+            "/api/v2/search/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        ("/api/metrics/query_range", Method::GET, Engine("metrics")),
+        ("/api/metrics/query", Method::GET, Engine("metrics")),
+        (
+            "/tempo/api/metrics/query_range",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        ("/tempo/api/metrics/query", Method::GET, Engine("metrics")),
+    ]
+};
 
 /// The Tempo-compat alias surface (docs/api.md §8.1, issue #61) — 14
 /// `GET` routes, all literal paths (so the #36 drift guard extracts them
@@ -140,6 +203,147 @@ mod tests {
     #[test]
     fn router_constructs_without_panicking() {
         let _ = router();
+    }
+
+    /// Issue #914 part 4: the routes that answer `X-Pulsus-Explain: only`,
+    /// and each one's stage name.
+    const LISTED: [(&str, &str); 21] = [
+        ("/api/traces/v1/trace/{traceId}", "trace"),
+        ("/api/traces/v1/trace/{traceId}/json", "trace"),
+        ("/api/traces/v1/search", "search"),
+        ("/api/traces/v1/tags", "tags"),
+        ("/api/traces/v1/tag/{tag}/values", "tag_values"),
+        ("/api/traces/v1/metrics/query_range", "metrics"),
+        ("/api/traces/v1/metrics/query", "metrics"),
+        ("/api/traces/v1/service_graph", "service_graph"),
+        ("/api/traces/{traceId}", "trace"),
+        ("/api/traces/{traceId}/json", "trace"),
+        ("/tempo/api/traces/{traceId}", "trace"),
+        ("/api/v2/traces/{traceId}", "trace"),
+        ("/api/search", "search"),
+        ("/api/search/tags", "tags"),
+        ("/api/v2/search/tags", "tags"),
+        ("/api/search/tag/{tag}/values", "tag_values"),
+        ("/api/v2/search/tag/{tag}/values", "tag_values"),
+        ("/api/metrics/query_range", "metrics"),
+        ("/api/metrics/query", "metrics"),
+        ("/tempo/api/metrics/query_range", "metrics"),
+        ("/tempo/api/metrics/query", "metrics"),
+    ];
+
+    /// **U7 (issue #914 part 4)**: the listed routes are exactly these, all
+    /// `GET`; `/api/echo` is not listed.
+    #[test]
+    fn explain_only_routes_are_exactly_these() {
+        use crate::middleware::Withholding;
+        use axum::http::Method;
+        let mut want: Vec<String> = Vec::new();
+        for (pattern, name) in LISTED {
+            want.push(format!("GET {pattern} {:?}", Withholding::Engine(name)));
+            assert_eq!(
+                crate::middleware::explain_only_route(pattern, &Method::GET),
+                Some(Withholding::Engine(name)),
+                "GET {pattern}"
+            );
+        }
+        want.sort();
+        let mut got: Vec<String> = EXPLAIN_ONLY_ROUTES
+            .iter()
+            .map(|(p, m, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(
+            crate::middleware::explain_only_route("/api/echo", &Method::GET),
+            None
+        );
+    }
+
+    /// **U8 (issue #914 part 4)**: every listed route, sent with
+    /// `X-Pulsus-Explain: only` through the whole router to a server whose
+    /// pool reaches a stub that counts every request on arrival, answers
+    /// the explain envelope and sends nothing, the pool's own connection
+    /// check included in the count from before the requests. Control: one
+    /// plain request reaches the stub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explain_only_request_sends_nothing_on_any_listed_route() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let stub = StubServer::start(Mode::Code(60));
+        let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: stub.addr.port(),
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(30),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("a pool over the stub");
+        let peers = pulsus_recent::peer::Peers::new(pulsus_recent::peer::PeerConfig::new(
+            "a",
+            vec![("a".to_string(), "127.0.0.1:1".to_string())],
+            None,
+            "test",
+        ));
+        let state = crate::app::test_state_with_recent(&peers);
+        *state.pool.write().await = Some(std::sync::Arc::new(pool));
+        let mut config = (*state.config).clone();
+        config.compat_endpoints = true;
+        let router = crate::app::build_router(state, &config).expect("the router");
+        let now = 1_765_000_000i64;
+        let window = format!("start={}&end={now}", now - 3_600);
+        let send = |path: String, only: bool| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::get(path.as_str());
+                if only {
+                    req = req.header("x-pulsus-explain", "only");
+                }
+                let res = router
+                    .oneshot(req.body(Body::empty()).expect("a request"))
+                    .await
+                    .expect("a response");
+                let status = res.status();
+                let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("the body");
+                (status, String::from_utf8_lossy(&body).to_string())
+            }
+        };
+        let before = stub.arrived();
+        for (pattern, name) in LISTED {
+            let path = pattern
+                .replace("{traceId}", "0123456789abcdef0123456789abcdef")
+                .replace("{tag}", "resource.service.name");
+            let query = match name {
+                "search" => format!("q=%7B%7D&{window}"),
+                "metrics" => format!("q=%7B%7D%20%7C%20rate%28%29&{window}&step=60"),
+                "service_graph" => window.clone(),
+                _ => String::new(),
+            };
+            let (status, body) = send(format!("{path}?{query}"), true).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{path}: {body}");
+            assert!(
+                body.starts_with(r#"{"status":"success","data":{"resultType":"explain""#),
+                "{path}: {body}"
+            );
+        }
+        assert_eq!(
+            stub.arrived(),
+            before,
+            "an explain-only request reached the stub"
+        );
+        let _ = send("/api/traces/v1/tags".to_string(), false).await;
+        assert!(
+            stub.arrived() > before,
+            "the plain request reaches the stub"
+        );
     }
 
     /// Guards the alias/native route-overlap edge case (issue #61 plan
