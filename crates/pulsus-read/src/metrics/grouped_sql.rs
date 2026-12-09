@@ -157,6 +157,7 @@ pub fn grouped_fetch(
         upper_incl_ms,
         op,
         "",
+        is_instant(grid, lower_excl_ms, upper_incl_ms),
     );
     format!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \
@@ -168,11 +169,25 @@ pub fn grouped_fetch(
     )
 }
 
+/// Addendum 2 (F3): a one-point grid whose window is exactly the lookback.
+fn is_instant(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64) -> bool {
+    grid.points == 1
+        && lower_excl_ms == grid.start_ms - grid.lookback_ms
+        && upper_incl_ms == grid.start_ms
+}
+
 /// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
 /// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
 /// text, shared by [`grouped_fetch`] and, issue #904 part 6,
 /// [`grouped_fetch_by_mem`]. `guard` follows each sample read's `IN fps`.
 /// Also returns the run's flags as the `arm` 5 row carries them.
+///
+/// Addendum 2 (F3): with `instant` — a one-point grid whose window is
+/// exactly the lookback — the one sample covering the point is each series'
+/// last in the window, so one `argMax` per series replaces the coverage
+/// stage's window sort. Its key orders as the window's `ORDER BY ts,
+/// is_hist, reinterpretAsUInt64(v)`: `ts` (non-negative, below 2⁶³) in bits
+/// 65 to 127, `is_hist` in bit 64, the value's bits below.
 #[allow(clippy::too_many_arguments)]
 fn run_body(
     tenant: &Tenant,
@@ -182,6 +197,7 @@ fn run_body(
     upper_incl_ms: i64,
     op: GroupedOp,
     guard: &str,
+    instant: bool,
 ) -> (String, &'static str) {
     let window = format!(
         "org_id = {} AND {}",
@@ -239,6 +255,68 @@ fn run_body(
         "flags"
     };
 
+    // The float and histogram samples of the window, each with its stale
+    // flag.
+    let samples = format!(
+        "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
+         \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
+         \x20           FROM {samples_table}\n\
+         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
+         \x20           UNION ALL\n\
+         \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
+         CAST(1, 'UInt8') AS is_hist,\n\
+         \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
+         \x20           FROM {hist_samples_table}\n\
+         \x20           WHERE {window} AND fingerprint IN fps{guard}"
+    );
+    let coverage = if instant {
+        format!(
+            "\x20     FROM (\n\
+             \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
+             fingerprint,\n\
+             \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
+             \x20       FROM (\n\
+             \x20         SELECT fingerprint,\n\
+             \x20           argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + \
+             bitShiftLeft(toUInt128(is_hist), 64)\n\
+             \x20                  + toUInt128(reinterpretAsUInt64(v))) AS last\n\
+             \x20         FROM (\n\
+             \x20           {samples}\n\
+             \x20         )\n\
+             \x20         GROUP BY fingerprint\n\
+             \x20       )\n\
+             \x20       WHERE NOT last.3\n\
+             \x20     )"
+        )
+    } else {
+        format!(
+            "\x20     FROM (\n\
+             \x20       SELECT gid, fingerprint, v, is_hist,\n\
+             \x20         arrayJoin(range(\n\
+             \x20           toUInt32(least(toInt64(grid_n),\n\
+             \x20             if(ts <= grid_start, 0, \
+             intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
+             \x20           toUInt32(least(toInt64(grid_n),\n\
+             \x20             if(cover_end <= grid_start, 0, \
+             intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
+             \x20         )) AS gi\n\
+             \x20       FROM (\n\
+             \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
+             fingerprint,\n\
+             \x20           ts, v, is_hist, stale,\n\
+             \x20           least(leadInFrame(ts, 1, toInt64({upper_incl_ms}) + lookback + 1) OVER (\n\
+             \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
+             \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
+             \x20                 ts + lookback) AS cover_end\n\
+             \x20         FROM (\n\
+             \x20           {samples}\n\
+             \x20         )\n\
+             \x20       )\n\
+             \x20       WHERE NOT stale\n\
+             \x20     )"
+        )
+    };
+
     let body = format!(
         "SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg{outer_tail}\n\
          FROM (\n\
@@ -251,40 +329,7 @@ fn run_body(
          \x20   FROM (\n\
          \x20     SELECT gid, gi,\n\
          {agg_projection}\n\
-         \x20     FROM (\n\
-         \x20       SELECT gid, fingerprint, v, is_hist,\n\
-         \x20         arrayJoin(range(\n\
-         \x20           toUInt32(least(toInt64(grid_n),\n\
-         \x20             if(ts <= grid_start, 0, \
-         intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
-         \x20           toUInt32(least(toInt64(grid_n),\n\
-         \x20             if(cover_end <= grid_start, 0, \
-         intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
-         \x20         )) AS gi\n\
-         \x20       FROM (\n\
-         \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
-         fingerprint,\n\
-         \x20           ts, v, is_hist, stale,\n\
-         \x20           least(leadInFrame(ts, 1, toInt64({upper_incl_ms}) + lookback + 1) OVER (\n\
-         \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
-         \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
-         \x20                 ts + lookback) AS cover_end\n\
-         \x20         FROM (\n\
-         \x20           SELECT fingerprint, unix_milli AS ts, value AS v, \
-         CAST(0, 'UInt8') AS is_hist,\n\
-         \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
-         \x20           UNION ALL\n\
-         \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
-         CAST(1, 'UInt8') AS is_hist,\n\
-         \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {hist_samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
-         \x20         )\n\
-         \x20       )\n\
-         \x20       WHERE NOT stale\n\
-         \x20     )\n\
+         {coverage}\n\
          \x20     GROUP BY gi, gid\n\
          \x20   )\n\
          \x20   WINDOW w AS (PARTITION BY gid ORDER BY gi \
@@ -369,6 +414,7 @@ pub fn grouped_fetch_by_mem(
         upper_incl_ms,
         op,
         &format!(" AND series_n <= {cap}"),
+        is_instant(grid, lower_excl_ms, upper_incl_ms),
     );
     let Grid {
         start_ms,
