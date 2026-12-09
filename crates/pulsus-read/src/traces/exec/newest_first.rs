@@ -10,6 +10,7 @@ use super::{
 };
 use crate::logql::error::ReadError;
 use crate::logql::explain::PlanExplain;
+use crate::traces::dispatch::StatementError;
 use crate::traces::spans::rows::{SearchGroupedRow, SearchTraceRow};
 use crate::traces::spans::search::{SLICE_NS, SearchRequest, SearchStatement};
 
@@ -47,13 +48,21 @@ impl TraceEngine {
             let sliced = self
                 .search_statement(request, Some(len))
                 .expect("a statement that compiled whole compiles sliced");
-            if let Some(e) = explain.as_mut() {
-                e.push("search_slice", sliced.sql(), None);
-            }
-            let rows = match self
+            let read = self
                 .statement_rows(&sliced, &mut budget, &mut charged)
-                .await
-            {
+                .await;
+            // Issue #914: a slice's rows decide whether a wider one is sent.
+            // A slice the dispatcher's checks refused before it was sent
+            // (its text size, its tenant scope) comes back `Unsent`, and is
+            // not listed and decides nothing: the dispatcher's one check is
+            // the test.
+            if !matches!(read, Err(StatementError::Unsent(_))) {
+                if let Some(e) = explain.as_mut() {
+                    e.push("search_slice", sliced.sql(), None);
+                }
+                self.dispatch.lead();
+            }
+            let rows = match read.map_err(StatementError::into_read_error) {
                 Ok(rows) => rows,
                 Err(e) if demand_of(&sliced, &e).is_some() => {
                     return Err(statement_error(&sliced, e, &self.config));
@@ -171,13 +180,14 @@ impl StatementRows {
 impl TraceEngine {
     /// Issues `stmt` once with [`Self::statement_settings`] (and a climb's
     /// depth bound), collecting its rows against `budget`. A ClickHouse
-    /// error comes back as it came, for [`statement_error`].
+    /// error comes back as it came, for [`statement_error`]; a statement
+    /// the dispatcher's checks refused comes back `Unsent` (issue #914).
     pub(super) async fn statement_rows(
         &self,
         stmt: &SearchStatement,
         budget: &mut ByteBudget,
         charged: &mut usize,
-    ) -> Result<StatementRows, ReadError> {
+    ) -> Result<StatementRows, StatementError> {
         let mut settings = self.statement_settings(stmt);
         if let Some(depth) = stmt.climb_depth() {
             settings = settings.set("max_recursive_cte_evaluation_depth", u64::from(depth) + 1);

@@ -80,6 +80,9 @@ traces_point_read	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=191
 # issue #58 — the step was omitted when #57 landed. Reuses this job's
 # ClickHouse 26.11 container.
 traces_search_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traces_search_live -p pulsus-server --test traces_search_live
+# Issue #914 part 4: X-Pulsus-Explain: only on the TraceQL routes —
+# each answer lists what its plain run sends first, and sends nothing.
+traceql_explain_only_live	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	ci/test-summary.sh run traceql_explain_only_live -p pulsus-server --test traceql_explain_only_live
 live_schema	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_schema
 live_profile_views	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-schema --test live_profile_views
 # Issue #820: the profiles label selector's series subquery, run
