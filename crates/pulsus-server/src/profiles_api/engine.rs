@@ -37,11 +37,18 @@ async fn engine_for(
     state: &AppState,
     tenant: Tenant,
     avoid: Option<usize>,
+    explain_only: bool,
 ) -> Result<ProfilesEngine, ConnectError> {
     let pool = serving_pool(state).await?;
-    let client = ChClient::from_shared_pool_avoiding(pool, state.config.query_timeout.0, avoid)
-        .with_consistency(chconfig::consistency_from(&state.config))
-        .map_err(|_| not_serving())?;
+    // Issue #914: an explain-only request's client is bound where the next
+    // read would bind, without moving the read rotation, and sends nothing.
+    let client = if explain_only {
+        ChClient::withholding_from_shared_pool(pool, state.config.query_timeout.0)
+    } else {
+        ChClient::from_shared_pool_avoiding(pool, state.config.query_timeout.0, avoid)
+    }
+    .with_consistency(chconfig::consistency_from(&state.config))
+    .map_err(|_| not_serving())?;
     let engine = ProfilesEngine::new(
         client,
         ProfilesReadConfig::from_config(&state.config),
@@ -56,19 +63,28 @@ async fn engine_for(
 pub(super) async fn with_engine<T, F, Fut>(
     state: &AppState,
     tenant: &Tenant,
-    run: F,
+    mut run: F,
 ) -> Result<T, ConnectError>
 where
     F: FnMut(Arc<ProfilesEngine>) -> Fut,
     Fut: Future<Output = Result<T, ConnectError>>,
 {
+    // Issue #914: on a route that answers `X-Pulsus-Explain: only`, one
+    // run on an engine that withholds every statement; what it withheld is
+    // deposited for the answer. No second attempt.
+    if crate::explain_only::active() {
+        let engine = Arc::new(engine_for(state, tenant.clone(), None, true).await?);
+        let result = run(Arc::clone(&engine)).await;
+        crate::explain_only::deposit(engine.take_explain_only());
+        return result;
+    }
     let pool = serving_pool(state).await?;
     let run = Mutex::new(run);
     let run = &run;
     run_read_request(
         &pool,
         move |avoid| async move {
-            let engine = match engine_for(state, tenant.clone(), avoid).await {
+            let engine = match engine_for(state, tenant.clone(), avoid, false).await {
                 Ok(engine) => Arc::new(engine),
                 Err(e) => return Attempt::failed_to_start(e),
             };

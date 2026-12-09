@@ -75,6 +75,19 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// The request's query text exactly as it arrived: the body when it
+    /// has one, else the decoded `query` URL parameter, untrimmed.
+    pub fn text(&self) -> String {
+        if !self.body.is_empty() {
+            return self.body.clone();
+        }
+        self.url_pairs()
+            .into_iter()
+            .find(|(k, _)| k == "query")
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    }
+
     /// The target's URL parameters, decoded, in order.
     pub fn url_pairs(&self) -> Vec<(String, String)> {
         self.target
@@ -97,6 +110,8 @@ struct Shared {
     script: Mutex<VecDeque<Reply>>,
     requests: Mutex<Vec<String>>,
     recorded: Mutex<Vec<Recorded>>,
+    /// Every request as it arrived, `SELECT 1` included (issue #914).
+    every: Mutex<Vec<Recorded>>,
     arrived: AtomicUsize,
     stop: AtomicBool,
 }
@@ -122,6 +137,7 @@ impl StubServer {
             script: Mutex::new(script),
             requests: Mutex::new(Vec::new()),
             recorded: Mutex::new(Vec::new()),
+            every: Mutex::new(Vec::new()),
             arrived: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
@@ -156,6 +172,12 @@ impl StubServer {
     /// How many requests other than `SELECT 1` arrived.
     pub fn answered(&self) -> usize {
         lock(&self.shared.requests).len()
+    }
+
+    /// Every request, `SELECT 1` included, target and body untrimmed, in
+    /// arrival order (issue #914).
+    pub fn every_request(&self) -> Vec<Recorded> {
+        lock(&self.shared.every).clone()
     }
 
     /// Every request other than `SELECT 1`, target and body, in arrival
@@ -290,6 +312,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
     let mut pending = Vec::new();
     while let Some((query, recorded)) = read_request(&mut sock, shared, &mut pending) {
         shared.arrived.fetch_add(1, Ordering::SeqCst);
+        lock(&shared.every).push(recorded.clone());
         if query == "SELECT 1" {
             if write_result(&mut sock, b"1\n").is_err() {
                 return;
