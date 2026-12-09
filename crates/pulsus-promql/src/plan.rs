@@ -1008,6 +1008,10 @@ pub struct QueryPlan {
     /// a range, offset or subquery field) was planned. Such a query reads
     /// the request's own span, so the read cache refuses it.
     pub uses_duration_expr: bool,
+    /// Issue #964 part 3a: a range query holding a node that keeps its
+    /// matching or `label_replace` work from step to step. Evaluation picks
+    /// its evaluator from this before anything else runs.
+    pub match_nodes: bool,
 }
 
 // Issue #33 architect adjudication (superseding #31's ratified zero-
@@ -1216,6 +1220,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
                 selectors: Vec::new(),
                 params,
                 uses_duration_expr: false,
+                match_nodes: false,
             });
         }
         // Issue #154 (owner-approved): a TOP-LEVEL matrix selector of an
@@ -1269,6 +1274,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
                 selectors,
                 params,
                 uses_duration_expr,
+                match_nodes: false,
             });
         }
     }
@@ -1293,6 +1299,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
         selectors,
         params,
         uses_duration_expr,
+        match_nodes: false,
     })
 }
 
