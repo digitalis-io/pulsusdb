@@ -2218,15 +2218,7 @@ impl MetricsEngine {
         // its `Level` sides' re-reads.
         let mut fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
         for result in pushed {
-            let result = match result? {
-                // Issue #904 part 6: a node whose statement took the raw
-                // route; its selector's series are evaluated here.
-                PushResult::Raw { selector, series } => {
-                    data.insert(selector, series);
-                    continue;
-                }
-                other => other,
-            };
+            let result = result?;
             // Issue #810 (D9): the node's own histogram count, and `hist_n`,
             // its `Level` sides' and the other listed routed selectors'.
             let (own, hist_n) =
@@ -2243,7 +2235,7 @@ impl MetricsEngine {
                                 (own, n)
                             }
                         }),
-                    PushResult::Instant { .. } | PushResult::Raw { .. } => (0.0, 0.0),
+                    PushResult::Instant { .. } => (0.0, 0.0),
                 };
             // `hist_n` counts the node's `Level` sides and the other listed
             // routed selectors; its own sentinel also counts a `Raw` side.
@@ -2367,7 +2359,7 @@ impl MetricsEngine {
                 kept_again.iter().map(|(pos, _)| *pos).collect();
             kept.retain(|r| match r {
                 PushResult::Range { self_pos, .. } => !reread.contains(self_pos),
-                PushResult::Instant { .. } | PushResult::Raw { .. } => true,
+                PushResult::Instant { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
@@ -2587,7 +2579,7 @@ impl MetricsEngine {
 
     /// Issue #904 part 6: a pushed node over a selector with no metric name
     /// and no `__name__` matcher, as one statement reading statement R
-    /// inside it: shape B's chooses its route itself; shape A's falls back
+    /// inside it: shape B's reads its runs; shape A's falls back
     /// to part 5's read on F6.
     #[allow(clippy::too_many_arguments)]
     fn stage_mem_push(
@@ -2634,7 +2626,6 @@ impl MetricsEngine {
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
-                    &self.config.labels_table,
                     &ids,
                     &r_sql,
                     shape.grouping.as_ref(),
@@ -2658,7 +2649,6 @@ impl MetricsEngine {
                 }
                 pending.push(PendingPush::Mem {
                     self_pos,
-                    selector: selector_id,
                     shape: shape.clone(),
                     sql,
                     cap,
@@ -3889,7 +3879,6 @@ impl MetricsEngine {
             }
             PendingPush::Mem {
                 self_pos,
-                selector,
                 shape,
                 sql,
                 cap,
@@ -3906,21 +3895,14 @@ impl MetricsEngine {
                         charge.row(budget, row)
                     })
                     .await?;
-                match charge.finish()? {
-                    MemRead::Runs { keys_json, runs } => {
-                        let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
-                            .map_err(ReadError::Promql)?;
-                        Ok(PushResult::Instant {
-                            self_pos,
-                            push,
-                            runs,
-                        })
-                    }
-                    MemRead::Raw(got) => Ok(PushResult::Raw {
-                        selector,
-                        series: nameless_series(got)?,
-                    }),
-                }
+                let MemRead { keys_json, runs } = charge.finish()?;
+                let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
+                    .map_err(ReadError::Promql)?;
+                Ok(PushResult::Instant {
+                    self_pos,
+                    push,
+                    runs,
+                })
             }
             PendingPush::Range {
                 self_pos,
@@ -5608,10 +5590,9 @@ enum PendingPush {
         mem_cap: Option<u64>,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
-    /// name, as one statement that chooses its route itself.
+    /// name, as one statement that reads its runs.
     Mem {
         self_pos: usize,
-        selector: SelectorId,
         shape: super::grouped::GroupedShape,
         sql: String,
         cap: u64,
@@ -5620,12 +5601,6 @@ enum PendingPush {
 
 /// A [`PendingPush`] whose statements have run.
 enum PushResult {
-    /// Issue #904 part 6: a [`PendingPush::Mem`] node whose statement took
-    /// the raw route: its selector's series, evaluated here.
-    Raw {
-        selector: SelectorId,
-        series: Vec<FetchedSeries>,
-    },
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
@@ -6008,8 +5983,6 @@ async fn nodes_offloaded(
                     self_pos,
                     super::grouped::instant_node(&push, vec![runs], &token)?,
                 )),
-                // Taken out by the caller: its series are in the data.
-                PushResult::Raw { .. } => {}
                 PushResult::Range {
                     self_pos,
                     push,
@@ -6243,16 +6216,12 @@ struct Labelled {
 }
 
 /// Issue #904 part 6: what a statement-R-fed shape-B statement
-/// ([`super::grouped_sql::grouped_fetch_by_mem`]) read: one route's rows.
-enum MemRead {
-    /// The runs route: the group keys, `toJSONString(keys)`, and each run
-    /// as `(gid, gi_start, gi_end, agg, flags)`.
-    Runs {
-        keys_json: String,
-        runs: Vec<(u32, u32, u32, f64, u8)>,
-    },
-    /// The raw route: the sample rows and each series' name and labels.
-    Raw(Labelled),
+/// ([`super::grouped_sql::grouped_fetch_by_mem`]) read: the group keys,
+/// `toJSONString(keys)`, and each run as `(gid, gi_start, gi_end, agg,
+/// flags)`.
+struct MemRead {
+    keys_json: String,
+    runs: Vec<(u32, u32, u32, f64, u8)>,
 }
 
 /// Today's `OverCardinality` for `matched` series past `cap`.
@@ -6276,15 +6245,14 @@ fn no_sentinel() -> ReadError {
 }
 
 /// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
-/// read and charged one at a time as they arrive. A run or sample row is
-/// charged once; a label row and the sentinel never are.
+/// read and charged one at a time as they arrive. A run row is charged
+/// once; the sentinel never is.
 struct MemCharge {
     cap: u64,
     /// The sentinel's `(series_n, groups_n, keys text)`.
     sentinel: Option<(u64, u64, String)>,
     /// Each run with its group index still in the `fingerprint` column.
     runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
-    got: Labelled,
 }
 
 impl MemCharge {
@@ -6293,11 +6261,6 @@ impl MemCharge {
             cap,
             sentinel: None,
             runs: Vec::new(),
-            got: Labelled {
-                paired: Vec::new(),
-                labels: Vec::new(),
-                ids_seen: None,
-            },
         }
     }
 
@@ -6313,15 +6276,6 @@ impl MemCharge {
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
             }
-            2 => {
-                let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
-                    ReadError::NamelessSelectorUnresolvable {
-                        reason: "issue #904 part 5: a label row without its text".into(),
-                    }
-                })?;
-                let (name, labels) = nameless_label_row(&text)?;
-                self.got.labels.push((row.fingerprint, name, labels));
-            }
             5 => {
                 budget.charge_one().map_err(ReadError::QueryTooBroad)?;
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
@@ -6334,14 +6288,10 @@ impl MemCharge {
                     flags,
                 ));
             }
+            // Addendum 1: the statement has the runs route alone.
             _ => {
-                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                self.got.paired.push(PairedSampleRow {
-                    arm: row.arm,
-                    fingerprint: row.fingerprint,
-                    t: row.t,
-                    v: row.v,
-                    h: row.h.into_iter().map(|x| x.hist).collect(),
+                return Err(ReadError::NamelessSelectorUnresolvable {
+                    reason: "issue #904 part 6: a sample row on the runs route".into(),
                 });
             }
         }
@@ -6349,14 +6299,11 @@ impl MemCharge {
     }
 
     /// After the stream: today's `OverCardinality` past the cap, else the
-    /// route's rows.
+    /// runs.
     fn finish(self) -> Result<MemRead, ReadError> {
         let (series_n, groups_n, keys_json) = self.sentinel.ok_or_else(no_sentinel)?;
         if series_n > self.cap {
             return Err(over_cardinality(series_n, self.cap));
-        }
-        if series_n < 2 * groups_n {
-            return Ok(MemRead::Raw(self.got));
         }
         // The group index, read back from the `UInt128` column it rode in.
         let gid_of: HashMap<Fingerprint, u32> = (0..u32::try_from(groups_n).unwrap_or(u32::MAX))
@@ -6374,7 +6321,7 @@ impl MemCharge {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(MemRead::Runs { keys_json, runs })
+        Ok(MemRead { keys_json, runs })
     }
 }
 
@@ -7600,14 +7547,9 @@ mod tests {
         ] {
             charge.row(&budget, r).expect("charged");
         }
-        match charge.finish().expect("the runs") {
-            MemRead::Runs { keys_json, runs } => {
-                assert_eq!(keys_json, keys);
-                assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
-            }
-            #[allow(unreachable_patterns)]
-            _ => panic!("the raw route"),
-        }
+        let MemRead { keys_json, runs } = charge.finish().expect("the runs");
+        assert_eq!(keys_json, keys);
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
     }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;

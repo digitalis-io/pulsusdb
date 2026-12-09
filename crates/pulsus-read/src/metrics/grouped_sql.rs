@@ -298,14 +298,19 @@ fn run_body(
 
 /// Issue #904 part 6: a shape-B node over a selector with no metric name as
 /// one statement: statement R (`r_sql`) as a scalar subquery supplies the
-/// members, their group keys and their labels; the runs route reads when
-/// today's `decide` would push, the raw route when it would decline.
+/// members and their group keys, and the runs are read under the series
+/// cap. Ungrouped `count` and `group` read only the IDs (`ids_sql`).
+///
+/// Addendum 1: always the runs route. `decide`'s threshold is a cost rule,
+/// not a correctness one, and inside one statement the raw route cost more
+/// than it saved: its branches were planned even when switched off. The
+/// ID scalar is a tuple element, so `IN fps` reads through a set and the
+/// primary key, never a row-by-row `has()`.
 #[allow(clippy::too_many_arguments)]
 pub fn grouped_fetch_by_mem(
     tenant: &Tenant,
     samples_table: &str,
     hist_samples_table: &str,
-    labels_table: &str,
     ids_sql: &str,
     r_sql: &str,
     grouping: Option<&Grouping>,
@@ -317,35 +322,21 @@ pub fn grouped_fetch_by_mem(
     cap: u64,
 ) -> String {
     use super::rollup::HIST_TUPLE_L;
-    let org = tenant.sql_literal();
-    let (lo, hi) = (lower_excl_ms, upper_incl_ms);
-    // Today's push (`decide`'s threshold) and today's decline.
-    let push = format!("series_n <= {cap} AND series_n >= 2 * groups_n");
-    let raw = format!("series_n <= {cap} AND series_n < 2 * groups_n");
     let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
-    let (members, label_rows) = if id_only {
-        (
-            format!(
-                "  (SELECT groupArray(fingerprint) FROM (\n\
-                 \x20   SELECT DISTINCT fingerprint FROM (\n\
-                 {ids_sql}\n\
-                 \x20   )\n\
-                 \x20   LIMIT {}\n\
-                 \x20 )) AS fps,\n\
-                 \x20 arrayMap(x -> toUInt32(0), fps) AS gids,\n\
-                 \x20 [CAST([], 'Array(Tuple(String, String))')] AS keys,\n\
-                 \x20 length(fps) AS series_n,\n\
-                 \x20 if(series_n > 0, 1, 0) AS groups_n",
-                cap.saturating_add(1)
-            ),
-            format!(
-                "(SELECT toUInt8(2), ft.1, toInt64(0), 0., \
-                 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]\n\
-                 FROM (SELECT (fingerprint, concat(any(labels), '\\n', any(metric_name))) AS ft\n\
-                 \x20     FROM {labels_table}\n\
-                 \x20     WHERE org_id = {org} AND fingerprint IN fps AND {raw}\n\
-                 \x20     GROUP BY fingerprint))"
-            ),
+    let members = if id_only {
+        format!(
+            "  (SELECT tuple(groupArray(fingerprint)) FROM (\n\
+             \x20   SELECT DISTINCT fingerprint FROM (\n\
+             {ids_sql}\n\
+             \x20   )\n\
+             \x20   LIMIT {}\n\
+             \x20 )) AS ids,\n\
+             \x20 ids.1 AS fps,\n\
+             \x20 arrayMap(x -> toUInt32(0), fps) AS gids,\n\
+             \x20 [CAST([], 'Array(Tuple(String, String))')] AS keys,\n\
+             \x20 length(fps) AS series_n,\n\
+             \x20 if(series_n > 0, 1, 0) AS groups_n",
+            cap.saturating_add(1)
         )
     } else {
         let key = match grouping {
@@ -356,43 +347,29 @@ pub fn grouped_fetch_by_mem(
             ),
             Some(g) => group_key_expression(Some(g)),
         };
-        (
-            format!(
-                "  (SELECT (groupArray(fingerprint), groupArray(gkey), \
-                 groupArray(concat(l, '\\n', name))) FROM (\n\
-                 \x20   SELECT fingerprint, metric_name AS name, labels AS l, {key} AS gkey\n\
-                 \x20   FROM (\n\
-                 {r_sql}\n\
-                 \x20   )\n\
-                 \x20 )) AS mem,\n\
-                 \x20 mem.1 AS fps,\n\
-                 \x20 arrayDistinct(mem.2) AS keys,\n\
-                 \x20 arrayMap(x -> toUInt32(x - 1), arrayEnumerateDense(mem.2)) AS gids,\n\
-                 \x20 length(fps) AS series_n,\n\
-                 \x20 length(keys) AS groups_n"
-            ),
-            format!(
-                "(SELECT toUInt8(2), ft.1, toInt64(0), 0., \
-                 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]\n\
-                 FROM (SELECT arrayJoin(arrayZip(fps, mem.3)) AS ft)\n\
-                 WHERE {raw})"
-            ),
+        format!(
+            "  (SELECT tuple(groupArray(fingerprint), groupArray(gkey)) FROM (\n\
+             \x20   SELECT fingerprint, metric_name AS name, labels AS l, {key} AS gkey\n\
+             \x20   FROM (\n\
+             {r_sql}\n\
+             \x20   )\n\
+             \x20 )) AS mem,\n\
+             \x20 mem.1 AS fps,\n\
+             \x20 arrayDistinct(mem.2) AS keys,\n\
+             \x20 arrayMap(x -> toUInt32(x - 1), arrayEnumerateDense(mem.2)) AS gids,\n\
+             \x20 length(fps) AS series_n,\n\
+             \x20 length(keys) AS groups_n"
         )
     };
     let (body, flags) = run_body(
         tenant,
         samples_table,
         hist_samples_table,
-        lo,
-        hi,
+        lower_excl_ms,
+        upper_incl_ms,
         op,
-        &format!(" AND {push}"),
+        &format!(" AND series_n <= {cap}"),
     );
-    let hist_columns = sample_sql::HIST_VALUE_COLUMNS
-        .split(", ")
-        .map(|c| format!("hs.{}", c.trim()))
-        .collect::<Vec<_>>()
-        .join(", ");
     let Grid {
         start_ms,
         step_ms,
@@ -409,23 +386,8 @@ pub fn grouped_fetch_by_mem(
          {body}\n\
          )\n\
          UNION ALL\n\
-         (SELECT toUInt8(3), fingerprint, unix_milli, value, CAST([], 'Array({HIST_TUPLE_L})')\n\
-         FROM {samples_table}\n\
-         WHERE org_id = {org} AND unix_milli > {lo} AND unix_milli <= {hi} AND fingerprint IN fps AND {raw}\n\
-         ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\n\
-         UNION ALL\n\
-         (SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli, 0., \
-         [CAST(({hist_columns}, ''), '{HIST_TUPLE_L}')]\n\
-         FROM {hist_samples_table} AS hs\n\
-         WHERE hs.org_id = {org} AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} \
-         AND hs.fingerprint IN fps AND {raw}\n\
-         ORDER BY hs.fingerprint, hs.unix_milli)\n\
-         UNION ALL\n\
-         {label_rows}\n\
-         UNION ALL\n\
          (SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), \
-         [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, \
-         if({push}, toJSONString(keys), '')), '{HIST_TUPLE_L}')])"
+         [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
     )
 }
 
@@ -2773,7 +2735,6 @@ mod tests {
                         &tenant,
                         "metric_samples",
                         "metric_hist_samples",
-                        "metric_labels",
                         "SELECT 2",
                         "SELECT 1",
                         grouping,

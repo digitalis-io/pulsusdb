@@ -435,7 +435,7 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
 /// table name (M7-A5a AC1/AC5 — the window/IN/ORDER-BY shape is
 /// byte-for-byte the float shape). The extra fixed-width `UInt8` column
 /// changes no WHERE/ORDER-BY shape and adds no per-row bucket work.
-pub(super) const HIST_VALUE_COLUMNS: &str = "schema, zero_threshold, zero_count, count, sum, \
+const HIST_VALUE_COLUMNS: &str = "schema, zero_threshold, zero_count, count, sum, \
      pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
      neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values, \
      counter_reset_hint";
