@@ -122,7 +122,8 @@ impl LogQlEngine {
     /// [`Self::run_variants`], so its own validation runs first. A node
     /// that withheld nothing keeps none of its stages. When a node withheld
     /// a statement the run ends `NotSent` with `explain` kept; another
-    /// error ends it with that error, `explain` kept; when none withheld,
+    /// error ends it with that error, `explain` kept and the statements
+    /// withheld before it dropped; when none withheld,
     /// the caller runs the tree as it would on a sending engine.
     async fn withhold_metric_node(
         &self,
@@ -151,6 +152,10 @@ impl LogQlEngine {
                 Ok(_) => explain.stages.truncate(before),
                 Err(ReadError::Clickhouse(ChError::NotSent)) => withheld = true,
                 Err(e) => {
+                    // The plain run answers this error once the nodes
+                    // before it have run, so nothing withheld before it is
+                    // listed: the request answers as without the header.
+                    let _ = self.client.take_withheld();
                     self.keep(explain);
                     return Err(e);
                 }
