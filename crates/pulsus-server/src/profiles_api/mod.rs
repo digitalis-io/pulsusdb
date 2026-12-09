@@ -699,9 +699,14 @@ mod tests {
                             .collect()
                     })
                 });
-            let sent_before = stub.requests().len();
+            // Every request the plain one made, as it arrived: untrimmed,
+            // and `SELECT 1` included.
+            let sent_before = stub.every_request().len();
             let _ = send(method, path.clone(), body, false).await;
-            let sent: Vec<String> = stub.requests()[sent_before..].to_vec();
+            let sent: Vec<String> = stub.every_request()[sent_before..]
+                .iter()
+                .map(|r| r.text())
+                .collect();
             if status != axum::http::StatusCode::OK
                 || !text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#)
                 || listed.as_ref() != Some(&sent)

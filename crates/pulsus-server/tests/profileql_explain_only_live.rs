@@ -320,12 +320,12 @@ fn check_s_reads_booleans_for_boolean_settings_only() {
             .into_iter()
             .collect(),
         }];
-        std::panic::catch_unwind(|| check_s(key, &listed, "only", &plain, "plain", 1)).is_ok()
+        std::panic::catch_unwind(|| check_s("case", &listed, "only", &plain, "plain", 1)).is_ok()
     };
-    assert!(run("query_plan_join_swap_table"), "a boolean setting");
+    assert!(run("query_plan_join_swap_table"), "the boolean case");
     assert!(
         !run("max_bytes_before_external_group_by"),
-        "a byte count listed false and logged 0"
+        "the byte-count case"
     );
 }
 
