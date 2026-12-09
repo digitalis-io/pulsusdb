@@ -70,7 +70,7 @@ fn bounds() -> TimeBounds {
     }
 }
 
-fn parse(q: &str) -> pulsus_logql::Expr {
+fn logql(q: &str) -> pulsus_logql::Expr {
     pulsus_logql::parse(q).unwrap_or_else(|e| panic!("{q}: {e}"))
 }
 
@@ -107,7 +107,7 @@ async fn engines() -> (StubServer, LogQlEngine, LogQlEngine, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn u1_a_log_query_lists_stage_1() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.query_explained(&parse(r#"{app="a"}"#), &range()).await;
+    let r = only.query_explained(&logql(r#"{app="a"}"#), &range()).await;
     not_sent("U1", &r);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 1, "U1: {run:?}");
@@ -129,7 +129,7 @@ async fn u2_an_instant_sum_is_one_final_statement() {
     let (stub, only, _, a0) = engines().await;
     let r = only
         .query_explained(
-            &parse(r#"sum(count_over_time({app="a"}[5m]))"#),
+            &logql(r#"sum(count_over_time({app="a"}[5m]))"#),
             &instant(T),
         )
         .await;
@@ -171,7 +171,7 @@ async fn u4_series_with_no_selector_lists_the_activity_scan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u5_an_instant_ratio_lists_both_sides() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.query_explained(&parse(RATIO), &instant(T)).await;
+    let r = only.query_explained(&logql(RATIO), &instant(T)).await;
     not_sent("U5", &r);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 2, "U5: {run:?}");
@@ -188,7 +188,7 @@ async fn u5_an_instant_ratio_lists_both_sides() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u6_a_range_ratio_lists_both_sides_stage_1() {
     let (stub, only, _, a0) = engines().await;
-    let r = only.query_explained(&parse(RATIO), &range()).await;
+    let r = only.query_explained(&logql(RATIO), &range()).await;
     not_sent("U6", &r);
     let run = only.take_explain_only();
     assert_eq!(run.statements.len(), 2, "U6: {run:?}");
@@ -203,7 +203,7 @@ async fn u7_an_offset_off_the_axis_keeps_no_stage() {
     let (stub, only, _, a0) = engines().await;
     let r = only
         .query_explained(
-            &parse(r#"count_over_time({app="a"}[5m] offset -1h)"#),
+            &logql(r#"count_over_time({app="a"}[5m] offset -1h)"#),
             &instant(OFFSET_AT_NS),
         )
         .await;
@@ -221,7 +221,7 @@ async fn u9_the_empty_domain_side_keeps_no_stage() {
     let (stub, only, _, a0) = engines().await;
     let r = only
         .query_explained(
-            &parse(
+            &logql(
                 r#"sum(count_over_time({app="a"}[5m] offset -1h)) / sum(count_over_time({app="a"}[5m]))"#,
             ),
             &instant(OFFSET_AT_NS),
@@ -240,7 +240,7 @@ async fn u9_the_empty_domain_side_keeps_no_stage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u10_a_malformed_variants_tail_is_the_sending_engines_error() {
     let (stub, only, sending, a0) = engines().await;
-    let bad = parse(
+    let bad = logql(
         r#"variants(sum_over_time({app="a"} | logfmt | unwrap v | lbl=~"(" [5m])) of ({app="a"} | logfmt [5m])"#,
     );
     let r = only.query_explained(&bad, &range()).await;
@@ -268,7 +268,7 @@ async fn u10_a_malformed_variants_tail_is_the_sending_engines_error() {
 async fn u11_series_with_two_selectors_lists_both() {
     let (stub, only, _, a0) = engines().await;
     let r = only
-        .series_explained(&[parse(r#"{app="a"}"#), parse(r#"{app="b"}"#)], bounds())
+        .series_explained(&[logql(r#"{app="a"}"#), logql(r#"{app="b"}"#)], bounds())
         .await;
     not_sent("U11", &r);
     let run = only.take_explain_only();
@@ -283,7 +283,7 @@ async fn u11_series_with_two_selectors_lists_both() {
 async fn a_sending_engine_sends_stage_1() {
     let (stub, _, sending, a0) = engines().await;
     let _ = sending
-        .query_explained(&parse(r#"{app="a"}"#), &range())
+        .query_explained(&logql(r#"{app="a"}"#), &range())
         .await;
     assert_eq!(stub.arrived(), a0 + 1, "the ordinary run sends stage 1");
 }

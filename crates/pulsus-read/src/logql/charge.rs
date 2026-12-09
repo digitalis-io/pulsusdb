@@ -3244,6 +3244,10 @@ mod tests {
                 include_str!("exec/detected_reads.rs"),
             ),
             ("exec/discovery.rs", include_str!("exec/discovery.rs")),
+            (
+                "exec/explain_only_tests.rs",
+                include_str!("exec/explain_only_tests.rs"),
+            ),
             ("exec/explain_read.rs", include_str!("exec/explain_read.rs")),
             ("exec/fetch.rs", include_str!("exec/fetch.rs")),
             ("exec/metric.rs", include_str!("exec/metric.rs")),

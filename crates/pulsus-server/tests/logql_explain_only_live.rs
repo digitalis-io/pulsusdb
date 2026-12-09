@@ -313,7 +313,7 @@ fn stage_names(e: &Value) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explain_only_lists_what_the_plain_run_sends_first_and_sends_nothing() {
     skip_unless_live!();
-    let port: u16 = 32_914;
+    let port: u16 = 31_924;
     let db =
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_logql_explain_only_it")).await;
     let s = Server::spawn(port, &db);
