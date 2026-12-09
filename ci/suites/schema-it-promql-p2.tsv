@@ -11,3 +11,6 @@ live_metrics_rollup	heavy	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=
 # edges, every named fallback, histogram samples and the time split,
 # each compared with the push on and off.
 live_metrics_pushed_rate	heavy	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test live_metrics_pushed_rate
+# Issue #967: the level statement in the rows form against today's, the
+# same bytes on 68 cases, and its CPU, rows and bytes read.
+promql_rollup_statement	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test promql_rollup_statement
