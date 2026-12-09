@@ -24,10 +24,10 @@ use super::params::{self, ParamError};
 /// `X-Pulsus-Explain: 1` (docs/api.md "Request headers"): included on all
 /// five endpoints (issue #13 architect plan amendment §4).
 fn wants_explain(headers: &HeaderMap) -> bool {
-    // Issue #914: `only` is refused on this route before it runs, so only
-    // `1` asks for the explain object here.
+    // Issue #914: under `only` the explain path runs, on an engine that
+    // withholds every statement.
     let mode = crate::middleware::explain_mode(headers);
-    mode == crate::middleware::ExplainMode::On
+    mode != crate::middleware::ExplainMode::Off
 }
 
 /// The request's tenant (issue #653), by the metrics rule

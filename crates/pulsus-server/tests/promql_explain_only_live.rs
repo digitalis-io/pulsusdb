@@ -243,6 +243,65 @@ impl Server {
     }
 }
 
+impl Server {
+    /// `GET path` as `tenant`, with `headers`.
+    fn get(&self, tenant: &str, path: &str, headers: &[(&str, &str)]) -> Resp {
+        let mut all = vec![("X-Scope-OrgID", tenant)];
+        all.extend_from_slice(headers);
+        http(self.port, "GET", path, &all, b"")
+    }
+
+    /// `POST path` as `tenant` with the form `fields`, with `headers`.
+    fn post_form(
+        &self,
+        tenant: &str,
+        path: &str,
+        fields: &[(&str, &str)],
+        headers: &[(&str, &str)],
+    ) -> Resp {
+        let body: Vec<String> = fields
+            .iter()
+            .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+            .collect();
+        let mut all = vec![
+            ("X-Scope-OrgID", tenant),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ];
+        all.extend_from_slice(headers);
+        http(self.port, "POST", path, &all, body.join("&").as_bytes())
+    }
+}
+
+/// `start` and `end` of `(start_ms, end_ms)`, as query parameters.
+fn window_query((start, end): (i64, i64)) -> String {
+    format!("start={}&end={}", secs(start), secs(end))
+}
+
+/// The UTC day of `ms`, `YYYY-MM-DD`, and its hour.
+fn utc_day_hour(ms: i64) -> (String, u32) {
+    use chrono::Timelike;
+    let d = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).expect("a time");
+    (d.format("%Y-%m-%d").to_string(), d.hour())
+}
+
+/// The sum of `2^h` for `h` in `from..=to`.
+fn hour_bits(from: u32, to: u32) -> u64 {
+    (from..=to).map(|h| 1u64 << h).sum()
+}
+
+/// The note of the stage whose `sql` is `sql`.
+fn stage_note(e: &Value, sql: &str) -> Value {
+    e["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .find(|st| st["sql"] == sql)
+        .unwrap_or_else(|| panic!("a stage for {sql}: {e}"))["note"]
+        .clone()
+}
+
+const STOPPED: &str = pulsus_read::metrics::exec::STOPPED_ENTRY;
+
 const ONLY: [(&str, &str); 1] = [("X-Pulsus-Explain", "only")];
 const EXPLAIN: [(&str, &str); 1] = [("X-Pulsus-Explain", "1")];
 
@@ -393,7 +452,7 @@ fn wait_listed(s: &Server, t: i64) {
 
 // -- the case -------------------------------------------------------------
 
-/// L1 to L9: each explain-only answer lists the statements its plain run
+/// L1 to L23: each explain-only answer lists the statements its plain run
 /// sends first, and sends none itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
@@ -622,4 +681,272 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     let r9 = s.query("ta914", bad, t, &ONLY);
     let p9 = s.query("ta914", bad, t, &[]);
     assert_eq!((r9.status, &r9.body), (p9.status, &p9.body));
+
+    // -- part 2: the discovery routes, each sent with `only`, then plain.
+    let hour = (t - HOUR, t);
+    let wq = window_query(hour);
+    let (ws, we) = (secs(hour.0), secs(hour.1));
+    let window_form = [("start", ws.as_str()), ("end", we.as_str())];
+    // Every explain-only answer, for L17.
+    let mut answered: Vec<(&str, Resp)> = Vec::new();
+
+    // L10.
+    let path10 = format!("/api/v1/labels?{wq}");
+    let l10 = s.get("ta914", &path10, &ONLY);
+    let e10 = explain_of(l10.status, &l10.body);
+    let p10 = s.get("ta914", &path10, &[]);
+    assert_eq!(p10.status, 200, "{}", p10.body);
+    let plain10 = plain_statements(&db, &p10.id()).await;
+    let listed10 = listed(&e10);
+    check_s("L10", &listed10, &l10.id(), &plain10, &p10.id(), 1);
+    assert_eq!(plain10.len(), 1, "L10's plain run: {plain10:?}");
+    assert_eq!(e10["result_type"], "labels", "{e10}");
+    let stages10 = e10["stages"].as_array().expect("stages");
+    assert_eq!(stages10.len(), 1, "{e10}");
+    assert_eq!(stages10[0]["name"], "labels", "{e10}");
+    assert_eq!(stages10[0]["sql"].as_str(), Some(listed10[0].sql.as_str()));
+    assert_eq!(undetermined(&e10), Vec::<String>::new());
+    assert_eq!(e10["memory"], "off", "{e10}");
+    assert!(listed10[0].sql.contains("'ta914'"), "{}", listed10[0].sql);
+    assert!(!listed10[0].sql.contains("'tb914'"), "{}", listed10[0].sql);
+    answered.push(("L10", l10));
+
+    // L11.
+    let form11 = [
+        ("match[]", r#"m914{job="api"}"#),
+        window_form[0],
+        window_form[1],
+    ];
+    let l11 = s.post_form("tb914", "/api/v1/series", &form11, &ONLY);
+    let e11 = explain_of(l11.status, &l11.body);
+    let p11 = s.post_form("tb914", "/api/v1/series", &form11, &[]);
+    assert_eq!(p11.status, 200, "{}", p11.body);
+    let plain11 = plain_statements(&db, &p11.id()).await;
+    let listed11 = listed(&e11);
+    check_s("L11", &listed11, &l11.id(), &plain11, &p11.id(), 1);
+    assert_eq!(plain11.len(), 1, "L11's plain run: {plain11:?}");
+    assert!(listed11[0].sql.contains("'tb914'"), "{}", listed11[0].sql);
+    assert!(!listed11[0].sql.contains("'ta914'"), "{}", listed11[0].sql);
+    answered.push(("L11", l11));
+
+    // L12.
+    let path12 = format!(
+        "/api/v1/label/i/values?match[]={}&{wq}",
+        encode(r#"m914{job="web"}"#)
+    );
+    let l12 = s.get("ta914", &path12, &ONLY);
+    let e12 = explain_of(l12.status, &l12.body);
+    let p12 = s.get("ta914", &path12, &[]);
+    assert_eq!(p12.status, 200, "{}", p12.body);
+    assert_eq!(
+        p12.json()["data"],
+        serde_json::json!(["3", "5"]),
+        "{}",
+        p12.body
+    );
+    let plain12 = plain_statements(&db, &p12.id()).await;
+    check_s("L12", &listed(&e12), &l12.id(), &plain12, &p12.id(), 1);
+    assert_eq!(plain12.len(), 1, "L12's plain run: {plain12:?}");
+    answered.push(("L12", l12));
+
+    // L13.
+    let by_name = format!(
+        "/api/v1/series?match[]={}",
+        encode(r#"{__name__=~"m914|zz914"}"#)
+    );
+    let path13 = format!("{by_name}&{wq}");
+    let l13 = s.get("ta914", &path13, &ONLY);
+    let e13 = explain_of(l13.status, &l13.body);
+    let p13 = s.get("ta914", &path13, &[]);
+    assert_eq!(p13.status, 200, "{}", p13.body);
+    let plain13 = plain_statements(&db, &p13.id()).await;
+    let listed13 = listed(&e13);
+    check_s("L13", &listed13, &l13.id(), &plain13, &p13.id(), 1);
+    assert_eq!(plain13.len(), 1, "L13's plain run: {plain13:?}");
+    let mut want13: Vec<String> = SERIES
+        .iter()
+        .filter(|(tenant, _, _)| *tenant == "ta914")
+        .map(|(_, job, i)| fingerprint(job, i))
+        .collect();
+    want13.sort();
+    assert_eq!(in_list(&listed13[0].sql), want13, "L13's series");
+    answered.push(("L13", l13));
+
+    // L14: a tenant the cache does not list.
+    let t14 = now_ms();
+    let l14 = s.get("te914", &path13, &ONLY);
+    let e14 = explain_of(l14.status, &l14.body);
+    let listed14 = listed(&e14);
+    assert_eq!(listed14.len(), 1, "{e14}");
+    let sql14 = listed14[0].sql.clone();
+    assert_eq!(
+        stage_note(&e14, &sql14),
+        "label cache cannot list: ColdCache",
+        "{e14}"
+    );
+    assert_eq!(undetermined(&e14), [STOPPED], "{e14}");
+    assert_eq!(sql14.matches("org_id = 'te914'").count(), 2, "{sql14}");
+    assert_eq!(sql14.matches("org_id = ").count(), 2, "{sql14}");
+    let ((d0, h0), (d1, h1)) = (utc_day_hour(hour.0), utc_day_hour(hour.1));
+    assert!(
+        sql14.contains(&format!("day BETWEEN '{d0}' AND '{d1}'")),
+        "{sql14}"
+    );
+    if d0 == d1 {
+        let d = &d0;
+        let predicate = format!(
+            "AND bitAnd(hours, multiIf(day = '{d}' AND day = '{d}', {}, day = '{d}', {}, \
+             day = '{d}', {}, 16777215)) != 0",
+            hour_bits(h0, h1),
+            hour_bits(h0, 23),
+            hour_bits(0, h1),
+        );
+        assert!(sql14.contains(&predicate), "{predicate} in {sql14}");
+    }
+    // On any date, the hour test keeps a row whose hours meet the window.
+    let at = sql14
+        .find("AND bitAnd(hours, multiIf(")
+        .unwrap_or_else(|| panic!("an hour test: {sql14}"));
+    let end = at + sql14[at..].find("16777215))").expect("the mask ends");
+    assert!(sql14[end..].starts_with("16777215)) != 0"), "{sql14}");
+    // Part 1 L8's check: the preview registered nothing.
+    let pg = s.get("tg914", &path13, &[]);
+    assert_eq!(pg.status, 200, "{}", pg.body);
+    let sweep = |tenant: &str| {
+        format!(
+            "SELECT toString(count()) AS s FROM system.query_log \
+             WHERE log_comment = 'background:label-cache-sweep' AND type = 'QueryStart' \
+             AND query_start_time_microseconds >= fromUnixTimestamp64Milli({t14}) \
+             AND position(query, '''{tenant}''') > 0"
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let n: usize = settled(&db, &sweep("tg914"))
+            .await
+            .first()
+            .and_then(|v| v.parse().ok())
+            .expect("a count");
+        if n > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no label-cache pass read tg914");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let te: usize = settled(&db, &sweep("te914"))
+        .await
+        .first()
+        .and_then(|v| v.parse().ok())
+        .expect("a count");
+    assert_eq!(te, 0, "a pass read the previewed tenant te914");
+    let p14 = s.get("te914", &path13, &[]);
+    assert_eq!(p14.status, 200, "{}", p14.body);
+    let plain14 = plain_statements(&db, &p14.id()).await;
+    check_s("L14", &listed14, &l14.id(), &plain14, &p14.id(), 1);
+    answered.push(("L14", l14));
+
+    // L15.
+    let l15 = s.get("ta914", "/api/v1/metadata", &ONLY);
+    let e15 = explain_of(l15.status, &l15.body);
+    let p15 = s.get("ta914", "/api/v1/metadata", &[]);
+    assert_eq!(p15.status, 200, "{}", p15.body);
+    let plain15 = plain_statements(&db, &p15.id()).await;
+    check_s("L15", &listed(&e15), &l15.id(), &plain15, &p15.id(), 1);
+    assert_eq!(plain15.len(), 1, "L15's plain run: {plain15:?}");
+    answered.push(("L15", l15));
+
+    // L16.
+    let path16 = format!("/api/v1/query_exemplars?query=m914&{wq}");
+    let l16 = s.get("ta914", &path16, &ONLY);
+    let e16 = explain_of(l16.status, &l16.body);
+    let p16 = s.get("ta914", &path16, &[]);
+    assert_eq!(p16.status, 200, "{}", p16.body);
+    let plain16 = plain_statements(&db, &p16.id()).await;
+    check_s("L16", &listed(&e16), &l16.id(), &plain16, &p16.id(), 1);
+    assert_eq!(plain16.len(), 1, "L16's plain run: {plain16:?}");
+    assert_eq!(undetermined(&e16), [STOPPED], "{e16}");
+    answered.push(("L16", l16));
+
+    // L18 (control): a refused route.
+    let l18 = s.get("ta914", "/api/v1/status/tsdb", &ONLY);
+    assert_eq!(
+        (l18.status, l18.body.as_str()),
+        (
+            400,
+            "X-Pulsus-Explain: only is not supported on /api/v1/status/tsdb"
+        )
+    );
+
+    // L19 (control): a parameter error is answered as without the header.
+    let path19 = format!("/api/v1/series?{wq}");
+    let l19 = s.get("ta914", &path19, &ONLY);
+    let p19 = s.get("ta914", &path19, &[]);
+    assert_eq!(p19.status, 400, "{}", p19.body);
+    assert_eq!((l19.status, &l19.body), (p19.status, &p19.body));
+
+    // L20.
+    let path20 = format!(
+        "/api/v1/series?match[]={}&match[]={}&{wq}",
+        encode(r#"m914{job="api"}"#),
+        encode(r#"m914{job="web"}"#)
+    );
+    let l20 = s.get("ta914", &path20, &ONLY);
+    let e20 = explain_of(l20.status, &l20.body);
+    let p20 = s.get("ta914", &path20, &[]);
+    assert_eq!(p20.status, 200, "{}", p20.body);
+    let plain20 = plain_statements(&db, &p20.id()).await;
+    check_s("L20", &listed(&e20), &l20.id(), &plain20, &p20.id(), 2);
+    assert_eq!(plain20.len(), 2, "L20's plain run: {plain20:?}");
+    assert_eq!(undetermined(&e20), Vec::<String>::new());
+    answered.push(("L20", l20));
+
+    // L21.
+    let form21 = [
+        ("match[]", r#"m914{job="web"}"#),
+        window_form[0],
+        window_form[1],
+    ];
+    let l21 = s.post_form("ta914", "/api/v1/labels", &form21, &ONLY);
+    let e21 = explain_of(l21.status, &l21.body);
+    let p21 = s.post_form("ta914", "/api/v1/labels", &form21, &[]);
+    assert_eq!(p21.status, 200, "{}", p21.body);
+    let plain21 = plain_statements(&db, &p21.id()).await;
+    check_s("L21", &listed(&e21), &l21.id(), &plain21, &p21.id(), 1);
+    assert_eq!(plain21.len(), 1, "L21's plain run: {plain21:?}");
+    answered.push(("L21", l21));
+
+    // L22.
+    let form22 = [("query", "m914"), window_form[0], window_form[1]];
+    let l22 = s.post_form("ta914", "/api/v1/query_exemplars", &form22, &ONLY);
+    let e22 = explain_of(l22.status, &l22.body);
+    let p22 = s.post_form("ta914", "/api/v1/query_exemplars", &form22, &[]);
+    assert_eq!(p22.status, 200, "{}", p22.body);
+    let plain22 = plain_statements(&db, &p22.id()).await;
+    check_s("L22", &listed(&e22), &l22.id(), &plain22, &p22.id(), 1);
+    assert_eq!(undetermined(&e22), [STOPPED], "{e22}");
+    answered.push(("L22", l22));
+
+    // L23: before the cache's covered window.
+    let path23 = format!("{by_name}&{}", window_query((old - 10 * MINUTE, old)));
+    let l23 = s.get("ta914", &path23, &ONLY);
+    let e23 = explain_of(l23.status, &l23.body);
+    let p23 = s.get("ta914", &path23, &[]);
+    assert_eq!(p23.status, 200, "{}", p23.body);
+    let plain23 = plain_statements(&db, &p23.id()).await;
+    let listed23 = listed(&e23);
+    check_s("L23", &listed23, &l23.id(), &plain23, &p23.id(), 1);
+    assert_eq!(
+        stage_note(&e23, &listed23[0].sql),
+        "label cache cannot list: OutOfWindow",
+        "{e23}"
+    );
+    assert_eq!(undetermined(&e23), [STOPPED], "{e23}");
+    answered.push(("L23", l23));
+
+    // L17: none of them sent a statement; a plain run did.
+    for (what, r) in &answered {
+        explain_of(r.status, &r.body);
+        assert_eq!(rows_of(&db, &r.id()).await, 0, "{what} sent a statement");
+    }
+    assert!(rows_of(&db, &p10.id()).await >= 1, "L10's plain run");
 }

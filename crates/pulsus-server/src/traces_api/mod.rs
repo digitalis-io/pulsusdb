@@ -85,6 +85,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/traces/v1/service_graph", get(graph::service_graph))
 }
 
+/// Issue #914: the routes of this surface that answer
+/// `X-Pulsus-Explain: only`.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+
 /// The Tempo-compat alias surface (docs/api.md §8.1, issue #61) — 14
 /// `GET` routes, all literal paths (so the #36 drift guard extracts them
 /// directly; no mount helper, no pinning needed). Eight are pure route

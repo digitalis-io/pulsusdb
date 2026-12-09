@@ -16,6 +16,19 @@ pub struct ExplainStage {
     pub note: Option<String>,
 }
 
+/// Issue #914: what one explain-only engine run withheld.
+#[derive(Debug, Clone, Default)]
+pub struct WithheldRun {
+    pub statements: Vec<pulsus_clickhouse::WithheldStatement>,
+    /// The run's explain, on a route that has one.
+    pub explain: Option<PlanExplain>,
+    /// A withheld statement's rows decide what the run sends next.
+    pub lead: bool,
+    /// `(sql, note)`: the note of a listed statement no stage of `explain`
+    /// carries.
+    pub notes: Vec<(String, String)>,
+}
+
 /// The full plan trace for one query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanExplain {

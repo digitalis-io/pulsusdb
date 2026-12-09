@@ -153,13 +153,27 @@ fn metrics_engine(
 pub(super) async fn with_engine<T, F, Fut>(
     state: &AppState,
     options: impl Into<EngineOptions>,
-    run: F,
+    mut run: F,
 ) -> Result<T, ApiError>
 where
     F: FnMut(Arc<MetricsEngine>) -> Fut,
     Fut: Future<Output = Result<T, ApiError>>,
 {
     let options = options.into();
+    // Issue #914: on a route that answers `X-Pulsus-Explain: only`, one
+    // run on an engine that withholds every statement; what it withheld is
+    // deposited for the answer. No second attempt, no commit.
+    if crate::explain_only::active() {
+        let options = EngineOptions {
+            explain_only: true,
+            recent: false,
+            ..options
+        };
+        let engine = Arc::new(engine_for(state, options, None).await?);
+        let result = run(Arc::clone(&engine)).await;
+        crate::explain_only::deposit(engine.take_explain_only());
+        return result;
+    }
     let pool = serving_pool(state).await?;
     // `run` is called once per attempt from a closure that returns a
     // future; the lock only spans the call that makes `run`'s future.

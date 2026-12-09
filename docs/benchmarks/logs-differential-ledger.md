@@ -3777,7 +3777,7 @@ a divergence at a public surface, found while implementing the cap.
   exist.
   **Correction to an earlier reading:
   `/tail` is NOT such a carrier** — `/api/logs/v1/tail` is a GET
-  WebSocket upgrade (`logs_api/mod.rs:157,185`), so on the wire it sits
+  WebSocket upgrade (`logs_api/mod.rs:157,319`), so on the wire it sits
   under the same 65,534-byte ceiling; its cap enforcement is pinned at
   the params seam (`parse_tail_params`, `tail.rs`), not over a socket.
   The other GET-only routes — `/stats`, `/volume`, `/patterns`,

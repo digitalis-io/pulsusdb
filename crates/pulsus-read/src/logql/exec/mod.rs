@@ -71,6 +71,8 @@ use crate::canonical_labels::parse_canonical_labels;
 
 mod detected_reads;
 mod discovery;
+#[cfg(test)]
+mod explain_only_tests;
 mod explain_read;
 mod fetch;
 mod metric;
@@ -189,6 +191,9 @@ pub struct LogQlEngine {
     /// [`super::params::DISCOVERY_MAX_ROWS`] unless the test seam
     /// [`LogQlEngine::with_discovery_max_rows`] set it.
     discovery_max_rows: u64,
+    /// Issue #914: on an engine whose client withholds, the explain of its
+    /// last `*_explained` run, kept on success and on error.
+    kept: std::sync::Mutex<Option<PlanExplain>>,
 }
 
 /// A discovery answer (issue #399): the items, and whether the answer was
@@ -230,6 +235,42 @@ pub struct AggCapOverrides {
 }
 
 impl LogQlEngine {
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its statements and its last run's explain. A run that withheld no
+    /// statement keeps no stages. Its statements' rows decide what it sends
+    /// next when it read stage 1 or the series activity scan.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        let statements = self.client.take_withheld();
+        let mut explain = self.kept.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if statements.is_empty()
+            && let Some(e) = explain.as_mut()
+        {
+            e.stages.clear();
+        }
+        let lead = explain.as_ref().is_some_and(|e| {
+            e.stages.iter().any(|st| {
+                matches!(
+                    st.name,
+                    "stage1_stream_resolution" | "series_activity_filter"
+                )
+            })
+        });
+        crate::logql::WithheldRun {
+            statements,
+            explain,
+            lead,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Issue #914: keeps `e` when this engine's client withholds; nothing
+    /// otherwise.
+    fn keep(&self, e: &PlanExplain) {
+        if self.client.withholding() {
+            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+        }
+    }
+
     pub fn new(client: ChClient, config: EngineConfig, tenant: Tenant) -> Self {
         Self {
             client,
@@ -239,6 +280,7 @@ impl LogQlEngine {
             metadata_fragment_budget: None,
             query_log_comment: None,
             discovery_max_rows: super::params::DISCOVERY_MAX_ROWS,
+            kept: std::sync::Mutex::new(None),
         }
     }
 
