@@ -1451,21 +1451,22 @@ mod tests {
         let cells: [Cell<'_>; 10] = [
             (
                 "GET",
-                "/api/v1/labels",
+                "/api/v1/status/tsdb",
                 Some(&data),
-                refused("/api/v1/labels"),
+                refused("/api/v1/status/tsdb"),
             ),
             (
                 "POST",
-                "/api/v1/labels",
+                "/api/profiles/v1/settings.v1.RecordingRulesService/x",
                 Some(&data),
-                refused("/api/v1/labels"),
+                refused("/api/profiles/v1/settings.v1.RecordingRulesService/{name}"),
             ),
+            // A listed route reaches its handler: no pool, so `503`.
             (
                 "GET",
-                "/api/v1/label/job/values",
+                "/api/v1/labels",
                 Some(&data),
-                refused("/api/v1/label/{name}/values"),
+                (StatusCode::SERVICE_UNAVAILABLE, String::new()),
             ),
             ("GET", "/ready", None, refused("/ready")),
             ("GET", "/metrics", None, refused("/metrics")),
@@ -1500,7 +1501,64 @@ mod tests {
             assert_eq!(status, want_status, "{method} {path} with {auth:?}: {body}");
             if want_status == StatusCode::BAD_REQUEST {
                 assert_eq!(body, want_body, "{method} {path}");
+            } else {
+                assert!(
+                    !body.starts_with("X-Pulsus-Explain: only is not supported"),
+                    "{method} {path}: {body}"
+                );
             }
+        }
+    }
+
+    /// A8 (issue #914): every listed explain-only route is mounted, and
+    /// the gate lets an explain-only request through to it.
+    #[tokio::test]
+    async fn every_explain_only_route_is_mounted() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let mut cfg = pairs(true, true);
+        cfg.compat_endpoints = true;
+        let router = admin_router(&cfg);
+        let data = basic("q:r");
+        let lists: [&[crate::middleware::ExplainOnlyRoute]; 4] = [
+            crate::prom_api::EXPLAIN_ONLY_ROUTES,
+            crate::logs_api::EXPLAIN_ONLY_ROUTES,
+            crate::traces_api::EXPLAIN_ONLY_ROUTES,
+            crate::profiles_api::EXPLAIN_ONLY_ROUTES,
+        ];
+        for (pattern, method, _) in lists.iter().flat_map(|l| l.iter()) {
+            // `{x}` becomes `x`.
+            let path = pattern.replace(['{', '}'], "");
+            let mut builder = Request::builder()
+                .uri(path.as_str())
+                .method(method.clone())
+                .header("x-pulsus-explain", "only")
+                .header(axum::http::header::AUTHORIZATION, data.as_str());
+            if method == axum::http::Method::POST {
+                builder = builder.header(
+                    axum::http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                );
+            }
+            let res = router
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                status != StatusCode::NOT_FOUND && status != StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}: {status}"
+            );
+            assert!(
+                !body.starts_with("X-Pulsus-Explain: only is not supported"),
+                "{method} {path}: {body}"
+            );
         }
     }
 }

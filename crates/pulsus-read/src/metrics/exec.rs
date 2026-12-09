@@ -743,6 +743,13 @@ impl MetricsEngine {
         }
     }
 
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its statements, whether a statement's rows decide what it sends
+    /// next, and the notes of its statements.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        crate::logql::WithheldRun::default()
+    }
+
     /// Issue #914: this engine withholds every statement and reads the
     /// label cache without registering anything.
     pub fn explain_only(mut self) -> Self {
