@@ -308,7 +308,7 @@ fn stage_names(e: &Value) -> Vec<String> {
 
 // -- the case -------------------------------------------------------------
 
-/// G1 to G17: each explain-only answer lists the statements its plain run
+/// G1 to G18: each explain-only answer lists the statements its plain run
 /// sends first, and sends none itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explain_only_lists_what_the_plain_run_sends_first_and_sends_nothing() {
@@ -449,6 +449,16 @@ async fn explain_only_lists_what_the_plain_run_sends_first_and_sends_nothing() {
     assert_eq!(p17.status, 400, "{}", p17.body);
     assert_eq!((g17.status, &g17.body), (p17.status, &p17.body));
     assert_eq!(rows_of(&db, &g17.id()).await, 0, "G17 sent a statement");
+
+    // G18: the left operand withheld, the right a malformed variants tail:
+    // answered as without the header.
+    let mixed = r#"sum(count_over_time({app="api"}[5m])) / variants(sum_over_time({app="api"} | logfmt | unwrap v | lbl=~"(" [5m])) of ({app="api"} | logfmt [5m])"#;
+    let path18 = format!("/api/logs/v1/query_range?query={}&{window}", q(mixed));
+    let g18 = s.get("la914", &path18, &ONLY);
+    let p18 = s.get("la914", &path18, &[]);
+    assert_eq!(p18.status, 400, "{}", p18.body);
+    assert_eq!((g18.status, &g18.body), (p18.status, &p18.body));
+    assert_eq!(rows_of(&db, &g18.id()).await, 0, "G18 sent a statement");
 
     // G7.
     let path7 = format!(

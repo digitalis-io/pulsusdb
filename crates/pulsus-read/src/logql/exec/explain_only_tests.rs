@@ -91,6 +91,25 @@ fn stage_names(run: &WithheldRun) -> Vec<&'static str> {
 
 const RATIO: &str =
     r#"sum(count_over_time({app="a",level="e"}[5m])) / sum(count_over_time({app="a"}[5m]))"#;
+/// [`RATIO`]'s two operands, each its own query.
+const OPERANDS: [&str; 2] = [
+    r#"sum(count_over_time({app="a",level="e"}[5m]))"#,
+    r#"sum(count_over_time({app="a"}[5m]))"#,
+];
+
+/// The one statement each of [`OPERANDS`] lists on its own at `p`.
+async fn operand_statements(only: &LogQlEngine, p: &QueryParams) -> Vec<String> {
+    let mut out = Vec::new();
+    for q in OPERANDS {
+        let r = only.query_explained(&logql(q), p).await;
+        not_sent(q, &r);
+        let run = only.take_explain_only();
+        assert_eq!(run.statements.len(), 1, "{q}: {run:?}");
+        out.push(run.statements[0].sql.clone());
+    }
+    assert_ne!(out[0], out[1], "the two operands' statements differ");
+    out
+}
 
 /// An explain-only engine and a sending one over one stub, and the
 /// stub's arrivals once both are built (building an engine checks the
@@ -171,13 +190,14 @@ async fn u4_series_with_no_selector_lists_the_activity_scan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u5_an_instant_ratio_lists_both_sides() {
     let (stub, only, _, a0) = engines().await;
+    let want = operand_statements(&only, &instant(T)).await;
     let r = only.query_explained(&logql(RATIO), &instant(T)).await;
     not_sent("U5", &r);
     let run = only.take_explain_only();
-    assert_eq!(run.statements.len(), 2, "U5: {run:?}");
-    assert!(
-        run.statements[0].sql.contains("'e'") && !run.statements[1].sql.contains("'e'"),
-        "U5: the left side's statement, then the right's: {run:?}"
+    let got: Vec<&str> = run.statements.iter().map(|st| st.sql.as_str()).collect();
+    assert_eq!(
+        got, want,
+        "U5: each operand's own statement, left then right"
     );
     assert_eq!(stage_names(&run), ["metric_read", "metric_read"], "U5");
     assert!(!run.lead, "U5");
@@ -188,10 +208,12 @@ async fn u5_an_instant_ratio_lists_both_sides() {
 #[tokio::test(flavor = "multi_thread")]
 async fn u6_a_range_ratio_lists_both_sides_stage_1() {
     let (stub, only, _, a0) = engines().await;
+    let want = operand_statements(&only, &range()).await;
     let r = only.query_explained(&logql(RATIO), &range()).await;
     not_sent("U6", &r);
     let run = only.take_explain_only();
-    assert_eq!(run.statements.len(), 2, "U6: {run:?}");
+    let got: Vec<&str> = run.statements.iter().map(|st| st.sql.as_str()).collect();
+    assert_eq!(got, want, "U6: each operand's own stage 1, left then right");
     assert_eq!(stage_names(&run), [STAGE1, STAGE1], "U6");
     assert!(run.lead, "U6");
     assert_eq!(stub.arrived(), a0, "U6: nothing reached the server");
@@ -261,6 +283,25 @@ async fn u10_a_malformed_variants_tail_is_the_sending_engines_error() {
         "U10: a request error: {r:?}"
     );
     assert_eq!(stub.arrived(), a0, "U10: nothing reached the server");
+}
+
+/// **U12**: the left operand is withheld and the right is a malformed
+/// variants tail: the request error, with no statement listed, so the
+/// answer is the plain run's `400`.
+#[tokio::test(flavor = "multi_thread")]
+async fn u12_a_withheld_left_and_a_malformed_right_is_the_request_error() {
+    let (stub, only, _, a0) = engines().await;
+    let mixed = logql(
+        r#"sum(count_over_time({app="a"}[5m])) / variants(sum_over_time({app="a"} | logfmt | unwrap v | lbl=~"(" [5m])) of ({app="a"} | logfmt [5m])"#,
+    );
+    let r = only.query_explained(&mixed, &range()).await;
+    assert!(
+        matches!(r, Err(ref e) if !matches!(e, ReadError::Clickhouse(_))),
+        "U12: a request error: {r:?}"
+    );
+    let run = only.take_explain_only();
+    assert!(run.statements.is_empty(), "U12: {run:?}");
+    assert_eq!(stub.arrived(), a0, "U12: nothing reached the server");
 }
 
 /// **U11**: series with two selectors lists each one's stage 1, a lead.

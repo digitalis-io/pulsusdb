@@ -421,6 +421,110 @@ mod tests {
         }
     }
 
+    /// **U13 (issue #914 part 3)**: every listed route, `GET` and `POST`,
+    /// sent with `X-Pulsus-Explain: only` through the whole router to a
+    /// server whose pool reaches a stub that counts every request on
+    /// arrival, answers the explain envelope and sends nothing, counted
+    /// from after the pool's connection check. Control: one plain request
+    /// reaches the stub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explain_only_request_sends_nothing_on_any_listed_route() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
+        let stub = StubServer::start(Mode::Code(60));
+        let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: stub.addr.port(),
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(30),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("a pool over the stub");
+        let peers = pulsus_recent::peer::Peers::new(pulsus_recent::peer::PeerConfig::new(
+            "a",
+            vec![("a".to_string(), "127.0.0.1:1".to_string())],
+            None,
+            "test",
+        ));
+        let state = crate::app::test_state_with_recent(&peers);
+        *state.pool.write().await = Some(Arc::new(pool));
+        let mut config = (*state.config).clone();
+        config.compat_endpoints = true;
+        let router = crate::app::build_router(state, &config).expect("the router");
+        let now: i64 = 1_765_000_000_000_000_000;
+        let (start, end) = ((now - 3_600_000_000_000).to_string(), now.to_string());
+        let send = |method: &'static str, path: String, form: String, only: bool| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::builder().method(method);
+                let body = if method == "POST" {
+                    req = req
+                        .uri(path.as_str())
+                        .header("content-type", "application/x-www-form-urlencoded");
+                    Body::from(form)
+                } else {
+                    req = req.uri(format!("{path}?{form}"));
+                    Body::empty()
+                };
+                if only {
+                    req = req.header("x-pulsus-explain", "only");
+                }
+                let res = router
+                    .oneshot(req.body(body).expect("a request"))
+                    .await
+                    .expect("a response");
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("the body");
+                (status, String::from_utf8_lossy(&bytes).to_string())
+            }
+        };
+        let selector = "%7Bapp%3D%22a%22%7D";
+        let before = stub.arrived();
+        for (pattern, method, w) in EXPLAIN_ONLY_ROUTES {
+            let crate::middleware::Withholding::Engine(name) = w else {
+                panic!("{pattern}: {w:?}");
+            };
+            let path = pattern.replace("{name}", "level");
+            let window = format!("start={start}&end={end}");
+            let form = match *name {
+                "query" => {
+                    format!("query=sum%28count_over_time%28{selector}%5B5m%5D%29%29&time={end}")
+                }
+                "series" => format!("match%5B%5D={selector}&{window}"),
+                "labels" | "label_values" | "detected_labels" => window,
+                _ => format!("query={selector}&{window}"),
+            };
+            let method = if *method == axum::http::Method::POST {
+                "POST"
+            } else {
+                "GET"
+            };
+            let (status, body) = send(method, path.clone(), form, true).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+            assert!(
+                body.starts_with(r#"{"status":"success","data":{"resultType":"explain""#),
+                "{method} {path}: {body}"
+            );
+        }
+        assert_eq!(
+            stub.arrived(),
+            before,
+            "an explain-only request reached the stub"
+        );
+        let window = format!("start={start}&end={end}");
+        let _ = send("GET", "/api/logs/v1/labels".to_string(), window, false).await;
+        assert!(
+            stub.arrived() > before,
+            "the plain request reaches the stub"
+        );
+    }
+
     #[test]
     fn compat_router_constructs_without_panicking() {
         let _ = compat_router();
