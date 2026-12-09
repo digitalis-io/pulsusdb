@@ -7517,7 +7517,7 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(charge.finish().expect("empty").is_empty());
 
-        // Shape B: refused on the third run row, the fifth poll.
+        // Shape B: refused on the third run row, the fourth poll.
         let labelled = |arm: u8, t: i64, v: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(9),
@@ -7547,7 +7547,6 @@ mod tests {
         let mut charge = MemCharge::new(50_000);
         let stream = futures::stream::iter(vec![
             Ok(labelled(6, 4, 1.0, "[[]]")),
-            Ok(labelled(2, 0, 0.0, "{\"k1\":\"a\"}\nm")),
             Ok(labelled(5, 1, 1.0, "")),
             Ok(labelled(5, 2, 1.0, "")),
             Ok(labelled(5, 3, 1.0, "")),
@@ -7557,8 +7556,58 @@ mod tests {
         let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
         let err = got.expect_err("the third run passes the budget");
         assert!(refused(&err), "{err:?}");
-        assert_eq!(polls.get(), 5);
+        assert_eq!(polls.get(), 4);
         assert_eq!(budget.used(), 3);
+    }
+
+    /// **Addendum 1, F2 (issue #904 part 6): a name-less run statement
+    /// answers on the runs route whatever its series per group**: three
+    /// series in three groups give the three runs.
+    #[test]
+    fn a_name_less_run_statement_keeps_the_runs_route() {
+        let budget = SampleBudget::new(100);
+        let mut charge = MemCharge::new(50_000);
+        let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(fp),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        };
+        let keys = r#"[[["s","0"]],[["s","1"]],[["s","2"]]]"#;
+        for r in [
+            row(6, 0, 3, 3.0, keys),
+            row(5, 0, 0, 1.0, ""),
+            row(5, 1, 0, 1.0, ""),
+            row(5, 2, 0, 1.0, ""),
+        ] {
+            charge.row(&budget, r).expect("charged");
+        }
+        match charge.finish().expect("the runs") {
+            MemRead::Runs { keys_json, runs } => {
+                assert_eq!(keys_json, keys);
+                assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+            }
+            #[allow(unreachable_patterns)]
+            _ => panic!("the raw route"),
+        }
     }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;

@@ -877,6 +877,15 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
     let mut out = Floats::new();
     for &(at, k) in ks {
         let values: Vec<(Vec<(String, String)>, f64)> = match q {
+            "count_by_s" => (0..10u64)
+                .map(|s| s.to_string())
+                .chain(["h".to_string()])
+                .map(|s| (labels_of(&[("s", &s)]), 1.0))
+                .collect(),
+            // The histogram-only group has no float, so no value.
+            "max_by_s" => (0..10u64)
+                .map(|s| (labels_of(&[("s", &s.to_string())]), p6_value(tenant, s, k)))
+                .collect(),
             "count_by_grp" => vec![
                 (labels_of(&[("grp", "0")]), 6.0),
                 (labels_of(&[("grp", "1")]), 5.0),
@@ -950,6 +959,9 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
         ("count_by_name", r#"count by (__name__) ({job="p6"})"#),
         ("count_without_s", r#"count without (s) ({job="p6"})"#),
         ("group", r#"group({job="p6"})"#),
+        // Addendum 1, F2: one series per group, on the runs route.
+        ("count_by_s", r#"count by (s) ({job="p6"})"#),
+        ("max_by_s", r#"max by (s) ({job="p6"})"#),
         (
             "rate_by_grp",
             r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#,
@@ -1093,42 +1105,20 @@ async fn p6b_pushed_aggregates_over_the_cap() {
     fx.finish().await;
 }
 
-/// **P5c (issue #904 part 6): the rows charged are today's**: each route
-/// answers at its rows' count and refuses one below, in one statement.
+/// **P5c (issue #904 part 6): the rows charged**: each pushed shape
+/// answers at its rows' count and refuses one below, in one statement. A
+/// name-less shape-B statement reads the runs route only (addendum 1, F2),
+/// so it is charged its runs: one per group at an instant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6c_charges_are_todays() {
     skip_unless_live!();
     let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p6c")).await;
     let t = fx.t_end;
-    let rows_of = |fps: &[u64]| {
-        let list = fps
-            .iter()
-            .map(|f| f.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "SELECT toString(ifNull((SELECT count() FROM metric_samples WHERE org_id = '' \
-               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0) \
-             + ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' \
-               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0)) AS s",
-            lo = t - 5 * MINUTE_MS
-        )
-    };
-    let admin = &fx.admin;
-    let count = |sql: String| async move {
-        strings(admin, &sql).await[0]
-            .parse::<u64>()
-            .expect("a count")
-    };
-    let every: Vec<u64> = (0..=10).map(p6_fingerprint).collect();
-    let n = count(rows_of(&every)).await;
-    let n1 = count(rows_of(&[p6_fingerprint(5)])).await;
-    assert!(n > 11 && n1 > 1, "{n} and {n1} rows");
     for (query, answers, series) in [
-        (r#"count by (s) ({job="p6"})"#, n, 11),
+        (r#"count by (s) ({job="p6"})"#, 11, 11),
         (r#"count by (grp) ({job="p6"})"#, 2, 2),
         (r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#, 3, 2),
-        (r#"count({job="p6",s="5"})"#, n1, 1),
+        (r#"count({job="p6",s="5"})"#, 1, 1),
     ] {
         for cap in [answers, answers - 1] {
             let capped = engine(

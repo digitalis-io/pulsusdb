@@ -2728,15 +2728,11 @@ mod tests {
         Tenant::from_header(Some(&http::HeaderValue::from_static(name)), false).expect("tenant")
     }
 
-    /// The histogram branch's columns, written out.
-    const HS: &str = "hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, \
-        hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, \
-        hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint";
-
     /// **U1 (issue #904 part 6): a run statement reads its members from
     /// statement R.** Rendered for two tenants and two windows: the
-    /// statement of plan section 2.1, its run body today's `grouped_fetch`
-    /// body with the push guard, each tenant and window only its own.
+    /// statement of plan section 2.1 as addendum 1 amends it (the runs
+    /// route alone), its run body today's `grouped_fetch` body with the cap
+    /// guard, each tenant and window only its own.
     #[test]
     fn a_run_statement_reads_its_members_from_statement_r() {
         use super::super::rollup::HIST_TUPLE_L;
@@ -2764,8 +2760,7 @@ mod tests {
             without: false,
             labels: labels.iter().map(|l| l.to_string()).collect(),
         };
-        let push_guard = "series_n <= 100 AND series_n >= 2 * groups_n";
-        let raw_guard = "series_n <= 100 AND series_n < 2 * groups_n";
+        let guard = "series_n <= 100";
         for (name, other) in [("tnt-q", "tnt-r"), ("tnt-r", "tnt-q")] {
             let tenant = tenant_named(name);
             let own = format!("org_id = '{name}'");
@@ -2790,7 +2785,7 @@ mod tests {
                         100,
                     )
                 };
-                // Today's run body, with the push guard on both reads.
+                // Today's run body, with the cap guard on both reads.
                 let today = grouped_fetch(
                     &tenant,
                     "metric_samples",
@@ -2806,7 +2801,7 @@ mod tests {
                     ..today.rfind("\nORDER BY gid, gi_start").expect("its order")]
                     .replace(
                         "AND fingerprint IN fps",
-                        &format!("AND fingerprint IN fps AND {push_guard}"),
+                        &format!("AND fingerprint IN fps AND {guard}"),
                     );
                 let Grid {
                     start_ms,
@@ -2818,7 +2813,7 @@ mod tests {
                     "arrayFilter(kv -> kv.1 IN ('k1'), JSONExtractKeysAndValues(l, 'String'))";
                 let want = format!(
                     "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,
-  (SELECT (groupArray(fingerprint), groupArray(gkey), groupArray(concat(l, '\\n', name))) FROM (
+  (SELECT tuple(groupArray(fingerprint), groupArray(gkey)) FROM (
     SELECT fingerprint, metric_name AS name, labels AS l, {gkey} AS gkey
     FROM (
 SELECT 1
@@ -2835,21 +2830,7 @@ FROM (
 {body}
 )
 UNION ALL
-(SELECT toUInt8(3), fingerprint, unix_milli, value, CAST([], 'Array({HIST_TUPLE_L})')
-FROM metric_samples
-WHERE {own} AND unix_milli > {lo} AND unix_milli <= {hi} AND fingerprint IN fps AND {raw_guard}
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))
-UNION ALL
-(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli, 0., [CAST(({HS}, ''), '{HIST_TUPLE_L}')]
-FROM metric_hist_samples AS hs
-WHERE hs.{own} AND hs.unix_milli > {lo} AND hs.unix_milli <= {hi} AND hs.fingerprint IN fps AND {raw_guard}
-ORDER BY hs.fingerprint, hs.unix_milli)
-UNION ALL
-(SELECT toUInt8(2), ft.1, toInt64(0), 0., [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, ft.2), '{HIST_TUPLE_L}')]
-FROM (SELECT arrayJoin(arrayZip(fps, mem.3)) AS ft)
-WHERE {raw_guard})
-UNION ALL
-(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, if({push_guard}, toJSONString(keys), '')), '{HIST_TUPLE_L}')])"
+(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
                 );
                 let k1 = by(&["k1"]);
                 let counted = render(Some(&k1), false, GroupedOp::Count);
@@ -2871,39 +2852,48 @@ UNION ALL
                 assert!(
                     ungrouped.contains(
                         "SELECT DISTINCT fingerprint FROM (\nSELECT 2\n    )\n    LIMIT 101"
-                    ) && !ungrouped.contains("SELECT 1")
+                    ) && ungrouped.contains("(SELECT tuple(groupArray(fingerprint)) FROM (")
+                        && ungrouped.contains("ids.1 AS fps")
+                        && !ungrouped.contains("(SELECT groupArray(fingerprint) FROM (")
+                        && !ungrouped.contains("SELECT 1")
                         && !ungrouped.contains("JSONExtractKeysAndValues"),
                     "{ungrouped}"
                 );
-                for (what, sql, tenants) in [
-                    ("count by (k1)", &counted, 4),
-                    ("max by (k1)", &maxed, 4),
-                    ("count by (__name__, k1)", &named, 4),
-                    ("count", &ungrouped, 5),
+                for (what, sql) in [
+                    ("count by (k1)", &counted),
+                    ("max by (k1)", &maxed),
+                    ("count by (__name__, k1)", &named),
+                    ("count", &ungrouped),
                 ] {
                     assert_eq!(
                         sql.matches(own.as_str()).count(),
-                        tenants,
+                        2,
                         "{name} {what}:\n{sql}"
                     );
                     assert_eq!(sql.matches(theirs.as_str()).count(), 0, "{name} {what}");
                     assert_eq!(sql.matches("org_id = ''").count(), 0, "{name} {what}");
-                    assert_eq!(sql.matches(&lo.to_string()).count(), 4, "{name} {what}: lo");
-                    assert_eq!(sql.matches(&hi.to_string()).count(), 5, "{name} {what}: hi");
+                    assert_eq!(sql.matches(&lo.to_string()).count(), 2, "{name} {what}: lo");
+                    assert_eq!(sql.matches(&hi.to_string()).count(), 3, "{name} {what}: hi");
                     assert_eq!(sql.matches(&other_lo.to_string()).count(), 0, "{what}");
                     assert_eq!(sql.matches(&other_hi.to_string()).count(), 0, "{what}");
-                    assert_eq!(
-                        sql.matches(&format!("hs.unix_milli > {lo} AND hs.unix_milli <= {hi}"))
-                            .count(),
-                        1,
-                        "{what}"
-                    );
-                    assert_eq!(sql.matches(push_guard).count(), 3, "{what}: the push guard");
-                    assert_eq!(sql.matches(raw_guard).count(), 3, "{what}: the raw guard");
-                    assert_eq!(
-                        sql.matches(&format!("if({push_guard}, toJSONString(keys), '')"))
-                            .count(),
-                        1,
+                    // The two sample reads of the run body, and nothing else.
+                    assert_eq!(sql.matches(guard).count(), 2, "{what}: the cap guard");
+                    for gone in [
+                        "series_n < 2 * groups_n",
+                        "series_n >= 2 * groups_n",
+                        "toUInt8(3)",
+                        "toUInt8(1), hs.",
+                        "toUInt8(2)",
+                        "arrayZip(fps, mem.3)",
+                    ] {
+                        assert!(!sql.contains(gone), "{what}: {gone}");
+                    }
+                    assert!(
+                        sql.ends_with(
+                            "0, toJSONString(keys)), '{HIST_TUPLE_L}')])"
+                                .replace("{HIST_TUPLE_L}", HIST_TUPLE_L)
+                                .as_str()
+                        ),
                         "{what}: the sentinel"
                     );
                 }
