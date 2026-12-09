@@ -702,15 +702,17 @@ const ROUNDS: usize = 9;
 /// median planning (the four phase counters' medians, summed) after at most
 /// 0.85 of before, median total CPU after at most before. Q1 through
 /// `_dist`: median total CPU after at most 0.80 of before. `read_rows` the
-/// same on every round. `read_bytes` the same on every round for Q1, Q2,
-/// Q4, Q5 and Q7 local and Q1 `_dist`: the plan's r1 text, with `t_last > 0`
-/// in the instant scan's `WHERE`, read 323,993 bytes on Q5 against today's
-/// 287,561 (+12.7 %), and this check is what catches such a read. Q3 and Q8
-/// local, whose bytes vary from run to run on an unchanged statement: the
-/// median after at most the median before plus before's own spread. Each
-/// on both fixtures: merged, and in several active parts per partition with
-/// merges stopped, the layout recent data is read in. In the unmerged state
-/// every query and path takes the spread rule for bytes.
+/// same on every round. `read_bytes`, every query and path: the median
+/// after at most the median before plus before's own spread (max − min of
+/// its 9 rounds), which is exact wherever the unchanged statement read the
+/// same bytes every round. Which statements' bytes vary from run to run
+/// depends on how the rows sit in parts, so no query is held to per-round
+/// equality (addendum 1 and its note). The plan's r1 text, with
+/// `t_last > 0` in the instant scan's `WHERE`, read 323,993 bytes on Q5
+/// against today's 287,561 (+12.7 %); a steady increase like that moves the
+/// median and fails. Each on both fixtures: merged, and in several active
+/// parts per partition with merges stopped, the layout recent data is read
+/// in.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_statement_spends_less_cpu() {
     skip_unless_live!();
@@ -857,19 +859,13 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         if rows_a.iter().chain(&rows_b).any(|r| *r != rows_b[0]) {
             failures.push(format!("read_rows differ: {line}"));
         }
-        // The merged state: exact bytes except Q3 and Q8 local, whose bytes
-        // vary on an unchanged statement (plan 6.3). The unmerged state:
-        // the spread rule on every query and path (addendum 1), since which
-        // statements vary depends on the part layout.
-        let exact = state == "merged" && (*dist || !matches!(*q, "Q3" | "Q8"));
-        if exact {
-            if bytes_a != bytes_b {
-                failures.push(format!(
-                    "read_bytes differ in a round: {line}; before {bytes_b:?}, after {bytes_a:?}"
-                ));
-            }
-        } else if median(&bytes_a) > median(&bytes_b) + spread as f64 {
-            failures.push(format!("read_bytes median above before's spread: {line}"));
+        // The spread rule on every query and path, in both states
+        // (addendum 1 and its note): which statements vary depends on how
+        // the rows sit in parts.
+        if median(&bytes_a) > median(&bytes_b) + spread as f64 {
+            failures.push(format!(
+                "read_bytes median above before's spread: {line}; before {bytes_b:?}, after {bytes_a:?}"
+            ));
         }
     }
     (failures, table)
