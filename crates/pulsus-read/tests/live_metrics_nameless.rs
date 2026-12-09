@@ -790,6 +790,24 @@ fn p6_corpus(t_end: i64) -> Vec<String> {
              FROM numbers(30)",
             p6_fingerprint(10)
         ));
+        // Addendum 4: tenant `t2` alone holds `p6_m{grp="2", s="t2only"}`,
+        // with `s = 0`'s floats, so each tenant's members are its own.
+        if !tenant.is_empty() {
+            out.push(format!(
+                "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, labels, value_type) VALUES ('{tenant}', toUnixTimestamp64Milli(now64(3)), \
+                 2, 'p6_m', {}, {t_end}, '{{\"grp\":\"2\",\"job\":\"p6\",\"s\":\"t2only\"}}', 0)",
+                p6_fingerprint(11)
+            ));
+            out.push(format!(
+                "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+                 unix_milli, value) \
+                 SELECT '{tenant}', toUnixTimestamp64Milli(now64(3)), 0, 'p6_m', {}, \
+                   {t_end} - k * {MINUTE_MS}, toFloat64({slope} * (30 - k) + {base}) \
+                 FROM (SELECT arrayJoin(range(30)) AS k)",
+                p6_fingerprint(11)
+            ));
+        }
     }
     out
 }
@@ -921,6 +939,27 @@ fn p6_expected(q: &str, tenant: &str, ks: &[(i64, i64)]) -> Floats {
                 .collect(),
             other => panic!("{other}"),
         };
+        // Addendum 4: `t2`'s own series, `p6_m{grp="2", s="t2only"}`,
+        // valued as `s = 0`; the rate's `s=~"[0-9]"` leaves it out.
+        let mut values = values;
+        if !tenant.is_empty() {
+            let own = p6_value(tenant, 0, k);
+            match q {
+                "count_by_s" => values.push((labels_of(&[("s", "t2only")]), 1.0)),
+                "max_by_s" => values.push((labels_of(&[("s", "t2only")]), own)),
+                "count_by_grp" => values.push((labels_of(&[("grp", "2")]), 1.0)),
+                "max_by_grp" | "min_by_grp" => values.push((labels_of(&[("grp", "2")]), own)),
+                "count_by_name" => {
+                    for (labels, v) in &mut values {
+                        if labels == &labels_of(&[("__name__", "p6_m")]) {
+                            *v += 1.0;
+                        }
+                    }
+                }
+                "count_without_s" => values.push((labels_of(&[("grp", "2"), ("job", "p6")]), 1.0)),
+                _ => {}
+            }
+        }
         for (labels, v) in values {
             out.entry(labels).or_default().push((at, v));
         }
@@ -1014,6 +1053,17 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                         }
                     }
                 }
+                // Addendum 4: `grp="2"` is `t2`'s alone.
+                let grp2 = got
+                    .keys()
+                    .filter(|l| l.contains(&("grp".to_string(), "2".to_string())))
+                    .count();
+                if tenant.is_empty() {
+                    assert_eq!(grp2, 0, "{what}: another tenant's member");
+                } else if case == "count_by_grp" {
+                    assert_eq!(grp2, 1, "{what}");
+                    assert_eq!(got[&labels_of(&[("grp", "2")])][0].1, 1.0, "{what}");
+                }
                 if let Some(op) = case
                     .strip_suffix("_by_grp")
                     .filter(|op| *op != "count" && *op != "rate")
@@ -1105,47 +1155,92 @@ async fn p6b_pushed_aggregates_over_the_cap() {
     fx.finish().await;
 }
 
-/// **P5c (issue #904 part 6): the rows charged**: each pushed shape
-/// answers at its rows' count and refuses one below, in one statement. A
-/// name-less shape-B statement reads the runs route only (addendum 1, F2),
-/// so it is charged its runs: one per group at an instant.
+/// **P5c (issue #904 part 6): the rows charged are today's**: a pushed
+/// node is charged its runs; one today's threshold declines (fewer than two
+/// series a group) is charged its raw samples, as today's raw read was
+/// (addendum 4). Each answers at its count and refuses one below, in one
+/// statement; a declined node's charge equals the unpushed read's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6c_charges_are_todays() {
     skip_unless_live!();
     let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p6c")).await;
     let t = fx.t_end;
-    for (query, answers, series) in [
-        (r#"count by (s) ({job="p6"})"#, 11, 11),
-        (r#"count by (grp) ({job="p6"})"#, 2, 2),
-        (r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#, 3, 2),
-        (r#"count({job="p6",s="5"})"#, 1, 1),
+    // The float and histogram rows of `fps`, tenant `''`, in `(lo, t]`.
+    let admin = &fx.admin;
+    let rows_in = |fps: Vec<u64>, lo: i64| async move {
+        let list = fps
+            .iter()
+            .map(|f| f.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT toString(ifNull((SELECT count() FROM metric_samples WHERE org_id = '' \
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0) \
+             + ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' \
+               AND fingerprint IN ({list}) AND unix_milli > {lo} AND unix_milli <= {t}), 0)) AS s"
+        );
+        strings(admin, &sql).await[0]
+            .parse::<u64>()
+            .expect("a count")
+    };
+    let every: Vec<u64> = (0..=10).map(p6_fingerprint).collect();
+    let range = MetricQueryParams {
+        start_ms: t - 30 * MINUTE_MS,
+        end_ms: t,
+        step_ms: MINUTE_MS,
+        peer_view: None,
+    };
+    let n = rows_in(every.clone(), t - 5 * MINUTE_MS).await;
+    let k = rows_in(every, range.start_ms - 5 * MINUTE_MS).await;
+    let n1 = rows_in(vec![p6_fingerprint(5)], t - 5 * MINUTE_MS).await;
+    assert_eq!(n, 55, "the instant's raw rows");
+    for (query, p, answers, series, declined) in [
+        (r#"count by (s) ({job="p6"})"#, fx.instant(), n, 11, true),
+        (r#"count by (s) ({job="p6"})"#, range.clone(), k, 11, true),
+        (r#"count by (grp) ({job="p6"})"#, fx.instant(), 2, 2, false),
+        (
+            r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#,
+            fx.instant(),
+            3,
+            2,
+            false,
+        ),
+        (r#"count({job="p6",s="5"})"#, fx.instant(), n1, 1, true),
     ] {
         for cap in [answers, answers - 1] {
-            let capped = engine(
-                &fx.db,
-                &fx.cache,
-                MetricsConfig {
-                    max_samples: cap,
-                    ..engine_config(&fx.db, true)
-                },
-            )
-            .await;
-            let marker = fx.marker().await;
-            let got = run(&capped, query, &fx.instant()).await;
-            if cap == answers {
-                let got = got.unwrap_or_else(|e| panic!("{query} at {cap}: {e:?}"));
-                assert_eq!(floats(&got.result, t).len(), series, "{query} at {cap}");
-            } else {
-                match got {
-                    Err(e) => assert!(
-                        format!("{e:?}").contains(&format!("MetricSamples {{ cap: {cap} }}")),
-                        "{query} at {cap}: {e:?}"
-                    ),
-                    Ok(_) => panic!("{query} at {cap}: answered"),
+            // A declined node is charged as the unpushed read is; a pushed
+            // one its runs, which the unpushed read does not have.
+            let pushes: &[bool] = if declined { &[true, false] } else { &[true] };
+            for &push in pushes {
+                let what = format!("{query} at step {}, cap {cap}, push {push}", p.step_ms);
+                let capped = engine(
+                    &fx.db,
+                    &fx.cache,
+                    MetricsConfig {
+                        max_samples: cap,
+                        ..engine_config(&fx.db, push)
+                    },
+                )
+                .await;
+                let marker = fx.marker().await;
+                let got = run(&capped, query, &p).await;
+                if cap == answers {
+                    let got = got.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    assert_eq!(floats(&got.result, t).len(), series, "{what}");
+                } else {
+                    match got {
+                        Err(e) => assert!(
+                            format!("{e:?}").contains(&format!("MetricSamples {{ cap: {cap} }}")),
+                            "{what}: {e:?}"
+                        ),
+                        Ok(_) => panic!("{what}: answered"),
+                    }
+                }
+                if push {
+                    let statements = started_since(&fx, &marker).await;
+                    assert_eq!(statements.len(), 1, "{what}: {statements:#?}");
                 }
             }
-            let statements = started_since(&fx, &marker).await;
-            assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
         }
     }
     fx.finish().await;

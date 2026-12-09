@@ -2946,11 +2946,33 @@ mod tests {
                     hi,
                     GroupedOp::Count,
                 );
-                let body = today[today.find("SELECT gid, min(gi)").expect("the run body")
-                    ..today.rfind("\nORDER BY gid, gi_start").expect("its order")]
+                // Addendum 4: the cap guard inside the set, and today's raw
+                // count of a declined node at the extra grid index.
+                let today = &today[today.find("SELECT gid, min(gi)").expect("the run body")
+                    ..today.rfind("\nORDER BY gid, gi_start").expect("its order")];
+                let decl = "series_n < 2 * groups_n";
+                let range_text = &today[today.find("arrayJoin(").expect("the coverage") + 10
+                    ..today.find(") AS gi\n").expect("its index")];
+                let body = today
                     .replace(
                         "AND fingerprint IN fps",
-                        &format!("AND fingerprint IN fps AND {guard}"),
+                        &format!("AND fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"),
+                    )
+                    .replace(
+                        &format!("arrayJoin({range_text}) AS gi"),
+                        &format!(
+                            "arrayJoin(if({decl}, arrayPushBack(if(stale, CAST([], 'Array(UInt32)'), \
+                             {range_text}), toUInt32(grid_n)), {range_text})) AS gi, toUInt64(1) AS w"
+                        ),
+                    )
+                    .replace("WHERE NOT stale", &format!("WHERE NOT stale OR {decl}"))
+                    .replace(
+                        "toUInt32(count()) AS agg",
+                        &format!("if({decl} AND gi = grid_n, sum(w), toUInt32(count())) AS agg"),
+                    )
+                    .replace(
+                        "toUInt8(gi != lagInFrame(gi) OVER w + 1",
+                        &format!("toUInt8(({decl} AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1"),
                     );
                 let Grid {
                     start_ms,
@@ -3027,8 +3049,20 @@ UNION ALL
                     assert_eq!(sql.matches(&other_hi.to_string()).count(), 0, "{what}");
                     // The two sample reads of the run body, and nothing else.
                     assert_eq!(sql.matches(guard).count(), 2, "{what}: the cap guard");
+                    assert_eq!(
+                        sql.matches(&format!(
+                            "fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"
+                        ))
+                        .count(),
+                        2,
+                        "{what}: the guard inside the set"
+                    );
+                    assert!(
+                        sql.contains("if(series_n < 2 * groups_n AND gi = grid_n, sum(w),"),
+                        "{what}: the declined node's raw count"
+                    );
                     for gone in [
-                        "series_n < 2 * groups_n",
+                        "IN fps AND series_n",
                         "series_n >= 2 * groups_n",
                         "toUInt8(3)",
                         "toUInt8(1), hs.",
@@ -3063,8 +3097,8 @@ UNION ALL
             points,
             lookback_ms: 300_000,
         };
-        let renders = |grid: Grid, lo: i64| {
-            let hi = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
+        let end = |grid: Grid| grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
+        let renders = |grid: Grid, lo: i64, hi: i64| {
             let by = Grouping {
                 without: false,
                 labels: vec!["k1".to_string()],
@@ -3099,18 +3133,26 @@ UNION ALL
         };
         let last = "argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65)";
         let instant = grid_of(1);
-        for sql in renders(instant, instant.start_ms - instant.lookback_ms) {
+        let lookback = instant.start_ms - instant.lookback_ms;
+        for sql in renders(instant, lookback, end(instant)) {
             assert!(
                 sql.contains(last)
                     && sql.contains("WHERE NOT last.3")
                     && !sql.contains("leadInFrame(ts"),
                 "{sql}"
             );
+            // Addendum 4: the samples arm reads in the table's order.
+            assert!(
+                sql.contains("ORDER BY fingerprint, ts\n            UNION ALL"),
+                "{sql}"
+            );
         }
         let range = grid_of(61);
-        for sql in renders(range, range.start_ms - range.lookback_ms)
+        for sql in renders(range, range.start_ms - range.lookback_ms, end(range))
             .into_iter()
-            .chain(renders(instant, instant.start_ms - instant.lookback_ms - 1))
+            .chain(renders(instant, lookback - 1, end(instant)))
+            // Addendum 4: an upper bound short of the grid's end.
+            .chain(renders(instant, lookback, instant.start_ms - 1))
         {
             assert!(
                 sql.contains("leadInFrame(ts") && !sql.contains("argMax((v, is_hist, stale)"),

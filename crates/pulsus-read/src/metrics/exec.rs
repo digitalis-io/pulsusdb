@@ -3927,7 +3927,7 @@ impl MetricsEngine {
                     Some(p) => Some(p.enter().await),
                     None => None,
                 };
-                let mut charge = MemCharge::new(cap);
+                let mut charge = MemCharge::new(cap, shape.grid.points);
                 self.dispatch
                     .fetch_rows_each::<LabelledPairedRow>(sql, &self.series_settings(), |row| {
                         charge.row(budget, row)
@@ -6321,7 +6321,7 @@ struct MemCharge {
 }
 
 impl MemCharge {
-    fn new(cap: u64) -> Self {
+    fn new(cap: u64, _grid_n: u32) -> Self {
         MemCharge {
             cap,
             sentinel: None,
@@ -7556,7 +7556,7 @@ mod tests {
         };
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = MemCharge::new(50_000);
+        let mut charge = MemCharge::new(50_000, 1);
         let stream = futures::stream::iter(vec![
             Ok(labelled(6, 4, 1.0, "[[]]")),
             Ok(labelled(5, 1, 1.0, "")),
@@ -7578,7 +7578,7 @@ mod tests {
     #[test]
     fn a_name_less_run_statement_keeps_the_runs_route() {
         let budget = SampleBudget::new(100);
-        let mut charge = MemCharge::new(50_000);
+        let mut charge = MemCharge::new(50_000, 1);
         let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(fp),
@@ -7615,6 +7615,97 @@ mod tests {
         let MemRead { keys_json, runs } = charge.finish().expect("the runs");
         assert_eq!(keys_json, keys);
         assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// One run-statement row for the addendum 4 charge tests.
+    fn mem_row(arm: u8, gid: u128, t: i64, v: f64, text: &str) -> LabelledPairedRow {
+        LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(gid),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        }
+    }
+
+    /// **Addendum 4 (issue #904 part 6): a node today's threshold declines
+    /// is charged today's raw samples**, carried by each group's row at the
+    /// extra grid index `grid_n`, and its runs are not charged.
+    #[test]
+    fn mem_charge_takes_todays_raw_count_on_a_decline() {
+        let keys = format!(
+            "[{}]",
+            (0..11)
+                .map(|g| format!(r#"[["s","{g}"]]"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let rows = || {
+            let mut rows = Vec::new();
+            for g in 0..11u128 {
+                rows.push(mem_row(5, g, 0, 1.0, ""));
+                rows.push(mem_row(5, g, (1i64 << 32) | 1, 5.0, ""));
+            }
+            rows.push(mem_row(6, 0, 11, 11.0, &keys));
+            rows
+        };
+        let budget = SampleBudget::new(55);
+        let mut charge = MemCharge::new(50_000, 1);
+        for r in rows() {
+            charge.row(&budget, r).expect("within the budget");
+        }
+        assert_eq!(budget.used(), 55);
+        let MemRead { runs, .. } = charge.finish().expect("the runs");
+        assert_eq!(runs.len(), 11);
+        assert!(runs.iter().all(|r| r.1 == 0 && r.2 == 0), "{runs:?}");
+
+        let budget = SampleBudget::new(54);
+        let mut charge = MemCharge::new(50_000, 1);
+        let got = rows().into_iter().try_for_each(|r| charge.row(&budget, r));
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 54
+                }))
+            ),
+            "{got:?}"
+        );
+    }
+
+    /// **Addendum 4 (issue #904 part 6): runs before the sentinel are
+    /// charged once it says the node pushes.**
+    #[test]
+    fn mem_charge_counts_runs_before_the_sentinel() {
+        let budget = SampleBudget::new(100);
+        let mut charge = MemCharge::new(50_000, 1);
+        let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
+        for r in [
+            mem_row(5, 0, 0, 1.0, ""),
+            mem_row(5, 1, 0, 1.0, ""),
+            mem_row(5, 2, 0, 1.0, ""),
+            mem_row(6, 0, 6, 3.0, keys),
+        ] {
+            charge.row(&budget, r).expect("charged");
+        }
+        assert_eq!(budget.used(), 3);
     }
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;
