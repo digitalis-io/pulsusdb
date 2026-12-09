@@ -485,14 +485,31 @@ async fn explain_only_lists_what_the_plain_run_sends_first_and_sends_nothing() {
     assert_eq!((t10.status, &t10.body), (p10.status, &p10.body));
 
     // T11 and T12: a tag-values read answered from a bucket catalogue.
-    for (what, tag) in [("T11", "span.http.method"), ("T12", "resource.host.name")] {
+    // Each read's catalogue: the span-key one, then the resource-key one.
+    for (what, tag, catalogue, other) in [
+        (
+            "T11",
+            "span.http.method",
+            "tag_bucket_values",
+            "service_bucket_resources",
+        ),
+        (
+            "T12",
+            "resource.host.name",
+            "service_bucket_resources",
+            "tag_bucket_values",
+        ),
+    ] {
         let path = format!("/api/traces/v1/tag/{tag}/values?q={api}&{hour}");
         let t = s.get("ta914", &path, &ONLY);
         let e = explain_of(t.status, &t.body);
         let p = s.get("ta914", &path, &[]);
         assert_eq!(p.status, 200, "{what}: {}", p.body);
         let plain = plain_statements(&db, &p.id()).await;
-        check_s(what, &listed(&e), &t.id(), &plain, &p.id(), 1);
+        let l = listed(&e);
+        check_s(what, &l, &t.id(), &plain, &p.id(), 1);
+        assert!(l[0].sql.contains(catalogue), "{what}: {}", l[0].sql);
+        assert!(!l[0].sql.contains(other), "{what}: {}", l[0].sql);
         assert_eq!(undetermined(&e), [STOPPED], "{what}: {e}");
         answered.push((what, t));
     }

@@ -3610,6 +3610,81 @@ mod tests {
             assert_eq!(stub.arrived(), a0, "U4: nothing reached the server");
         }
 
+        /// **U9 (part 4 code review r1, note 1)**: a slice over the
+        /// statement-text limit is refused before it is sent and hands the
+        /// search to the whole-window statement, which fits: the explain
+        /// lists that statement alone, with no slice stage and no lead.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u9_a_slice_refused_locally_is_not_listed() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let config = cfg();
+            let max = crate::querytext::MAX_QUERY_TEXT_BYTES as usize;
+            let plan = |pad: usize| {
+                let q = format!(r#"{{resource.service.name="{}"}}"#, "x".repeat(pad));
+                let query = pulsus_traceql::parse(&q).expect("parses");
+                let tables = crate::traces::spans::metrics::StatementTables {
+                    spans: &config.spans_table,
+                    error_spans: &config.error_spans_table,
+                    resources: &config.resources_table,
+                    traces: &config.traces_table,
+                    indexed: &[],
+                    tenant: &engine.tenant,
+                };
+                crate::traces::spans::search::plan_search_request(
+                    &query,
+                    &crate::traces::spans::search::SearchParams {
+                        start_ns: T - HOUR,
+                        end_ns: T,
+                        limit: 20,
+                        spss: 3,
+                    },
+                    &tables,
+                    config.max_depth,
+                )
+                .expect("plans")
+            };
+            let lens = |pad: usize| {
+                let request = plan(pad);
+                let whole = engine.search_statement(&request, None).expect("whole");
+                let slice = engine
+                    .search_statement(&request, Some(crate::traces::spans::search::SLICE_NS))
+                    .expect("slice");
+                (whole.sql().len(), slice.sql().len())
+            };
+            // The smallest padding whose first slice is over the limit.
+            let (mut lo, mut hi) = (0usize, max);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if lens(mid).1 > max {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let (whole, slice) = lens(lo);
+            assert!(
+                slice > max && whole <= max,
+                "a padding with the slice over the limit and the whole window under it: \
+                 whole {whole}, slice {slice}, limit {max}"
+            );
+            let request = plan(lo);
+            let r = engine.search_routed_explained(&request).await;
+            not_sent("U9", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(
+                run.statements.len(),
+                1,
+                "U9: {} statements",
+                run.statements.len()
+            );
+            let e = run.explain.as_ref().expect("U9: the explain is kept");
+            let names: Vec<&str> = e.stages.iter().map(|st| st.name).collect();
+            assert_eq!(names, ["search_statement"], "U9: no slice stage");
+            assert!(!run.lead, "U9: the whole-window statement is the last");
+            assert_eq!(stub.arrived(), a0, "U9: nothing reached the server");
+        }
+
         /// **U5**: tag names, one final statement, no explain.
         #[tokio::test(flavor = "multi_thread")]
         async fn u5_tag_names_is_one_final_statement() {
