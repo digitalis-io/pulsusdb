@@ -199,6 +199,11 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
                 run.statements.iter().any(|s| s.sql == run.notes[0].0),
                 "{what}: the note's statement is listed"
             );
+            assert!(
+                run.notes[0].0.starts_with("SELECT DISTINCT metric_name\n"),
+                "{what}: the note is the name probe's: {}",
+                run.notes[0].0
+            );
         } else {
             assert!(run.notes.is_empty(), "{what}: {:?}", run.notes);
         }
@@ -206,8 +211,10 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
     assert_eq!(a.arrived(), a0, "nothing reached the engine's server");
     assert_eq!(b.arrived(), b0, "nothing reached the label cache's server");
 
-    // Control: the same call on an engine that sends.
+    // Control: the same call on an engine that sends, counted from after
+    // the engine is built (building it checks the connection).
     let plain = engine(&a, &b).await;
+    let a1 = a.arrived();
     let _ = plain.metadata(&tenant, None, None, None).await;
-    assert!(a.arrived() > a0, "the ordinary run sends");
+    assert!(a.arrived() > a1, "the ordinary run sends");
 }
