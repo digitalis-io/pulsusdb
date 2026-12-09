@@ -694,6 +694,35 @@ fn median(xs: &[u64]) -> f64 {
     }
 }
 
+/// The rounds whose bytes are compared: the first nine pairs, addendum 1's
+/// rule, which addendum 2 keeps. More pairs would widen before's spread and
+/// let a steady increase through.
+const BYTE_ROUNDS: usize = 9;
+
+/// Whether `pairs` of `(before, after)` bytes, in round order, show an
+/// increase: over the first [`BYTE_ROUNDS`] pairs, the median after above
+/// the median before plus before's own spread (max − min).
+fn bytes_grew(pairs: &[(u64, u64)]) -> bool {
+    let first = &pairs[..BYTE_ROUNDS];
+    let before: Vec<u64> = first.iter().map(|(b, _)| *b).collect();
+    let after: Vec<u64> = first.iter().map(|(_, a)| *a).collect();
+    let spread = before.iter().max().unwrap() - before.iter().min().unwrap();
+    median(&after) > median(&before) + spread as f64
+}
+
+/// A steady +8 bytes fails although a later before round read B + 8: the
+/// first nine before readings are B, one of the next six is B + 8, and
+/// every after reading is its paired before plus 8 (code review fix2 r1).
+#[test]
+fn a_steady_increase_fails_the_bytes_rule() {
+    const B: u64 = 41_217_860;
+    let before: Vec<u64> = (0..15).map(|i| if i == 11 { B + 8 } else { B }).collect();
+    let pairs: Vec<(u64, u64)> = before.iter().map(|b| (*b, b + 8)).collect();
+    assert!(bytes_grew(&pairs), "a steady +8 must fail: {pairs:?}");
+    let same: Vec<(u64, u64)> = before.iter().map(|b| (*b, *b)).collect();
+    assert!(!bytes_grew(&same), "equal bytes must pass: {same:?}");
+}
+
 /// Rounds of (before, after) per query; a row the first rounds leave
 /// undecided is measured again alone at [`RERUN_ROUNDS`] (addendum 2).
 const ROUNDS: usize = 15;
@@ -789,8 +818,9 @@ fn the_interval_rank_is_the_addendums() {
 ///   the `SELECT`s and `->` the builder renders ([`shape_ceiling`]);
 /// - 15 rounds of (before, after) alternating per query after one warm-up
 ///   each, read back from `system.query_log`. `read_rows` the same in every
-///   round; `read_bytes`: the median after at most the median before plus
-///   before's own spread, exact wherever the unchanged statement read the
+///   round; `read_bytes`, over the first nine pairs (addendum 1's nine-round
+///   rule): the median after at most the median before plus before's own
+///   spread, exact wherever the unchanged statement read the
 ///   same bytes every round (addendum 1). The plan's r1 text, with
 ///   `t_last > 0` in the instant scan's `WHERE`, read 323,993 bytes on Q5
 ///   against today's 287,561 (+12.7 %); a steady increase like that moves
@@ -1026,11 +1056,23 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
     for (q, dist) in &queries {
         let path = if *dist { "dist" } else { "local" };
         let pairs = &m[&(q.to_string(), *dist)];
-        let bytes_b: Vec<u64> = pairs.iter().map(|(b, _)| b.read_bytes).collect();
-        let bytes_a: Vec<u64> = pairs.iter().map(|(_, a)| a.read_bytes).collect();
+        // Bytes: the first nine pairs (addendum 1's rule, kept by
+        // addendum 2); timing uses all 15.
+        let bytes_b: Vec<u64> = pairs[..BYTE_ROUNDS]
+            .iter()
+            .map(|(b, _)| b.read_bytes)
+            .collect();
+        let bytes_a: Vec<u64> = pairs[..BYTE_ROUNDS]
+            .iter()
+            .map(|(_, a)| a.read_bytes)
+            .collect();
         let rows_b: Vec<u64> = pairs.iter().map(|(b, _)| b.read_rows).collect();
         let rows_a: Vec<u64> = pairs.iter().map(|(_, a)| a.read_rows).collect();
         let spread = bytes_b.iter().max().unwrap() - bytes_b.iter().min().unwrap();
+        let bytes_pairs: Vec<(u64, u64)> = pairs
+            .iter()
+            .map(|(b, a)| (b.read_bytes, a.read_bytes))
+            .collect();
         let line = format!(
             "{state} | {q} | {path} | read_rows {:?} → {:?} | read_bytes median {} → {} (before's spread {spread})",
             rows_b.iter().collect::<std::collections::BTreeSet<_>>(),
@@ -1045,7 +1087,7 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         // The spread rule on every query and path, in both states
         // (addendum 1 and its note): which statements vary depends on how
         // the rows sit in parts.
-        if median(&bytes_a) > median(&bytes_b) + spread as f64 {
+        if bytes_grew(&bytes_pairs) {
             failures.push(format!(
                 "read_bytes median above before's spread: {line}; before {bytes_b:?}, after {bytes_a:?}"
             ));
