@@ -11,3 +11,9 @@ rust-version.workspace = true
 [dependencies]
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-schema = { path = "../pulsus-schema" }
+
+[dev-dependencies]
+# The resend tests answer `run_init` from the shared stub server, which
+# frames its blocks with the vendored driver's LZ4.
+clickhouse.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

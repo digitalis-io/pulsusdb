@@ -1,0 +1,108 @@
+//! `run_init` against a stub server: a statement whose answer was lost is
+//! sent again, and an object that resend finds is the one the lost attempt
+//! made.
+//!
+//! On the cluster, an `ON CLUSTER` statement can outlast the client's wait
+//! while its distributed task still runs on every host. The resend then
+//! finds the materialized view the first attempt made, and the server
+//! answers `Code: 57` (`TABLE_ALREADY_EXISTS`).
+
+#[path = "../../pulsus-clickhouse/tests/common/stub_server.rs"]
+mod stub_server;
+
+use std::time::Duration;
+
+use pulsus_clickhouse::{ChClient, ChConnConfig, ChError, ChProto};
+use pulsus_schema::{RenderCtx, SchemaError, rendered_statements};
+use pulsus_schema_testkit::run_init;
+use stub_server::{Mode, Reply, StubServer};
+
+/// The version the stub answers `SELECT version()` with.
+const VERSION: &str = "26.11.11.13";
+
+async fn client(stub: &StubServer) -> ChClient {
+    ChClient::new(ChConnConfig {
+        server: stub.addr.ip().to_string(),
+        http_port: stub.addr.port(),
+        database: "default".to_string(),
+        proto: ChProto::Http,
+        pool_size: 1,
+        query_timeout: Duration::from_secs(10),
+        ..ChConnConfig::default()
+    })
+    .await
+    .expect("connect the stub")
+}
+
+/// The schema's statements, and the index of its first materialized view.
+fn statements() -> (RenderCtx, Vec<String>, usize) {
+    let ctx = RenderCtx::for_tests("resend", 7);
+    let all = rendered_statements(&ctx);
+    let view = all
+        .iter()
+        .position(|s| s.starts_with("CREATE MATERIALIZED VIEW"))
+        .expect("the schema holds a materialized view");
+    (ctx, all, view)
+}
+
+/// The stub's script: the version, then `replies` for the statement at
+/// `at`, every other statement answered with success.
+fn script(all: &[String], at: usize, replies: &[Reply]) -> Mode {
+    let mut script = vec![Reply::Strings("v", vec![VERSION.to_string()])];
+    for i in 0..all.len() {
+        if i == at {
+            script.extend(replies.iter().cloned());
+        } else {
+            script.push(Reply::Empty(Vec::new()));
+        }
+    }
+    Mode::Script(script)
+}
+
+/// A materialized view whose first send is answered `TIMEOUT_EXCEEDED`
+/// (159) and whose resend is answered `TABLE_ALREADY_EXISTS` (57) is made:
+/// `run_init` goes on to every later statement, each sent once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resend_that_finds_the_view_goes_on() {
+    let (ctx, all, view) = statements();
+    let stub = StubServer::start(script(&all, view, &[Reply::Code(159), Reply::Code(57)]));
+    let c = client(&stub).await;
+    let r = run_init(&c, &ctx).await;
+    assert!(
+        r.is_ok(),
+        "the resend found the view the lost attempt made: {r:?}"
+    );
+    let sent = stub.requests();
+    assert_eq!(
+        sent.len(),
+        1 + all.len() + 1,
+        "the version, every statement once, and the view's resend"
+    );
+    assert_eq!(
+        sent[1 + view],
+        sent[2 + view],
+        "the view is sent twice in a row"
+    );
+}
+
+/// A materialized view that exists before its first send is an error, as
+/// applying the schema to a built database is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_found_on_its_first_send_is_an_error() {
+    let (ctx, all, view) = statements();
+    let stub = StubServer::start(script(&all, view, &[Reply::Code(57)]));
+    let c = client(&stub).await;
+    let r = run_init(&c, &ctx).await;
+    assert!(
+        matches!(
+            r,
+            Err(SchemaError::Clickhouse(ChError::Server { code: 57, .. }))
+        ),
+        "{r:?}"
+    );
+    assert_eq!(
+        stub.requests().len(),
+        1 + view + 1,
+        "nothing after the view is sent"
+    );
+}

@@ -1961,8 +1961,10 @@ dependencies = [
 name = "pulsus-schema-testkit"
 version = "0.0.0"
 dependencies = [
+ "clickhouse",
  "pulsus-clickhouse",
  "pulsus-schema",
+ "tokio",
 ]
 
 [[package]]
