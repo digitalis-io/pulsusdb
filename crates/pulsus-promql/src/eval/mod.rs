@@ -11782,12 +11782,12 @@ mod tests {
         /// After an aggregate node's series charge: the group map `index`,
         /// the group list `groups`. Expected: each new group's two key
         /// copies and slot vector, and the map's and list's growth.
-        pub fn on_node_series(
+        pub fn on_node_series<A>(
             held: u64,
             last: bool,
             prepared: impl FnOnce() -> u64,
             index: &HashMap<(Labels, Option<String>), usize>,
-            groups: &Vec<Group>,
+            groups: &Vec<Group<A>>,
         ) {
             let due = recount_due(last);
             let expected = RECORDER.with(|r| {
@@ -11795,15 +11795,14 @@ mod tests {
                     let entry = size_of::<((Labels, Option<String>), usize)>();
                     let mut e = super::super::map_table_bytes(index.capacity(), entry)
                         - super::super::map_table_bytes(r.map_cap, entry)
-                        + (groups.capacity() - r.list_cap) * size_of::<Group>();
+                        + (groups.capacity() - r.list_cap) * size_of::<Group<A>>();
                     for g in &groups[r.list_len..] {
                         let (key, _) = index
                             .get_key_value(&(g.labels.clone(), g.name.clone()))
                             .expect("a new group is in the map");
                         e += super::p1_label_bytes(&key.0, key.1.as_ref()) as usize
                             + super::p1_label_bytes(&g.labels, g.name.as_ref()) as usize
-                            + g.slots.capacity()
-                                * size_of::<Option<super::super::aggregation::FloatAcc>>();
+                            + g.slots.capacity() * size_of::<Option<A>>();
                     }
                     r.map_cap = index.capacity();
                     r.list_cap = groups.capacity();

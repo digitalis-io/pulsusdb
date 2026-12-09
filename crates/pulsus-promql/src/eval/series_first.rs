@@ -12,10 +12,12 @@
 //! - such a range function at the root, answered one series at a time.
 //!
 //! Each value comes from the step arm's own function over the step arm's
-//! own window, and each group's members fold in fetch order through
-//! [`FloatAcc`], the fold `aggregate_reduce` uses, so the answer is the
-//! step loop's bit for bit. Anything outside these shapes, and any input
-//! that raises an annotation, is left to the step loop.
+//! own window, and each group's members fold in fetch order through the
+//! operator's own fold ([`super::aggregation::Fold`]), each the arithmetic
+//! of [`super::aggregation::FloatAcc`], the fold `aggregate_reduce` uses,
+//! for that operator, so the answer is the step loop's bit for bit.
+//! Anything outside these shapes, and any input that raises an
+//! annotation, is left to the step loop.
 //!
 //! Memory is charged as the step loop charges it: what is held after each
 //! series and after each output step, by capacity, with the cancellation
@@ -26,7 +28,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 
-use super::aggregation::{FloatAcc, group_key_of};
+use super::aggregation::{
+    AvgFold, CountFold, Fold, GroupFold, MaxFold, MinFold, SumFold, group_key_of,
+};
 use super::hist_range_fns::{self, OverTimeValue, RangeValue, RangeWindow};
 use super::{
     CancelToken, EvalCaches, EvalData, METADATA_LABEL_KEYS, SeriesIdentity, held_label_bytes,
@@ -359,10 +363,12 @@ fn walk(
 }
 
 /// One group of a prepared node: its key and one slot per step.
-pub(super) struct Group {
+pub(super) struct Group<A> {
     pub(super) labels: Labels,
     pub(super) name: Option<String>,
-    pub(super) slots: Vec<Option<FloatAcc>>,
+    pub(super) slots: Vec<Option<A>>,
+    /// The steps this group has a value at.
+    pub(super) filled: usize,
 }
 
 /// The group map's entry.
@@ -381,6 +387,34 @@ fn aggregate(
     p: &PlanParams,
     cancel: &CancelToken,
 ) -> Result<Option<PushedNode>, PromqlError> {
+    // Issue #964 part 3b: each op folds into a slot holding only its fields.
+    let a = (func, sel, grouping, pos, data, p, cancel);
+    match op {
+        AggOp::Sum => aggregate_with::<SumFold>(a),
+        AggOp::Avg => aggregate_with::<AvgFold>(a),
+        AggOp::Min => aggregate_with::<MinFold>(a),
+        AggOp::Max => aggregate_with::<MaxFold>(a),
+        AggOp::Count => aggregate_with::<CountFold>(a),
+        AggOp::Group => aggregate_with::<GroupFold>(a),
+        // `folds` admits only the six operators above.
+        _ => Ok(None),
+    }
+}
+
+type AggArgs<'a, 'b> = (
+    Func,
+    &'a SelectorSpec,
+    Option<&'a Grouping>,
+    usize,
+    &'a EvalData<'b>,
+    &'a PlanParams,
+    &'a CancelToken,
+);
+
+/// [`aggregate`] for one operator's fold `A`.
+fn aggregate_with<A: Fold>(
+    (func, sel, grouping, pos, data, p, cancel): AggArgs<'_, '_>,
+) -> Result<Option<PushedNode>, PromqlError> {
     #[cfg(test)]
     super::tests::sf_probe::prepared();
     let read = data.get_read(sel.id, false);
@@ -389,7 +423,7 @@ fn aggregate(
     }
     let steps = step_count(p);
     let mut index: HashMap<(Labels, Option<String>), usize> = HashMap::new();
-    let mut groups: Vec<Group> = Vec::new();
+    let mut groups: Vec<Group<A>> = Vec::new();
     for s in read {
         let samples = non_stale(&s.samples);
         let name = s.metric_name.as_deref().or(sel.metric_name.as_deref());
@@ -404,18 +438,19 @@ fn aggregate(
                     labels: key.0.clone(),
                     name: key.1.clone(),
                     slots: vec![None; steps],
+                    filled: 0,
                 });
                 bytes += held_label_bytes(&key.0, key.1.as_ref())
                     + held_label_bytes(&groups[g].labels, groups[g].name.as_ref())
-                    + groups[g].slots.capacity() * size_of::<Option<FloatAcc>>();
+                    + groups[g].slots.capacity() * size_of::<Option<A>>();
                 index.insert(key, g);
                 bytes += map_table_bytes(index.capacity(), size_of::<GroupEntry>())
                     - map_table_bytes(map_cap, size_of::<GroupEntry>())
-                    + (groups.capacity() - list_cap) * size_of::<Group>();
+                    + (groups.capacity() - list_cap) * size_of::<Group<A>>();
                 g
             }
         };
-        let slots = &mut groups[g].slots;
+        let Group { slots, filled, .. } = &mut groups[g];
         let folded = series_values(
             func,
             sel,
@@ -425,11 +460,12 @@ fn aggregate(
             p,
             cancel,
             |k, _, v| match &mut slots[k] {
-                Some(acc) => acc.fold(op, v, false),
+                Some(acc) => acc.fold(v, false),
                 slot @ None => {
-                    let mut acc = FloatAcc::fresh();
-                    acc.fold(op, v, true);
+                    let mut acc = A::fresh();
+                    acc.fold(v, true);
                     *slot = Some(acc);
+                    *filled += 1;
                 }
             },
         )?;
@@ -457,9 +493,17 @@ fn aggregate(
     let drop_name = func.drops_name();
     let mut outer: Vec<Vec<InstantSample>> = Vec::with_capacity(steps);
     let mut outer_charged = 0usize;
+    // When every group has every step, each step's vector holds them all;
+    // otherwise each is sized to the groups with a value at its step.
+    let full = groups.iter().all(|g| g.filled == steps);
     for k in 0..steps {
         let t_ms = p.start_ms + k as i64 * p.step_ms;
-        let mut v = Vec::with_capacity(groups.len());
+        let n = if full {
+            groups.len()
+        } else {
+            groups.iter().filter(|g| g.slots[k].is_some()).count()
+        };
+        let mut v = Vec::with_capacity(n);
         let mut bytes = 0usize;
         for g in &groups {
             if let Some(acc) = &g.slots[k] {
@@ -468,7 +512,7 @@ fn aggregate(
                     metric_name: g.name.clone(),
                     drop_name,
                     t_ms,
-                    v: acc.value(op),
+                    v: acc.value(),
                     h: None,
                 };
                 bytes += held_label_bytes(&s.labels, s.metric_name.as_ref());
@@ -490,6 +534,14 @@ fn aggregate(
             return Err(PromqlError::Cancelled);
         }
     }
+    #[cfg(test)]
+    super::tests::sf_probe::slots(
+        groups
+            .iter()
+            .map(|g| (g.slots.capacity() * size_of::<Option<A>>()) as u64)
+            .sum(),
+        outer.iter().map(|v| (v.capacity() - v.len()) as u64).sum(),
+    );
     Ok(Some(PushedNode {
         start_ms: p.start_ms,
         step_ms: p.step_ms,
@@ -502,9 +554,9 @@ fn aggregate(
 /// the group map and its keys, the group list, each group's key and slots,
 /// the outer vector of step vectors and every step vector.
 #[cfg(test)]
-fn prepared_bytes(
+fn prepared_bytes<A>(
     index: Option<&HashMap<(Labels, Option<String>), usize>>,
-    groups: &Vec<Group>,
+    groups: &Vec<Group<A>>,
     outer: &Vec<Vec<InstantSample>>,
 ) -> u64 {
     let map = index.map_or(0, |m| {
@@ -513,12 +565,12 @@ fn prepared_bytes(
                 .map(|(l, n)| held_label_bytes(l, n.as_ref()))
                 .sum::<usize>()
     });
-    let list = groups.capacity() * size_of::<Group>()
+    let list = groups.capacity() * size_of::<Group<A>>()
         + groups
             .iter()
             .map(|g| {
                 held_label_bytes(&g.labels, g.name.as_ref())
-                    + g.slots.capacity() * size_of::<Option<FloatAcc>>()
+                    + g.slots.capacity() * size_of::<Option<A>>()
             })
             .sum::<usize>();
     let steps = outer.capacity() * size_of::<Vec<InstantSample>>()
