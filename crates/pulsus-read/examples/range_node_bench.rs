@@ -14,7 +14,8 @@
 // not order its data rows. The median is of the timed reads (default 5);
 // the allocations are counted over one further read. The digest is an
 // xxh64 over each step's labels and value bits.
-// `ci/gates/eval_shapes_bench.sh` runs it at two revisions.
+// `ci/gates/eval_shapes_bench.sh` runs it at two revisions when a row of
+// `ci/gates/eval_shapes_bench.tsv` names it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

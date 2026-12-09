@@ -1,0 +1,19 @@
+# shape	program	argument	min_factor	alloc_ceiling
+q1p	eval_shapes_bench	q1p	3.0	0.47
+q1	eval_shapes_bench	q1	2.2	0.47
+q3	eval_shapes_bench	q3	4.0	0.01
+q7	eval_shapes_bench	q7	2.6	0.28
+q8	eval_shapes_bench	q8	1.4	0.38
+q9	eval_shapes_bench	q9	1.7	0.38
+q10	eval_shapes_bench	q10	1.0	0.71
+q11	eval_shapes_bench	q11	3.9	0.01
+q11s	eval_shapes_bench	q11s	2.3	0.02
+q3i	eval_shapes_bench	q3i	1.0	0.84
+q8i	eval_shapes_bench	q8i	1.0	1.01
+q10i	eval_shapes_bench	q10i	1.0	0.72
+q2	eval_shapes_bench	q2	1.0	1.0
+q2b	eval_shapes_bench	q2b	1.0	1.0
+q4p	eval_shapes_bench	q4p	unchanged	1.0
+q4	eval_shapes_bench	q4	unchanged	1.0
+q5	eval_shapes_bench	q5	unchanged	1.0
+q6	eval_shapes_bench	q6	unchanged	1.0
