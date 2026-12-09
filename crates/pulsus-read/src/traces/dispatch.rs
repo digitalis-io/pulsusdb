@@ -152,17 +152,29 @@ impl TraceDispatch {
         R: ChRow,
         F: FnOnce(ChError) -> ReadError,
     {
-        let sql = escape_query_placeholders(sql);
-        crate::querytext::ensure_query_text_fits(&sql).map_err(ReadError::QueryTooBroad)?;
-        // Issue #738: a statement that reads a trace table without the
-        // request's tenant term is refused here, and never sent.
-        super::tenant_scope::check(&sql, &self.term, &self.tables)
-            .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))?;
+        let sql = self.checked(sql)?;
         let settings = self.stamped(settings);
         self.client
             .query_stream::<R>(&sql, &settings)
             .await
             .map_err(map_err)
+    }
+
+    /// `sql` as it would be sent, or the refusal it meets before it is
+    /// sent: the doubled `?`, the query-text guard on the final text, and
+    /// (issue #738) the request's tenant term on every trace table read.
+    fn checked<'s>(&self, sql: &'s str) -> Result<std::borrow::Cow<'s, str>, ReadError> {
+        let sql = escape_query_placeholders(sql);
+        crate::querytext::ensure_query_text_fits(&sql).map_err(ReadError::QueryTooBroad)?;
+        super::tenant_scope::check(&sql, &self.term, &self.tables)
+            .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))?;
+        Ok(sql)
+    }
+
+    /// Issue #914: whether `sql` passes every check made before a
+    /// statement is sent.
+    pub(super) fn passes_local_checks(&self, sql: &str) -> bool {
+        self.checked(sql).is_ok()
     }
 
     /// The caller's settings with this statement's own `query_id`, and
