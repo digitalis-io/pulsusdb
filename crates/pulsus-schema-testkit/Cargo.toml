@@ -11,6 +11,7 @@ rust-version.workspace = true
 [dependencies]
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-schema = { path = "../pulsus-schema" }
+tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 # The resend tests answer `run_init` from the shared stub server, which
