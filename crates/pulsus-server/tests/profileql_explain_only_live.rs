@@ -299,20 +299,34 @@ fn assert_error(what: &str, r: &Resp, status: u16, code: &str) {
     assert_eq!(r.json()["code"], code, "{what}: {}", r.body);
 }
 
-/// Check S's boolean rule holds for a boolean setting only: a byte count
-/// listed `false` and logged `0` is a difference.
+/// Check S, as its callers call it, reads `false` as `0` for a boolean
+/// setting only: a byte count listed `false` and logged `0` fails it.
 #[test]
-fn a_boolean_reading_covers_only_boolean_settings() {
-    assert!(explain_only::same_value(
-        "query_plan_join_swap_table",
-        "false",
-        "0"
-    ));
-    assert!(!explain_only::same_value(
-        "max_bytes_before_external_group_by",
-        "false",
-        "0"
-    ));
+fn check_s_reads_booleans_for_boolean_settings_only() {
+    let run = |key: &str| {
+        let listed = [explain_only::Listed {
+            sql: "SELECT 1".to_string(),
+            settings: vec![
+                (key.to_string(), "false".to_string()),
+                ("log_comment".to_string(), "only".to_string()),
+            ],
+        }];
+        let plain = [explain_only::Logged {
+            query: "SELECT 1".to_string(),
+            settings: [
+                (key.to_string(), "0".to_string()),
+                ("log_comment".to_string(), "plain".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        }];
+        std::panic::catch_unwind(|| check_s(key, &listed, "only", &plain, "plain", 1)).is_ok()
+    };
+    assert!(run("query_plan_join_swap_table"), "a boolean setting");
+    assert!(
+        !run("max_bytes_before_external_group_by"),
+        "a byte count listed false and logged 0"
+    );
 }
 
 // -- the case -------------------------------------------------------------

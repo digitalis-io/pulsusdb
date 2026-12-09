@@ -638,7 +638,10 @@ mod tests {
                     format!("match%5B%5D={query}&{window}")
                 }
                 "catalogue" => window,
-                "diff" => format!("leftQuery={query}&rightQuery={query}&{window}"),
+                "diff" => format!(
+                    "leftQuery={query}&leftFrom={from_ms}&leftUntil={until_ms}\
+                     &rightQuery={query}&rightFrom={from_ms}&rightUntil={until_ms}"
+                ),
                 "select_series" => format!("query={query}&step=15&{window}"),
                 "stats" => String::new(),
                 _ => format!("query={query}&{window}"),
@@ -681,36 +684,39 @@ mod tests {
                     String::new(),
                 )
             };
-            let (status, text) = send(method, path.clone(), body, true).await;
+            let at = stub.arrived();
+            let (status, text) = send(method, path.clone(), body.clone(), true).await;
+            assert_eq!(stub.arrived(), at, "{method} {path} reached the stub");
             // Every route lists its one statement, but AnalyzeQuery, which
-            // reads nothing.
-            let statements = serde_json::from_str::<serde_json::Value>(&text)
+            // reads nothing; the statement is the one the plain request
+            // sends.
+            let listed: Option<Vec<String>> = serde_json::from_str::<serde_json::Value>(&text)
                 .ok()
-                .and_then(|v| v["data"]["explain"]["statements"].as_array().map(Vec::len));
-            let want = usize::from(name != "analyze_query");
+                .and_then(|v| {
+                    v["data"]["explain"]["statements"].as_array().map(|a| {
+                        a.iter()
+                            .map(|st| st["sql"].as_str().unwrap_or_default().to_string())
+                            .collect()
+                    })
+                });
+            let sent_before = stub.requests().len();
+            let _ = send(method, path.clone(), body, false).await;
+            let sent: Vec<String> = stub.requests()[sent_before..].to_vec();
             if status != axum::http::StatusCode::OK
                 || !text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#)
-                || statements != Some(want)
+                || listed.as_ref() != Some(&sent)
+                || sent.len() != usize::from(name != "analyze_query")
             {
-                failed.push(format!("{method} {path}: {status} {text}"));
+                failed.push(format!(
+                    "{method} {path}: {status} {text}; the plain request sent {sent:?}"
+                ));
             }
         }
-        assert_eq!(failed, Vec::<String>::new(), "not the explain envelope");
         assert_eq!(
-            stub.arrived(),
-            before,
-            "an explain-only request reached the stub"
+            failed,
+            Vec::<String>::new(),
+            "not the plain request's statement"
         );
-        let _ = send(
-            "POST",
-            "/api/profiles/v1/querier.v1.QuerierService/LabelNames".to_string(),
-            body_for("catalogue", "LabelNames").to_string(),
-            false,
-        )
-        .await;
-        assert!(
-            stub.arrived() > before,
-            "the plain request reaches the stub"
-        );
+        assert!(stub.arrived() > before, "the plain requests reach the stub");
     }
 }
