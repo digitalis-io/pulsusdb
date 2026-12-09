@@ -164,6 +164,10 @@ pub(crate) fn router() -> Router<AppState> {
         )
 }
 
+/// Issue #914: the routes of this surface that answer
+/// `X-Pulsus-Explain: only`.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+
 /// The compat surface: the Connect paths at the root, and the render
 /// routes under `/pyroscope`. Mounting it is `crate::compat::apply_aliases`'s
 /// job.

@@ -170,6 +170,10 @@ pub(crate) fn router() -> Router<AppState> {
     mount_detected_routes(router, "/api/logs/v1")
 }
 
+/// Issue #914: the routes of this surface that answer
+/// `X-Pulsus-Explain: only`.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+
 /// The `/loki/api/v1/*` compat alias surface (docs/api.md §8.1, issue #14).
 /// Same handler fns, same method matrix as [`router`] — responses are
 /// byte-identical to native, including `X-Pulsus-Explain` passthrough,

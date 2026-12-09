@@ -80,6 +80,31 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/v1/status/tsdb", get(handlers::status_tsdb))
 }
 
+/// Issue #914: the routes of this surface that answer
+/// `X-Pulsus-Explain: only`, one row per method.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::{Engine, Handler};
+    use axum::http::Method;
+    &[
+        ("/api/v1/query", Method::GET, Handler),
+        ("/api/v1/query", Method::POST, Handler),
+        ("/api/v1/query_range", Method::GET, Handler),
+        ("/api/v1/query_range", Method::POST, Handler),
+        ("/api/v1/labels", Method::GET, Engine("labels")),
+        ("/api/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/api/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        ("/api/v1/series", Method::GET, Engine("series")),
+        ("/api/v1/series", Method::POST, Engine("series")),
+        ("/api/v1/metadata", Method::GET, Engine("metadata")),
+        ("/api/v1/query_exemplars", Method::GET, Engine("exemplars")),
+        ("/api/v1/query_exemplars", Method::POST, Engine("exemplars")),
+    ]
+};
+
 /// The one seam `middleware::RequestDeadline` uses to answer a
 /// request-deadline breach on the PromQL query surface (issue #471 M2):
 /// `503` with `Content-Type: application/json` and the same three-field
@@ -100,6 +125,49 @@ mod tests {
     #[test]
     fn router_constructs_without_panicking() {
         let _ = router();
+    }
+
+    /// **A10 (issue #914)**: the listed routes are exactly these.
+    #[test]
+    fn explain_only_routes_are_exactly_these() {
+        use crate::middleware::Withholding::{self, Engine, Handler};
+        use axum::http::Method;
+        let want: [(Method, &str, Withholding); 12] = [
+            (Method::GET, "/api/v1/query", Handler),
+            (Method::POST, "/api/v1/query", Handler),
+            (Method::GET, "/api/v1/query_range", Handler),
+            (Method::POST, "/api/v1/query_range", Handler),
+            (Method::GET, "/api/v1/labels", Engine("labels")),
+            (Method::POST, "/api/v1/labels", Engine("labels")),
+            (
+                Method::GET,
+                "/api/v1/label/{name}/values",
+                Engine("label_values"),
+            ),
+            (Method::GET, "/api/v1/series", Engine("series")),
+            (Method::POST, "/api/v1/series", Engine("series")),
+            (Method::GET, "/api/v1/metadata", Engine("metadata")),
+            (Method::GET, "/api/v1/query_exemplars", Engine("exemplars")),
+            (Method::POST, "/api/v1/query_exemplars", Engine("exemplars")),
+        ];
+        let mut got: Vec<String> = EXPLAIN_ONLY_ROUTES
+            .iter()
+            .map(|(p, m, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        got.sort();
+        let mut expected: Vec<String> = want
+            .iter()
+            .map(|(m, p, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        expected.sort();
+        assert_eq!(got, expected);
+        for (m, p, w) in &want {
+            assert_eq!(
+                crate::middleware::explain_only_route(p, m),
+                Some(*w),
+                "{m} {p}"
+            );
+        }
     }
 }
 
