@@ -412,6 +412,116 @@ pub fn label_replace_vector(
     Ok(out)
 }
 
+/// `set_or_delete`'s label half (`:348-365`), for a `dst` other than
+/// `__name__`; copied so that `set_or_delete` stays as it is.
+fn set_or_delete_label(labels: &mut Labels, dst: &str, value: String) {
+    let labels = labels.make_mut();
+    match labels.iter().position(|(k, _)| k == dst) {
+        Some(i) => {
+            if value.is_empty() {
+                labels.remove(i);
+            } else {
+                labels[i].1 = value;
+            }
+        }
+        None if value.is_empty() => {}
+        None => {
+            let pos = labels.partition_point(|(k, _)| k.as_str() < dst);
+            labels.insert(pos, (dst.to_string(), value));
+        }
+    }
+}
+
+/// Issue #964 part 3a: a `label_replace` node's outputs, interned, so equal
+/// output content has one ordinal; used when neither `src` nor `dst` is
+/// `__name__`.
+#[derive(Debug, Default)]
+pub(super) struct RelabelNode {
+    outs: super::ordinals::Ordinals,
+    /// Per ordinal: the last step that output it.
+    last: Vec<u32>,
+    pub(super) steps: u64,
+}
+
+impl RelabelNode {
+    #[cfg(test)]
+    pub(super) fn ordinals_kept(&self) -> usize {
+        self.outs.keys.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn addresses_off(&self) -> bool {
+        self.outs.addresses.off()
+    }
+
+    #[cfg(test)]
+    pub(super) fn hits(&self) -> u64 {
+        self.outs.addresses.hits
+    }
+
+    /// [`label_replace_vector`] for this node.
+    pub(super) fn label_replace(
+        &mut self,
+        mut v: Vec<InstantSample>,
+        dst: &str,
+        replacement: &str,
+        src: &str,
+        re: &regex::Regex,
+    ) -> Result<Vec<InstantSample>, PromqlError> {
+        let expand = |l: &Labels| {
+            re.captures(l.get(src).unwrap_or("")).map(|caps| {
+                let mut expanded = String::new();
+                caps.expand(replacement, &mut expanded);
+                expanded
+            })
+        };
+        let step = self.outs.begin();
+        let mut collided = false;
+        for s in v.iter_mut() {
+            let o = match self.outs.hit(&s.labels) {
+                Some(o) => o,
+                // A miss with the map on keeps the input set as it is.
+                None if self.outs.addresses.on() => {
+                    let mut out = s.labels.clone();
+                    if let Some(value) = expand(&s.labels) {
+                        set_or_delete_label(&mut out, dst, value);
+                    }
+                    self.outs.add(&s.labels, out)
+                }
+                // Otherwise the sample's own set is rewritten, as today.
+                None => {
+                    if let Some(value) = expand(&s.labels) {
+                        set_or_delete_label(&mut s.labels, dst, value);
+                    }
+                    self.outs.intern(s.labels.clone())
+                }
+            };
+            if s.labels.ptr() != self.outs.keys[o].ptr() {
+                s.labels = self.outs.keys[o].clone();
+            }
+            if self.last.len() <= o {
+                self.last.resize(o + 1, 0);
+            }
+            if self.last[o] == step {
+                collided = true;
+            } else {
+                self.last[o] = step;
+            }
+        }
+        let len = v.len();
+        if self.outs.end(len) {
+            self.last.clear();
+        }
+        self.steps += 1;
+        // Distinct ordinals are distinct label sets; equal ones are checked
+        // with their names as today.
+        if collided {
+            check_unique_labelsets(&v)?;
+        }
+        Ok(v)
+    }
+}
+
 /// `label_join(v, dst, separator, src…)` (upstream funcLabelJoin,
 /// vendored `functions.test:562-591`): concatenates the `src` label
 /// values in argument order (missing = `""`) with `separator` and

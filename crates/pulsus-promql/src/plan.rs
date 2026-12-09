@@ -767,6 +767,10 @@ pub enum PlanExpr {
         replacement: String,
         src: String,
         regex: crate::eval::labels::LabelReplaceRegex,
+        /// Issue #964 part 3a: the node keeps its outputs from step to step:
+        /// neither `src` nor `dst` is `__name__`, and `arg` returns the same
+        /// label set for a series at every step ([`address_stable`]).
+        keep: bool,
     },
     /// Issue #68 (M6-05): `label_join(v, dst, separator, src…)`. `dst`
     /// and every `src` name are validated at plan time (upstream
@@ -1069,6 +1073,8 @@ struct Planner {
     /// ([`QueryPlan::uses_duration_expr`]). A `Cell` because the subquery
     /// fields are resolved through `&Planner`.
     uses_duration_expr: std::cell::Cell<bool>,
+    /// Issue #964 part 3a: [`QueryPlan::match_nodes`] before the range test.
+    match_nodes: bool,
 }
 
 impl Planner {
@@ -1243,6 +1249,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
                 ctx: SubqueryCtx::default(),
                 subquery_depth: 0,
                 uses_duration_expr: std::cell::Cell::new(false),
+                match_nodes: false,
             };
             // Directly through the matrix-selector planner — the
             // identical `SelectorSpec` fetch/pushdown as `rate()`'s
@@ -1288,9 +1295,11 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
         ctx: SubqueryCtx::default(),
         subquery_depth: 0,
         uses_duration_expr: std::cell::Cell::new(false),
+        match_nodes: false,
     };
     let root = plan_expr(&mut planner, expr)?;
     let uses_duration_expr = planner.uses_duration_expr.get();
+    let match_nodes = planner.match_nodes && params.step_ms > 0;
     let mut selectors = planner.selectors;
     detect_histogram_stats(&root, &mut selectors);
     assign_rollup_use(&root, &mut selectors);
@@ -1299,7 +1308,7 @@ pub fn plan(expr: &Expr, params: PlanParams) -> Result<QueryPlan, PromqlError> {
         selectors,
         params,
         uses_duration_expr,
-        match_nodes: false,
+        match_nodes,
     })
 }
 
@@ -2545,12 +2554,17 @@ fn plan_call(planner: &mut Planner, call: &Call) -> Result<PlanExpr, PromqlError
                 detail: format!("invalid destination label name in label_replace(): {dst}"),
             });
         }
+        let keep = dst != "__name__" && src != "__name__" && address_stable(&arg);
+        if keep {
+            planner.match_nodes = true;
+        }
         return Ok(PlanExpr::LabelReplace {
             arg: Box::new(arg),
             dst,
             replacement,
             src,
             regex,
+            keep,
         });
     }
     if name == "label_join" {
@@ -3195,6 +3209,49 @@ fn fill_requires_experimental() -> PromqlError {
     )
 }
 
+/// Issue #964 part 3a: whether `e` returns, under the evaluator with node
+/// state, one label-set allocation per series at every step: a selector, a
+/// scalar literal, an aggregate whose groups part 2 keeps, a matching node
+/// over such inputs, or a kept `label_replace`. Anything else (a
+/// `label_join`, `count_values`, a function that rebuilds labels) is
+/// treated as new every step.
+fn address_stable(e: &PlanExpr) -> bool {
+    match e {
+        PlanExpr::Selector(_) | PlanExpr::Scalar(_) => true,
+        PlanExpr::Aggregate { op, param, .. } => {
+            param.is_none()
+                && matches!(
+                    op,
+                    AggOp::Sum
+                        | AggOp::Avg
+                        | AggOp::Min
+                        | AggOp::Max
+                        | AggOp::Count
+                        | AggOp::Group
+                        | AggOp::Stddev
+                        | AggOp::Stdvar
+                )
+        }
+        PlanExpr::Binary {
+            lhs,
+            rhs,
+            fill,
+            matching,
+            ..
+        } => {
+            *fill == FillValues::default()
+                && crate::eval::match_by_labels(matching)
+                && address_stable(lhs)
+                && address_stable(rhs)
+        }
+        PlanExpr::SetOp {
+            lhs, rhs, matching, ..
+        } => crate::eval::match_by_labels(matching) && address_stable(lhs) && address_stable(rhs),
+        PlanExpr::LabelReplace { keep, .. } => *keep,
+        _ => false,
+    }
+}
+
 /// Issue #70 (M6-07): `and`/`or`/`unless`. The vendored parser's
 /// `check_ast_for_binary_expr` already guarantees both operands are
 /// vector-typed ("set operator ... not allowed in binary scalar
@@ -3222,6 +3279,9 @@ fn plan_set_op(
     let matching = matching_of(bin.modifier.as_ref().and_then(|m| m.matching.as_ref()));
     let lhs = plan_expr(planner, &bin.lhs)?;
     let rhs = plan_expr(planner, &bin.rhs)?;
+    if crate::eval::match_by_labels(&matching) {
+        planner.match_nodes = true;
+    }
     Ok(PlanExpr::SetOp {
         op,
         lhs: Box::new(lhs),
@@ -3318,6 +3378,9 @@ fn plan_binary(planner: &mut Planner, bin: &BinaryExpr) -> Result<PlanExpr, Prom
 
     let lhs = plan_expr(planner, &bin.lhs)?;
     let rhs = plan_expr(planner, &bin.rhs)?;
+    if !scalar_operand && fill == FillValues::default() && crate::eval::match_by_labels(&matching) {
+        planner.match_nodes = true;
+    }
     Ok(PlanExpr::Binary {
         op,
         lhs: Box::new(lhs),

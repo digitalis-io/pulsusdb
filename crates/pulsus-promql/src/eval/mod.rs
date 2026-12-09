@@ -28,6 +28,7 @@ pub mod histogram_fns;
 pub(crate) mod info;
 pub mod labels;
 mod match_state;
+mod ordinals;
 pub mod quote;
 mod series_first;
 pub mod staleness;
@@ -523,6 +524,29 @@ fn evaluate_counted_with(
     cancel: CancelToken,
     allow_direct: bool,
 ) -> Result<(QueryValue, EvalCounts, Annotations), PromqlError> {
+    // Issue #964 part 3a: the one choice, made before evaluation starts.
+    if allow_direct && plan.match_nodes {
+        let maps = RefCell::new(NodeMaps::default());
+        #[allow(unused_mut)]
+        let mut r = evaluate_with(plan, data, cancel, allow_direct, WithNodes(&maps));
+        #[cfg(test)]
+        if let Ok((_, counts, _)) = &mut r {
+            maps.borrow().add_counts(counts);
+            counts.with_nodes = 1;
+        }
+        return r;
+    }
+    evaluate_with(plan, data, cancel, allow_direct, NoNodes)
+}
+
+/// [`evaluate_counted_with`]'s body, for one evaluator.
+fn evaluate_with<N: Nodes>(
+    plan: &QueryPlan,
+    data: &SeriesData,
+    cancel: CancelToken,
+    allow_direct: bool,
+    nodes: N,
+) -> Result<(QueryValue, EvalCounts, Annotations), PromqlError> {
     let p = &plan.params;
 
     // Issue #125: build the per-flagged-selector stats-reduced view ONCE,
@@ -582,6 +606,7 @@ fn evaluate_counted_with(
         &mut caches,
         &mut counts.inner_evals,
         &mut classifier,
+        nodes,
     )?;
 
     // Issue #88: freeze every highest step-invariant subtree — evaluated
@@ -597,6 +622,7 @@ fn evaluate_counted_with(
         p.lookback_ms,
         &mut caches,
         &mut classifier,
+        nodes,
     )?;
 
     if p.step_ms == 0 {
@@ -612,6 +638,7 @@ fn evaluate_counted_with(
             p.start_ms,
             p.lookback_ms,
             &caches,
+            nodes,
         )? {
             StepValue::Vector(v) => QueryValue::Vector(v),
             StepValue::Scalar(s) => QueryValue::Scalar(s),
@@ -761,6 +788,7 @@ fn evaluate_counted_with(
                 tau,
                 p.lookback_ms,
                 &caches,
+                nodes,
             )? {
                 StepValue::Vector(v) => {
                     saw_vector = true;
@@ -1236,6 +1264,70 @@ struct EvalCaches {
     node_state: bool,
 }
 
+/// Issue #964 part 3a: each node's state, by node address. Lives beside
+/// the evaluation, never in `EvalCaches`.
+#[derive(Debug, Default)]
+struct NodeMaps {
+    matches: HashMap<*const PlanExpr, Box<match_state::MatchNode>>,
+    relabels: HashMap<*const PlanExpr, Box<labels::RelabelNode>>,
+}
+
+#[cfg(test)]
+impl NodeMaps {
+    fn add_counts(&self, c: &mut EvalCounts) {
+        for n in self.matches.values() {
+            c.match_steps += n.steps;
+            c.pair_hits += n.pair_hits();
+            c.node_addresses_off += u64::from(n.pair_off());
+            c.node_address_capacity += n.pair_capacity() as u64;
+            c.node_ordinals_kept += n.ordinals_kept() as u64;
+        }
+        for n in self.relabels.values() {
+            c.relabel_steps += n.steps;
+            c.relabel_hits += n.hits();
+            c.node_addresses_off += u64::from(n.addresses_off());
+            c.node_ordinals_kept += n.ordinals_kept() as u64;
+        }
+    }
+}
+
+/// Issue #964 part 3a: which evaluator runs, chosen once per query from
+/// [`QueryPlan::match_nodes`] before evaluation starts. `ON` is a constant,
+/// so in [`NoNodes`]' evaluator every `N::ON && …` test is removed when it
+/// is compiled.
+trait Nodes: Copy {
+    const ON: bool;
+    fn maps(&self) -> &RefCell<NodeMaps>;
+}
+
+/// Today's evaluator: no node state.
+#[derive(Debug, Clone, Copy)]
+struct NoNodes;
+
+impl Nodes for NoNodes {
+    const ON: bool = false;
+    fn maps(&self) -> &RefCell<NodeMaps> {
+        unreachable!("only reached behind `N::ON`")
+    }
+}
+
+/// The evaluator whose matching and `label_replace` nodes keep state.
+#[derive(Debug, Clone, Copy)]
+struct WithNodes<'a>(&'a RefCell<NodeMaps>);
+
+impl Nodes for WithNodes<'_> {
+    const ON: bool = true;
+    fn maps(&self) -> &RefCell<NodeMaps> {
+        self.0
+    }
+}
+
+/// Issue #964 part 3a, for the planner: whether a matching node's
+/// signature depends only on its label sets.
+pub(crate) fn match_by_labels(m: &crate::plan::Matching) -> bool {
+    match_state::by_labels(m)
+}
+
 /// The evaluation grid a node will be stepped over: the closed
 /// `[start_ms, end_ms]` span plus its step (`0` ⇒ a single step at
 /// `start_ms` — the instant-query shape). The query's own grid at the
@@ -1364,7 +1456,7 @@ fn subquery_grid_start(mint: i64, step: i64) -> i64 {
 // Issue #95 threads the step-invariance classifier through the subquery
 // prep recursion (plan-mandated signature), pushing this to 8 params.
 #[allow(clippy::too_many_arguments)]
-fn prepare_subqueries(
+fn prepare_subqueries<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1373,6 +1465,7 @@ fn prepare_subqueries(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     match expr {
         PlanExpr::Selector(_)
@@ -1395,6 +1488,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::OverTimeParam { source, args, .. } => {
             for a in args {
@@ -1407,6 +1501,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             prepare_source(
@@ -1418,6 +1513,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::Absent { arg, .. }
@@ -1436,6 +1532,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::DateFn { arg, .. } => match arg {
             Some(arg) => prepare_subqueries(
@@ -1447,6 +1544,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             ),
             None => Ok(()),
         },
@@ -1460,6 +1558,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 expr,
@@ -1470,6 +1569,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::HistogramQuantiles {
@@ -1484,6 +1584,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             for q in quantiles {
                 prepare_subqueries(
@@ -1495,6 +1596,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1508,6 +1610,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::HistogramFraction {
             lower, upper, expr, ..
@@ -1521,6 +1624,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 upper,
@@ -1531,6 +1635,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 expr,
@@ -1541,6 +1646,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::Aggregate { expr, param, .. } => {
@@ -1554,6 +1660,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             prepare_subqueries(
@@ -1565,6 +1672,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::CountValues { expr, .. } => prepare_subqueries(
@@ -1576,6 +1684,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
             prepare_subqueries(
@@ -1587,6 +1696,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 rhs,
@@ -1597,6 +1707,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::MathFn {
@@ -1611,6 +1722,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             for a in scalar_args {
                 prepare_subqueries(
@@ -1622,6 +1734,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1637,6 +1750,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1657,8 +1771,9 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
-            prepare_info(expr, selectors, data, grid, lookback_ms, caches)
+            prepare_info(expr, selectors, data, grid, lookback_ms, caches, nodes)
         }
     }
 }
@@ -1685,13 +1800,14 @@ fn prepare_subqueries(
 /// only ever looks up a live point's own `base_steps` entry (never a
 /// pruned gap point's), so narrowing over a subset of steps that
 /// (super)sets every step actually consulted is sound.
-fn prepare_info(
+fn prepare_info<N: Nodes>(
     node: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
     grid: StepGrid<'_>,
     lookback_ms: i64,
     caches: &mut EvalCaches,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let PlanExpr::Info {
         base,
@@ -1710,7 +1826,8 @@ fn prepare_info(
     let mut id_lbl_values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for t in grid.points() {
-        let StepValue::Vector(v) = eval_step(base, selectors, data, t, lookback_ms, caches)? else {
+        let StepValue::Vector(v) = eval_step(base, selectors, data, t, lookback_ms, caches, nodes)?
+        else {
             // The vendored parser type-checks info()'s first argument as
             // an instant vector; kept total (defense-in-depth).
             return Err(PromqlError::Unsupported {
@@ -1787,7 +1904,7 @@ fn prepare_info(
 
 // Issue #95: threads the classifier to `prepare_subquery` (8 params).
 #[allow(clippy::too_many_arguments)]
-fn prepare_source(
+fn prepare_source<N: Nodes>(
     source: &RangeSource,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1796,6 +1913,7 @@ fn prepare_source(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     match source {
         RangeSource::Selector(_) => Ok(()),
@@ -1808,6 +1926,7 @@ fn prepare_source(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
     }
 }
@@ -1834,7 +1953,7 @@ fn prepare_source(
 /// copy at `subqStart == grid_start`.
 // Issue #95 adds the classifier param (plan-mandated), pushing to 8.
 #[allow(clippy::too_many_arguments)]
-fn prepare_subquery(
+fn prepare_subquery<N: Nodes>(
     sq: &SubqueryPlan,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1843,6 +1962,7 @@ fn prepare_subquery(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let envelope = grid.envelope();
     let (anchor_min, anchor_max) = match sq.at_ms {
@@ -1909,6 +2029,7 @@ fn prepare_subquery(
             caches,
             inner_evals,
             classifier,
+            nodes,
         )?;
 
         // Issue #95: freeze the highest step-invariant subtrees INSIDE
@@ -1930,6 +2051,7 @@ fn prepare_subquery(
             lookback_ms,
             caches,
             classifier,
+            nodes,
         )?;
 
         // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
@@ -1944,7 +2066,7 @@ fn prepare_subquery(
                 return Err(PromqlError::Cancelled);
             }
             *inner_evals += 1;
-            match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches)? {
+            match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, nodes)? {
                 StepValue::Vector(v) => {
                     for s in v {
                         let mut h = s.h;
@@ -2296,7 +2418,8 @@ fn agg_op_may_annotate(op: AggOp) -> bool {
 /// (review round 1, finding 1). `classifier` memoizes by node address,
 /// so the walk classifies each node exactly once overall
 /// (`tests::the_prepare_walk_classifies_each_node_once` — finding 3).
-fn prepare_step_invariant(
+#[allow(clippy::too_many_arguments)]
+fn prepare_step_invariant<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -2304,12 +2427,13 @@ fn prepare_step_invariant(
     lookback_ms: i64,
     caches: &mut EvalCaches,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let (invariant, wrappable) = classifier.classify(expr);
     if invariant && wrappable {
         let addr = expr as *const PlanExpr;
         caches.step_invariant_marked.insert(addr);
-        let value = eval_step(expr, selectors, data, start_ms, lookback_ms, caches)?;
+        let value = eval_step(expr, selectors, data, start_ms, lookback_ms, caches, nodes)?;
         caches.step_invariant.insert(addr, value);
         return Ok(());
     }
@@ -2336,6 +2460,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2356,6 +2481,7 @@ fn prepare_step_invariant(
             lookback_ms,
             caches,
             classifier,
+            nodes,
         ),
         PlanExpr::DateFn { arg, .. } => match arg {
             Some(arg) => prepare_step_invariant(
@@ -2366,6 +2492,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             ),
             None => Ok(()),
         },
@@ -2382,6 +2509,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             for q in quantiles {
                 prepare_step_invariant(
@@ -2392,6 +2520,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2411,6 +2540,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 b,
@@ -2420,6 +2550,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::HistogramFraction {
@@ -2433,6 +2564,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 upper,
@@ -2442,6 +2574,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 expr,
@@ -2451,6 +2584,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         // The param (when present) is deliberately NOT walked — see the
@@ -2464,6 +2598,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::MathFn {
@@ -2477,6 +2612,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             for a in scalar_args {
                 prepare_step_invariant(
@@ -2487,6 +2623,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2504,6 +2641,7 @@ fn prepare_step_invariant(
             lookback_ms,
             caches,
             classifier,
+            nodes,
         ),
     }
 }
@@ -3191,13 +3329,66 @@ fn set_quantile_label(
     }
 }
 
-fn eval_step(
+/// Issue #964 part 3a: a `label_replace` node through its kept outputs.
+/// Out of line, so `eval_step`'s code and frame do not grow.
+#[inline(never)]
+fn relabel_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    v: Vec<InstantSample>,
+    dst: &str,
+    replacement: &str,
+    src: &str,
+    re: &regex::Regex,
+) -> Result<Vec<InstantSample>, PromqlError> {
+    let mut nodes = maps.borrow_mut();
+    let node = nodes.relabels.entry(expr as *const PlanExpr).or_default();
+    node.label_replace(v, dst, replacement, src, re)
+}
+
+/// Issue #964 part 3a: a vector–vector node through its kept signatures.
+#[inline(never)]
+fn match_vector_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    (op, bool_modifier, matching, group): (
+        crate::plan::BinOp,
+        bool,
+        &crate::plan::Matching,
+        &crate::plan::Group,
+    ),
+    (l, r): (&[InstantSample], &[InstantSample]),
+    pos: usize,
+    annos: &mut Annotations,
+) -> Result<Vec<InstantSample>, PromqlError> {
+    let mut nodes = maps.borrow_mut();
+    let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
+    node.vector_vector(op, bool_modifier, matching, group, l, r, pos, annos)
+}
+
+/// Issue #964 part 3a: a set-operator node through its kept signatures.
+#[inline(never)]
+fn match_set_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    op: crate::plan::SetOp,
+    matching: &crate::plan::Matching,
+    l: &[InstantSample],
+    r: &[InstantSample],
+) -> Vec<InstantSample> {
+    let mut nodes = maps.borrow_mut();
+    let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
+    node.set_op(op, matching, l, r)
+}
+
+fn eval_step<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
     t_ms: i64,
     lookback_ms: i64,
     caches: &EvalCaches,
+    nodes: N,
 ) -> Result<StepValue, PromqlError> {
     // Issue #88: a step-invariant cache root short-circuits to its
     // once-evaluated value — the copy half of once-and-copy (the range
@@ -3553,7 +3744,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(args.len());
             for a in args {
                 let StepValue::Scalar(s) =
-                    eval_step(a, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(a, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar parameter argument"),
@@ -3692,7 +3883,8 @@ fn eval_step(
         // (`sum(...)`, `a+b`, `rate(...)`, a filter comparison) yields
         // the empty label set (:1735-1750). `__name__` is never emitted.
         PlanExpr::Absent { arg, selector } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "absent() over a scalar expression".to_string(),
@@ -3745,7 +3937,7 @@ fn eval_step(
                 );
             }
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "sort()/sort_desc() over a scalar expression".to_string(),
@@ -3778,7 +3970,7 @@ fn eval_step(
                 );
             }
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "sort_by_label()/sort_by_label_desc() over a scalar expression"
@@ -3801,13 +3993,19 @@ fn eval_step(
             replacement,
             src,
             regex,
+            keep,
         } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "label_replace() over a scalar expression".to_string(),
                 });
             };
+            if N::ON && *keep && caches.range_query.get() {
+                return relabel_step(nodes.maps(), expr, v, dst, replacement, src, regex.regex())
+                    .map(StepValue::Vector);
+            }
             // M7-A5b-iii: label rewrites are value-agnostic — a histogram
             // sample's `h` passes through `label_replace_vector` untouched
             // (no guard).
@@ -3825,7 +4023,8 @@ fn eval_step(
             separator,
             src_labels,
         } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "label_join() over a scalar expression".to_string(),
@@ -3857,14 +4056,15 @@ fn eval_step(
             vec_pos,
         } => {
             let StepValue::Scalar(q) =
-                eval_step(quantile, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(quantile, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantile's first argument must evaluate to a scalar"
                         .to_string(),
                 });
             };
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantile's second argument must evaluate to a vector"
@@ -3969,7 +4169,8 @@ fn eval_step(
             label_pos,
             q_pos,
         } => {
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantiles' first argument must evaluate to a vector"
@@ -3979,7 +4180,7 @@ fn eval_step(
             let mut qs: Vec<f64> = Vec::with_capacity(quantiles.len());
             for (i, q_expr) in quantiles.iter().enumerate() {
                 let StepValue::Scalar(q) =
-                    eval_step(q_expr, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(q_expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct:
@@ -4074,7 +4275,8 @@ fn eval_step(
         // "process only histogram samples"); the output drops the metric
         // name.
         PlanExpr::HistogramAccessor { func, arg } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: format!("{func:?} over a scalar expression"),
@@ -4113,7 +4315,7 @@ fn eval_step(
             vec_pos,
         } => {
             let StepValue::Scalar(lower_v) =
-                eval_step(lower, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(lower, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's first argument must evaluate to a scalar"
@@ -4121,14 +4323,15 @@ fn eval_step(
                 });
             };
             let StepValue::Scalar(upper_v) =
-                eval_step(upper, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(upper, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's second argument must evaluate to a scalar"
                         .to_string(),
                 });
             };
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's third argument must evaluate to a vector"
@@ -4244,7 +4447,7 @@ fn eval_step(
                 }
             }
             let StepValue::Vector(v) =
-                eval_step(input, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(input, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "aggregation over a scalar expression".to_string(),
@@ -4253,7 +4456,7 @@ fn eval_step(
             let param_v = match param {
                 Some(p) => {
                     let StepValue::Scalar(k) =
-                        eval_step(p, selectors, data, t_ms, lookback_ms, caches)?
+                        eval_step(p, selectors, data, t_ms, lookback_ms, caches, nodes)?
                     else {
                         return Err(PromqlError::Unsupported {
                             construct: "aggregation parameter must evaluate to a scalar"
@@ -4332,7 +4535,8 @@ fn eval_step(
             expr,
             grouping,
         } => {
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "aggregation over a scalar expression".to_string(),
@@ -4356,7 +4560,7 @@ fn eval_step(
             scalar_args,
         } => {
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: format!("{func:?} over a scalar expression"),
@@ -4368,7 +4572,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(scalar_args.len());
             for sa in scalar_args {
                 let StepValue::Scalar(s) =
-                    eval_step(sa, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(sa, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar bound argument"),
@@ -4452,7 +4656,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(args.len());
             for a in args {
                 let StepValue::Scalar(s) =
-                    eval_step(a, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(a, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar argument"),
@@ -4506,7 +4710,7 @@ fn eval_step(
             // labels minus `__name__`), never a platform-defined cast.
             Some(arg) => {
                 let StepValue::Vector(v) =
-                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} over a scalar expression"),
@@ -4581,7 +4785,7 @@ fn eval_step(
             }
             None => {
                 let StepValue::Vector(v) =
-                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: "timestamp() over a scalar expression".to_string(),
@@ -4609,7 +4813,8 @@ fn eval_step(
         // Issue #66 (M6-03): `scalar(v)` — the singleton element's value,
         // NaN for zero or multiple elements (upstream funcScalar).
         PlanExpr::ScalarOf { arg } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "scalar() over a scalar expression".to_string(),
@@ -4628,7 +4833,8 @@ fn eval_step(
         // Issue #66 (M6-03): `vector(s)` — one element with the EMPTY
         // label set (and no `__name__`, upstream funcVector).
         PlanExpr::VectorOf { arg } => {
-            let StepValue::Scalar(s) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Scalar(s) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "vector() over a non-scalar expression".to_string(),
@@ -4654,8 +4860,8 @@ fn eval_step(
             fill,
             pos_start,
         } => {
-            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches)?;
-            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches)?;
+            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
+            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
             // The planner's typed scalar-operand guard (issue #70,
             // parse.go:807-814) discards `group`/`fill` whenever either
             // operand is scalar-typed, so the scalar arms below can never
@@ -4712,6 +4918,21 @@ fn eval_step(
                 }
                 (StepValue::Vector(l), StepValue::Vector(r)) => {
                     let mut annos = caches.annotations.borrow_mut();
+                    if N::ON
+                        && caches.range_query.get()
+                        && *fill == crate::plan::FillValues::default()
+                        && match_state::by_labels(matching)
+                    {
+                        return match_vector_step(
+                            nodes.maps(),
+                            expr,
+                            (*op, *bool_modifier, matching, group),
+                            (&l, &r),
+                            *pos_start,
+                            &mut annos,
+                        )
+                        .map(StepValue::Vector);
+                    }
                     Ok(StepValue::Vector(binop::vector_vector(
                         *op,
                         *bool_modifier,
@@ -4742,13 +4963,23 @@ fn eval_step(
             rhs,
             matching,
         } => {
-            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches)?;
-            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches)?;
+            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
+            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
             match (l, r) {
                 // M7-A5b-iii: `and`/`or`/`unless` are value-agnostic
                 // (`VectorAnd`/`VectorOr`/`VectorUnless` copy the surviving
                 // element unchanged, `h` included) — no guard needed.
                 (StepValue::Vector(l), StepValue::Vector(r)) => {
+                    if N::ON && caches.range_query.get() && match_state::by_labels(matching) {
+                        return Ok(StepValue::Vector(match_set_step(
+                            nodes.maps(),
+                            expr,
+                            *op,
+                            matching,
+                            &l,
+                            &r,
+                        )));
+                    }
                     Ok(StepValue::Vector(binop::set_op(*op, matching, &l, &r)))
                 }
                 _ => Err(PromqlError::Unsupported {
@@ -8588,6 +8819,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         let materialized = caches.subqueries.get(&(sq.as_ref() as *const _)).unwrap();
@@ -8920,6 +9152,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         assert_eq!(
@@ -8982,6 +9215,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         let materialized = caches
@@ -9472,6 +9706,7 @@ mod tests {
             300_000,
             &mut caches,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         assert_eq!(
@@ -9833,6 +10068,7 @@ mod tests {
             0,
             crate::plan::DEFAULT_LOOKBACK_MS,
             &EvalCaches::default(),
+            NoNodes,
         )
         .unwrap();
         let StepValue::Vector(v) = step else {
@@ -10127,6 +10363,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .expect_err("a pre-armed token must short-circuit the subquery inner-grid loop");
         assert!(matches!(err, PromqlError::Cancelled));
@@ -11152,6 +11389,7 @@ mod tests {
                 t,
                 p.lookback_ms,
                 &caches,
+                NoNodes,
             )
             .expect("a step") else {
                 panic!("a vector step");
@@ -11924,6 +12162,7 @@ mod tests {
                             t,
                             p.lookback_ms,
                             &caches,
+                            NoNodes,
                         )
                         .expect("step") else {
                             panic!("{q}: a vector");
