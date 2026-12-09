@@ -171,8 +171,138 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 /// Issue #914: the routes of this surface that answer
-/// `X-Pulsus-Explain: only`.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+/// `X-Pulsus-Explain: only`, native and alias, `GET` and `POST`; not the
+/// live tail.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::Engine;
+    use axum::http::Method;
+    &[
+        (
+            "/api/logs/v1/query_range",
+            Method::GET,
+            Engine("query_range"),
+        ),
+        (
+            "/api/logs/v1/query_range",
+            Method::POST,
+            Engine("query_range"),
+        ),
+        ("/api/logs/v1/query", Method::GET, Engine("query")),
+        ("/api/logs/v1/query", Method::POST, Engine("query")),
+        ("/api/logs/v1/labels", Method::GET, Engine("labels")),
+        ("/api/logs/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/api/logs/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        (
+            "/api/logs/v1/label/{name}/values",
+            Method::POST,
+            Engine("label_values"),
+        ),
+        ("/api/logs/v1/series", Method::GET, Engine("series")),
+        ("/api/logs/v1/series", Method::POST, Engine("series")),
+        ("/api/logs/v1/stats", Method::GET, Engine("stats")),
+        ("/api/logs/v1/stats", Method::POST, Engine("stats")),
+        ("/api/logs/v1/volume", Method::GET, Engine("volume")),
+        ("/api/logs/v1/volume", Method::POST, Engine("volume")),
+        ("/api/logs/v1/patterns", Method::GET, Engine("patterns")),
+        ("/api/logs/v1/patterns", Method::POST, Engine("patterns")),
+        (
+            "/api/logs/v1/detected_labels",
+            Method::GET,
+            Engine("detected_labels"),
+        ),
+        (
+            "/api/logs/v1/detected_labels",
+            Method::POST,
+            Engine("detected_labels"),
+        ),
+        (
+            "/api/logs/v1/detected_fields",
+            Method::GET,
+            Engine("detected_fields"),
+        ),
+        (
+            "/api/logs/v1/detected_fields",
+            Method::POST,
+            Engine("detected_fields"),
+        ),
+        (
+            "/api/logs/v1/detected_field/{name}/values",
+            Method::GET,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/api/logs/v1/detected_field/{name}/values",
+            Method::POST,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/loki/api/v1/query_range",
+            Method::GET,
+            Engine("query_range"),
+        ),
+        (
+            "/loki/api/v1/query_range",
+            Method::POST,
+            Engine("query_range"),
+        ),
+        ("/loki/api/v1/query", Method::GET, Engine("query")),
+        ("/loki/api/v1/query", Method::POST, Engine("query")),
+        ("/loki/api/v1/labels", Method::GET, Engine("labels")),
+        ("/loki/api/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/loki/api/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        (
+            "/loki/api/v1/label/{name}/values",
+            Method::POST,
+            Engine("label_values"),
+        ),
+        ("/loki/api/v1/series", Method::GET, Engine("series")),
+        ("/loki/api/v1/series", Method::POST, Engine("series")),
+        ("/loki/api/v1/index/stats", Method::GET, Engine("stats")),
+        ("/loki/api/v1/index/stats", Method::POST, Engine("stats")),
+        ("/loki/api/v1/index/volume", Method::GET, Engine("volume")),
+        ("/loki/api/v1/index/volume", Method::POST, Engine("volume")),
+        ("/loki/api/v1/patterns", Method::GET, Engine("patterns")),
+        ("/loki/api/v1/patterns", Method::POST, Engine("patterns")),
+        (
+            "/loki/api/v1/detected_labels",
+            Method::GET,
+            Engine("detected_labels"),
+        ),
+        (
+            "/loki/api/v1/detected_labels",
+            Method::POST,
+            Engine("detected_labels"),
+        ),
+        (
+            "/loki/api/v1/detected_fields",
+            Method::GET,
+            Engine("detected_fields"),
+        ),
+        (
+            "/loki/api/v1/detected_fields",
+            Method::POST,
+            Engine("detected_fields"),
+        ),
+        (
+            "/loki/api/v1/detected_field/{name}/values",
+            Method::GET,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/loki/api/v1/detected_field/{name}/values",
+            Method::POST,
+            Engine("detected_field_values"),
+        ),
+    ]
+};
 
 /// The `/loki/api/v1/*` compat alias surface (docs/api.md §8.1, issue #14).
 /// Same handler fns, same method matrix as [`router`] — responses are
