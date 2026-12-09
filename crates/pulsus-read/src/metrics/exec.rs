@@ -758,14 +758,14 @@ impl MetricsEngine {
         }
     }
 
-    /// Issue #914: `note` for the withheld statement `sql`. Nothing on an
-    /// engine that sends.
-    fn note(&self, sql: &str, note: String) {
+    /// Issue #914: `note()` for the withheld statement `sql`. Nothing, and
+    /// no note made, on an engine that sends.
+    fn note(&self, sql: &str, note: impl FnOnce() -> String) {
         if self.dispatch.withholding() {
             self.notes
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push((sql.to_string(), note));
+                .push((sql.to_string(), note()));
         }
     }
 
@@ -4467,7 +4467,7 @@ impl MetricsEngine {
         );
         // Issue #914: the probe's names decide the fetch, and its note
         // says why the label cache could not answer.
-        self.note(&sql, format!("label cache cannot list: {reason:?}"));
+        self.note(&sql, || format!("label cache cannot list: {reason:?}"));
         self.lead();
         let rows: Vec<super::rows::MetricNameRow> = self.fetch_rows(sql).await?;
         if let Some(reason) = probe_fanout_bound(rows.len(), cap) {
