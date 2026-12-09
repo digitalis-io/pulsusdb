@@ -2862,6 +2862,75 @@ UNION ALL
         }
     }
 
+    /// **Addendum 2, F3 (issue #904 part 6): an instant run reads each
+    /// series' last sample**: on a one-point grid whose window is exactly the
+    /// lookback, both run builders read one `argMax` per series in place of
+    /// the coverage stage; any other grid keeps it.
+    #[test]
+    fn an_instant_run_reads_each_series_last_sample() {
+        let tenant = tenant_named("tnt-q");
+        let grid_of = |points: u32| Grid {
+            start_ms: 7_000_000_001,
+            step_ms: 60_000,
+            points,
+            lookback_ms: 300_000,
+        };
+        let renders = |grid: Grid, lo: i64| {
+            let hi = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
+            let by = Grouping {
+                without: false,
+                labels: vec!["k1".to_string()],
+            };
+            [
+                grouped_fetch_by_mem(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    "SELECT 2",
+                    "SELECT 1",
+                    Some(&by),
+                    false,
+                    grid,
+                    lo,
+                    hi,
+                    GroupedOp::Max,
+                    100,
+                ),
+                grouped_fetch(
+                    &tenant,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    &[],
+                    &[],
+                    grid,
+                    lo,
+                    hi,
+                    GroupedOp::Count,
+                ),
+            ]
+        };
+        let last = "argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65)";
+        let instant = grid_of(1);
+        for sql in renders(instant, instant.start_ms - instant.lookback_ms) {
+            assert!(
+                sql.contains(last)
+                    && sql.contains("WHERE NOT last.3")
+                    && !sql.contains("leadInFrame(ts"),
+                "{sql}"
+            );
+        }
+        let range = grid_of(61);
+        for sql in renders(range, range.start_ms - range.lookback_ms)
+            .into_iter()
+            .chain(renders(instant, instant.start_ms - instant.lookback_ms - 1))
+        {
+            assert!(
+                sql.contains("leadInFrame(ts") && !sql.contains("argMax((v, is_hist, stale)"),
+                "{sql}"
+            );
+        }
+    }
+
     /// **U2 (issue #904 part 6): a capped range statement reads its
     /// members from statement R**, for two tenants, each only its own;
     /// `range_aggregate_fetch` is unchanged.

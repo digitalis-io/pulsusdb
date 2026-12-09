@@ -1151,6 +1151,64 @@ async fn p6c_charges_are_todays() {
     fx.finish().await;
 }
 
+/// **P11 (issue #904 part 6, addendum 2): an instant run ends at a stale
+/// marker.** `p6_m{s="8"}` (`grp="0"`) takes a stale marker 30 s after its
+/// sample at one minute before the anchor; the instant 15 s before the
+/// anchor then finds the marker as that series' last sample, and drops it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p11_an_instant_run_ends_at_a_stale_marker() {
+    skip_unless_live!();
+    let fx = p6_fixture(&pulsus_testkit::test_db("pulsus_read_it_nameless_p11")).await;
+    exec(
+        &fx.admin,
+        &format!(
+            "INSERT INTO metric_landing (org_id, received_ms, kind, metric_name, fingerprint, \
+             unix_milli, value) VALUES ('', toUnixTimestamp64Milli(now64(3)), 0, 'p6_m', {}, {}, \
+             reinterpretAsFloat64(toUInt64(9218868437227405314)))",
+            p6_fingerprint(8),
+            fx.t_end - 30_000
+        ),
+    )
+    .await;
+    let at = fx.t_end - 15_000;
+    let p = MetricQueryParams {
+        start_ms: at,
+        end_ms: at,
+        step_ms: 0,
+        peer_view: None,
+    };
+    for query in [
+        r#"count by (grp) ({job="p6"})"#,
+        r#"max by (grp) ({job="p6"})"#,
+    ] {
+        let marker = fx.marker().await;
+        let on = run(&fx.pushed, query, &p)
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let statements = fx.statements_since(&marker).await;
+        let off = run(&fx.unpushed, query, &p)
+            .await
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        assert_eq!(statements.len(), 1, "{query}");
+        assert_eq!(
+            canonical_ordered(&on.result),
+            canonical_ordered(&off.result),
+            "{query}: the push on and off differ"
+        );
+        let got = floats(&on.result, at);
+        let grp0 = &got[&labels_of(&[("grp", "0")])][0].1;
+        if query.starts_with("count") {
+            let want = p6_expected("count_by_grp", "", &[(at, 1)]);
+            let want0 = want[&labels_of(&[("grp", "0")])][0].1;
+            assert_eq!(*grp0, want0 - 1.0, "{query}");
+        } else {
+            // `s="8"` is gone: the group's largest is `s="6"`'s.
+            assert_eq!(grp0.to_bits(), p6_value("", 6, 1).to_bits(), "{query}");
+        }
+    }
+    fx.finish().await;
+}
+
 /// **P6: a selector with a `__name__` matcher keeps the label cache.**
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6_a_name_matcher_keeps_the_label_cache() {
