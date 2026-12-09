@@ -224,6 +224,73 @@ mod tests {
         let _ = router();
     }
 
+    /// **U8 (issue #914 part 3)**: the listed routes are exactly these, each
+    /// on `GET` and `POST`; the live tail is not listed.
+    #[test]
+    fn explain_only_routes_are_exactly_these() {
+        use crate::middleware::Withholding;
+        use axum::http::Method;
+        const PATTERNS: [(&str, &str); 22] = [
+            ("/api/logs/v1/query_range", "query_range"),
+            ("/api/logs/v1/query", "query"),
+            ("/api/logs/v1/labels", "labels"),
+            ("/api/logs/v1/label/{name}/values", "label_values"),
+            ("/api/logs/v1/series", "series"),
+            ("/api/logs/v1/stats", "stats"),
+            ("/api/logs/v1/volume", "volume"),
+            ("/api/logs/v1/patterns", "patterns"),
+            ("/api/logs/v1/detected_labels", "detected_labels"),
+            ("/api/logs/v1/detected_fields", "detected_fields"),
+            (
+                "/api/logs/v1/detected_field/{name}/values",
+                "detected_field_values",
+            ),
+            ("/loki/api/v1/query_range", "query_range"),
+            ("/loki/api/v1/query", "query"),
+            ("/loki/api/v1/labels", "labels"),
+            ("/loki/api/v1/label/{name}/values", "label_values"),
+            ("/loki/api/v1/series", "series"),
+            ("/loki/api/v1/index/stats", "stats"),
+            ("/loki/api/v1/index/volume", "volume"),
+            ("/loki/api/v1/patterns", "patterns"),
+            ("/loki/api/v1/detected_labels", "detected_labels"),
+            ("/loki/api/v1/detected_fields", "detected_fields"),
+            (
+                "/loki/api/v1/detected_field/{name}/values",
+                "detected_field_values",
+            ),
+        ];
+        let mut want: Vec<String> = Vec::new();
+        for (pattern, name) in PATTERNS {
+            for method in [Method::GET, Method::POST] {
+                want.push(format!(
+                    "{method} {pattern} {:?}",
+                    Withholding::Engine(name)
+                ));
+                assert_eq!(
+                    crate::middleware::explain_only_route(pattern, &method),
+                    Some(Withholding::Engine(name)),
+                    "{method} {pattern}"
+                );
+            }
+        }
+        want.sort();
+        let mut got: Vec<String> = EXPLAIN_ONLY_ROUTES
+            .iter()
+            .map(|(p, m, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        got.sort();
+        assert_eq!(got.len(), 44);
+        assert_eq!(got, want);
+        for tail in ["/api/logs/v1/tail", "/loki/api/v1/tail"] {
+            assert_eq!(
+                crate::middleware::explain_only_route(tail, &Method::GET),
+                None,
+                "{tail}"
+            );
+        }
+    }
+
     #[test]
     fn compat_router_constructs_without_panicking() {
         let _ = compat_router();

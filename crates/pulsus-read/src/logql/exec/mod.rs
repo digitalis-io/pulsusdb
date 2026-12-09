@@ -71,6 +71,8 @@ use crate::canonical_labels::parse_canonical_labels;
 
 mod detected_reads;
 mod discovery;
+#[cfg(test)]
+mod explain_only_tests;
 mod explain_read;
 mod fetch;
 mod metric;
@@ -230,6 +232,11 @@ pub struct AggCapOverrides {
 }
 
 impl LogQlEngine {
+    /// Issue #914: what this engine withheld since the last take, emptied.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        crate::logql::WithheldRun::default()
+    }
+
     pub fn new(client: ChClient, config: EngineConfig, tenant: Tenant) -> Self {
         Self {
             client,
