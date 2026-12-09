@@ -166,7 +166,205 @@ pub(crate) fn router() -> Router<AppState> {
 
 /// Issue #914: the routes of this surface that answer
 /// `X-Pulsus-Explain: only`.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::Engine;
+    use axum::http::Method;
+    &[
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/ProfileTypes",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/LabelNames",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/LabelValues",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/Series",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/SelectMergeStacktraces",
+            Method::POST,
+            Engine("merge"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/SelectSeries",
+            Method::POST,
+            Engine("select_series"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/Diff",
+            Method::POST,
+            Engine("diff"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/SelectHeatmap",
+            Method::POST,
+            Engine("heatmap"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/SelectMergeProfile",
+            Method::POST,
+            Engine("pprof"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/GetProfileStats",
+            Method::POST,
+            Engine("stats"),
+        ),
+        (
+            "/api/profiles/v1/settings.v1.SettingsService/Get",
+            Method::POST,
+            Engine("settings"),
+        ),
+        (
+            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Get",
+            Method::POST,
+            Engine("adhoc"),
+        ),
+        (
+            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Diff",
+            Method::POST,
+            Engine("adhoc"),
+        ),
+        (
+            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/List",
+            Method::POST,
+            Engine("uploads"),
+        ),
+        (
+            "/api/profiles/v1/querier.v1.QuerierService/AnalyzeQuery",
+            Method::POST,
+            Engine("analyze_query"),
+        ),
+        (
+            "/querier.v1.QuerierService/ProfileTypes",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/querier.v1.QuerierService/LabelNames",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/querier.v1.QuerierService/LabelValues",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/querier.v1.QuerierService/Series",
+            Method::POST,
+            Engine("catalogue"),
+        ),
+        (
+            "/querier.v1.QuerierService/SelectMergeStacktraces",
+            Method::POST,
+            Engine("merge"),
+        ),
+        (
+            "/querier.v1.QuerierService/SelectSeries",
+            Method::POST,
+            Engine("select_series"),
+        ),
+        (
+            "/querier.v1.QuerierService/Diff",
+            Method::POST,
+            Engine("diff"),
+        ),
+        (
+            "/querier.v1.QuerierService/SelectHeatmap",
+            Method::POST,
+            Engine("heatmap"),
+        ),
+        (
+            "/querier.v1.QuerierService/SelectMergeProfile",
+            Method::POST,
+            Engine("pprof"),
+        ),
+        (
+            "/querier.v1.QuerierService/GetProfileStats",
+            Method::POST,
+            Engine("stats"),
+        ),
+        (
+            "/settings.v1.SettingsService/Get",
+            Method::POST,
+            Engine("settings"),
+        ),
+        (
+            "/adhocprofiles.v1.AdHocProfileService/Get",
+            Method::POST,
+            Engine("adhoc"),
+        ),
+        (
+            "/adhocprofiles.v1.AdHocProfileService/Diff",
+            Method::POST,
+            Engine("adhoc"),
+        ),
+        (
+            "/adhocprofiles.v1.AdHocProfileService/List",
+            Method::POST,
+            Engine("uploads"),
+        ),
+        (
+            "/querier.v1.QuerierService/AnalyzeQuery",
+            Method::POST,
+            Engine("analyze_query"),
+        ),
+        ("/api/profiles/v1/types", Method::GET, Engine("catalogue")),
+        (
+            "/api/profiles/v1/label/{name}/values",
+            Method::GET,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/label-values",
+            Method::GET,
+            Engine("catalogue"),
+        ),
+        (
+            "/api/profiles/v1/pyroscope/label-values",
+            Method::GET,
+            Engine("catalogue"),
+        ),
+        ("/pyroscope/label-values", Method::GET, Engine("catalogue")),
+        ("/api/profiles/v1/labels", Method::GET, Engine("catalogue")),
+        ("/api/profiles/v1/labels", Method::POST, Engine("catalogue")),
+        ("/api/profiles/v1/series", Method::GET, Engine("catalogue")),
+        ("/api/profiles/v1/series", Method::POST, Engine("catalogue")),
+        ("/api/profiles/v1/merge", Method::GET, Engine("merge")),
+        (
+            "/api/profiles/v1/select_series",
+            Method::GET,
+            Engine("select_series"),
+        ),
+        ("/api/profiles/v1/export", Method::GET, Engine("pprof")),
+        ("/api/profiles/v1/render", Method::GET, Engine("render")),
+        (
+            "/api/profiles/v1/pyroscope/render",
+            Method::GET,
+            Engine("render"),
+        ),
+        ("/pyroscope/render", Method::GET, Engine("render")),
+        ("/api/profiles/v1/render-diff", Method::GET, Engine("diff")),
+        (
+            "/api/profiles/v1/pyroscope/render-diff",
+            Method::GET,
+            Engine("diff"),
+        ),
+        ("/pyroscope/render-diff", Method::GET, Engine("diff")),
+        ("/api/profiles/v1/stats", Method::GET, Engine("stats")),
+    ]
+};
 
 /// The compat surface: the Connect paths at the root, and the render
 /// routes under `/pyroscope`. Mounting it is `crate::compat::apply_aliases`'s
@@ -397,6 +595,7 @@ mod tests {
             .as_millis() as i64;
         let (from_ms, until_ms) = (now_ms - 3_600_000, now_ms);
         let cpu = "process_cpu:cpu:nanoseconds:cpu:nanoseconds";
+        const ADHOC_ID: &str = "0190f5a4-1b7e-7cc0-8000-000000000001";
         let query = format!("{cpu}%7B%7D");
         let select = serde_json::json!({
             "profileTypeID": cpu,
@@ -411,15 +610,21 @@ mod tests {
                     "name": "service_name", "start": from_ms, "end": until_ms
                 }),
                 ("catalogue", _) => window,
-                ("merge" | "pprof" | "heatmap", _) => select.clone(),
+                ("merge" | "pprof", _) => select.clone(),
                 ("select_series", _) => {
                     let mut b = select.clone();
                     b["step"] = serde_json::json!(15);
                     b
                 }
+                ("heatmap", _) => {
+                    let mut b = select.clone();
+                    b["step"] = serde_json::json!(15);
+                    b["queryType"] = serde_json::json!(1);
+                    b
+                }
                 ("diff", _) => serde_json::json!({"left": select, "right": select}),
-                ("adhoc", "Get") => serde_json::json!({"id": "x"}),
-                ("adhoc", _) => serde_json::json!({"leftId": "x", "rightId": "y"}),
+                ("adhoc", "Get") => serde_json::json!({"id": ADHOC_ID}),
+                ("adhoc", _) => serde_json::json!({"leftId": ADHOC_ID, "rightId": ADHOC_ID}),
                 _ => serde_json::json!({}),
             }
         };
@@ -443,8 +648,10 @@ mod tests {
             let router = router.clone();
             async move {
                 let mut req = Request::builder().method(method).uri(path.as_str());
-                if method == "POST" {
+                if method == "POST" && path.contains("Service/") {
                     req = req.header("content-type", "application/json");
+                } else if method == "POST" {
+                    req = req.header("content-type", "application/x-www-form-urlencoded");
                 }
                 if only {
                     req = req.header("x-pulsus-explain", "only");
@@ -461,6 +668,7 @@ mod tests {
             }
         };
         let before = stub.arrived();
+        let mut failed: Vec<String> = Vec::new();
         for (method, pattern, name) in listed() {
             let path = pattern.replace("{name}", "service_name");
             let (path, body) = if method == "POST" && pattern.contains("Service/") {
@@ -474,16 +682,13 @@ mod tests {
                 )
             };
             let (status, text) = send(method, path.clone(), body, true).await;
-            assert_eq!(
-                status,
-                axum::http::StatusCode::OK,
-                "{method} {path}: {text}"
-            );
-            assert!(
-                text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#),
-                "{method} {path}: {text}"
-            );
+            if status != axum::http::StatusCode::OK
+                || !text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#)
+            {
+                failed.push(format!("{method} {path}: {status} {text}"));
+            }
         }
+        assert_eq!(failed, Vec::<String>::new(), "not the explain envelope");
         assert_eq!(
             stub.arrived(),
             before,

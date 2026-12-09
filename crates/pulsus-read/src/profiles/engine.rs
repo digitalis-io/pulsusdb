@@ -241,9 +241,14 @@ impl ProfilesEngine {
         self
     }
 
-    /// Issue #914: what this engine withheld since the last take, emptied.
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its one statement, or none. Profile reads keep no explain and no
+    /// statement of theirs decides what is sent next.
     pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
-        crate::logql::WithheldRun::default()
+        crate::logql::WithheldRun {
+            statements: self.dispatch.take_withheld(),
+            ..Default::default()
+        }
     }
 
     /// The first server failure this engine's reads met.

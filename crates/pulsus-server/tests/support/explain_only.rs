@@ -148,11 +148,20 @@ pub fn undetermined(e: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Two setting values are equal: as text, or as decimals when either holds
-/// a `.` (the query log keeps `30.000` as `30`).
+/// Two setting values are equal: as text, as booleans (the query log
+/// keeps `false` as `0`), or as decimals when either holds a `.` (the query
+/// log keeps `30.000` as `30`).
 fn same_value(a: &str, b: &str) -> bool {
     if a == b {
         return true;
+    }
+    let boolean = |v: &str| match v {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    };
+    if let (Some(x), Some(y)) = (boolean(a), boolean(b)) {
+        return x == y;
     }
     if a.contains('.') || b.contains('.') {
         return matches!((a.parse::<f64>(), b.parse::<f64>()), (Ok(x), Ok(y)) if x == y);

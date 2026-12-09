@@ -1881,6 +1881,13 @@ Messages, with their JSON names (proto3 JSON: a field at its default is omitted,
 - **`render-diff`** answers the `Diff` of the two selections, both trimmed with the one `max-nodes`, as `render`'s object with `"format":"double"`, `timeline` and `groups` `null`, and `leftTicks` and `rightTicks`, each omitted at 0. Two different types are `invalid_argument` `profile types must match`.
 - **`label-values`** answers a JSON array of strings, or `null` when there is none: for `__name__` the profile types' ids over the last hour, for any other label its values over the last hour with no matchers. The reference answers `400` for every label but `__name__`, as recorded in [reference-defects-we-do-not-copy.md](reference-defects-we-do-not-copy.md) §49.
 
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every method and route of this section but
+`SettingsService/Set`, `SettingsService/Delete`, `AdHocProfileService/Upload`, `RecordingRulesService` and
+`VCSService`, on both Connect prefixes. Each request lists its one statement, or none when its window ends before
+the lookback limit or the method reads nothing (`AnalyzeQuery`), and the answer is JSON whatever the request's codec. Its stage is
+named `catalogue`, `merge`, `select_series`, `diff`, `heatmap`, `pprof`, `render`, `stats`, `settings`, `adhoc`
+or `uploads`.
+
 ### 5.1 Pointing the profiles datasource and the exploration app at PulsusDB
 
 Neither needs `PULSUS_COMPAT_ENDPOINTS`. The exploration app sends every call through the datasource.
