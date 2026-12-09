@@ -43,6 +43,26 @@ use crate::logql::exec::escape_query_placeholders;
 
 use super::tenant_scope::TenantTerm;
 
+/// Issue #914: a statement's failure, telling one the dispatcher's own
+/// checks refused before it was sent from one met once it was.
+#[derive(Debug)]
+pub(super) enum StatementError {
+    /// Refused by the checks made before a statement is sent: its text
+    /// size or its tenant scope. Nothing was sent.
+    Unsent(ReadError),
+    /// Met once the statement was sent.
+    Sent(ReadError),
+}
+
+impl StatementError {
+    /// The failure as the read path reports it.
+    pub(super) fn into_read_error(self) -> ReadError {
+        match self {
+            Self::Unsent(e) | Self::Sent(e) => e,
+        }
+    }
+}
+
 /// The traces read path's ClickHouse handle. Construct one per
 /// [`super::exec::TraceEngine`]; the wrapped client is never handed out.
 ///
@@ -71,9 +91,9 @@ pub(super) struct TraceDispatch {
     /// TEST SEAM (issue #914): see [`Self::checks`].
     #[cfg(test)]
     checks: std::sync::atomic::AtomicUsize,
-    /// Issue #914: the last statement was refused by the checks made
-    /// before a statement is sent ([`Self::take_refused`]).
-    refused: std::sync::atomic::AtomicBool,
+    /// TEST SEAM (issue #914): see [`Self::calls`].
+    #[cfg(test)]
+    calls: std::sync::atomic::AtomicUsize,
     /// TEST SEAM (issue #914): the tenant-scope check refuses every
     /// statement ([`Self::refuse_tenant_scope`]).
     #[cfg(test)]
@@ -93,7 +113,8 @@ impl TraceDispatch {
             lead: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             checks: std::sync::atomic::AtomicUsize::new(0),
-            refused: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             refuse_tenant: std::sync::atomic::AtomicBool::new(false),
             tables,
@@ -109,12 +130,16 @@ impl TraceDispatch {
 
     /// Issue #914: whether this dispatcher's client withholds.
     pub(super) fn withholding(&self) -> bool {
+        #[cfg(test)]
+        self.called();
         self.client.withholding()
     }
 
     /// Issue #914: the statement about to be read is a lead: its rows
     /// decide what is sent next. Nothing on a client that sends.
     pub(super) fn lead(&self) {
+        #[cfg(test)]
+        self.called();
         if self.client.withholding() {
             self.lead.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -122,12 +147,16 @@ impl TraceDispatch {
 
     /// Issue #914: whether a lead was marked since the last take, cleared.
     pub(super) fn take_lead(&self) -> bool {
+        #[cfg(test)]
+        self.called();
         self.lead.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Issue #914: the statements this dispatcher's client withheld since
     /// the last take, emptied.
     pub(super) fn take_withheld(&self) -> Vec<pulsus_clickhouse::WithheldStatement> {
+        #[cfg(test)]
+        self.called();
         self.client.take_withheld()
     }
 
@@ -167,12 +196,32 @@ impl TraceDispatch {
         R: ChRow,
         F: FnOnce(ChError) -> ReadError,
     {
-        let sql = self.checked(sql)?;
+        self.statement_stream(sql, settings, map_err)
+            .await
+            .map_err(StatementError::into_read_error)
+    }
+
+    /// [`Self::query_stream`], its error telling a statement the checks
+    /// refused before it was sent from one that failed once sent (issue
+    /// #914: a refused statement is not listed).
+    pub(super) async fn statement_stream<'a, R, F>(
+        &'a self,
+        sql: &str,
+        settings: &QuerySettings,
+        map_err: F,
+    ) -> Result<ChRowStream<'a, R>, StatementError>
+    where
+        R: ChRow,
+        F: FnOnce(ChError) -> ReadError,
+    {
+        #[cfg(test)]
+        self.called();
+        let sql = self.checked(sql).map_err(StatementError::Unsent)?;
         let settings = self.stamped(settings);
         self.client
             .query_stream::<R>(&sql, &settings)
             .await
-            .map_err(map_err)
+            .map_err(|e| StatementError::Sent(map_err(e)))
     }
 
     /// `sql` as it would be sent, or the refusal it meets before it is
@@ -183,33 +232,21 @@ impl TraceDispatch {
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sql = escape_query_placeholders(sql);
-        let checked = crate::querytext::ensure_query_text_fits(&sql)
-            .map_err(ReadError::QueryTooBroad)
-            .and_then(|()| {
-                #[cfg(test)]
-                if self
-                    .refuse_tenant
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return Err(ReadError::Clickhouse(ChError::Decode(
-                        "statement not tenant-scoped: the test's refusal".to_string(),
-                    )));
-                }
-                super::tenant_scope::check(&sql, &self.term, &self.tables)
-                    .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))
-            });
-        if checked.is_err() {
-            self.refused
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::querytext::ensure_query_text_fits(&sql).map_err(ReadError::QueryTooBroad)?;
+        #[cfg(test)]
+        if self
+            .refuse_tenant
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(ReadError::Clickhouse(ChError::Decode(
+                "statement not tenant-scoped: the test's refusal".to_string(),
+            )));
         }
-        checked.map(|()| sql)
-    }
-
-    /// Issue #914: whether a statement was refused by the checks made
-    /// before a statement is sent since the last take, cleared.
-    pub(super) fn take_refused(&self) -> bool {
-        self.refused
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        // Issue #738: a statement that reads a trace table without the
+        // request's tenant term is refused here, and never sent.
+        super::tenant_scope::check(&sql, &self.term, &self.tables)
+            .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))?;
+        Ok(sql)
     }
 
     /// TEST SEAM (issue #914): from now on the tenant-scope check refuses
@@ -224,7 +261,13 @@ impl TraceDispatch {
     /// dispatcher's per-statement methods.
     #[cfg(test)]
     pub(super) fn calls(&self) -> usize {
-        0
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn called(&self) {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// TEST SEAM (issue #914): how many statements [`Self::checked`]

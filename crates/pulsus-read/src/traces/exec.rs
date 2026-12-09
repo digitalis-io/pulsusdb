@@ -62,6 +62,7 @@ use super::values::{GroupCardinalityCounter, SpanSetGroup, SpanSummary};
 use super::window_sql::WindowSql;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::explain::PlanExplain;
+use crate::traces::dispatch::StatementError;
 
 /// Response cap for the §4.3 tag-names read (`GET /api/traces/v1/tags`,
 /// issue #58) — a documented constant (docs/api.md §4.3; promoted to
@@ -1285,7 +1286,11 @@ impl TraceEngine {
         let mut charged = 0usize;
         match self.statement_rows(&stmt, &mut budget, &mut charged).await {
             Ok(rows) => rows.decode(&stmt, request.limit, &mut budget, self.config.max_series),
-            Err(e) => Err(newest_first::statement_error(&stmt, e, &self.config)),
+            Err(e) => Err(newest_first::statement_error(
+                &stmt,
+                e.into_read_error(),
+                &self.config,
+            )),
         }
     }
 
@@ -1335,7 +1340,9 @@ impl TraceEngine {
     /// for every read this module issues.
     ///
     /// **Issue #57 re-audit:** `mapper` is the caller's error mapping; the
-    /// search statement passes [`map_search_statement_error`].
+    /// search statement passes [`map_search_statement_error`]. A statement
+    /// the dispatcher's checks refused before it was sent comes back
+    /// [`StatementError::Unsent`] (issue #914).
     ///
     /// **If the returned `Vec` is NOT your retained form, use
     /// [`Self::stream_rows_charged`] instead** (issue #351 review 2). A
@@ -1352,7 +1359,7 @@ impl TraceEngine {
         charged: &mut usize,
         mapper: fn(ChError, &TraceReadConfig) -> ReadError,
         cost: F,
-    ) -> Result<Vec<R>, ReadError> {
+    ) -> Result<Vec<R>, StatementError> {
         let mut rows = Vec::new();
         {
             let mut sink = FnRowSink {
@@ -1388,17 +1395,17 @@ impl TraceEngine {
         charged: &mut usize,
         mapper: fn(ChError, &TraceReadConfig) -> ReadError,
         sink: &mut impl ChargedRowSink<R>,
-    ) -> Result<(), ReadError> {
+    ) -> Result<(), StatementError> {
         let mut stream = self
             .dispatch
-            .query_stream::<R, _>(sql, settings, |e| mapper(e, &self.config))
+            .statement_stream::<R, _>(sql, settings, |e| mapper(e, &self.config))
             .await?;
         while let Some(row) = stream.next().await {
-            let row = row.map_err(|e| mapper(e, &self.config))?;
+            let row = row.map_err(|e| StatementError::Sent(mapper(e, &self.config)))?;
             // Price, charge, THEN hand over — the order is the invariant
             // the sink trait exists to make structural.
             let bytes = sink.cost(&row);
-            budget.charge(bytes)?;
+            budget.charge(bytes).map_err(StatementError::Sent)?;
             *charged += bytes;
             sink.accept(row);
         }
