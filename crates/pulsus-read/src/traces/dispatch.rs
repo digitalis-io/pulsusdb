@@ -71,6 +71,13 @@ pub(super) struct TraceDispatch {
     /// TEST SEAM (issue #914): see [`Self::checks`].
     #[cfg(test)]
     checks: std::sync::atomic::AtomicUsize,
+    /// Issue #914: the last statement was refused by the checks made
+    /// before a statement is sent ([`Self::take_refused`]).
+    refused: std::sync::atomic::AtomicBool,
+    /// TEST SEAM (issue #914): the tenant-scope check refuses every
+    /// statement ([`Self::refuse_tenant_scope`]).
+    #[cfg(test)]
+    refuse_tenant: std::sync::atomic::AtomicBool,
     /// The trace tables [`Self::term`] is checked on: the ten trace tables
     /// and each configured routed name.
     tables: Vec<String>,
@@ -86,6 +93,9 @@ impl TraceDispatch {
             lead: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             checks: std::sync::atomic::AtomicUsize::new(0),
+            refused: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refuse_tenant: std::sync::atomic::AtomicBool::new(false),
             tables,
         }
     }
@@ -173,10 +183,41 @@ impl TraceDispatch {
         self.checks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sql = escape_query_placeholders(sql);
-        crate::querytext::ensure_query_text_fits(&sql).map_err(ReadError::QueryTooBroad)?;
-        super::tenant_scope::check(&sql, &self.term, &self.tables)
-            .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))?;
-        Ok(sql)
+        let checked = crate::querytext::ensure_query_text_fits(&sql)
+            .map_err(ReadError::QueryTooBroad)
+            .and_then(|()| {
+                #[cfg(test)]
+                if self
+                    .refuse_tenant
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(ReadError::Clickhouse(ChError::Decode(
+                        "statement not tenant-scoped: the test's refusal".to_string(),
+                    )));
+                }
+                super::tenant_scope::check(&sql, &self.term, &self.tables)
+                    .map_err(|m| ReadError::Clickhouse(ChError::Decode(m)))
+            });
+        if checked.is_err() {
+            self.refused
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        checked.map(|()| sql)
+    }
+
+    /// Issue #914: whether a statement was refused by the checks made
+    /// before a statement is sent since the last take, cleared.
+    pub(super) fn take_refused(&self) -> bool {
+        self.refused
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// TEST SEAM (issue #914): from now on the tenant-scope check refuses
+    /// every statement, as it refuses one without the request's term.
+    #[cfg(test)]
+    pub(super) fn refuse_tenant_scope(&self) {
+        self.refuse_tenant
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// TEST SEAM (issue #914): how many statements [`Self::checked`]

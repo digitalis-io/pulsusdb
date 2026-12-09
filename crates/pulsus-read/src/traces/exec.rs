@@ -3462,7 +3462,7 @@ mod tests {
         use super::super::*;
         use super::cfg;
         use crate::metrics::pass_failure_tests::stub_client;
-        use crate::metrics::stub_server::{Mode, StubServer};
+        use crate::metrics::stub_server::{Mode, Reply, StubServer};
         use pulsus_clickhouse::ChError;
 
         const T: i64 = 1_765_000_000_000_000_000;
@@ -3686,19 +3686,20 @@ mod tests {
                 run.statements[0].sql == whole.sql(),
                 "U9: the listed statement is the whole-window statement"
             );
+            assert!(
+                e.stages[0].sql == whole.sql(),
+                "U9: the stage carries the whole-window statement"
+            );
             assert!(!run.lead, "U9: the whole-window statement is the last");
             assert_eq!(stub.arrived(), a0, "U9: nothing reached the server");
         }
 
-        /// **U10 (part 4 code review r2)**: a plain sliced search checks
-        /// each statement it sends once, as before this part: its first
-        /// slice is checked once, by the send.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn u10_a_plain_sliced_search_checks_each_statement_once() {
-            let stub = StubServer::start(Mode::Code(60));
-            let client = stub_client(&[&stub]).await;
-            let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
-            let engine = TraceEngine::new(client, cfg(), tenant);
+        /// A search request for `{resource.service.name="api"}` over
+        /// `T - window_ns .. T`, planned for `tenant`.
+        fn api_search(
+            tenant: &crate::traces::tenant_scope::TenantTerm,
+            window_ns: i64,
+        ) -> crate::traces::spans::search::SearchRequest {
             let config = cfg();
             let query = pulsus_traceql::parse(r#"{resource.service.name="api"}"#).expect("parses");
             let tables = crate::traces::spans::metrics::StatementTables {
@@ -3707,12 +3708,12 @@ mod tests {
                 resources: &config.resources_table,
                 traces: &config.traces_table,
                 indexed: &[],
-                tenant: &engine.tenant,
+                tenant,
             };
-            let request = crate::traces::spans::search::plan_search_request(
+            crate::traces::spans::search::plan_search_request(
                 &query,
                 &crate::traces::spans::search::SearchParams {
-                    start_ns: T - HOUR,
+                    start_ns: T - window_ns,
                     end_ns: T,
                     limit: 20,
                     spss: 3,
@@ -3720,12 +3721,97 @@ mod tests {
                 &tables,
                 config.max_depth,
             )
-            .expect("plans");
-            let a0 = stub.arrived();
+            .expect("plans")
+        }
+
+        /// One `SearchTraceRow` as RowBinary, and its header: a trace with
+        /// no matching span listed.
+        fn one_trace_row() -> crate::metrics::stub_server::Reply {
+            let mut row = vec![0u8; 16];
+            row.extend_from_slice(&[0, 0]);
+            row.extend_from_slice(&[0u8; 8 * 3]);
+            row.extend_from_slice(&[0u8; 8]);
+            row.push(0);
+            crate::metrics::stub_server::Reply::Rows(
+                vec![
+                    ("trace_id", "FixedString(16)"),
+                    ("root_service", "String"),
+                    ("root_name", "String"),
+                    ("start_ns", "Int64"),
+                    ("duration_ns", "Int64"),
+                    ("last", "Int64"),
+                    ("matched", "UInt64"),
+                    (
+                        "spans",
+                        "Array(Tuple(FixedString(8), Int64, Int64, String, \
+                         Array(Tuple(UInt8, String, String))))",
+                    ),
+                ],
+                row,
+            )
+        }
+
+        /// **U10 (part 4 code review r2, r3)**: a plain sliced search
+        /// checks each statement it sends once, as before this part, on the
+        /// path with the header and the path without it, and on a later
+        /// slice: the first slice answers one trace of the 20 asked, over a
+        /// day that is 288 slices, so the second slice is sent; it answers
+        /// an error.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u10_a_plain_sliced_search_checks_each_statement_once() {
+            for explained in [true, false] {
+                let stub = StubServer::start(Mode::Script(vec![one_trace_row(), Reply::Code(60)]));
+                let client = stub_client(&[&stub]).await;
+                let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
+                let engine = TraceEngine::new(client, cfg(), tenant);
+                let request = api_search(&engine.tenant, 24 * HOUR);
+                let a0 = stub.arrived();
+                let checks0 = engine.dispatch.checks();
+                let failed = if explained {
+                    engine.search_routed_explained(&request).await.is_err()
+                } else {
+                    engine.search_routed(&request).await.is_err()
+                };
+                assert!(
+                    failed,
+                    "explained {explained}: the second slice is answered an error"
+                );
+                assert_eq!(
+                    stub.arrived(),
+                    a0 + 2,
+                    "explained {explained}: two slices are sent"
+                );
+                assert_eq!(
+                    engine.dispatch.checks() - checks0,
+                    2,
+                    "explained {explained}: one check for each statement"
+                );
+            }
+        }
+
+        /// **U11 (part 4 code review r3)**: a slice the tenant-scope check
+        /// refuses before it is sent records no stage and no lead.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u11_a_slice_refused_for_tenant_scope_is_not_listed() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            engine.dispatch.refuse_tenant_scope();
+            let request = api_search(&engine.tenant, HOUR);
             let r = engine.search_routed_explained(&request).await;
-            assert!(r.is_err(), "the stub answers the slice with an error");
-            assert_eq!(stub.arrived(), a0 + 1, "the first slice is sent");
-            assert_eq!(engine.dispatch.checks(), 1, "one check for one statement");
+            assert!(
+                matches!(r, Err(ReadError::Clickhouse(ChError::Decode(_)))),
+                "U11: refused for its tenant scope: {r:?}"
+            );
+            let run = engine.take_explain_only();
+            assert!(run.statements.is_empty(), "U11: {run:?}");
+            let stages: Vec<&str> = run
+                .explain
+                .as_ref()
+                .map(|e| e.stages.iter().map(|st| st.name).collect())
+                .unwrap_or_default();
+            assert!(stages.is_empty(), "U11: no stage: {stages:?}");
+            assert!(!run.lead, "U11: no lead");
+            assert_eq!(stub.arrived(), a0, "U11: nothing reached the server");
         }
 
         /// **U5**: tag names, one final statement, no explain.
