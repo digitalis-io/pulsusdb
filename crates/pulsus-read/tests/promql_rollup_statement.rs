@@ -694,25 +694,144 @@ fn median(xs: &[u64]) -> f64 {
     }
 }
 
-const ROUNDS: usize = 9;
+/// The rounds whose bytes are compared: the first nine pairs, addendum 1's
+/// rule, which addendum 2 keeps. More pairs would widen before's spread and
+/// let a steady increase through.
+const BYTE_ROUNDS: usize = 9;
+
+/// Whether `pairs` of `(before, after)` bytes, in round order, show an
+/// increase: over the first [`BYTE_ROUNDS`] pairs, the median after above
+/// the median before plus before's own spread (max − min).
+fn bytes_grew(pairs: &[(u64, u64)]) -> bool {
+    let first = &pairs[..BYTE_ROUNDS];
+    let before: Vec<u64> = first.iter().map(|(b, _)| *b).collect();
+    let after: Vec<u64> = first.iter().map(|(_, a)| *a).collect();
+    let spread = before.iter().max().unwrap() - before.iter().min().unwrap();
+    median(&after) > median(&before) + spread as f64
+}
+
+/// A steady +8 bytes fails although a later before round read B + 8: the
+/// first nine before readings are B, one of the next six is B + 8, and
+/// every after reading is its paired before plus 8 (code review fix2 r1).
+#[test]
+fn a_steady_increase_fails_the_bytes_rule() {
+    const B: u64 = 41_217_860;
+    let before: Vec<u64> = (0..15).map(|i| if i == 11 { B + 8 } else { B }).collect();
+    let pairs: Vec<(u64, u64)> = before.iter().map(|b| (*b, b + 8)).collect();
+    assert!(bytes_grew(&pairs), "a steady +8 must fail: {pairs:?}");
+    let same: Vec<(u64, u64)> = before.iter().map(|b| (*b, *b)).collect();
+    assert!(!bytes_grew(&same), "equal bytes must pass: {same:?}");
+}
+
+/// Rounds of (before, after) per query; a row the first rounds leave
+/// undecided is measured again alone at [`RERUN_ROUNDS`] (addendum 2).
+const ROUNDS: usize = 15;
+const RERUN_ROUNDS: usize = 30;
+
+/// The timed rows of the gate, both states together: per state the pooled
+/// planning row, 7 local CPU rows and Q1 `_dist`'s CPU (addendum 2).
+const TIMED_ROWS: u64 = 18;
+
+/// The local queries and Q1 through `_dist`, the gate's named queries.
+const LOCAL: [&str; 7] = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q7", "Q8"];
+
+/// Each named query's after statement has at most these `SELECT`s and
+/// `->` (addendum 2): what the builder renders, so a statement that grows
+/// fails without timing.
+fn shape_ceiling(q: &str) -> (usize, usize) {
+    match q {
+        "Q1" | "Q2" | "Q8" => (20, 16),
+        "Q3" | "Q4" | "Q7" => (20, 19),
+        "Q5" => (17, 14),
+        other => panic!("no query {other}"),
+    }
+}
+
+/// The interval rank of addendum 2: the largest `k` with
+/// `P(Binomial(n, ½) ≤ k − 1) ≤ 0.05 / (2 × TIMED_ROWS)`, so that equal
+/// statements put any one row's interval wholly on one side of 1 with
+/// probability at most 0.05 / 18.
+fn interval_rank(n: usize) -> usize {
+    let n = n as u32;
+    let choose = |n: u32, i: u32| -> u128 {
+        (0..i).fold(1u128, |c, j| c * u128::from(n - j) / u128::from(j + 1))
+    };
+    let total = 1u128 << n;
+    let mut k = 0;
+    for j in 1..=n / 2 {
+        let below: u128 = (0..j).map(|i| choose(n, i)).sum();
+        // below / total <= 0.05 / (2 m), in integers.
+        if below * 2 * u128::from(TIMED_ROWS) * 100 <= 5 * total {
+            k = j as usize;
+        }
+    }
+    k
+}
+
+/// One timed row's verdict over its paired ratios `after_i / before_i`.
+enum Verdict {
+    Pass,
+    Fail,
+    Undecided,
+}
+
+/// The sorted ratios' interval `(k-th smallest, k-th largest)` and its
+/// verdict against `ceiling`.
+fn decide(ratios: &[f64], ceiling: f64) -> (Verdict, usize, f64, f64) {
+    let mut s = ratios.to_vec();
+    s.sort_by(f64::total_cmp);
+    let k = interval_rank(s.len());
+    let (lo, hi) = (s[k - 1], s[s.len() - k]);
+    let v = if hi <= ceiling {
+        Verdict::Pass
+    } else if lo > ceiling {
+        Verdict::Fail
+    } else {
+        Verdict::Undecided
+    };
+    (v, k, lo, hi)
+}
+
+fn median_f(xs: &[f64]) -> f64 {
+    let mut s = xs.to_vec();
+    s.sort_by(f64::total_cmp);
+    let n = s.len();
+    if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    }
+}
+
+/// The interval ranks addendum 2 names.
+#[test]
+fn the_interval_rank_is_the_addendums() {
+    assert_eq!(interval_rank(15), 2);
+    assert_eq!(interval_rank(30), 7);
+}
 
 /// **C1 (issue #967): the level statement spends less CPU**, and reads no
-/// more. Each named query, 9 rounds of (before, after) alternating after one
-/// warm-up each, read back from `system.query_log`. On every query, local:
-/// median planning (the four phase counters' medians, summed) after at most
-/// 0.85 of before, median total CPU after at most before. Q1 through
-/// `_dist`: median total CPU after at most 0.80 of before. `read_rows` the
-/// same on every round. `read_bytes`, every query and path: the median
-/// after at most the median before plus before's own spread (max − min of
-/// its 9 rounds), which is exact wherever the unchanged statement read the
-/// same bytes every round. Which statements' bytes vary from run to run
-/// depends on how the rows sit in parts, so no query is held to per-round
-/// equality (addendum 1 and its note). The plan's r1 text, with
-/// `t_last > 0` in the instant scan's `WHERE`, read 323,993 bytes on Q5
-/// against today's 287,561 (+12.7 %); a steady increase like that moves the
-/// median and fails. Each on both fixtures: merged, and in several active
-/// parts per partition with merges stopped, the layout recent data is read
-/// in.
+/// more (plan 6.3, addenda 1 and 2). Each fixture, merged and in several
+/// active parts per partition with merges stopped:
+///
+/// - every run, no timing: each named query's after statement has at most
+///   the `SELECT`s and `->` the builder renders ([`shape_ceiling`]);
+/// - 15 rounds of (before, after) alternating per query after one warm-up
+///   each, read back from `system.query_log`. `read_rows` the same in every
+///   round; `read_bytes`, over the first nine pairs (addendum 1's nine-round
+///   rule): the median after at most the median before plus before's own
+///   spread, exact wherever the unchanged statement read the
+///   same bytes every round (addendum 1). The plan's r1 text, with
+///   `t_last > 0` in the instant scan's `WHERE`, read 323,993 bytes on Q5
+///   against today's 287,561 (+12.7 %); a steady increase like that moves
+///   the median and fails;
+/// - the timed rows, each judged on its own paired ratios `after_i /
+///   before_i`: pooled planning (the four phase counters summed over the 7
+///   local queries, per round) at most 0.85; CPU per local query at most
+///   1.00; Q1 `_dist` CPU at most 0.80. A row passes when its interval's top
+///   ([`decide`]) is at most its ceiling and fails when its bottom is above
+///   it; otherwise that row alone is measured again at 30 rounds, and if
+///   still undecided its median decides.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_statement_spends_less_cpu() {
     skip_unless_live!();
@@ -733,21 +852,28 @@ async fn the_level_statement_spends_less_cpu() {
     );
 }
 
-/// C1's rules on one fixture: the failures and the table.
-async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
+/// One named query's (before, after) log rows, paired by round.
+type Paired = Vec<(LogRow, LogRow)>;
+
+/// Runs `queries` for `rounds` rounds of (before, after) alternating, after
+/// one warm-up each, and reads their log rows back, paired by round.
+async fn measure(
+    fx: &Fixture,
+    queries: &[(&str, bool)],
+    rounds: usize,
+    tag: &str,
+) -> std::collections::BTreeMap<(String, bool), Paired> {
     let db = &fx.db;
     let state = fx.state;
     let since = rows::<StrRow>(&fx.client, "SELECT toString(now64(6)) AS s")
         .await
         .remove(0)
         .s;
-    let queries: Vec<(&str, bool)> = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q7", "Q8"]
-        .iter()
-        .map(|q| (*q, false))
-        .chain([("Q1", true)])
-        .collect();
+    let comment = |q: &str, path: &str, side: &str, round: usize| {
+        format!("967_cpu_{state}_{tag}_{q}_{path}_{side}_{round}")
+    };
     let mut sent = 0;
-    for (q, dist) in &queries {
+    for (q, dist) in queries {
         let path = if *dist { "dist" } else { "local" };
         let r = render(fx, &named(q, *dist));
         let run = |sql: &str, comment: String| {
@@ -764,24 +890,20 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
                     .unwrap_or_else(|e| panic!("{e}"));
             }
         };
-        run(&r.before, format!("967_warm_{state}_{q}_{path}_before")).await;
-        run(&r.after, format!("967_warm_{state}_{q}_{path}_after")).await;
-        for round in 0..ROUNDS {
-            run(
-                &r.before,
-                format!("967_cpu_{state}_{q}_{path}_before_{round}"),
-            )
-            .await;
-            run(
-                &r.after,
-                format!("967_cpu_{state}_{q}_{path}_after_{round}"),
-            )
-            .await;
+        run(
+            &r.before,
+            format!("967_warm_{state}_{tag}_{q}_{path}_before"),
+        )
+        .await;
+        run(&r.after, format!("967_warm_{state}_{tag}_{q}_{path}_after")).await;
+        for round in 0..rounds {
+            run(&r.before, comment(q, path, "before", round)).await;
+            run(&r.after, comment(q, path, "after", round)).await;
             sent += 2;
         }
     }
     let filter = format!(
-        "startsWith(log_comment, '967_cpu_') AND current_database = '{db}' \
+        "startsWith(log_comment, '967_cpu_{state}_{tag}_') AND current_database = '{db}' \
          AND is_initial_query AND query_start_time_microseconds >= toDateTime64('{since}', 6)"
     );
     settle_query_log(&[&fx.client], &filter, sent).await;
@@ -798,75 +920,217 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         ),
     )
     .await;
-    assert_eq!(log.len(), sent as usize, "one finished row per statement");
+    assert_eq!(log.len() as u64, sent, "one finished row per statement");
+    let find = |c: String| -> LogRow {
+        log.iter()
+            .find(|r| r.log_comment == c)
+            .unwrap_or_else(|| panic!("no row for {c}"))
+            .clone()
+    };
+    queries
+        .iter()
+        .map(|(q, dist)| {
+            let path = if *dist { "dist" } else { "local" };
+            let pairs = (0..rounds)
+                .map(|round| {
+                    (
+                        find(comment(q, path, "before", round)),
+                        find(comment(q, path, "after", round)),
+                    )
+                })
+                .collect();
+            ((q.to_string(), *dist), pairs)
+        })
+        .collect()
+}
+
+fn planning(r: &LogRow) -> u64 {
+    r.parse + r.analysis + r.build + r.optimize
+}
+
+/// A timed row of addendum 2.
+#[derive(Clone, Copy)]
+enum Timed {
+    /// The four phase counters summed over the 7 local queries, per round.
+    PooledPlanning,
+    /// One query's CPU.
+    Cpu(&'static str, bool),
+}
+
+impl Timed {
+    fn name(self) -> String {
+        match self {
+            Timed::PooledPlanning => "pooled planning".to_string(),
+            Timed::Cpu(q, dist) => format!("{q} {} CPU", if dist { "dist" } else { "local" }),
+        }
+    }
+
+    fn ceiling(self) -> f64 {
+        match self {
+            Timed::PooledPlanning => 0.85,
+            Timed::Cpu(_, true) => 0.80,
+            Timed::Cpu(_, false) => 1.00,
+        }
+    }
+
+    /// The queries this row is measured from.
+    fn queries(self) -> Vec<(&'static str, bool)> {
+        match self {
+            Timed::PooledPlanning => LOCAL.iter().map(|q| (*q, false)).collect(),
+            Timed::Cpu(q, dist) => vec![(q, dist)],
+        }
+    }
+
+    /// The row's paired ratios `after_i / before_i`.
+    fn ratios(
+        self,
+        m: &std::collections::BTreeMap<(String, bool), Paired>,
+        rounds: usize,
+    ) -> Vec<f64> {
+        match self {
+            Timed::PooledPlanning => (0..rounds)
+                .map(|i| {
+                    let (b, a) = LOCAL.iter().fold((0u64, 0u64), |(b, a), q| {
+                        let (pb, pa) = &m[&(q.to_string(), false)][i];
+                        (b + planning(pb), a + planning(pa))
+                    });
+                    a as f64 / b as f64
+                })
+                .collect(),
+            Timed::Cpu(q, dist) => m[&(q.to_string(), dist)]
+                .iter()
+                .map(|(b, a)| a.cpu as f64 / b.cpu as f64)
+                .collect(),
+        }
+    }
+}
+
+/// One verdict's line: the ratios, interval, rank and ceiling.
+fn verdict_line(ratios: &[f64], ceiling: f64) -> (Verdict, String) {
+    let (v, k, lo, hi) = decide(ratios, ceiling);
+    let mut sorted = ratios.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let text: Vec<String> = sorted.iter().map(|r| format!("{r:.2}")).collect();
+    let word = match v {
+        Verdict::Pass => "pass",
+        Verdict::Fail => "FAIL",
+        Verdict::Undecided => "undecided",
+    };
+    (
+        v,
+        format!(
+            "{word}: n {}, k {k}, interval [{lo:.2}, {hi:.2}], median {:.2}, ceiling {ceiling:.2}; ratios {}",
+            ratios.len(),
+            median_f(ratios),
+            text.join(" ")
+        ),
+    )
+}
+
+/// C1's rules on one fixture: the failures and the table.
+async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
+    let state = fx.state;
+    let queries: Vec<(&str, bool)> = LOCAL
+        .iter()
+        .map(|q| (*q, false))
+        .chain([("Q1", true)])
+        .collect();
     let mut failures = Vec::new();
-    let mut table = vec![
-        "state | query | path | CPU ms before → after (ratio) | planning ms before → after (ratio) | read_rows | read_bytes median before → after (before's spread)".to_string(),
-    ];
+    let mut table = vec![format!("{state}: shape, rows and bytes")];
+    // Every run, no timing: the statement's size.
+    for (q, dist) in &queries {
+        let after = render(fx, &named(q, *dist)).after;
+        let (selects, lambdas) = (after.matches("SELECT").count(), after.matches("->").count());
+        let (s_max, l_max) = shape_ceiling(q);
+        let path = if *dist { "dist" } else { "local" };
+        table.push(format!(
+            "{state} | {q} | {path} | {selects} SELECTs, {lambdas} lambdas (at most {s_max}, {l_max})"
+        ));
+        if selects > s_max || lambdas > l_max {
+            failures.push(format!(
+                "{state} {q} {path}: {selects} SELECTs and {lambdas} lambdas, at most {s_max} and {l_max}"
+            ));
+        }
+    }
+    let m = measure(fx, &queries, ROUNDS, "main").await;
     for (q, dist) in &queries {
         let path = if *dist { "dist" } else { "local" };
-        let of = |side: &str| -> Vec<&LogRow> {
-            (0..ROUNDS)
-                .map(|round| {
-                    let c = format!("967_cpu_{state}_{q}_{path}_{side}_{round}");
-                    log.iter()
-                        .find(|r| r.log_comment == c)
-                        .unwrap_or_else(|| panic!("no row for {c}"))
-                })
-                .collect()
-        };
-        let (b, a) = (of("before"), of("after"));
-        let col = |xs: &[&LogRow], f: fn(&LogRow) -> u64| -> Vec<u64> {
-            xs.iter().map(|r| f(r)).collect()
-        };
-        let (cpu_b, cpu_a) = (median(&col(&b, |r| r.cpu)), median(&col(&a, |r| r.cpu)));
-        // Planning: the four phase counters' medians, summed (plan 5.1).
-        let planning = |xs: &[&LogRow]| -> f64 {
-            median(&col(xs, |r| r.parse))
-                + median(&col(xs, |r| r.analysis))
-                + median(&col(xs, |r| r.build))
-                + median(&col(xs, |r| r.optimize))
-        };
-        let (plan_b, plan_a) = (planning(&b), planning(&a));
-        let (bytes_b, bytes_a) = (col(&b, |r| r.read_bytes), col(&a, |r| r.read_bytes));
+        let pairs = &m[&(q.to_string(), *dist)];
+        // Bytes: the first nine pairs (addendum 1's rule, kept by
+        // addendum 2); timing uses all 15.
+        let bytes_b: Vec<u64> = pairs[..BYTE_ROUNDS]
+            .iter()
+            .map(|(b, _)| b.read_bytes)
+            .collect();
+        let bytes_a: Vec<u64> = pairs[..BYTE_ROUNDS]
+            .iter()
+            .map(|(_, a)| a.read_bytes)
+            .collect();
+        let rows_b: Vec<u64> = pairs.iter().map(|(b, _)| b.read_rows).collect();
+        let rows_a: Vec<u64> = pairs.iter().map(|(_, a)| a.read_rows).collect();
         let spread = bytes_b.iter().max().unwrap() - bytes_b.iter().min().unwrap();
-        let (rows_b, rows_a) = (col(&b, |r| r.read_rows), col(&a, |r| r.read_rows));
-        table.push(format!(
-            "{state} | {q} | {path} | {:.1} → {:.1} ({:.2}) | {:.1} → {:.1} ({:.2}) | {:?} → {:?} | {} → {} ({spread})",
-            cpu_b / 1000.0,
-            cpu_a / 1000.0,
-            cpu_a / cpu_b,
-            plan_b / 1000.0,
-            plan_a / 1000.0,
-            plan_a / plan_b,
+        let bytes_pairs: Vec<(u64, u64)> = pairs
+            .iter()
+            .map(|(b, a)| (b.read_bytes, a.read_bytes))
+            .collect();
+        let line = format!(
+            "{state} | {q} | {path} | read_rows {:?} → {:?} | read_bytes median {} → {} (before's spread {spread})",
             rows_b.iter().collect::<std::collections::BTreeSet<_>>(),
             rows_a.iter().collect::<std::collections::BTreeSet<_>>(),
             median(&bytes_b),
             median(&bytes_a),
-        ));
-        let line = table.last().expect("a line").clone();
-        if !*dist {
-            if plan_a > 0.85 * plan_b {
-                failures.push(format!("planning after > 0.85 × before: {line}"));
-            }
-            if cpu_a > cpu_b {
-                failures.push(format!("CPU after > before: {line}"));
-            }
-        }
-        if *q == "Q1" && *dist && cpu_a > 0.80 * cpu_b {
-            failures.push(format!("CPU after > 0.80 × before: {line}"));
-        }
+        );
+        table.push(line.clone());
         if rows_a.iter().chain(&rows_b).any(|r| *r != rows_b[0]) {
             failures.push(format!("read_rows differ: {line}"));
         }
         // The spread rule on every query and path, in both states
         // (addendum 1 and its note): which statements vary depends on how
         // the rows sit in parts.
-        if median(&bytes_a) > median(&bytes_b) + spread as f64 {
+        if bytes_grew(&bytes_pairs) {
             failures.push(format!(
                 "read_bytes median above before's spread: {line}; before {bytes_b:?}, after {bytes_a:?}"
             ));
         }
+    }
+    table.push(format!("{state}: timed rows (addendum 2)"));
+    let timed: Vec<Timed> = [Timed::PooledPlanning]
+        .into_iter()
+        .chain(LOCAL.iter().map(|q| Timed::Cpu(q, false)))
+        .chain([Timed::Cpu("Q1", true)])
+        .collect();
+    for row in timed {
+        let ceiling = row.ceiling();
+        let (v, first) = verdict_line(&row.ratios(&m, ROUNDS), ceiling);
+        let mut line = format!("{state} | {} | {first}", row.name());
+        let failed = match v {
+            Verdict::Pass => false,
+            Verdict::Fail => true,
+            Verdict::Undecided => {
+                // One confirmatory rerun of this row alone.
+                let again = measure(fx, &row.queries(), RERUN_ROUNDS, "rerun").await;
+                let ratios = row.ratios(&again, RERUN_ROUNDS);
+                let (v2, second) = verdict_line(&ratios, ceiling);
+                line.push_str(&format!(" | rerun {second}"));
+                match v2 {
+                    Verdict::Pass => false,
+                    Verdict::Fail => true,
+                    Verdict::Undecided => {
+                        let pass = median_f(&ratios) <= ceiling;
+                        line.push_str(if pass {
+                            " | median decides: pass"
+                        } else {
+                            " | median decides: FAIL"
+                        });
+                        !pass
+                    }
+                }
+            }
+        };
+        if failed {
+            failures.push(line.clone());
+        }
+        table.push(line);
     }
     (failures, table)
 }
