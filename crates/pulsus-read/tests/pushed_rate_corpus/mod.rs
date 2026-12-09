@@ -588,18 +588,36 @@ struct SeedLabelRow {
 }
 
 /// Seeds `fx` the way the write path's views fill the tables: one activity
-/// row and one label row per series, the label index rows, then the
-/// samples.
+/// row per series and UTC day, one label row per series, the label index
+/// rows, then the samples.
+///
+/// A series' activity is every hour it has a sample in, float or
+/// histogram, as the write path records it, and the hour of `seen_ms`. A
+/// read whose window ends before `seen_ms`'s hour then still finds the
+/// series: with `seen_ms`'s hour alone, a window ending a minute before an
+/// anchor at hh:00 found none.
 pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
     let bucket = (seen_ms / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
     let activity: Vec<SeedActivityRow> = fx
         .iter()
-        .map(|s| SeedActivityRow {
-            org_id: String::new(),
-            day: bucket.div_euclid(DAY_MS) as u16,
-            fingerprint: s.fp,
-            metric_name: s.metric.clone(),
-            hours: 1u32 << (bucket.rem_euclid(DAY_MS) / 3_600_000),
+        .flat_map(|s| {
+            let mut days: BTreeMap<u16, u32> = BTreeMap::new();
+            let times = s
+                .samples
+                .iter()
+                .map(|(t, _)| *t)
+                .chain(s.hist.iter().copied());
+            for t in times.chain([bucket]) {
+                *days.entry(t.div_euclid(DAY_MS) as u16).or_default() |=
+                    1u32 << (t.rem_euclid(DAY_MS) / ACTIVITY_BUCKET_MS);
+            }
+            days.into_iter().map(|(day, hours)| SeedActivityRow {
+                org_id: String::new(),
+                day,
+                fingerprint: s.fp,
+                metric_name: s.metric.clone(),
+                hours,
+            })
         })
         .collect();
     let labels: Vec<SeedLabelRow> = fx
