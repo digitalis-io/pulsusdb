@@ -3681,8 +3681,51 @@ mod tests {
             let e = run.explain.as_ref().expect("U9: the explain is kept");
             let names: Vec<&str> = e.stages.iter().map(|st| st.name).collect();
             assert_eq!(names, ["search_statement"], "U9: no slice stage");
+            let whole = engine.search_statement(&request, None).expect("whole");
+            assert!(
+                run.statements[0].sql == whole.sql(),
+                "U9: the listed statement is the whole-window statement"
+            );
             assert!(!run.lead, "U9: the whole-window statement is the last");
             assert_eq!(stub.arrived(), a0, "U9: nothing reached the server");
+        }
+
+        /// **U10 (part 4 code review r2)**: a plain sliced search checks
+        /// each statement it sends once, as before this part: its first
+        /// slice is checked once, by the send.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u10_a_plain_sliced_search_checks_each_statement_once() {
+            let stub = StubServer::start(Mode::Code(60));
+            let client = stub_client(&[&stub]).await;
+            let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
+            let engine = TraceEngine::new(client, cfg(), tenant);
+            let config = cfg();
+            let query = pulsus_traceql::parse(r#"{resource.service.name="api"}"#).expect("parses");
+            let tables = crate::traces::spans::metrics::StatementTables {
+                spans: &config.spans_table,
+                error_spans: &config.error_spans_table,
+                resources: &config.resources_table,
+                traces: &config.traces_table,
+                indexed: &[],
+                tenant: &engine.tenant,
+            };
+            let request = crate::traces::spans::search::plan_search_request(
+                &query,
+                &crate::traces::spans::search::SearchParams {
+                    start_ns: T - HOUR,
+                    end_ns: T,
+                    limit: 20,
+                    spss: 3,
+                },
+                &tables,
+                config.max_depth,
+            )
+            .expect("plans");
+            let a0 = stub.arrived();
+            let r = engine.search_routed_explained(&request).await;
+            assert!(r.is_err(), "the stub answers the slice with an error");
+            assert_eq!(stub.arrived(), a0 + 1, "the first slice is sent");
+            assert_eq!(engine.dispatch.checks(), 1, "one check for one statement");
         }
 
         /// **U5**: tag names, one final statement, no explain.

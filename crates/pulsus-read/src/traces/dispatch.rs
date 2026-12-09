@@ -68,6 +68,9 @@ pub(super) struct TraceDispatch {
     term: TenantTerm,
     /// Issue #914: a withheld statement's rows decide what is sent next.
     lead: std::sync::atomic::AtomicBool,
+    /// TEST SEAM (issue #914): see [`Self::checks`].
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicUsize,
     /// The trace tables [`Self::term`] is checked on: the ten trace tables
     /// and each configured routed name.
     tables: Vec<String>,
@@ -81,6 +84,8 @@ impl TraceDispatch {
             statement_seq: std::sync::atomic::AtomicU32::new(0),
             term,
             lead: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            checks: std::sync::atomic::AtomicUsize::new(0),
             tables,
         }
     }
@@ -164,6 +169,9 @@ impl TraceDispatch {
     /// sent: the doubled `?`, the query-text guard on the final text, and
     /// (issue #738) the request's tenant term on every trace table read.
     fn checked<'s>(&self, sql: &'s str) -> Result<std::borrow::Cow<'s, str>, ReadError> {
+        #[cfg(test)]
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sql = escape_query_placeholders(sql);
         crate::querytext::ensure_query_text_fits(&sql).map_err(ReadError::QueryTooBroad)?;
         super::tenant_scope::check(&sql, &self.term, &self.tables)
@@ -171,10 +179,11 @@ impl TraceDispatch {
         Ok(sql)
     }
 
-    /// Issue #914: whether `sql` passes every check made before a
-    /// statement is sent.
-    pub(super) fn passes_local_checks(&self, sql: &str) -> bool {
-        self.checked(sql).is_ok()
+    /// TEST SEAM (issue #914): how many statements [`Self::checked`]
+    /// checked.
+    #[cfg(test)]
+    pub(super) fn checks(&self) -> usize {
+        self.checks.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The caller's settings with this statement's own `query_id`, and

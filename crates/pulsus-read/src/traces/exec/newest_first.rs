@@ -47,19 +47,26 @@ impl TraceEngine {
             let sliced = self
                 .search_statement(request, Some(len))
                 .expect("a statement that compiled whole compiles sliced");
-            // Issue #914: a slice's rows decide whether a wider one is sent;
-            // a slice refused before it is sent is not listed and decides
-            // nothing.
-            if self.dispatch.passes_local_checks(sliced.sql()) {
+            let read = self
+                .statement_rows(&sliced, &mut budget, &mut charged)
+                .await;
+            // Issue #914: a slice's rows decide whether a wider one is sent.
+            // A slice the statement-text guard refused, before it was sent,
+            // is not listed and decides nothing: the dispatcher's one check
+            // is the test.
+            let refused_before_sent = matches!(
+                read,
+                Err(ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::QueryTextBytes { .. }
+                ))
+            );
+            if !refused_before_sent {
                 if let Some(e) = explain.as_mut() {
                     e.push("search_slice", sliced.sql(), None);
                 }
                 self.dispatch.lead();
             }
-            let rows = match self
-                .statement_rows(&sliced, &mut budget, &mut charged)
-                .await
-            {
+            let rows = match read {
                 Ok(rows) => rows,
                 Err(e) if demand_of(&sliced, &e).is_some() => {
                     return Err(statement_error(&sliced, e, &self.config));
