@@ -63,6 +63,19 @@ impl StatementError {
     }
 }
 
+/// An error met once a statement is sent: its rows, their charge.
+impl From<ReadError> for StatementError {
+    fn from(e: ReadError) -> Self {
+        Self::Sent(e)
+    }
+}
+
+impl From<StatementError> for ReadError {
+    fn from(e: StatementError) -> Self {
+        e.into_read_error()
+    }
+}
+
 /// The traces read path's ClickHouse handle. Construct one per
 /// [`super::exec::TraceEngine`]; the wrapped client is never handed out.
 ///
