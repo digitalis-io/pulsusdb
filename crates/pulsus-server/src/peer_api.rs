@@ -576,10 +576,11 @@ fn answer(state: &PeerState, body: &[u8]) -> Built {
     }
 }
 
-/// The stub ClickHouse the label call's tests run a pass against.
+/// The stub ClickHouse the label call's tests run a pass against, and
+/// the explain-only tests count requests on (issue #914).
 #[cfg(test)]
 #[path = "../../pulsus-clickhouse/tests/common/stub_server.rs"]
-mod stub_server;
+pub(crate) mod stub_server;
 
 #[cfg(test)]
 mod tests {

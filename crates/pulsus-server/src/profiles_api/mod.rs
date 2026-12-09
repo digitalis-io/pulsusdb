@@ -251,4 +251,254 @@ mod tests {
     fn native_and_compat_routers_merge_without_conflicts() {
         let _ = router().merge(compat_router());
     }
+
+    /// Issue #914 part 5: the Connect methods that answer
+    /// `X-Pulsus-Explain: only`, `POST` on both prefixes, and each one's
+    /// stage name.
+    const METHODS: [(&str, &str); 15] = [
+        ("querier.v1.QuerierService/ProfileTypes", "catalogue"),
+        ("querier.v1.QuerierService/LabelNames", "catalogue"),
+        ("querier.v1.QuerierService/LabelValues", "catalogue"),
+        ("querier.v1.QuerierService/Series", "catalogue"),
+        ("querier.v1.QuerierService/SelectMergeStacktraces", "merge"),
+        ("querier.v1.QuerierService/SelectSeries", "select_series"),
+        ("querier.v1.QuerierService/Diff", "diff"),
+        ("querier.v1.QuerierService/SelectHeatmap", "heatmap"),
+        ("querier.v1.QuerierService/SelectMergeProfile", "pprof"),
+        ("querier.v1.QuerierService/GetProfileStats", "stats"),
+        ("settings.v1.SettingsService/Get", "settings"),
+        ("adhocprofiles.v1.AdHocProfileService/Get", "adhoc"),
+        ("adhocprofiles.v1.AdHocProfileService/Diff", "adhoc"),
+        ("adhocprofiles.v1.AdHocProfileService/List", "uploads"),
+        ("querier.v1.QuerierService/AnalyzeQuery", "analyze_query"),
+    ];
+
+    /// Issue #914 part 5: the HTTP routes that answer it:
+    /// `(method, pattern, name)`.
+    const ROUTES: [(&str, &str, &str); 19] = [
+        ("GET", "/api/profiles/v1/types", "catalogue"),
+        ("GET", "/api/profiles/v1/label/{name}/values", "catalogue"),
+        ("GET", "/api/profiles/v1/label-values", "catalogue"),
+        (
+            "GET",
+            "/api/profiles/v1/pyroscope/label-values",
+            "catalogue",
+        ),
+        ("GET", "/pyroscope/label-values", "catalogue"),
+        ("GET", "/api/profiles/v1/labels", "catalogue"),
+        ("POST", "/api/profiles/v1/labels", "catalogue"),
+        ("GET", "/api/profiles/v1/series", "catalogue"),
+        ("POST", "/api/profiles/v1/series", "catalogue"),
+        ("GET", "/api/profiles/v1/merge", "merge"),
+        ("GET", "/api/profiles/v1/select_series", "select_series"),
+        ("GET", "/api/profiles/v1/export", "pprof"),
+        ("GET", "/api/profiles/v1/render", "render"),
+        ("GET", "/api/profiles/v1/pyroscope/render", "render"),
+        ("GET", "/pyroscope/render", "render"),
+        ("GET", "/api/profiles/v1/render-diff", "diff"),
+        ("GET", "/api/profiles/v1/pyroscope/render-diff", "diff"),
+        ("GET", "/pyroscope/render-diff", "diff"),
+        ("GET", "/api/profiles/v1/stats", "stats"),
+    ];
+
+    /// Every listed `(method, pattern, name)`: the 15 Connect methods on
+    /// both prefixes and the 19 routes, 49 rows.
+    fn listed() -> Vec<(&'static str, String, &'static str)> {
+        let mut out = Vec::new();
+        for (m, name) in METHODS {
+            for prefix in ["/api/profiles/v1/", "/"] {
+                out.push(("POST", format!("{prefix}{m}"), name));
+            }
+        }
+        for (method, pattern, name) in ROUTES {
+            out.push((method, pattern.to_string(), name));
+        }
+        out
+    }
+
+    /// **U2 (issue #914 part 5)**: the listed routes are exactly these;
+    /// the writing and unimplemented methods are not listed.
+    #[test]
+    fn explain_only_routes_are_exactly_these() {
+        use crate::middleware::Withholding;
+        use axum::http::Method;
+        let mut want: Vec<String> = Vec::new();
+        for (method, pattern, name) in listed() {
+            let m: Method = method.parse().expect("a method");
+            want.push(format!("{m} {pattern} {:?}", Withholding::Engine(name)));
+            assert_eq!(
+                crate::middleware::explain_only_route(&pattern, &m),
+                Some(Withholding::Engine(name)),
+                "{m} {pattern}"
+            );
+        }
+        want.sort();
+        assert_eq!(want.len(), 49);
+        let mut got: Vec<String> = EXPLAIN_ONLY_ROUTES
+            .iter()
+            .map(|(p, m, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        for refused in [
+            "/api/profiles/v1/settings.v1.SettingsService/Set",
+            "/api/profiles/v1/adhocprofiles.v1.AdHocProfileService/Upload",
+        ] {
+            assert_eq!(
+                crate::middleware::explain_only_route(refused, &Method::POST),
+                None,
+                "{refused}"
+            );
+        }
+    }
+
+    /// **U3 (issue #914 part 5)**: every listed route, sent with
+    /// `X-Pulsus-Explain: only` through the whole router to a server whose
+    /// pool reaches a stub that counts every request on arrival, answers
+    /// the explain envelope and sends nothing, counted from after the
+    /// pool's connection check. Control: one plain request reaches the
+    /// stub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explain_only_request_sends_nothing_on_any_listed_route() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let stub = StubServer::start(Mode::Code(60));
+        let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: stub.addr.port(),
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(30),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("a pool over the stub");
+        let peers = pulsus_recent::peer::Peers::new(pulsus_recent::peer::PeerConfig::new(
+            "a",
+            vec![("a".to_string(), "127.0.0.1:1".to_string())],
+            None,
+            "test",
+        ));
+        let state = crate::app::test_state_with_recent(&peers);
+        *state.pool.write().await = Some(std::sync::Arc::new(pool));
+        let mut config = (*state.config).clone();
+        config.compat_endpoints = true;
+        let router = crate::app::build_router(state, &config).expect("the router");
+        // A window inside the lookback: the last hour before the test's
+        // clock, in milliseconds and seconds.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis() as i64;
+        let (from_ms, until_ms) = (now_ms - 3_600_000, now_ms);
+        let cpu = "process_cpu:cpu:nanoseconds:cpu:nanoseconds";
+        let query = format!("{cpu}%7B%7D");
+        let select = serde_json::json!({
+            "profileTypeID": cpu,
+            "labelSelector": "{}",
+            "start": from_ms,
+            "end": until_ms,
+        });
+        let body_for = |name: &str, method: &str| -> serde_json::Value {
+            let window = serde_json::json!({"start": from_ms, "end": until_ms});
+            match (name, method.rsplit('/').next().unwrap_or("")) {
+                ("catalogue", "LabelValues") => serde_json::json!({
+                    "name": "service_name", "start": from_ms, "end": until_ms
+                }),
+                ("catalogue", _) => window,
+                ("merge" | "pprof" | "heatmap", _) => select.clone(),
+                ("select_series", _) => {
+                    let mut b = select.clone();
+                    b["step"] = serde_json::json!(15);
+                    b
+                }
+                ("diff", _) => serde_json::json!({"left": select, "right": select}),
+                ("adhoc", "Get") => serde_json::json!({"id": "x"}),
+                ("adhoc", _) => serde_json::json!({"leftId": "x", "rightId": "y"}),
+                _ => serde_json::json!({}),
+            }
+        };
+        let query_for = |name: &str, pattern: &str| -> String {
+            let window = format!("from={from_ms}&until={until_ms}");
+            match name {
+                "catalogue" if pattern.ends_with("label-values") => {
+                    format!("label=service_name&query={query}&{window}")
+                }
+                "catalogue" if pattern.ends_with("/series") => {
+                    format!("match%5B%5D={query}&{window}")
+                }
+                "catalogue" => window,
+                "diff" => format!("leftQuery={query}&rightQuery={query}&{window}"),
+                "select_series" => format!("query={query}&step=15&{window}"),
+                "stats" => String::new(),
+                _ => format!("query={query}&{window}"),
+            }
+        };
+        let send = |method: &'static str, path: String, body: String, only: bool| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::builder().method(method).uri(path.as_str());
+                if method == "POST" {
+                    req = req.header("content-type", "application/json");
+                }
+                if only {
+                    req = req.header("x-pulsus-explain", "only");
+                }
+                let res = router
+                    .oneshot(req.body(Body::from(body)).expect("a request"))
+                    .await
+                    .expect("a response");
+                let status = res.status();
+                let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("the body");
+                (status, String::from_utf8_lossy(&bytes).to_string())
+            }
+        };
+        let before = stub.arrived();
+        for (method, pattern, name) in listed() {
+            let path = pattern.replace("{name}", "service_name");
+            let (path, body) = if method == "POST" && pattern.contains("Service/") {
+                (path, body_for(name, &pattern).to_string())
+            } else if method == "POST" {
+                (path, query_for(name, &pattern))
+            } else {
+                (
+                    format!("{path}?{}", query_for(name, &pattern)),
+                    String::new(),
+                )
+            };
+            let (status, text) = send(method, path.clone(), body, true).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{method} {path}: {text}"
+            );
+            assert!(
+                text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#),
+                "{method} {path}: {text}"
+            );
+        }
+        assert_eq!(
+            stub.arrived(),
+            before,
+            "an explain-only request reached the stub"
+        );
+        let _ = send(
+            "POST",
+            "/api/profiles/v1/querier.v1.QuerierService/LabelNames".to_string(),
+            body_for("catalogue", "LabelNames").to_string(),
+            false,
+        )
+        .await;
+        assert!(
+            stub.arrived() > before,
+            "the plain request reaches the stub"
+        );
+    }
 }
