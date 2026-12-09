@@ -27,9 +27,11 @@ impl LogQlEngine {
         b: TimeBounds,
     ) -> Result<(DiscoveryAnswer<DetectedLabelOut>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("detected_labels");
-        let labels = self
+        let r = self
             .detected_labels_inner(selector, b, Some(&mut explain))
-            .await?;
+            .await;
+        self.keep(&explain);
+        let labels = r?;
         Ok((labels, explain))
     }
 
@@ -97,9 +99,11 @@ impl LogQlEngine {
         field_limit: u32,
     ) -> Result<(DetectedFields, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("detected_fields");
-        let fields = self
+        let r = self
             .detected_fields_inner(expr, b, line_limit, field_limit, Some(&mut explain))
-            .await?;
+            .await;
+        self.keep(&explain);
+        let fields = r?;
         Ok((fields, explain))
     }
 
@@ -169,7 +173,9 @@ impl LogQlEngine {
                 value_limit,
                 Some(&mut explain),
             )
-            .await?;
+            .await;
+        self.keep(&explain);
+        let out = out?;
         Ok((out, explain))
     }
 

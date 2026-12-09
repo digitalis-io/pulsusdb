@@ -59,7 +59,9 @@ impl LogQlEngine {
         q: &VolumeQuery,
     ) -> Result<(Vec<VolumeEntry>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("volume");
-        let entries = self.volume_inner(expr, q, Some(&mut explain)).await?;
+        let r = self.volume_inner(expr, q, Some(&mut explain)).await;
+        self.keep(&explain);
+        let entries = r?;
         Ok((entries, explain))
     }
 

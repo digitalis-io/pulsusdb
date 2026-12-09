@@ -645,6 +645,12 @@ as entries 30 and 31 of docs/reference-defects-we-do-not-copy.md, with
 ledger rows `logfmt-quoted-value-ends-its-token` and
 `logfmt-replacement-character-value`.
 
+
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every route of this section but `/tail`, and on
+their §8.1 aliases. `stages` are the ones `X-Pulsus-Explain: 1` gives before the first statement's rows
+arrive. When that statement is stage 1 (`stage1_stream_resolution`) or the series activity scan (`series_activity_filter`),
+`undetermined` holds `statements after these depend on their rows`.
+
 ### 2.1 `GET|POST /api/logs/v1/query_range`
 
 | Param | Type | Notes |
