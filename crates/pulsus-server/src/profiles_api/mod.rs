@@ -682,8 +682,15 @@ mod tests {
                 )
             };
             let (status, text) = send(method, path.clone(), body, true).await;
+            // Every route lists its one statement, but AnalyzeQuery, which
+            // reads nothing.
+            let statements = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["data"]["explain"]["statements"].as_array().map(Vec::len));
+            let want = usize::from(name != "analyze_query");
             if status != axum::http::StatusCode::OK
                 || !text.starts_with(r#"{"status":"success","data":{"resultType":"explain""#)
+                || statements != Some(want)
             {
                 failed.push(format!("{method} {path}: {status} {text}"));
             }

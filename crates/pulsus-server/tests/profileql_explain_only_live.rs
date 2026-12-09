@@ -299,6 +299,22 @@ fn assert_error(what: &str, r: &Resp, status: u16, code: &str) {
     assert_eq!(r.json()["code"], code, "{what}: {}", r.body);
 }
 
+/// Check S's boolean rule holds for a boolean setting only: a byte count
+/// listed `false` and logged `0` is a difference.
+#[test]
+fn a_boolean_reading_covers_only_boolean_settings() {
+    assert!(explain_only::same_value(
+        "query_plan_join_swap_table",
+        "false",
+        "0"
+    ));
+    assert!(!explain_only::same_value(
+        "max_bytes_before_external_group_by",
+        "false",
+        "0"
+    ));
+}
+
 // -- the case -------------------------------------------------------------
 
 /// F1 to F10: each explain-only answer lists the statement its plain run

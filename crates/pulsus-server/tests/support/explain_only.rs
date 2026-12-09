@@ -148,10 +148,14 @@ pub fn undetermined(e: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Two setting values are equal: as text, as booleans (the query log
-/// keeps `false` as `0`), or as decimals when either holds a `.` (the query
-/// log keeps `30.000` as `30`).
-fn same_value(a: &str, b: &str) -> bool {
+/// The settings a statement sends as `true`/`false`, which the query log
+/// keeps as `1`/`0`.
+pub const BOOLEAN_SETTINGS: [&str; 1] = ["query_plan_join_swap_table"];
+
+/// Two values of setting `key` are equal: as text, as booleans when `key`
+/// is one of [`BOOLEAN_SETTINGS`], or as decimals when either holds a `.`
+/// (the query log keeps `30.000` as `30`).
+pub fn same_value(key: &str, a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -160,7 +164,9 @@ fn same_value(a: &str, b: &str) -> bool {
         "false" | "0" => Some(false),
         _ => None,
     };
-    if let (Some(x), Some(y)) = (boolean(a), boolean(b)) {
+    if BOOLEAN_SETTINGS.contains(&key)
+        && let (Some(x), Some(y)) = (boolean(a), boolean(b))
+    {
         return x == y;
     }
     if a.contains('.') || b.contains('.') {
@@ -200,7 +206,7 @@ pub fn check_s(
                 continue;
             }
             assert!(
-                got.iter().any(|g| same_value(g, v)),
+                got.iter().any(|g| same_value(k, g, v)),
                 "{what}: setting {k}: listed {got:?}, sent {v}"
             );
         }
