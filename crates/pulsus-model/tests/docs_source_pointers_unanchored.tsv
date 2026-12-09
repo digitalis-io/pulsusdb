@@ -914,7 +914,7 @@ docs/query-to-sql.md	logql/error.rs:767-773	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric.rs:336	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric.rs:570	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/exec/metric_routes.rs:365	no_name_the_target_file_holds
-docs/query-to-sql.md	logql/exec/query.rs:150	no_name_the_target_file_holds
+docs/query-to-sql.md	logql/exec/query.rs:210	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/fold.rs:543	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/params.rs:124	no_name_the_target_file_holds
 docs/query-to-sql.md	logql/pipeline.rs:1360	no_name_the_target_file_holds

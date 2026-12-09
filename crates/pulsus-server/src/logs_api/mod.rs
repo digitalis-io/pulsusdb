@@ -171,8 +171,138 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 /// Issue #914: the routes of this surface that answer
-/// `X-Pulsus-Explain: only`.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+/// `X-Pulsus-Explain: only`, native and alias, `GET` and `POST`; not the
+/// live tail.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::Engine;
+    use axum::http::Method;
+    &[
+        (
+            "/api/logs/v1/query_range",
+            Method::GET,
+            Engine("query_range"),
+        ),
+        (
+            "/api/logs/v1/query_range",
+            Method::POST,
+            Engine("query_range"),
+        ),
+        ("/api/logs/v1/query", Method::GET, Engine("query")),
+        ("/api/logs/v1/query", Method::POST, Engine("query")),
+        ("/api/logs/v1/labels", Method::GET, Engine("labels")),
+        ("/api/logs/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/api/logs/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        (
+            "/api/logs/v1/label/{name}/values",
+            Method::POST,
+            Engine("label_values"),
+        ),
+        ("/api/logs/v1/series", Method::GET, Engine("series")),
+        ("/api/logs/v1/series", Method::POST, Engine("series")),
+        ("/api/logs/v1/stats", Method::GET, Engine("stats")),
+        ("/api/logs/v1/stats", Method::POST, Engine("stats")),
+        ("/api/logs/v1/volume", Method::GET, Engine("volume")),
+        ("/api/logs/v1/volume", Method::POST, Engine("volume")),
+        ("/api/logs/v1/patterns", Method::GET, Engine("patterns")),
+        ("/api/logs/v1/patterns", Method::POST, Engine("patterns")),
+        (
+            "/api/logs/v1/detected_labels",
+            Method::GET,
+            Engine("detected_labels"),
+        ),
+        (
+            "/api/logs/v1/detected_labels",
+            Method::POST,
+            Engine("detected_labels"),
+        ),
+        (
+            "/api/logs/v1/detected_fields",
+            Method::GET,
+            Engine("detected_fields"),
+        ),
+        (
+            "/api/logs/v1/detected_fields",
+            Method::POST,
+            Engine("detected_fields"),
+        ),
+        (
+            "/api/logs/v1/detected_field/{name}/values",
+            Method::GET,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/api/logs/v1/detected_field/{name}/values",
+            Method::POST,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/loki/api/v1/query_range",
+            Method::GET,
+            Engine("query_range"),
+        ),
+        (
+            "/loki/api/v1/query_range",
+            Method::POST,
+            Engine("query_range"),
+        ),
+        ("/loki/api/v1/query", Method::GET, Engine("query")),
+        ("/loki/api/v1/query", Method::POST, Engine("query")),
+        ("/loki/api/v1/labels", Method::GET, Engine("labels")),
+        ("/loki/api/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/loki/api/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        (
+            "/loki/api/v1/label/{name}/values",
+            Method::POST,
+            Engine("label_values"),
+        ),
+        ("/loki/api/v1/series", Method::GET, Engine("series")),
+        ("/loki/api/v1/series", Method::POST, Engine("series")),
+        ("/loki/api/v1/index/stats", Method::GET, Engine("stats")),
+        ("/loki/api/v1/index/stats", Method::POST, Engine("stats")),
+        ("/loki/api/v1/index/volume", Method::GET, Engine("volume")),
+        ("/loki/api/v1/index/volume", Method::POST, Engine("volume")),
+        ("/loki/api/v1/patterns", Method::GET, Engine("patterns")),
+        ("/loki/api/v1/patterns", Method::POST, Engine("patterns")),
+        (
+            "/loki/api/v1/detected_labels",
+            Method::GET,
+            Engine("detected_labels"),
+        ),
+        (
+            "/loki/api/v1/detected_labels",
+            Method::POST,
+            Engine("detected_labels"),
+        ),
+        (
+            "/loki/api/v1/detected_fields",
+            Method::GET,
+            Engine("detected_fields"),
+        ),
+        (
+            "/loki/api/v1/detected_fields",
+            Method::POST,
+            Engine("detected_fields"),
+        ),
+        (
+            "/loki/api/v1/detected_field/{name}/values",
+            Method::GET,
+            Engine("detected_field_values"),
+        ),
+        (
+            "/loki/api/v1/detected_field/{name}/values",
+            Method::POST,
+            Engine("detected_field_values"),
+        ),
+    ]
+};
 
 /// The `/loki/api/v1/*` compat alias surface (docs/api.md §8.1, issue #14).
 /// Same handler fns, same method matrix as [`router`] — responses are
@@ -222,6 +352,177 @@ mod tests {
     #[test]
     fn router_constructs_without_panicking() {
         let _ = router();
+    }
+
+    /// **U8 (issue #914 part 3)**: the listed routes are exactly these, each
+    /// on `GET` and `POST`; the live tail is not listed.
+    #[test]
+    fn explain_only_routes_are_exactly_these() {
+        use crate::middleware::Withholding;
+        use axum::http::Method;
+        const PATTERNS: [(&str, &str); 22] = [
+            ("/api/logs/v1/query_range", "query_range"),
+            ("/api/logs/v1/query", "query"),
+            ("/api/logs/v1/labels", "labels"),
+            ("/api/logs/v1/label/{name}/values", "label_values"),
+            ("/api/logs/v1/series", "series"),
+            ("/api/logs/v1/stats", "stats"),
+            ("/api/logs/v1/volume", "volume"),
+            ("/api/logs/v1/patterns", "patterns"),
+            ("/api/logs/v1/detected_labels", "detected_labels"),
+            ("/api/logs/v1/detected_fields", "detected_fields"),
+            (
+                "/api/logs/v1/detected_field/{name}/values",
+                "detected_field_values",
+            ),
+            ("/loki/api/v1/query_range", "query_range"),
+            ("/loki/api/v1/query", "query"),
+            ("/loki/api/v1/labels", "labels"),
+            ("/loki/api/v1/label/{name}/values", "label_values"),
+            ("/loki/api/v1/series", "series"),
+            ("/loki/api/v1/index/stats", "stats"),
+            ("/loki/api/v1/index/volume", "volume"),
+            ("/loki/api/v1/patterns", "patterns"),
+            ("/loki/api/v1/detected_labels", "detected_labels"),
+            ("/loki/api/v1/detected_fields", "detected_fields"),
+            (
+                "/loki/api/v1/detected_field/{name}/values",
+                "detected_field_values",
+            ),
+        ];
+        let mut want: Vec<String> = Vec::new();
+        for (pattern, name) in PATTERNS {
+            for method in [Method::GET, Method::POST] {
+                want.push(format!(
+                    "{method} {pattern} {:?}",
+                    Withholding::Engine(name)
+                ));
+                assert_eq!(
+                    crate::middleware::explain_only_route(pattern, &method),
+                    Some(Withholding::Engine(name)),
+                    "{method} {pattern}"
+                );
+            }
+        }
+        want.sort();
+        let mut got: Vec<String> = EXPLAIN_ONLY_ROUTES
+            .iter()
+            .map(|(p, m, w)| format!("{m} {p} {w:?}"))
+            .collect();
+        got.sort();
+        assert_eq!(got.len(), 44);
+        assert_eq!(got, want);
+        for tail in ["/api/logs/v1/tail", "/loki/api/v1/tail"] {
+            assert_eq!(
+                crate::middleware::explain_only_route(tail, &Method::GET),
+                None,
+                "{tail}"
+            );
+        }
+    }
+
+    /// **U13 (issue #914 part 3)**: every listed route, `GET` and `POST`,
+    /// sent with `X-Pulsus-Explain: only` through the whole router to a
+    /// server whose pool reaches a stub that counts every request on
+    /// arrival, answers the explain envelope and sends nothing, counted
+    /// from after the pool's connection check. Control: one plain request
+    /// reaches the stub.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explain_only_request_sends_nothing_on_any_listed_route() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
+        let stub = StubServer::start(Mode::Code(60));
+        let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: stub.addr.port(),
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(30),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("a pool over the stub");
+        let peers = pulsus_recent::peer::Peers::new(pulsus_recent::peer::PeerConfig::new(
+            "a",
+            vec![("a".to_string(), "127.0.0.1:1".to_string())],
+            None,
+            "test",
+        ));
+        let state = crate::app::test_state_with_recent(&peers);
+        *state.pool.write().await = Some(Arc::new(pool));
+        let mut config = (*state.config).clone();
+        config.compat_endpoints = true;
+        let router = crate::app::build_router(state, &config).expect("the router");
+        let now: i64 = 1_765_000_000_000_000_000;
+        let (start, end) = ((now - 3_600_000_000_000).to_string(), now.to_string());
+        let send = |method: &'static str, path: String, form: String, only: bool| {
+            let router = router.clone();
+            async move {
+                let mut req = Request::builder().method(method);
+                let body = if method == "POST" {
+                    req = req
+                        .uri(path.as_str())
+                        .header("content-type", "application/x-www-form-urlencoded");
+                    Body::from(form)
+                } else {
+                    req = req.uri(format!("{path}?{form}"));
+                    Body::empty()
+                };
+                if only {
+                    req = req.header("x-pulsus-explain", "only");
+                }
+                let res = router
+                    .oneshot(req.body(body).expect("a request"))
+                    .await
+                    .expect("a response");
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), usize::MAX)
+                    .await
+                    .expect("the body");
+                (status, String::from_utf8_lossy(&bytes).to_string())
+            }
+        };
+        let selector = "%7Bapp%3D%22a%22%7D";
+        let before = stub.arrived();
+        for (pattern, method, w) in EXPLAIN_ONLY_ROUTES {
+            let crate::middleware::Withholding::Engine(name) = w else {
+                panic!("{pattern}: {w:?}");
+            };
+            let path = pattern.replace("{name}", "level");
+            let window = format!("start={start}&end={end}");
+            let form = match *name {
+                "query" => {
+                    format!("query=sum%28count_over_time%28{selector}%5B5m%5D%29%29&time={end}")
+                }
+                "series" => format!("match%5B%5D={selector}&{window}"),
+                "labels" | "label_values" | "detected_labels" => window,
+                _ => format!("query={selector}&{window}"),
+            };
+            let method = if *method == axum::http::Method::POST {
+                "POST"
+            } else {
+                "GET"
+            };
+            let (status, body) = send(method, path.clone(), form, true).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+            assert!(
+                body.starts_with(r#"{"status":"success","data":{"resultType":"explain""#),
+                "{method} {path}: {body}"
+            );
+        }
+        assert_eq!(
+            stub.arrived(),
+            before,
+            "an explain-only request reached the stub"
+        );
+        let window = format!("start={start}&end={end}");
+        let _ = send("GET", "/api/logs/v1/labels".to_string(), window, false).await;
+        assert!(
+            stub.arrived() > before,
+            "the plain request reaches the stub"
+        );
     }
 
     #[test]

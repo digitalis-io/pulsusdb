@@ -79,9 +79,9 @@ impl LogQlEngine {
         match plan::plan(expr, params, &ctx)? {
             Plan::Streams(sp) => {
                 let mut explain = PlanExplain::new("streams");
-                let (items, partial) = self
-                    .run_streams_inner(&sp, Some(&mut explain), opts)
-                    .await?;
+                let r = self.run_streams_inner(&sp, Some(&mut explain), opts).await;
+                self.keep(&explain);
+                let (items, partial) = r?;
                 Ok((QueryResult::Streams { items, partial }, warnings, explain))
             }
             Plan::Metric(mp) => {
@@ -91,21 +91,81 @@ impl LogQlEngine {
                     "matrix"
                 };
                 let mut explain = PlanExplain::new(result_type);
-                let result = self.run_metric_inner(&mp, Some(&mut explain)).await?;
+                let r = self.run_metric_inner(&mp, Some(&mut explain)).await;
+                self.keep(&explain);
+                let result = r?;
                 let result = cap_result_series(result, opts, expr, params, &mut warnings)?;
                 Ok((result, warnings, explain))
             }
             Plan::MetricBinary(node) => {
                 let mut explain = PlanExplain::new(binary_result_type(&node, params));
-                let mut result = self
+                if self.client.withholding() {
+                    self.withhold_metric_node(&node, &mut explain).await?;
+                }
+                let r = self
                     .run_metric_node(&node, Some(&mut explain), &mut warnings)
-                    .await?;
+                    .await;
+                self.keep(&explain);
+                let mut result = r?;
                 if final_series_gate_applies(&node) {
                     result = cap_result_series(result, opts, expr, params, &mut warnings)?;
                 }
                 Ok((result, warnings, explain))
             }
         }
+    }
+
+    /// Issue #914: on an engine whose client withholds, every reading node
+    /// of `node`'s post-order walk runs to its first withheld statement, as
+    /// [`Self::run_metric_node`] calls them: a leaf through
+    /// [`Self::run_metric_inner`], a variants node through
+    /// [`Self::run_variants`], so its own validation runs first. A node
+    /// that withheld nothing keeps none of its stages. When a node withheld
+    /// a statement the run ends `NotSent` with `explain` kept; another
+    /// error ends it with that error, `explain` kept and the statements
+    /// withheld before it dropped; when none withheld,
+    /// the caller runs the tree as it would on a sending engine.
+    async fn withhold_metric_node(
+        &self,
+        node: &MetricNode,
+        explain: &mut PlanExplain,
+    ) -> Result<(), ReadError> {
+        let mut budget = super::walkbound::WalkBudget::new();
+        let (nodes, _) = plan::metric_node_postorder_charged(node, &mut budget)?;
+        let mut warnings = Warnings::new();
+        let mut withheld = false;
+        for n in nodes {
+            let before = explain.stages.len();
+            let r = match n {
+                MetricNode::Leaf(mp) => self.run_metric_inner(mp, Some(explain)).await,
+                MetricNode::Variants {
+                    scan,
+                    variants,
+                    spec_bytes,
+                } => {
+                    self.run_variants(scan, variants, *spec_bytes, Some(explain), &mut warnings)
+                        .await
+                }
+                _ => continue,
+            };
+            match r {
+                Ok(_) => explain.stages.truncate(before),
+                Err(ReadError::Clickhouse(ChError::NotSent)) => withheld = true,
+                Err(e) => {
+                    // The plain run answers this error once the nodes
+                    // before it have run, so nothing withheld before it is
+                    // listed: the request answers as without the header.
+                    let _ = self.client.take_withheld();
+                    self.keep(explain);
+                    return Err(e);
+                }
+            }
+        }
+        if withheld {
+            self.keep(explain);
+            return Err(ReadError::Clickhouse(ChError::NotSent));
+        }
+        Ok(())
     }
 
     /// Evaluates a [`MetricNode`] tree (issue M6-10): leaves execute the
