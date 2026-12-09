@@ -83,13 +83,25 @@ pub(crate) fn router() -> Router<AppState> {
 /// Issue #914: the routes of this surface that answer
 /// `X-Pulsus-Explain: only`, one row per method.
 pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
-    use crate::middleware::Withholding::Handler;
+    use crate::middleware::Withholding::{Engine, Handler};
     use axum::http::Method;
     &[
         ("/api/v1/query", Method::GET, Handler),
         ("/api/v1/query", Method::POST, Handler),
         ("/api/v1/query_range", Method::GET, Handler),
         ("/api/v1/query_range", Method::POST, Handler),
+        ("/api/v1/labels", Method::GET, Engine("labels")),
+        ("/api/v1/labels", Method::POST, Engine("labels")),
+        (
+            "/api/v1/label/{name}/values",
+            Method::GET,
+            Engine("label_values"),
+        ),
+        ("/api/v1/series", Method::GET, Engine("series")),
+        ("/api/v1/series", Method::POST, Engine("series")),
+        ("/api/v1/metadata", Method::GET, Engine("metadata")),
+        ("/api/v1/query_exemplars", Method::GET, Engine("exemplars")),
+        ("/api/v1/query_exemplars", Method::POST, Engine("exemplars")),
     ]
 };
 

@@ -562,8 +562,9 @@ pub(crate) async fn explain_only_gate(
                 return (StatusCode::BAD_REQUEST, body).into_response();
             }
             Some(Withholding::Handler) => {}
-            // Stub until the answer is built: as `Handler`.
-            Some(Withholding::Engine(_)) => {}
+            Some(Withholding::Engine(name)) => {
+                return crate::explain_only::answer(name, next.run(req)).await;
+            }
         }
     }
     next.run(req).await

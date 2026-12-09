@@ -14,22 +14,69 @@ tokio::task_local! {
 
 /// Inside an explain-only route's handler.
 pub(crate) fn active() -> bool {
-    false
+    RECORD.try_with(|_| ()).is_ok()
 }
 
 /// Adds one engine run's record; nothing outside a route's scope.
 pub(crate) fn deposit(run: pulsus_read::WithheldRun) {
-    let _ = run;
+    let _ = RECORD.try_with(|r| r.lock().unwrap_or_else(|p| p.into_inner()).push(run));
 }
 
 /// Runs `handler` under a fresh record, then answers from what its engine
-/// runs withheld.
+/// runs withheld: the explain-only answer when a run withheld a statement
+/// or the handler succeeded, else the handler's own response.
 pub(crate) async fn answer(
     name: &'static str,
     handler: impl Future<Output = Response>,
 ) -> Response {
-    let _ = name;
-    handler.await
+    let record = Arc::new(Mutex::new(Vec::new()));
+    let response = RECORD.scope(Arc::clone(&record), handler).await;
+    let runs = std::mem::take(&mut *record.lock().unwrap_or_else(|p| p.into_inner()));
+    if runs.iter().all(|r| r.statements.is_empty()) && !response.status().is_success() {
+        return response;
+    }
+    crate::prom_api::encode::explain_only_response(&merge(name, runs), None)
+}
+
+/// The explain-only answer of `runs`, in deposit order.
+fn merge(name: &'static str, runs: Vec<pulsus_read::WithheldRun>) -> pulsus_read::ExplainOnly {
+    let lead = runs.iter().any(|r| r.lead);
+    let mut explain = None;
+    let mut statements = Vec::new();
+    let mut notes: Vec<(String, String)> = Vec::new();
+    for run in runs {
+        if explain.is_none() {
+            explain = run.explain;
+        }
+        statements.extend(run.statements);
+        notes.extend(run.notes);
+    }
+    statements.sort_by(|a, b| a.sql.as_bytes().cmp(b.sql.as_bytes()));
+    let mut explain = explain.unwrap_or_else(|| pulsus_read::PlanExplain::new(name));
+    let staged: Vec<String> = explain.stages.iter().map(|st| st.sql.clone()).collect();
+    for st in &statements {
+        if staged.contains(&st.sql) {
+            continue;
+        }
+        explain.stages.push(pulsus_read::ExplainStage {
+            name,
+            sql: st.sql.clone(),
+            note: notes
+                .iter()
+                .find(|(sql, _)| *sql == st.sql)
+                .map(|(_, note)| note.clone()),
+        });
+    }
+    if lead && !statements.is_empty() {
+        explain
+            .undetermined
+            .push(pulsus_read::metrics::exec::STOPPED_ENTRY.to_string());
+    }
+    pulsus_read::ExplainOnly {
+        explain,
+        statements,
+        memory: pulsus_read::Memory::Off,
+    }
 }
 
 #[cfg(test)]
