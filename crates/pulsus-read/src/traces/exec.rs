@@ -3786,7 +3786,36 @@ mod tests {
                     2,
                     "explained {explained}: one check for each statement"
                 );
+                let second = engine
+                    .search_statement(&request, Some(2 * crate::traces::spans::search::SLICE_NS))
+                    .expect("the second slice");
+                let sent = stub.recorded();
+                assert!(
+                    sent.last().map(|r| r.body.as_str()) == Some(second.sql()),
+                    "explained {explained}: the second statement sent is the second slice"
+                );
             }
+        }
+
+        /// **U12 (part 4 code review r4)**: a plain sliced search asks the
+        /// dispatcher for what it did before this part and nothing more:
+        /// for each slice, the lead mark and the read. The search sends two
+        /// slices, as in U10.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u12_a_plain_slice_costs_the_dispatcher_nothing_more() {
+            let stub = StubServer::start(Mode::Script(vec![one_trace_row(), Reply::Code(60)]));
+            let client = stub_client(&[&stub]).await;
+            let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
+            let engine = TraceEngine::new(client, cfg(), tenant);
+            let request = api_search(&engine.tenant, 24 * HOUR);
+            let calls0 = engine.dispatch.calls();
+            let r = engine.search_routed(&request).await;
+            assert!(r.is_err(), "U12: the second slice is answered an error");
+            assert_eq!(
+                engine.dispatch.calls() - calls0,
+                4,
+                "U12: a lead mark and a read for each of two slices"
+            );
         }
 
         /// **U11 (part 4 code review r3)**: a slice the tenant-scope check

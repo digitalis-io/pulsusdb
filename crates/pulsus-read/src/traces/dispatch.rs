@@ -220,6 +220,13 @@ impl TraceDispatch {
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// TEST SEAM (issue #914): how many calls the engine made into this
+    /// dispatcher's per-statement methods.
+    #[cfg(test)]
+    pub(super) fn calls(&self) -> usize {
+        0
+    }
+
     /// TEST SEAM (issue #914): how many statements [`Self::checked`]
     /// checked.
     #[cfg(test)]
