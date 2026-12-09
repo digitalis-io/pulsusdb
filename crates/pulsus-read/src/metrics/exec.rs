@@ -507,6 +507,19 @@ impl SampleBudget {
         Ok(())
     }
 
+    /// Issue #904 part 6, addendum 4: `n` rows at once, admitted or refused
+    /// exactly as `n` calls to [`Self::charge_one`] would end.
+    pub(super) fn charge_n(&self, n: u64) -> Result<(), TooBroadReason> {
+        if n == 0 {
+            return Ok(());
+        }
+        let prior = self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        if prior.saturating_add(n) > self.cap {
+            return Err(TooBroadReason::MetricSamples { cap: self.cap });
+        }
+        Ok(())
+    }
+
     /// Issue #778: the rows admitted so far, the request's charge.
     pub(super) fn used(&self) -> u64 {
         self.used.load(std::sync::atomic::Ordering::Relaxed)
@@ -6310,23 +6323,39 @@ fn no_sentinel() -> ReadError {
 }
 
 /// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
-/// read and charged one at a time as they arrive. A run row is charged
-/// once; the sentinel never is.
+/// read and charged one at a time as they arrive, as today charged them
+/// (addendum 4): a node today's threshold pushes (`series_n >= 2 *
+/// groups_n`) is charged one unit a run; one it declines is charged its raw
+/// samples, each group's count arriving on a row at the extra grid index
+/// `grid_n`. A run arriving before the sentinel waits for it. The sentinel
+/// is never charged.
 struct MemCharge {
     cap: u64,
+    grid_n: u32,
     /// The sentinel's `(series_n, groups_n, keys text)`.
     sentinel: Option<(u64, u64, String)>,
+    /// Runs that arrived before the sentinel, not yet charged.
+    pending: u64,
     /// Each run with its group index still in the `fingerprint` column.
     runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
 }
 
 impl MemCharge {
-    fn new(cap: u64, _grid_n: u32) -> Self {
+    fn new(cap: u64, grid_n: u32) -> Self {
         MemCharge {
             cap,
+            grid_n,
             sentinel: None,
+            pending: 0,
             runs: Vec::new(),
         }
+    }
+
+    /// Whether the sentinel says today's threshold pushes the node.
+    fn pushes(&self) -> Option<bool> {
+        self.sentinel
+            .as_ref()
+            .map(|(series_n, groups_n, _)| *series_n >= 2 * groups_n)
     }
 
     fn row(&mut self, budget: &SampleBudget, row: LabelledPairedRow) -> Result<(), ReadError> {
@@ -6340,9 +6369,25 @@ impl MemCharge {
                     .unwrap_or_default();
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
+                let pending = std::mem::take(&mut self.pending);
+                if self.pushes() == Some(true) {
+                    budget.charge_n(pending).map_err(ReadError::QueryTooBroad)?;
+                }
+            }
+            // A declined node's raw sample count for one group: today's
+            // charge, not a run.
+            5 if row.t >> 32 == i64::from(self.grid_n) => {
+                // A count, so whole and non-negative.
+                budget
+                    .charge_n(row.v as u64)
+                    .map_err(ReadError::QueryTooBroad)?;
             }
             5 => {
-                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                match self.pushes() {
+                    Some(true) => budget.charge_one().map_err(ReadError::QueryTooBroad)?,
+                    Some(false) => {}
+                    None => self.pending += 1,
+                }
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
                 // `t` is `gi_start · 2³² + gi_end`.
                 self.runs.push((

@@ -156,7 +156,7 @@ pub fn grouped_fetch(
         lower_excl_ms,
         upper_incl_ms,
         op,
-        "",
+        None,
         is_instant(grid, lower_excl_ms, upper_incl_ms),
     );
     format!(
@@ -179,7 +179,8 @@ fn is_instant(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64) -> bool {
 /// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
 /// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
 /// text, shared by [`grouped_fetch`] and, issue #904 part 6,
-/// [`grouped_fetch_by_mem`]. `guard` follows each sample read's `IN fps`.
+/// [`grouped_fetch_by_mem`], which passes `cap`: the series cap inside the
+/// `IN` set, and a declined node's raw sample count (addendum 4).
 /// Also returns the run's flags as the `arm` 5 row carries them.
 ///
 /// Addendum 2 (F3): with `instant` — a one-point grid whose window is
@@ -196,9 +197,18 @@ fn run_body(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
-    guard: &str,
+    cap: Option<u64>,
     instant: bool,
 ) -> (String, &'static str) {
+    // Addendum 4, `grouped_fetch_by_mem` only (`cap` given): the cap guard
+    // inside the `IN` set, and today's raw count of a node today's
+    // threshold declines (`decl`), at the extra grid index `grid_n`. Every
+    // added term is under `decl`, a constant the analyzer folds.
+    let in_set = match cap {
+        Some(cap) => format!("if(series_n <= {cap}, fps, CAST([], 'Array(UInt128)'))"),
+        None => "fps".to_string(),
+    };
+    let decl = cap.map(|_| "series_n < 2 * groups_n");
     let window = format!(
         "org_id = {} AND {}",
         tenant.sql_literal(),
@@ -207,7 +217,7 @@ fn run_body(
     // The four templates differ in exactly these four fragments. Every
     // other character — the union, the coverage arithmetic, the run
     // windowing — is one text for all four.
-    let (outer_tail, carried, agg_projection, value_term) = match op {
+    let (outer_tail, carried, (agg_expr, agg_tail), value_term) = match op {
         GroupedOp::Min | GroupedOp::Max => {
             let extremum = if matches!(op, GroupedOp::Min) {
                 "minIf"
@@ -217,12 +227,14 @@ fn run_body(
             (
                 ", any(flags) AS flags",
                 ", flags",
-                format!(
-                    "        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-                     argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           \
-                     {extremum}(v, NOT is_hist AND NOT isNaN(v))) AS agg,\n        \
-                     toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + \
-                     if(countIf(is_hist) > 0, 2, 0)) AS flags"
+                (
+                    format!(
+                        "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
+                         argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           \
+                         {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
+                    ),
+                    ",\n        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + \
+                     if(countIf(is_hist) > 0, 2, 0)) AS flags",
                 ),
                 // A float compares by its BITS, so a NaN answer that does
                 // not change across grid indices stays one run: `nan !=
@@ -238,15 +250,31 @@ fn run_body(
         GroupedOp::Count => (
             "",
             "",
-            "        toUInt32(count()) AS agg".to_string(),
+            ("toUInt32(count())".to_string(), ""),
             "\n              OR agg != lagInFrame(agg) OVER w",
         ),
         GroupedOp::Group => (
             "",
             "",
-            "        toUInt32(1) AS agg".to_string(),
+            ("toUInt32(1)".to_string(), ""),
             "\n              OR agg != lagInFrame(agg) OVER w",
         ),
+    };
+
+    let agg_projection = match decl {
+        Some(d) => format!("        if({d} AND gi = grid_n, sum(w), {agg_expr}) AS agg{agg_tail}"),
+        None => format!("        {agg_expr} AS agg{agg_tail}"),
+    };
+    // A raw count's row is a run of its own.
+    let new_run = match decl {
+        Some(d) => format!("({d} AND gi = grid_n) OR "),
+        None => String::new(),
+    };
+    // F3 reads its window in the table's order (addendum 4).
+    let in_order = if instant {
+        "\n\x20           ORDER BY fingerprint, ts"
+    } else {
+        ""
     };
 
     let flags = if outer_tail.is_empty() {
@@ -261,45 +289,72 @@ fn run_body(
         "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps{guard}\n\
+         \x20           WHERE {window} AND fingerprint IN {in_set}{in_order}\n\
          \x20           UNION ALL\n\
          \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
          CAST(1, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {hist_samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN fps{guard}"
+         \x20           WHERE {window} AND fingerprint IN {in_set}"
     );
     let coverage = if instant {
+        let (count, index, keep) = match decl {
+            Some(d) => (
+                ", count() AS n".to_string(),
+                format!(
+                    "\n\x20         arrayJoin(if({d}, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), \
+                     [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, \
+                     if(gi = grid_n, n, 0) AS w"
+                ),
+                format!("NOT last.3 OR {d}"),
+            ),
+            None => (
+                String::new(),
+                " toUInt32(0) AS gi".to_string(),
+                "NOT last.3".to_string(),
+            ),
+        };
         format!(
             "\x20     FROM (\n\
              \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              fingerprint,\n\
-             \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
+             \x20         last.1 AS v, last.2 AS is_hist,{index}\n\
              \x20       FROM (\n\
              \x20         SELECT fingerprint,\n\
              \x20           argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + \
              bitShiftLeft(toUInt128(is_hist), 64)\n\
-             \x20                  + toUInt128(reinterpretAsUInt64(v))) AS last\n\
+             \x20                  + toUInt128(reinterpretAsUInt64(v))) AS last{count}\n\
              \x20         FROM (\n\
              \x20           {samples}\n\
              \x20         )\n\
              \x20         GROUP BY fingerprint\n\
              \x20       )\n\
-             \x20       WHERE NOT last.3\n\
+             \x20       WHERE {keep}\n\
              \x20     )"
         )
     } else {
-        format!(
-            "\x20     FROM (\n\
-             \x20       SELECT gid, fingerprint, v, is_hist,\n\
-             \x20         arrayJoin(range(\n\
+        let range = "range(\n\
              \x20           toUInt32(least(toInt64(grid_n),\n\
              \x20             if(ts <= grid_start, 0, \
              intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
              \x20           toUInt32(least(toInt64(grid_n),\n\
              \x20             if(cover_end <= grid_start, 0, \
              intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
-             \x20         )) AS gi\n\
+             \x20         )";
+        let (index, keep) = match decl {
+            Some(d) => (
+                format!(
+                    "arrayJoin(if({d}, arrayPushBack(if(stale, CAST([], 'Array(UInt32)'), \
+                     {range}), toUInt32(grid_n)), {range})) AS gi, toUInt64(1) AS w"
+                ),
+                format!("NOT stale OR {d}"),
+            ),
+            None => (format!("arrayJoin({range}) AS gi"), "NOT stale".to_string()),
+        };
+        format!(
+            "\x20     FROM (\n\
+             \x20       SELECT gid, fingerprint, v, is_hist,\n\
+             \x20         {index}\n\
              \x20       FROM (\n\
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              fingerprint,\n\
@@ -312,7 +367,7 @@ fn run_body(
              \x20           {samples}\n\
              \x20         )\n\
              \x20       )\n\
-             \x20       WHERE NOT stale\n\
+             \x20       WHERE {keep}\n\
              \x20     )"
         )
     };
@@ -325,7 +380,7 @@ fn run_body(
          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n\
          \x20 FROM (\n\
          \x20   SELECT gid, gi, agg{carried},\n\
-         \x20     toUInt8(gi != lagInFrame(gi) OVER w + 1{value_term}) AS is_new\n\
+         \x20     toUInt8({new_run}gi != lagInFrame(gi) OVER w + 1{value_term}) AS is_new\n\
          \x20   FROM (\n\
          \x20     SELECT gid, gi,\n\
          {agg_projection}\n\
@@ -413,7 +468,7 @@ pub fn grouped_fetch_by_mem(
         lower_excl_ms,
         upper_incl_ms,
         op,
-        &format!(" AND series_n <= {cap}"),
+        Some(cap),
         is_instant(grid, lower_excl_ms, upper_incl_ms),
     );
     let Grid {
