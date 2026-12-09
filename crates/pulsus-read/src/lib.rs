@@ -21,7 +21,7 @@ pub use logql::{
     ResponseOptions, RouteChoice, RoutingDecision, StreamResult, TAIL_CATCH_UP_RECHECK_NS,
     TAIL_REGISTRATION_GRACE_NS, TailAttempt, TailCeiling, TailCursor, TailLower, TailPage,
     TailSetup, TimeBounds, VectorSample, VolumeAggregateBy, VolumeEntry, VolumeQuery, Warnings,
-    WireArity, commit_tail_attempt,
+    WireArity, WithheldRun, commit_tail_attempt,
 };
 pub use metrics::{
     Access, CacheMetricsSnapshot, DEFAULT_STALENESS_MULTIPLIER, DataWindow, DiscoveryFilter,

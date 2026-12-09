@@ -505,19 +505,44 @@ pub(crate) fn explain_mode(headers: &axum::http::HeaderMap) -> ExplainMode {
     }
 }
 
-/// Issue #914: the (route pattern, method) pairs that withhold every
-/// statement of an explain-only request.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[(&str, axum::http::Method)] = &[
-    ("/api/v1/query", axum::http::Method::GET),
-    ("/api/v1/query", axum::http::Method::POST),
-    ("/api/v1/query_range", axum::http::Method::GET),
-    ("/api/v1/query_range", axum::http::Method::POST),
+/// Issue #914: how a route listed for `X-Pulsus-Explain: only` withholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Withholding {
+    /// The handler builds the answer itself (part 1).
+    Handler,
+    /// The surface's `with_engine` withholds and `crate::explain_only::answer`
+    /// answers; the name is the route's stage name.
+    Engine(&'static str),
+}
+
+/// Issue #914: one listed route: its pattern, its method, how it withholds.
+pub(crate) type ExplainOnlyRoute = (&'static str, axum::http::Method, Withholding);
+
+/// Issue #914: each surface's listed routes.
+const EXPLAIN_ONLY_SURFACES: [&[ExplainOnlyRoute]; 4] = [
+    crate::prom_api::EXPLAIN_ONLY_ROUTES,
+    crate::logs_api::EXPLAIN_ONLY_ROUTES,
+    crate::traces_api::EXPLAIN_ONLY_ROUTES,
+    crate::profiles_api::EXPLAIN_ONLY_ROUTES,
 ];
 
+/// Issue #914: how `pattern` withholds under `method`, `None` when refused.
+pub(crate) fn explain_only_route(
+    pattern: &str,
+    method: &axum::http::Method,
+) -> Option<Withholding> {
+    EXPLAIN_ONLY_SURFACES
+        .iter()
+        .flat_map(|s| s.iter())
+        .find(|(p, m, _)| *p == pattern && m == method)
+        .map(|(_, _, w)| *w)
+}
+
 /// Issue #914: refuses `X-Pulsus-Explain: only` with `400` on every route
-/// [`EXPLAIN_ONLY_ROUTES`] does not list. A route layer: it runs after
-/// routing, so it reads the matched route pattern, and inside the
-/// authentication of the router it is installed on.
+/// [`explain_only_route`] does not list, and answers a route whose engine
+/// withholds through [`crate::explain_only::answer`]. A route layer: it
+/// runs after routing, so it reads the matched route pattern, and inside
+/// the authentication of the router it is installed on.
 pub(crate) async fn explain_only_gate(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -528,15 +553,18 @@ pub(crate) async fn explain_only_gate(
             .extensions()
             .get::<axum::extract::MatchedPath>()
             .map(axum::extract::MatchedPath::as_str);
-        if !EXPLAIN_ONLY_ROUTES
-            .iter()
-            .any(|(p, m)| Some(*p) == pattern && m == req.method())
-        {
-            let body = format!(
-                "X-Pulsus-Explain: only is not supported on {}",
-                pattern.unwrap_or(req.uri().path())
-            );
-            return (StatusCode::BAD_REQUEST, body).into_response();
+        match pattern.and_then(|p| explain_only_route(p, req.method())) {
+            None => {
+                let body = format!(
+                    "X-Pulsus-Explain: only is not supported on {}",
+                    pattern.unwrap_or(req.uri().path())
+                );
+                return (StatusCode::BAD_REQUEST, body).into_response();
+            }
+            Some(Withholding::Handler) => {}
+            Some(Withholding::Engine(name)) => {
+                return crate::explain_only::answer(name, next.run(req)).await;
+            }
         }
     }
     next.run(req).await
@@ -1289,6 +1317,28 @@ mod tests {
                 ExplainMode::Off,
                 ExplainMode::Only,
             ]
+        );
+    }
+
+    /// **A6 (issue #914)**: how a pattern and method withhold.
+    #[test]
+    fn a_listed_route_names_how_it_withholds() {
+        use axum::http::Method;
+        assert_eq!(
+            explain_only_route("/api/v1/labels", &Method::GET),
+            Some(Withholding::Engine("labels"))
+        );
+        assert_eq!(
+            explain_only_route("/api/v1/query", &Method::POST),
+            Some(Withholding::Handler)
+        );
+        assert_eq!(
+            explain_only_route("/api/v1/label/{name}/values", &Method::POST),
+            None
+        );
+        assert_eq!(
+            explain_only_route("/api/v1/status/tsdb", &Method::GET),
+            None
         );
     }
 }

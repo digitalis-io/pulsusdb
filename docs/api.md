@@ -23,7 +23,7 @@ Conventions:
 | `X-Pulsus-Database` | ingest + query | route to an alternate ClickHouse database (retention is per-database configuration; there is no per-write TTL override in v1) |
 | `X-Pulsus-Async` | ingest | `1` = answer `202` once admitted: accepted, not stored — except a log push some of whose streams fail their label checks, which is answered `400` (§1.0). A log, trace or profiles push is then held in memory until its batch's insert settles — its wait in the queue, up to `PULSUS_LANDING_BATCH_MS` while its batch forms, then the insert and its resends, within 120 s of the admission of its batch's oldest push — and a process that ends without its drain loses it until that insert's first attempt is sent; a failure is reported to nobody. `0` = answer once the insert that answers the push has settled (§1.0) (default from config) |
 | `X-Scope-OrgID` | log, metric, trace and profile ingest, and query | the tenant (issues #635, #653, #738). No header is the empty tenant, the single-tenant deployment; 1 to 150 bytes of `[A-Za-z0-9_.-]` is that tenant; an empty value, a longer one, any other byte, or the header given twice is `400` (`invalid X-Scope-OrgID`), read before any other parameter, and nothing is stored or read. Every write stores the tenant and every read answers that tenant's rows alone; a trace id stored only under another tenant is absent to this one |
-| `X-Pulsus-Explain` | query | `1` = include generated SQL, plan, and `exactness` in the response envelope. `exactness` is `"raw-exact"`, or `"rollup"` when a rollup level served part of a selector (§3.6). `only` = list the statements the request would send and send none (§3.7); accepted on `/api/v1/query` and `/api/v1/query_range`, `400` on every other route. |
+| `X-Pulsus-Explain` | query | `1` = include generated SQL, plan, and `exactness` in the response envelope. `exactness` is `"raw-exact"`, or `"rollup"` when a rollup level served part of a selector (§3.6). `only` = list the statements the request would send and send none (§3.7); accepted on the routes §3.7 lists, `400` on every other route. |
 | `X-Loki-Response-Encoding-Flags` | log query (`query`, `query_range`, `tail`) | comma-separated encoding flags. `categorize-labels` switches the `streams` result to the three-element `values` shape — see §2.1. Unknown flags are echoed back and change nothing. Absent, the response is exactly what it was before the header existed |
 | `Idempotency-Key` | log, metric, trace and profile ingest | issue #494, extended to the trace push by issue #586. Namespaces a push's identity in the writer process's suppression index (§1.0), while that index is on and still holds the key — until `PULSUS_INGEST_DEDUP_WINDOW` has passed: two requests with **different** keys are then two pushes whatever they carry, and the same key with the same content is one push. The same key carrying **different** content is then a client error — `400`, and nothing is stored. At another writer process, after the window, or with `PULSUS_INGEST_DEDUP=false`, the key decides nothing. Absent, a push is identified by its own content. Two tenants' identical log, metric, trace or profiles pushes, with or without one key, are two pushes. A metrics push's deduplication token in ClickHouse never reads the key, so when a metrics push and an earlier one of the same parsed content each had their samples insert travel alone in its batch, its samples, series and exemplars are stored once whatever its key, while ClickHouse still remembers the token (§1.0). Read on every ingest route, `/v1/traces` and the Zipkin receiver included |
 | `Retry-Attempt` | log, metric, trace and profile ingest | issue #494, extended to the trace push by issue #586. The attempt number, `1` upward. **Never a suppression key** — there is nothing stored to match a bare marker against, and suppressing on one would drop a push with no record of having accepted it. It sets the `declared` label on `pulsus_ingest_duplicate_pushes_total` and nothing else |
@@ -644,6 +644,12 @@ character, where the reference replaces it with a space. Both are recorded
 as entries 30 and 31 of docs/reference-defects-we-do-not-copy.md, with
 ledger rows `logfmt-quoted-value-ends-its-token` and
 `logfmt-replacement-character-value`.
+
+
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every route of this section but `/tail`, and on
+their §8.1 aliases. `stages` are the ones `X-Pulsus-Explain: 1` gives before the first statement's rows
+arrive. When that statement is stage 1 (`stage1_stream_resolution`) or the series activity scan (`series_activity_filter`),
+`undetermined` holds `statements after these depend on their rows`.
 
 ### 2.1 `GET|POST /api/logs/v1/query_range`
 
@@ -1341,20 +1347,24 @@ Each level but the last answers ranges shorter than the next level's switch poin
 
 ### 3.7 Explain only
 
-With `X-Pulsus-Explain: only`, `/api/v1/query` and `/api/v1/query_range` compile the request and send
-nothing to ClickHouse. The answer is `200` with `{"status":"success","data":{"resultType":"explain","explain":{...}}}`
+With `X-Pulsus-Explain: only`, these routes compile the request and send nothing to ClickHouse:
+`/api/v1/query`, `/api/v1/query_range`, `/api/v1/labels`, `/api/v1/label/{name}/values`, `/api/v1/series`,
+`/api/v1/metadata`, `/api/v1/query_exemplars`, and the routes another section lists under **Explain only**. The answer is `200` with `{"status":"success","data":{"resultType":"explain","explain":{...}}}`
 and no `result`. `explain` holds `result_type`, `routing` (`{"chosen":"raw"|"rollup","reason"}` from the selectors' planned reads, `null` when
 nothing is evaluated), `stages` and `plans`, and:
 
 - `statements`: each statement the request would send first, as `{"sql","settings"}`: the exact text and
   every parameter of its HTTP request as `[key, value]` pairs in order; `log_comment` is this response's `X-Pulsus-Query-Id`.
+- `stages`: on a route with no `X-Pulsus-Explain: 1` explain, one stage per statement, named for the route
+  (`labels`, `label_values`, `series`, `metadata`, `exemplars` above), and `routing` is `null`.
 - `undetermined`: what the list cannot settle — `memory: these statements are sent only if the memory route
   declines`, `statements after these depend on their rows`, `selector <i>: what it sends after this
   statement depends on its rows`, `node <p>: its selectors are read again if this statement's rows decline
   it`. Empty when the list is complete.
-- `memory`: `off` with no memory route (§3.1); `none` when nothing is evaluated; `declined:<outcome>` when
-  this server's checks send the query to ClickHouse (`request` when `stats` is set); `candidate` when they
-  pass, and free slots, the other servers' answers and the size limit decide when it runs.
+- `memory`: On `/api/v1/query` and `/api/v1/query_range`: `off` with no memory route (§3.1); `none` when
+  nothing is evaluated; `declined:<outcome>` when this server's checks send the query to ClickHouse
+  (`request` when `stats` is set); `candidate` when they pass, and free slots, the other servers' answers
+  and the size limit decide when it runs. `off` on every other route.
 - `read_cache` (`query_range`, cache on): the read cache's decision for this request now: `covered` (no
   statement), `hit` (the statements of the steps after the kept points), `miss`, or `bypass:<reason>`.
   `stats` does not change it.

@@ -608,6 +608,11 @@ pub struct MetricsEngine {
     /// Issue #914: how this engine reads the label cache; `Preview` on an
     /// explain-only engine.
     pub(super) access: super::labels::Access,
+    /// Issue #914: a withheld statement's rows decide what this engine
+    /// sends next ([`Self::lead`]).
+    lead: std::sync::atomic::AtomicBool,
+    /// Issue #914: `(sql, note)` of a withheld statement no stage carries.
+    notes: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 /// Issue #914: the `undetermined` entry of a memory route `candidate`.
@@ -740,6 +745,39 @@ impl MetricsEngine {
             #[cfg(test)]
             injected_failure: None,
             access: super::labels::Access::Serve,
+            lead: std::sync::atomic::AtomicBool::new(false),
+            notes: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Issue #914: the statement about to be withheld is a lead: its rows
+    /// decide what this engine sends next. Nothing on an engine that sends.
+    fn lead(&self) {
+        if self.dispatch.withholding() {
+            self.lead.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Issue #914: `note()` for the withheld statement `sql`. Nothing, and
+    /// no note made, on an engine that sends.
+    fn note(&self, sql: &str, note: impl FnOnce() -> String) {
+        if self.dispatch.withholding() {
+            self.notes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((sql.to_string(), note()));
+        }
+    }
+
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its statements, whether a statement's rows decide what it sends
+    /// next, and the notes of its statements.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        crate::logql::WithheldRun {
+            statements: self.dispatch.take_withheld(),
+            explain: None,
+            lead: self.lead.swap(false, std::sync::atomic::Ordering::Relaxed),
+            notes: std::mem::take(&mut *self.notes.lock().unwrap_or_else(|p| p.into_inner())),
         }
     }
 
@@ -4089,9 +4127,11 @@ impl MetricsEngine {
                 Some(DiscoveryQuery::Probe {
                     name_matchers,
                     matchers,
+                    reason,
                 }) => probe_specs.push(ProbeSpec {
                     name_matchers,
                     matchers,
+                    reason,
                 }),
                 None => {}
             }
@@ -4101,11 +4141,25 @@ impl MetricsEngine {
         // `metric_name IN (…)` fetch shape (with label matchers in SQL),
         // appended to the fetch set below. Scoped so no probe's pooled
         // connection lease survives into wave 2.
+        // Issue #914: an engine that withholds reads the direct fetches in
+        // the probes' round, so every statement built before the stop is
+        // listed; an engine that sends keeps the two rounds.
+        let mut direct: Vec<Result<Vec<super::rows::SeriesRow>, ReadError>> = Vec::new();
         if !probe_specs.is_empty() {
-            let probe_futs = probe_specs
-                .iter()
-                .map(|spec| self.probe_distinct_names(tenant, &spec.name_matchers, window));
-            let probe_results: Vec<Result<Vec<String>, ReadError>> = join_all(probe_futs).await;
+            let probe_futs = probe_specs.iter().map(|spec| {
+                self.probe_distinct_names(tenant, &spec.name_matchers, window, &spec.reason)
+            });
+            let probe_results: Vec<Result<Vec<String>, ReadError>> = if self.dispatch.withholding()
+            {
+                let fetches = std::mem::take(&mut fetch_sqls)
+                    .into_iter()
+                    .map(|sql| self.fetch_series_rows::<super::rows::SeriesRow>(sql));
+                let (probes, fetched) = join(join_all(probe_futs), join_all(fetches)).await;
+                direct = fetched;
+                probes
+            } else {
+                join_all(probe_futs).await
+            };
             for (names, spec) in probe_results.into_iter().zip(&probe_specs) {
                 let names = names?;
                 if !names.is_empty() {
@@ -4128,7 +4182,7 @@ impl MetricsEngine {
         let mut seen: std::collections::HashSet<(String, Fingerprint)> =
             std::collections::HashSet::new();
         let mut out = Vec::new();
-        for rows in results {
+        for rows in direct.into_iter().chain(results) {
             for row in rows? {
                 if seen.insert((row.metric_name.clone(), row.fingerprint)) {
                     out.push((
@@ -4330,7 +4384,7 @@ impl MetricsEngine {
         );
         let groups: Vec<MetricSeriesGroup> = match resolution {
             MultiMetricResolution::Groups(groups) => groups,
-            MultiMetricResolution::Unresolvable { .. } => {
+            MultiMetricResolution::Unresolvable { reason } => {
                 // Issue #96: a degraded/cold cache (cold / stale / out-of-
                 // window / regex-cache-full) no longer surfaces a named
                 // `422` on the discovery path — it defers to a bounded SQL
@@ -4340,6 +4394,7 @@ impl MetricsEngine {
                 return Ok(Some(DiscoveryQuery::Probe {
                     name_matchers: filter.name_matchers.clone(),
                     matchers: filter.matchers.clone(),
+                    reason,
                 }));
             }
             MultiMetricResolution::FanoutExceeded { matched, cap } => {
@@ -4399,6 +4454,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         name_matchers: &[super::matcher::LabelMatcher],
         window: DataWindow,
+        reason: &super::labels::FallbackReason,
     ) -> Result<Vec<String>, ReadError> {
         let cap = self.config.max_metric_fanout;
         let sql = super::sql::distinct_metric_names_probe(
@@ -4409,6 +4465,10 @@ impl MetricsEngine {
             window,
             cap,
         );
+        // Issue #914: the probe's names decide the fetch, and its note
+        // says why the label cache could not answer.
+        self.note(&sql, || format!("label cache cannot list: {reason:?}"));
+        self.lead();
         let rows: Vec<super::rows::MetricNameRow> = self.fetch_rows(sql).await?;
         if let Some(reason) = probe_fanout_bound(rows.len(), cap) {
             return Err(ReadError::QueryTooBroad(reason));
@@ -4614,6 +4674,8 @@ impl MetricsEngine {
                 self.config.max_replica_delay_secs,
             )
         };
+        // Issue #914: C's count decides whether A, T and H are sent.
+        self.lead();
         let counts: Vec<super::rows::ExemplarCountRow> = self
             .fetch_rows_with(
                 exemplar_count_query(tenant, t, filters, window),
@@ -5035,6 +5097,8 @@ enum DiscoveryQuery {
     Probe {
         name_matchers: Vec<super::matcher::LabelMatcher>,
         matchers: Vec<super::matcher::LabelMatcher>,
+        /// Why the label cache could not answer (issue #914's note).
+        reason: super::labels::FallbackReason,
     },
 }
 
@@ -5043,6 +5107,7 @@ enum DiscoveryQuery {
 struct ProbeSpec {
     name_matchers: Vec<super::matcher::LabelMatcher>,
     matchers: Vec<super::matcher::LabelMatcher>,
+    reason: super::labels::FallbackReason,
 }
 
 /// Issue #549: the explain entry of a shape-B node `decide` declined.

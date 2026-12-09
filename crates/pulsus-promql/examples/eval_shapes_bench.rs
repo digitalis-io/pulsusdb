@@ -7,12 +7,16 @@
 // ```
 //
 // prints `<shape>\t<median ms>\t<allocations>\t<digest>`. Shapes: q1p q1 q2
-// q2b q3 q4p q4 q5 q6 q7. In the `p` shapes the aggregates over range
-// functions arrive as pushed nodes, as the database answers them. The
-// median is of the timed evaluations (default 5); the allocations are
-// counted over one further evaluation. The digest is an xxh64 over each
-// series' labels, name, name verdict and each point's time, value bits and
-// histogram flag, then the annotations' rendered strings.
+// q2b q3 q4p q4 q5 q6 q7, and part 2's q8 q9 q10 q11 q11s. In the `p`
+// shapes the aggregates over range functions arrive as pushed nodes, as the
+// database answers them. A shape ending in `i` (q3i, q8i, q10i) is the same
+// query as an instant query at the range's end, and each of its timed runs
+// is 50 evaluations. The median is of the timed runs (default 5); the
+// allocations are counted over one further evaluation. The digest is an
+// xxh64 over each series' labels, name, name verdict and each point's time,
+// value bits and histogram flag, then the annotations' rendered strings; a
+// vector is read as one-point series. `BENCH_SLOW_PCT=p` makes each timed
+// run p percent slower, for the gate's self-test.
 // `ci/gates/eval_shapes_bench.sh` runs it at two revisions.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -361,6 +365,51 @@ fn case(q: &str) -> Case {
                 data,
             }
         }
+        "q8" => {
+            let mut c = case("q3");
+            c.text = r#"sum by (namespace) (container_memory_working_set_bytes{container!="", namespace=~".+"} / 1048576)"#;
+            c
+        }
+        "q10" => {
+            let mut c = case("q3");
+            c.text = r#"sum(container_memory_working_set_bytes{container!=""} * 2)"#;
+            c
+        }
+        "q11" => {
+            // Pod turnover: 1,200 pods, pod j alive for one hour from
+            // 18 s·j into the six-hour range, a sample every 30 s.
+            let p = params(6 * H);
+            let mut v = Vec::new();
+            for j in 0..1_200usize {
+                let from = p.start_ms - p.lookback_ms + 18_000 * j as i64;
+                let mut s = samples(from, 30_000, (j as i64 * 1_237) % 30_000, |_| 1.0);
+                s.retain(|x| x.t_ms <= from + H);
+                v.push(series(
+                    70_000 + j,
+                    "kube_pod_container_status_ready",
+                    ksm_labels(j, Some("app")),
+                    s,
+                ));
+            }
+            data.insert("kube_pod_container_status_ready".into(), v);
+            Case {
+                text: r#"count(sum by (namespace, pod) (kube_pod_container_status_ready))"#,
+                params: p,
+                data,
+            }
+        }
+        "q11s" => {
+            let mut c = case("q11");
+            c.text = r#"sum by (namespace, pod) (kube_pod_container_status_ready)"#;
+            c
+        }
+        "q9" => {
+            let mut c = case("q1");
+            c.text =
+                r#"count by (namespace) (kube_pod_container_status_ready{namespace=~".+"} == 1)"#;
+            c.data.remove("kube_pod_container_status_restarts_total");
+            c
+        }
         "q4" => {
             let p = params(6 * H);
             let from = p.start_ms - 60_000;
@@ -477,9 +526,24 @@ fn digest(text: &str, value: &QueryValue, annotations: &Annotations) -> u64 {
         h.update(name.as_deref().unwrap_or("\u{0}").as_bytes());
         h.update(&[2, u8::from(drop_name)]);
     };
-    let QueryValue::Matrix(m) = value else {
-        panic!("a range query answers a matrix");
+    let m: Vec<pulsus_promql::RangeSeries> = match value {
+        QueryValue::Matrix(m) => m.clone(),
+        QueryValue::Vector(v) => v
+            .iter()
+            .map(|s| pulsus_promql::RangeSeries {
+                labels: s.labels.clone(),
+                metric_name: s.metric_name.clone(),
+                drop_name: s.drop_name,
+                points: vec![pulsus_promql::Point {
+                    t_ms: s.t_ms,
+                    v: s.v,
+                    h: s.h.clone(),
+                }],
+            })
+            .collect(),
+        _ => panic!("a matrix or a vector"),
     };
+    let m = &m;
     let mut points = Vec::new();
     for s in m {
         labels(&s.labels, &s.metric_name, s.drop_name);
@@ -508,7 +572,14 @@ fn main() {
         .next()
         .map(|s| s.parse().expect("a count of evaluations"))
         .unwrap_or(5);
-    let c = case(shape.trim_end_matches('p'));
+    let instant = shape.ends_with('i');
+    let mut c = case(shape.trim_end_matches('p').trim_end_matches('i'));
+    if instant {
+        c.params.start_ms = c.params.end_ms;
+        c.params.step_ms = 0;
+    }
+    // An instant evaluation is short: each timed run is 50 of them.
+    let inner = if instant { 50 } else { 1 };
     let planned = plan(&parse(c.text).expect("parse"), c.params).expect("plan");
     let mut data = SeriesData::new();
     let mut pushed_metrics = Vec::new();
@@ -562,11 +633,22 @@ fn main() {
             data.insert(sel.id, c.data[&name].clone());
         }
     }
+    let slow: f64 = std::env::var("BENCH_SLOW_PCT")
+        .ok()
+        .map_or(0.0, |v| v.parse().expect("a percentage"));
     let mut times = Vec::with_capacity(reps);
     let mut answer = None;
     for _ in 0..reps {
         let start = std::time::Instant::now();
+        for _ in 1..inner {
+            drop(evaluate(&planned, &data).expect("evaluate"));
+        }
         let (v, a) = evaluate(&planned, &data).expect("evaluate");
+        if slow > 0.0 {
+            // The gate's self-test: this run made slower by `slow` percent.
+            let target = start.elapsed().mul_f64(1.0 + slow / 100.0);
+            while start.elapsed() < target {}
+        }
         times.push(start.elapsed().as_secs_f64() * 1e3);
         let d = digest(c.text, &v, &a);
         assert!(

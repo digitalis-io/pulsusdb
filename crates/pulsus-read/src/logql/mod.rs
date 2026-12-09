@@ -172,7 +172,7 @@ pub use exec::{
     VolumeEntry, VolumeQuery, WireArity, bucketed_fallback_client_agg, commit_tail_attempt,
     final_series_gate_applies, read_query_settings, run_pipeline_rows,
 };
-pub use explain::{ExplainStage, PlanExplain};
+pub use explain::{ExplainStage, PlanExplain, WithheldRun};
 /// The structured-metadata context [`pipeline::CompiledPipeline::run_into_with_sm`]
 /// takes. Re-exported (issue #334) because that entrypoint is `pub` while
 /// its module is not, so the parameter type had no nameable path outside
