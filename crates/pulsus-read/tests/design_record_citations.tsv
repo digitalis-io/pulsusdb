@@ -170,7 +170,7 @@ docs/query-to-sql.md	logql/error.rs:774-777	crates/pulsus-read/src/logql/error.r
 docs/query-to-sql.md	logql/exec/metric.rs:336	crates/pulsus-read/src/logql/exec/metric.rs	336		line	rate_after_sum	let series = match rate_after_sum(mp) {
 docs/query-to-sql.md	logql/exec/metric.rs:570	crates/pulsus-read/src/logql/exec/metric.rs	570		line	one_point_answer	apply_leaf_aggs(mp, one_point_answer(mp, result), 0)
 docs/query-to-sql.md	logql/exec/metric_routes.rs:365	crates/pulsus-read/src/logql/exec/metric_routes.rs	365		line	apply_leaf_aggs	apply_leaf_aggs(mp, result, folded)
-docs/query-to-sql.md	logql/exec/query.rs:150	crates/pulsus-read/src/logql/exec/query.rs	150		prose	apply_vector_aggs	vector_aggs
+docs/query-to-sql.md	logql/exec/query.rs:205	crates/pulsus-read/src/logql/exec/query.rs	205		prose	apply_vector_aggs	vector_aggs
 docs/query-to-sql.md	logql/fold.rs:543	crates/pulsus-read/src/logql/fold.rs	543		line	SelectFold	pub(in crate::logql) struct SelectFold {
 docs/query-to-sql.md	logql/params.rs:124	crates/pulsus-read/src/logql/params.rs	124		line	DEFAULT_MAX_STREAMS	pub const DEFAULT_MAX_STREAMS: usize = 100_000;
 docs/query-to-sql.md	logql/pipeline.rs:1360	crates/pulsus-read/src/logql/pipeline.rs	1360		line	PipelineError	pub fn compile(stages: &[Stage]) -> Result<Self, PipelineError> {
