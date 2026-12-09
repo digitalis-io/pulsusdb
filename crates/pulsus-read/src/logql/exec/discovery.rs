@@ -55,9 +55,11 @@ impl LogQlEngine {
         b: TimeBounds,
     ) -> Result<(DiscoveryAnswer<String>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("labels");
-        let names = self
+        let r = self
             .label_names_inner(selector, b, Some(&mut explain))
-            .await?;
+            .await;
+        self.keep(&explain);
+        let names = r?;
         Ok((names, explain))
     }
 
@@ -103,9 +105,11 @@ impl LogQlEngine {
         b: TimeBounds,
     ) -> Result<(DiscoveryAnswer<String>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("label_values");
-        let values = self
+        let r = self
             .label_values_inner(name, selector, b, Some(&mut explain))
-            .await?;
+            .await;
+        self.keep(&explain);
+        let values = r?;
         Ok((values, explain))
     }
 
@@ -292,7 +296,9 @@ impl LogQlEngine {
         b: TimeBounds,
     ) -> Result<(Vec<String>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("series");
-        let result = self.series_inner(selectors, b, Some(&mut explain)).await?;
+        let r = self.series_inner(selectors, b, Some(&mut explain)).await;
+        self.keep(&explain);
+        let result = r?;
         Ok((result, explain))
     }
 
@@ -324,6 +330,7 @@ impl LogQlEngine {
         // for why it must stay that way), so the request's own window is
         // applied as its own statement.
         let window = self.activity_window(b);
+        let mut withheld = false;
         if selectors.is_empty() {
             // Issue #406 Part A: no `match[]` (or a lone `{}`) means
             // "every series active in the window". There is no selector to
@@ -363,10 +370,24 @@ impl LogQlEngine {
                     if let Some(e) = explain.as_mut() {
                         e.push("stage1_stream_resolution", stage1_sql.clone(), None);
                     }
-                    let fps = self.resolve_fingerprints(&stage1_sql).await?;
+                    // Issue #914: on an engine that withholds, a selector
+                    // whose stage 1 is withheld ends there, and the next
+                    // selector's stage 1 is still built.
+                    let fps = match self.resolve_fingerprints(&stage1_sql).await {
+                        Err(ReadError::Clickhouse(ChError::NotSent))
+                            if self.client.withholding() =>
+                        {
+                            withheld = true;
+                            break;
+                        }
+                        r => r?,
+                    };
                     fingerprints.extend(fps);
                     streams_table = table;
                 }
+            }
+            if withheld {
+                return Err(ReadError::Clickhouse(ChError::NotSent));
             }
             fingerprints.sort_unstable();
             fingerprints.dedup();

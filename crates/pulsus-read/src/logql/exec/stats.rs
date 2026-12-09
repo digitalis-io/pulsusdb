@@ -61,7 +61,9 @@ impl LogQlEngine {
         b: TimeBounds,
     ) -> Result<(LogStats, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("stats");
-        let stats = self.stats_inner(expr, b, Some(&mut explain)).await?;
+        let r = self.stats_inner(expr, b, Some(&mut explain)).await;
+        self.keep(&explain);
+        let stats = r?;
         Ok((stats, explain))
     }
 
@@ -223,9 +225,11 @@ impl LogQlEngine {
         step_ns: u64,
     ) -> Result<(Vec<PatternSeries>, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("patterns");
-        let series = self
+        let r = self
             .patterns_inner(expr, b, step_ns, Some(&mut explain))
-            .await?;
+            .await;
+        self.keep(&explain);
+        let series = r?;
         Ok((series, explain))
     }
 
