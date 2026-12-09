@@ -11691,6 +11691,24 @@ mod tests {
             static CANCEL_AT: RefCell<Option<(u64, Arc<AtomicBool>)>> = const { RefCell::new(None) };
         }
 
+        thread_local! {
+            static SLOTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        }
+
+        /// Issue #964 part 3b: a prepared node's slot bytes and its step
+        /// vectors' spare capacity, added up.
+        pub fn slots(slot_bytes: u64, spare: u64) {
+            SLOTS.with(|c| {
+                let (a, b) = c.get();
+                c.set((a + slot_bytes, b + spare));
+            });
+        }
+
+        /// The slot bytes and spare capacity since the last call; resets them.
+        pub fn take_slots() -> (u64, u64) {
+            SLOTS.with(|c| c.replace((0, 0)))
+        }
+
         /// A preparation started.
         pub fn prepared() {
             PREPARATIONS.with(|c| c.set(c.get() + 1));
@@ -14496,6 +14514,133 @@ mod tests {
                 bound.held()
             };
             assert_eq!(held(true), held(false), "{name}");
+        }
+    }
+
+    /// **P3b-T1**: every folding op over a range function answers, through the
+    /// prepared route, what the step loop answers, bit for bit: NaN, `-0.0`,
+    /// `+Inf`, stale markers, gaps and counter resets (`fixture_fq`), and
+    /// `MAX`-sized sums that overflow `avg`'s direct mean.
+    #[test]
+    fn p3b_t1_every_op_folds_as_the_step_loop() {
+        // The ops the prepared route takes (`series_first::walk`).
+        let ops = ["sum", "avg", "min", "max", "count", "group"];
+        for op in ops {
+            for inner in [
+                "rate(m[1m])",
+                "increase(m[2m])",
+                "avg_over_time(m[1m])",
+                "max_over_time(m[1m])",
+            ] {
+                for grouping in ["", "by (job)"] {
+                    let q = format!("{op} {grouping} ({inner})");
+                    let (planned, data) =
+                        planned_over(&q, params(0, 300_000, 15_000), fixture_fq());
+                    let (_, c) = sf_both(&q, &planned, &data);
+                    assert_eq!(c.series_first_nodes, 1, "{q}");
+                }
+            }
+        }
+        let big: Vec<FetchedSeries> = [f64::MAX, f64::MAX, -f64::MAX, 3.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let inst = format!("i{i}");
+                let samples = (0..30i64).map(|k| s(-150_000 + 15_000 * k, v)).collect();
+                series(
+                    i as u64 + 1,
+                    &[("instance", inst.as_str()), ("job", "a")],
+                    samples,
+                )
+            })
+            .collect();
+        for q in [
+            "avg by (job) (last_over_time(m[1m]))",
+            "sum by (job) (last_over_time(m[1m]))",
+            "min by (job) (last_over_time(m[1m]))",
+        ] {
+            let (planned, data) = planned_over(q, params(0, 300_000, 15_000), big.clone());
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.series_first_nodes, 1, "{q}");
+        }
+    }
+
+    /// **P3b-T2**: under pod turnover a prepared aggregate holds one small
+    /// slot per group and step, and each step's vector only its groups.
+    #[test]
+    fn p3b_t2_turnover_holds_small_slots_and_exact_steps() {
+        // One pod alive for the whole hour beside the 240 that come and go:
+        // the step vectors must still be sized per step.
+        let mut with_full = p2_rolling();
+        with_full.push(series(
+            1_000,
+            &[("namespace", "ns"), ("pod", "always")],
+            (-4..=240i64).map(|k| s(15_000 * k, k as f64)).collect(),
+        ));
+        for (fixture, groups) in [(p2_rolling(), 240usize), (with_full, 241)] {
+            for (q, slot) in [
+                // A `sum` slot is a compensated sum and a flag, 24 bytes; an
+                // `avg` slot five fields, 40 bytes.
+                ("sum by (pod) (rate(m[1m]))", 24usize),
+                ("avg by (pod) (rate(m[1m]))", 40usize),
+            ] {
+                let (planned, data) =
+                    planned_over(q, params(0, 3_600_000, 15_000), fixture.clone());
+                sf_probe::take_slots();
+                let (_, c) = sf_both(q, &planned, &data);
+                assert_eq!(c.series_first_nodes, 1, "{q}");
+                let (slot_bytes, spare) = sf_probe::take_slots();
+                assert_eq!(
+                    slot_bytes,
+                    (groups * 241 * slot) as u64,
+                    "{q} over {groups}"
+                );
+                assert_eq!(spare, 0, "{q} over {groups}");
+            }
+        }
+    }
+
+    /// **P3b-T3**: the turnover query charges and peaks below what the
+    /// prepared route did before part 3b (literals recorded with part 3a).
+    #[test]
+    fn p3b_t3_turnover_charges_and_peaks_less() {
+        let q = "sum by (pod) (rate(m[1m]))";
+        let (planned, data) = planned_over(q, params(0, 3_600_000, 15_000), p2_rolling());
+        let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+        let a = alloc_meter::peak_start();
+        evaluate_counted_with(
+            &planned,
+            &data,
+            CancelToken::never().with_bound(Arc::clone(&bound)),
+            true,
+        )
+        .expect("evaluates");
+        let peak = alloc_meter::peak_since(a);
+        // Recorded with part 3a: held 10,537,978, peak 8,879,804 (part 3b
+        // measured 3,955,262 and 2,297,088).
+        assert!(bound.held() * 2 < 10_537_978, "held {}", bound.held());
+        assert!(peak * 3 < 8_879_804, "peak {peak}");
+    }
+
+    /// **P3b-T4**: a full-grid prepared aggregate charges no more than before
+    /// part 3b (literals recorded before part 3a, the same with it).
+    #[test]
+    fn p3b_t4_a_full_grid_aggregate_charges_no_more() {
+        for (q, base) in [
+            ("sum(rate(m[5m]))", 13_484),
+            ("sum by (job) (rate(m[5m]))", 30_948),
+        ] {
+            let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+            let (_, c, _) = evaluate_counted_with(
+                &planned,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+                true,
+            )
+            .expect("evaluates");
+            assert_eq!(c.series_first_nodes, 1, "{q}");
+            assert!(bound.held() <= base, "{q}: {}", bound.held());
         }
     }
 }
