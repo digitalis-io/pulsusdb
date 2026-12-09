@@ -438,14 +438,23 @@ pub const WINDOW_EDGE_METRIC: &str = "edge_total";
 ///   s 7   every 15 s, -0.5k; -0. every 5th
 ///   s 8   every 15 s, k; +Inf at k = 200
 ///   s 9   every 60 s, 3k; a stale marker 1 ms after the 71st
+///   s 10  every 15 s, k, through the hour that starts 2 h before
+///         `t_end`'s hour: active in that hour only
+///   s 11  the same through the next hour: active in that hour only
 /// ```
 ///
 /// The two vectors are the two inserts.
+/// The first of [`window_edge_corpus`]'s two adjacent hours: the hour
+/// that starts 2 h before `t_end`'s hour.
+pub fn window_edge_hours(t_end: i64) -> i64 {
+    t_end.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS - 2 * ACTIVITY_BUCKET_MS
+}
+
 pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
     let lo = t_end - 7_200_000;
     let stale = f64::from_bits(STALE_NAN_BITS);
-    let mut first: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 10];
-    let mut second: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 10];
+    let mut first: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 12];
+    let mut second: Vec<Vec<(i64, f64)>> = vec![Vec::new(); 12];
     for k in 0..=7_200_000 / SCRAPE_MS {
         let ts = lo + k * SCRAPE_MS;
         let kf = k as f64;
@@ -475,6 +484,12 @@ pub fn window_edge_corpus(t_end: i64) -> (Vec<SeedSeries>, Vec<SeedSeries>) {
         first[9].push((ts, 3.0 * k as f64));
         if k == 70 {
             first[9].push((ts + 1, stale));
+        }
+    }
+    let h0 = window_edge_hours(t_end);
+    for (i, from) in [(10, h0), (11, h0 + ACTIVITY_BUCKET_MS)] {
+        for k in 0..ACTIVITY_BUCKET_MS / SCRAPE_MS {
+            first[i].push((from + k * SCRAPE_MS, k as f64));
         }
     }
     let series = |i: usize, samples: Vec<(i64, f64)>| SeedSeries {
@@ -591,23 +606,24 @@ struct SeedLabelRow {
 /// row per series and UTC day, one label row per series, the label index
 /// rows, then the samples.
 ///
-/// A series' activity is every hour it has a sample in, float or
-/// histogram, as the write path records it, and the hour of `seen_ms`. A
-/// read whose window ends before `seen_ms`'s hour then still finds the
-/// series: with `seen_ms`'s hour alone, a window ending a minute before an
-/// anchor at hh:00 found none.
-pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
-    let bucket = (seen_ms / ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS;
+/// As the writer registers them: each series' hours are the hours it has a
+/// float or histogram sample in, each day's row the union of that day's
+/// hour bits, and its label rows' `first_seen` and `last_seen` the first
+/// and last of those hours. A series with no sample registers nothing.
+pub async fn seed(client: &ChClient, fx: &[SeedSeries]) {
+    let hours_of = |s: &SeedSeries| -> std::collections::BTreeSet<i64> {
+        s.samples
+            .iter()
+            .map(|(t, _)| *t)
+            .chain(s.hist.iter().copied())
+            .map(|t| t.div_euclid(ACTIVITY_BUCKET_MS) * ACTIVITY_BUCKET_MS)
+            .collect()
+    };
     let activity: Vec<SeedActivityRow> = fx
         .iter()
         .flat_map(|s| {
             let mut days: BTreeMap<u16, u32> = BTreeMap::new();
-            let times = s
-                .samples
-                .iter()
-                .map(|(t, _)| *t)
-                .chain(s.hist.iter().copied());
-            for t in times.chain([bucket]) {
+            for t in hours_of(s) {
                 *days.entry(t.div_euclid(DAY_MS) as u16).or_default() |=
                     1u32 << (t.rem_euclid(DAY_MS) / ACTIVITY_BUCKET_MS);
             }
@@ -622,20 +638,22 @@ pub async fn seed(client: &ChClient, fx: &[SeedSeries], seen_ms: i64) {
         .collect();
     let labels: Vec<SeedLabelRow> = fx
         .iter()
-        .map(|s| {
+        .filter_map(|s| {
+            let hours = hours_of(s);
+            let (first, last) = (*hours.first()?, *hours.last()?);
             let map: BTreeMap<&str, &str> = s
                 .labels
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            SeedLabelRow {
+            Some(SeedLabelRow {
                 org_id: String::new(),
                 metric_name: s.metric.clone(),
                 fingerprint: s.fp,
                 labels: serde_json::to_string(&map).expect("labels json"),
-                first_seen: bucket,
-                last_seen: bucket,
-            }
+                first_seen: first,
+                last_seen: last,
+            })
         })
         .collect();
     client
@@ -881,7 +899,7 @@ pub struct Harness {
 /// builds two engines over it, the push on and off.
 pub async fn harness(db: &str, t: i64, fx: &[SeedSeries]) -> Harness {
     let (bootstrap, client) = fresh_database(db).await;
-    seed(&client, fx, t).await;
+    seed(&client, fx).await;
     engines(bootstrap, client, db, t).await
 }
 

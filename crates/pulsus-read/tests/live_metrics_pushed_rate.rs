@@ -32,10 +32,10 @@ use pulsus_clickhouse::ChClient;
 use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
     CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
-    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, WINDOW_EDGE_METRIC, anchor, cache_config, cpu_corpus,
-    edge_corpus, engine_config, equal_time_corpus, harness, harness_sql, histogram_corpora,
-    pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql, seed_samples,
-    test_config, window_edge_corpus,
+    MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor, cache_config,
+    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, harness, harness_sql,
+    histogram_corpora, pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql,
+    seed_samples, test_config, window_edge_corpus, window_edge_hours,
 };
 
 fn should_run() -> bool {
@@ -176,6 +176,22 @@ async fn uncovered_queries_take_todays_route() {
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t4");
     let mut fx = cpu_corpus(t);
     fx.extend(histogram_corpora(t));
+    // A counter whose samples all fall in the anchor's hour: a reader that
+    // looks for the cold query's series in another hour misses it.
+    let anchor_hour = t.div_euclid(3_600_000) * 3_600_000;
+    fx.push(SeedSeries {
+        fp: 0x5794_0000_0000_0000_0000_0000_0000_0001,
+        metric: CPU_METRIC.to_string(),
+        labels: vec![
+            ("cpu".to_string(), "h".to_string()),
+            ("mode".to_string(), "hourly".to_string()),
+        ],
+        samples: (0..)
+            .map(|k: i64| (anchor_hour + k * 15_000, k as f64))
+            .take_while(|(ts, _)| *ts <= t)
+            .collect(),
+        hist: Vec::new(),
+    });
     let h = harness(&db, t, &fx).await;
     let day = h.day(60_000);
     let cases: [(&str, &str, MetricQueryParams); 6] = [
@@ -262,6 +278,16 @@ async fn uncovered_queries_take_todays_route() {
     let b = Harness::run(&cold_unpushed, q, &p).await;
     assert_eq!(a.answer, b.answer, "cold cache {q}: the answers differ");
     assert!(!a.answer.is_empty(), "cold cache {q}: it answers");
+    // The anchor's-hour counter is in the answer, with a rate at the last
+    // step, whenever its hour holds two samples by then: every anchor but
+    // one at hh:00.
+    let hourly = a.answer.iter().any(|l| l.contains(r#"("mode", "hourly")"#));
+    assert_eq!(
+        hourly,
+        t > anchor_hour,
+        "cold cache {q}: the anchor's-hour series: {:?}",
+        a.answer
+    );
     assert_by_id_shape(&format!("cold cache {q}"), &a);
     assert!(
         pushed_declines(&a).is_empty(),
@@ -919,6 +945,37 @@ async fn the_window_edges_answer_identically() {
         }
     }
     assert_eq!(n, 90, "every grid, function and aggregation was compared");
+
+    // The series a window's hours select: `s=10` is active only in the
+    // first of two adjacent hours, `s=11` only in the second.
+    let h0 = window_edge_hours(t);
+    let filters = [pulsus_read::DiscoveryFilter {
+        metric_name: Some(WINDOW_EDGE_METRIC.to_string()),
+        name_matchers: Vec::new(),
+        matchers: vec![pulsus_read::LabelMatcher {
+            key: "s".to_string(),
+            op: pulsus_read::MatchOp::Re,
+            value: "1[01]".to_string(),
+        }],
+    }];
+    let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+    for (start, want) in [(h0, "10"), (h0 + 3_600_000, "11")] {
+        let w = pulsus_read::DataWindow {
+            start_ms: start,
+            end_ms: start + 3_600_000 - 1,
+        };
+        let found = h
+            .pushed
+            .series(&tenant, &filters, w)
+            .await
+            .unwrap_or_else(|e| panic!("series for the hour at {start}: {e:?}"));
+        let ids: Vec<&str> = found
+            .iter()
+            .filter_map(|labels| labels.iter().find(|(k, _)| k == "s"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(ids, [want], "the series active in the hour at {start}");
+    }
 
     let q = format!(r#"sum by (s) (rate({WINDOW_EDGE_METRIC}{{s="5"}}[2m]))"#);
     for step_ms in [30_000, 45_000, 7_000] {
