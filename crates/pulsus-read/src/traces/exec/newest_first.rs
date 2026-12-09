@@ -50,6 +50,8 @@ impl TraceEngine {
             if let Some(e) = explain.as_mut() {
                 e.push("search_slice", sliced.sql(), None);
             }
+            // Issue #914: a slice's rows decide whether a wider one is sent.
+            self.dispatch.lead();
             let rows = match self
                 .statement_rows(&sliced, &mut budget, &mut charged)
                 .await

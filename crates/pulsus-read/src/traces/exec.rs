@@ -729,6 +729,9 @@ pub struct TraceEngine {
     /// Issue #738: the request's tenant, as the term every trace read
     /// carries.
     tenant: crate::traces::tenant_scope::TenantTerm,
+    /// Issue #914: on an engine whose client withholds, the explain of its
+    /// last explained search, kept on success and on error.
+    kept: std::sync::Mutex<Option<PlanExplain>>,
 }
 
 impl TraceEngine {
@@ -768,12 +771,28 @@ impl TraceEngine {
             tag_read_rows: TAG_STORE_READ_ROWS,
             graph_target: GraphTargetCache::default(),
             local_target: tokio::sync::OnceCell::new(),
+            kept: std::sync::Mutex::new(None),
         }
     }
 
-    /// Issue #914: what this engine withheld since the last take, emptied.
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its statements, its explained search's explain, and whether a
+    /// withheld statement's rows decide what is sent next.
     pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
-        crate::logql::WithheldRun::default()
+        crate::logql::WithheldRun {
+            statements: self.dispatch.take_withheld(),
+            explain: self.kept.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            lead: self.dispatch.take_lead(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Issue #914: keeps `e` when this engine's client withholds; nothing
+    /// otherwise.
+    fn keep(&self, e: &PlanExplain) {
+        if self.dispatch.withholding() {
+            *self.kept.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+        }
     }
 
     /// Issue #803: the first server failure this engine's reads met since
@@ -879,6 +898,8 @@ impl TraceEngine {
         resolve_target(&self.graph_target, &self.local_target, || async {
             let table = &self.config.spans_table;
             let sql = super::spans::graph::graph_target_sql(table);
+            // Issue #914: the target names the graph statement.
+            self.dispatch.lead();
             let mut stream = self
                 .dispatch
                 .query_stream::<GraphTargetRow, _>(&sql, settings, |e| {
@@ -947,6 +968,8 @@ impl TraceEngine {
         // out to be — three scalars and no `FROM` for an absent trace —
         // so no row at all is an engine fault rather than an absent
         // trace.
+        // Issue #914: statement 1's row picks the second statement.
+        self.dispatch.lead();
         let first: IndexedFetchRow = self.one_fetch_row(&sql, &settings).await?;
         let (route, second) = fetch_route_and_second(
             &self.tenant,
@@ -1235,9 +1258,9 @@ impl TraceEngine {
         request: &super::spans::search::SearchRequest,
     ) -> Result<(SearchOutput, PlanExplain), ReadError> {
         let mut explain = PlanExplain::new("traces");
-        let output = self
-            .search_routed_inner(request, Some(&mut explain))
-            .await?;
+        let r = self.search_routed_inner(request, Some(&mut explain)).await;
+        self.keep(&explain);
+        let output = r?;
         Ok((output, explain))
     }
 

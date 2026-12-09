@@ -86,8 +86,71 @@ pub(crate) fn router() -> Router<AppState> {
 }
 
 /// Issue #914: the routes of this surface that answer
-/// `X-Pulsus-Explain: only`.
-pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = &[];
+/// `X-Pulsus-Explain: only`, native and compatibility, all `GET`; not
+/// `/api/echo`, which reads nothing.
+pub(crate) const EXPLAIN_ONLY_ROUTES: &[crate::middleware::ExplainOnlyRoute] = {
+    use crate::middleware::Withholding::Engine;
+    use axum::http::Method;
+    &[
+        (
+            "/api/traces/v1/trace/{traceId}",
+            Method::GET,
+            Engine("trace"),
+        ),
+        (
+            "/api/traces/v1/trace/{traceId}/json",
+            Method::GET,
+            Engine("trace"),
+        ),
+        ("/api/traces/v1/search", Method::GET, Engine("search")),
+        ("/api/traces/v1/tags", Method::GET, Engine("tags")),
+        (
+            "/api/traces/v1/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        (
+            "/api/traces/v1/metrics/query_range",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        (
+            "/api/traces/v1/metrics/query",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        (
+            "/api/traces/v1/service_graph",
+            Method::GET,
+            Engine("service_graph"),
+        ),
+        ("/api/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/traces/{traceId}/json", Method::GET, Engine("trace")),
+        ("/tempo/api/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/v2/traces/{traceId}", Method::GET, Engine("trace")),
+        ("/api/search", Method::GET, Engine("search")),
+        ("/api/search/tags", Method::GET, Engine("tags")),
+        ("/api/v2/search/tags", Method::GET, Engine("tags")),
+        (
+            "/api/search/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        (
+            "/api/v2/search/tag/{tag}/values",
+            Method::GET,
+            Engine("tag_values"),
+        ),
+        ("/api/metrics/query_range", Method::GET, Engine("metrics")),
+        ("/api/metrics/query", Method::GET, Engine("metrics")),
+        (
+            "/tempo/api/metrics/query_range",
+            Method::GET,
+            Engine("metrics"),
+        ),
+        ("/tempo/api/metrics/query", Method::GET, Engine("metrics")),
+    ]
+};
 
 /// The Tempo-compat alias surface (docs/api.md §8.1, issue #61) — 14
 /// `GET` routes, all literal paths (so the #36 drift guard extracts them

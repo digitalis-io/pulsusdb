@@ -66,6 +66,8 @@ pub(super) struct TraceDispatch {
     /// Issue #738: the request's tenant term, which every read of a trace
     /// table in a statement this dispatcher sends must carry.
     term: TenantTerm,
+    /// Issue #914: a withheld statement's rows decide what is sent next.
+    lead: std::sync::atomic::AtomicBool,
     /// The trace tables [`Self::term`] is checked on: the ten trace tables
     /// and each configured routed name.
     tables: Vec<String>,
@@ -78,6 +80,7 @@ impl TraceDispatch {
             statement_prefix: None,
             statement_seq: std::sync::atomic::AtomicU32::new(0),
             term,
+            lead: std::sync::atomic::AtomicBool::new(false),
             tables,
         }
     }
@@ -92,6 +95,19 @@ impl TraceDispatch {
     /// Issue #914: whether this dispatcher's client withholds.
     pub(super) fn withholding(&self) -> bool {
         self.client.withholding()
+    }
+
+    /// Issue #914: the statement about to be read is a lead: its rows
+    /// decide what is sent next. Nothing on a client that sends.
+    pub(super) fn lead(&self) {
+        if self.client.withholding() {
+            self.lead.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Issue #914: whether a lead was marked since the last take, cleared.
+    pub(super) fn take_lead(&self) -> bool {
+        self.lead.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Issue #914: the statements this dispatcher's client withheld since

@@ -1416,6 +1416,13 @@ request-deadline layer's `408` — are not written by this container. They diver
 from the reference, they are pre-existing, and #384 neither changed nor
 covers them (the same boundary #264 drew for §2).
 
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every route of this section but `/api/echo`, and
+on their §8.1 aliases. A search lists the stages `X-Pulsus-Explain: 1` gives before its first statement's rows
+arrive; when that statement is a `search_slice`, `undetermined` holds `statements after these depend on their rows`. So does a trace fetch's
+first statement, a tag-values read answered from a bucket catalogue, and the clustered service graph's first
+read in a process. Each other route's stages are named `trace`, `tags`, `tag_values`, `metrics` or
+`service_graph`.
+
 ### 4.1 Trace fetch
 
 ```
