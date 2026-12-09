@@ -33,7 +33,7 @@ use pulsus_read::{LabelCache, MetricQueryParams, MetricsEngine};
 use pushed_rate_corpus::{
     CPU_METRIC, EDGE_METRIC, EQUAL_TIME_METRIC, HIST_ONLY_METRIC, Harness, ISSUE_QUERY,
     MIXED_METRIC, Routed, SAMPLE_EDGE_METRIC, SeedSeries, WINDOW_EDGE_METRIC, anchor, cache_config,
-    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, harness, harness_sql,
+    cpu_corpus, edge_corpus, engine_config, equal_time_corpus, fixed_anchor, harness, harness_sql,
     histogram_corpora, pushed_declines, pushed_statements, sample_edge_corpus, scale_corpus_sql,
     seed_samples, test_config, window_edge_corpus, window_edge_hours,
 };
@@ -172,7 +172,7 @@ fn statement_stages(r: &Routed) -> Vec<(String, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncovered_queries_take_todays_route() {
     skip_unless_live!();
-    let t = anchor();
+    let t = fixed_anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_t4");
     let mut fx = cpu_corpus(t);
     fx.extend(histogram_corpora(t));
@@ -278,13 +278,11 @@ async fn uncovered_queries_take_todays_route() {
     let b = Harness::run(&cold_unpushed, q, &p).await;
     assert_eq!(a.answer, b.answer, "cold cache {q}: the answers differ");
     assert!(!a.answer.is_empty(), "cold cache {q}: it answers");
-    // The anchor's-hour counter is in the answer, with a rate at the last
-    // step, whenever its hour holds two samples by then: every anchor but
-    // one at hh:00.
-    let hourly = a.answer.iter().any(|l| l.contains(r#"("mode", "hourly")"#));
-    assert_eq!(
-        hourly,
-        t > anchor_hour,
+    // The anchor's-hour counter is in the answer: the fixed anchor is 30
+    // minutes into its hour, so the hour holds the counter's samples up to
+    // it, and a reader that looks in another hour misses it.
+    assert!(
+        a.answer.iter().any(|l| l.contains(r#"("mode", "hourly")"#)),
         "cold cache {q}: the anchor's-hour series: {:?}",
         a.answer
     );
@@ -894,7 +892,7 @@ async fn equal_time_instant_min_max_agree() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_window_edges_answer_identically() {
     skip_unless_live!();
-    let t = anchor();
+    let t = fixed_anchor();
     let db = pulsus_testkit::test_db("pulsus_read_it_pushed_rate_p5_l2");
     let (first, second) = window_edge_corpus(t);
     let h = harness(&db, t, &first).await;

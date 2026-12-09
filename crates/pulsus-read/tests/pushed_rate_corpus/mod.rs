@@ -963,6 +963,14 @@ async fn engines(bootstrap: ChClient, client: ChClient, db: &str, t: i64) -> Har
     }
 }
 
+/// An anchor fixed whatever the clock reads within the day: 12:30 UTC
+/// yesterday, 30 minutes into a completed hour inside one completed UTC
+/// day, so a test's hours, and the hours either side of them, are known.
+pub fn fixed_anchor() -> i64 {
+    let today = now_ms().div_euclid(DAY_MS) * DAY_MS;
+    today - DAY_MS + 12 * 3_600_000 + 30 * 60_000
+}
+
 /// The minute-aligned anchor every corpus here is seeded against.
 pub fn anchor() -> i64 {
     (now_ms() / 60_000) * 60_000
