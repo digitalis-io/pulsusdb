@@ -267,9 +267,9 @@ mod tests {
     /// plain request reaches the stub.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_explain_only_request_sends_nothing_on_any_listed_route() {
+        use crate::peer_api::stub_server::{Mode, StubServer};
         use axum::body::Body;
         use axum::http::Request;
-        use explain_only_stub::{Mode, StubServer};
         use tower::ServiceExt;
         let stub = StubServer::start(Mode::Code(60));
         let pool = pulsus_clickhouse::ChPool::connect(pulsus_clickhouse::ChConnConfig {
@@ -359,8 +359,3 @@ mod tests {
         let _ = router().merge(compat_router());
     }
 }
-
-/// The stub ClickHouse U8 counts requests on (issue #914 part 4).
-#[cfg(test)]
-#[path = "../../../pulsus-clickhouse/tests/common/stub_server.rs"]
-mod explain_only_stub;
