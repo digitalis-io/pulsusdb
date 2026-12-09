@@ -89,6 +89,17 @@ impl TraceDispatch {
         self
     }
 
+    /// Issue #914: whether this dispatcher's client withholds.
+    pub(super) fn withholding(&self) -> bool {
+        self.client.withholding()
+    }
+
+    /// Issue #914: the statements this dispatcher's client withheld since
+    /// the last take, emptied.
+    pub(super) fn take_withheld(&self) -> Vec<pulsus_clickhouse::WithheldStatement> {
+        self.client.take_withheld()
+    }
+
     /// Issue #803: the first server failure this dispatcher's reads met.
     pub(super) fn server_failure(&self) -> Option<pulsus_clickhouse::ServerFailure> {
         self.client.server_failure()

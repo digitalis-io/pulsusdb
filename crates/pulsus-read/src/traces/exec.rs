@@ -771,6 +771,11 @@ impl TraceEngine {
         }
     }
 
+    /// Issue #914: what this engine withheld since the last take, emptied.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        crate::logql::WithheldRun::default()
+    }
+
     /// Issue #803: the first server failure this engine's reads met since
     /// its client was bound.
     pub fn server_failure(&self) -> Option<pulsus_clickhouse::ServerFailure> {
@@ -2205,6 +2210,187 @@ mod tests {
     }
 
     use crate::traces::tenant_scope::empty_term;
+
+    // -- issue #914 part 4: an engine whose client withholds --
+
+    mod explain_only {
+        use super::super::*;
+        use super::cfg;
+        use crate::metrics::pass_failure_tests::stub_client;
+        use crate::metrics::stub_server::{Mode, StubServer};
+        use pulsus_clickhouse::ChError;
+
+        const T: i64 = 1_765_000_000_000_000_000;
+        const HOUR: i64 = 3_600_000_000_000;
+
+        /// A withholding engine over `config`, and the stub's arrivals
+        /// once it is built (building it checks the connection).
+        async fn withholding(stub: &StubServer, config: TraceReadConfig) -> (TraceEngine, usize) {
+            let client = stub_client(&[stub]).await.withhold();
+            let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
+            let engine = TraceEngine::new(client, config, tenant);
+            (engine, stub.arrived())
+        }
+
+        fn not_sent<T: std::fmt::Debug>(what: &str, r: &Result<T, ReadError>) {
+            assert!(
+                matches!(r, Err(ReadError::Clickhouse(ChError::NotSent))),
+                "{what}: {r:?}"
+            );
+        }
+
+        fn window() -> GraphWindow {
+            GraphWindow {
+                start_ns: T - HOUR,
+                end_ns: T,
+            }
+        }
+
+        /// **U1**: the clustered graph's target read is a lead, and the
+        /// shared cache stays empty.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u1_the_clustered_target_read_is_a_lead() {
+            let stub = StubServer::start(Mode::Code(60));
+            let cache = GraphTargetCache::default();
+            let (engine, a0) = withholding(
+                &stub,
+                TraceReadConfig {
+                    distributed: true,
+                    ..cfg()
+                },
+            )
+            .await;
+            let engine = engine.with_graph_target_cache(cache.clone());
+            let r = engine.service_graph(window()).await;
+            not_sent("U1", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U1: {run:?}");
+            assert_eq!(
+                run.statements[0].sql,
+                crate::traces::spans::graph::graph_target_sql("spans"),
+                "U1: the target read"
+            );
+            assert!(run.lead, "U1");
+            assert!(cache.0.get().is_none(), "U1: the cache is still empty");
+            assert_eq!(stub.arrived(), a0, "U1: nothing reached the server");
+        }
+
+        /// **U2**: with the target known, the graph statement alone.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u2_a_known_target_lists_the_graph_statement() {
+            let stub = StubServer::start(Mode::Code(60));
+            let cache = GraphTargetCache::default();
+            let target =
+                graph_target_from_engine("Distributed('c', 'db', 'spans')").expect("a target");
+            cache.0.set(target.clone()).expect("set");
+            let (engine, a0) = withholding(
+                &stub,
+                TraceReadConfig {
+                    distributed: true,
+                    ..cfg()
+                },
+            )
+            .await;
+            let engine = engine.with_graph_target_cache(cache);
+            let r = engine.service_graph(window()).await;
+            not_sent("U2", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U2: {run:?}");
+            assert_eq!(
+                run.statements[0].sql,
+                crate::traces::spans::graph::spans_graph_sql(
+                    &engine.tenant,
+                    window(),
+                    Some(&target),
+                    SERVICE_GRAPH_MAX_EDGES
+                ),
+                "U2: the graph statement"
+            );
+            assert!(!run.lead, "U2");
+            assert_eq!(stub.arrived(), a0, "U2: nothing reached the server");
+        }
+
+        /// **U3**: a trace fetch's statement 1 is a lead.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u3_a_trace_fetchs_first_statement_is_a_lead() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let r = engine
+                .fetch_by_id("0123456789abcdef0123456789abcdef", None)
+                .await;
+            not_sent("U3", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U3: {run:?}");
+            assert!(run.lead, "U3");
+            assert_eq!(stub.arrived(), a0, "U3: nothing reached the server");
+        }
+
+        /// **U4**: a search keeps its explain on the error: one
+        /// `search_slice` stage, a lead.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u4_a_search_keeps_its_explain() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let query = pulsus_traceql::parse(r#"{resource.service.name="api"}"#).expect("parses");
+            let config = cfg();
+            let tables = crate::traces::spans::metrics::StatementTables {
+                spans: &config.spans_table,
+                error_spans: &config.error_spans_table,
+                resources: &config.resources_table,
+                traces: &config.traces_table,
+                indexed: &[],
+                tenant: &engine.tenant,
+            };
+            let request = crate::traces::spans::search::plan_search_request(
+                &query,
+                &crate::traces::spans::search::SearchParams {
+                    start_ns: T - HOUR,
+                    end_ns: T,
+                    limit: 20,
+                    spss: 3,
+                },
+                &tables,
+                config.max_depth,
+            )
+            .expect("plans");
+            let r = engine.search_routed_explained(&request).await;
+            not_sent("U4", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U4: {run:?}");
+            let e = run.explain.as_ref().expect("U4: the explain is kept");
+            assert_eq!(e.stages.len(), 1, "U4: {e:?}");
+            assert_eq!(e.stages[0].name, "search_slice", "U4");
+            assert_eq!(e.stages[0].sql, run.statements[0].sql, "U4");
+            assert!(run.lead, "U4");
+            assert_eq!(stub.arrived(), a0, "U4: nothing reached the server");
+        }
+
+        /// **U5**: tag names, one final statement, no explain.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u5_tag_names_is_one_final_statement() {
+            let stub = StubServer::start(Mode::Code(60));
+            let (engine, a0) = withholding(&stub, cfg()).await;
+            let r = engine.list_tag_names(None, 0).await;
+            not_sent("U5", &r);
+            let run = engine.take_explain_only();
+            assert_eq!(run.statements.len(), 1, "U5: {run:?}");
+            assert!(run.explain.is_none(), "U5");
+            assert!(!run.lead, "U5");
+            assert_eq!(stub.arrived(), a0, "U5: nothing reached the server");
+        }
+
+        /// **U6**'s control: U5 on an engine whose client sends.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn u6_a_sending_engine_sends() {
+            let stub = StubServer::start(Mode::Code(60));
+            let client = stub_client(&[&stub]).await;
+            let tenant = pulsus_model::Tenant::from_header(None, false).expect("empty tenant");
+            let engine = TraceEngine::new(client, cfg(), tenant);
+            let a0 = stub.arrived();
+            let _ = engine.list_tag_names(None, 0).await;
+            assert_eq!(stub.arrived(), a0 + 1, "the ordinary run sends");
+        }
+    }
 
     fn cfg() -> TraceReadConfig {
         TraceReadConfig {
