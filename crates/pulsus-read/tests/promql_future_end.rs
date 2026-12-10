@@ -384,7 +384,9 @@ async fn l6_a_series_registered_after_the_pass_waits_for_the_next() {
 
 /// **L9**: a selector whose only series registered after the pass counts
 /// 0 in the cache, so its miss stands: the split lookup finds the series
-/// and the answer is today's.
+/// and the answer is today's. `i="z"` names a pair no resident holds;
+/// `i=~"z"` walks the residents and matches none. Each answers as today,
+/// both answers checked before the statement log is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
     skip_unless_live!();
@@ -394,35 +396,67 @@ async fn l9_a_series_the_cache_does_not_hold_is_looked_up() {
     let cache = refreshed(db).await;
     register_late(&client, db, t, "z").await;
     let p = future(t);
-    let mut got = Vec::new();
-    for (route, pushed) in [("pushed", true), ("inproc", false)] {
-        let c = comment(db, &format!("l9_{route}"));
-        let e = engine_on(db, &cache, &c, pushed, 50_000_000).await;
-        let r = e
-            .query_with_facts(
-                &tenant(""),
-                &parse(r#"m{job="x",i="z"}"#).expect("parses"),
-                &p,
-            )
-            .await;
-        for line in lines(&format!("route={route}"), &r, &p) {
-            // The golden file's facts line carries the charge alone.
-            got.push(match line.find("\treads ") {
-                Some(i) if line.contains("\tfacts\t") => line[..i].to_string(),
-                _ => line,
-            });
-        }
-        let sent = initiating(&client, &c).await;
-        got.push(format!(
-            "route={route}\tstatements\t{}\tlookups\t{}",
-            sent.len(),
-            sent.iter().filter(|s| s.contains("LIMIT 257")).count()
-        ));
-    }
     let want: Vec<String> = golden("p3_zero_fut.tsv")
         .lines()
         .map(String::from)
         .collect();
+    let mut got = Vec::new();
+    let mut comments = Vec::new();
+    for (route, pushed) in [("pushed", true), ("inproc", false)] {
+        // Today's answer for this route: every golden line but the count
+        // of statements.
+        let today: Vec<&String> = want
+            .iter()
+            .filter(|l| l.starts_with(&format!("route={route}\t")) && !l.contains("\tstatements\t"))
+            .collect();
+        for (what, q) in [
+            ("eq", r#"m{job="x",i="z"}"#),
+            ("re", r#"m{job="x",i=~"z"}"#),
+        ] {
+            let c = comment(db, &format!("l9_{route}_{what}"));
+            let e = engine_on(db, &cache, &c, pushed, 50_000_000).await;
+            let r = e
+                .query_with_facts(&tenant(""), &parse(q).expect("parses"), &p)
+                .await;
+            let answer: Vec<String> = lines(&format!("route={route}"), &r, &p)
+                .into_iter()
+                // The golden file's facts line carries the charge alone.
+                .map(|line| match line.find("\treads ") {
+                    Some(i) if line.contains("\tfacts\t") => line[..i].to_string(),
+                    _ => line,
+                })
+                .collect();
+            assert_eq!(
+                answer.iter().collect::<Vec<_>>(),
+                today,
+                "{q}, {route}: today's answer"
+            );
+            if what == "eq" {
+                got.extend(answer);
+            }
+            comments.push((route, what, c));
+        }
+    }
+    for (route, what, c) in comments {
+        let sent = initiating(&client, &c).await;
+        let line = format!(
+            "route={route}\tstatements\t{}\tlookups\t{}",
+            sent.len(),
+            sent.iter().filter(|s| s.contains("LIMIT 257")).count()
+        );
+        if what == "eq" {
+            got.push(line);
+        } else {
+            assert_eq!(
+                sent.iter().filter(|s| s.contains("LIMIT 257")).count(),
+                1,
+                "{route}: i=~\"z\" is looked up: {sent:#?}"
+            );
+        }
+    }
+    // The golden order: each route's answer, then its statement count.
+    let order = |l: &String| (!l.starts_with("route=pushed"), l.contains("\tstatements\t"));
+    got.sort_by_key(order);
     assert_eq!(got, want);
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
