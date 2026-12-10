@@ -509,11 +509,32 @@ impl SampleBudget {
 
     /// Issue #904 part 6, addendum 4: `n` rows at once, admitted or refused
     /// exactly as `n` calls to [`Self::charge_one`] would end.
+    ///
+    /// Review r2: past the cap it adds only up to the first refused unit,
+    /// where `charge_one` would have stopped.
     pub(super) fn charge_n(&self, n: u64) -> Result<(), TooBroadReason> {
+        use std::sync::atomic::Ordering::Relaxed;
         if n == 0 {
             return Ok(());
         }
-        let prior = self.used.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        let mut prior = self.used.load(Relaxed);
+        loop {
+            let take = if prior.saturating_add(n) > self.cap {
+                // The units still admitted, and the one refused.
+                self.cap.saturating_sub(prior).saturating_add(1).min(n)
+            } else {
+                n
+            };
+            match self.used.compare_exchange_weak(
+                prior,
+                prior.saturating_add(take),
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => prior = now,
+            }
+        }
         if prior.saturating_add(n) > self.cap {
             return Err(TooBroadReason::MetricSamples { cap: self.cap });
         }
@@ -6327,15 +6348,14 @@ fn no_sentinel() -> ReadError {
 /// (addendum 4): a node today's threshold pushes (`series_n >= 2 *
 /// groups_n`) is charged one unit a run; one it declines is charged its raw
 /// samples, each group's count arriving on a row at the extra grid index
-/// `grid_n`. A run arriving before the sentinel waits for it. The sentinel
-/// is never charged.
+/// `grid_n`. Each run carries its node's mode (`raw` when declined), so it
+/// is charged, or not, as it arrives (review r2): a refusal comes at the
+/// row today's refused at. The sentinel is never charged.
 struct MemCharge {
     cap: u64,
     grid_n: u32,
     /// The sentinel's `(series_n, groups_n, keys text)`.
     sentinel: Option<(u64, u64, String)>,
-    /// Runs that arrived before the sentinel, not yet charged.
-    pending: u64,
     /// Each run with its group index still in the `fingerprint` column.
     runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
 }
@@ -6346,16 +6366,8 @@ impl MemCharge {
             cap,
             grid_n,
             sentinel: None,
-            pending: 0,
             runs: Vec::new(),
         }
-    }
-
-    /// Whether the sentinel says today's threshold pushes the node.
-    fn pushes(&self) -> Option<bool> {
-        self.sentinel
-            .as_ref()
-            .map(|(series_n, groups_n, _)| *series_n >= 2 * groups_n)
     }
 
     fn row(&mut self, budget: &SampleBudget, row: LabelledPairedRow) -> Result<(), ReadError> {
@@ -6369,10 +6381,6 @@ impl MemCharge {
                     .unwrap_or_default();
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
-                let pending = std::mem::take(&mut self.pending);
-                if self.pushes() == Some(true) {
-                    budget.charge_n(pending).map_err(ReadError::QueryTooBroad)?;
-                }
             }
             // A declined node's raw sample count for one group: today's
             // charge, not a run.
@@ -6383,10 +6391,9 @@ impl MemCharge {
                     .map_err(ReadError::QueryTooBroad)?;
             }
             5 => {
-                match self.pushes() {
-                    Some(true) => budget.charge_one().map_err(ReadError::QueryTooBroad)?,
-                    Some(false) => {}
-                    None => self.pending += 1,
+                // A declined node's runs are not charged: its raw count is.
+                if row.h.first().is_none_or(|x| x.labels != "raw") {
+                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
                 }
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
                 // `t` is `gi_start · 2³² + gi_end`.

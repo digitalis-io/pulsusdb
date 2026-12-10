@@ -482,7 +482,8 @@ pub fn grouped_fetch_by_mem(
          {members}\n\
          SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, \
          toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n\
-         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, ''), '{HIST_TUPLE_L}')] AS h\n\
+         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, \
+         if(series_n < 2 * groups_n, 'raw', '')), '{HIST_TUPLE_L}')] AS h\n\
          FROM (\n\
          {body}\n\
          )\n\
