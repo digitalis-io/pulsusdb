@@ -54,6 +54,10 @@ static DB_T10: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_L1: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_l1");
 static DB_L7: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_l7");
 static DB_P5: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p5");
+static DB_FUT_P: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
+static DB_FUT_W904: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
 static DB_P22: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p22");
 static DB_P64: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p64");
 static DB_P31: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p31");
@@ -8158,3 +8162,138 @@ async fn a_kept_node_is_refused_as_before() {
 /// T81's charge: what the query charged before the lookup (issue #980
 /// part 2), the cap at which it is answered.
 const T81_CHARGE: u64 = 3_903;
+
+// ------------------------------- issue #980 part 3: a request ending later
+
+/// The golden file `name` of issue #980 part 3, its first line (the
+/// derivation's clock) dropped.
+fn future_end_golden(name: &str) -> Vec<String> {
+    std::fs::read_to_string(format!(
+        "{}/tests/golden/promql_future_end/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("the golden file")
+    .lines()
+    .skip(1)
+    .map(String::from)
+    .collect()
+}
+
+/// Each point as `<step index>:<bits>`.
+fn indexed_bits(res: &QueryResult, p: &MetricQueryParams) -> Vec<String> {
+    let mut out = Vec::new();
+    if let QueryResult::Matrix(m) = res {
+        for s in m {
+            for (t, v) in &s.points {
+                assert_eq!((t - p.start_ms) % p.step_ms, 0, "{t} is on a step");
+                out.push(format!(
+                    "{}:{:016x}",
+                    (t - p.start_ms) / p.step_ms,
+                    v.to_bits()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// **L7 (issue #980 part 3)**: corpus P with a histogram sample on one
+/// side, `sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))` over
+/// [end − 15 h, end + 5 h] at 2 min: both engines answer as today, the
+/// pushed node declining on the histogram, with today's charges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_future_end_with_a_histogram_side_answers_as_today() {
+    skip_unless_live!();
+    let end = p_end();
+    let db = DB_FUT_P.name();
+    let built = corpus_p(db, end).await;
+    exec(
+        &built.admin,
+        &format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '', fp, {}, 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM {db}.rp_series WHERE key = 'txi0d0'",
+            end - 2 * HOUR - 7_000
+        ),
+    )
+    .await;
+    let end_f = end + 5 * HOUR;
+    let p = range(end_f - 20 * HOUR, end_f, 2 * MIN);
+    let q = "sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))";
+    let mut got = Vec::new();
+    for pushed in [true, false] {
+        let e = MetricsEngine::new(
+            built.client().await,
+            Arc::clone(&built.cache),
+            engine_config(db, pushed),
+        )
+        .with_rollup_levels(Arc::clone(&built.slot));
+        let (res, ann, facts) = e
+            .query_with_facts(&no_tenant(), &parse(q).expect("parses"), &p)
+            .await
+            .expect("answers");
+        let pts = indexed_bits(&res, &p);
+        let a = ask(&e, &no_tenant(), q, &p).await;
+        got.push(format!(
+            "pushed={pushed}\tcharged {}\treads {:?}\traw {}\tpoints {}\tdeclines {:?}\tannotations {:?}",
+            facts.charged_samples,
+            facts.reads,
+            facts.raw,
+            pts.len(),
+            a.declines(),
+            ann.as_strings("", 10, 10)
+        ));
+        got.push(format!("pushed={pushed}\tpoints\t{}", pts.join(" ")));
+    }
+    built.finish().await;
+    assert_eq!(got, future_end_golden("p3_hist_fut.tsv"));
+}
+
+/// **L8 (issue #980 part 3)**: corpus W904's 4,000 series,
+/// `sum(rate(w904_total[5m]))` over [end + 5 h − 345 min, end + 5 h] at
+/// 60 s, at sample caps 1,000,000,000 and 10,000: answered and charged as
+/// today on both engines, in process refused at 10,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_future_end_over_4000_series_is_charged_as_today() {
+    skip_unless_live!();
+    let db = DB_FUT_W904.name();
+    let end = p_end();
+    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    let end_f = end + 5 * HOUR;
+    let p = range(end_f - 345 * MIN, end_f, MIN);
+    let mut got = Vec::new();
+    for (cap, label) in [(1_000_000_000u64, "uncapped"), (10_000u64, "cap10000")] {
+        for pushed in [true, false] {
+            let mut cfg = engine_config(db, pushed);
+            cfg.max_samples = cap;
+            let e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+                .with_rollup_levels(Arc::clone(&built.slot));
+            let tag = format!("{label}\tpushed={pushed}");
+            match e
+                .query_with_facts(
+                    &no_tenant(),
+                    &parse("sum(rate(w904_total[5m]))").expect("parses"),
+                    &p,
+                )
+                .await
+            {
+                Err(err) => got.push(format!("{tag}\terr\t{err:?}")),
+                Ok((res, ann, facts)) => {
+                    let pts = indexed_bits(&res, &p);
+                    got.push(format!(
+                        "{tag}\tok\tcharged {}\treads {:?}\tpoints {}\tannotations {:?}",
+                        facts.charged_samples,
+                        facts.reads,
+                        pts.len(),
+                        ann.as_strings("", 10, 10)
+                    ));
+                    got.push(format!("{tag}\tpoints\t{}", pts.join(" ")));
+                }
+            }
+        }
+    }
+    built.finish().await;
+    assert_eq!(got, future_end_golden("p3_w904_fut.tsv"));
+}

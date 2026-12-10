@@ -125,6 +125,9 @@ live_promql_series_once	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PO
 # Issue #980 part 2: a selector the label cache cannot list sends its
 # lookup alone, then the listed read; its rows are not charged.
 promql_split_lookup	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test promql_split_lookup
+# Issue #980 part 3: a request ending in the future is answered as
+# today, the label cache listing the series it holds at now.
+promql_future_end	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test promql_future_end
 # Issue #500: `/api/v1/metadata`'s read returns every distinct
 # descriptor of a name, `limit` counts names after `metric`, and a
 # descriptor not resent within the retention leaves.

@@ -683,6 +683,29 @@ impl LabelIndex {
         Ok(n)
     }
 
+    /// Issue #980 part 3: the series of `metric_name` every matcher
+    /// selects, when one walk of the shortest posting list, testing each
+    /// candidate as [`Self::count_selected`] does, visits at most
+    /// `max_candidates` candidates and finds 1 to `max_matches` matches.
+    /// `Ok(None)` otherwise. `Err` as [`Self::select`].
+    pub(crate) fn select_bounded(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        regex_cache: &dyn RegexSource,
+        max_candidates: usize,
+        max_matches: usize,
+    ) -> Result<Option<Vec<SeriesId>>, FallbackReason> {
+        let _ = (
+            metric_name,
+            matchers,
+            regex_cache,
+            max_candidates,
+            max_matches,
+        );
+        Ok(None)
+    }
+
     /// The posting lists `matchers` intersect (`base` first) and the
     /// matchers tested per series; `None` when an equality matcher names a
     /// pair no series holds, so nothing matches.

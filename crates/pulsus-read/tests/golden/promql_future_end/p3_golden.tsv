@@ -1,0 +1,1382 @@
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b5090000000000	5385.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b5450000000000	5445.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b5810000000000	5505.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	3	40b5bd0000000000	5565.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	4	40b5f90000000000	5625.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	5	40b6350000000000	5685.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	6	40b6710000000000	5745.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	7	40b6ad0000000000	5805.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	8	40b6e90000000000	5865.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	9	40b7250000000000	5925.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	10	40b7610000000000	5985.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	11	40b79d0000000000	6045.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	12	40b7d90000000000	6105.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	13	40b8150000000000	6165.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	14	40b8510000000000	6225.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	15	40b88d0000000000	6285.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	16	40b8c90000000000	6345.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	17	40b9050000000000	6405.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	18	40b9410000000000	6465.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	19	40b97d0000000000	6525.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	20	40b9b90000000000	6585.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	21	40b9f50000000000	6645.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	22	40ba310000000000	6705.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	23	40ba6d0000000000	6765.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	24	40baa90000000000	6825.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	25	40bae50000000000	6885.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	26	40bb210000000000	6945.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	27	40bb5d0000000000	7005.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	28	40bb990000000000	7065.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	29	40bbd50000000000	7125.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	30	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	31	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	32	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	33	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	34	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	0	40b56d0000000000	5485.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	1	40b5a90000000000	5545.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	2	40b5e50000000000	5605.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	3	40b6210000000000	5665.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	4	40b65d0000000000	5725.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	5	40b6990000000000	5785.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	6	40b6d50000000000	5845.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	7	40b7110000000000	5905.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	8	40b74d0000000000	5965.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	9	40b7890000000000	6025.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	10	40b7c50000000000	6085.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	11	40b8010000000000	6145.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	12	40b83d0000000000	6205.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	13	40b8790000000000	6265.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	14	40b8b50000000000	6325.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	15	40b8f10000000000	6385.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	16	40b92d0000000000	6445.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	17	40b9690000000000	6505.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	18	40b9a50000000000	6565.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	19	40b9e10000000000	6625.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	20	40ba1d0000000000	6685.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	21	40ba590000000000	6745.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	22	40ba950000000000	6805.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	23	40bad10000000000	6865.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	24	40bb0d0000000000	6925.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	25	40bb490000000000	6985.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	26	40bb850000000000	7045.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	27	40bbc10000000000	7105.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	28	40bbfd0000000000	7165.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	29	40bc390000000000	7225.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	30	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	31	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	32	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	33	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	34	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	0	40b5d10000000000	5585.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	1	40b60d0000000000	5645.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	2	40b6490000000000	5705.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	3	40b6850000000000	5765.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	4	40b6c10000000000	5825.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	5	40b6fd0000000000	5885.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	6	40b7390000000000	5945.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	7	40b7750000000000	6005.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	8	40b7b10000000000	6065.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	9	40b7ed0000000000	6125.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	10	40b8290000000000	6185.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	11	40b8650000000000	6245.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	12	40b8a10000000000	6305.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	13	40b8dd0000000000	6365.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	14	40b9190000000000	6425.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	15	40b9550000000000	6485.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	16	40b9910000000000	6545.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	17	40b9cd0000000000	6605.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	18	40ba090000000000	6665.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	19	40ba450000000000	6725.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	20	40ba810000000000	6785.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	21	40babd0000000000	6845.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	22	40baf90000000000	6905.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	23	40bb350000000000	6965.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	24	40bb710000000000	7025.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	25	40bbad0000000000	7085.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	26	40bbe90000000000	7145.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	27	40bc250000000000	7205.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	28	40bc610000000000	7265.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	29	40bc9d0000000000	7325.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	30	40bcd90000000000	7385.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	31	40bcd90000000000	7385.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	32	40bcd90000000000	7385.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	33	40bcd90000000000	7385.0
+org=	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	34	40bcd90000000000	7385.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	0	40b6350000000000	5685.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	1	40b6710000000000	5745.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	2	40b6ad0000000000	5805.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	3	40b6e90000000000	5865.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	4	40b7250000000000	5925.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	5	40b7610000000000	5985.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	6	40b79d0000000000	6045.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	7	40b7d90000000000	6105.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	8	40b8150000000000	6165.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	9	40b8510000000000	6225.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	10	40b88d0000000000	6285.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	11	40b8c90000000000	6345.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	12	40b9050000000000	6405.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	13	40b9410000000000	6465.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	14	40b97d0000000000	6525.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	15	40b9b90000000000	6585.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	16	40b9f50000000000	6645.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	17	40ba310000000000	6705.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	18	40ba6d0000000000	6765.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	19	40baa90000000000	6825.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	20	40bae50000000000	6885.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	21	40bb210000000000	6945.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	22	40bb5d0000000000	7005.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	23	40bb990000000000	7065.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	24	40bbd50000000000	7125.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	25	40bc110000000000	7185.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	26	40bc4d0000000000	7245.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	27	40bc890000000000	7305.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	28	40bcc50000000000	7365.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	29	40bd010000000000	7425.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	30	40bd3d0000000000	7485.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	31	40bd3d0000000000	7485.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	32	40bd3d0000000000	7485.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	33	40bd3d0000000000	7485.0
+org=	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	34	40bd3d0000000000	7485.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	0	40b6990000000000	5785.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	1	40b6d50000000000	5845.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	2	40b7110000000000	5905.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	3	40b74d0000000000	5965.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	4	40b7890000000000	6025.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	5	40b7c50000000000	6085.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	6	40b8010000000000	6145.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	7	40b83d0000000000	6205.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	8	40b8790000000000	6265.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	9	40b8b50000000000	6325.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	10	40b8f10000000000	6385.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	11	40b92d0000000000	6445.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	12	40b9690000000000	6505.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	13	40b9a50000000000	6565.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	14	40b9e10000000000	6625.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	15	40ba1d0000000000	6685.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	16	40ba590000000000	6745.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	17	40ba950000000000	6805.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	18	40bad10000000000	6865.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	19	40bb0d0000000000	6925.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	20	40bb490000000000	6985.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	21	40bb850000000000	7045.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	22	40bbc10000000000	7105.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	23	40bbfd0000000000	7165.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	24	40bc390000000000	7225.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	25	40bc750000000000	7285.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	26	40bcb10000000000	7345.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	27	40bced0000000000	7405.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	28	40bd290000000000	7465.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	29	40bd650000000000	7525.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	30	40bda10000000000	7585.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	31	40bda10000000000	7585.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	32	40bda10000000000	7585.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	33	40bda10000000000	7585.0
+org=	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	34	40bda10000000000	7585.0
+org=	route=pushed	q=1	annotations	([], [])
+org=	route=pushed	q=1	facts	charged 700	reads Unrouted	raw false
+org=	route=pushed	q=2	[]	0	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	1	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	2	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	3	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	4	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	5	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	6	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	7	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	8	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	9	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	10	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	11	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	12	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	13	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	14	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	15	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	16	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	17	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	18	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	19	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	20	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	21	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	22	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	23	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	24	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	25	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	26	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	27	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	28	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	29	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	30	4013ffffffffffff	4.999999999999999
+org=	route=pushed	q=2	[]	31	4010800000000000	4.125
+org=	route=pushed	q=2	[]	32	4009000000000001	3.1250000000000004
+org=	route=pushed	q=2	[]	33	4001000000000000	2.125
+org=	route=pushed	q=2	[]	34	3ff2000000000000	1.125
+org=	route=pushed	q=2	annotations	([], [])
+org=	route=pushed	q=2	facts	charged 36	reads Unrouted	raw false
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	3	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 372.0, sum: 371.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	4	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 376.0, sum: 375.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	5	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 380.0, sum: 379.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	6	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 384.0, sum: 383.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	7	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 388.0, sum: 387.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	8	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 392.0, sum: 391.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	9	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 396.0, sum: 395.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	10	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 400.0, sum: 399.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	11	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 404.0, sum: 403.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	12	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 408.0, sum: 407.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	13	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 412.0, sum: 411.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	14	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 416.0, sum: 415.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	15	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 420.0, sum: 419.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	16	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 424.0, sum: 423.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	17	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 428.0, sum: 427.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	18	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 432.0, sum: 431.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	19	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 436.0, sum: 435.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	20	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 440.0, sum: 439.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	21	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 444.0, sum: 443.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	22	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 448.0, sum: 447.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	23	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 452.0, sum: 451.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	24	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 456.0, sum: 455.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	25	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 460.0, sum: 459.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	26	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 464.0, sum: 463.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	27	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 468.0, sum: 467.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	28	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 472.0, sum: 471.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	29	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 476.0, sum: 475.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	30	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	31	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	32	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	33	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	34	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=pushed	q=3	annotations	([], [])
+org=	route=pushed	q=3	facts	charged 140	reads Unrouted	raw false
+org=	route=pushed	q=4	err	NamelessSelectorUnresolvable { reason: "StaleCache { age_ms: 17116029 }" }
+org=	route=pushed	q=5	[("job", "x")]	0	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	1	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	2	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	3	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	4	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	5	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	6	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	7	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	8	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	9	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	10	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	11	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	12	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	13	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	14	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	15	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	16	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	17	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	18	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	19	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	20	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	21	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	22	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	23	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	24	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	25	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	26	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	27	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	28	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	29	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	30	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	31	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	32	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	33	4014000000000000	5.0
+org=	route=pushed	q=5	[("job", "x")]	34	4014000000000000	5.0
+org=	route=pushed	q=5	annotations	([], [])
+org=	route=pushed	q=5	facts	charged 700	reads Unrouted	raw false
+org=	route=pushed	q=6	[]	0	40b6990000000000	5785.0
+org=	route=pushed	q=6	[]	1	40b6d50000000000	5845.0
+org=	route=pushed	q=6	[]	2	40b7110000000000	5905.0
+org=	route=pushed	q=6	[]	3	40b74d0000000000	5965.0
+org=	route=pushed	q=6	[]	4	40b7890000000000	6025.0
+org=	route=pushed	q=6	[]	5	40b7c50000000000	6085.0
+org=	route=pushed	q=6	[]	6	40b8010000000000	6145.0
+org=	route=pushed	q=6	[]	7	40b83d0000000000	6205.0
+org=	route=pushed	q=6	[]	8	40b8790000000000	6265.0
+org=	route=pushed	q=6	[]	9	40b8b50000000000	6325.0
+org=	route=pushed	q=6	[]	10	40b8f10000000000	6385.0
+org=	route=pushed	q=6	[]	11	40b92d0000000000	6445.0
+org=	route=pushed	q=6	[]	12	40b9690000000000	6505.0
+org=	route=pushed	q=6	[]	13	40b9a50000000000	6565.0
+org=	route=pushed	q=6	[]	14	40b9e10000000000	6625.0
+org=	route=pushed	q=6	[]	15	40ba1d0000000000	6685.0
+org=	route=pushed	q=6	[]	16	40ba590000000000	6745.0
+org=	route=pushed	q=6	[]	17	40ba950000000000	6805.0
+org=	route=pushed	q=6	[]	18	40bad10000000000	6865.0
+org=	route=pushed	q=6	[]	19	40bb0d0000000000	6925.0
+org=	route=pushed	q=6	[]	20	40bb490000000000	6985.0
+org=	route=pushed	q=6	[]	21	40bb850000000000	7045.0
+org=	route=pushed	q=6	[]	22	40bbc10000000000	7105.0
+org=	route=pushed	q=6	[]	23	40bbfd0000000000	7165.0
+org=	route=pushed	q=6	[]	24	40bc390000000000	7225.0
+org=	route=pushed	q=6	[]	25	40bc750000000000	7285.0
+org=	route=pushed	q=6	[]	26	40bcb10000000000	7345.0
+org=	route=pushed	q=6	[]	27	40bced0000000000	7405.0
+org=	route=pushed	q=6	[]	28	40bd290000000000	7465.0
+org=	route=pushed	q=6	[]	29	40bd650000000000	7525.0
+org=	route=pushed	q=6	[]	30	40bda10000000000	7585.0
+org=	route=pushed	q=6	[]	31	40bda10000000000	7585.0
+org=	route=pushed	q=6	[]	32	40bda10000000000	7585.0
+org=	route=pushed	q=6	[]	33	40bda10000000000	7585.0
+org=	route=pushed	q=6	[]	34	40bda10000000000	7585.0
+org=	route=pushed	q=6	annotations	([], [])
+org=	route=pushed	q=6	facts	charged 700	reads Unrouted	raw false
+org=	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
+org=	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b5090000000000	5385.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b5450000000000	5445.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b5810000000000	5505.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	3	40b5bd0000000000	5565.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	4	40b5f90000000000	5625.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	5	40b6350000000000	5685.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	6	40b6710000000000	5745.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	7	40b6ad0000000000	5805.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	8	40b6e90000000000	5865.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	9	40b7250000000000	5925.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	10	40b7610000000000	5985.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	11	40b79d0000000000	6045.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	12	40b7d90000000000	6105.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	13	40b8150000000000	6165.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	14	40b8510000000000	6225.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	15	40b88d0000000000	6285.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	16	40b8c90000000000	6345.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	17	40b9050000000000	6405.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	18	40b9410000000000	6465.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	19	40b97d0000000000	6525.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	20	40b9b90000000000	6585.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	21	40b9f50000000000	6645.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	22	40ba310000000000	6705.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	23	40ba6d0000000000	6765.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	24	40baa90000000000	6825.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	25	40bae50000000000	6885.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	26	40bb210000000000	6945.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	27	40bb5d0000000000	7005.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	28	40bb990000000000	7065.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	29	40bbd50000000000	7125.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	30	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	31	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	32	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	33	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	34	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	0	40b56d0000000000	5485.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	1	40b5a90000000000	5545.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	2	40b5e50000000000	5605.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	3	40b6210000000000	5665.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	4	40b65d0000000000	5725.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	5	40b6990000000000	5785.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	6	40b6d50000000000	5845.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	7	40b7110000000000	5905.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	8	40b74d0000000000	5965.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	9	40b7890000000000	6025.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	10	40b7c50000000000	6085.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	11	40b8010000000000	6145.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	12	40b83d0000000000	6205.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	13	40b8790000000000	6265.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	14	40b8b50000000000	6325.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	15	40b8f10000000000	6385.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	16	40b92d0000000000	6445.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	17	40b9690000000000	6505.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	18	40b9a50000000000	6565.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	19	40b9e10000000000	6625.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	20	40ba1d0000000000	6685.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	21	40ba590000000000	6745.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	22	40ba950000000000	6805.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	23	40bad10000000000	6865.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	24	40bb0d0000000000	6925.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	25	40bb490000000000	6985.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	26	40bb850000000000	7045.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	27	40bbc10000000000	7105.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	28	40bbfd0000000000	7165.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	29	40bc390000000000	7225.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	30	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	31	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	32	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	33	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	34	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	0	40b5d10000000000	5585.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	1	40b60d0000000000	5645.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	2	40b6490000000000	5705.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	3	40b6850000000000	5765.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	4	40b6c10000000000	5825.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	5	40b6fd0000000000	5885.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	6	40b7390000000000	5945.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	7	40b7750000000000	6005.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	8	40b7b10000000000	6065.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	9	40b7ed0000000000	6125.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	10	40b8290000000000	6185.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	11	40b8650000000000	6245.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	12	40b8a10000000000	6305.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	13	40b8dd0000000000	6365.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	14	40b9190000000000	6425.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	15	40b9550000000000	6485.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	16	40b9910000000000	6545.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	17	40b9cd0000000000	6605.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	18	40ba090000000000	6665.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	19	40ba450000000000	6725.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	20	40ba810000000000	6785.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	21	40babd0000000000	6845.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	22	40baf90000000000	6905.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	23	40bb350000000000	6965.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	24	40bb710000000000	7025.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	25	40bbad0000000000	7085.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	26	40bbe90000000000	7145.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	27	40bc250000000000	7205.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	28	40bc610000000000	7265.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	29	40bc9d0000000000	7325.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	30	40bcd90000000000	7385.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	31	40bcd90000000000	7385.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	32	40bcd90000000000	7385.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	33	40bcd90000000000	7385.0
+org=	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	34	40bcd90000000000	7385.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	0	40b6350000000000	5685.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	1	40b6710000000000	5745.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	2	40b6ad0000000000	5805.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	3	40b6e90000000000	5865.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	4	40b7250000000000	5925.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	5	40b7610000000000	5985.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	6	40b79d0000000000	6045.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	7	40b7d90000000000	6105.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	8	40b8150000000000	6165.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	9	40b8510000000000	6225.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	10	40b88d0000000000	6285.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	11	40b8c90000000000	6345.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	12	40b9050000000000	6405.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	13	40b9410000000000	6465.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	14	40b97d0000000000	6525.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	15	40b9b90000000000	6585.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	16	40b9f50000000000	6645.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	17	40ba310000000000	6705.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	18	40ba6d0000000000	6765.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	19	40baa90000000000	6825.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	20	40bae50000000000	6885.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	21	40bb210000000000	6945.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	22	40bb5d0000000000	7005.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	23	40bb990000000000	7065.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	24	40bbd50000000000	7125.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	25	40bc110000000000	7185.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	26	40bc4d0000000000	7245.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	27	40bc890000000000	7305.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	28	40bcc50000000000	7365.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	29	40bd010000000000	7425.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	30	40bd3d0000000000	7485.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	31	40bd3d0000000000	7485.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	32	40bd3d0000000000	7485.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	33	40bd3d0000000000	7485.0
+org=	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	34	40bd3d0000000000	7485.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	0	40b6990000000000	5785.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	1	40b6d50000000000	5845.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	2	40b7110000000000	5905.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	3	40b74d0000000000	5965.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	4	40b7890000000000	6025.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	5	40b7c50000000000	6085.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	6	40b8010000000000	6145.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	7	40b83d0000000000	6205.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	8	40b8790000000000	6265.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	9	40b8b50000000000	6325.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	10	40b8f10000000000	6385.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	11	40b92d0000000000	6445.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	12	40b9690000000000	6505.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	13	40b9a50000000000	6565.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	14	40b9e10000000000	6625.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	15	40ba1d0000000000	6685.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	16	40ba590000000000	6745.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	17	40ba950000000000	6805.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	18	40bad10000000000	6865.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	19	40bb0d0000000000	6925.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	20	40bb490000000000	6985.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	21	40bb850000000000	7045.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	22	40bbc10000000000	7105.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	23	40bbfd0000000000	7165.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	24	40bc390000000000	7225.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	25	40bc750000000000	7285.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	26	40bcb10000000000	7345.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	27	40bced0000000000	7405.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	28	40bd290000000000	7465.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	29	40bd650000000000	7525.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	30	40bda10000000000	7585.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	31	40bda10000000000	7585.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	32	40bda10000000000	7585.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	33	40bda10000000000	7585.0
+org=	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	34	40bda10000000000	7585.0
+org=	route=inproc	q=1	annotations	([], [])
+org=	route=inproc	q=1	facts	charged 700	reads Unrouted	raw false
+org=	route=inproc	q=2	[]	0	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	1	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	2	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	3	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	4	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	5	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	6	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	7	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	8	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	9	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	10	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	11	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	12	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	13	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	14	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	15	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	16	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	17	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	18	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	19	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	20	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	21	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	22	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	23	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	24	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	25	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	26	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	27	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	28	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	29	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	30	4013ffffffffffff	4.999999999999999
+org=	route=inproc	q=2	[]	31	4010800000000000	4.125
+org=	route=inproc	q=2	[]	32	4009000000000001	3.1250000000000004
+org=	route=inproc	q=2	[]	33	4001000000000000	2.125
+org=	route=inproc	q=2	[]	34	3ff2000000000000	1.125
+org=	route=inproc	q=2	annotations	([], [])
+org=	route=inproc	q=2	facts	charged 800	reads Unrouted	raw false
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	3	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 372.0, sum: 371.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	4	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 376.0, sum: 375.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	5	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 380.0, sum: 379.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	6	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 384.0, sum: 383.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	7	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 388.0, sum: 387.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	8	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 392.0, sum: 391.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	9	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 396.0, sum: 395.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	10	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 400.0, sum: 399.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	11	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 404.0, sum: 403.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	12	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 408.0, sum: 407.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	13	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 412.0, sum: 411.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	14	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 416.0, sum: 415.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	15	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 420.0, sum: 419.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	16	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 424.0, sum: 423.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	17	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 428.0, sum: 427.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	18	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 432.0, sum: 431.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	19	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 436.0, sum: 435.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	20	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 440.0, sum: 439.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	21	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 444.0, sum: 443.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	22	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 448.0, sum: 447.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	23	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 452.0, sum: 451.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	24	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 456.0, sum: 455.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	25	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 460.0, sum: 459.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	26	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 464.0, sum: 463.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	27	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 468.0, sum: 467.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	28	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 472.0, sum: 471.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	29	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 476.0, sum: 475.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	30	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	31	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	32	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	33	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	34	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=	route=inproc	q=3	annotations	([], [])
+org=	route=inproc	q=3	facts	charged 140	reads Unrouted	raw false
+org=	route=inproc	q=4	err	NamelessSelectorUnresolvable { reason: "StaleCache { age_ms: 17116029 }" }
+org=	route=inproc	q=5	[("job", "x")]	0	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	1	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	2	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	3	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	4	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	5	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	6	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	7	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	8	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	9	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	10	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	11	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	12	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	13	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	14	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	15	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	16	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	17	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	18	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	19	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	20	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	21	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	22	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	23	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	24	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	25	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	26	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	27	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	28	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	29	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	30	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	31	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	32	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	33	4014000000000000	5.0
+org=	route=inproc	q=5	[("job", "x")]	34	4014000000000000	5.0
+org=	route=inproc	q=5	annotations	([], [])
+org=	route=inproc	q=5	facts	charged 700	reads Unrouted	raw false
+org=	route=inproc	q=6	[]	0	40b6990000000000	5785.0
+org=	route=inproc	q=6	[]	1	40b6d50000000000	5845.0
+org=	route=inproc	q=6	[]	2	40b7110000000000	5905.0
+org=	route=inproc	q=6	[]	3	40b74d0000000000	5965.0
+org=	route=inproc	q=6	[]	4	40b7890000000000	6025.0
+org=	route=inproc	q=6	[]	5	40b7c50000000000	6085.0
+org=	route=inproc	q=6	[]	6	40b8010000000000	6145.0
+org=	route=inproc	q=6	[]	7	40b83d0000000000	6205.0
+org=	route=inproc	q=6	[]	8	40b8790000000000	6265.0
+org=	route=inproc	q=6	[]	9	40b8b50000000000	6325.0
+org=	route=inproc	q=6	[]	10	40b8f10000000000	6385.0
+org=	route=inproc	q=6	[]	11	40b92d0000000000	6445.0
+org=	route=inproc	q=6	[]	12	40b9690000000000	6505.0
+org=	route=inproc	q=6	[]	13	40b9a50000000000	6565.0
+org=	route=inproc	q=6	[]	14	40b9e10000000000	6625.0
+org=	route=inproc	q=6	[]	15	40ba1d0000000000	6685.0
+org=	route=inproc	q=6	[]	16	40ba590000000000	6745.0
+org=	route=inproc	q=6	[]	17	40ba950000000000	6805.0
+org=	route=inproc	q=6	[]	18	40bad10000000000	6865.0
+org=	route=inproc	q=6	[]	19	40bb0d0000000000	6925.0
+org=	route=inproc	q=6	[]	20	40bb490000000000	6985.0
+org=	route=inproc	q=6	[]	21	40bb850000000000	7045.0
+org=	route=inproc	q=6	[]	22	40bbc10000000000	7105.0
+org=	route=inproc	q=6	[]	23	40bbfd0000000000	7165.0
+org=	route=inproc	q=6	[]	24	40bc390000000000	7225.0
+org=	route=inproc	q=6	[]	25	40bc750000000000	7285.0
+org=	route=inproc	q=6	[]	26	40bcb10000000000	7345.0
+org=	route=inproc	q=6	[]	27	40bced0000000000	7405.0
+org=	route=inproc	q=6	[]	28	40bd290000000000	7465.0
+org=	route=inproc	q=6	[]	29	40bd650000000000	7525.0
+org=	route=inproc	q=6	[]	30	40bda10000000000	7585.0
+org=	route=inproc	q=6	[]	31	40bda10000000000	7585.0
+org=	route=inproc	q=6	[]	32	40bda10000000000	7585.0
+org=	route=inproc	q=6	[]	33	40bda10000000000	7585.0
+org=	route=inproc	q=6	[]	34	40bda10000000000	7585.0
+org=	route=inproc	q=6	annotations	([], [])
+org=	route=inproc	q=6	facts	charged 700	reads Unrouted	raw false
+org=	route=inproc	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
+org=	route=inproc	q=7	facts	charged 960	reads Unrouted	raw false
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b8f10000000000	6385.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b92d0000000000	6445.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b9690000000000	6505.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	3	40b9a50000000000	6565.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	4	40b9e10000000000	6625.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	5	40ba1d0000000000	6685.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	6	40ba590000000000	6745.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	7	40ba950000000000	6805.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	8	40bad10000000000	6865.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	9	40bb0d0000000000	6925.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	10	40bb490000000000	6985.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	11	40bb850000000000	7045.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	12	40bbc10000000000	7105.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	13	40bbfd0000000000	7165.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	14	40bc390000000000	7225.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	15	40bc750000000000	7285.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	16	40bcb10000000000	7345.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	17	40bced0000000000	7405.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	18	40bd290000000000	7465.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	19	40bd650000000000	7525.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	20	40bda10000000000	7585.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	21	40bddd0000000000	7645.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	22	40be190000000000	7705.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	23	40be550000000000	7765.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	24	40be910000000000	7825.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	25	40becd0000000000	7885.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	26	40bf090000000000	7945.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	27	40bf450000000000	8005.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	28	40bf810000000000	8065.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	29	40bfbd0000000000	8125.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	30	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	31	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	32	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	33	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	34	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	0	40b9550000000000	6485.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	1	40b9910000000000	6545.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	2	40b9cd0000000000	6605.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	3	40ba090000000000	6665.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	4	40ba450000000000	6725.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	5	40ba810000000000	6785.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	6	40babd0000000000	6845.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	7	40baf90000000000	6905.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	8	40bb350000000000	6965.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	9	40bb710000000000	7025.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	10	40bbad0000000000	7085.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	11	40bbe90000000000	7145.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	12	40bc250000000000	7205.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	13	40bc610000000000	7265.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	14	40bc9d0000000000	7325.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	15	40bcd90000000000	7385.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	16	40bd150000000000	7445.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	17	40bd510000000000	7505.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	18	40bd8d0000000000	7565.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	19	40bdc90000000000	7625.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	20	40be050000000000	7685.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	21	40be410000000000	7745.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	22	40be7d0000000000	7805.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	23	40beb90000000000	7865.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	24	40bef50000000000	7925.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	25	40bf310000000000	7985.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	26	40bf6d0000000000	8045.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	27	40bfa90000000000	8105.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	28	40bfe50000000000	8165.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	29	40c0108000000000	8225.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	30	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	31	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	32	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	33	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	34	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	0	40b9b90000000000	6585.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	1	40b9f50000000000	6645.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	2	40ba310000000000	6705.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	3	40ba6d0000000000	6765.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	4	40baa90000000000	6825.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	5	40bae50000000000	6885.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	6	40bb210000000000	6945.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	7	40bb5d0000000000	7005.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	8	40bb990000000000	7065.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	9	40bbd50000000000	7125.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	10	40bc110000000000	7185.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	11	40bc4d0000000000	7245.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	12	40bc890000000000	7305.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	13	40bcc50000000000	7365.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	14	40bd010000000000	7425.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	15	40bd3d0000000000	7485.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	16	40bd790000000000	7545.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	17	40bdb50000000000	7605.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	18	40bdf10000000000	7665.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	19	40be2d0000000000	7725.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	20	40be690000000000	7785.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	21	40bea50000000000	7845.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	22	40bee10000000000	7905.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	23	40bf1d0000000000	7965.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	24	40bf590000000000	8025.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	25	40bf950000000000	8085.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	26	40bfd10000000000	8145.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	27	40c0068000000000	8205.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	28	40c0248000000000	8265.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	29	40c0428000000000	8325.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	30	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	31	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	32	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	33	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	34	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	0	40ba1d0000000000	6685.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	1	40ba590000000000	6745.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	2	40ba950000000000	6805.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	3	40bad10000000000	6865.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	4	40bb0d0000000000	6925.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	5	40bb490000000000	6985.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	6	40bb850000000000	7045.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	7	40bbc10000000000	7105.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	8	40bbfd0000000000	7165.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	9	40bc390000000000	7225.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	10	40bc750000000000	7285.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	11	40bcb10000000000	7345.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	12	40bced0000000000	7405.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	13	40bd290000000000	7465.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	14	40bd650000000000	7525.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	15	40bda10000000000	7585.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	16	40bddd0000000000	7645.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	17	40be190000000000	7705.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	18	40be550000000000	7765.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	19	40be910000000000	7825.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	20	40becd0000000000	7885.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	21	40bf090000000000	7945.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	22	40bf450000000000	8005.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	23	40bf810000000000	8065.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	24	40bfbd0000000000	8125.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	25	40bff90000000000	8185.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	26	40c01a8000000000	8245.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	27	40c0388000000000	8305.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	28	40c0568000000000	8365.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	29	40c0748000000000	8425.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	30	40c0928000000000	8485.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	31	40c0928000000000	8485.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	32	40c0928000000000	8485.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	33	40c0928000000000	8485.0
+org=t2	route=pushed	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	34	40c0928000000000	8485.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	0	40ba810000000000	6785.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	1	40babd0000000000	6845.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	2	40baf90000000000	6905.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	3	40bb350000000000	6965.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	4	40bb710000000000	7025.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	5	40bbad0000000000	7085.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	6	40bbe90000000000	7145.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	7	40bc250000000000	7205.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	8	40bc610000000000	7265.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	9	40bc9d0000000000	7325.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	10	40bcd90000000000	7385.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	11	40bd150000000000	7445.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	12	40bd510000000000	7505.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	13	40bd8d0000000000	7565.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	14	40bdc90000000000	7625.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	15	40be050000000000	7685.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	16	40be410000000000	7745.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	17	40be7d0000000000	7805.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	18	40beb90000000000	7865.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	19	40bef50000000000	7925.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	20	40bf310000000000	7985.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	21	40bf6d0000000000	8045.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	22	40bfa90000000000	8105.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	23	40bfe50000000000	8165.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	24	40c0108000000000	8225.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	25	40c02e8000000000	8285.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	26	40c04c8000000000	8345.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	27	40c06a8000000000	8405.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	28	40c0888000000000	8465.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	29	40c0a68000000000	8525.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	30	40c0c48000000000	8585.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	31	40c0c48000000000	8585.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	32	40c0c48000000000	8585.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	33	40c0c48000000000	8585.0
+org=t2	route=pushed	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	34	40c0c48000000000	8585.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	0	40bae50000000000	6885.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	1	40bb210000000000	6945.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	2	40bb5d0000000000	7005.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	3	40bb990000000000	7065.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	4	40bbd50000000000	7125.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	5	40bc110000000000	7185.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	6	40bc4d0000000000	7245.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	7	40bc890000000000	7305.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	8	40bcc50000000000	7365.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	9	40bd010000000000	7425.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	10	40bd3d0000000000	7485.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	11	40bd790000000000	7545.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	12	40bdb50000000000	7605.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	13	40bdf10000000000	7665.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	14	40be2d0000000000	7725.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	15	40be690000000000	7785.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	16	40bea50000000000	7845.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	17	40bee10000000000	7905.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	18	40bf1d0000000000	7965.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	19	40bf590000000000	8025.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	20	40bf950000000000	8085.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	21	40bfd10000000000	8145.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	22	40c0068000000000	8205.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	23	40c0248000000000	8265.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	24	40c0428000000000	8325.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	25	40c0608000000000	8385.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	26	40c07e8000000000	8445.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	27	40c09c8000000000	8505.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	28	40c0ba8000000000	8565.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	29	40c0d88000000000	8625.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	30	40c0f68000000000	8685.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	31	40c0f68000000000	8685.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	32	40c0f68000000000	8685.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	33	40c0f68000000000	8685.0
+org=t2	route=pushed	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	34	40c0f68000000000	8685.0
+org=t2	route=pushed	q=1	annotations	([], [])
+org=t2	route=pushed	q=1	facts	charged 840	reads Unrouted	raw false
+org=t2	route=pushed	q=2	[]	0	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	1	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	2	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	3	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	4	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	5	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	6	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	7	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	8	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	9	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	10	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	11	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	12	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	13	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	14	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	15	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	16	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	17	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	18	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	19	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	20	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	21	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	22	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	23	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	24	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	25	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	26	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	27	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	28	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	29	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	30	4017ffffffffffff	5.999999999999999
+org=t2	route=pushed	q=2	[]	31	4013cccccccccccd	4.95
+org=t2	route=pushed	q=2	[]	32	400e000000000002	3.750000000000001
+org=t2	route=pushed	q=2	[]	33	4004666666666666	2.55
+org=t2	route=pushed	q=2	[]	34	3ff599999999999a	1.35
+org=t2	route=pushed	q=2	annotations	([], [])
+org=t2	route=pushed	q=2	facts	charged 36	reads Unrouted	raw false
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	3	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1372.0, sum: 371.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	4	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1376.0, sum: 375.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	5	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1380.0, sum: 379.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	6	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1384.0, sum: 383.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	7	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1388.0, sum: 387.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	8	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1392.0, sum: 391.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	9	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1396.0, sum: 395.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	10	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1400.0, sum: 399.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	11	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1404.0, sum: 403.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	12	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1408.0, sum: 407.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	13	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1412.0, sum: 411.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	14	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1416.0, sum: 415.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	15	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1420.0, sum: 419.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	16	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1424.0, sum: 423.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	17	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1428.0, sum: 427.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	18	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1432.0, sum: 431.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	19	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1436.0, sum: 435.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	20	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1440.0, sum: 439.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	21	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1444.0, sum: 443.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	22	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1448.0, sum: 447.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	23	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1452.0, sum: 451.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	24	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1456.0, sum: 455.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	25	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1460.0, sum: 459.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	26	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1464.0, sum: 463.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	27	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1468.0, sum: 467.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	28	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1472.0, sum: 471.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	29	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1476.0, sum: 475.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	30	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	31	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	32	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	33	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	[("job", "x"), ("__name__", "h")]	34	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=pushed	q=3	annotations	([], [])
+org=t2	route=pushed	q=3	facts	charged 140	reads Unrouted	raw false
+org=t2	route=pushed	q=4	err	NamelessSelectorUnresolvable { reason: "StaleCache { age_ms: 17116023 }" }
+org=t2	route=pushed	q=5	[("job", "x")]	0	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	1	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	2	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	3	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	4	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	5	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	6	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	7	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	8	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	9	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	10	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	11	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	12	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	13	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	14	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	15	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	16	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	17	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	18	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	19	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	20	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	21	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	22	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	23	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	24	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	25	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	26	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	27	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	28	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	29	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	30	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	31	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	32	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	33	4018000000000000	6.0
+org=t2	route=pushed	q=5	[("job", "x")]	34	4018000000000000	6.0
+org=t2	route=pushed	q=5	annotations	([], [])
+org=t2	route=pushed	q=5	facts	charged 840	reads Unrouted	raw false
+org=t2	route=pushed	q=6	[]	0	40bae50000000000	6885.0
+org=t2	route=pushed	q=6	[]	1	40bb210000000000	6945.0
+org=t2	route=pushed	q=6	[]	2	40bb5d0000000000	7005.0
+org=t2	route=pushed	q=6	[]	3	40bb990000000000	7065.0
+org=t2	route=pushed	q=6	[]	4	40bbd50000000000	7125.0
+org=t2	route=pushed	q=6	[]	5	40bc110000000000	7185.0
+org=t2	route=pushed	q=6	[]	6	40bc4d0000000000	7245.0
+org=t2	route=pushed	q=6	[]	7	40bc890000000000	7305.0
+org=t2	route=pushed	q=6	[]	8	40bcc50000000000	7365.0
+org=t2	route=pushed	q=6	[]	9	40bd010000000000	7425.0
+org=t2	route=pushed	q=6	[]	10	40bd3d0000000000	7485.0
+org=t2	route=pushed	q=6	[]	11	40bd790000000000	7545.0
+org=t2	route=pushed	q=6	[]	12	40bdb50000000000	7605.0
+org=t2	route=pushed	q=6	[]	13	40bdf10000000000	7665.0
+org=t2	route=pushed	q=6	[]	14	40be2d0000000000	7725.0
+org=t2	route=pushed	q=6	[]	15	40be690000000000	7785.0
+org=t2	route=pushed	q=6	[]	16	40bea50000000000	7845.0
+org=t2	route=pushed	q=6	[]	17	40bee10000000000	7905.0
+org=t2	route=pushed	q=6	[]	18	40bf1d0000000000	7965.0
+org=t2	route=pushed	q=6	[]	19	40bf590000000000	8025.0
+org=t2	route=pushed	q=6	[]	20	40bf950000000000	8085.0
+org=t2	route=pushed	q=6	[]	21	40bfd10000000000	8145.0
+org=t2	route=pushed	q=6	[]	22	40c0068000000000	8205.0
+org=t2	route=pushed	q=6	[]	23	40c0248000000000	8265.0
+org=t2	route=pushed	q=6	[]	24	40c0428000000000	8325.0
+org=t2	route=pushed	q=6	[]	25	40c0608000000000	8385.0
+org=t2	route=pushed	q=6	[]	26	40c07e8000000000	8445.0
+org=t2	route=pushed	q=6	[]	27	40c09c8000000000	8505.0
+org=t2	route=pushed	q=6	[]	28	40c0ba8000000000	8565.0
+org=t2	route=pushed	q=6	[]	29	40c0d88000000000	8625.0
+org=t2	route=pushed	q=6	[]	30	40c0f68000000000	8685.0
+org=t2	route=pushed	q=6	[]	31	40c0f68000000000	8685.0
+org=t2	route=pushed	q=6	[]	32	40c0f68000000000	8685.0
+org=t2	route=pushed	q=6	[]	33	40c0f68000000000	8685.0
+org=t2	route=pushed	q=6	[]	34	40c0f68000000000	8685.0
+org=t2	route=pushed	q=6	annotations	([], [])
+org=t2	route=pushed	q=6	facts	charged 840	reads Unrouted	raw false
+org=t2	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
+org=t2	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b8f10000000000	6385.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	1	40b92d0000000000	6445.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	2	40b9690000000000	6505.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	3	40b9a50000000000	6565.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	4	40b9e10000000000	6625.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	5	40ba1d0000000000	6685.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	6	40ba590000000000	6745.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	7	40ba950000000000	6805.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	8	40bad10000000000	6865.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	9	40bb0d0000000000	6925.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	10	40bb490000000000	6985.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	11	40bb850000000000	7045.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	12	40bbc10000000000	7105.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	13	40bbfd0000000000	7165.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	14	40bc390000000000	7225.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	15	40bc750000000000	7285.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	16	40bcb10000000000	7345.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	17	40bced0000000000	7405.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	18	40bd290000000000	7465.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	19	40bd650000000000	7525.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	20	40bda10000000000	7585.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	21	40bddd0000000000	7645.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	22	40be190000000000	7705.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	23	40be550000000000	7765.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	24	40be910000000000	7825.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	25	40becd0000000000	7885.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	26	40bf090000000000	7945.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	27	40bf450000000000	8005.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	28	40bf810000000000	8065.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	29	40bfbd0000000000	8125.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	30	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	31	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	32	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	33	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	34	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	0	40b9550000000000	6485.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	1	40b9910000000000	6545.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	2	40b9cd0000000000	6605.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	3	40ba090000000000	6665.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	4	40ba450000000000	6725.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	5	40ba810000000000	6785.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	6	40babd0000000000	6845.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	7	40baf90000000000	6905.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	8	40bb350000000000	6965.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	9	40bb710000000000	7025.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	10	40bbad0000000000	7085.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	11	40bbe90000000000	7145.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	12	40bc250000000000	7205.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	13	40bc610000000000	7265.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	14	40bc9d0000000000	7325.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	15	40bcd90000000000	7385.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	16	40bd150000000000	7445.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	17	40bd510000000000	7505.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	18	40bd8d0000000000	7565.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	19	40bdc90000000000	7625.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	20	40be050000000000	7685.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	21	40be410000000000	7745.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	22	40be7d0000000000	7805.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	23	40beb90000000000	7865.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	24	40bef50000000000	7925.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	25	40bf310000000000	7985.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	26	40bf6d0000000000	8045.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	27	40bfa90000000000	8105.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	28	40bfe50000000000	8165.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	29	40c0108000000000	8225.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	30	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	31	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	32	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	33	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "b"), ("job", "x"), ("__name__", "m")]	34	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	0	40b9b90000000000	6585.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	1	40b9f50000000000	6645.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	2	40ba310000000000	6705.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	3	40ba6d0000000000	6765.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	4	40baa90000000000	6825.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	5	40bae50000000000	6885.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	6	40bb210000000000	6945.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	7	40bb5d0000000000	7005.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	8	40bb990000000000	7065.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	9	40bbd50000000000	7125.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	10	40bc110000000000	7185.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	11	40bc4d0000000000	7245.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	12	40bc890000000000	7305.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	13	40bcc50000000000	7365.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	14	40bd010000000000	7425.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	15	40bd3d0000000000	7485.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	16	40bd790000000000	7545.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	17	40bdb50000000000	7605.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	18	40bdf10000000000	7665.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	19	40be2d0000000000	7725.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	20	40be690000000000	7785.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	21	40bea50000000000	7845.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	22	40bee10000000000	7905.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	23	40bf1d0000000000	7965.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	24	40bf590000000000	8025.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	25	40bf950000000000	8085.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	26	40bfd10000000000	8145.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	27	40c0068000000000	8205.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	28	40c0248000000000	8265.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	29	40c0428000000000	8325.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	30	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	31	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	32	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	33	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "c"), ("job", "x"), ("__name__", "m")]	34	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	0	40ba1d0000000000	6685.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	1	40ba590000000000	6745.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	2	40ba950000000000	6805.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	3	40bad10000000000	6865.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	4	40bb0d0000000000	6925.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	5	40bb490000000000	6985.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	6	40bb850000000000	7045.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	7	40bbc10000000000	7105.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	8	40bbfd0000000000	7165.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	9	40bc390000000000	7225.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	10	40bc750000000000	7285.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	11	40bcb10000000000	7345.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	12	40bced0000000000	7405.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	13	40bd290000000000	7465.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	14	40bd650000000000	7525.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	15	40bda10000000000	7585.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	16	40bddd0000000000	7645.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	17	40be190000000000	7705.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	18	40be550000000000	7765.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	19	40be910000000000	7825.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	20	40becd0000000000	7885.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	21	40bf090000000000	7945.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	22	40bf450000000000	8005.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	23	40bf810000000000	8065.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	24	40bfbd0000000000	8125.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	25	40bff90000000000	8185.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	26	40c01a8000000000	8245.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	27	40c0388000000000	8305.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	28	40c0568000000000	8365.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	29	40c0748000000000	8425.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	30	40c0928000000000	8485.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	31	40c0928000000000	8485.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	32	40c0928000000000	8485.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	33	40c0928000000000	8485.0
+org=t2	route=inproc	q=1	[("i", "d"), ("job", "x"), ("__name__", "m")]	34	40c0928000000000	8485.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	0	40ba810000000000	6785.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	1	40babd0000000000	6845.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	2	40baf90000000000	6905.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	3	40bb350000000000	6965.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	4	40bb710000000000	7025.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	5	40bbad0000000000	7085.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	6	40bbe90000000000	7145.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	7	40bc250000000000	7205.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	8	40bc610000000000	7265.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	9	40bc9d0000000000	7325.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	10	40bcd90000000000	7385.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	11	40bd150000000000	7445.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	12	40bd510000000000	7505.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	13	40bd8d0000000000	7565.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	14	40bdc90000000000	7625.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	15	40be050000000000	7685.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	16	40be410000000000	7745.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	17	40be7d0000000000	7805.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	18	40beb90000000000	7865.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	19	40bef50000000000	7925.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	20	40bf310000000000	7985.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	21	40bf6d0000000000	8045.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	22	40bfa90000000000	8105.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	23	40bfe50000000000	8165.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	24	40c0108000000000	8225.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	25	40c02e8000000000	8285.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	26	40c04c8000000000	8345.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	27	40c06a8000000000	8405.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	28	40c0888000000000	8465.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	29	40c0a68000000000	8525.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	30	40c0c48000000000	8585.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	31	40c0c48000000000	8585.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	32	40c0c48000000000	8585.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	33	40c0c48000000000	8585.0
+org=t2	route=inproc	q=1	[("i", "e"), ("job", "x"), ("__name__", "m")]	34	40c0c48000000000	8585.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	0	40bae50000000000	6885.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	1	40bb210000000000	6945.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	2	40bb5d0000000000	7005.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	3	40bb990000000000	7065.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	4	40bbd50000000000	7125.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	5	40bc110000000000	7185.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	6	40bc4d0000000000	7245.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	7	40bc890000000000	7305.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	8	40bcc50000000000	7365.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	9	40bd010000000000	7425.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	10	40bd3d0000000000	7485.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	11	40bd790000000000	7545.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	12	40bdb50000000000	7605.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	13	40bdf10000000000	7665.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	14	40be2d0000000000	7725.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	15	40be690000000000	7785.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	16	40bea50000000000	7845.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	17	40bee10000000000	7905.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	18	40bf1d0000000000	7965.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	19	40bf590000000000	8025.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	20	40bf950000000000	8085.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	21	40bfd10000000000	8145.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	22	40c0068000000000	8205.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	23	40c0248000000000	8265.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	24	40c0428000000000	8325.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	25	40c0608000000000	8385.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	26	40c07e8000000000	8445.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	27	40c09c8000000000	8505.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	28	40c0ba8000000000	8565.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	29	40c0d88000000000	8625.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	30	40c0f68000000000	8685.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	31	40c0f68000000000	8685.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	32	40c0f68000000000	8685.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	33	40c0f68000000000	8685.0
+org=t2	route=inproc	q=1	[("i", "f"), ("job", "x"), ("__name__", "m")]	34	40c0f68000000000	8685.0
+org=t2	route=inproc	q=1	annotations	([], [])
+org=t2	route=inproc	q=1	facts	charged 840	reads Unrouted	raw false
+org=t2	route=inproc	q=2	[]	0	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	1	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	2	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	3	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	4	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	5	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	6	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	7	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	8	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	9	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	10	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	11	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	12	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	13	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	14	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	15	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	16	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	17	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	18	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	19	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	20	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	21	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	22	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	23	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	24	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	25	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	26	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	27	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	28	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	29	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	30	4017ffffffffffff	5.999999999999999
+org=t2	route=inproc	q=2	[]	31	4013cccccccccccd	4.95
+org=t2	route=inproc	q=2	[]	32	400e000000000002	3.750000000000001
+org=t2	route=inproc	q=2	[]	33	4004666666666666	2.55
+org=t2	route=inproc	q=2	[]	34	3ff599999999999a	1.35
+org=t2	route=inproc	q=2	annotations	([], [])
+org=t2	route=inproc	q=2	facts	charged 960	reads Unrouted	raw false
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	0	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1360.0, sum: 359.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	1	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1364.0, sum: 363.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	2	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1368.0, sum: 367.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	3	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1372.0, sum: 371.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	4	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1376.0, sum: 375.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	5	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1380.0, sum: 379.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	6	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1384.0, sum: 383.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	7	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1388.0, sum: 387.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	8	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1392.0, sum: 391.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	9	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1396.0, sum: 395.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	10	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1400.0, sum: 399.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	11	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1404.0, sum: 403.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	12	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1408.0, sum: 407.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	13	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1412.0, sum: 411.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	14	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1416.0, sum: 415.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	15	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1420.0, sum: 419.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	16	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1424.0, sum: 423.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	17	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1428.0, sum: 427.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	18	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1432.0, sum: 431.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	19	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1436.0, sum: 435.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	20	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1440.0, sum: 439.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	21	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1444.0, sum: 443.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	22	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1448.0, sum: 447.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	23	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1452.0, sum: 451.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	24	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1456.0, sum: 455.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	25	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1460.0, sum: 459.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	26	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1464.0, sum: 463.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	27	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1468.0, sum: 467.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	28	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1472.0, sum: 471.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	29	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1476.0, sum: 475.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	30	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	31	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	32	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	33	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	[("job", "x"), ("__name__", "h")]	34	Hist(FloatHistogram { counter_reset_hint: Unknown, schema: 0, zero_threshold: 0.0, zero_count: 0.0, count: 1480.0, sum: 479.0, positive_spans: [], negative_spans: [], positive_buckets: [], negative_buckets: [], custom_values: [] })
+org=t2	route=inproc	q=3	annotations	([], [])
+org=t2	route=inproc	q=3	facts	charged 140	reads Unrouted	raw false
+org=t2	route=inproc	q=4	err	NamelessSelectorUnresolvable { reason: "StaleCache { age_ms: 17116023 }" }
+org=t2	route=inproc	q=5	[("job", "x")]	0	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	1	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	2	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	3	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	4	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	5	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	6	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	7	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	8	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	9	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	10	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	11	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	12	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	13	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	14	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	15	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	16	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	17	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	18	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	19	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	20	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	21	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	22	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	23	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	24	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	25	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	26	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	27	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	28	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	29	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	30	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	31	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	32	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	33	4018000000000000	6.0
+org=t2	route=inproc	q=5	[("job", "x")]	34	4018000000000000	6.0
+org=t2	route=inproc	q=5	annotations	([], [])
+org=t2	route=inproc	q=5	facts	charged 840	reads Unrouted	raw false
+org=t2	route=inproc	q=6	[]	0	40bae50000000000	6885.0
+org=t2	route=inproc	q=6	[]	1	40bb210000000000	6945.0
+org=t2	route=inproc	q=6	[]	2	40bb5d0000000000	7005.0
+org=t2	route=inproc	q=6	[]	3	40bb990000000000	7065.0
+org=t2	route=inproc	q=6	[]	4	40bbd50000000000	7125.0
+org=t2	route=inproc	q=6	[]	5	40bc110000000000	7185.0
+org=t2	route=inproc	q=6	[]	6	40bc4d0000000000	7245.0
+org=t2	route=inproc	q=6	[]	7	40bc890000000000	7305.0
+org=t2	route=inproc	q=6	[]	8	40bcc50000000000	7365.0
+org=t2	route=inproc	q=6	[]	9	40bd010000000000	7425.0
+org=t2	route=inproc	q=6	[]	10	40bd3d0000000000	7485.0
+org=t2	route=inproc	q=6	[]	11	40bd790000000000	7545.0
+org=t2	route=inproc	q=6	[]	12	40bdb50000000000	7605.0
+org=t2	route=inproc	q=6	[]	13	40bdf10000000000	7665.0
+org=t2	route=inproc	q=6	[]	14	40be2d0000000000	7725.0
+org=t2	route=inproc	q=6	[]	15	40be690000000000	7785.0
+org=t2	route=inproc	q=6	[]	16	40bea50000000000	7845.0
+org=t2	route=inproc	q=6	[]	17	40bee10000000000	7905.0
+org=t2	route=inproc	q=6	[]	18	40bf1d0000000000	7965.0
+org=t2	route=inproc	q=6	[]	19	40bf590000000000	8025.0
+org=t2	route=inproc	q=6	[]	20	40bf950000000000	8085.0
+org=t2	route=inproc	q=6	[]	21	40bfd10000000000	8145.0
+org=t2	route=inproc	q=6	[]	22	40c0068000000000	8205.0
+org=t2	route=inproc	q=6	[]	23	40c0248000000000	8265.0
+org=t2	route=inproc	q=6	[]	24	40c0428000000000	8325.0
+org=t2	route=inproc	q=6	[]	25	40c0608000000000	8385.0
+org=t2	route=inproc	q=6	[]	26	40c07e8000000000	8445.0
+org=t2	route=inproc	q=6	[]	27	40c09c8000000000	8505.0
+org=t2	route=inproc	q=6	[]	28	40c0ba8000000000	8565.0
+org=t2	route=inproc	q=6	[]	29	40c0d88000000000	8625.0
+org=t2	route=inproc	q=6	[]	30	40c0f68000000000	8685.0
+org=t2	route=inproc	q=6	[]	31	40c0f68000000000	8685.0
+org=t2	route=inproc	q=6	[]	32	40c0f68000000000	8685.0
+org=t2	route=inproc	q=6	[]	33	40c0f68000000000	8685.0
+org=t2	route=inproc	q=6	[]	34	40c0f68000000000	8685.0
+org=t2	route=inproc	q=6	annotations	([], [])
+org=t2	route=inproc	q=6	facts	charged 840	reads Unrouted	raw false
+org=t2	route=inproc	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
+org=t2	route=inproc	q=7	facts	charged 1120	reads Unrouted	raw false

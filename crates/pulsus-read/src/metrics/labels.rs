@@ -1886,6 +1886,35 @@ impl LabelCache {
         })
     }
 
+    /// Issue #980 part 3: the resident series of `metric_name` that
+    /// `matchers` select, as `(fingerprint, labels)` sorted by fingerprint,
+    /// when the cache can list them for a window ending at `window.end_ms`
+    /// and the walk finds 1 to `max_matches` of them in at most
+    /// `max_candidates` candidates. `None` otherwise. One read of one
+    /// snapshot; moves no counter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resident_list_upto(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        max_matches: usize,
+    ) -> Option<Vec<(Fingerprint, LabelSet)>> {
+        let _ = (
+            access,
+            tenant,
+            metric_name,
+            matchers,
+            window,
+            max_candidates,
+            max_matches,
+        );
+        None
+    }
+
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.
     pub fn sweep_time_ms_in(&self, access: Access, tenant: &Tenant) -> Option<i64> {
         let slot = self.slot(tenant, access);

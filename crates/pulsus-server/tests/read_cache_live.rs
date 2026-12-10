@@ -237,7 +237,18 @@ impl Drop for Server {
 
 impl Server {
     fn spawn(port: u16, db: &live_db::ScopedDb, cache_bytes: &str, env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pulsusdb"));
+        Self::spawn_bin(env!("CARGO_BIN_EXE_pulsusdb"), port, db, cache_bytes, env)
+    }
+
+    /// [`Self::spawn`] of the binary at `bin`.
+    fn spawn_bin(
+        bin: &str,
+        port: u16,
+        db: &live_db::ScopedDb,
+        cache_bytes: &str,
+        env: &[(&str, &str)],
+    ) -> Self {
+        let mut cmd = Command::new(bin);
         cmd.env("PULSUS_HOST", "127.0.0.1")
             .env("PULSUS_PORT", port.to_string())
             .env("PULSUS_MODE", "all")
@@ -2586,4 +2597,214 @@ async fn l28_explain_only_follows_the_cache() {
     let e6 = explain_of(after.status, &after.body);
     assert_eq!(e6["read_cache"], "covered", "step 6: {e6}");
     assert_eq!(listed(&e6), Vec::new(), "step 6");
+}
+
+// -- issue #980 part 3: a request ending in the future ---------------------
+
+/// The main-built `pulsusdb` the future-end cases compare with, from
+/// `PULSUS_TEST_BASE_BIN`.
+fn base_bin() -> Option<String> {
+    std::env::var("PULSUS_TEST_BASE_BIN").ok()
+}
+
+/// A database with the fixture and its histograms, and two servers over
+/// it with the read cache on: A this build, B the main-built one.
+async fn rig_against_base(
+    db: live_db::ScopedDb,
+    a_port: u16,
+    b_port: u16,
+    env: &[(&str, &str)],
+    base: &str,
+) -> Rig {
+    stop_levels(&db).await;
+    let times = Times::new();
+    let b = Server::spawn_bin(base, b_port, &db, "64MiB", env);
+    load_fixture(b.port, &times, 0.0);
+    load_histograms(b.port, &times);
+    let a = Server::spawn(a_port, &db, "64MiB", env);
+    Server::settle_poll();
+    Rig { a, b, times, db }
+}
+
+/// `E`: 10 min ahead of now, on a 60 s boundary.
+fn ahead() -> i64 {
+    (now_ms() + 10 * MINUTE).div_euclid(MINUTE) * MINUTE
+}
+
+/// `path` sent to A and B: both statuses, and the bodies byte-equal.
+fn same_get(a: &Server, b: &Server, path: &str, what: &str) -> Resp {
+    let ra = http(a.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
+    let rb = http(b.port, "GET", path, &[("X-Scope-OrgID", "a")], b"");
+    assert_eq!(ra.status, rb.status, "{what}: A {} B {}", ra.body, rb.body);
+    assert!(
+        ra.body == rb.body,
+        "{what}: A and B differ\nA: {}\nB: {}",
+        cut(&ra.body),
+        cut(&rb.body)
+    );
+    ra
+}
+
+macro_rules! skip_without_base {
+    () => {
+        match base_bin() {
+            Some(bin) => bin,
+            None => {
+                eprintln!("skipping: set PULSUS_TEST_BASE_BIN to a main-built pulsusdb");
+                return;
+            }
+        }
+    };
+}
+
+/// **S1 (issue #980 part 3)**: a range ending 10 min ahead is answered as
+/// the main-built server answers it, and A's repeats are read-cache hits;
+/// a float and histogram sum keeps its info.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s1_a_future_end_is_served_as_main_serves_it() {
+    skip_unless_live!();
+    let base = skip_without_base!();
+    let r = rig_against_base(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s1_it")).await,
+        31_922,
+        31_923,
+        &[],
+        &base,
+    )
+    .await;
+    let e = ahead();
+    let long = Range::new(r#"rc_total{i="1"}"#, e - HOUR, e, MINUTE);
+    for n in 1..=3 {
+        let got = same(&r.a, &r.b, long, &format!("S1 request {n}"));
+        if n > 1 {
+            assert_eq!(got.cache(), "hit", "S1 request {n}");
+        }
+    }
+    let mixed = Range::new(
+        "sum(rate(rc_total[5m])) + sum(rate(hh[5m]))",
+        e - HOUR,
+        e,
+        MINUTE,
+    );
+    let got = same(&r.a, &r.b, mixed, "S1 mixed");
+    assert!(got.body.contains("(1:1)"), "S1 mixed: {}", cut(&got.body));
+}
+
+/// **S2**: a regex-name selector ending ahead is the same 422 on A and B,
+/// range and instant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2_a_future_regex_name_is_the_same_422() {
+    skip_unless_live!();
+    let base = skip_without_base!();
+    let r = rig_against_base(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s2_it")).await,
+        31_927,
+        31_928,
+        &[],
+        &base,
+    )
+    .await;
+    let e = ahead();
+    let q = encode(r#"{__name__=~"rc_total",i="1"}"#);
+    for (what, path) in [
+        (
+            "range",
+            format!(
+                "/api/v1/query_range?query={q}&start={}&end={}&step=60",
+                secs(e - HOUR),
+                secs(e)
+            ),
+        ),
+        (
+            "instant",
+            format!("/api/v1/query?query={q}&time={}", secs(e)),
+        ),
+    ] {
+        let got = same_get(&r.a, &r.b, &path, &format!("S2 {what}"));
+        assert_eq!(got.status, 422, "S2 {what}: {}", got.body);
+    }
+}
+
+/// **S3**: 11,000 intervals ending ahead answer, and 11,001 are refused,
+/// the same on A and B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_the_point_limit_is_the_same_ahead() {
+    skip_unless_live!();
+    let base = skip_without_base!();
+    let r = rig_against_base(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s3_it")).await,
+        31_929,
+        31_957,
+        &[],
+        &base,
+    )
+    .await;
+    let e = ahead();
+    for (intervals, status) in [(11_000i64, 200u16), (11_001, 400)] {
+        let path = format!(
+            "/api/v1/query_range?query={}&start={}&end={}&step=1",
+            encode(r#"rc_total{i="1"}"#),
+            secs(e - intervals * 1_000),
+            secs(e)
+        );
+        let got = same_get(&r.a, &r.b, &path, &format!("S3 {intervals}"));
+        assert_eq!(got.status, status, "S3 {intervals}: {}", cut(&got.body));
+        if status == 400 {
+            assert!(got.body.contains("bad_data"), "S3: {}", got.body);
+        }
+    }
+}
+
+/// **S4**: discovery ending ahead, at the scan budget's limit, is
+/// unchanged: `/series`, `/labels` and `/label/__name__/values` answer
+/// alike on A and B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s4_discovery_ahead_is_unchanged() {
+    skip_unless_live!();
+    let base = skip_without_base!();
+    // `rc_total` has 20 residents per tenant.
+    let r = rig_against_base(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s4_it")).await,
+        31_958,
+        31_959,
+        &[("PULSUS_PROMQL_MAX_CACHE_SCAN", "19")],
+        &base,
+    )
+    .await;
+    let e = ahead();
+    let start = now_ms() - 30 * MINUTE;
+    let m = encode(r#"{__name__=~"rc_.*",i="1"}"#);
+    let window = format!("start={}&end={}", secs(start), secs(e));
+    let series = same_get(
+        &r.a,
+        &r.b,
+        &format!("/api/v1/series?match[]={m}&{window}"),
+        "S4 series",
+    );
+    assert_eq!(series.status, 200, "{}", series.body);
+    assert!(
+        series.body.contains(r#""__name__":"rc_total""#) && series.body.contains(r#""i":"1""#),
+        "{}",
+        series.body
+    );
+    let names = same_get(
+        &r.a,
+        &r.b,
+        &format!("/api/v1/labels?match[]={m}&{window}"),
+        "S4 labels",
+    );
+    assert_eq!(names.status, 200, "{}", names.body);
+    assert!(
+        names.body.contains(r#""__name__""#) && names.body.contains(r#""i""#),
+        "{}",
+        names.body
+    );
+    let values = same_get(
+        &r.a,
+        &r.b,
+        &format!("/api/v1/label/__name__/values?match[]={m}&{window}"),
+        "S4 values",
+    );
+    assert_eq!(values.status, 200, "{}", values.body);
+    assert!(values.body.contains(r#""rc_total""#), "{}", values.body);
 }

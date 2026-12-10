@@ -340,27 +340,44 @@ mod split_lookup {
     /// A label cache over `b`, warm with `held` series of `m{job="x"}` when
     /// given: last pass at `T`, covered edge at `T − 24 h`.
     async fn cache(b: &StubServer, held: Option<usize>, t: &Tenant) -> Arc<LabelCache> {
-        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config()));
-        if let Some(n) = held {
+        let residents = held.map(|n| {
+            (0..n)
+                .map(|k| vec![("job", "x".to_string()), ("i", format!("h{k}"))])
+                .collect()
+        });
+        cache_at(b, residents, t, T, cache_config()).await
+    }
+
+    /// A label cache over `b` with `config`, warm with one series of `m`
+    /// per label list in `residents` when given (fingerprint `FP + 50,000 +
+    /// k`, registered an hour before `sweep`): last pass at `sweep`,
+    /// covered edge at `sweep − 24 h`.
+    async fn cache_at(
+        b: &StubServer,
+        residents: Option<Vec<Vec<(&'static str, String)>>>,
+        t: &Tenant,
+        sweep: i64,
+        config: super::super::labels::LabelCacheConfig,
+    ) -> Arc<LabelCache> {
+        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+        if let Some(residents) = residents {
             let mut index = LabelIndex::default();
-            for k in 0..n {
+            for (k, labels) in residents.into_iter().enumerate() {
                 index.apply(
                     Fingerprint::from_raw(FP + 50_000 + k as u128),
                     "m",
-                    T - HOUR,
+                    sweep - HOUR,
                     0,
                     || {
                         LabelSet::from_normalized(
-                            [("job", "x".to_string()), ("i", format!("h{k}"))]
-                                .into_iter()
-                                .map(|(k, v)| (k.to_string(), v)),
+                            labels.iter().map(|(k, v)| (k.to_string(), v.clone())),
                         )
                         .0
                     },
                 );
             }
-            index.sweep_time_ms = T;
-            index.covered_from_ms = T - 24 * HOUR;
+            index.sweep_time_ms = sweep;
+            index.covered_from_ms = sweep - 24 * HOUR;
             index.generation = 1;
             *cache.tenant_cache(t).write_index() = index;
         }
@@ -722,6 +739,357 @@ mod split_lookup {
             ),
             "{got:?}: {:#?}",
             a.requests()
+        );
+    }
+
+    // -- issue #980 part 3: a request ending in the future -----------------
+
+    /// N, the time each part 3 case reads once: the engine's clock.
+    fn now() -> i64 {
+        super::super::refresh::now_unix_ms()
+    }
+
+    /// The cache's tolerance for `cache_config()`: 3 × TTL.
+    fn tolerance() -> i64 {
+        let c = cache_config();
+        c.ttl.as_millis() as i64 * i64::from(c.staleness_multiplier)
+    }
+
+    /// `[N − 30 min, N + tolerance + 1 h]` at 60 s: it ends in the future,
+    /// past the tolerance.
+    fn future(n: i64) -> MetricQueryParams {
+        range(n - 30 * 60_000, n + tolerance() + HOUR)
+    }
+
+    /// `n` residents `m{job="x", i="h<k>"}`.
+    fn held(n: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
+        Some(
+            (0..n)
+                .map(|k| vec![("job", "x".to_string()), ("i", format!("h{k}"))])
+                .collect(),
+        )
+    }
+
+    /// `n` residents `m{i="<k>"}`.
+    fn numbered(n: usize) -> Option<Vec<Vec<(&'static str, String)>>> {
+        Some((0..n).map(|k| vec![("i", k.to_string())]).collect())
+    }
+
+    /// Resident `k`'s fingerprint literal.
+    fn held_lit(k: usize) -> String {
+        format!("'{}'", FP + 50_000 + k as u128)
+    }
+
+    /// `q` over `p` on an explain-only engine over a cache that `make`
+    /// builds: the statements it lists and its explain.
+    async fn listed(
+        residents: Option<Vec<Vec<(&'static str, String)>>>,
+        sweep: i64,
+        config: super::super::labels::LabelCacheConfig,
+        q: &str,
+        p: &MetricQueryParams,
+    ) -> (Vec<String>, crate::logql::PlanExplain) {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let only = engine_over(
+            &a,
+            cache_at(&b, residents, &t, sweep, config).await,
+            metrics_config(),
+        )
+        .await
+        .explain_only();
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let answer = only
+            .query_explain_only(&t, &expr, p, None, false)
+            .await
+            .expect("lists");
+        (
+            answer.statements.into_iter().map(|s| s.sql).collect(),
+            answer.explain,
+        )
+    }
+
+    fn is_lookup(sql: &str) -> bool {
+        sql.ends_with("\nLIMIT 257")
+    }
+
+    /// **P3-E1**: three residents, an end in the future: no statement 1, one
+    /// listed read naming the three, and the stage says "end after now".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e1_a_future_end_is_listed_by_the_cache() {
+        let n = now();
+        let (sent, explain) = listed(held(3), n, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        assert!(
+            !sent.iter().any(|s| is_lookup(s)),
+            "no statement 1: {sent:#?}"
+        );
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            (0..3).all(|k| sent[0].contains(&held_lit(k))),
+            "{}",
+            sent[0]
+        );
+        assert!(!sent[0].contains("metric_series"), "{}", sent[0]);
+        let stages: Vec<String> = explain
+            .stages
+            .iter()
+            .filter(|s| s.name == "series_resolution")
+            .map(|s| format!("{} {}", s.sql, s.note.clone().unwrap_or_default()))
+            .collect();
+        assert!(
+            stages
+                .iter()
+                .any(|s| s.contains("3 matching series (end after now)")),
+            "{stages:#?}"
+        );
+    }
+
+    /// **P3-E2**: 129 residents are listed too: one listed read with the
+    /// 129, no statement 1 and no nested lookup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e2_129_residents_are_listed() {
+        let n = now();
+        let (sent, _) = listed(held(129), n, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            !is_lookup(&sent[0]) && !sent[0].contains("metric_series"),
+            "{}",
+            sent[0]
+        );
+        assert!(
+            (0..129).all(|k| sent[0].contains(&held_lit(k))),
+            "every resident"
+        );
+    }
+
+    /// **P3-E3**: 257 residents keep today's nested read: one statement
+    /// that looks the series up inside it, the same text for any number
+    /// of residents over 256.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e3_257_residents_keep_the_nested_read() {
+        let n = now();
+        let p = future(n);
+        let (sent, _) = listed(held(257), n, cache_config(), r#"m{job="x"}"#, &p).await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("metric_series") && !is_lookup(&sent[0]),
+            "{}",
+            sent[0]
+        );
+        assert!(!sent[0].contains(&held_lit(0)), "no listed ID: {}", sent[0]);
+        let (wider, _) = listed(held(300), n, cache_config(), r#"m{job="x"}"#, &p).await;
+        assert_eq!(
+            sent, wider,
+            "the nested read does not depend on the residents"
+        );
+    }
+
+    /// **P3-E4**: a cache whose last pass is stale at now too sends
+    /// statement 1, as today.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e4_a_cache_stale_at_now_sends_statement_one() {
+        let n = now();
+        let sweep = n - tolerance() - 60_000;
+        let (sent, _) = listed(held(3), sweep, cache_config(), r#"m{job="x"}"#, &future(n)).await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(is_lookup(&sent[0]), "{}", sent[0]);
+    }
+
+    /// The re-ask's own call, as `split_lookups` makes it, with the
+    /// candidates it visited.
+    fn reask(
+        cache: &LabelCache,
+        t: &Tenant,
+        matchers: &[LabelMatcher],
+        n: i64,
+        max: usize,
+    ) -> (Option<Vec<(Fingerprint, LabelSet)>>, u64) {
+        count_probe::VISITED.with(|v| v.set(0));
+        let got = cache.resident_list_upto(
+            Access::Serve,
+            t,
+            "m",
+            matchers,
+            DataWindow {
+                start_ms: n - HOUR,
+                end_ms: n,
+            },
+            10_000,
+            max,
+        );
+        (got, count_probe::VISITED.with(|v| v.get()))
+    }
+
+    fn re(key: &str, value: &str) -> LabelMatcher {
+        LabelMatcher {
+            key: key.to_string(),
+            op: MatchOp::Re,
+            value: value.to_string(),
+        }
+    }
+
+    /// **P3-E5**: 10,001 candidates: the re-ask visits at most 10,000 and
+    /// declines, and the route is today's statement 1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e5_over_ten_thousand_candidates_declines() {
+        let n = now();
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache_at(&b, numbered(10_001), &t, n, cache_config()).await;
+        let (got, visited) = reask(&c, &t, &[re("i", "5000")], n, 256);
+        assert!(got.is_none(), "{got:?}");
+        assert!(visited <= 10_000, "visited {visited}");
+        let (sent, _) = listed(
+            numbered(10_001),
+            n,
+            cache_config(),
+            r#"m{i=~"5000"}"#,
+            &future(n),
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(is_lookup(&sent[0]), "{}", sent[0]);
+    }
+
+    /// **P3-E8**: exactly 10,000 candidates: all are visited and the one
+    /// match is listed, with no statement 1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e8_ten_thousand_candidates_are_walked() {
+        let n = now();
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache_at(&b, numbered(10_000), &t, n, cache_config()).await;
+        let (got, visited) = reask(&c, &t, &[re("i", "5000")], n, 256);
+        assert_eq!(visited, 10_000);
+        let got = got.expect("listed");
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].0, Fingerprint::from_raw(FP + 50_000 + 5_000));
+        let (sent, _) = listed(
+            numbered(10_000),
+            n,
+            cache_config(),
+            r#"m{i=~"5000"}"#,
+            &future(n),
+        )
+        .await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            !is_lookup(&sent[0]) && sent[0].contains(&held_lit(5_000)),
+            "{}",
+            sent[0]
+        );
+    }
+
+    /// **P3-E7**: with `PULSUS_CACHE_MAX_SERIES` 128, 129 matching residents
+    /// keep today's nested read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_e7_the_configured_cap_bounds_the_list() {
+        let n = now();
+        let mut config = cache_config();
+        config.cache_max_series = 128;
+        let (sent, _) = listed(held(129), n, config, r#"m{job="x"}"#, &future(n)).await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        assert!(
+            sent[0].contains("metric_series") && !is_lookup(&sent[0]),
+            "{}",
+            sent[0]
+        );
+    }
+
+    /// **P3-E6**: the bounded walk lists 256 matches, and declines 257.
+    #[test]
+    fn p3_e6_the_walk_lists_256_and_declines_257() {
+        let regex = super::super::labels::RegexCache::new(16);
+        let mut index = LabelIndex::default();
+        let add = |index: &mut LabelIndex, k: usize| {
+            index.apply(Fingerprint::from_raw(FP + k as u128), "m", T, 0, || {
+                LabelSet::from_normalized([
+                    ("job".to_string(), "x".to_string()),
+                    ("i".to_string(), k.to_string()),
+                ])
+                .0
+            });
+        };
+        for k in 0..256 {
+            add(&mut index, k);
+        }
+        let got = index
+            .select_bounded("m", &[eq("job", "x")], &regex, 10_000, 256)
+            .expect("in process");
+        assert_eq!(got.map(|ids| ids.len()), Some(256));
+        add(&mut index, 256);
+        let got = index
+            .select_bounded("m", &[eq("job", "x")], &regex, 10_000, 256)
+            .expect("in process");
+        assert_eq!(got, None);
+    }
+
+    /// **P3-U6**: a never-built cache (generation 0) holding a matching
+    /// series in a fresh, covered window declines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_u6_a_never_built_cache_declines() {
+        let n = now();
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
+        let (built, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        assert_eq!(built.map(|v| v.len()), Some(1), "the same cache, built");
+        c.tenant_cache(&t).write_index().generation = 0;
+        let (got, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        assert_eq!(got, None);
+    }
+
+    /// **P3-U7**: a window starting before the covered edge declines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_u7_a_window_before_the_covered_edge_declines() {
+        let n = now();
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
+        let got = c.resident_list_upto(
+            Access::Serve,
+            &t,
+            "m",
+            &[eq("job", "x")],
+            DataWindow {
+                start_ms: n - 25 * HOUR,
+                end_ms: n,
+            },
+            10_000,
+            256,
+        );
+        assert_eq!(got, None);
+        let (fresh, _) = reask(&c, &t, &[eq("job", "x")], n, 256);
+        assert_eq!(
+            fresh.map(|v| v.len()),
+            Some(1),
+            "the same series inside the edge"
+        );
+    }
+
+    /// **P3-U8**: a matcher that needs ClickHouse's regex engine declines.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn p3_u8_a_matcher_needing_clickhouse_declines() {
+        let n = now();
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache_at(&b, held(1), &t, n, cache_config()).await;
+        let m = re("job", r"[\p{Alphabetic}]");
+        assert!(
+            super::super::re2_authority::first_matcher_requiring_re2_authority(
+                std::slice::from_ref(&m)
+            )
+            .is_some(),
+            "the matcher needs ClickHouse"
+        );
+        let (got, _) = reask(&c, &t, &[m], n, 256);
+        assert_eq!(got, None);
+        let (plain, _) = reask(&c, &t, &[re("job", "x")], n, 256);
+        assert_eq!(
+            plain.map(|v| v.len()),
+            Some(1),
+            "a matcher evaluated in process"
         );
     }
 }
