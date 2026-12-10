@@ -133,7 +133,8 @@ async fn a_view_found_on_its_first_send_is_an_error() {
 
 /// On a cluster, a resend answered `TABLE_ALREADY_EXISTS` goes on only once
 /// the record shows an earlier attempt made the view on every node: the
-/// first read finds it on two of the three, the second on all three.
+/// first read finds three rows, two of them from one node and none from
+/// the third; the second finds one row from each of the three.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_view_goes_on_once_every_node_shows_it_made() {
     let mut ctx = RenderCtx::for_tests("resend", 7);
@@ -143,10 +144,15 @@ async fn a_cluster_view_goes_on_once_every_node_shows_it_made() {
         .iter()
         .position(|s| s.starts_with("CREATE MATERIALIZED VIEW"))
         .expect("the schema holds a materialized view");
-    let made = |nodes: u64| {
-        let mut row = 3u64.to_le_bytes().to_vec();
-        row.extend_from_slice(&nodes.to_le_bytes());
-        Reply::Rows(vec![("hosts", "UInt64"), ("made", "UInt64")], row)
+    // One row per log row: the cluster's node count, and the node.
+    let made = |nodes: &[&str]| {
+        let mut rows = Vec::new();
+        for node in nodes {
+            rows.extend_from_slice(&3u64.to_le_bytes());
+            rows.push(u8::try_from(node.len()).expect("a short name"));
+            rows.extend_from_slice(node.as_bytes());
+        }
+        Reply::Rows(vec![("hosts", "UInt64"), ("node", "String")], rows)
     };
     let stub = StubServer::start(script(
         &all,
@@ -155,9 +161,9 @@ async fn a_cluster_view_goes_on_once_every_node_shows_it_made() {
             Reply::Code(159),
             Reply::Code(57),
             Reply::Empty(Vec::new()),
-            made(2),
+            made(&["n1", "n1", "n2"]),
             Reply::Empty(Vec::new()),
-            made(3),
+            made(&["n1", "n2", "n3"]),
         ],
     ));
     let c = client(&stub).await;
@@ -171,7 +177,7 @@ async fn a_cluster_view_goes_on_once_every_node_shows_it_made() {
     assert_eq!(
         reads.len(),
         2,
-        "two nodes of three is not enough: {reads:?}"
+        "two rows from one node and none from another is not enough: {reads:?}"
     );
     assert!(
         reads[0].contains("clusterAllReplicas('pulsus_test_cluster', system.query_log)"),
