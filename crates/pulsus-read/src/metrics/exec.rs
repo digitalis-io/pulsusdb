@@ -1523,6 +1523,10 @@ impl MetricsEngine {
         if let Some(hook) = &self.after_resolution {
             hook().await;
         }
+        // Issue #980 part 2: the histogram scope is the misses', so a
+        // looked-up selector's siblings are read, charged and refused as
+        // before the lookup.
+        let scope = &hist_scope(tenant, plan, raw_plan, &arms, &resolutions);
         // Issue #980 part 2: a selector the cache cannot list looks up its
         // series in a statement of its own, then reads them as a cache hit
         // does. `originals` keeps the miss for the grouped decision;
@@ -1544,7 +1548,6 @@ impl MetricsEngine {
                 explain.as_deref_mut(),
             )
             .await?;
-        let scope = &hist_scope(tenant, plan, raw_plan, &arms, &resolutions);
 
         // Issue #33 architect adjudication (superseding #31's ratified
         // zero-ClickHouse `count`/`group` AC and #40's instant-only gate on
@@ -2965,27 +2968,40 @@ impl MetricsEngine {
                 .map(|(_, sql, _)| self.fetch_series_rows::<super::rows::SeriesRow>(sql.clone())),
         )
         .await;
+        // An explain-only run stops at the lookups. A lookup that fails, or
+        // finds no series, keeps the miss: the read then fails, charges and
+        // refuses as before the lookup, in selector order.
         let mut listed = Vec::with_capacity(lookups.len());
         for ((id, _, stage), rows) in lookups.into_iter().zip(answers) {
-            listed.push((id, stage, rows?));
+            match rows {
+                Err(ReadError::Clickhouse(ChError::NotSent)) => {
+                    return Err(ReadError::Clickhouse(ChError::NotSent));
+                }
+                rows => listed.push((id, stage, rows)),
+            }
         }
         for (id, stage, rows) in listed {
-            let note = if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES {
-                format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
-            } else {
-                let n = rows.len();
-                let pairs: Vec<(Fingerprint, LabelSet)> = rows
-                    .into_iter()
-                    .map(|row| {
-                        (
-                            row.fingerprint,
-                            crate::canonical_labels::parse_canonical_label_set(&row.labels),
-                        )
-                    })
-                    .collect();
-                let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
-                originals.insert(id, miss.expect("a miss was resolved"));
-                format!("label lookup: {n} series")
+            let note = match rows {
+                Err(e) => format!("lookup failed: read with the lookup inside ({e})"),
+                Ok(rows) if rows.is_empty() => "no series: read with the lookup inside".to_string(),
+                Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
+                    format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
+                }
+                Ok(rows) => {
+                    let n = rows.len();
+                    let pairs: Vec<(Fingerprint, LabelSet)> = rows
+                        .into_iter()
+                        .map(|row| {
+                            (
+                                row.fingerprint,
+                                crate::canonical_labels::parse_canonical_label_set(&row.labels),
+                            )
+                        })
+                        .collect();
+                    let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
+                    originals.insert(id, miss.expect("a miss was resolved"));
+                    format!("label lookup: {n} series")
+                }
             };
             if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
                 e.stages[i].note = Some(note);
