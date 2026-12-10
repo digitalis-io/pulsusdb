@@ -102,7 +102,8 @@ fn query_id_base() -> String {
 /// node of the cluster must hold such a row: a node that found someone
 /// else's object holds none. A row can reach the log after its statement
 /// ended, so this flushes and reads until every node shows one; the
-/// caller's limit ends the wait.
+/// caller's limit ends the wait. Read over the cluster, the scalar count
+/// of its nodes is `Nullable`, hence the `ifNull`.
 async fn created_by(
     client: &ChClient,
     cluster: Option<&str>,
@@ -124,7 +125,7 @@ async fn created_by(
     );
     let sql = match cluster {
         Some(c) => format!(
-            "SELECT toUInt64((SELECT count() FROM system.clusters WHERE cluster = '{c}')) AS hosts, \
+            "SELECT toUInt64(ifNull((SELECT count() FROM system.clusters WHERE cluster = '{c}'), 0)) AS hosts, \
                     toUInt64(countDistinct(hostName())) AS made \
              FROM clusterAllReplicas('{c}', system.query_log) WHERE {made_here}"
         ),
