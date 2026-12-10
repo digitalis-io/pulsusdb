@@ -813,6 +813,15 @@ impl LabelIndex {
     }
 }
 
+/// Issue #980 part 2, tests only: the candidates
+/// [`LabelIndex::count_selected`] visited on this thread.
+#[cfg(test)]
+pub(crate) mod count_probe {
+    thread_local! {
+        pub(crate) static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -218,3 +218,467 @@ async fn discovery_on_an_explain_only_engine_sends_nothing() {
     let _ = plain.metadata(&tenant, None, None, None).await;
     assert!(a.arrived() > a1, "the ordinary run sends");
 }
+
+// -- issue #980 part 2: a selector the label cache cannot list -------------
+
+mod split_lookup {
+    use std::sync::Arc;
+
+    use pulsus_model::{Fingerprint, LabelSet, Tenant};
+
+    use super::super::exec::{MetricQueryParams, MetricsConfig, MetricsEngine};
+    use super::super::labels::{Access, LabelCache};
+    use super::super::matcher::{DataWindow, LabelMatcher, MatchOp};
+    use super::super::pass_failure_tests::{cache_config, stub_client};
+    use super::super::promql_label_index::{LabelIndex, count_probe};
+    use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::stub_server::{Mode, Reply, StubServer};
+    use super::T;
+
+    const HOUR: i64 = 3_600_000;
+    /// The first fixture fingerprint; each is `FP + i`, so its literal
+    /// `'900000i'` names it alone in a statement.
+    const FP: u128 = 9_000_001;
+
+    fn tenant(org: Option<&'static str>) -> Tenant {
+        let header = org.map(http::HeaderValue::from_static);
+        Tenant::from_header(header.as_ref(), false).expect("a tenant")
+    }
+
+    fn range(start_ms: i64, end_ms: i64) -> MetricQueryParams {
+        MetricQueryParams {
+            start_ms,
+            end_ms,
+            step_ms: 60_000,
+            peer_view: None,
+        }
+    }
+
+    /// `[T − 30 h, T]` at 60 s: it starts before every cache's covered edge.
+    fn thirty_hours() -> MetricQueryParams {
+        range(T - 30 * HOUR, T)
+    }
+
+    fn leb(out: &mut Vec<u8>, mut n: usize) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn string(out: &mut Vec<u8>, s: &str) {
+        leb(out, s.len());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn label_text(pairs: &[(&str, &str)]) -> String {
+        let (set, _) =
+            LabelSet::from_normalized(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        set.to_canonical_json()
+    }
+
+    /// Statement 1's answer: `(fingerprint, labels)` rows of metric `m`.
+    fn series_rows(rows: &[(u128, String)]) -> Reply {
+        let mut out = Vec::new();
+        for (fp, labels) in rows {
+            out.extend_from_slice(&fp.to_le_bytes());
+            string(&mut out, "m");
+            string(&mut out, labels);
+        }
+        Reply::Rows(
+            vec![
+                ("fingerprint", "UInt128"),
+                ("metric_name", "String"),
+                ("labels", "String"),
+            ],
+            out,
+        )
+    }
+
+    /// `n` series `{job="x", i="<k>"}` from `FP`.
+    fn n_series(n: usize) -> Vec<(u128, String)> {
+        (0..n)
+            .map(|k| {
+                (
+                    FP + k as u128,
+                    label_text(&[("job", "x"), ("i", &format!("s{k}"))]),
+                )
+            })
+            .collect()
+    }
+
+    fn paired_header() -> Vec<(&'static str, &'static str)> {
+        let h: &'static str =
+            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("v", "Float64"),
+            ("h", h),
+        ]
+    }
+
+    /// The cache-hit read's answer: one float sample per `(fp, t, v)`.
+    fn paired_rows(rows: &[(u128, i64, f64)]) -> Reply {
+        let mut out = Vec::new();
+        for (fp, t, v) in rows {
+            out.push(3);
+            out.extend_from_slice(&fp.to_le_bytes());
+            out.extend_from_slice(&t.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+            leb(&mut out, 0);
+        }
+        Reply::Rows(paired_header(), out)
+    }
+
+    /// A label cache over `b`, warm with `held` series of `m{job="x"}` when
+    /// given: last pass at `T`, covered edge at `T − 24 h`.
+    async fn cache(b: &StubServer, held: Option<usize>, t: &Tenant) -> Arc<LabelCache> {
+        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config()));
+        if let Some(n) = held {
+            let mut index = LabelIndex::default();
+            for k in 0..n {
+                index.apply(
+                    Fingerprint::from_raw(FP + 50_000 + k as u128),
+                    "m",
+                    T - HOUR,
+                    0,
+                    || {
+                        LabelSet::from_normalized(
+                            [("job", "x".to_string()), ("i", format!("h{k}"))]
+                                .into_iter()
+                                .map(|(k, v)| (k.to_string(), v)),
+                        )
+                        .0
+                    },
+                );
+            }
+            index.sweep_time_ms = T;
+            index.covered_from_ms = T - 24 * HOUR;
+            index.generation = 1;
+            *cache.tenant_cache(t).write_index() = index;
+        }
+        cache
+    }
+
+    async fn engine_over(
+        a: &StubServer,
+        cache: Arc<LabelCache>,
+        cfg: MetricsConfig,
+    ) -> MetricsEngine {
+        MetricsEngine::new(stub_client(&[a]).await, cache, cfg)
+    }
+
+    /// The requests that arrived at `a` since `from`, `SELECT 1` aside.
+    fn since(a: &StubServer, from: usize) -> Vec<String> {
+        a.requests()[from..].to_vec()
+    }
+
+    fn lit(k: usize) -> String {
+        format!("'{}'", FP + k as u128)
+    }
+
+    /// Runs `q`; only what it sends is read.
+    async fn run(e: &MetricsEngine, t: &Tenant, q: &str, p: &MetricQueryParams) {
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let _ = e.query(t, &expr, p).await;
+    }
+
+    /// **E1**: a cold cache sends statement 1, then the cache-hit read of
+    /// the two series it lists.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e1_a_cold_selector_sends_its_lookup_then_the_listed_read() {
+        let rows = n_series(2);
+        let a = StubServer::start(Mode::Script(vec![
+            series_rows(&rows),
+            Reply::Empty(paired_header()),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let from = a.answered();
+        let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+        let sent = since(&a, from);
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        let w = DataWindow {
+            start_ms: T - 30 * HOUR - 300_000,
+            end_ms: T,
+        };
+        let s1 = super::super::exec::split_lookup_query(
+            &t,
+            "metric_series",
+            "metric_labels",
+            "m",
+            w,
+            &[eq("job", "x")],
+            256,
+        );
+        assert_eq!(sent[0], s1, "the first is statement 1");
+        assert!(
+            sent[1].contains(&lit(0)) && sent[1].contains(&lit(1)),
+            "{}",
+            sent[1]
+        );
+        assert!(
+            !sent[1].contains("metric_series") && !sent[1].contains("metric_labels"),
+            "{}",
+            sent[1]
+        );
+        assert_eq!(b.answered(), 0);
+    }
+
+    fn eq(key: &str, value: &str) -> LabelMatcher {
+        LabelMatcher {
+            key: key.to_string(),
+            op: MatchOp::Eq,
+            value: value.to_string(),
+        }
+    }
+
+    /// **E2**: more than 256 rows spend statement 1 and send today's
+    /// statement; 256 rows are listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e2_statement_one_over_its_cap_sends_todays_statement() {
+        for (n, today) in [(257usize, true), (256, false)] {
+            let rows = n_series(n);
+            let a = StubServer::start(Mode::Script(vec![
+                series_rows(&rows),
+                Reply::Empty(paired_header()),
+            ]));
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(None);
+            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+            let from = a.answered();
+            let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+            let sent = since(&a, from);
+            assert_eq!(sent.len(), 2, "{n}: {sent:#?}");
+            assert_eq!(sent[1].contains("metric_series"), today, "{n}: {}", sent[1]);
+            if !today {
+                assert!(
+                    (0..n).all(|k| sent[1].contains(&lit(k))),
+                    "{n}: every literal"
+                );
+            }
+        }
+    }
+
+    /// **E3**: with the cache holding more than 128 series for the selector
+    /// statement 1 is not sent; with 128 it is. The count stops at 129.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e3_a_selector_the_cache_holds_widely_keeps_todays_statement() {
+        for (held, requests) in [(129usize, 1usize), (128, 2)] {
+            let a = StubServer::start(Mode::Script(vec![
+                series_rows(&n_series(2)),
+                Reply::Empty(paired_header()),
+            ]));
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(None);
+            let e = engine_over(&a, cache(&b, Some(held), &t).await, metrics_config()).await;
+            let from = a.answered();
+            let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+            let sent = since(&a, from);
+            assert_eq!(sent.len(), requests, "{held} held: {sent:#?}");
+            if requests == 1 {
+                assert!(sent[0].contains("metric_series"), "{}", sent[0]);
+            }
+        }
+        // The count over 10,000 held series that all match stops at 129.
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache(&b, Some(10_000), &t).await;
+        count_probe::VISITED.with(|v| v.set(0));
+        let got = c.resident_count_upto(
+            Access::Serve,
+            &t,
+            "m",
+            &[eq("job", "x")],
+            DataWindow {
+                start_ms: T - 30 * HOUR,
+                end_ms: T,
+            },
+            128,
+        );
+        assert_eq!(got, Some(129));
+        assert_eq!(
+            count_probe::VISITED.with(|v| v.get()),
+            129,
+            "candidates visited"
+        );
+    }
+
+    /// **E3b**: the count is taken only for a window ending within the
+    /// tolerance of the last pass.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e3b_the_count_needs_a_window_reaching_the_last_pass() {
+        for (end, requests) in [(T - 120_000, 1usize), (T - 24 * HOUR, 2)] {
+            let a = StubServer::start(Mode::Script(vec![
+                series_rows(&n_series(2)),
+                Reply::Empty(paired_header()),
+            ]));
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(None);
+            let e = engine_over(&a, cache(&b, Some(129), &t).await, metrics_config()).await;
+            let from = a.answered();
+            let _ = run(&e, &t, r#"m{job="x"}"#, &range(end - 30 * HOUR, end)).await;
+            let sent = since(&a, from);
+            assert_eq!(sent.len(), requests, "ending {}: {sent:#?}", T - end);
+        }
+    }
+
+    fn range_agg_header() -> Reply {
+        Reply::Empty(vec![
+            ("gid", "Array(Tuple(String, String))"),
+            ("gi", "UInt32"),
+            ("agg", "Nullable(Float64)"),
+        ])
+    }
+
+    /// The notes of `explain`'s `series_resolution` stages.
+    fn resolution_notes(explain: &crate::logql::PlanExplain) -> Vec<String> {
+        explain
+            .stages
+            .iter()
+            .filter(|s| s.name == "series_resolution")
+            .map(|s| s.note.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// **E4, E4b**: a raw side of a pushed range or join aggregate keeps
+    /// today's one statement, and its stage says why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e4_a_raw_side_of_a_pushed_aggregate_keeps_its_statement() {
+        for (q, sides) in [
+            (r#"sum by (i) (rate(m{job="x"}[5m]))"#, 1usize),
+            (r#"sum(rate(m{job="x"}[5m]) / rate(m{job="y"}[5m]))"#, 2),
+        ] {
+            let a = StubServer::start(Mode::Script(vec![range_agg_header()]));
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(None);
+            let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+            let from = a.answered();
+            let expr = pulsus_promql::parse(q).expect("parses");
+            let got = e.query_explained(&t, &expr, &thirty_hours()).await;
+            let sent = since(&a, from);
+            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+            let (_, _, explain) = got.unwrap_or_else(|err| panic!("{q}: {err:?}"));
+            let notes = resolution_notes(&explain);
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|n| n.contains("lookup inside: pushed raw aggregate"))
+                    .count(),
+                sides,
+                "{q}: {notes:#?}"
+            );
+        }
+    }
+
+    /// **E5**: an explain-only engine lists statement 1 alone and stops.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e5_explain_only_lists_statement_one_and_stops() {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let only = engine_over(&a, cache(&b, None, &t).await, metrics_config())
+            .await
+            .explain_only();
+        let (a0, b0) = (a.arrived(), b.arrived());
+        let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
+        let answer = only
+            .query_explain_only(&t, &expr, &thirty_hours(), None, false)
+            .await
+            .expect("lists");
+        assert_eq!(answer.statements.len(), 1, "{:#?}", answer.statements);
+        assert!(
+            answer.statements[0].sql.ends_with("\nLIMIT 257"),
+            "{}",
+            answer.statements[0].sql
+        );
+        assert!(
+            answer
+                .explain
+                .undetermined
+                .iter()
+                .any(|u| u == super::super::exec::STOPPED_ENTRY),
+            "{:?}",
+            answer.explain.undetermined
+        );
+        assert_eq!((a.arrived(), b.arrived()), (a0, b0), "nothing arrived");
+    }
+
+    /// **E6**: tenant `t2` in statement 1's three reads and in the read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e6_the_tenant_is_in_every_read() {
+        let a = StubServer::start(Mode::Script(vec![
+            series_rows(&n_series(2)),
+            Reply::Empty(paired_header()),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(Some("t2"));
+        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let from = a.answered();
+        let _ = run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+        let sent = since(&a, from);
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert_eq!(sent[0].matches("org_id = 't2'").count(), 3, "{}", sent[0]);
+        for s in &sent {
+            assert!(
+                s.contains("org_id = 't2'") && !s.contains("org_id = ''"),
+                "{s}"
+            );
+        }
+    }
+
+    /// **E7**: `count(m)` over a split selector reads the plain read with
+    /// the listed IDs, charged per sample as today.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e7_count_over_a_split_selector_reads_samples() {
+        let rows = n_series(3);
+        let samples: Vec<(u128, i64, f64)> =
+            (0..3).map(|k| (FP + k as u128, T - 60_000, 1.0)).collect();
+        let a = StubServer::start(Mode::Script(vec![
+            series_rows(&rows),
+            paired_rows(&samples),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let mut cfg = metrics_config();
+        cfg.max_samples = 3;
+        let e = engine_over(&a, cache(&b, None, &t).await, cfg).await;
+        let from = a.answered();
+        let expr = pulsus_promql::parse(r#"count(m{job="x"})"#).expect("parses");
+        let got = e
+            .query(
+                &t,
+                &expr,
+                &MetricQueryParams {
+                    start_ms: T,
+                    end_ms: T,
+                    step_ms: 0,
+                    peer_view: None,
+                },
+            )
+            .await;
+        let sent = since(&a, from);
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
+        assert!(
+            !sent[1].contains("gid"),
+            "not the grouped statement: {}",
+            sent[1]
+        );
+        match got {
+            Ok((crate::QueryResult::Vector(v), _)) => {
+                assert_eq!(v.len(), 1, "{v:?}");
+                assert_eq!(v[0].value, 3.0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

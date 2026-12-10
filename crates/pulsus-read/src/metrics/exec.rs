@@ -619,6 +619,24 @@ pub struct MetricsEngine {
 pub const MEMORY_ENTRY: &str =
     "memory: these statements are sent only if the memory route declines";
 
+/// Issue #980 part 2: statement 1 of a selector the label cache cannot
+/// list: its series' IDs, names and labels
+/// ([`super::sql::series_labels_by_fingerprint`]) over the selector's own
+/// ID statement ([`super::sql::historical_series_subquery`]), at most
+/// `cap + 1` rows, so a caller sees when there are more than `cap`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn split_lookup_query(
+    _tenant: &Tenant,
+    _series_table: &str,
+    _labels_table: &str,
+    _metric_name: &str,
+    _window: DataWindow,
+    _matchers: &[super::matcher::LabelMatcher],
+    _cap: u64,
+) -> String {
+    String::new()
+}
+
 /// Issue #914: the `undetermined` entry of a run that stopped before its
 /// concurrent fetch.
 pub const STOPPED_ENTRY: &str = "statements after these depend on their rows";
@@ -9814,5 +9832,62 @@ mod instant_routing_tests {
         assert_eq!(got("rate(x[5m])"), None, "rate(x[5m])");
         assert_eq!(got("increase(x[30d])"), Some(7_200_000), "increase(x[30d])");
         assert_eq!(got("increase(x[30d]) / x"), None, "increase(x[30d]) / x");
+    }
+}
+
+#[cfg(test)]
+mod split_lookup_query_tests {
+    use super::*;
+    use crate::metrics::matcher::{LabelMatcher, MatchOp};
+
+    fn no_tenant() -> Tenant {
+        Tenant::from_header(None, false).expect("no header is the empty tenant")
+    }
+
+    fn eq(key: &str, value: &str) -> LabelMatcher {
+        LabelMatcher {
+            key: key.to_string(),
+            op: MatchOp::Eq,
+            value: value.to_string(),
+        }
+    }
+
+    /// **S1 (issue #980 part 2)**: statement 1 is the label read over the
+    /// selector's own ID statement with `LIMIT cap + 1`, the tenant in each
+    /// of its three reads.
+    #[test]
+    fn split_lookup_query_is_the_labels_of_the_id_statement_with_a_limit() {
+        const T: i64 = 1_765_000_000_000;
+        let w = DataWindow {
+            start_ms: T - 30 * 3_600_000,
+            end_ms: T,
+        };
+        let header = http::HeaderValue::from_static("t2");
+        let t2 = Tenant::from_header(Some(&header), false).expect("tenant t2");
+        let m = [eq("job", "x")];
+        for tenant in [no_tenant(), t2.clone()] {
+            let ids = super::super::sql::historical_series_subquery(
+                &tenant,
+                "metric_series",
+                "metric_labels",
+                "m",
+                w,
+                &m,
+            );
+            let labels = super::super::sql::series_labels_by_fingerprint(
+                &tenant,
+                "metric_labels",
+                &["m".to_string()],
+                &ids,
+            );
+            for (cap, limit) in [(256u64, "\nLIMIT 257"), (3, "\nLIMIT 4")] {
+                let got =
+                    split_lookup_query(&tenant, "metric_series", "metric_labels", "m", w, &m, cap);
+                assert_eq!(got, format!("{labels}{limit}"), "cap {cap}");
+            }
+        }
+        let got = split_lookup_query(&t2, "metric_series", "metric_labels", "m", w, &m, 256);
+        assert_eq!(got.matches("org_id = 't2'").count(), 3, "{got}");
+        assert!(!got.contains("org_id = ''"), "{got}");
     }
 }
