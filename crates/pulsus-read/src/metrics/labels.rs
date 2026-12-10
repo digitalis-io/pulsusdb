@@ -1890,19 +1890,35 @@ impl LabelCache {
     /// `matchers` select have their newest activity hour in `window`'s
     /// hours, by [`LabelIndex::count_in_hours_bounded`]: a lower bound on
     /// statement 1's rows. `None` when the cache was never built or a
-    /// matcher needs ClickHouse's regex engine. Stub: nothing counted.
+    /// matcher needs ClickHouse's regex engine.
     #[allow(clippy::too_many_arguments)]
     pub fn resident_count_in_hours(
         &self,
-        _access: Access,
-        _tenant: &Tenant,
-        _metric_name: &str,
-        _matchers: &[LabelMatcher],
-        _window: DataWindow,
-        _max_candidates: usize,
-        _limit: usize,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        limit: usize,
     ) -> Option<usize> {
-        Some(0)
+        if first_matcher_requiring_re2_authority(matchers).is_some() {
+            return None;
+        }
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 {
+                return None;
+            }
+            index.count_in_hours_bounded(
+                metric_name,
+                matchers,
+                patterns,
+                window,
+                max_candidates,
+                limit,
+            )
+        })
     }
 
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.

@@ -689,18 +689,48 @@ impl LabelIndex {
     /// statement 1 reads: `Some(limit + 1)` at the `limit + 1`th, `None`
     /// once `max_candidates` candidates are visited without an answer or
     /// when a matcher cannot be evaluated in process, else the count.
-    /// Stub: nothing counted.
-    #[allow(dead_code)]
     pub(crate) fn count_in_hours_bounded(
         &self,
-        _metric_name: &str,
-        _matchers: &[LabelMatcher],
-        _regex_cache: &dyn RegexSource,
-        _window: DataWindow,
-        _max_candidates: usize,
-        _limit: usize,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        regex_cache: &dyn RegexSource,
+        window: DataWindow,
+        max_candidates: usize,
+        limit: usize,
     ) -> Option<usize> {
-        Some(0)
+        let hour = |ms: i64| ms.div_euclid(ACTIVITY_BUCKET_MS);
+        let (first, last) = (hour(window.start_ms), hour(window.end_ms));
+        let Some(base) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|metric| self.by_metric.get(&metric))
+        else {
+            return Some(0);
+        };
+        let Some((mut lists, mut residual)) = self.plan_select(base, matchers) else {
+            return Some(0);
+        };
+        lists.sort_by_key(|l| l.len());
+        let (walk, others) = lists.split_first().expect("the metric's own list");
+        let mut n = 0usize;
+        for (visited, &id) in walk.iter().enumerate() {
+            if visited == max_candidates {
+                return None;
+            }
+            #[cfg(test)]
+            count_probe::VISITED.with(|v| v.set(v.get() + 1));
+            let h = i64::from(self.hour(id));
+            if (first..=last).contains(&h)
+                && others.iter().all(|l| l.binary_search(&id).is_ok())
+                && self.residual_ok(id, &mut residual, regex_cache).ok()?
+            {
+                n += 1;
+                if n > limit {
+                    return Some(n);
+                }
+            }
+        }
+        Some(n)
     }
 
     /// The posting lists `matchers` intersect (`base` first) and the
