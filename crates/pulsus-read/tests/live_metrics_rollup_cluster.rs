@@ -990,7 +990,13 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         "the series resolve by SQL: {resolution:?}"
     );
     let hosts = hosts_reading_local(&f, &comment, &table).await;
+    let lookup = hosts_reading_local(&f, &comment, &format!("{}.metric_labels", f.db)).await;
     exec(&f.shard1, &format!("SYSTEM START FETCHES {table}")).await;
+    // The two-table lookup, without the guard, keeps the local replica.
+    assert!(
+        lookup.contains(&h1) && !lookup.contains(&h1b),
+        "the lookup did not read shard 1's labels on the local replica {h1}: {lookup:?}"
+    );
     assert!(
         hosts.contains(&h1b),
         "the replica that does not lag, {h1b}, read no {table}: {hosts:?}"

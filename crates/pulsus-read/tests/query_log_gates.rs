@@ -16592,8 +16592,13 @@ mod one_raw_statement {
                 fallback_notes, listed_notes,
                 "R2c {q}: the two routes' annotations"
             );
+            // The lookup, then a read of the series it found: no series or
+            // labels table, so not the nested fallback.
             assert!(
-                s.len() == 2 && is_lookup(&s[0].query),
+                s.len() == 2
+                    && is_lookup(&s[0].query)
+                    && !s[1].query.contains("FROM metric_labels")
+                    && !s[1].query.contains("FROM metric_series"),
                 "R2c {q}: {:#?}",
                 brief(&s)
             );

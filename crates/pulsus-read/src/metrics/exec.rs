@@ -3154,9 +3154,12 @@ impl MetricsEngine {
             }
         }
         for (id, stage, rows) in listed {
-            // The note leads with why the cache could not list it.
-            let why = match &resolutions[id] {
-                Some(LabelledResolution::SqlFallback { reason, .. }) => format!("{reason:?}; "),
+            // The note, under explain only, leads with why the cache could
+            // not list it.
+            let why = match (&explain, &resolutions[id]) {
+                (Some(_), Some(LabelledResolution::SqlFallback { reason, .. })) => {
+                    format!("{reason:?}; ")
+                }
                 _ => String::new(),
             };
             let note = match rows {

@@ -549,6 +549,12 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
         "expected the lookup naming metric_series_dist, got: {}",
         resolution_stage.sql
     );
+    // The lookup listed every series, so the read that follows names them.
+    assert_eq!(
+        resolution_stage.note.as_deref(),
+        Some(format!("OutOfWindow; label lookup: {} series", fps.len()).as_str()),
+        "the lookup's series count"
+    );
     assert!(
         resolution_stage
             .note
@@ -1375,6 +1381,11 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
                 resolution.sql.contains("FROM metric_series_dist"),
                 "{query}: the lookup: {}",
                 resolution.sql
+            );
+            assert_eq!(
+                resolution.note.as_deref(),
+                Some("OutOfWindow; label lookup: 1 series"),
+                "{query}: the lookup listed the series"
             );
             assert!(
                 resolution
