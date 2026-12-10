@@ -102,8 +102,10 @@ fn query_id_base() -> String {
 /// node of the cluster must hold such a row: a node that found someone
 /// else's object holds none. A row can reach the log after its statement
 /// ended, so this flushes and reads until every node shows one; the
-/// caller's limit ends the wait. Read over the cluster, the scalar count
-/// of its nodes is `Nullable`, hence the `ifNull`.
+/// caller's limit ends the wait. The read returns one row per log row,
+/// with its node, and the nodes are counted here, each once. Read over the
+/// cluster, the scalar count of its nodes is `Nullable`, hence the
+/// `ifNull`. The cluster's membership is assumed fixed during a test run.
 async fn created_by(
     client: &ChClient,
     cluster: Option<&str>,
@@ -112,7 +114,7 @@ async fn created_by(
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
     struct Made {
         hosts: u64,
-        made: u64,
+        node: String,
     }
     let list = ids
         .iter()
@@ -126,11 +128,11 @@ async fn created_by(
     let sql = match cluster {
         Some(c) => format!(
             "SELECT toUInt64(ifNull((SELECT count() FROM system.clusters WHERE cluster = '{c}'), 0)) AS hosts, \
-                    toUInt64(countDistinct(hostName())) AS made \
+                    hostName() AS node \
              FROM clusterAllReplicas('{c}', system.query_log) WHERE {made_here}"
         ),
         None => format!(
-            "SELECT toUInt64(1) AS hosts, toUInt64(count() > 0) AS made \
+            "SELECT toUInt64(1) AS hosts, hostName() AS node \
              FROM system.query_log WHERE {made_here}"
         ),
     };
@@ -145,12 +147,14 @@ async fn created_by(
         let mut rows = client
             .query_stream::<Made>(&sql, &QuerySettings::new())
             .await?;
-        let mut everywhere = false;
+        let mut hosts = 0;
+        let mut nodes = std::collections::BTreeSet::new();
         while let Some(row) = rows.next().await {
             let row = row?;
-            everywhere = row.hosts > 0 && row.made >= row.hosts;
+            hosts = row.hosts;
+            nodes.insert(row.node);
         }
-        if everywhere {
+        if hosts > 0 && nodes.len() as u64 >= hosts {
             return Ok(true);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

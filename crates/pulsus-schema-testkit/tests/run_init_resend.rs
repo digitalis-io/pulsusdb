@@ -67,8 +67,8 @@ fn script(all: &[String], at: usize, replies: &[Reply]) -> Mode {
 async fn a_resend_that_finds_the_view_goes_on() {
     let (ctx, all, view) = statements();
     let mut row = 1u64.to_le_bytes().to_vec();
-    row.extend_from_slice(&1u64.to_le_bytes());
-    let made = Reply::Rows(vec![("hosts", "UInt64"), ("made", "UInt64")], row);
+    row.extend_from_slice(b"\x05local");
+    let made = Reply::Rows(vec![("hosts", "UInt64"), ("node", "String")], row);
     let stub = StubServer::start(script(
         &all,
         view,
