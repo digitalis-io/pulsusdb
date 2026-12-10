@@ -3469,12 +3469,9 @@ UNION ALL
             .collect();
         let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
         let grouping = grouping.and_then(grouping_of);
-        let keep = grouping
-            .as_ref()
-            .filter(|g| !g.without)
-            .map(|g| g.labels.as_slice());
+        // The engine's members for a listed level side above 256 series.
         let members = if ids_once {
-            members_known_for(&pairs, keep, Some(LEVEL_IDS))
+            level_members(&pairs, grouping.as_ref())
         } else {
             members_known(&pairs)
         };
