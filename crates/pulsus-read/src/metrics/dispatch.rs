@@ -482,22 +482,19 @@ mod leaf {
             &self,
             sql: String,
             settings: &QuerySettings,
-            mut each: impl FnMut(R) -> Result<(), ReadError>,
+            each: impl FnMut(R) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
             let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let mut stream: ChRowStream<'_, R> = self
+            let stream: ChRowStream<'_, R> = self
                 .client
                 .query_stream::<R>(&sql, settings)
                 .await
                 .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            while let Some(row) = futures::StreamExt::next(&mut stream).await {
-                each(row.map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?)?;
-            }
-            Ok(())
+            super::drain_each(stream, self.read_max_memory_bytes, each).await
         }
 
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
@@ -595,6 +592,24 @@ where
         out.push(row);
     }
     Ok(out)
+}
+
+/// Issue #904 part 6: hands each row of `stream` to `each` as it is
+/// decoded, and stops polling at the first `Err`, from `each` or from the
+/// stream (through [`map_metrics_read_error`]): no later row or error is
+/// read, so none replaces it.
+pub(crate) async fn drain_each<R, S>(
+    mut stream: S,
+    read_max_memory_bytes: u64,
+    mut each: impl FnMut(R) -> Result<(), ReadError>,
+) -> Result<(), ReadError>
+where
+    S: futures::Stream<Item = Result<R, ChError>> + Unpin,
+{
+    while let Some(row) = stream.next().await {
+        each(row.map_err(|e| map_metrics_read_error(e, read_max_memory_bytes))?)?;
+    }
+    Ok(())
 }
 
 /// ClickHouse's `TOO_MANY_ROWS_OR_BYTES` and `TOO_MANY_BYTES` (issue #501
