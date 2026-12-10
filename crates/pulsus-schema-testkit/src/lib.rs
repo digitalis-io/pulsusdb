@@ -70,6 +70,7 @@ async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
         |ids| created_by(client, ids, CREATED_BY_WAIT),
         &base,
         ATTEMPT_LIMIT,
+        CREATED_BY_WAIT,
     )
     .await
 }
@@ -149,6 +150,7 @@ async fn resend<A, AF, C, CF>(
     created_by: C,
     base: &str,
     limit: Duration,
+    evidence_limit: Duration,
 ) -> Result<(), ChError>
 where
     A: FnMut(String) -> AF,
@@ -156,6 +158,7 @@ where
     C: FnOnce(Vec<String>) -> CF,
     CF: std::future::Future<Output = Result<bool, ChError>>,
 {
+    let _ = evidence_limit;
     let mut earlier: Vec<String> = Vec::new();
     loop {
         let id = format!("{base}-{}", earlier.len() + 1);
@@ -235,6 +238,7 @@ mod tests {
             },
             "q",
             ATTEMPT_LIMIT,
+            CREATED_BY_WAIT,
         )
         .await;
         assert!(
@@ -254,6 +258,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_view_an_earlier_attempt_made_goes_on() {
         let ids = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(None));
+        let asked_in = Arc::clone(&asked);
         let r = resend(
             scripted(
                 vec![
@@ -265,12 +271,53 @@ mod tests {
                 ],
                 Arc::clone(&ids),
             ),
-            |earlier| async move { Ok(earlier == ["q-1"]) },
+            move |earlier| {
+                *asked_in.lock().unwrap() = Some(earlier);
+                async { Ok(true) }
+            },
             "q",
             ATTEMPT_LIMIT,
+            CREATED_BY_WAIT,
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            Some(vec!["q-1".to_string()]),
+            "the view is accepted on the record of the first attempt"
+        );
+    }
+
+    /// **R4 (review r2, finding 2).** A record lookup that never ends, its
+    /// connection's health probe unanswered, is cut at its limit, and the
+    /// statement fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_lookup_that_never_ends_is_cut() {
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let started = tokio::time::Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(3600),
+            resend(
+                scripted(
+                    vec![
+                        Err(ChError::Server {
+                            code: 159,
+                            message: "Code: 159. timeout".to_string(),
+                        }),
+                        Err(exists()),
+                    ],
+                    Arc::clone(&ids),
+                ),
+                |_earlier| std::future::pending::<Result<bool, ChError>>(),
+                "q",
+                ATTEMPT_LIMIT,
+                Duration::from_secs(5),
+            ),
+        )
+        .await;
+        let r = r.expect("the statement fails within the lookup's limit");
+        assert!(matches!(r, Err(ChError::Timeout(_))), "{r:?}");
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 
     /// **R3 (review r1, finding 2).** An attempt that never ends, its
@@ -293,6 +340,7 @@ mod tests {
                 |_earlier| async { Ok(false) },
                 "q",
                 limit,
+                CREATED_BY_WAIT,
             ),
         )
         .await;

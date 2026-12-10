@@ -128,3 +128,52 @@ async fn a_view_found_on_its_first_send_is_an_error() {
         "nothing after the view is sent"
     );
 }
+
+/// On a cluster, a resend answered `TABLE_ALREADY_EXISTS` goes on only once
+/// the record shows an earlier attempt made the view on every node: the
+/// first read finds it on two of the three, the second on all three.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_view_goes_on_once_every_node_shows_it_made() {
+    let mut ctx = RenderCtx::for_tests("resend", 7);
+    ctx.cluster = Some("pulsus_test_cluster".to_string());
+    let all = rendered_statements(&ctx);
+    let view = all
+        .iter()
+        .position(|s| s.starts_with("CREATE MATERIALIZED VIEW"))
+        .expect("the schema holds a materialized view");
+    let made = |nodes: u64| {
+        let mut row = 3u64.to_le_bytes().to_vec();
+        row.extend_from_slice(&nodes.to_le_bytes());
+        Reply::Rows(vec![("hosts", "UInt64"), ("made", "UInt64")], row)
+    };
+    let stub = StubServer::start(script(
+        &all,
+        view,
+        &[
+            Reply::Code(159),
+            Reply::Code(57),
+            Reply::Empty(Vec::new()),
+            made(2),
+            Reply::Empty(Vec::new()),
+            made(3),
+        ],
+    ));
+    let c = client(&stub).await;
+    let r = run_init(&c, &ctx).await;
+    assert!(r.is_ok(), "every node shows the view made: {r:?}");
+    let sent = stub.requests();
+    let reads: Vec<&String> = sent
+        .iter()
+        .filter(|q| q.contains("system.query_log"))
+        .collect();
+    assert_eq!(
+        reads.len(),
+        2,
+        "two nodes of three is not enough: {reads:?}"
+    );
+    assert!(
+        reads[0].contains("clusterAllReplicas('pulsus_test_cluster', system.query_log)"),
+        "the record is read on every node: {}",
+        reads[0]
+    );
+}
