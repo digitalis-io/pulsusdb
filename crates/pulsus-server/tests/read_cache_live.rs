@@ -217,7 +217,13 @@ impl<'a> Range<'a> {
             secs(self.step),
             self.extra
         );
-        http(port, "GET", &path, &[("X-Scope-OrgID", self.tenant)], b"")
+        // The empty tenant is the request without the header.
+        let headers: &[(&str, &str)] = if self.tenant.is_empty() {
+            &[]
+        } else {
+            &[("X-Scope-OrgID", self.tenant)]
+        };
+        http(port, "GET", &path, headers, b"")
     }
 }
 
@@ -405,16 +411,16 @@ fn remote_write(series: &[FloatSeries]) -> Vec<u8> {
 }
 
 fn push(port: u16, tenant: &str, body: &[u8]) {
-    let r = http(
-        port,
-        "POST",
-        "/api/v1/write",
+    // The empty tenant is the request without the header.
+    let headers: &[(&str, &str)] = if tenant.is_empty() {
+        &[("Content-Type", "application/x-protobuf")]
+    } else {
         &[
             ("Content-Type", "application/x-protobuf"),
             ("X-Scope-OrgID", tenant),
-        ],
-        body,
-    );
+        ]
+    };
+    let r = http(port, "POST", "/api/v1/write", headers, body);
     assert!(r.status / 100 == 2, "push: {} {}", r.status, r.body);
 }
 
@@ -2812,4 +2818,121 @@ async fn s4_discovery_ahead_is_unchanged() {
     );
     assert_eq!(values.status, 200, "{}", values.body);
     assert!(values.body.contains(r#""rc_total""#), "{}", values.body);
+}
+
+/// The series in a range answer's body, by their `i` label, each as its
+/// `values` JSON.
+fn series_by_i(body: &str) -> std::collections::BTreeMap<String, String> {
+    let v: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+    v["data"]["result"]
+        .as_array()
+        .expect("a matrix")
+        .iter()
+        .map(|s| {
+            (
+                s["metric"]["i"].as_str().unwrap_or_default().to_string(),
+                s["values"].to_string(),
+            )
+        })
+        .collect()
+}
+
+/// **S5 (issue #980 part 3, implementation addendum 1 r2)**: an on-time
+/// series registered after the label cache's pass is missing from a
+/// future-end answer the read cache keeps, and appears in full on the hit
+/// after the next pass: the read cache keeps points only up to the pass
+/// less its settle time, so the new series' points are all in the tail.
+/// Passes come 15 min apart (`PULSUS_CACHE_TTL` 900 s), so the tolerance
+/// is 45 min and a request ending 60 min ahead is a stale miss that part
+/// 3 asks again at now. About 17 minutes; CI runs it in a lane of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s5_an_on_time_new_series_appears_after_the_next_pass() {
+    skip_unless_live!();
+    let base = base_bin();
+    let a_port: u16 = 31_983;
+    let b_port: u16 = 31_984;
+    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s5_it")).await;
+    stop_levels(&db).await;
+    let env = [("PULSUS_CACHE_TTL", "900s")];
+    let b = Server::spawn_bin(&base, b_port, &db, "64MiB", &env);
+    let series = |i: &str| labels("rc_new", &[("i", i.to_string())]);
+    // The empty tenant, whose label cache each server builds as it starts.
+    // 1: `i="0"` over the 10 minutes before A starts.
+    let now0 = now_ms().div_euclid(STEP) * STEP;
+    push_series(
+        b.port,
+        "",
+        series("0"),
+        (0..=40)
+            .map(|k| (now0 - (40 - k) * STEP, k as f64))
+            .collect(),
+    );
+    let a = Server::spawn(a_port, &db, "64MiB", &env);
+    let passes = || a.metric("pulsus_label_cache_refreshes_total");
+    // P0: A's pass, its `/metrics` time less the cache's age.
+    let after_p0 = passes();
+    assert!(after_p0 >= 1, "S5: A is ready after its first pass");
+    let p0 = now_ms() - i64::try_from(a.metric("pulsus_label_cache_age_ms")).expect("an age");
+    // 2: from P0 + 10 s, both series on time, every 15 s. `i="1"` starts
+    // here: it registers after P0. Each sample is pushed at its time.
+    let t1 = p0 + 10_000;
+    let mut k = 0i64;
+    let mut push_due = |until: i64| {
+        loop {
+            let t = t1 + k * STEP;
+            if t > until {
+                return;
+            }
+            let wait = t - now_ms();
+            if wait > 0 {
+                std::thread::sleep(Duration::from_millis(wait as u64));
+            }
+            push_series(a.port, "", series("0"), vec![(t, (41 + k) as f64)]);
+            push_series(a.port, "", series("1"), vec![(t, k as f64)]);
+            k += 1;
+        }
+    };
+    // 3: at P0 + 12 min, before the next pass, the future-end request R.
+    push_due(p0 + 12 * MINUTE);
+    assert_eq!(passes(), after_p0, "S5: no pass before P0 + 12 min");
+    let now = now_ms();
+    let e = (now + 60 * MINUTE).div_euclid(MINUTE) * MINUTE;
+    let r = Range::new(r#"rc_new{i=~"0|1"}"#, now - 30 * MINUTE, e, MINUTE).tenant("");
+    let first = r.send(a.port);
+    let first_b = r.send(b.port);
+    assert_eq!(first.status, 200, "S5 first on A: {}", cut(&first.body));
+    assert_eq!(first_b.status, 200, "S5 first on B: {}", cut(&first_b.body));
+    assert_eq!(first.cache(), "miss", "S5 first");
+    let on_a = series_by_i(&first.body);
+    let on_b = series_by_i(&first_b.body);
+    assert_eq!(
+        on_a.keys().collect::<Vec<_>>(),
+        ["0"],
+        "S5 first: i=\"1\" is not yet on A's list"
+    );
+    assert_eq!(on_a.get("0"), on_b.get("0"), "S5 first: i=\"0\" as on B");
+    // 4: the next pass, at about P0 + 15 min, pushing on time meanwhile.
+    let deadline = p0 + 20 * MINUTE;
+    while passes() == after_p0 {
+        assert!(now_ms() < deadline, "S5: A's next pass by P0 + 20 min");
+        push_due(now_ms() + 5_000);
+    }
+    // 5: R again; no push between A's and B's answers.
+    let again = r.send(a.port);
+    let again_b = r.send(b.port);
+    assert_eq!(again.status, 200, "S5 again on A: {}", cut(&again.body));
+    assert_eq!(again.cache(), "hit", "S5 again");
+    assert!(
+        series_by_i(&again.body).contains_key("1"),
+        "S5 again: i=\"1\" is shown: {}",
+        cut(&again.body)
+    );
+    assert!(
+        again.body == again_b.body,
+        "S5 again: A and B differ\nA: {}\nB: {}",
+        cut(&again.body),
+        cut(&again_b.body)
+    );
+    drop(a);
+    drop(b);
 }
