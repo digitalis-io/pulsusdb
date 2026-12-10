@@ -18,6 +18,8 @@
 
 use std::time::Duration;
 
+use futures::StreamExt;
+
 use pulsus_clickhouse::{ChClient, ChError, Idempotency, QuerySettings};
 use pulsus_schema::{SchemaError, SchemaParams, rendered_statements};
 
@@ -50,15 +52,23 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
 /// A `CREATE MATERIALIZED VIEW` is not idempotent, so the client is not
 /// let resend it. On a cluster an `ON CLUSTER` statement can outlast the
 /// client's wait while its distributed task still runs on every host, and
-/// the view it makes is there when the resend arrives. So a resend answered
-/// `TABLE_ALREADY_EXISTS` found the view its own lost attempt made, and the
-/// build goes on; a first send answered so is the error it always was.
+/// the view it makes is there when the resend arrives. Each attempt carries
+/// its own `query_id`, so a resend answered `TABLE_ALREADY_EXISTS` goes on
+/// only when the query log shows an earlier attempt made the object; any
+/// other `TABLE_ALREADY_EXISTS` is the error it always was.
 async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
-    let settings = QuerySettings::new();
+    let base = query_id_base();
     resend(
-        |_id| client.execute(sql, &settings, Idempotency::NonIdempotent),
-        |_ids| async { Ok(true) },
-        "",
+        |id| {
+            let settings = QuerySettings::new().set("query_id", id);
+            async move {
+                client
+                    .execute(sql, &settings, Idempotency::NonIdempotent)
+                    .await
+            }
+        },
+        |ids| created_by(client, ids, CREATED_BY_WAIT),
+        &base,
         ATTEMPT_LIMIT,
     )
     .await
@@ -68,9 +78,72 @@ async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
 /// health probe included.
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(180);
 
-/// [`apply`]'s rule over any `attempt`: each attempt is given its own id,
-/// `<base>-<n>`, and `created_by` says whether any of the given ids made
-/// the object a later attempt found.
+/// How long [`created_by`] waits for the creating statement's log row.
+const CREATED_BY_WAIT: Duration = Duration::from_secs(60);
+
+/// A `query_id` prefix no other statement uses: the process, the time and
+/// a count.
+fn query_id_base() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("pulsus-schema-{}-{nanos}-{n}", std::process::id())
+}
+
+/// Whether a statement started as one of `ids` created an object: a
+/// `Create` statement that finished without error with one of them as its
+/// initial query id. On a cluster that is the node's own run of the
+/// distributed task, which carries the initiator's id. The row can reach
+/// the log after its statement ended, so this flushes and reads until it
+/// is there or `wait` has passed.
+async fn created_by(client: &ChClient, ids: Vec<String>, wait: Duration) -> Result<bool, ChError> {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Count {
+        n: u64,
+    }
+    let list = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT count() AS n FROM system.query_log \
+         WHERE type = 'QueryFinish' AND exception_code = 0 AND query_kind = 'Create' \
+           AND initial_query_id IN ({list})"
+    );
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        client
+            .execute(
+                "SYSTEM FLUSH LOGS",
+                &QuerySettings::new(),
+                Idempotency::Idempotent,
+            )
+            .await?;
+        let mut rows = client
+            .query_stream::<Count>(&sql, &QuerySettings::new())
+            .await?;
+        let mut n = 0;
+        while let Some(row) = rows.next().await {
+            n += row?.n;
+        }
+        if n > 0 {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// [`apply`]'s rule over any `attempt`: attempt `n` is given the id
+/// `<base>-<n>`, each attempt is cut at `limit`, and a later attempt
+/// answered `TABLE_ALREADY_EXISTS` goes on only when `created_by` says one
+/// of the earlier ids made the object.
 async fn resend<A, AF, C, CF>(
     mut attempt: A,
     created_by: C,
@@ -83,17 +156,31 @@ where
     C: FnOnce(Vec<String>) -> CF,
     CF: std::future::Future<Output = Result<bool, ChError>>,
 {
-    let _ = (&created_by, limit);
-    let mut resent = 0;
+    let mut earlier: Vec<String> = Vec::new();
     loop {
-        match attempt(format!("{base}-{}", resent + 1)).await {
+        let id = format!("{base}-{}", earlier.len() + 1);
+        let answer = tokio::time::timeout(limit, attempt(id.clone()))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ChError::Timeout(format!(
+                    "a schema statement's attempt exceeded {limit:?}"
+                )))
+            });
+        match answer {
             Ok(()) => return Ok(()),
-            Err(ChError::Server { code, .. }) if code == TABLE_ALREADY_EXISTS && resent > 0 => {
-                return Ok(());
+            Err(e @ ChError::Server { code, .. })
+                if code == TABLE_ALREADY_EXISTS && !earlier.is_empty() =>
+            {
+                return if created_by(earlier).await? {
+                    Ok(())
+                } else {
+                    Err(e)
+                };
             }
-            Err(e) if e.is_retryable() && resent < RESENDS => {
-                resent += 1;
-                tokio::time::sleep(Duration::from_millis(100) * resent).await;
+            Err(e) if e.is_retryable() && earlier.len() < RESENDS as usize => {
+                earlier.push(id);
+                let n = u32::try_from(earlier.len()).unwrap_or(RESENDS);
+                tokio::time::sleep(Duration::from_millis(100) * n).await;
             }
             Err(e) => return Err(e),
         }

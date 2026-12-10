@@ -60,12 +60,23 @@ fn script(all: &[String], at: usize, replies: &[Reply]) -> Mode {
 }
 
 /// A materialized view whose first send is answered `TIMEOUT_EXCEEDED`
-/// (159) and whose resend is answered `TABLE_ALREADY_EXISTS` (57) is made:
-/// `run_init` goes on to every later statement, each sent once.
+/// (159) and whose resend is answered `TABLE_ALREADY_EXISTS` (57), the query
+/// log showing the first send made it, is made: `run_init` goes on to every
+/// later statement, each sent once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resend_that_finds_the_view_goes_on() {
     let (ctx, all, view) = statements();
-    let stub = StubServer::start(script(&all, view, &[Reply::Code(159), Reply::Code(57)]));
+    let made = Reply::Rows(vec![("n", "UInt64")], 1u64.to_le_bytes().to_vec());
+    let stub = StubServer::start(script(
+        &all,
+        view,
+        &[
+            Reply::Code(159),
+            Reply::Code(57),
+            Reply::Empty(Vec::new()),
+            made,
+        ],
+    ));
     let c = client(&stub).await;
     let r = run_init(&c, &ctx).await;
     assert!(
@@ -75,13 +86,24 @@ async fn a_resend_that_finds_the_view_goes_on() {
     let sent = stub.requests();
     assert_eq!(
         sent.len(),
-        1 + all.len() + 1,
-        "the version, every statement once, and the view's resend"
+        1 + all.len() + 3,
+        "the version, every statement once, the view's resend, and the log read"
     );
     assert_eq!(
         sent[1 + view],
         sent[2 + view],
         "the view is sent twice in a row"
+    );
+    let first = stub.recorded()[1 + view]
+        .url_pairs()
+        .into_iter()
+        .find(|(k, _)| k == "query_id")
+        .map(|(_, v)| v)
+        .expect("the view's first send carries a query_id");
+    assert!(
+        sent[4 + view].contains(&format!("'{first}'")),
+        "the log read asks about the first send, {first}: {}",
+        sent[4 + view]
     );
 }
 
