@@ -2934,6 +2934,21 @@ async fn cc_corpus() -> (String, String) {
     let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
     let warm = cc_cache(&f, 16 * 24 * HOUR).await;
     let short = cc_cache(&f, HOUR).await;
+    let swept = count_on(
+        &f.shard1,
+        "SELECT toUInt64(toUnixTimestamp64Milli(now64(3))) AS n",
+    )
+    .await as i64;
+    eprintln!(
+        "compiler corpus: the short cache swept {} s after the anchor, its pass pinned at 60 s",
+        (swept - end) / 1000
+    );
+    // The short cache's last pass at a fixed time after the anchor, not the
+    // clock's: cases 9, 14 and 15 judge their window's end against it, so
+    // each records one decision at every anchor (code review r2).
+    for org in CC_TENANTS {
+        short.warm_for_test(&cc_tenant(org), end + MIN);
+    }
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
     let mut answers = String::new();
     let mut statements = String::new();

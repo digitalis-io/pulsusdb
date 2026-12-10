@@ -2892,7 +2892,7 @@ PlanExplain {
             name: "series_resolution",
             sql: "7b03d1590488\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
             note: Some(
-                "OutOfWindow; lookup inside: over 256 resident in the window's hours",
+                "OutOfWindow; lookup inside: over 128 held",
             ),
         },
         ExplainStage {
@@ -2940,7 +2940,7 @@ PlanExplain {
             name: "series_resolution",
             sql: "56590b467eb3\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
             note: Some(
-                "OutOfWindow; lookup inside: over 256 resident in the window's hours",
+                "OutOfWindow; lookup inside: over 128 held",
             ),
         },
         ExplainStage {
