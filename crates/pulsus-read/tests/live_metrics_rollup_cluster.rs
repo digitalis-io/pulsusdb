@@ -2068,7 +2068,7 @@ fn cc_fp(name: &str, s: usize) -> String {
 
 /// The fixture's database on both shards with the default levels and
 /// ranges, level views stopped and levels emptied.
-async fn cc_database(db: &str) -> Fixture {
+async fn cc_database(db: &str, end: i64) -> Fixture {
     let ctx = RenderCtx {
         db: db.to_string(),
         cluster: Some(CLUSTER_NAME.to_string()),
@@ -2110,7 +2110,6 @@ async fn cc_database(db: &str) -> Fixture {
             .await;
         }
     }
-    let end = cc_anchor(&shard1).await;
     Fixture {
         db: db.to_string(),
         ctx,
@@ -2897,16 +2896,21 @@ async fn cc_run(
 async fn cc_corpus() -> (String, String) {
     let db = pulsus_testkit::test_db("pulsus_read_it_compiler_corpus");
     let wide_db = pulsus_testkit::test_db("pulsus_read_it_compiler_corpus_wide");
-    let f = cc_database(&db).await;
+    // One anchor for both databases, read once.
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let f = cc_database(&db, end).await;
     let rows = cc_land(&f).await;
     cc_check_rows(&f, rows).await;
     cc_levels(&f).await;
-    let wide = cc_database(&wide_db).await;
+    let wide = cc_database(&wide_db, end).await;
     let wide_rows = cc_land_wide(&wide).await;
     cc_check_rows(&wide, wide_rows).await;
     cc_levels(&wide).await;
-    let end = f.hi;
-    assert_eq!(wide.hi, end, "both databases share the anchor");
     let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
     let warm = cc_cache(&f, 16 * 24 * HOUR).await;
     let short = cc_cache(&f, HOUR).await;
@@ -2955,7 +2959,7 @@ async fn cc_corpus() -> (String, String) {
             if case.id == "8" {
                 // Case 20: case 8 at its own charge, and one below.
                 let charge = charge.expect("case 8 answers");
-                for (id, cap) in [("20-at", charge), ("20-below", charge - 1)] {
+                for (id, cap) in [("20-at", charge), ("20-below", charge.saturating_sub(1))] {
                     let mut cfg = base();
                     cfg.max_samples = cap;
                     let mut a = String::new();
