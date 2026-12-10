@@ -9,5 +9,12 @@ rust-version.workspace = true
 # It exists so the product ships no code that creates schema: `schema/schema.sh`
 # is what creates it, and this renders the same file for the test suites.
 [dependencies]
+clickhouse.workspace = true
+futures.workspace = true
 pulsus-clickhouse = { path = "../pulsus-clickhouse" }
 pulsus-schema = { path = "../pulsus-schema" }
+serde.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
