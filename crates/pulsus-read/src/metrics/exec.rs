@@ -507,6 +507,40 @@ impl SampleBudget {
         Ok(())
     }
 
+    /// Issue #904 part 6, addendum 4: `n` rows at once, admitted or refused
+    /// exactly as `n` calls to [`Self::charge_one`] would end.
+    ///
+    /// Review r2: past the cap it adds only up to the first refused unit,
+    /// where `charge_one` would have stopped.
+    pub(super) fn charge_n(&self, n: u64) -> Result<(), TooBroadReason> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut prior = self.used.load(Relaxed);
+        loop {
+            let take = if prior.saturating_add(n) > self.cap {
+                // The units still admitted, and the one refused.
+                self.cap.saturating_sub(prior).saturating_add(1).min(n)
+            } else {
+                n
+            };
+            match self.used.compare_exchange_weak(
+                prior,
+                prior.saturating_add(take),
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => prior = now,
+            }
+        }
+        if prior.saturating_add(n) > self.cap {
+            return Err(TooBroadReason::MetricSamples { cap: self.cap });
+        }
+        Ok(())
+    }
+
     /// Issue #778: the rows admitted so far, the request's charge.
     pub(super) fn used(&self) -> u64 {
         self.used.load(std::sync::atomic::Ordering::Relaxed)
@@ -1711,12 +1745,23 @@ impl MetricsEngine {
                     });
                     continue;
                 }
-                let groups = if by_index {
-                    self.resolve_nameless(tenant, sel, window, explain.as_deref_mut())
-                        .await?
-                } else {
-                    self.resolve_multi(tenant, sel, window, explain.as_deref_mut())?
-                };
+                // Issue #904 part 6: a pushed node over the label index is
+                // one statement, statement R inside it; R is not sent.
+                if by_index {
+                    self.stage_mem_push(
+                        tenant,
+                        selector_id,
+                        sel,
+                        owners.get(&selector_id),
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    );
+                    fetch_plans.push(SelectorFetchPlan::Empty);
+                    continue;
+                }
+                let groups = self.resolve_multi(tenant, sel, window, explain.as_deref_mut())?;
                 if groups.is_empty() {
                     fetch_plans.push(SelectorFetchPlan::Empty);
                     continue;
@@ -1748,30 +1793,18 @@ impl MetricsEngine {
                         // selector's own ID statement; the resolution says
                         // only whether a listed node has no series.
                         let series: usize = groups.iter().map(|g| g.series.len()).sum();
-                        let ids_sql = if by_index {
-                            super::sql::nameless_ids_query(
-                                tenant,
-                                self.series_tables(),
-                                &sel.matchers,
-                                window,
-                            )
-                        } else {
-                            super::sql::name_matcher_ids_query(
-                                tenant,
-                                &self.config.series_table,
-                                &self.config.labels_table,
-                                &sel.name_matchers,
-                                &sel.matchers,
-                                window,
-                            )
-                        };
+                        let ids_sql = super::sql::name_matcher_ids_query(
+                            tenant,
+                            &self.config.series_table,
+                            &self.config.labels_table,
+                            &sel.name_matchers,
+                            &sel.matchers,
+                            window,
+                        );
                         // F6: today's multi-name fetch, sent only if the
                         // statement counts a histogram sample.
-                        let (fallback, _) = if by_index {
-                            self.nameless_fetch_plan(tenant, sel, groups, window, None)
-                        } else {
-                            self.multi_fetch_plan(tenant, groups, lower_excl, upper_incl, None)?
-                        };
+                        let (fallback, _) =
+                            self.multi_fetch_plan(tenant, groups, lower_excl, upper_incl, None)?;
                         self.stage_range_push(
                             tenant,
                             RangeStage {
@@ -1791,17 +1824,13 @@ impl MetricsEngine {
                     }
                     Some((_, super::grouped::PushKind::Join(_))) | None => {}
                 }
-                let (fetch_plan, read) = if by_index {
-                    self.nameless_fetch_plan(tenant, sel, groups, window, explain.as_deref_mut())
-                } else {
-                    self.multi_fetch_plan(
-                        tenant,
-                        groups,
-                        lower_excl,
-                        upper_incl,
-                        explain.as_deref_mut(),
-                    )?
-                };
+                let (fetch_plan, read) = self.multi_fetch_plan(
+                    tenant,
+                    groups,
+                    lower_excl,
+                    upper_incl,
+                    explain.as_deref_mut(),
+                )?;
                 if let Some(pred) = read {
                     reads.push(compile::SelectorRead {
                         selector: selector_id,
@@ -2700,6 +2729,149 @@ impl MetricsEngine {
         true
     }
 
+    /// Issue #904 part 6: a pushed node over a selector with no metric name
+    /// and no `__name__` matcher, as one statement reading statement R
+    /// inside it: shape B's reads its runs; shape A's falls back
+    /// to part 5's read on F6.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_mem_push(
+        &self,
+        tenant: &Tenant,
+        selector_id: SelectorId,
+        sel: &SelectorSpec,
+        owner: Option<&super::grouped::PushShape>,
+        (lower_excl, upper_incl): (i64, i64),
+        mut explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        pending: &mut Vec<PendingPush>,
+    ) {
+        let window = DataWindow {
+            start_ms: lower_excl,
+            end_ms: upper_incl,
+        };
+        let cap = self.config.cache_max_series;
+        let r_sql = super::sql::nameless_resolution_query(
+            tenant,
+            self.series_tables(),
+            &sel.matchers,
+            window,
+            cap,
+        );
+        let ids =
+            super::sql::nameless_ids_query(tenant, self.series_tables(), &sel.matchers, window);
+        if let Some(e) = explain.as_mut() {
+            e.push(
+                "series_resolution",
+                format!(
+                    "label index: read in the pushed statement (name-less selector, cap {cap})"
+                ),
+                None,
+            );
+        }
+        match owner.map(|n| (n.self_pos, &n.kind)) {
+            Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
+                let name_in_key = shape
+                    .grouping
+                    .as_ref()
+                    .is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"));
+                let sql = super::grouped_sql::grouped_fetch_by_mem(
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    &ids,
+                    &r_sql,
+                    shape.grouping.as_ref(),
+                    name_in_key,
+                    shape.grid,
+                    lower_excl,
+                    upper_incl,
+                    shape.op,
+                    cap,
+                );
+                if let Some(e) = explain {
+                    reads.push(compile::SelectorRead {
+                        selector: selector_id,
+                        pred: compile::grouped_selector_pred(
+                            &sample_sql::window_predicate(lower_excl, upper_incl),
+                            &sample_sql::subquery_predicate(&ids),
+                        ),
+                        shape: compile::PqlShape::GroupedRuns,
+                    });
+                    e.push("grouped_fetch", sql.clone(), None);
+                }
+                pending.push(PendingPush::Mem {
+                    self_pos,
+                    shape: shape.clone(),
+                    sql,
+                    cap,
+                });
+            }
+            Some((self_pos, super::grouped::PushKind::Range(shape))) => {
+                let push = super::grouped::decide_range(shape);
+                let sql = super::grouped_sql::range_aggregate_fetch_by_mem(
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    push.grouping.as_ref(),
+                    push.grid,
+                    push.range_ms,
+                    push.op,
+                    push.func,
+                    &r_sql,
+                    cap,
+                );
+                // F6: part 5's read of the selector, sent only if the
+                // statement counts a histogram sample.
+                let labels = super::sql::nameless_series_labels(
+                    tenant,
+                    &self.config.labels_table,
+                    &ids,
+                    cap,
+                );
+                let fallback = SelectorFetchPlan::Nameless {
+                    sql: sample_sql::labelled_paired_fetch(
+                        tenant,
+                        &self.config.samples_table,
+                        &self.config.hist_samples_table,
+                        &ids,
+                        &labels,
+                        "concat(labels, '\\n', metric_name)",
+                        None,
+                        lower_excl,
+                        upper_incl,
+                    ),
+                    cap,
+                    info_cap: None,
+                };
+                if let Some(e) = explain {
+                    let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
+                    reads.push(compile::SelectorRead {
+                        selector: selector_id,
+                        pred: compile::selector_pred(
+                            None,
+                            &sample_sql::window_predicate(lo, hi),
+                            &sample_sql::subquery_predicate(&ids),
+                        ),
+                        shape: compile::PqlShape::Samples,
+                    });
+                    e.push("pushed_aggregate", sql.clone(), None);
+                }
+                pending.push(PendingPush::Range {
+                    self_pos,
+                    push,
+                    sql: Some(sql),
+                    fallbacks: vec![(selector_id, fallback)],
+                    drop_name: true,
+                    level_sides: Vec::new(),
+                    again: Vec::new(),
+                    mem_cap: Some(cap),
+                });
+            }
+            // `pushed_node` holds only for these two kinds.
+            Some((_, super::grouped::PushKind::Join(_))) | None => {}
+        }
+    }
+
     /// Issue #579: a shape-A node — its statement, its read and its
     /// explain entry, and the pending push with today's fetch as its F6
     /// fallback.
@@ -2759,6 +2931,7 @@ impl MetricsEngine {
             drop_name: true,
             level_sides: Vec::new(),
             again: Vec::new(),
+            mem_cap: None,
         });
     }
 
@@ -3008,132 +3181,6 @@ impl MetricsEngine {
             }
         }
         Ok((originals, inside))
-    }
-
-    /// Issue #635 part 3: resolves a selector with no metric name and no
-    /// `__name__` matcher in SQL — statement R reads the names and label
-    /// sets of the series the label index selects in `window`, in
-    /// `(metric_name, fingerprint)` order, and they fold into the same
-    /// groups [`Self::resolve_multi`] answers. The label cache, its scan
-    /// budget and the name fan-out are not consulted: they bound a cache
-    /// walk this route does not do. More than `cache_max_series` series is
-    /// the cache's own error for the case, `OverCardinality`.
-    async fn resolve_nameless(
-        &self,
-        tenant: &Tenant,
-        sel: &SelectorSpec,
-        window: DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-    ) -> Result<Vec<MetricSeriesGroup>, ReadError> {
-        let cap = self.config.cache_max_series;
-        let sql = super::sql::nameless_resolution_query(
-            tenant,
-            self.series_tables(),
-            &sel.matchers,
-            window,
-            cap,
-        );
-        // Issue #914 (D8): the stage, with its statement, before the
-        // statement is sent; its note, which the rows decide, after.
-        let stage = explain.as_mut().map(|e| {
-            e.push("series_resolution", sql.clone(), None);
-            e.stages.len() - 1
-        });
-        let rows: Vec<super::rows::SeriesRow> = self.fetch_series_rows(sql).await?;
-        if rows.len() as u64 > cap {
-            return Err(ReadError::NamelessSelectorUnresolvable {
-                reason: format!(
-                    "{:?}",
-                    super::labels::FallbackReason::OverCardinality {
-                        matched: rows.len(),
-                        cap,
-                    }
-                ),
-            });
-        }
-        let total_series = rows.len();
-        let mut groups: Vec<MetricSeriesGroup> = Vec::new();
-        for row in rows {
-            let labels = crate::canonical_labels::parse_canonical_label_set(&row.labels);
-            match groups.last_mut() {
-                Some(g) if g.metric_name == row.metric_name => {
-                    g.series.push((row.fingerprint, labels));
-                }
-                _ => groups.push(MetricSeriesGroup {
-                    metric_name: row.metric_name,
-                    series: vec![(row.fingerprint, labels)],
-                }),
-            }
-        }
-        // Issue #82: the info() cap, as [`Self::resolve_multi`] applies it.
-        if sel.info_family
-            && let Some(reason) = info_cardinality_bound(total_series, self.config.max_info_series)
-        {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
-        if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-            e.stages[i].note = Some(format!(
-                "label index: {total_series} matching series across {} metric names \
-                 (name-less selector, cap {cap})",
-                groups.len()
-            ));
-        }
-        Ok(groups)
-    }
-
-    /// Issue #635 part 3: the sample fetch of a selector
-    /// [`Self::resolve_nameless`] answered — the float and histogram reads
-    /// over statement 1 as a sub-query, never a literal ID list, with each
-    /// ID's name and labels from `groups`. The reads nest the series
-    /// tables, so they run with [`series_read_settings`]. Records the
-    /// explain stages and returns the read only when `explain` is given,
-    /// as [`Self::multi_fetch_plan`] does.
-    fn nameless_fetch_plan(
-        &self,
-        tenant: &Tenant,
-        sel: &SelectorSpec,
-        groups: Vec<MetricSeriesGroup>,
-        window: DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-    ) -> (SelectorFetchPlan, Option<Pred>) {
-        let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
-        let ids =
-            super::sql::nameless_ids_query(tenant, self.series_tables(), &sel.matchers, window);
-        let mut labels_by: HashMap<Fingerprint, (String, LabelSet)> = HashMap::new();
-        for g in groups {
-            for (fp, labels) in g.series {
-                labels_by.insert(fp, (g.metric_name.clone(), labels));
-            }
-        }
-        // #835 addendum: the float and histogram parts in one statement.
-        let sql = sample_sql::paired_fetch(
-            tenant,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            sample_sql::PairedSeries::Ids(&ids),
-            lower_excl,
-            upper_incl,
-        );
-        if let Some(e) = explain.as_mut() {
-            e.push("sample_fetch", sql.clone(), None);
-        }
-        let sql = MultiSql::One(sql);
-        let read = explain.is_some().then(|| {
-            compile::selector_pred(
-                None,
-                &sample_sql::window_predicate(lower_excl, upper_incl),
-                &sample_sql::subquery_predicate(&ids),
-            )
-        });
-        (
-            SelectorFetchPlan::Multi {
-                sql,
-                labels_by,
-                nested: true,
-                window: (lower_excl, upper_incl),
-            },
-            read,
-        )
     }
 
     /// Issue #85 (M6-08c): the fan-out's ONE flat `fingerprint IN (…)`
@@ -3519,15 +3566,7 @@ impl MetricsEngine {
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
-                let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
-                    .labels
-                    .into_iter()
-                    .map(|(fp, name, labels)| (fp, (name, labels)))
-                    .collect();
-                let (rows, hist_rows) = split_paired_multi(got.paired);
-                let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
-                sort_fan_out(&mut series);
-                Ok(series)
+                nameless_series(got)
             }
             SelectorFetchPlan::Multi {
                 sql,
@@ -3764,6 +3803,7 @@ impl MetricsEngine {
             drop_name,
             level_sides,
             again,
+            mem_cap: None,
         });
         Ok(None)
     }
@@ -4136,6 +4176,33 @@ impl MetricsEngine {
                     runs,
                 })
             }
+            PendingPush::Mem {
+                self_pos,
+                shape,
+                sql,
+                cap,
+            } => {
+                // Issue #904 part 6: each row charged as it arrives; the
+                // cap and the route judged after the stream.
+                let _statement = match &self.statement_probe {
+                    Some(p) => Some(p.enter().await),
+                    None => None,
+                };
+                let mut charge = MemCharge::new(cap, shape.grid.points);
+                self.dispatch
+                    .fetch_rows_each::<LabelledPairedRow>(sql, &self.series_settings(), |row| {
+                        charge.row(budget, row)
+                    })
+                    .await?;
+                let MemRead { keys_json, runs } = charge.finish()?;
+                let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
+                    .map_err(ReadError::Promql)?;
+                Ok(PushResult::Instant {
+                    self_pos,
+                    push,
+                    runs,
+                })
+            }
             PendingPush::Range {
                 self_pos,
                 push,
@@ -4144,11 +4211,29 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again,
+                mem_cap,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
-                let chunks = match sql {
-                    Some(sql) => vec![(
+                let chunks = match (sql, mem_cap) {
+                    // Issue #904 part 6: statement R inside it; each row
+                    // charged as it arrives, the cap judged after.
+                    (Some(sql), Some(cap)) => {
+                        let _statement = match &self.statement_probe {
+                            Some(p) => Some(p.enter().await),
+                            None => None,
+                        };
+                        let mut charge = RangeCharge::new(cap);
+                        self.dispatch
+                            .fetch_rows_each::<super::grouped_rows::RangeAggRow>(
+                                sql,
+                                &self.series_settings(),
+                                |row| charge.row(budget, row),
+                            )
+                            .await?;
+                        vec![(0u32, charge.finish()?)]
+                    }
+                    (Some(sql), None) => vec![(
                         0u32,
                         self.fetch_rows_with::<super::grouped_rows::RangeAggRow>(
                             sql,
@@ -4157,7 +4242,7 @@ impl MetricsEngine {
                         )
                         .await?,
                     )],
-                    None => Vec::new(),
+                    (None, _) => Vec::new(),
                 };
                 Ok(PushResult::Range {
                     self_pos,
@@ -5674,6 +5759,10 @@ fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
         SelectorFetchPlan::Fallback { sql, .. } => {
             e.push("sample_fetch", sql.clone(), None);
         }
+        // Issue #904 part 6: a name-less node's fallback is part 5's read.
+        SelectorFetchPlan::Nameless { sql, .. } => {
+            e.push("sample_fetch", sql.clone(), None);
+        }
         // Part 4: a `Level` side's fallback is the level route, whose
         // pieces reach explain when it runs.
         _ => {}
@@ -5822,6 +5911,17 @@ enum PendingPush {
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
+        /// Issue #904 part 6: `sql` reads statement R inside it, under
+        /// this series cap.
+        mem_cap: Option<u64>,
+    },
+    /// Issue #904 part 6: a shape-B node over a selector with no metric
+    /// name, as one statement that reads its runs.
+    Mem {
+        self_pos: usize,
+        shape: super::grouped::GroupedShape,
+        sql: String,
+        cap: u64,
     },
 }
 
@@ -6439,6 +6539,218 @@ struct Labelled {
     /// `info()`'s series-ID count, from the guarded statement's `arm` 4
     /// row; `None` when the statement has no such row.
     ids_seen: Option<u64>,
+}
+
+/// Issue #904 part 6: what a statement-R-fed shape-B statement
+/// ([`super::grouped_sql::grouped_fetch_by_mem`]) read: the group keys,
+/// `toJSONString(keys)`, and each run as `(gid, gi_start, gi_end, agg,
+/// flags)`.
+struct MemRead {
+    keys_json: String,
+    runs: Vec<(u32, u32, u32, f64, u8)>,
+}
+
+/// Today's `OverCardinality` for `matched` series past `cap`.
+fn over_cardinality(matched: u64, cap: u64) -> ReadError {
+    ReadError::NamelessSelectorUnresolvable {
+        reason: format!(
+            "{:?}",
+            super::labels::FallbackReason::OverCardinality {
+                matched: usize::try_from(matched).unwrap_or(usize::MAX),
+                cap,
+            }
+        ),
+    }
+}
+
+/// The error of a statement that returned no sentinel row.
+fn no_sentinel() -> ReadError {
+    ReadError::NamelessSelectorUnresolvable {
+        reason: "issue #904 part 6: the pushed statement returned no series count".into(),
+    }
+}
+
+/// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
+/// read and charged one at a time as they arrive, as today charged them
+/// (addendum 4): a node today's threshold pushes (`series_n >= 2 *
+/// groups_n`) is charged one unit a run; one it declines is charged its raw
+/// samples, each group's count arriving on a row at the extra grid index
+/// `grid_n`. Each run carries its node's mode (`raw` when declined), so it
+/// is charged, or not, as it arrives (review r2): a refusal comes at the
+/// row today's refused at. The sentinel is never charged.
+struct MemCharge {
+    cap: u64,
+    grid_n: u32,
+    /// The sentinel's `(series_n, groups_n, keys text)`.
+    sentinel: Option<(u64, u64, String)>,
+    /// Each run with its group index still in the `fingerprint` column.
+    runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
+}
+
+impl MemCharge {
+    fn new(cap: u64, grid_n: u32) -> Self {
+        MemCharge {
+            cap,
+            grid_n,
+            sentinel: None,
+            runs: Vec::new(),
+        }
+    }
+
+    fn row(&mut self, budget: &SampleBudget, row: LabelledPairedRow) -> Result<(), ReadError> {
+        match row.arm {
+            6 => {
+                let text = row
+                    .h
+                    .into_iter()
+                    .next()
+                    .map(|x| x.labels)
+                    .unwrap_or_default();
+                // Both counts are lengths, so whole and non-negative.
+                self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
+            }
+            // A declined node's raw sample count for one group: today's
+            // charge, not a run.
+            5 if row.t >> 32 == i64::from(self.grid_n) => {
+                // A count, so whole and non-negative.
+                budget
+                    .charge_n(row.v as u64)
+                    .map_err(ReadError::QueryTooBroad)?;
+            }
+            5 => {
+                // A declined node's runs are not charged: its raw count is.
+                if row.h.first().is_none_or(|x| x.labels != "raw") {
+                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                }
+                let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
+                // `t` is `gi_start · 2³² + gi_end`.
+                self.runs.push((
+                    row.fingerprint,
+                    (row.t >> 32) as u32,
+                    (row.t & 0xFFFF_FFFF) as u32,
+                    row.v,
+                    flags,
+                ));
+            }
+            // Addendum 1: the statement has the runs route alone.
+            _ => {
+                return Err(ReadError::NamelessSelectorUnresolvable {
+                    reason: "issue #904 part 6: a sample row on the runs route".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// After the stream: today's `OverCardinality` past the cap, else the
+    /// runs.
+    fn finish(self) -> Result<MemRead, ReadError> {
+        let (series_n, groups_n, keys_json) = self.sentinel.ok_or_else(no_sentinel)?;
+        if series_n > self.cap {
+            return Err(over_cardinality(series_n, self.cap));
+        }
+        // The group index, read back from the `UInt128` column it rode in.
+        let gid_of: HashMap<Fingerprint, u32> = (0..u32::try_from(groups_n).unwrap_or(u32::MAX))
+            .map(|g| (Fingerprint::from_raw(u128::from(g)), g))
+            .collect();
+        let runs = self
+            .runs
+            .into_iter()
+            .map(|(fp, gi_start, gi_end, agg, flags)| {
+                gid_of
+                    .get(&fp)
+                    .map(|gid| (*gid, gi_start, gi_end, agg, flags))
+                    .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                        reason: "issue #904 part 6: a run outside the statement's groups".into(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(MemRead { keys_json, runs })
+    }
+}
+
+/// Issue #904 part 6 (D3): a statement-R-fed shape-A statement's rows
+/// ([`super::grouped_sql::range_aggregate_fetch_by_mem`]), charged as they
+/// arrive: each data row once; the histogram-count row once both sentinel
+/// rows are in, and only when `0 < series_n <= cap`; the series row never.
+struct RangeCharge {
+    cap: u64,
+    series_n: Option<u64>,
+    /// The histogram-count row arrived before the series row, and is not
+    /// charged yet.
+    hist_waiting: bool,
+    rows: Vec<super::grouped_rows::RangeAggRow>,
+}
+
+impl RangeCharge {
+    fn new(cap: u64) -> Self {
+        RangeCharge {
+            cap,
+            series_n: None,
+            hist_waiting: false,
+            rows: Vec::new(),
+        }
+    }
+
+    fn row(
+        &mut self,
+        budget: &SampleBudget,
+        row: super::grouped_rows::RangeAggRow,
+    ) -> Result<(), ReadError> {
+        if super::grouped::is_series_sentinel(&row.gid) {
+            // A count, so whole and non-negative.
+            self.series_n = Some(row.agg.unwrap_or(0.0) as u64);
+            if std::mem::take(&mut self.hist_waiting) {
+                self.charge_histograms(budget)?;
+            }
+        } else if super::grouped::is_histogram_sentinel(&row.gid) {
+            if self.series_n.is_some() {
+                self.charge_histograms(budget)?;
+            } else {
+                self.hist_waiting = true;
+            }
+        } else {
+            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+
+    /// The histogram-count row, charged as today's statement charged it:
+    /// only where today sent one, with some series and none past the cap.
+    fn charge_histograms(&self, budget: &SampleBudget) -> Result<(), ReadError> {
+        if self.series_n.is_some_and(|n| n > 0 && n <= self.cap) {
+            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+        }
+        Ok(())
+    }
+
+    /// After the stream: today's `OverCardinality` past the cap, no rows
+    /// when no series matched, else the node's rows.
+    fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, ReadError> {
+        let series_n = self.series_n.ok_or_else(no_sentinel)?;
+        if series_n > self.cap {
+            return Err(over_cardinality(series_n, self.cap));
+        }
+        if series_n == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self.rows)
+    }
+}
+
+/// Issue #904 part 5: a name-less read's series from its sample rows and
+/// each series' name and labels.
+fn nameless_series(got: Labelled) -> Result<Vec<FetchedSeries>, ReadError> {
+    let labels_by: HashMap<Fingerprint, (String, LabelSet)> = got
+        .labels
+        .into_iter()
+        .map(|(fp, name, labels)| (fp, (name, labels)))
+        .collect();
+    let (rows, hist_rows) = split_paired_multi(got.paired);
+    let mut series = group_merged_multi_rows(rows, hist_rows, &labels_by)?;
+    sort_fan_out(&mut series);
+    Ok(series)
 }
 
 /// Issue #904 part 5: the name and label set of one name-less label row,
@@ -7415,6 +7727,322 @@ mod tests {
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
     }
+
+    /// **U5 (issue #904 part 6): a charge that passes the budget stops the
+    /// drain at the refused row**; the cap and the empty answer are judged
+    /// after the stream with nothing charged.
+    #[tokio::test(flavor = "current_thread")]
+    async fn charges_stop_the_drain_at_the_refused_row() {
+        use super::super::dispatch::drain_each;
+        use super::super::grouped_rows::RangeAggRow;
+        use futures::StreamExt;
+        use std::cell::Cell;
+
+        let range_row = |k: &str, v: &str, gi: u32, agg: f64| RangeAggRow {
+            gid: vec![(k.to_string(), v.to_string())],
+            gi,
+            agg: Some(agg),
+        };
+        let series = |n: f64| range_row("", "series", 0, n);
+        let hist = || range_row("", "", 0, 0.0);
+        let data = |gi: u32| range_row("grp", "0", gi, 1.0);
+        let failure = || ChError::Server {
+            code: 241,
+            message: "memory limit".to_string(),
+        };
+        let refused = |e: &ReadError| {
+            matches!(
+                e,
+                ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 2 })
+            )
+        };
+
+        // Refused on the second data row, the fourth poll.
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![
+            Ok(series(7.0)),
+            Ok(hist()),
+            Ok(data(0)),
+            Ok(data(1)),
+            Ok(data(2)),
+            Err(failure()),
+            Ok(data(3)),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let err = got.expect_err("the third charge passes the budget");
+        assert!(refused(&err), "{err:?}");
+        assert_eq!(polls.get(), 4);
+        // Two admitted, and the refused third: the counter counts each try.
+        assert_eq!(budget.used(), 3);
+
+        // Over the cap: nothing charged, today's error after the stream.
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![Ok(series(50_001.0)), Ok(hist())]);
+        drain_each(stream, 1, |r| charge.row(&budget, r))
+            .await
+            .expect("the drain ends normally");
+        assert_eq!(budget.used(), 0);
+        let over = format!(
+            "{:?}",
+            super::super::labels::FallbackReason::OverCardinality {
+                matched: 50_001,
+                cap: 50_000,
+            }
+        );
+        match charge.finish() {
+            Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert_eq!(reason, over),
+            other => panic!("want OverCardinality, got {other:?}"),
+        }
+
+        // No series: nothing charged, an empty answer.
+        let budget = SampleBudget::new(2);
+        let mut charge = RangeCharge::new(50_000);
+        let stream = futures::stream::iter(vec![Ok(hist()), Ok(series(0.0))]);
+        drain_each(stream, 1, |r| charge.row(&budget, r))
+            .await
+            .expect("the drain ends normally");
+        assert_eq!(budget.used(), 0);
+        assert!(charge.finish().expect("empty").is_empty());
+
+        // Shape B: refused on the third run row, the fourth poll.
+        let labelled = |arm: u8, t: i64, v: f64, text: &str| LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(9),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        };
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = MemCharge::new(50_000, 1);
+        let stream = futures::stream::iter(vec![
+            Ok(labelled(6, 4, 1.0, "[[]]")),
+            Ok(labelled(5, 1, 1.0, "")),
+            Ok(labelled(5, 2, 1.0, "")),
+            Ok(labelled(5, 3, 1.0, "")),
+            Err(failure()),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let err = got.expect_err("the third run passes the budget");
+        assert!(refused(&err), "{err:?}");
+        assert_eq!(polls.get(), 4);
+        assert_eq!(budget.used(), 3);
+    }
+
+    /// **Addendum 1, F2 (issue #904 part 6): a name-less run statement
+    /// answers on the runs route whatever its series per group**: three
+    /// series in three groups give the three runs.
+    #[test]
+    fn a_name_less_run_statement_keeps_the_runs_route() {
+        let budget = SampleBudget::new(100);
+        let mut charge = MemCharge::new(50_000, 1);
+        let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(fp),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        };
+        let keys = r#"[[["s","0"]],[["s","1"]],[["s","2"]]]"#;
+        for r in [
+            row(6, 0, 3, 3.0, keys),
+            row(5, 0, 0, 1.0, "raw"),
+            row(5, 1, 0, 1.0, "raw"),
+            row(5, 2, 0, 1.0, "raw"),
+        ] {
+            charge.row(&budget, r).expect("charged");
+        }
+        let MemRead { keys_json, runs } = charge.finish().expect("the runs");
+        assert_eq!(keys_json, keys);
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+    }
+
+    /// One run-statement row for the addendum 4 charge tests.
+    fn mem_row(arm: u8, gid: u128, t: i64, v: f64, text: &str) -> LabelledPairedRow {
+        LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(gid),
+            t,
+            v,
+            h: vec![super::super::rollup::LabelledHistTuple {
+                hist: super::super::rollup::HistTuple {
+                    schema: 0,
+                    zero_threshold: 0.0,
+                    zero_count: 0,
+                    count: 0,
+                    sum: 0.0,
+                    pos_span_offsets: Vec::new(),
+                    pos_span_lengths: Vec::new(),
+                    pos_bucket_deltas: Vec::new(),
+                    neg_span_offsets: Vec::new(),
+                    neg_span_lengths: Vec::new(),
+                    neg_bucket_deltas: Vec::new(),
+                    custom_values: Vec::new(),
+                    counter_reset_hint: 0,
+                },
+                labels: text.to_string(),
+            }],
+        }
+    }
+
+    /// **Addendum 4 (issue #904 part 6): a node today's threshold declines
+    /// is charged today's raw samples**, carried by each group's row at the
+    /// extra grid index `grid_n`, and its runs are not charged.
+    #[test]
+    fn mem_charge_takes_todays_raw_count_on_a_decline() {
+        let keys = format!(
+            "[{}]",
+            (0..11)
+                .map(|g| format!(r#"[["s","{g}"]]"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let rows = || {
+            let mut rows = Vec::new();
+            // Review r2: each run carries its node's mode, `raw` for a
+            // node today's threshold declines.
+            for g in 0..11u128 {
+                rows.push(mem_row(5, g, 0, 1.0, "raw"));
+                rows.push(mem_row(5, g, (1i64 << 32) | 1, 5.0, "raw"));
+            }
+            rows.push(mem_row(6, 0, 11, 11.0, &keys));
+            rows
+        };
+        let budget = SampleBudget::new(55);
+        let mut charge = MemCharge::new(50_000, 1);
+        for r in rows() {
+            charge.row(&budget, r).expect("within the budget");
+        }
+        assert_eq!(budget.used(), 55);
+        let MemRead { runs, .. } = charge.finish().expect("the runs");
+        assert_eq!(runs.len(), 11);
+        assert!(runs.iter().all(|r| r.1 == 0 && r.2 == 0), "{runs:?}");
+
+        let budget = SampleBudget::new(54);
+        let mut charge = MemCharge::new(50_000, 1);
+        let got = rows().into_iter().try_for_each(|r| charge.row(&budget, r));
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 54
+                }))
+            ),
+            "{got:?}"
+        );
+        // 54 admitted and the refused 55th, as today's row-by-row charge.
+        assert_eq!(budget.used(), 55);
+
+        // Review r2, finding 2: a group's count stops at the first sample
+        // past the cap, where today's charge stopped.
+        let budget = SampleBudget::new(2);
+        let mut charge = MemCharge::new(50_000, 1);
+        let got = charge.row(&budget, mem_row(5, 0, (1i64 << 32) | 1, 5.0, "raw"));
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(budget.used(), 3);
+    }
+
+    /// **Review r2, finding 2: `charge_n` stops at the first unit past the
+    /// cap**, as `n` calls to `charge_one` would.
+    #[test]
+    fn a_batch_charge_stops_at_the_first_refused_unit() {
+        let budget = SampleBudget::new(2);
+        assert!(budget.charge_n(5).is_err());
+        assert_eq!(budget.used(), 3);
+        let budget = SampleBudget::new(10);
+        budget.charge_n(4).expect("within");
+        budget.charge_n(6).expect("at the cap");
+        assert_eq!(budget.used(), 10);
+        assert!(budget.charge_n(3).is_err());
+        assert_eq!(budget.used(), 11);
+    }
+
+    /// **Review r2, findings 1 and 4 (issue #904 part 6): a pushed node's
+    /// runs are charged as they arrive, before the sentinel**, so the
+    /// refusal is the row today refused at, and a later read error never
+    /// replaces it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_before_the_sentinel_is_refused_where_today_refused() {
+        use super::super::dispatch::drain_each;
+        use futures::StreamExt;
+        use std::cell::Cell;
+
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = MemCharge::new(50_000, 1);
+        let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
+        let stream = futures::stream::iter(vec![
+            Ok(mem_row(5, 0, 0, 1.0, "")),
+            Ok(mem_row(5, 1, 0, 1.0, "")),
+            Ok(mem_row(5, 2, 0, 1.0, "")),
+            Err(ChError::Server {
+                code: 241,
+                message: "memory limit".to_string(),
+            }),
+            Ok(mem_row(6, 0, 6, 3.0, keys)),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(polls.get(), 3, "refused on the third run");
+        assert_eq!(budget.used(), 3);
+    }
+
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;
 

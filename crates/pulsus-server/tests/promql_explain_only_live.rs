@@ -473,7 +473,8 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     let l4 = s.query("ta914", r#"m914{job="api"}"#, old, &ONLY);
     let l5 = s.query("ta914", r#"{job="api"}"#, t, &ONLY);
     let l6 = s.query("ta914", "time()", t, &ONLY);
-    for r in [&l1, &l2, &l3, &l4, &l5, &l6] {
+    let l10 = s.query("ta914", r#"count({job="api"})"#, t, &ONLY);
+    for r in [&l1, &l2, &l3, &l4, &l5, &l6, &l10] {
         assert_eq!(r.header("x-pulsus-read-cache"), None, "{}", r.body);
         assert_eq!(r.header("x-pulsus-recent"), None, "{}", r.body);
     }
@@ -486,6 +487,7 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         ("L4", &l4),
         ("L5", &l5),
         ("L6", &l6),
+        ("L10", &l10),
     ] {
         assert_eq!(rows_of(&db, &r.id()).await, 0, "{what} sent a statement");
     }
@@ -609,6 +611,27 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
     assert_eq!(listed(&e6).len(), 0);
     assert_eq!(undetermined(&e6), Vec::<String>::new());
     assert!(e6["routing"].is_object(), "{e6}");
+
+    // L10, issue #904 part 6: a pushed aggregate over a name-less
+    // selector is one statement, statement R inside it.
+    let e10 = explain_of(l10.status, &l10.body);
+    let p10 = s.query("ta914", r#"count({job="api"})"#, t, &[]);
+    assert_eq!(p10.status, 200, "{}", p10.body);
+    let plain10 = plain_statements(&db, &p10.id()).await;
+    assert_eq!(plain10.len(), 1, "L10's plain run: {plain10:?}");
+    check_s("L10", &listed(&e10), &l10.id(), &plain10, &p10.id(), 1);
+    let resolution = e10["stages"]
+        .as_array()
+        .expect("stages")
+        .iter()
+        .find(|st| st["name"] == "series_resolution")
+        .unwrap_or_else(|| panic!("a series_resolution stage: {e10}"))
+        .clone();
+    assert_eq!(
+        resolution["sql"].as_str(),
+        Some("label index: read in the pushed statement (name-less selector, cap 50000)"),
+        "{e10}"
+    );
 
     // L7's positive control: a plain run is in the query log.
     assert!(rows_of(&db, &p1.id()).await >= 1, "L1's plain run");

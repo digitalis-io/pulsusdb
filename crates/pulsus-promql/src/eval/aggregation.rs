@@ -1186,6 +1186,138 @@ fn ratio_includes(r: f64, offset: f64) -> bool {
     }
 }
 
+/// Issue #964 part 3b: one op's float fold, holding only the fields that op
+/// uses; each does exactly what [`FloatAcc::fold`] and [`FloatAcc::value`]
+/// do for its op.
+pub(crate) trait Fold: Copy {
+    fn fresh() -> Self;
+    fn fold(&mut self, v: f64, first: bool);
+    fn value(&self) -> f64;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SumFold(crate::math::KahanSum);
+impl Fold for SumFold {
+    fn fresh() -> Self {
+        SumFold(crate::math::KahanSum::new())
+    }
+    fn fold(&mut self, v: f64, _: bool) {
+        self.0.add(v)
+    }
+    fn value(&self) -> f64 {
+        self.0.value()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AvgFold {
+    count: f64,
+    sum: f64,
+    mean: f64,
+    c: f64,
+    incremental: bool,
+}
+impl Fold for AvgFold {
+    fn fresh() -> Self {
+        AvgFold {
+            count: 0.0,
+            sum: 0.0,
+            mean: 0.0,
+            c: 0.0,
+            incremental: false,
+        }
+    }
+    fn fold(&mut self, v: f64, first: bool) {
+        self.count += 1.0;
+        if first {
+            self.sum = v;
+            return;
+        }
+        if !self.incremental {
+            let (new_sum, new_c) = crate::math::kahan_inc(v, self.sum, self.c);
+            if !new_sum.is_infinite() {
+                self.sum = new_sum;
+                self.c = new_c;
+            } else {
+                self.incremental = true;
+                self.mean = self.sum / (self.count - 1.0);
+                self.c /= self.count - 1.0;
+            }
+        }
+        if self.incremental {
+            let q = (self.count - 1.0) / self.count;
+            let (mean, c) = crate::math::kahan_inc(v / self.count, q * self.mean, q * self.c);
+            self.mean = mean;
+            self.c = c;
+        }
+    }
+    fn value(&self) -> f64 {
+        if self.incremental {
+            self.mean + self.c
+        } else {
+            self.sum / self.count + self.c / self.count
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MinFold(f64);
+impl Fold for MinFold {
+    fn fresh() -> Self {
+        MinFold(f64::NAN)
+    }
+    fn fold(&mut self, v: f64, _: bool) {
+        if self.0 > v || self.0.is_nan() {
+            self.0 = v;
+        }
+    }
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MaxFold(f64);
+impl Fold for MaxFold {
+    fn fresh() -> Self {
+        MaxFold(f64::NAN)
+    }
+    fn fold(&mut self, v: f64, _: bool) {
+        if self.0 < v || self.0.is_nan() {
+            self.0 = v;
+        }
+    }
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CountFold(f64);
+impl Fold for CountFold {
+    fn fresh() -> Self {
+        CountFold(0.0)
+    }
+    fn fold(&mut self, _: f64, _: bool) {
+        self.0 += 1.0;
+    }
+    fn value(&self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GroupFold;
+impl Fold for GroupFold {
+    fn fresh() -> Self {
+        GroupFold
+    }
+    fn fold(&mut self, _: f64, _: bool) {}
+    fn value(&self) -> f64 {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// Issue #128: tests exercise message content; positions are pinned

@@ -27,6 +27,8 @@ pub mod hist_range_fns;
 pub mod histogram_fns;
 pub(crate) mod info;
 pub mod labels;
+mod match_state;
+mod ordinals;
 pub mod quote;
 mod series_first;
 pub mod staleness;
@@ -453,6 +455,33 @@ struct EvalCounts {
     aggregate_groups_kept: u64,
     /// Issue #964 part 2: the largest group-structure capacity of any node.
     aggregate_group_capacity: u64,
+    /// Issue #964 part 3a, tests only: matching and `label_replace` node
+    /// evaluations; address-map hits of `group_*` pairs and `label_replace`
+    /// outputs; maps freed by the miss rule and their capacity left; the
+    /// ordinals kept.
+    #[cfg(test)]
+    match_steps: u64,
+    #[cfg(test)]
+    relabel_steps: u64,
+    #[cfg(test)]
+    pair_hits: u64,
+    #[cfg(test)]
+    relabel_hits: u64,
+    #[cfg(test)]
+    node_addresses_off: u64,
+    #[cfg(test)]
+    node_address_capacity: u64,
+    #[cfg(test)]
+    node_ordinals_kept: u64,
+    /// Issue #964 part 3a, tests only: the evaluation ran [`WithNodes`].
+    #[cfg(test)]
+    with_nodes: u64,
+    /// Issue #964 part 3a, tests only: the nodes still held when the
+    /// evaluation ends, and the node maps' capacity.
+    #[cfg(test)]
+    node_entries: u64,
+    #[cfg(test)]
+    node_map_capacity: u64,
 }
 
 impl EvalCounts {
@@ -500,6 +529,29 @@ fn evaluate_counted_with(
     data: &SeriesData,
     cancel: CancelToken,
     allow_direct: bool,
+) -> Result<(QueryValue, EvalCounts, Annotations), PromqlError> {
+    // Issue #964 part 3a: the one choice, made before evaluation starts.
+    if allow_direct && plan.match_nodes {
+        let maps = RefCell::new(NodeMaps::default());
+        #[allow(unused_mut)]
+        let mut r = evaluate_with(plan, data, cancel, allow_direct, WithNodes(&maps));
+        #[cfg(test)]
+        if let Ok((_, counts, _)) = &mut r {
+            maps.borrow().add_counts(counts);
+            counts.with_nodes = 1;
+        }
+        return r;
+    }
+    evaluate_with(plan, data, cancel, allow_direct, NoNodes)
+}
+
+/// [`evaluate_counted_with`]'s body, for one evaluator.
+fn evaluate_with<N: Nodes>(
+    plan: &QueryPlan,
+    data: &SeriesData,
+    cancel: CancelToken,
+    allow_direct: bool,
+    nodes: N,
 ) -> Result<(QueryValue, EvalCounts, Annotations), PromqlError> {
     let p = &plan.params;
 
@@ -560,6 +612,7 @@ fn evaluate_counted_with(
         &mut caches,
         &mut counts.inner_evals,
         &mut classifier,
+        nodes,
     )?;
 
     // Issue #88: freeze every highest step-invariant subtree — evaluated
@@ -575,6 +628,7 @@ fn evaluate_counted_with(
         p.lookback_ms,
         &mut caches,
         &mut classifier,
+        nodes,
     )?;
 
     if p.step_ms == 0 {
@@ -590,6 +644,7 @@ fn evaluate_counted_with(
             p.start_ms,
             p.lookback_ms,
             &caches,
+            nodes,
         )? {
             StepValue::Vector(v) => QueryValue::Vector(v),
             StepValue::Scalar(s) => QueryValue::Scalar(s),
@@ -739,6 +794,7 @@ fn evaluate_counted_with(
                 tau,
                 p.lookback_ms,
                 &caches,
+                nodes,
             )? {
                 StepValue::Vector(v) => {
                     saw_vector = true;
@@ -1214,6 +1270,112 @@ struct EvalCaches {
     node_state: bool,
 }
 
+/// Issue #964 part 3a: each node's state, by node address. Lives beside
+/// the evaluation, never in `EvalCaches`.
+#[derive(Debug, Default)]
+struct NodeMaps {
+    matches: HashMap<*const PlanExpr, Box<match_state::MatchNode>>,
+    relabels: HashMap<*const PlanExpr, Box<labels::RelabelNode>>,
+    /// Tests only: the steps and hits of nodes dropped before the end
+    /// (match steps, pair hits, relabel steps, relabel hits).
+    #[cfg(test)]
+    retired: [u64; 4],
+}
+
+impl NodeMaps {
+    /// An operand is empty: the step's answer needs no state, and what the
+    /// node kept is dropped, so nothing is held while the operand stays
+    /// empty. A map left with no node gives back its table.
+    fn retire_match(&mut self, expr: &PlanExpr) {
+        if let Some(_node) = self.matches.remove(&(expr as *const PlanExpr)) {
+            #[cfg(test)]
+            {
+                self.retired[0] += _node.steps;
+                self.retired[1] += _node.pair_hits();
+            }
+            if self.matches.is_empty() {
+                self.matches = HashMap::new();
+            }
+        }
+    }
+
+    /// [`NodeMaps::retire_match`] for a `label_replace` node.
+    fn retire_relabel(&mut self, expr: &PlanExpr) {
+        if let Some(_node) = self.relabels.remove(&(expr as *const PlanExpr)) {
+            #[cfg(test)]
+            {
+                self.retired[2] += _node.steps;
+                self.retired[3] += _node.hits();
+            }
+            if self.relabels.is_empty() {
+                self.relabels = HashMap::new();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl NodeMaps {
+    fn add_counts(&self, c: &mut EvalCounts) {
+        c.node_entries += (self.matches.len() + self.relabels.len()) as u64;
+        c.node_map_capacity += (self.matches.capacity() + self.relabels.capacity()) as u64;
+        c.match_steps += self.retired[0];
+        c.pair_hits += self.retired[1];
+        c.relabel_steps += self.retired[2];
+        c.relabel_hits += self.retired[3];
+        for n in self.matches.values() {
+            c.match_steps += n.steps;
+            c.pair_hits += n.pair_hits();
+            c.node_addresses_off += u64::from(n.pair_off());
+            c.node_address_capacity += n.pair_capacity() as u64;
+            c.node_ordinals_kept += n.ordinals_kept() as u64;
+        }
+        for n in self.relabels.values() {
+            c.relabel_steps += n.steps;
+            c.relabel_hits += n.hits();
+            c.node_addresses_off += u64::from(n.addresses_off());
+            c.node_ordinals_kept += n.ordinals_kept() as u64;
+        }
+    }
+}
+
+/// Issue #964 part 3a: which evaluator runs, chosen once per query from
+/// [`QueryPlan::match_nodes`] before evaluation starts. `ON` is a constant,
+/// so in [`NoNodes`]' evaluator every `N::ON && …` test is removed when it
+/// is compiled.
+trait Nodes: Copy {
+    const ON: bool;
+    fn maps(&self) -> &RefCell<NodeMaps>;
+}
+
+/// Today's evaluator: no node state.
+#[derive(Debug, Clone, Copy)]
+struct NoNodes;
+
+impl Nodes for NoNodes {
+    const ON: bool = false;
+    fn maps(&self) -> &RefCell<NodeMaps> {
+        unreachable!("only reached behind `N::ON`")
+    }
+}
+
+/// The evaluator whose matching and `label_replace` nodes keep state.
+#[derive(Debug, Clone, Copy)]
+struct WithNodes<'a>(&'a RefCell<NodeMaps>);
+
+impl Nodes for WithNodes<'_> {
+    const ON: bool = true;
+    fn maps(&self) -> &RefCell<NodeMaps> {
+        self.0
+    }
+}
+
+/// Issue #964 part 3a, for the planner: whether a matching node's
+/// signature depends only on its label sets.
+pub(crate) fn match_by_labels(m: &crate::plan::Matching) -> bool {
+    match_state::by_labels(m)
+}
+
 /// The evaluation grid a node will be stepped over: the closed
 /// `[start_ms, end_ms]` span plus its step (`0` ⇒ a single step at
 /// `start_ms` — the instant-query shape). The query's own grid at the
@@ -1342,7 +1504,7 @@ fn subquery_grid_start(mint: i64, step: i64) -> i64 {
 // Issue #95 threads the step-invariance classifier through the subquery
 // prep recursion (plan-mandated signature), pushing this to 8 params.
 #[allow(clippy::too_many_arguments)]
-fn prepare_subqueries(
+fn prepare_subqueries<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1351,6 +1513,7 @@ fn prepare_subqueries(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     match expr {
         PlanExpr::Selector(_)
@@ -1373,6 +1536,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::OverTimeParam { source, args, .. } => {
             for a in args {
@@ -1385,6 +1549,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             prepare_source(
@@ -1396,6 +1561,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::Absent { arg, .. }
@@ -1414,6 +1580,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::DateFn { arg, .. } => match arg {
             Some(arg) => prepare_subqueries(
@@ -1425,6 +1592,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             ),
             None => Ok(()),
         },
@@ -1438,6 +1606,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 expr,
@@ -1448,6 +1617,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::HistogramQuantiles {
@@ -1462,6 +1632,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             for q in quantiles {
                 prepare_subqueries(
@@ -1473,6 +1644,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1486,6 +1658,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::HistogramFraction {
             lower, upper, expr, ..
@@ -1499,6 +1672,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 upper,
@@ -1509,6 +1683,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 expr,
@@ -1519,6 +1694,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::Aggregate { expr, param, .. } => {
@@ -1532,6 +1708,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             prepare_subqueries(
@@ -1543,6 +1720,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::CountValues { expr, .. } => prepare_subqueries(
@@ -1554,6 +1732,7 @@ fn prepare_subqueries(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
         PlanExpr::Binary { lhs, rhs, .. } | PlanExpr::SetOp { lhs, rhs, .. } => {
             prepare_subqueries(
@@ -1565,6 +1744,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             prepare_subqueries(
                 rhs,
@@ -1575,6 +1755,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::MathFn {
@@ -1589,6 +1770,7 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
             for a in scalar_args {
                 prepare_subqueries(
@@ -1600,6 +1782,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1615,6 +1798,7 @@ fn prepare_subqueries(
                     caches,
                     inner_evals,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -1635,8 +1819,9 @@ fn prepare_subqueries(
                 caches,
                 inner_evals,
                 classifier,
+                nodes,
             )?;
-            prepare_info(expr, selectors, data, grid, lookback_ms, caches)
+            prepare_info(expr, selectors, data, grid, lookback_ms, caches, nodes)
         }
     }
 }
@@ -1663,13 +1848,14 @@ fn prepare_subqueries(
 /// only ever looks up a live point's own `base_steps` entry (never a
 /// pruned gap point's), so narrowing over a subset of steps that
 /// (super)sets every step actually consulted is sound.
-fn prepare_info(
+fn prepare_info<N: Nodes>(
     node: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
     grid: StepGrid<'_>,
     lookback_ms: i64,
     caches: &mut EvalCaches,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let PlanExpr::Info {
         base,
@@ -1688,7 +1874,8 @@ fn prepare_info(
     let mut id_lbl_values: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for t in grid.points() {
-        let StepValue::Vector(v) = eval_step(base, selectors, data, t, lookback_ms, caches)? else {
+        let StepValue::Vector(v) = eval_step(base, selectors, data, t, lookback_ms, caches, nodes)?
+        else {
             // The vendored parser type-checks info()'s first argument as
             // an instant vector; kept total (defense-in-depth).
             return Err(PromqlError::Unsupported {
@@ -1765,7 +1952,7 @@ fn prepare_info(
 
 // Issue #95: threads the classifier to `prepare_subquery` (8 params).
 #[allow(clippy::too_many_arguments)]
-fn prepare_source(
+fn prepare_source<N: Nodes>(
     source: &RangeSource,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1774,6 +1961,7 @@ fn prepare_source(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     match source {
         RangeSource::Selector(_) => Ok(()),
@@ -1786,8 +1974,119 @@ fn prepare_source(
             caches,
             inner_evals,
             classifier,
+            nodes,
         ),
     }
+}
+
+/// [`prepare_subquery`]'s inner evaluation over `inner_grid`: the inner
+/// expression's nested subqueries and step-invariant subtrees, then every
+/// grid point into `acc`. `nested` is the evaluator the nested subqueries
+/// choose from, each for its own grid; `points` evaluates this grid.
+#[allow(clippy::type_complexity)]
+fn materialize_inner<N: Nodes, M: Nodes>(
+    sq: &SubqueryPlan,
+    (selectors, data, inner_grid, grid_start, lookback_ms): (
+        &[SelectorSpec],
+        &EvalData<'_>,
+        StepGrid<'_>,
+        i64,
+        i64,
+    ),
+    caches: &mut EvalCaches,
+    inner_evals: &mut u64,
+    classifier: &mut crate::plan::StepInvariance<'_>,
+    acc: &mut BTreeMap<SeriesIdentity, (bool, Vec<Sample>)>,
+    (nested, points): (N, M),
+) -> Result<(), PromqlError> {
+    prepare_subqueries(
+        &sq.inner,
+        selectors,
+        data,
+        inner_grid,
+        lookback_ms,
+        caches,
+        inner_evals,
+        classifier,
+        nested,
+    )?;
+
+    // Issue #95: freeze the highest step-invariant subtrees INSIDE
+    // this subquery's inner, anchored at `grid_start` — upstream's
+    // `preprocessExprHelper` `SubqueryExpr` arm wraps the invariant
+    // inner in a nested `StepInvariantExpr` evaluated once at
+    // `subqStart` (engine.go:4577-4585 at the pin), which equals this
+    // `grid_start` at every nesting level. The per-grid-point
+    // `eval_step(&sq.inner, …, it)` below then returns the frozen
+    // clone for those marked nodes instead of recomputing. Anchored
+    // at `grid_start`, NOT the outer query start: the outer walk in
+    // `prepare_step_invariant` stops at range sources and never
+    // descends here, so the two anchors never collide.
+    prepare_step_invariant(
+        &sq.inner,
+        selectors,
+        data,
+        grid_start,
+        lookback_ms,
+        caches,
+        classifier,
+        points,
+    )?;
+
+    // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
+    // envelope byte-identically to the pre-#83-round-2 `while it <=
+    // maxt_max { …; it += sq.step_ms }` loop when `live` is `None`
+    // (zero allocation — see `GridPoints::Dense`), or only the pruned
+    // live points when `Some`.
+    for it in inner_grid.points() {
+        // Issue #93: one `Relaxed` load per grid point, mirroring the
+        // outer range-step checkpoint above.
+        if caches.cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        *inner_evals += 1;
+        match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, points)? {
+            StepValue::Vector(v) => {
+                for s in v {
+                    let mut h = s.h;
+                    // Issue #125 — the pin's `evalSubquery` hint rule
+                    // (`engine.go:2036-2043`): NotCounterReset AND
+                    // CounterReset hints on subquery output samples
+                    // are reset to Unknown, "because we might
+                    // otherwise miss a counter reset happening in
+                    // samples not returned by the subquery, or we
+                    // might over-detect counter resets if the sample
+                    // with a counter reset is returned multiple
+                    // times". Gauge and Unknown pass through.
+                    if let Some(hist) = h.as_mut()
+                        && matches!(
+                            hist.counter_reset_hint,
+                            pulsus_model::CounterResetHint::NotCounterReset
+                                | pulsus_model::CounterResetHint::CounterReset
+                        )
+                    {
+                        hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
+                    }
+                    acc.entry((s.metric_name, s.labels))
+                        .or_insert_with(|| (s.drop_name, Vec::new()))
+                        .1
+                        .push(Sample {
+                            t_ms: it,
+                            v: s.v,
+                            h,
+                        });
+                }
+            }
+            // The vendored parser type-checks subqueries as
+            // instant-vector-only; kept total (defense-in-depth).
+            StepValue::Scalar(_) | StepValue::String(_) => {
+                return Err(PromqlError::Unsupported {
+                    construct: "subquery over a non-vector expression".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Materializes one subquery over its own grid: the DENSE epoch-anchored
@@ -1812,7 +2111,7 @@ fn prepare_source(
 /// copy at `subqStart == grid_start`.
 // Issue #95 adds the classifier param (plan-mandated), pushing to 8.
 #[allow(clippy::too_many_arguments)]
-fn prepare_subquery(
+fn prepare_subquery<N: Nodes>(
     sq: &SubqueryPlan,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -1821,6 +2120,7 @@ fn prepare_subquery(
     caches: &mut EvalCaches,
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let envelope = grid.envelope();
     let (anchor_min, anchor_max) = match sq.at_ms {
@@ -1878,90 +2178,32 @@ fn prepare_subquery(
             },
             None => StepGrid::Dense(inner_envelope),
         };
-        prepare_subqueries(
-            &sq.inner,
-            selectors,
-            data,
-            inner_grid,
-            lookback_ms,
-            caches,
-            inner_evals,
-            classifier,
-        )?;
-
-        // Issue #95: freeze the highest step-invariant subtrees INSIDE
-        // this subquery's inner, anchored at `grid_start` — upstream's
-        // `preprocessExprHelper` `SubqueryExpr` arm wraps the invariant
-        // inner in a nested `StepInvariantExpr` evaluated once at
-        // `subqStart` (engine.go:4577-4585 at the pin), which equals this
-        // `grid_start` at every nesting level. The per-grid-point
-        // `eval_step(&sq.inner, …, it)` below then returns the frozen
-        // clone for those marked nodes instead of recomputing. Anchored
-        // at `grid_start`, NOT the outer query start: the outer walk in
-        // `prepare_step_invariant` stops at range sources and never
-        // descends here, so the two anchors never collide.
-        prepare_step_invariant(
-            &sq.inner,
-            selectors,
-            data,
-            grid_start,
-            lookback_ms,
-            caches,
-            classifier,
-        )?;
-
-        // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
-        // envelope byte-identically to the pre-#83-round-2 `while it <=
-        // maxt_max { …; it += sq.step_ms }` loop when `live` is `None`
-        // (zero allocation — see `GridPoints::Dense`), or only the pruned
-        // live points when `Some`.
-        for it in inner_grid.points() {
-            // Issue #93: one `Relaxed` load per grid point, mirroring the
-            // outer range-step checkpoint above.
-            if caches.cancel.is_cancelled() {
-                return Err(PromqlError::Cancelled);
-            }
-            *inner_evals += 1;
-            match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches)? {
-                StepValue::Vector(v) => {
-                    for s in v {
-                        let mut h = s.h;
-                        // Issue #125 — the pin's `evalSubquery` hint rule
-                        // (`engine.go:2036-2043`): NotCounterReset AND
-                        // CounterReset hints on subquery output samples
-                        // are reset to Unknown, "because we might
-                        // otherwise miss a counter reset happening in
-                        // samples not returned by the subquery, or we
-                        // might over-detect counter resets if the sample
-                        // with a counter reset is returned multiple
-                        // times". Gauge and Unknown pass through.
-                        if let Some(hist) = h.as_mut()
-                            && matches!(
-                                hist.counter_reset_hint,
-                                pulsus_model::CounterResetHint::NotCounterReset
-                                    | pulsus_model::CounterResetHint::CounterReset
-                            )
-                        {
-                            hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
-                        }
-                        acc.entry((s.metric_name, s.labels))
-                            .or_insert_with(|| (s.drop_name, Vec::new()))
-                            .1
-                            .push(Sample {
-                                t_ms: it,
-                                v: s.v,
-                                h,
-                            });
-                    }
-                }
-                // The vendored parser type-checks subqueries as
-                // instant-vector-only; kept total (defense-in-depth).
-                StepValue::Scalar(_) | StepValue::String(_) => {
-                    return Err(PromqlError::Unsupported {
-                        construct: "subquery over a non-vector expression".to_string(),
-                    });
-                }
-            }
+        // Issue #964 part 3a: a grid of one point reuses nothing, so it is
+        // evaluated without node state; a nested subquery decides for its
+        // own grid.
+        let args = (selectors, data, inner_grid, grid_start, lookback_ms);
+        if inner_grid.points().nth(1).is_none() {
+            let evaluators = (nodes, NoNodes);
+            materialize_inner(
+                sq,
+                args,
+                caches,
+                inner_evals,
+                classifier,
+                &mut acc,
+                evaluators,
+            )?;
+        } else {
+            let evaluators = (nodes, nodes);
+            materialize_inner(
+                sq,
+                args,
+                caches,
+                inner_evals,
+                classifier,
+                &mut acc,
+                evaluators,
+            )?;
         }
         caches.range_query.set(saved_range_query);
     }
@@ -2274,7 +2516,8 @@ fn agg_op_may_annotate(op: AggOp) -> bool {
 /// (review round 1, finding 1). `classifier` memoizes by node address,
 /// so the walk classifies each node exactly once overall
 /// (`tests::the_prepare_walk_classifies_each_node_once` — finding 3).
-fn prepare_step_invariant(
+#[allow(clippy::too_many_arguments)]
+fn prepare_step_invariant<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
@@ -2282,12 +2525,13 @@ fn prepare_step_invariant(
     lookback_ms: i64,
     caches: &mut EvalCaches,
     classifier: &mut crate::plan::StepInvariance<'_>,
+    nodes: N,
 ) -> Result<(), PromqlError> {
     let (invariant, wrappable) = classifier.classify(expr);
     if invariant && wrappable {
         let addr = expr as *const PlanExpr;
         caches.step_invariant_marked.insert(addr);
-        let value = eval_step(expr, selectors, data, start_ms, lookback_ms, caches)?;
+        let value = eval_step(expr, selectors, data, start_ms, lookback_ms, caches, nodes)?;
         caches.step_invariant.insert(addr, value);
         return Ok(());
     }
@@ -2314,6 +2558,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2334,6 +2579,7 @@ fn prepare_step_invariant(
             lookback_ms,
             caches,
             classifier,
+            nodes,
         ),
         PlanExpr::DateFn { arg, .. } => match arg {
             Some(arg) => prepare_step_invariant(
@@ -2344,6 +2590,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             ),
             None => Ok(()),
         },
@@ -2360,6 +2607,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             for q in quantiles {
                 prepare_step_invariant(
@@ -2370,6 +2618,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2389,6 +2638,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 b,
@@ -2398,6 +2648,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::HistogramFraction {
@@ -2411,6 +2662,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 upper,
@@ -2420,6 +2672,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             prepare_step_invariant(
                 expr,
@@ -2429,6 +2682,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         // The param (when present) is deliberately NOT walked — see the
@@ -2442,6 +2696,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )
         }
         PlanExpr::MathFn {
@@ -2455,6 +2710,7 @@ fn prepare_step_invariant(
                 lookback_ms,
                 caches,
                 classifier,
+                nodes,
             )?;
             for a in scalar_args {
                 prepare_step_invariant(
@@ -2465,6 +2721,7 @@ fn prepare_step_invariant(
                     lookback_ms,
                     caches,
                     classifier,
+                    nodes,
                 )?;
             }
             Ok(())
@@ -2482,6 +2739,7 @@ fn prepare_step_invariant(
             lookback_ms,
             caches,
             classifier,
+            nodes,
         ),
     }
 }
@@ -3169,13 +3427,84 @@ fn set_quantile_label(
     }
 }
 
-fn eval_step(
+/// Issue #964 part 3a: a `label_replace` node through its kept outputs.
+/// Out of line, so `eval_step`'s code and frame do not grow.
+#[inline(never)]
+fn relabel_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    v: Vec<InstantSample>,
+    dst: &str,
+    replacement: &str,
+    src: &str,
+    re: &regex::Regex,
+) -> Result<Vec<InstantSample>, PromqlError> {
+    let mut nodes = maps.borrow_mut();
+    if v.is_empty() {
+        nodes.retire_relabel(expr);
+        return Ok(v);
+    }
+    let node = nodes.relabels.entry(expr as *const PlanExpr).or_default();
+    node.label_replace(v, dst, replacement, src, re)
+}
+
+/// Issue #964 part 3a: a vector–vector node through its kept signatures.
+#[inline(never)]
+fn match_vector_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    (op, bool_modifier, matching, group): (
+        crate::plan::BinOp,
+        bool,
+        &crate::plan::Matching,
+        &crate::plan::Group,
+    ),
+    (l, r): (&[InstantSample], &[InstantSample]),
+    pos: usize,
+    annos: &mut Annotations,
+) -> Result<Vec<InstantSample>, PromqlError> {
+    let mut nodes = maps.borrow_mut();
+    if l.is_empty() || r.is_empty() {
+        // `binop::vector_vector` without fill answers empty here.
+        nodes.retire_match(expr);
+        return Ok(Vec::new());
+    }
+    let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
+    node.vector_vector(op, bool_modifier, matching, group, l, r, pos, annos)
+}
+
+/// Issue #964 part 3a: a set-operator node through its kept signatures.
+#[inline(never)]
+fn match_set_step(
+    maps: &RefCell<NodeMaps>,
+    expr: &PlanExpr,
+    op: crate::plan::SetOp,
+    matching: &crate::plan::Matching,
+    l: &[InstantSample],
+    r: &[InstantSample],
+) -> Vec<InstantSample> {
+    let mut nodes = maps.borrow_mut();
+    if l.is_empty() || r.is_empty() {
+        // The empty-side answers of `binop::set_op`, without its key table.
+        nodes.retire_match(expr);
+        return match op {
+            crate::plan::SetOp::And => Vec::new(),
+            crate::plan::SetOp::Unless => l.to_vec(),
+            crate::plan::SetOp::Or => l.iter().chain(r).cloned().collect(),
+        };
+    }
+    let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
+    node.set_op(op, matching, l, r)
+}
+
+fn eval_step<N: Nodes>(
     expr: &PlanExpr,
     selectors: &[SelectorSpec],
     data: &EvalData<'_>,
     t_ms: i64,
     lookback_ms: i64,
     caches: &EvalCaches,
+    nodes: N,
 ) -> Result<StepValue, PromqlError> {
     // Issue #88: a step-invariant cache root short-circuits to its
     // once-evaluated value — the copy half of once-and-copy (the range
@@ -3531,7 +3860,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(args.len());
             for a in args {
                 let StepValue::Scalar(s) =
-                    eval_step(a, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(a, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar parameter argument"),
@@ -3670,7 +3999,8 @@ fn eval_step(
         // (`sum(...)`, `a+b`, `rate(...)`, a filter comparison) yields
         // the empty label set (:1735-1750). `__name__` is never emitted.
         PlanExpr::Absent { arg, selector } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "absent() over a scalar expression".to_string(),
@@ -3723,7 +4053,7 @@ fn eval_step(
                 );
             }
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "sort()/sort_desc() over a scalar expression".to_string(),
@@ -3756,7 +4086,7 @@ fn eval_step(
                 );
             }
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "sort_by_label()/sort_by_label_desc() over a scalar expression"
@@ -3779,13 +4109,19 @@ fn eval_step(
             replacement,
             src,
             regex,
+            keep,
         } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "label_replace() over a scalar expression".to_string(),
                 });
             };
+            if N::ON && *keep && caches.range_query.get() {
+                return relabel_step(nodes.maps(), expr, v, dst, replacement, src, regex.regex())
+                    .map(StepValue::Vector);
+            }
             // M7-A5b-iii: label rewrites are value-agnostic — a histogram
             // sample's `h` passes through `label_replace_vector` untouched
             // (no guard).
@@ -3803,7 +4139,8 @@ fn eval_step(
             separator,
             src_labels,
         } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "label_join() over a scalar expression".to_string(),
@@ -3835,14 +4172,15 @@ fn eval_step(
             vec_pos,
         } => {
             let StepValue::Scalar(q) =
-                eval_step(quantile, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(quantile, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantile's first argument must evaluate to a scalar"
                         .to_string(),
                 });
             };
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantile's second argument must evaluate to a vector"
@@ -3947,7 +4285,8 @@ fn eval_step(
             label_pos,
             q_pos,
         } => {
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_quantiles' first argument must evaluate to a vector"
@@ -3957,7 +4296,7 @@ fn eval_step(
             let mut qs: Vec<f64> = Vec::with_capacity(quantiles.len());
             for (i, q_expr) in quantiles.iter().enumerate() {
                 let StepValue::Scalar(q) =
-                    eval_step(q_expr, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(q_expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct:
@@ -4052,7 +4391,8 @@ fn eval_step(
         // "process only histogram samples"); the output drops the metric
         // name.
         PlanExpr::HistogramAccessor { func, arg } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: format!("{func:?} over a scalar expression"),
@@ -4091,7 +4431,7 @@ fn eval_step(
             vec_pos,
         } => {
             let StepValue::Scalar(lower_v) =
-                eval_step(lower, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(lower, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's first argument must evaluate to a scalar"
@@ -4099,14 +4439,15 @@ fn eval_step(
                 });
             };
             let StepValue::Scalar(upper_v) =
-                eval_step(upper, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(upper, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's second argument must evaluate to a scalar"
                         .to_string(),
                 });
             };
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "histogram_fraction's third argument must evaluate to a vector"
@@ -4222,7 +4563,7 @@ fn eval_step(
                 }
             }
             let StepValue::Vector(v) =
-                eval_step(input, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(input, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "aggregation over a scalar expression".to_string(),
@@ -4231,7 +4572,7 @@ fn eval_step(
             let param_v = match param {
                 Some(p) => {
                     let StepValue::Scalar(k) =
-                        eval_step(p, selectors, data, t_ms, lookback_ms, caches)?
+                        eval_step(p, selectors, data, t_ms, lookback_ms, caches, nodes)?
                     else {
                         return Err(PromqlError::Unsupported {
                             construct: "aggregation parameter must evaluate to a scalar"
@@ -4310,7 +4651,8 @@ fn eval_step(
             expr,
             grouping,
         } => {
-            let StepValue::Vector(v) = eval_step(expr, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(expr, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "aggregation over a scalar expression".to_string(),
@@ -4334,7 +4676,7 @@ fn eval_step(
             scalar_args,
         } => {
             let StepValue::Vector(mut v) =
-                eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: format!("{func:?} over a scalar expression"),
@@ -4346,7 +4688,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(scalar_args.len());
             for sa in scalar_args {
                 let StepValue::Scalar(s) =
-                    eval_step(sa, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(sa, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar bound argument"),
@@ -4430,7 +4772,7 @@ fn eval_step(
             let mut scalars = Vec::with_capacity(args.len());
             for a in args {
                 let StepValue::Scalar(s) =
-                    eval_step(a, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(a, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} with a non-scalar argument"),
@@ -4484,7 +4826,7 @@ fn eval_step(
             // labels minus `__name__`), never a platform-defined cast.
             Some(arg) => {
                 let StepValue::Vector(v) =
-                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: format!("{func:?} over a scalar expression"),
@@ -4559,7 +4901,7 @@ fn eval_step(
             }
             None => {
                 let StepValue::Vector(v) =
-                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+                    eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
                 else {
                     return Err(PromqlError::Unsupported {
                         construct: "timestamp() over a scalar expression".to_string(),
@@ -4587,7 +4929,8 @@ fn eval_step(
         // Issue #66 (M6-03): `scalar(v)` — the singleton element's value,
         // NaN for zero or multiple elements (upstream funcScalar).
         PlanExpr::ScalarOf { arg } => {
-            let StepValue::Vector(v) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Vector(v) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "scalar() over a scalar expression".to_string(),
@@ -4606,7 +4949,8 @@ fn eval_step(
         // Issue #66 (M6-03): `vector(s)` — one element with the EMPTY
         // label set (and no `__name__`, upstream funcVector).
         PlanExpr::VectorOf { arg } => {
-            let StepValue::Scalar(s) = eval_step(arg, selectors, data, t_ms, lookback_ms, caches)?
+            let StepValue::Scalar(s) =
+                eval_step(arg, selectors, data, t_ms, lookback_ms, caches, nodes)?
             else {
                 return Err(PromqlError::Unsupported {
                     construct: "vector() over a non-scalar expression".to_string(),
@@ -4632,8 +4976,8 @@ fn eval_step(
             fill,
             pos_start,
         } => {
-            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches)?;
-            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches)?;
+            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
+            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
             // The planner's typed scalar-operand guard (issue #70,
             // parse.go:807-814) discards `group`/`fill` whenever either
             // operand is scalar-typed, so the scalar arms below can never
@@ -4690,6 +5034,21 @@ fn eval_step(
                 }
                 (StepValue::Vector(l), StepValue::Vector(r)) => {
                     let mut annos = caches.annotations.borrow_mut();
+                    if N::ON
+                        && caches.range_query.get()
+                        && *fill == crate::plan::FillValues::default()
+                        && match_state::by_labels(matching)
+                    {
+                        return match_vector_step(
+                            nodes.maps(),
+                            expr,
+                            (*op, *bool_modifier, matching, group),
+                            (&l, &r),
+                            *pos_start,
+                            &mut annos,
+                        )
+                        .map(StepValue::Vector);
+                    }
                     Ok(StepValue::Vector(binop::vector_vector(
                         *op,
                         *bool_modifier,
@@ -4720,13 +5079,23 @@ fn eval_step(
             rhs,
             matching,
         } => {
-            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches)?;
-            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches)?;
+            let l = eval_step(lhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
+            let r = eval_step(rhs, selectors, data, t_ms, lookback_ms, caches, nodes)?;
             match (l, r) {
                 // M7-A5b-iii: `and`/`or`/`unless` are value-agnostic
                 // (`VectorAnd`/`VectorOr`/`VectorUnless` copy the surviving
                 // element unchanged, `h` included) — no guard needed.
                 (StepValue::Vector(l), StepValue::Vector(r)) => {
+                    if N::ON && caches.range_query.get() && match_state::by_labels(matching) {
+                        return Ok(StepValue::Vector(match_set_step(
+                            nodes.maps(),
+                            expr,
+                            *op,
+                            matching,
+                            &l,
+                            &r,
+                        )));
+                    }
                     Ok(StepValue::Vector(binop::set_op(*op, matching, &l, &r)))
                 }
                 _ => Err(PromqlError::Unsupported {
@@ -8566,6 +8935,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         let materialized = caches.subqueries.get(&(sq.as_ref() as *const _)).unwrap();
@@ -8898,6 +9268,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         assert_eq!(
@@ -8960,6 +9331,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         let materialized = caches
@@ -9450,6 +9822,7 @@ mod tests {
             300_000,
             &mut caches,
             &mut classifier,
+            NoNodes,
         )
         .unwrap();
         assert_eq!(
@@ -9811,6 +10184,7 @@ mod tests {
             0,
             crate::plan::DEFAULT_LOOKBACK_MS,
             &EvalCaches::default(),
+            NoNodes,
         )
         .unwrap();
         let StepValue::Vector(v) = step else {
@@ -10105,6 +10479,7 @@ mod tests {
             &mut caches,
             &mut inner_evals,
             &mut classifier,
+            NoNodes,
         )
         .expect_err("a pre-armed token must short-circuit the subquery inner-grid loop");
         assert!(matches!(err, PromqlError::Cancelled));
@@ -11130,6 +11505,7 @@ mod tests {
                 t,
                 p.lookback_ms,
                 &caches,
+                NoNodes,
             )
             .expect("a step") else {
                 panic!("a vector step");
@@ -11339,6 +11715,36 @@ mod tests {
         }
     }
 
+    /// Issue #964 part 3a: `Weak`s made by `ordinals::weak`.
+    pub(super) mod weak_probe {
+        use std::cell::Cell;
+        thread_local! {
+            static MADE: Cell<u64> = const { Cell::new(0) };
+        }
+        pub fn made() {
+            MADE.with(|c| c.set(c.get() + 1));
+        }
+        /// Since the last call; resets the count.
+        pub fn take() -> u64 {
+            MADE.with(|c| c.replace(0))
+        }
+    }
+
+    /// Issue #964 part 3a: every signature hash 0, so every key shares one
+    /// chain.
+    pub(super) mod collide {
+        use std::cell::Cell;
+        thread_local! {
+            static ON: Cell<bool> = const { Cell::new(false) };
+        }
+        pub fn on() -> bool {
+            ON.get()
+        }
+        pub fn set(v: bool) {
+            ON.set(v);
+        }
+    }
+
     /// Issue #917: what the series-first route reports to its tests: the
     /// evaluations it starts after a node's or root's shape passed, and,
     /// while recording, one event after each charge with the expected
@@ -11399,6 +11805,24 @@ mod tests {
             static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
             static WINDOWS: Cell<u64> = const { Cell::new(0) };
             static CANCEL_AT: RefCell<Option<(u64, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+        }
+
+        thread_local! {
+            static SLOTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        }
+
+        /// Issue #964 part 3b: a prepared node's slot bytes and its step
+        /// vectors' spare capacity, added up.
+        pub fn slots(slot_bytes: u64, spare: u64) {
+            SLOTS.with(|c| {
+                let (a, b) = c.get();
+                c.set((a + slot_bytes, b + spare));
+            });
+        }
+
+        /// The slot bytes and spare capacity since the last call; resets them.
+        pub fn take_slots() -> (u64, u64) {
+            SLOTS.with(|c| c.replace((0, 0)))
         }
 
         /// A preparation started.
@@ -11474,12 +11898,12 @@ mod tests {
         /// After an aggregate node's series charge: the group map `index`,
         /// the group list `groups`. Expected: each new group's two key
         /// copies and slot vector, and the map's and list's growth.
-        pub fn on_node_series(
+        pub fn on_node_series<A>(
             held: u64,
             last: bool,
             prepared: impl FnOnce() -> u64,
             index: &HashMap<(Labels, Option<String>), usize>,
-            groups: &Vec<Group>,
+            groups: &Vec<Group<A>>,
         ) {
             let due = recount_due(last);
             let expected = RECORDER.with(|r| {
@@ -11487,15 +11911,14 @@ mod tests {
                     let entry = size_of::<((Labels, Option<String>), usize)>();
                     let mut e = super::super::map_table_bytes(index.capacity(), entry)
                         - super::super::map_table_bytes(r.map_cap, entry)
-                        + (groups.capacity() - r.list_cap) * size_of::<Group>();
+                        + (groups.capacity() - r.list_cap) * size_of::<Group<A>>();
                     for g in &groups[r.list_len..] {
                         let (key, _) = index
                             .get_key_value(&(g.labels.clone(), g.name.clone()))
                             .expect("a new group is in the map");
                         e += super::p1_label_bytes(&key.0, key.1.as_ref()) as usize
                             + super::p1_label_bytes(&g.labels, g.name.as_ref()) as usize
-                            + g.slots.capacity()
-                                * size_of::<Option<super::super::aggregation::FloatAcc>>();
+                            + g.slots.capacity() * size_of::<Option<A>>();
                     }
                     r.map_cap = index.capacity();
                     r.list_cap = groups.capacity();
@@ -11596,6 +12019,25 @@ mod tests {
 
     type Routed = Result<(QueryValue, EvalCounts, Annotations), PromqlError>;
 
+    /// Issue #964 part 3a: a histogram's every field, floats by bits.
+    fn hist_bits(h: &pulsus_model::FloatHistogram) -> String {
+        let b = |x: &[f64]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        format!(
+            "{:?} {} {} {} {} {} {:?} {:?} {:?} {:?} {:?}",
+            h.counter_reset_hint,
+            h.schema,
+            h.zero_threshold.to_bits(),
+            h.zero_count.to_bits(),
+            h.count.to_bits(),
+            h.sum.to_bits(),
+            h.positive_spans,
+            h.negative_spans,
+            b(&h.positive_buckets),
+            b(&h.negative_buckets),
+            b(&h.custom_values),
+        )
+    }
+
     /// A routed result projected for exact comparison: the value to bits
     /// (labels, name, verdict, per point time, value bits and whether it is
     /// a histogram), the rendered annotations, or the error's text.
@@ -11605,7 +12047,14 @@ mod tests {
             Ok((v, _, a)) => {
                 let rendered = a.as_strings(q, 1_000, 1_000);
                 match v {
-                    QueryValue::Matrix(_) => format!("{:?} {rendered:?}", bits(v)),
+                    QueryValue::Matrix(m) => {
+                        let hists: Vec<String> = m
+                            .iter()
+                            .flat_map(|s| s.points.iter())
+                            .filter_map(|p| p.h.as_deref().map(hist_bits))
+                            .collect();
+                        format!("{:?} {hists:?} {rendered:?}", bits(v))
+                    }
                     other => format!("{other:?} {rendered:?}"),
                 }
             }
@@ -11846,6 +12295,7 @@ mod tests {
                             t,
                             p.lookback_ms,
                             &caches,
+                            NoNodes,
                         )
                         .expect("step") else {
                             panic!("{q}: a vector");
@@ -13342,5 +13792,1136 @@ mod tests {
             }
         }
         assert_eq!(cases, 36);
+    }
+
+    // -- issue #964 part 3a: matching and `label_replace` keep their work --
+
+    /// Pods `p0`…`p{n-1}` of metric `name`, labels `namespace`, `pod`,
+    /// `container` and `extra` (`extra` names one more label and its value);
+    /// pod `j` with 80 samples at `−300 s + 15 s·k`, value `scale·(j + 1) + k`,
+    /// within `[from, to]`.
+    #[allow(clippy::too_many_arguments)]
+    fn p3_pods(
+        name: &str,
+        fp: u64,
+        pods: &[u64],
+        scale: f64,
+        extra: Option<(&str, &str)>,
+        from: i64,
+        to: i64,
+    ) -> Vec<FetchedSeries> {
+        pods.iter()
+            .map(|&j| {
+                let pod = format!("p{j}");
+                let mut labels = vec![
+                    ("namespace", "ns"),
+                    ("pod", pod.as_str()),
+                    ("container", "c"),
+                ];
+                if let Some(e) = extra {
+                    labels.push(e);
+                }
+                let samples = (0..80i64)
+                    .map(|k| (k, -300_000 + 15_000 * k))
+                    .filter(|&(_, t)| from <= t && t <= to)
+                    .map(|(k, t)| s(t, scale * (j as f64 + 1.0) + k as f64))
+                    .collect();
+                named_series(name, fp + j, &labels, samples)
+            })
+            .collect()
+    }
+
+    const P3_ALL: (i64, i64) = (i64::MIN, i64::MAX);
+
+    /// **P3a-T1**: one-to-one matching finds each signature once; equal sets
+    /// at two addresses share one.
+    #[test]
+    fn p3a_t1_one_to_one_finds_each_signature_once() {
+        let a = p3_pods(
+            "a",
+            1,
+            &[0, 1, 2, 3],
+            1.0,
+            Some(("__unit__", "bytes")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("__unit__", "bytes")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        let q = "a / b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.with_nodes, 1);
+        assert_eq!(c.match_steps, 61);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        assert_eq!(m.len(), 4);
+        // p1 at 0 s: a = 2 + 20, b = 4 + 20.
+        assert_eq!(m[1].points[0].v, 22.0 / 24.0);
+        assert!(m.iter().all(|s| s.labels.get("__unit__").is_none()));
+        // From step 3 no signature is built: 8 a step, each an `Arc`, a
+        // vector and 8 strings.
+        let (new, old) = p2_allocs(&planned, &data);
+        assert!(
+            old - new >= 8 * 10 * 59,
+            "{new} allocations; the step loop {old}"
+        );
+    }
+
+    /// **P3a-T2**: a `group_*` pair's labels and identity are found once.
+    #[test]
+    fn p3a_t2_group_pairs_are_found_once() {
+        let mut a = p3_pods("a", 1, &[0, 1, 2], 1.0, None, P3_ALL.0, P3_ALL.1);
+        // A second container in p1.
+        let mut extra = p3_pods("a", 50, &[1], 3.0, None, P3_ALL.0, P3_ALL.1);
+        extra[0].labels = Labels::new(
+            [("namespace", "ns"), ("pod", "p1"), ("container", "d")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        a.extend(extra);
+        // p0's one side is replaced at 315 s by a series with another owner.
+        let mut b = p3_pods(
+            "b",
+            100,
+            &[1, 2],
+            2.0,
+            Some(("owner", "rs-1-abc")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let mut old_p0 = p3_pods(
+            "b",
+            100,
+            &[0],
+            2.0,
+            Some(("owner", "rs-1-abc")),
+            P3_ALL.0,
+            300_000,
+        );
+        old_p0[0]
+            .samples
+            .push(Sample::float(307_500, f64::from_bits(STALE_NAN_BITS)));
+        b.extend(old_p0);
+        b.extend(p3_pods(
+            "b",
+            200,
+            &[0],
+            2.0,
+            Some(("owner", "rs-2-def")),
+            315_000,
+            P3_ALL.1,
+        ));
+        // Native histograms on the many side: p0 a counter histogram, p1
+        // and p2 gauge histograms with negative buckets, so a lost hint or
+        // a lost negative bucket changes the answer.
+        let mut gauge = h1();
+        gauge.counter_reset_hint = pulsus_model::CounterResetHint::Gauge;
+        gauge.negative_spans = vec![pulsus_model::Span {
+            offset: 1,
+            length: 2,
+        }];
+        gauge.negative_buckets = vec![2.0, 3.0];
+        gauge.count += 5.0;
+        let h: Vec<FetchedSeries> = p3_pods("h", 300, &[0, 1, 2], 1.0, None, P3_ALL.0, P3_ALL.1)
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| FetchedSeries {
+                samples: s
+                    .samples
+                    .iter()
+                    .map(|x| Sample::hist(x.t_ms, if i == 0 { h1() } else { gauge.clone() }))
+                    .collect(),
+                ..s
+            })
+            .collect();
+        let by: ByName<'_> = vec![("a", a), ("b", b), ("h", h)];
+        for (q, many) in [
+            ("a * on (pod) group_left (owner) b", 4),
+            ("b * on (pod) group_right (owner) a", 4),
+            ("a > on (pod) group_left (owner) b", 4),
+            ("a > bool on (pod) group_left (owner) b", 4),
+            ("a * on (pod) group_left (__name__) b", 4),
+            ("a / ignoring (container, owner) group_left b", 4),
+            ("h * on (pod) group_left (owner) b", 3),
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.match_steps, 61, "{q}");
+            // Every many-side set from step 3; at 315 s p0's entry is found
+            // with another one side and made again.
+            assert_eq!(c.pair_hits, 59 * many, "{q}");
+            // From step 3 no many-side signature is built: 4 allocations each.
+            let (new, old) = p2_allocs(&planned, &data);
+            assert!(
+                old - new >= 4 * many * 59,
+                "{q}: {new} allocations; the step loop {old}"
+            );
+        }
+        // One output read directly, so a histogram damaged on both routes
+        // alike still fails: at 0 s p1's gauge histogram times b = 24 keeps
+        // its hint, its negative span and its scaled negative buckets.
+        let q = "h * on (pod) group_left (owner) b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, _) = sf_both(q, &planned, &data);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        let p1 = m
+            .iter()
+            .find(|s| s.labels.get("pod") == Some("p1"))
+            .expect("p1");
+        assert_eq!(p1.points[0].t_ms, 0);
+        let hist = p1.points[0].h.as_deref().expect("a histogram");
+        assert_eq!(
+            hist.counter_reset_hint,
+            pulsus_model::CounterResetHint::Gauge
+        );
+        assert_eq!(
+            hist.negative_spans,
+            vec![pulsus_model::Span {
+                offset: 1,
+                length: 2
+            }]
+        );
+        assert_eq!(hist.negative_buckets, vec![48.0, 72.0]);
+    }
+
+    /// **P3a-T4**: set operators by ordinal, with a side empty for some steps.
+    #[test]
+    fn p3a_t4_set_operators_by_ordinal() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let mut b = p3_pods("b", 100, &[1, 2, 4], 2.0, None, P3_ALL.0, 300_000);
+        b.extend(p3_pods("b", 200, &[3], 2.0, None, 750_000, P3_ALL.1));
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for q in [
+            "a and on (pod) b",
+            "a unless on (pod) b",
+            "a or on (pod) b",
+            "a and b",
+            "a unless ignoring (container) b",
+            "a or b",
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            // Steps 41–50 have `b` empty and return before the node.
+            assert_eq!(c.match_steps, 51, "{q}");
+        }
+    }
+
+    /// **P3a-T5**: matching errors that first arise at a later step, through
+    /// the address map, with the step loop's text.
+    #[test]
+    fn p3a_t5_late_matching_errors_keep_their_text() {
+        let a = p3_pods("a", 1, &[0, 1], 1.0, None, P3_ALL.0, P3_ALL.1);
+        // A second `b` for p1 from 45 s: two one-side series for one group.
+        let mut b = p3_pods("b", 100, &[0, 1], 2.0, None, P3_ALL.0, P3_ALL.1);
+        let mut late = p3_pods("b", 200, &[1], 2.0, None, 45_000, P3_ALL.1);
+        late[0].labels = Labels::new(
+            [("namespace", "ns"), ("pod", "p1"), ("container", "z")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        b.extend(late);
+        // A second `a` for p1 from 45 s, differing only in `x`.
+        let mut a2 = a.clone();
+        let mut late_a = p3_pods("a", 300, &[1], 1.0, Some(("x", "2")), 45_000, P3_ALL.1);
+        a2.append(&mut late_a);
+        let b1 = p3_pods("b", 100, &[0, 1], 2.0, Some(("x", "9")), P3_ALL.0, P3_ALL.1);
+        let cases: [(&str, ByName<'_>, &str); 3] = [
+            (
+                "a * on (pod) b",
+                vec![("a", a.clone()), ("b", b)],
+                "found duplicate series",
+            ),
+            (
+                "a * on (pod) b",
+                vec![("a", a2.clone()), ("b", b1.clone())],
+                "many-to-one matching must be explicit",
+            ),
+            (
+                "a * on (pod) group_left (x) b",
+                vec![("a", a2), ("b", b1)],
+                "grouping labels must ensure unique matches",
+            ),
+        ];
+        for (q, by, text) in cases {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (r, _) = sf_both(q, &planned, &data);
+            let Err(e) = r else { panic!("{q}: an error") };
+            assert!(e.to_string().contains(text), "{q}: {e}");
+            // The error is the late step's: a range ending at 30 s answers,
+            // one ending at 45 s fails, on the node route too.
+            let (planned, data) = planned_named(q, params(0, 30_000, 15_000), &by);
+            let (r, c) = sf_both(q, &planned, &data);
+            assert!(r.is_ok() && c.match_steps == 3, "{q}: {r:?}");
+            let (planned, data) = planned_named(q, params(0, 45_000, 15_000), &by);
+            assert!(sf_both(q, &planned, &data).0.is_err(), "{q}");
+        }
+    }
+
+    /// **P3a-T6**: `label_replace` interns its outputs: a series replaced by
+    /// another that rewrites to the same labels keeps the output's address.
+    #[test]
+    fn p3a_t6_label_replace_keeps_its_outputs() {
+        let mut a = p3_pods("a", 1, &[1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let mut old = p3_pods("a", 1, &[0], 1.0, None, P3_ALL.0, 300_000);
+        old[0]
+            .samples
+            .push(Sample::float(307_500, f64::from_bits(STALE_NAN_BITS)));
+        let mut new = p3_pods("a", 50, &[0], 1.0, None, 315_000, P3_ALL.1);
+        new[0].labels = Labels::new(
+            [("namespace", "ns"), ("pod", "p0"), ("container", "z")]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        a.extend(old);
+        a.extend(new);
+        let b = p3_pods("b", 100, &[0, 1, 2, 3], 2.0, None, P3_ALL.0, P3_ALL.1);
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        let q = r#"label_replace(a, "container", "k", "", "") * on (pod) group_left () b"#;
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.relabel_steps, 61);
+        // The new p0 series is a new input address at 315 s.
+        assert_eq!(c.relabel_hits, 59 * 4 - 1);
+        // Its output is the old one's, so the pair above still finds it.
+        assert_eq!(c.pair_hits, 59 * 4);
+    }
+
+    /// **P3a-T7**: `label_replace` duplicates: equal outputs from a matched and
+    /// an unmatched series; a collision only from 45 s; equal labels under
+    /// two names, which is not one.
+    #[test]
+    fn p3a_t7_label_replace_duplicates() {
+        let mut m = p3_pods("m", 1, &[0], 1.0, Some(("x", "a-1")), P3_ALL.0, P3_ALL.1);
+        m.extend(p3_pods(
+            "m",
+            2,
+            &[0],
+            1.0,
+            Some(("x", "b-2")),
+            45_000,
+            P3_ALL.1,
+        ));
+        let by: ByName<'_> = vec![("m", m)];
+        let q = r#"label_replace(m, "x", "a-1", "x", "b-.*")"#;
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, _) = sf_both(q, &planned, &data);
+        let Err(e) = r else { panic!("{q}: an error") };
+        assert!(e.to_string().contains("same labelset"), "{e}");
+        // The error is the 45 s step's: a range ending at 30 s answers on
+        // the node route, one ending at 45 s fails.
+        let (planned, data) = planned_named(q, params(0, 30_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert!(r.is_ok() && c.relabel_steps == 3, "{q}: {r:?}");
+        let (planned, data) = planned_named(q, params(0, 45_000, 15_000), &by);
+        let (r, _) = sf_both(q, &planned, &data);
+        let Err(e) = r else {
+            panic!("{q}: an error at 45 s")
+        };
+        assert!(e.to_string().contains("same labelset"), "{e}");
+        let mut ab = p3_pods("a", 1, &[0], 1.0, None, P3_ALL.0, P3_ALL.1);
+        ab.extend(p3_pods("b", 2, &[0], 2.0, None, P3_ALL.0, P3_ALL.1));
+        let by: ByName<'_> = vec![("", ab)];
+        let q = r#"label_replace({__name__=~"a|b"}, "x", "1", "", "")"#;
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.relabel_steps, 61);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        assert_eq!(m.len(), 2);
+        let names: Vec<Option<&str>> = m.iter().map(|s| s.metric_name.as_deref()).collect();
+        assert_eq!(names, vec![Some("a"), Some("b")]);
+        // `dst` `__name__`: today's code.
+        let q = r#"label_replace(a, "__name__", "x", "", "")"#;
+        let by: ByName<'_> = vec![("a", p3_pods("a", 1, &[0], 1.0, None, P3_ALL.0, P3_ALL.1))];
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.relabel_steps, 0);
+    }
+
+    /// **P3a-T8**: ordinals keep their series across compaction, whatever
+    /// the fetch order and wherever the survivors sort.
+    #[test]
+    fn p3a_t8_ordinals_keep_their_series_across_compaction() {
+        let orders: [[u64; 8]; 3] = [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [7, 6, 5, 4, 3, 2, 1, 0],
+            [3, 7, 1, 5, 0, 4, 2, 6],
+        ];
+        let sets: [(&[u64], u64); 4] = [(&[0, 1], 5), (&[3, 4], 0), (&[6, 7], 2), (&[0, 4, 7], 1)];
+        let queries = [
+            ("a / on (pod) b", false),
+            ("a * on (pod) group_left () b", false),
+            ("a and on (pod) b", false),
+            (r#"label_replace(a, "q", "$1", "pod", "p(.*)")"#, true),
+        ];
+        let mut cases = 0;
+        for order in &orders {
+            for &(survivors, back) in &sets {
+                let a: Vec<FetchedSeries> = p2_scale_down(order, survivors, back)
+                    .into_iter()
+                    .map(|s| FetchedSeries {
+                        metric_name: Some("a".into()),
+                        ..s
+                    })
+                    .collect();
+                // Each pod's `b` is its `a` times its own factor, so every
+                // pod's quotient differs and a label given to the wrong pod
+                // changes the answer.
+                let b: Vec<FetchedSeries> = p2_scale_down(order, survivors, back)
+                    .into_iter()
+                    .map(|s| {
+                        let pod = s.labels.get("pod").expect("a pod");
+                        let factor = 7.0 + pod[1..].parse::<f64>().expect("p<j>");
+                        FetchedSeries {
+                            metric_name: Some("b".into()),
+                            samples: s
+                                .samples
+                                .iter()
+                                .map(|x| Sample::float(x.t_ms, x.v * factor))
+                                .collect(),
+                            ..s
+                        }
+                    })
+                    .collect();
+                let by: ByName<'_> = vec![("a", a), ("b", b)];
+                for &(q, relabel) in &queries {
+                    let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+                    let (_, c) = sf_both(q, &planned, &data);
+                    let ctx = format!("{q}, order {order:?}, survivors {survivors:?}");
+                    let steps = if relabel {
+                        c.relabel_steps
+                    } else {
+                        c.match_steps
+                    };
+                    assert_eq!(steps, 61, "{ctx}");
+                    assert_eq!(c.node_addresses_off, 0, "{ctx}");
+                    assert_eq!(c.node_ordinals_kept, survivors.len() as u64 + 1, "{ctx}");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 48);
+    }
+
+    /// **P3a-T9**: over a producer with new addresses every step, the maps are
+    /// freed, no `Weak` is made once they are, and the peak stays near the
+    /// step loop's.
+    #[test]
+    fn p3a_t9_unstable_producers_free_the_maps() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("owner", "o")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for (q, off, weaks) in [
+            (
+                r#"label_join(a, "x", "-", "pod") * on (pod) group_left (owner) b"#,
+                1,
+                2 * 3 * 4,
+            ),
+            (r#"label_join(a, "x", "-", "pod") / on (pod) b"#, 0, 0),
+            // `label_join` gives new sets every step: this `label_replace`
+            // keeps nothing (`keep` false at plan time) and runs today's code.
+            (
+                r#"label_replace(label_join(a, "x", "-", "pod"), "y", "$1", "x", "(.*)")"#,
+                0,
+                0,
+            ),
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            weak_probe::take();
+            let (_, c) = sf_both(q, &planned, &data);
+            let made = weak_probe::take();
+            assert!(made <= weaks, "{q}: {made} weak references");
+            assert_eq!(c.node_addresses_off, off, "{q}");
+            assert_eq!(c.node_address_capacity, 0, "{q}");
+            let (new, old) = p2_allocs(&planned, &data);
+            let (pn, po) = p2_peaks(&planned, &data);
+            assert!(
+                new <= old + 32,
+                "{q}: {new} allocations; the step loop {old}"
+            );
+            assert!(pn <= po, "{q}: peak {pn}; the step loop {po}");
+        }
+    }
+
+    /// **P3a-T11**: an instant query runs today's code.
+    #[test]
+    fn p3a_t11_an_instant_query_runs_todays_code() {
+        let a = p3_pods(
+            "a",
+            1,
+            &[0, 1, 2, 3],
+            1.0,
+            Some(("owner", "deploy-1-abc")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("owner", "deploy-1-abc")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for q in [
+            "a / b",
+            "a * on (pod) group_left (owner) b",
+            "a and on (pod) b",
+            r#"label_replace(a, "d", "$1", "owner", "(.*)-[a-z0-9]+")"#,
+        ] {
+            let (planned, data) = planned_named(q, params(60_000, 60_000, 0), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(
+                (c.match_steps, c.relabel_steps, c.with_nodes),
+                (0, 0, 0),
+                "{q}"
+            );
+            let (new, old) = p2_allocs(&planned, &data);
+            assert_eq!(new, old, "{q}");
+        }
+        // A range query with no such node runs today's evaluator too.
+        let q = "sum by (pod) (a) * 2";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.with_nodes, 0, "{q}");
+    }
+
+    /// **P3a-T10**: the node state adds no charge: each query's bound holds
+    /// what the step loop's holds.
+    #[test]
+    fn p3a_t10_no_charge_is_added_for_the_node_state() {
+        let a = p3_pods(
+            "a",
+            1,
+            &[0, 1, 2, 3],
+            1.0,
+            Some(("owner", "deploy-1-abc")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("owner", "deploy-1-abc")),
+            P3_ALL.0,
+            P3_ALL.1,
+        );
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for q in [
+            "a / b",
+            "a * on (pod) group_left (owner) b",
+            "a and on (pod) b",
+            r#"label_replace(a, "d", "$1", "owner", "(.*)-[a-z0-9]+")"#,
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let held = |direct: bool| {
+                let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+                let r = evaluate_counted_with(
+                    &planned,
+                    &data,
+                    CancelToken::never().with_bound(Arc::clone(&bound)),
+                    direct,
+                )
+                .expect("evaluates");
+                (bound.held(), r.1.match_steps + r.1.relabel_steps)
+            };
+            let (new, routed) = held(true);
+            let (old, _) = held(false);
+            assert!(routed > 0, "{q}");
+            assert_eq!(new, old, "{q}");
+        }
+    }
+
+    /// **P3a-T12**: a set operator keeps nothing for a probe that matches
+    /// nothing: what it holds over the step loop does not grow with the
+    /// rejected pods.
+    #[test]
+    fn p3a_t12_unmatched_probes_keep_nothing() {
+        let mut excess = Vec::new();
+        for n in [2_000u64, 4_000] {
+            let pods: Vec<u64> = (0..n).collect();
+            let by: ByName<'_> = vec![
+                ("a", p3_pods("a", 1, &pods, 1.0, None, P3_ALL.0, P3_ALL.1)),
+                (
+                    "b",
+                    p3_pods("b", 10_000, &[7], 2.0, None, P3_ALL.0, P3_ALL.1),
+                ),
+            ];
+            let q = "a and on (pod) b";
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.match_steps, 61, "{n}");
+            assert_eq!(c.node_ordinals_kept, 1, "{n}");
+            let (pn, po) = p2_peaks(&planned, &data);
+            excess.push(pn - po);
+        }
+        // Nothing over the step loop at either size (measured −9 bytes at
+        // both).
+        assert!(excess.iter().all(|&e| e <= 0), "{excess:?}");
+    }
+
+    /// **P3a-T14b**: `or` builds one output vector.
+    #[test]
+    fn p3a_t14b_or_peaks_no_higher() {
+        let left: Vec<u64> = (0..1_000).collect();
+        let right: Vec<u64> = (1_000..2_000).collect();
+        let by: ByName<'_> = vec![
+            ("a", p3_pods("a", 1, &left, 1.0, None, P3_ALL.0, P3_ALL.1)),
+            (
+                "b",
+                p3_pods("b", 10_000, &right, 2.0, None, P3_ALL.0, P3_ALL.1),
+            ),
+        ];
+        let q = "a or on (pod) b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 61);
+        // The node keeps 1,000 signatures and still peaks below the step
+        // loop (measured 3,630,488 against 3,877,373).
+        let (pn, po) = p2_peaks(&planned, &data);
+        assert!(pn <= po, "peak {pn}; the step loop {po}");
+    }
+
+    /// **P3a-T15**: with every signature hash equal, keys are still told
+    /// apart by content.
+    #[test]
+    fn p3a_t15_colliding_hashes_compare_content() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let b = p3_pods("b", 100, &[1, 2, 3, 4], 2.0, None, P3_ALL.0, P3_ALL.1);
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        collide::set(true);
+        for q in [
+            "a / on (pod) b",
+            "a and on (pod) b",
+            "a * on (pod) group_left () b",
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.match_steps, 61, "{q}");
+        }
+        collide::set(false);
+    }
+
+    /// **P3a-T13**: a right side of one pod that changes every step keeps
+    /// only the current signature, however many pods have taken a turn.
+    #[test]
+    fn p3a_t13_a_rotating_right_side_keeps_one_signature() {
+        let left: Vec<u64> = (0..200).collect();
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let right: Vec<FetchedSeries> = (0..61u64)
+            .map(|j| {
+                let pod = format!("p{j}");
+                let t = 15_000 * j as i64;
+                named_series(
+                    "b",
+                    10_000 + j,
+                    &[
+                        ("namespace", "ns"),
+                        ("pod", pod.as_str()),
+                        ("container", "c"),
+                    ],
+                    vec![s(t, 1.0), s(t + 15_000, stale)],
+                )
+            })
+            .collect();
+        let by: ByName<'_> = vec![
+            ("a", p3_pods("a", 1, &left, 1.0, None, P3_ALL.0, P3_ALL.1)),
+            ("b", right),
+        ];
+        let q = "a and on (pod) b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 61);
+        assert!(c.node_ordinals_kept <= 2, "{}", c.node_ordinals_kept);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        assert_eq!(m.len(), 61);
+    }
+
+    /// **P3a-T3**: `group_right` keeps the operands' source order: 1000 /
+    /// 100 is 10 at every step.
+    #[test]
+    fn p3a_t3_group_right_divides_in_source_order() {
+        let flat =
+            |name: &str, fp: u64, v: f64, extra: Option<(&str, &str)>| -> Vec<FetchedSeries> {
+                (0..3u64)
+                    .map(|j| {
+                        let pod = format!("p{j}");
+                        let mut labels = vec![("namespace", "ns"), ("pod", pod.as_str())];
+                        if let Some(e) = extra {
+                            labels.push(e);
+                        }
+                        let samples = (0..80i64).map(|k| s(-300_000 + 15_000 * k, v)).collect();
+                        named_series(name, fp + j, &labels, samples)
+                    })
+                    .collect()
+            };
+        let by: ByName<'_> = vec![
+            ("a", flat("a", 1, 1000.0, None)),
+            ("b", flat("b", 100, 100.0, Some(("container", "c")))),
+        ];
+        let q = "a / on (pod) group_right () b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 61);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        assert_eq!(m.len(), 3);
+        assert!(
+            m.iter()
+                .all(|s| s.points.len() == 61 && s.points.iter().all(|p| p.v == 10.0))
+        );
+    }
+
+    /// **P3a-T16**: the evaluator each gate shape runs. The query texts are
+    /// generated from `examples/eval_shapes_bench.rs`; `q1p`/`q4p` share
+    /// `q1`/`q4`'s text. A range query with a node runs [`WithNodes`]; every
+    /// other query, and every instant query, [`NoNodes`].
+    #[test]
+    fn p3a_t16_each_gate_shape_runs_the_expected_evaluator() {
+        let shapes: [(&str, &str, bool); 14] = [
+            (
+                "q1",
+                r#"min by (namespace, pod) (kube_pod_container_status_ready{namespace=~".+", pod=~".+"}) and on (namespace, pod) (sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total{namespace=~".+", pod=~".+"}[6h])) > 0)"#,
+                true,
+            ),
+            (
+                "q2",
+                r#"sum by (namespace, deployment) (label_replace(kube_pod_container_status_restarts_total{namespace=~".+"} * on (namespace, pod) group_left (owner_name) kube_pod_owner{owner_kind="ReplicaSet", namespace=~".+"}, "deployment", "$1", "owner_name", "(.*)-[a-z0-9]+"))"#,
+                true,
+            ),
+            (
+                "q2b",
+                r#"sum by (namespace, deployment) (label_replace(kube_pod_container_status_restarts_total{namespace=~".+"} * on (namespace, pod) group_left (owner_name) kube_pod_owner{owner_kind="ReplicaSet", namespace=~".+"}, "deployment", "$1", "owner_name", "(.*)-[a-z0-9]+"))"#,
+                true,
+            ),
+            (
+                "q3",
+                r#"sum by (namespace) (container_memory_working_set_bytes{container!="", container!="POD", namespace=~".+", node=~".+", pod=~".+"})"#,
+                false,
+            ),
+            (
+                "q4",
+                r#"100 * sum by (namespace, pod) (rate(container_cpu_cfs_throttled_periods_total{container!="", namespace=~".+", pod=~".+"}[1m])) / sum by (namespace, pod) (rate(container_cpu_cfs_periods_total{container!="", namespace=~".+", pod=~".+"}[1m]))"#,
+                true,
+            ),
+            (
+                "q5",
+                r#"sum by (namespace) (increase(resetting_total[6h]))"#,
+                false,
+            ),
+            (
+                "q6",
+                r#"sum by (namespace) (rate(resetting_total[5m]))"#,
+                false,
+            ),
+            (
+                "q7",
+                r#"max by (namespace, pod) (resetting_total) and on (namespace) (avg by (namespace) (delta(resetting_total[10m])) > -1000)"#,
+                true,
+            ),
+            (
+                "q8",
+                r#"sum by (namespace) (container_memory_working_set_bytes{container!="", namespace=~".+"} / 1048576)"#,
+                false,
+            ),
+            (
+                "q9",
+                r#"count by (namespace) (kube_pod_container_status_ready{namespace=~".+"} == 1)"#,
+                false,
+            ),
+            (
+                "q10",
+                r#"sum(container_memory_working_set_bytes{container!=""} * 2)"#,
+                false,
+            ),
+            (
+                "q11",
+                r#"count(sum by (namespace, pod) (kube_pod_container_status_ready))"#,
+                false,
+            ),
+            (
+                "q11s",
+                r#"sum by (namespace, pod) (kube_pod_container_status_ready)"#,
+                false,
+            ),
+            (
+                "q12",
+                r#"(label_replace(kube_pod_container_status_ready, "app", "$1", "pod", "svc-([0-9]+)-.*") * on (namespace, pod) group_left () kube_pod_container_status_ready) and on (namespace, pod) kube_pod_container_status_ready"#,
+                true,
+            ),
+        ];
+        // Every selector reads the same three pods, so each query evaluates.
+        let pods = |fp: u64| {
+            p3_pods(
+                "",
+                fp,
+                &[0, 1, 2],
+                1.0,
+                Some(("owner_kind", "ReplicaSet")),
+                P3_ALL.0,
+                P3_ALL.1,
+            )
+        };
+        for (shape, text, with_nodes) in shapes {
+            let expr = crate::parser::parse(text).expect("parse");
+            for (p, nodes) in [
+                (params(0, 900_000, 15_000), with_nodes),
+                (params(900_000, 900_000, 0), false),
+            ] {
+                let planned = plan(&expr, p).expect("plan");
+                assert_eq!(planned.match_nodes, nodes, "{shape}, step {}", p.step_ms);
+                let mut data = SeriesData::new();
+                for sel in &planned.selectors {
+                    data.insert(sel.id, pods(100 * sel.id as u64));
+                }
+                let (_, c, _) = evaluate_counted(&planned, &data).expect("evaluates");
+                assert_eq!(
+                    c.with_nodes,
+                    u64::from(nodes),
+                    "{shape}, step {}",
+                    p.step_ms
+                );
+            }
+        }
+    }
+
+    /// **P3a-T17**: no shape holds more than the step loop at its peak, and
+    /// every charge is the step loop's: full grid, pod churn, one-to-one,
+    /// `group_left`, `and` and `label_replace`, 200 pods.
+    #[test]
+    fn p3a_t17_no_peak_or_charge_rises() {
+        let pods: Vec<u64> = (0..200).collect();
+        let owner = Some(("owner", "rs-1-abc"));
+        let a = p3_pods("a", 1, &pods, 1.0, owner, P3_ALL.0, P3_ALL.1);
+        let b = p3_pods("b", 1_000, &pods, 2.0, owner, P3_ALL.0, P3_ALL.1);
+        // Pod `j` alive for 300 s from `−300 s + 4.5 s·j`.
+        let churn: Vec<FetchedSeries> = (0..200u64)
+            .flat_map(|j| {
+                let from = -300_000 + 4_500 * j as i64;
+                p3_pods("c", 5_000, &[j], 1.0, owner, from, from + 300_000)
+            })
+            .collect();
+        let replace = r#"label_replace(X, "d", "$1", "owner", "(.*)-[a-z0-9]+")"#;
+        let cases: [(&str, ByName<'_>, String); 7] = [
+            (
+                "full one-to-one",
+                vec![("a", a.clone()), ("b", b.clone())],
+                "a / b".into(),
+            ),
+            (
+                "full group_left",
+                vec![("a", a.clone()), ("b", b.clone())],
+                "a * on (pod) group_left (owner) b".into(),
+            ),
+            (
+                "full and",
+                vec![("a", a.clone()), ("b", b.clone())],
+                "a and on (pod) b".into(),
+            ),
+            (
+                "full label_replace",
+                vec![("a", a.clone())],
+                replace.replace('X', "a"),
+            ),
+            (
+                "churn group_left",
+                vec![("a", a.clone()), ("c", churn.clone())],
+                "a * on (pod) group_left (owner) c".into(),
+            ),
+            (
+                "churn and",
+                vec![("a", a.clone()), ("c", churn.clone())],
+                "a and on (pod) c".into(),
+            ),
+            (
+                "churn label_replace",
+                vec![("c", churn.clone())],
+                replace.replace('X', "c"),
+            ),
+        ];
+        for (name, by, q) in cases {
+            let (planned, data) = planned_named(&q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(&q, &planned, &data);
+            assert_eq!(c.with_nodes, 1, "{name}");
+            let (pn, po) = p2_peaks(&planned, &data);
+            assert!(pn <= po, "{name}: peak {pn}; the step loop {po}");
+            let held = |direct: bool| {
+                let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+                evaluate_counted_with(
+                    &planned,
+                    &data,
+                    CancelToken::never().with_bound(Arc::clone(&bound)),
+                    direct,
+                )
+                .expect("evaluates");
+                bound.held()
+            };
+            assert_eq!(held(true), held(false), "{name}");
+        }
+    }
+
+    /// **P3a-T18**: a join with an operand that has no sample keeps no
+    /// node: no map entry, no boxed node, no allocation the step loop does
+    /// not make.
+    #[test]
+    fn p3a_t18_an_empty_join_keeps_no_node() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        // A join answers empty, as the step loop does, with the same
+        // allocations; a set operator answers from the non-empty side
+        // without building a key table, so with fewer.
+        for (q, set_op) in [
+            ("a / b", false),
+            ("a * on (pod) group_left () b", false),
+            ("a and on (pod) b", true),
+            ("a unless on (pod) b", true),
+            ("a or on (pod) b", true),
+        ] {
+            let by: ByName<'_> = vec![("a", a.clone()), ("b", Vec::new())];
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.with_nodes, 1, "{q}");
+            assert_eq!((c.node_entries, c.node_map_capacity), (0, 0), "{q}");
+            let (new, old) = p2_allocs(&planned, &data);
+            if set_op {
+                assert!(new < old, "{q}: {new} allocations; the step loop {old}");
+            } else {
+                assert_eq!(new, old, "{q}");
+            }
+        }
+    }
+
+    /// **P3a-T19**: when the one side goes away for good, the node is
+    /// dropped at the first empty step: nothing it kept is held for the
+    /// remaining steps.
+    #[test]
+    fn p3a_t19_a_vanished_operand_drops_the_node() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        // Every `b` ends at 300 s with a stale marker: steps 0-300 s have
+        // it, steps 315-900 s do not.
+        let mut b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("owner", "rs-1-abc")),
+            P3_ALL.0,
+            300_000,
+        );
+        for s in &mut b {
+            s.samples.push(Sample::float(307_500, stale));
+        }
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for (q, steps) in [
+            ("a * on (pod) group_left (owner) b", 21),
+            ("a / on (pod) b", 21),
+            ("a and on (pod) b", 21),
+            (
+                r#"label_replace(b, "d", "$1", "owner", "(.*)-[a-z0-9]+")"#,
+                21,
+            ),
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.match_steps + c.relabel_steps, steps, "{q}");
+            assert_eq!((c.node_entries, c.node_map_capacity), (0, 0), "{q}");
+            assert_eq!(
+                (c.node_ordinals_kept, c.node_address_capacity),
+                (0, 0),
+                "{q}"
+            );
+            // A range ending at 315 s, the first step without `b`: the
+            // node is already gone there.
+            let (planned, data) = planned_named(q, params(0, 315_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(
+                (c.node_entries, c.node_map_capacity),
+                (0, 0),
+                "{q} to 315 s"
+            );
+        }
+    }
+
+    /// **P3a-T20**: a subquery whose grid is one point runs today's code,
+    /// as the plan says; one with several points uses the node.
+    #[test]
+    fn p3a_t20_a_one_point_subquery_runs_todays_code() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let b = p3_pods("b", 100, &[0, 1, 2, 3], 2.0, None, P3_ALL.0, P3_ALL.1);
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        // Steps 0 and 15 s; the windows (-10 s, 0] and (5 s, 15 s] share
+        // the one 60 s grid point at 0.
+        let q = "max_over_time((a / on (pod) b)[10s:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.with_nodes, 1);
+        assert_eq!((c.match_steps, c.node_entries), (0, 0));
+        // Two minutes at 60 s over the same steps: grid points at -60 s
+        // and 0.
+        let q = "max_over_time((a / on (pod) b)[2m:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 2);
+        // A one-point subquery over a nested subquery of two points: the
+        // nested grid chooses for itself and uses the node.
+        let q = "max_over_time((max_over_time((a / on (pod) b)[2m:60s]))[10s:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 2);
+    }
+
+    /// **P3b-T1**: every folding op over a range function answers, through the
+    /// prepared route, what the step loop answers, bit for bit: NaN, `-0.0`,
+    /// `+Inf`, stale markers, gaps and counter resets (`fixture_fq`), and
+    /// `MAX`-sized sums that overflow `avg`'s direct mean.
+    #[test]
+    fn p3b_t1_every_op_folds_as_the_step_loop() {
+        // The ops the prepared route takes (`series_first::walk`).
+        let ops = ["sum", "avg", "min", "max", "count", "group"];
+        for op in ops {
+            for inner in [
+                "rate(m[1m])",
+                "increase(m[2m])",
+                "avg_over_time(m[1m])",
+                "max_over_time(m[1m])",
+            ] {
+                for grouping in ["", "by (job)"] {
+                    let q = format!("{op} {grouping} ({inner})");
+                    let (planned, data) =
+                        planned_over(&q, params(0, 300_000, 15_000), fixture_fq());
+                    let (_, c) = sf_both(&q, &planned, &data);
+                    assert_eq!(c.series_first_nodes, 1, "{q}");
+                }
+            }
+        }
+        let big: Vec<FetchedSeries> = [f64::MAX, f64::MAX, -f64::MAX, 3.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let inst = format!("i{i}");
+                let samples = (0..30i64).map(|k| s(-150_000 + 15_000 * k, v)).collect();
+                series(
+                    i as u64 + 1,
+                    &[("instance", inst.as_str()), ("job", "a")],
+                    samples,
+                )
+            })
+            .collect();
+        for q in [
+            "avg by (job) (last_over_time(m[1m]))",
+            "sum by (job) (last_over_time(m[1m]))",
+            "min by (job) (last_over_time(m[1m]))",
+        ] {
+            let (planned, data) = planned_over(q, params(0, 300_000, 15_000), big.clone());
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.series_first_nodes, 1, "{q}");
+        }
+    }
+
+    /// **P3b-T2**: under pod turnover a prepared aggregate holds one small
+    /// slot per group and step, and each step's vector only its groups.
+    #[test]
+    fn p3b_t2_turnover_holds_small_slots_and_exact_steps() {
+        // One pod alive for the whole hour beside the 240 that come and go:
+        // the step vectors must still be sized per step.
+        let mut with_full = p2_rolling();
+        with_full.push(series(
+            1_000,
+            &[("namespace", "ns"), ("pod", "always")],
+            (-4..=240i64).map(|k| s(15_000 * k, k as f64)).collect(),
+        ));
+        for (fixture, groups) in [(p2_rolling(), 240usize), (with_full, 241)] {
+            for (q, slot) in [
+                // A `sum` slot is a compensated sum and a flag, 24 bytes; an
+                // `avg` slot five fields, 40 bytes.
+                ("sum by (pod) (rate(m[1m]))", 24usize),
+                ("avg by (pod) (rate(m[1m]))", 40usize),
+            ] {
+                let (planned, data) =
+                    planned_over(q, params(0, 3_600_000, 15_000), fixture.clone());
+                sf_probe::take_slots();
+                let (_, c) = sf_both(q, &planned, &data);
+                assert_eq!(c.series_first_nodes, 1, "{q}");
+                let (slot_bytes, spare) = sf_probe::take_slots();
+                assert_eq!(
+                    slot_bytes,
+                    (groups * 241 * slot) as u64,
+                    "{q} over {groups}"
+                );
+                assert_eq!(spare, 0, "{q} over {groups}");
+            }
+        }
+    }
+
+    /// **P3b-T3**: the turnover query charges and peaks below what the
+    /// prepared route did before part 3b (literals recorded with part 3a).
+    #[test]
+    fn p3b_t3_turnover_charges_and_peaks_less() {
+        let q = "sum by (pod) (rate(m[1m]))";
+        let (planned, data) = planned_over(q, params(0, 3_600_000, 15_000), p2_rolling());
+        let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+        let a = alloc_meter::peak_start();
+        evaluate_counted_with(
+            &planned,
+            &data,
+            CancelToken::never().with_bound(Arc::clone(&bound)),
+            true,
+        )
+        .expect("evaluates");
+        let peak = alloc_meter::peak_since(a);
+        // Recorded with part 3a: held 10,537,978, peak 8,879,804 (part 3b
+        // measured 3,955,262 and 2,297,088).
+        assert!(bound.held() * 2 < 10_537_978, "held {}", bound.held());
+        assert!(peak * 3 < 8_879_804, "peak {peak}");
+    }
+
+    /// **P3b-T4**: a full-grid prepared aggregate charges no more than before
+    /// part 3b (literals recorded before part 3a, the same with it).
+    #[test]
+    fn p3b_t4_a_full_grid_aggregate_charges_no_more() {
+        for (q, base) in [
+            ("sum(rate(m[5m]))", 13_484),
+            ("sum by (job) (rate(m[5m]))", 30_948),
+        ] {
+            let (planned, data) = planned_over(q, params(0, 900_000, 15_000), p2_four());
+            let bound = ByteBound::new(0, u64::MAX, u64::MAX);
+            let (_, c, _) = evaluate_counted_with(
+                &planned,
+                &data,
+                CancelToken::never().with_bound(Arc::clone(&bound)),
+                true,
+            )
+            .expect("evaluates");
+            assert_eq!(c.series_first_nodes, 1, "{q}");
+            assert!(bound.held() <= base, "{q}: {}", bound.held());
+        }
     }
 }
