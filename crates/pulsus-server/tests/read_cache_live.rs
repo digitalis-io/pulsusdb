@@ -2664,10 +2664,12 @@ macro_rules! skip_without_base {
 async fn s1_a_future_end_is_served_as_main_serves_it() {
     skip_unless_live!();
     let base = skip_without_base!();
+    let a_port: u16 = 31_922;
+    let b_port: u16 = 31_923;
     let r = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s1_it")).await,
-        31_922,
-        31_923,
+        a_port,
+        b_port,
         &[],
         &base,
     )
@@ -2696,10 +2698,12 @@ async fn s1_a_future_end_is_served_as_main_serves_it() {
 async fn s2_a_future_regex_name_is_the_same_422() {
     skip_unless_live!();
     let base = skip_without_base!();
+    let a_port: u16 = 31_927;
+    let b_port: u16 = 31_928;
     let r = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s2_it")).await,
-        31_927,
-        31_928,
+        a_port,
+        b_port,
         &[],
         &base,
     )
@@ -2731,10 +2735,12 @@ async fn s2_a_future_regex_name_is_the_same_422() {
 async fn s3_the_point_limit_is_the_same_ahead() {
     skip_unless_live!();
     let base = skip_without_base!();
+    let a_port: u16 = 31_929;
+    let b_port: u16 = 31_957;
     let r = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s3_it")).await,
-        31_929,
-        31_957,
+        a_port,
+        b_port,
         &[],
         &base,
     )
@@ -2762,11 +2768,13 @@ async fn s3_the_point_limit_is_the_same_ahead() {
 async fn s4_discovery_ahead_is_unchanged() {
     skip_unless_live!();
     let base = skip_without_base!();
+    let a_port: u16 = 31_958;
+    let b_port: u16 = 31_959;
     // `rc_total` has 20 residents per tenant.
     let r = rig_against_base(
         live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_s4_it")).await,
-        31_958,
-        31_959,
+        a_port,
+        b_port,
         &[("PULSUS_PROMQL_MAX_CACHE_SCAN", "19")],
         &base,
     )

@@ -54,10 +54,6 @@ static DB_T10: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read
 static DB_L1: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_l1");
 static DB_L7: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_l7");
 static DB_P5: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p5");
-static DB_FUT_P: pulsus_testkit::TestDb =
-    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
-static DB_FUT_W904: pulsus_testkit::TestDb =
-    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
 static DB_P22: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p22");
 static DB_P64: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p64");
 static DB_P31: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_p31");
@@ -8588,6 +8584,11 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
 }
 
 // ------------------------------- issue #980 part 3: a request ending later
+
+static DB_FUT_P: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
+static DB_FUT_W904: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
 
 /// The golden file `name` of issue #980 part 3, its first line (the
 /// derivation's clock) dropped.
