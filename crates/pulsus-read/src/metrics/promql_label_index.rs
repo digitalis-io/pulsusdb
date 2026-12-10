@@ -20,7 +20,7 @@ use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, LabelSet};
 use regex::Regex;
 
 use super::labels::{FallbackReason, RegexSource};
-use super::matcher::{LabelMatcher, MatchOp};
+use super::matcher::{DataWindow, LabelMatcher, MatchOp};
 
 /// TEST SEAM (issue #917): every call of [`LabelIndex::matches_one`], the
 /// one-id matcher test.
@@ -683,6 +683,56 @@ impl LabelIndex {
         Ok(n)
     }
 
+    /// Issue #983 part 2: how many series of `metric_name` every matcher
+    /// selects whose newest activity hour lies in `window`'s hours, from
+    /// `floor(start / 1 h)` to `floor(end / 1 h)` inclusive, the hours
+    /// statement 1 reads: `Some(limit + 1)` at the `limit + 1`th, `None`
+    /// once `max_candidates` candidates are visited without an answer or
+    /// when a matcher cannot be evaluated in process, else the count.
+    pub(crate) fn count_in_hours_bounded(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        regex_cache: &dyn RegexSource,
+        window: DataWindow,
+        max_candidates: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let hour = |ms: i64| ms.div_euclid(ACTIVITY_BUCKET_MS);
+        let (first, last) = (hour(window.start_ms), hour(window.end_ms));
+        let Some(base) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|metric| self.by_metric.get(&metric))
+        else {
+            return Some(0);
+        };
+        let Some((mut lists, mut residual)) = self.plan_select(base, matchers) else {
+            return Some(0);
+        };
+        lists.sort_by_key(|l| l.len());
+        let (walk, others) = lists.split_first().expect("the metric's own list");
+        let mut n = 0usize;
+        for (visited, &id) in walk.iter().enumerate() {
+            if visited == max_candidates {
+                return None;
+            }
+            #[cfg(test)]
+            count_probe::VISITED.with(|v| v.set(v.get() + 1));
+            let h = i64::from(self.hour(id));
+            if (first..=last).contains(&h)
+                && others.iter().all(|l| l.binary_search(&id).is_ok())
+                && self.residual_ok(id, &mut residual, regex_cache).ok()?
+            {
+                n += 1;
+                if n > limit {
+                    return Some(n);
+                }
+            }
+        }
+        Some(n)
+    }
+
     /// The posting lists `matchers` intersect (`base` first) and the
     /// matchers tested per series; `None` when an equality matcher names a
     /// pair no series holds, so nothing matches.
@@ -1147,5 +1197,86 @@ mod tests {
     fn intersect_finds_an_element_at_the_galloping_probe() {
         assert_eq!(intersect(&[1, 2, 5], &[1, 2, 3, 4, 5, 6]), vec![1, 2, 5]);
         assert_eq!(intersect(&[1, 2, 3, 4, 5, 6], &[1, 2, 5]), vec![1, 2, 5]);
+    }
+
+    // Issue #983 part 2, U1 and U2: the count in the window's hours.
+
+    /// `m{job="x", i}` for `i` in `from..to`, newest activity in hour
+    /// `bucket_ms`.
+    fn residents(ix: &mut LabelIndex, from: usize, to: usize, bucket_ms: i64) {
+        for i in from..to {
+            put(
+                ix,
+                1_000_000 + i as u128,
+                "m",
+                bucket_ms,
+                &labels(&[("job", "x"), ("i", &i.to_string())]),
+            );
+        }
+    }
+
+    /// **U1**: only residents whose newest hour is in the window's hours
+    /// count, and the count stops at 257.
+    #[test]
+    fn u1_the_count_takes_only_the_windows_hours() {
+        let hour = 490_000 * H;
+        let window = DataWindow {
+            start_ms: hour - 30 * H,
+            end_ms: hour + 30 * 60_000,
+        };
+        let job = [matcher("job", MatchOp::Eq, "x")];
+        let rc = RegexCache::new(16);
+        // (in the window's last hour, outside it and when, the count, the
+        // candidates visited): the walk stops at the 257th match.
+        for (inside, outside, at, want, visited) in [
+            (300usize, 10usize, hour + 2 * H, Some(257), 257u64),
+            (256, 50, hour + 2 * H, Some(256), 306),
+            // Active only in the hour before the window's first.
+            (256, 1, hour - 31 * H, Some(256), 257),
+        ] {
+            let mut ix = LabelIndex::default();
+            residents(&mut ix, 0, inside, hour);
+            residents(&mut ix, inside, inside + outside, at);
+            count_probe::VISITED.with(|v| v.set(0));
+            assert_eq!(
+                ix.count_in_hours_bounded("m", &job, &rc, window, 10_000, 256),
+                want,
+                "{inside} in the window's hours, {outside} at {}",
+                at - hour
+            );
+            assert_eq!(
+                count_probe::VISITED.with(|v| v.get()),
+                visited,
+                "candidates visited: {inside} in the window's hours, {outside} at {}",
+                at - hour
+            );
+        }
+    }
+
+    /// **U2**: the walk stops after 10,000 candidates with no answer.
+    #[test]
+    fn u2_the_walk_is_bounded() {
+        let hour = 490_000 * H;
+        let window = DataWindow {
+            start_ms: hour - 30 * H,
+            end_ms: hour,
+        };
+        let one = [matcher("i", MatchOp::Re, "5000")];
+        let rc = RegexCache::new(16);
+        for (n, want, visited) in [(10_001usize, None, 10_000u64), (10_000, Some(1), 10_000)] {
+            let mut ix = LabelIndex::default();
+            residents(&mut ix, 0, n, hour);
+            count_probe::VISITED.with(|v| v.set(0));
+            assert_eq!(
+                ix.count_in_hours_bounded("m", &one, &rc, window, 10_000, 256),
+                want,
+                "{n} residents"
+            );
+            assert_eq!(
+                count_probe::VISITED.with(|v| v.get()),
+                visited,
+                "{n} residents"
+            );
+        }
     }
 }

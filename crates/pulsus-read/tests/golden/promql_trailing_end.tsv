@@ -1,0 +1,132 @@
+q=w_sum	route=pushed	[]	71	40a7454aaaaaaaab	2978.6458333333335
+q=w_sum	route=pushed	[]	72	40a7840000000001	3010.0000000000005
+q=w_sum	route=pushed	[]	73	40a7840000000001	3010.0000000000005
+q=w_sum	route=pushed	[]	74	40a7840000000001	3010.0000000000005
+q=w_sum	route=pushed	[]	75	40a7840000000001	3010.0000000000005
+q=w_sum	route=pushed	annotations	([], [])
+q=w_sum	route=pushed	facts	charged 6
+q=w_sum	route=inproc	[]	71	40a7454aaaaaaaab	2978.6458333333335
+q=w_sum	route=inproc	[]	72	40a7840000000001	3010.0000000000005
+q=w_sum	route=inproc	[]	73	40a7840000000001	3010.0000000000005
+q=w_sum	route=inproc	[]	74	40a7840000000001	3010.0000000000005
+q=w_sum	route=inproc	[]	75	40a7840000000001	3010.0000000000005
+q=w_sum	route=inproc	annotations	([], [])
+q=w_sum	route=inproc	facts	charged 144000
+q=w_plain	route=pushed	[("i", "10"), ("job", "x"), ("__name__", "w")]	71	4090540000000000	1045.0
+q=w_plain	route=pushed	[("i", "10"), ("job", "x"), ("__name__", "w")]	72	40a06a0000000000	2101.0
+q=w_plain	route=pushed	[("i", "10"), ("job", "x"), ("__name__", "w")]	73	40a8aa0000000000	3157.0
+q=w_plain	route=pushed	[("i", "10"), ("job", "x"), ("__name__", "w")]	74	40b0750000000000	4213.0
+q=w_plain	route=pushed	[("i", "10"), ("job", "x"), ("__name__", "w")]	75	40b4950000000000	5269.0
+q=w_plain	route=pushed	[("i", "11"), ("job", "x"), ("__name__", "w")]	71	4091d00000000000	1140.0
+q=w_plain	route=pushed	[("i", "11"), ("job", "x"), ("__name__", "w")]	72	40a1e80000000000	2292.0
+q=w_plain	route=pushed	[("i", "11"), ("job", "x"), ("__name__", "w")]	73	40aae80000000000	3444.0
+q=w_plain	route=pushed	[("i", "11"), ("job", "x"), ("__name__", "w")]	74	40b1f40000000000	4596.0
+q=w_plain	route=pushed	[("i", "11"), ("job", "x"), ("__name__", "w")]	75	40b6740000000000	5748.0
+q=w_plain	route=pushed	[("i", "12"), ("job", "x"), ("__name__", "w")]	71	40934c0000000000	1235.0
+q=w_plain	route=pushed	[("i", "12"), ("job", "x"), ("__name__", "w")]	72	40a3660000000000	2483.0
+q=w_plain	route=pushed	[("i", "12"), ("job", "x"), ("__name__", "w")]	73	40ad260000000000	3731.0
+q=w_plain	route=pushed	[("i", "12"), ("job", "x"), ("__name__", "w")]	74	40b3730000000000	4979.0
+q=w_plain	route=pushed	[("i", "12"), ("job", "x"), ("__name__", "w")]	75	40b8530000000000	6227.0
+q=w_plain	route=pushed	[("i", "13"), ("job", "x"), ("__name__", "w")]	71	4094c80000000000	1330.0
+q=w_plain	route=pushed	[("i", "13"), ("job", "x"), ("__name__", "w")]	72	40a4e40000000000	2674.0
+q=w_plain	route=pushed	[("i", "13"), ("job", "x"), ("__name__", "w")]	73	40af640000000000	4018.0
+q=w_plain	route=pushed	[("i", "13"), ("job", "x"), ("__name__", "w")]	74	40b4f20000000000	5362.0
+q=w_plain	route=pushed	[("i", "13"), ("job", "x"), ("__name__", "w")]	75	40ba320000000000	6706.0
+q=w_plain	route=pushed	[("i", "14"), ("job", "x"), ("__name__", "w")]	71	4096440000000000	1425.0
+q=w_plain	route=pushed	[("i", "14"), ("job", "x"), ("__name__", "w")]	72	40a6620000000000	2865.0
+q=w_plain	route=pushed	[("i", "14"), ("job", "x"), ("__name__", "w")]	73	40b0d10000000000	4305.0
+q=w_plain	route=pushed	[("i", "14"), ("job", "x"), ("__name__", "w")]	74	40b6710000000000	5745.0
+q=w_plain	route=pushed	[("i", "14"), ("job", "x"), ("__name__", "w")]	75	40bc110000000000	7185.0
+q=w_plain	route=pushed	[("i", "15"), ("job", "x"), ("__name__", "w")]	71	4097c00000000000	1520.0
+q=w_plain	route=pushed	[("i", "15"), ("job", "x"), ("__name__", "w")]	72	40a7e00000000000	3056.0
+q=w_plain	route=pushed	[("i", "15"), ("job", "x"), ("__name__", "w")]	73	40b1f00000000000	4592.0
+q=w_plain	route=pushed	[("i", "15"), ("job", "x"), ("__name__", "w")]	74	40b7f00000000000	6128.0
+q=w_plain	route=pushed	[("i", "15"), ("job", "x"), ("__name__", "w")]	75	40bdf00000000000	7664.0
+q=w_plain	route=pushed	[("i", "16"), ("job", "x"), ("__name__", "w")]	71	40993c0000000000	1615.0
+q=w_plain	route=pushed	[("i", "16"), ("job", "x"), ("__name__", "w")]	72	40a95e0000000000	3247.0
+q=w_plain	route=pushed	[("i", "16"), ("job", "x"), ("__name__", "w")]	73	40b30f0000000000	4879.0
+q=w_plain	route=pushed	[("i", "16"), ("job", "x"), ("__name__", "w")]	74	40b96f0000000000	6511.0
+q=w_plain	route=pushed	[("i", "16"), ("job", "x"), ("__name__", "w")]	75	40bfcf0000000000	8143.0
+q=w_plain	route=pushed	[("i", "17"), ("job", "x"), ("__name__", "w")]	71	409ab80000000000	1710.0
+q=w_plain	route=pushed	[("i", "17"), ("job", "x"), ("__name__", "w")]	72	40aadc0000000000	3438.0
+q=w_plain	route=pushed	[("i", "17"), ("job", "x"), ("__name__", "w")]	73	40b42e0000000000	5166.0
+q=w_plain	route=pushed	[("i", "17"), ("job", "x"), ("__name__", "w")]	74	40baee0000000000	6894.0
+q=w_plain	route=pushed	[("i", "17"), ("job", "x"), ("__name__", "w")]	75	40c0d70000000000	8622.0
+q=w_plain	route=pushed	[("i", "18"), ("job", "x"), ("__name__", "w")]	71	409c340000000000	1805.0
+q=w_plain	route=pushed	[("i", "18"), ("job", "x"), ("__name__", "w")]	72	40ac5a0000000000	3629.0
+q=w_plain	route=pushed	[("i", "18"), ("job", "x"), ("__name__", "w")]	73	40b54d0000000000	5453.0
+q=w_plain	route=pushed	[("i", "18"), ("job", "x"), ("__name__", "w")]	74	40bc6d0000000000	7277.0
+q=w_plain	route=pushed	[("i", "18"), ("job", "x"), ("__name__", "w")]	75	40c1c68000000000	9101.0
+q=w_plain	route=pushed	[("i", "19"), ("job", "x"), ("__name__", "w")]	71	409db00000000000	1900.0
+q=w_plain	route=pushed	[("i", "19"), ("job", "x"), ("__name__", "w")]	72	40add80000000000	3820.0
+q=w_plain	route=pushed	[("i", "19"), ("job", "x"), ("__name__", "w")]	73	40b66c0000000000	5740.0
+q=w_plain	route=pushed	[("i", "19"), ("job", "x"), ("__name__", "w")]	74	40bdec0000000000	7660.0
+q=w_plain	route=pushed	[("i", "19"), ("job", "x"), ("__name__", "w")]	75	40c2b60000000000	9580.0
+q=w_plain	route=pushed	annotations	([], [])
+q=w_plain	route=pushed	facts	charged 4800
+q=w_plain	route=inproc	[("i", "10"), ("job", "x"), ("__name__", "w")]	71	4090540000000000	1045.0
+q=w_plain	route=inproc	[("i", "10"), ("job", "x"), ("__name__", "w")]	72	40a06a0000000000	2101.0
+q=w_plain	route=inproc	[("i", "10"), ("job", "x"), ("__name__", "w")]	73	40a8aa0000000000	3157.0
+q=w_plain	route=inproc	[("i", "10"), ("job", "x"), ("__name__", "w")]	74	40b0750000000000	4213.0
+q=w_plain	route=inproc	[("i", "10"), ("job", "x"), ("__name__", "w")]	75	40b4950000000000	5269.0
+q=w_plain	route=inproc	[("i", "11"), ("job", "x"), ("__name__", "w")]	71	4091d00000000000	1140.0
+q=w_plain	route=inproc	[("i", "11"), ("job", "x"), ("__name__", "w")]	72	40a1e80000000000	2292.0
+q=w_plain	route=inproc	[("i", "11"), ("job", "x"), ("__name__", "w")]	73	40aae80000000000	3444.0
+q=w_plain	route=inproc	[("i", "11"), ("job", "x"), ("__name__", "w")]	74	40b1f40000000000	4596.0
+q=w_plain	route=inproc	[("i", "11"), ("job", "x"), ("__name__", "w")]	75	40b6740000000000	5748.0
+q=w_plain	route=inproc	[("i", "12"), ("job", "x"), ("__name__", "w")]	71	40934c0000000000	1235.0
+q=w_plain	route=inproc	[("i", "12"), ("job", "x"), ("__name__", "w")]	72	40a3660000000000	2483.0
+q=w_plain	route=inproc	[("i", "12"), ("job", "x"), ("__name__", "w")]	73	40ad260000000000	3731.0
+q=w_plain	route=inproc	[("i", "12"), ("job", "x"), ("__name__", "w")]	74	40b3730000000000	4979.0
+q=w_plain	route=inproc	[("i", "12"), ("job", "x"), ("__name__", "w")]	75	40b8530000000000	6227.0
+q=w_plain	route=inproc	[("i", "13"), ("job", "x"), ("__name__", "w")]	71	4094c80000000000	1330.0
+q=w_plain	route=inproc	[("i", "13"), ("job", "x"), ("__name__", "w")]	72	40a4e40000000000	2674.0
+q=w_plain	route=inproc	[("i", "13"), ("job", "x"), ("__name__", "w")]	73	40af640000000000	4018.0
+q=w_plain	route=inproc	[("i", "13"), ("job", "x"), ("__name__", "w")]	74	40b4f20000000000	5362.0
+q=w_plain	route=inproc	[("i", "13"), ("job", "x"), ("__name__", "w")]	75	40ba320000000000	6706.0
+q=w_plain	route=inproc	[("i", "14"), ("job", "x"), ("__name__", "w")]	71	4096440000000000	1425.0
+q=w_plain	route=inproc	[("i", "14"), ("job", "x"), ("__name__", "w")]	72	40a6620000000000	2865.0
+q=w_plain	route=inproc	[("i", "14"), ("job", "x"), ("__name__", "w")]	73	40b0d10000000000	4305.0
+q=w_plain	route=inproc	[("i", "14"), ("job", "x"), ("__name__", "w")]	74	40b6710000000000	5745.0
+q=w_plain	route=inproc	[("i", "14"), ("job", "x"), ("__name__", "w")]	75	40bc110000000000	7185.0
+q=w_plain	route=inproc	[("i", "15"), ("job", "x"), ("__name__", "w")]	71	4097c00000000000	1520.0
+q=w_plain	route=inproc	[("i", "15"), ("job", "x"), ("__name__", "w")]	72	40a7e00000000000	3056.0
+q=w_plain	route=inproc	[("i", "15"), ("job", "x"), ("__name__", "w")]	73	40b1f00000000000	4592.0
+q=w_plain	route=inproc	[("i", "15"), ("job", "x"), ("__name__", "w")]	74	40b7f00000000000	6128.0
+q=w_plain	route=inproc	[("i", "15"), ("job", "x"), ("__name__", "w")]	75	40bdf00000000000	7664.0
+q=w_plain	route=inproc	[("i", "16"), ("job", "x"), ("__name__", "w")]	71	40993c0000000000	1615.0
+q=w_plain	route=inproc	[("i", "16"), ("job", "x"), ("__name__", "w")]	72	40a95e0000000000	3247.0
+q=w_plain	route=inproc	[("i", "16"), ("job", "x"), ("__name__", "w")]	73	40b30f0000000000	4879.0
+q=w_plain	route=inproc	[("i", "16"), ("job", "x"), ("__name__", "w")]	74	40b96f0000000000	6511.0
+q=w_plain	route=inproc	[("i", "16"), ("job", "x"), ("__name__", "w")]	75	40bfcf0000000000	8143.0
+q=w_plain	route=inproc	[("i", "17"), ("job", "x"), ("__name__", "w")]	71	409ab80000000000	1710.0
+q=w_plain	route=inproc	[("i", "17"), ("job", "x"), ("__name__", "w")]	72	40aadc0000000000	3438.0
+q=w_plain	route=inproc	[("i", "17"), ("job", "x"), ("__name__", "w")]	73	40b42e0000000000	5166.0
+q=w_plain	route=inproc	[("i", "17"), ("job", "x"), ("__name__", "w")]	74	40baee0000000000	6894.0
+q=w_plain	route=inproc	[("i", "17"), ("job", "x"), ("__name__", "w")]	75	40c0d70000000000	8622.0
+q=w_plain	route=inproc	[("i", "18"), ("job", "x"), ("__name__", "w")]	71	409c340000000000	1805.0
+q=w_plain	route=inproc	[("i", "18"), ("job", "x"), ("__name__", "w")]	72	40ac5a0000000000	3629.0
+q=w_plain	route=inproc	[("i", "18"), ("job", "x"), ("__name__", "w")]	73	40b54d0000000000	5453.0
+q=w_plain	route=inproc	[("i", "18"), ("job", "x"), ("__name__", "w")]	74	40bc6d0000000000	7277.0
+q=w_plain	route=inproc	[("i", "18"), ("job", "x"), ("__name__", "w")]	75	40c1c68000000000	9101.0
+q=w_plain	route=inproc	[("i", "19"), ("job", "x"), ("__name__", "w")]	71	409db00000000000	1900.0
+q=w_plain	route=inproc	[("i", "19"), ("job", "x"), ("__name__", "w")]	72	40add80000000000	3820.0
+q=w_plain	route=inproc	[("i", "19"), ("job", "x"), ("__name__", "w")]	73	40b66c0000000000	5740.0
+q=w_plain	route=inproc	[("i", "19"), ("job", "x"), ("__name__", "w")]	74	40bdec0000000000	7660.0
+q=w_plain	route=inproc	[("i", "19"), ("job", "x"), ("__name__", "w")]	75	40c2b60000000000	9580.0
+q=w_plain	route=inproc	annotations	([], [])
+q=w_plain	route=inproc	facts	charged 4800
+q=v_sum	route=pushed	[]	71	4094b82aaaaaaaab	1326.0416666666667
+q=v_sum	route=pushed	[]	72	4094f00000000000	1340.0
+q=v_sum	route=pushed	[]	73	4094f00000000000	1340.0
+q=v_sum	route=pushed	[]	74	4094f00000000000	1340.0
+q=v_sum	route=pushed	[]	75	4094f00000000000	1340.0
+q=v_sum	route=pushed	annotations	([], [])
+q=v_sum	route=pushed	facts	charged 6
+q=v_sum	route=inproc	[]	71	4094b82aaaaaaaab	1326.0416666666667
+q=v_sum	route=inproc	[]	72	4094f00000000000	1340.0
+q=v_sum	route=inproc	[]	73	4094f00000000000	1340.0
+q=v_sum	route=inproc	[]	74	4094f00000000000	1340.0
+q=v_sum	route=inproc	[]	75	4094f00000000000	1340.0
+q=v_sum	route=inproc	annotations	([], [])
+q=v_sum	route=inproc	facts	charged 96000
