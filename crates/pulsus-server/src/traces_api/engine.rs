@@ -43,6 +43,7 @@ async fn engine_for(
     tenant: Tenant,
     statement_prefix: Option<&str>,
     avoid: Option<usize>,
+    explain_only: bool,
 ) -> Result<TraceEngine, ApiError> {
     let pool = serving_pool(state).await?;
     // Issue #114: the consistency-config invariant is already enforced at
@@ -54,6 +55,7 @@ async fn engine_for(
         state.graph_target.clone(),
         tenant,
         avoid,
+        explain_only,
     )
     .map(crate::request_id::tag)
     .map_err(|_| ApiError::PoolUnavailable)?;
@@ -72,9 +74,16 @@ fn trace_engine(
     graph_target: pulsus_read::GraphTargetCache,
     tenant: Tenant,
     avoid: Option<usize>,
+    explain_only: bool,
 ) -> Result<TraceEngine, ChError> {
-    let client = ChClient::from_shared_pool_avoiding(pool, config.query_timeout.0, avoid)
-        .with_consistency(chconfig::consistency_from(config))?;
+    // Issue #914: an explain-only request's client is bound where the next
+    // read would bind, without moving the read rotation, and sends nothing.
+    let client = if explain_only {
+        ChClient::withholding_from_shared_pool(pool, config.query_timeout.0)
+    } else {
+        ChClient::from_shared_pool_avoiding(pool, config.query_timeout.0, avoid)
+    }
+    .with_consistency(chconfig::consistency_from(config))?;
     Ok(
         TraceEngine::new(client, chconfig::trace_read_config_from(config), tenant)
             .with_indexed_attrs(
@@ -95,12 +104,22 @@ pub(super) async fn with_engine<T, F, Fut>(
     state: &AppState,
     tenant: &Tenant,
     statement_prefix: Option<&str>,
-    run: F,
+    mut run: F,
 ) -> Result<T, ApiError>
 where
     F: FnMut(Arc<TraceEngine>) -> Fut,
     Fut: Future<Output = Result<T, ApiError>>,
 {
+    // Issue #914: on a route that answers `X-Pulsus-Explain: only`, one
+    // run on an engine that withholds every statement; what it withheld is
+    // deposited for the answer. No second attempt, no commit.
+    if crate::explain_only::active() {
+        let engine =
+            Arc::new(engine_for(state, tenant.clone(), statement_prefix, None, true).await?);
+        let result = run(Arc::clone(&engine)).await;
+        crate::explain_only::deposit(engine.take_explain_only());
+        return result;
+    }
     let pool = serving_pool(state).await?;
     // `run` is called once per attempt from a closure that returns a
     // future; the lock only spans the call that makes `run`'s future.
@@ -109,10 +128,11 @@ where
     run_read_request(
         &pool,
         move |avoid| async move {
-            let engine = match engine_for(state, tenant.clone(), statement_prefix, avoid).await {
-                Ok(engine) => Arc::new(engine),
-                Err(e) => return Attempt::failed_to_start(e),
-            };
+            let engine =
+                match engine_for(state, tenant.clone(), statement_prefix, avoid, false).await {
+                    Ok(engine) => Arc::new(engine),
+                    Err(e) => return Attempt::failed_to_start(e),
+                };
             let fut = {
                 let mut run = run.lock().unwrap_or_else(|p| p.into_inner());
                 (*run)(Arc::clone(&engine))

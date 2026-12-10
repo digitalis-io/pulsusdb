@@ -1422,6 +1422,13 @@ request-deadline layer's `408` — are not written by this container. They diver
 from the reference, they are pre-existing, and #384 neither changed nor
 covers them (the same boundary #264 drew for §2).
 
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every route of this section but `/api/echo`, and
+on their §8.1 aliases. A search lists the stages `X-Pulsus-Explain: 1` gives before its first statement's rows
+arrive; when that statement is a `search_slice`, `undetermined` holds `statements after these depend on their rows`. So does a trace fetch's
+first statement, a tag-values read answered from a bucket catalogue, and the clustered service graph's first
+read in a process. Each other route's stages are named `trace`, `tags`, `tag_values`, `metrics` or
+`service_graph`.
+
 ### 4.1 Trace fetch
 
 ```
@@ -1886,6 +1893,13 @@ Messages, with their JSON names (proto3 JSON: a field at its default is omitted,
 - **`render`** answers `{"version":1,"flamebearer":{"names","levels","numTicks","maxSelf"},"metadata":{"format":"single","spyName":"","sampleRate","units","name"},"timeline","groups","heatmap":null}`. `flamebearer` is `SelectMergeStacktraces`'s flame graph, `levels` written as integers. `metadata.name` is the type's sample type; `units` and `sampleRate` are `samples` and `1000000000` for `cpu`, `objects` and `100` for `inuse_objects`, `alloc_objects`, `goroutine` and `samples`, else the sample unit and `100`. `timeline` is `{"startTime","samples","durationDelta","watermarks":null}`: `durationDelta` is the window over 1500 points in seconds, at least 15 and rounded as the reference rounds it; `startTime` is `from` aligned down to it, in seconds, and `samples` holds one value per step up to `until` aligned down, 0 where there is none, from the selection's series when there is exactly one, else all 0. The steps start at `from` whatever data the window holds; the reference starts them at the tenant's first profile when the window begins before it, as recorded in [reference-defects-we-do-not-copy.md](reference-defects-we-do-not-copy.md) §50. With `groupBy`, `groups` maps each series' value of the first `groupBy` label, `*` when it has none, to its own timeline, keys in byte order; otherwise `null`. `format=dot` answers the merged profile as a DOT graph, `Content-Type: text/plain; charset=utf-8`: the profile is cut to `max(512, n)` function nodes as the pprof export cuts it ([reference-defects-we-do-not-copy.md](reference-defects-we-do-not-copy.md) §52), nodes tied at the cut kept, so it can keep more, and drawn with at most `n` nodes, `n` the `max-nodes` value when above 0, else 100. A selection with no samples answers `200`, `Content-Type: text/plain` and no body. `groupBy` and `aggregation` are not read.
 - **`render-diff`** answers the `Diff` of the two selections, both trimmed with the one `max-nodes`, as `render`'s object with `"format":"double"`, `timeline` and `groups` `null`, and `leftTicks` and `rightTicks`, each omitted at 0. Two different types are `invalid_argument` `profile types must match`.
 - **`label-values`** answers a JSON array of strings, or `null` when there is none: for `__name__` the profile types' ids over the last hour, for any other label its values over the last hour with no matchers. The reference answers `400` for every label but `__name__`, as recorded in [reference-defects-we-do-not-copy.md](reference-defects-we-do-not-copy.md) §49.
+
+**Explain only.** `X-Pulsus-Explain: only` (§3.7) is accepted on every method and route of this section but
+`SettingsService/Set`, `SettingsService/Delete`, `AdHocProfileService/Upload`, `RecordingRulesService` and
+`VCSService`, on both Connect prefixes. Each request lists its one statement, or none when its window ends before
+the lookback limit or the method reads nothing (`AnalyzeQuery`), and the answer is JSON whatever the request's codec. Its stage is
+named `catalogue`, `merge`, `select_series`, `diff`, `heatmap`, `pprof`, `render`, `stats`, `settings`, `adhoc`
+or `uploads`.
 
 ### 5.1 Pointing the profiles datasource and the exploration app at PulsusDB
 

@@ -42,6 +42,9 @@ pub enum Reply {
     Empty(Vec<(&'static str, &'static str)>),
     /// A `200` result with one `String` column of this name and these rows.
     Strings(&'static str, Vec<String>),
+    /// A `200` result with this header and these rows, already encoded as
+    /// RowBinary (issue #914).
+    Rows(Vec<(&'static str, &'static str)>, Vec<u8>),
 }
 
 /// How a stub answers every request other than `SELECT 1`.
@@ -72,6 +75,19 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// The request's query text exactly as it arrived: the body when it
+    /// has one, else the decoded `query` URL parameter, untrimmed.
+    pub fn text(&self) -> String {
+        if !self.body.is_empty() {
+            return self.body.clone();
+        }
+        self.url_pairs()
+            .into_iter()
+            .find(|(k, _)| k == "query")
+            .map(|(_, v)| v)
+            .unwrap_or_default()
+    }
+
     /// The target's URL parameters, decoded, in order.
     pub fn url_pairs(&self) -> Vec<(String, String)> {
         self.target
@@ -94,6 +110,8 @@ struct Shared {
     script: Mutex<VecDeque<Reply>>,
     requests: Mutex<Vec<String>>,
     recorded: Mutex<Vec<Recorded>>,
+    /// Every request as it arrived, `SELECT 1` included (issue #914).
+    every: Mutex<Vec<Recorded>>,
     arrived: AtomicUsize,
     stop: AtomicBool,
 }
@@ -119,6 +137,7 @@ impl StubServer {
             script: Mutex::new(script),
             requests: Mutex::new(Vec::new()),
             recorded: Mutex::new(Vec::new()),
+            every: Mutex::new(Vec::new()),
             arrived: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
@@ -153,6 +172,12 @@ impl StubServer {
     /// How many requests other than `SELECT 1` arrived.
     pub fn answered(&self) -> usize {
         lock(&self.shared.requests).len()
+    }
+
+    /// Every request, `SELECT 1` included, target and body untrimmed, in
+    /// arrival order (issue #914).
+    pub fn every_request(&self) -> Vec<Recorded> {
+        lock(&self.shared.every).clone()
     }
 
     /// Every request other than `SELECT 1`, target and body, in arrival
@@ -287,6 +312,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
     let mut pending = Vec::new();
     while let Some((query, recorded)) = read_request(&mut sock, shared, &mut pending) {
         shared.arrived.fetch_add(1, Ordering::SeqCst);
+        lock(&shared.every).push(recorded.clone());
         if query == "SELECT 1" {
             if write_result(&mut sock, b"1\n").is_err() {
                 return;
@@ -319,6 +345,11 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
         let sent = match reply {
             Reply::Code(n) => write_code(&mut sock, n),
             Reply::Empty(columns) => write_result(&mut sock, &header(&columns)),
+            Reply::Rows(columns, rows) => {
+                let mut body = header(&columns);
+                body.extend_from_slice(&rows);
+                write_result(&mut sock, &body)
+            }
             Reply::Strings(column, values) => {
                 let mut body = header(&[(column, "String")]);
                 for v in &values {
