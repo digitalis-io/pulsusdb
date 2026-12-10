@@ -1276,6 +1276,42 @@ struct EvalCaches {
 struct NodeMaps {
     matches: HashMap<*const PlanExpr, Box<match_state::MatchNode>>,
     relabels: HashMap<*const PlanExpr, Box<labels::RelabelNode>>,
+    /// Tests only: the steps and hits of nodes dropped before the end
+    /// (match steps, pair hits, relabel steps, relabel hits).
+    #[cfg(test)]
+    retired: [u64; 4],
+}
+
+impl NodeMaps {
+    /// An operand is empty: the step's answer needs no state, and what the
+    /// node kept is dropped, so nothing is held while the operand stays
+    /// empty. A map left with no node gives back its table.
+    fn retire_match(&mut self, expr: &PlanExpr) {
+        if let Some(_node) = self.matches.remove(&(expr as *const PlanExpr)) {
+            #[cfg(test)]
+            {
+                self.retired[0] += _node.steps;
+                self.retired[1] += _node.pair_hits();
+            }
+            if self.matches.is_empty() {
+                self.matches = HashMap::new();
+            }
+        }
+    }
+
+    /// [`NodeMaps::retire_match`] for a `label_replace` node.
+    fn retire_relabel(&mut self, expr: &PlanExpr) {
+        if let Some(_node) = self.relabels.remove(&(expr as *const PlanExpr)) {
+            #[cfg(test)]
+            {
+                self.retired[2] += _node.steps;
+                self.retired[3] += _node.hits();
+            }
+            if self.relabels.is_empty() {
+                self.relabels = HashMap::new();
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1283,6 +1319,10 @@ impl NodeMaps {
     fn add_counts(&self, c: &mut EvalCounts) {
         c.node_entries += (self.matches.len() + self.relabels.len()) as u64;
         c.node_map_capacity += (self.matches.capacity() + self.relabels.capacity()) as u64;
+        c.match_steps += self.retired[0];
+        c.pair_hits += self.retired[1];
+        c.relabel_steps += self.retired[2];
+        c.relabel_hits += self.retired[3];
         for n in self.matches.values() {
             c.match_steps += n.steps;
             c.pair_hits += n.pair_hits();
@@ -1939,6 +1979,115 @@ fn prepare_source<N: Nodes>(
     }
 }
 
+/// [`prepare_subquery`]'s inner evaluation over `inner_grid`: the inner
+/// expression's nested subqueries and step-invariant subtrees, then every
+/// grid point into `acc`.
+#[allow(clippy::type_complexity)]
+fn materialize_inner<N: Nodes>(
+    sq: &SubqueryPlan,
+    (selectors, data, inner_grid, grid_start, lookback_ms): (
+        &[SelectorSpec],
+        &EvalData<'_>,
+        StepGrid<'_>,
+        i64,
+        i64,
+    ),
+    caches: &mut EvalCaches,
+    inner_evals: &mut u64,
+    classifier: &mut crate::plan::StepInvariance<'_>,
+    acc: &mut BTreeMap<SeriesIdentity, (bool, Vec<Sample>)>,
+    nodes: N,
+) -> Result<(), PromqlError> {
+    prepare_subqueries(
+        &sq.inner,
+        selectors,
+        data,
+        inner_grid,
+        lookback_ms,
+        caches,
+        inner_evals,
+        classifier,
+        nodes,
+    )?;
+
+    // Issue #95: freeze the highest step-invariant subtrees INSIDE
+    // this subquery's inner, anchored at `grid_start` — upstream's
+    // `preprocessExprHelper` `SubqueryExpr` arm wraps the invariant
+    // inner in a nested `StepInvariantExpr` evaluated once at
+    // `subqStart` (engine.go:4577-4585 at the pin), which equals this
+    // `grid_start` at every nesting level. The per-grid-point
+    // `eval_step(&sq.inner, …, it)` below then returns the frozen
+    // clone for those marked nodes instead of recomputing. Anchored
+    // at `grid_start`, NOT the outer query start: the outer walk in
+    // `prepare_step_invariant` stops at range sources and never
+    // descends here, so the two anchors never collide.
+    prepare_step_invariant(
+        &sq.inner,
+        selectors,
+        data,
+        grid_start,
+        lookback_ms,
+        caches,
+        classifier,
+        nodes,
+    )?;
+
+    // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
+    // envelope byte-identically to the pre-#83-round-2 `while it <=
+    // maxt_max { …; it += sq.step_ms }` loop when `live` is `None`
+    // (zero allocation — see `GridPoints::Dense`), or only the pruned
+    // live points when `Some`.
+    for it in inner_grid.points() {
+        // Issue #93: one `Relaxed` load per grid point, mirroring the
+        // outer range-step checkpoint above.
+        if caches.cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        *inner_evals += 1;
+        match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, nodes)? {
+            StepValue::Vector(v) => {
+                for s in v {
+                    let mut h = s.h;
+                    // Issue #125 — the pin's `evalSubquery` hint rule
+                    // (`engine.go:2036-2043`): NotCounterReset AND
+                    // CounterReset hints on subquery output samples
+                    // are reset to Unknown, "because we might
+                    // otherwise miss a counter reset happening in
+                    // samples not returned by the subquery, or we
+                    // might over-detect counter resets if the sample
+                    // with a counter reset is returned multiple
+                    // times". Gauge and Unknown pass through.
+                    if let Some(hist) = h.as_mut()
+                        && matches!(
+                            hist.counter_reset_hint,
+                            pulsus_model::CounterResetHint::NotCounterReset
+                                | pulsus_model::CounterResetHint::CounterReset
+                        )
+                    {
+                        hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
+                    }
+                    acc.entry((s.metric_name, s.labels))
+                        .or_insert_with(|| (s.drop_name, Vec::new()))
+                        .1
+                        .push(Sample {
+                            t_ms: it,
+                            v: s.v,
+                            h,
+                        });
+                }
+            }
+            // The vendored parser type-checks subqueries as
+            // instant-vector-only; kept total (defense-in-depth).
+            StepValue::Scalar(_) | StepValue::String(_) => {
+                return Err(PromqlError::Unsupported {
+                    construct: "subquery over a non-vector expression".to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Materializes one subquery over its own grid: the DENSE epoch-anchored
 /// ASCENDING envelope `{ k·step : k·step > mint_min, k·step ≤ maxt_max }`
 /// (a single window when the subquery carries its own `@` — the anchor is
@@ -2028,92 +2177,13 @@ fn prepare_subquery<N: Nodes>(
             },
             None => StepGrid::Dense(inner_envelope),
         };
-        prepare_subqueries(
-            &sq.inner,
-            selectors,
-            data,
-            inner_grid,
-            lookback_ms,
-            caches,
-            inner_evals,
-            classifier,
-            nodes,
-        )?;
-
-        // Issue #95: freeze the highest step-invariant subtrees INSIDE
-        // this subquery's inner, anchored at `grid_start` — upstream's
-        // `preprocessExprHelper` `SubqueryExpr` arm wraps the invariant
-        // inner in a nested `StepInvariantExpr` evaluated once at
-        // `subqStart` (engine.go:4577-4585 at the pin), which equals this
-        // `grid_start` at every nesting level. The per-grid-point
-        // `eval_step(&sq.inner, …, it)` below then returns the frozen
-        // clone for those marked nodes instead of recomputing. Anchored
-        // at `grid_start`, NOT the outer query start: the outer walk in
-        // `prepare_step_invariant` stops at range sources and never
-        // descends here, so the two anchors never collide.
-        prepare_step_invariant(
-            &sq.inner,
-            selectors,
-            data,
-            grid_start,
-            lookback_ms,
-            caches,
-            classifier,
-            nodes,
-        )?;
-
-        // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
-        // envelope byte-identically to the pre-#83-round-2 `while it <=
-        // maxt_max { …; it += sq.step_ms }` loop when `live` is `None`
-        // (zero allocation — see `GridPoints::Dense`), or only the pruned
-        // live points when `Some`.
-        for it in inner_grid.points() {
-            // Issue #93: one `Relaxed` load per grid point, mirroring the
-            // outer range-step checkpoint above.
-            if caches.cancel.is_cancelled() {
-                return Err(PromqlError::Cancelled);
-            }
-            *inner_evals += 1;
-            match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, nodes)? {
-                StepValue::Vector(v) => {
-                    for s in v {
-                        let mut h = s.h;
-                        // Issue #125 — the pin's `evalSubquery` hint rule
-                        // (`engine.go:2036-2043`): NotCounterReset AND
-                        // CounterReset hints on subquery output samples
-                        // are reset to Unknown, "because we might
-                        // otherwise miss a counter reset happening in
-                        // samples not returned by the subquery, or we
-                        // might over-detect counter resets if the sample
-                        // with a counter reset is returned multiple
-                        // times". Gauge and Unknown pass through.
-                        if let Some(hist) = h.as_mut()
-                            && matches!(
-                                hist.counter_reset_hint,
-                                pulsus_model::CounterResetHint::NotCounterReset
-                                    | pulsus_model::CounterResetHint::CounterReset
-                            )
-                        {
-                            hist.counter_reset_hint = pulsus_model::CounterResetHint::Unknown;
-                        }
-                        acc.entry((s.metric_name, s.labels))
-                            .or_insert_with(|| (s.drop_name, Vec::new()))
-                            .1
-                            .push(Sample {
-                                t_ms: it,
-                                v: s.v,
-                                h,
-                            });
-                    }
-                }
-                // The vendored parser type-checks subqueries as
-                // instant-vector-only; kept total (defense-in-depth).
-                StepValue::Scalar(_) | StepValue::String(_) => {
-                    return Err(PromqlError::Unsupported {
-                        construct: "subquery over a non-vector expression".to_string(),
-                    });
-                }
-            }
+        // Issue #964 part 3a: a grid of one point reuses nothing, so it
+        // runs without node state.
+        let args = (selectors, data, inner_grid, grid_start, lookback_ms);
+        if inner_grid.points().nth(1).is_none() {
+            materialize_inner(sq, args, caches, inner_evals, classifier, &mut acc, NoNodes)?;
+        } else {
+            materialize_inner(sq, args, caches, inner_evals, classifier, &mut acc, nodes)?;
         }
         caches.range_query.set(saved_range_query);
     }
@@ -3350,6 +3420,10 @@ fn relabel_step(
     re: &regex::Regex,
 ) -> Result<Vec<InstantSample>, PromqlError> {
     let mut nodes = maps.borrow_mut();
+    if v.is_empty() {
+        nodes.retire_relabel(expr);
+        return Ok(v);
+    }
     let node = nodes.relabels.entry(expr as *const PlanExpr).or_default();
     node.label_replace(v, dst, replacement, src, re)
 }
@@ -3370,6 +3444,11 @@ fn match_vector_step(
     annos: &mut Annotations,
 ) -> Result<Vec<InstantSample>, PromqlError> {
     let mut nodes = maps.borrow_mut();
+    if l.is_empty() || r.is_empty() {
+        // `binop::vector_vector` without fill answers empty here.
+        nodes.retire_match(expr);
+        return Ok(Vec::new());
+    }
     let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
     node.vector_vector(op, bool_modifier, matching, group, l, r, pos, annos)
 }
@@ -3385,6 +3464,10 @@ fn match_set_step(
     r: &[InstantSample],
 ) -> Vec<InstantSample> {
     let mut nodes = maps.borrow_mut();
+    if l.is_empty() || r.is_empty() {
+        nodes.retire_match(expr);
+        return binop::set_op(op, matching, l, r);
+    }
     let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
     node.set_op(op, matching, l, r)
 }
