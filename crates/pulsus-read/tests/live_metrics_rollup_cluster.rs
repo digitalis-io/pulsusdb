@@ -2318,6 +2318,24 @@ async fn cc_cache(f: &Fixture, window_ms: i64) -> Arc<LabelCache> {
     cache
 }
 
+/// A cache over `f` of `window_ms`, each tenant's one pass taken as if it
+/// started at `at`.
+async fn cc_cache_at(f: &Fixture, window_ms: i64, at: i64) -> Arc<LabelCache> {
+    let mut config = cache_config(&f.db);
+    config.window_ms = window_ms;
+    let cache = Arc::new(LabelCache::new(
+        ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+        config,
+    ));
+    for org in CC_TENANTS {
+        cache
+            .refresh_tenant_at_for_test(&cc_tenant(org), at)
+            .await
+            .expect("refresh the tenant");
+    }
+    cache
+}
+
 async fn cc_slot(f: &Fixture) -> Arc<LevelSlot> {
     let slot = Arc::new(LevelSlot::new());
     refresh_levels(&slot, &f.shard1, &f.db, "_dist", Some(CLUSTER_NAME))
@@ -2933,22 +2951,11 @@ async fn cc_corpus() -> (String, String) {
     cc_levels(&wide).await;
     let (slot, wide_slot) = (cc_slot(&f).await, cc_slot(&wide).await);
     let warm = cc_cache(&f, 16 * 24 * HOUR).await;
-    let short = cc_cache(&f, HOUR).await;
-    let swept = count_on(
-        &f.shard1,
-        "SELECT toUInt64(toUnixTimestamp64Milli(now64(3))) AS n",
-    )
-    .await as i64;
-    eprintln!(
-        "compiler corpus: the short cache swept {} s after the anchor, its pass pinned at 60 s",
-        (swept - end) / 1000
-    );
-    // The short cache's last pass at a fixed time after the anchor, not the
-    // clock's: cases 9, 14 and 15 judge their window's end against it, so
-    // each records one decision at every anchor (code review r2).
-    for org in CC_TENANTS {
-        short.warm_for_test(&cc_tenant(org), end + MIN);
-    }
+    // The short cache's one pass as if it ran a minute after the anchor:
+    // its rows, covered edge and last pass all from that time, none from
+    // the clock, so cases 9, 14 and 15 record one decision whenever the
+    // test runs (code review r3).
+    let short = cc_cache_at(&f, HOUR, end + MIN).await;
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
     let mut answers = String::new();
     let mut statements = String::new();

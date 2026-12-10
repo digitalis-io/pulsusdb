@@ -238,7 +238,17 @@ pub(crate) async fn pass_tenant(
     tenant: &Tenant,
     slot: &TenantCache,
 ) -> Result<PassStamp, ChError> {
-    let now_ms = now_unix_ms();
+    pass_tenant_at(client, config, tenant, slot, now_unix_ms()).await
+}
+
+/// [`pass_tenant`] as if the pass started at `now_ms`.
+pub(crate) async fn pass_tenant_at(
+    client: &ChClient,
+    config: &LabelCacheConfig,
+    tenant: &Tenant,
+    slot: &TenantCache,
+    now_ms: i64,
+) -> Result<PassStamp, ChError> {
     let lb = lower_bound_ms(now_ms, config.window_ms);
     let (generation, watermark_ms) = {
         let index = slot.read_index();
