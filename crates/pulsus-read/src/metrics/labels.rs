@@ -1852,6 +1852,40 @@ impl LabelCache {
         })
     }
 
+    /// Issue #980 part 2: how many resident series of `metric_name`
+    /// `matchers` select, counted up to `limit + 1`, when the cache can
+    /// judge a window ending at `window.end_ms`: the cache is built, the
+    /// window ends no earlier than its last pass less the staleness
+    /// tolerance, and every matcher can be evaluated in process. `None`
+    /// otherwise. Moves no counter.
+    pub fn resident_count_upto(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        limit: usize,
+    ) -> Option<usize> {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 {
+                return None;
+            }
+            let tolerance_ms =
+                self.config.ttl.as_millis() as i64 * i64::from(self.config.staleness_multiplier);
+            if window.end_ms.saturating_add(tolerance_ms) < index.sweep_time_ms {
+                return None;
+            }
+            if first_matcher_requiring_re2_authority(matchers).is_some() {
+                return None;
+            }
+            index
+                .count_selected(metric_name, matchers, patterns, limit)
+                .ok()
+        })
+    }
+
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.
     pub fn sweep_time_ms_in(&self, access: Access, tenant: &Tenant) -> Option<i64> {
         let slot = self.slot(tenant, access);
