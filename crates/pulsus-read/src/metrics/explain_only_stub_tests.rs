@@ -1229,3 +1229,229 @@ mod level_ids {
         }
     }
 }
+
+// -- issue #983 part 2: no statement 1 whose answer is thrown away ----------
+
+mod trailing_end {
+    use std::sync::Arc;
+
+    use pulsus_model::{Fingerprint, LabelSet, Tenant};
+
+    use super::super::exec::{MetricQueryParams, MetricsEngine};
+    use super::super::labels::{Access, LabelCache};
+    use super::super::matcher::{DataWindow, LabelMatcher, MatchOp};
+    use super::super::pass_failure_tests::{cache_config, stub_client};
+    use super::super::promql_label_index::LabelIndex;
+    use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::refresh::now_unix_ms;
+    use super::super::stub_server::{Mode, StubServer};
+
+    const HOUR: i64 = 3_600_000;
+    const STEP: i64 = 1_440_000;
+    /// The note of a selector whose statement 1 is skipped.
+    const NOTE: &str = "lookup inside: over 256 resident in the window's hours";
+
+    fn tenant() -> Tenant {
+        Tenant::from_header(None, false).expect("the empty tenant")
+    }
+
+    /// A label cache over `b`, its last pass at `n` and its covered edge
+    /// at `n − 24 h`, holding `m{job="x", i}` for each `(count, newest
+    /// activity)` of `groups`, and listing at most `cap` series.
+    async fn cache(b: &StubServer, n: i64, groups: &[(usize, i64)], cap: usize) -> Arc<LabelCache> {
+        let mut cfg = cache_config();
+        cfg.cache_max_series = cap as u64;
+        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cfg));
+        let mut index = LabelIndex::default();
+        let mut k = 0u128;
+        for &(count, at) in groups {
+            for _ in 0..count {
+                index.apply(Fingerprint::from_raw(8_000_000 + k), "m", at, 0, || {
+                    LabelSet::from_normalized(
+                        [("job", "x".to_string()), ("i", k.to_string())]
+                            .into_iter()
+                            .map(|(k, v)| (k.to_string(), v)),
+                    )
+                    .0
+                });
+                k += 1;
+            }
+        }
+        index.sweep_time_ms = n;
+        index.covered_from_ms = n - 24 * HOUR;
+        index.generation = 1;
+        *cache.tenant_cache(&tenant()).write_index() = index;
+        cache
+    }
+
+    /// `at` floored to its hour.
+    fn hour_of(at: i64) -> i64 {
+        at.div_euclid(HOUR) * HOUR
+    }
+
+    /// What an explain-only engine over `cache` lists for `q` at `p`: the
+    /// statements, and the notes of its `series_resolution` stages.
+    async fn listed(
+        cache: Arc<LabelCache>,
+        q: &str,
+        p: &MetricQueryParams,
+    ) -> (Vec<String>, Vec<String>) {
+        let a = StubServer::start(Mode::Code(60));
+        let e =
+            MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config()).explain_only();
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let got = e
+            .query_explain_only(&tenant(), &expr, p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q}: {err:?}"));
+        let notes = got
+            .explain
+            .stages
+            .iter()
+            .filter(|s| s.name == "series_resolution")
+            .map(|s| s.note.clone().unwrap_or_default())
+            .collect();
+        (got.statements.into_iter().map(|s| s.sql).collect(), notes)
+    }
+
+    /// 30 h at 24 min ending 2 h before the pass at `n`: out of the
+    /// cache's window, its end past the count's tolerance.
+    fn trailing(n: i64) -> MetricQueryParams {
+        MetricQueryParams {
+            start_ms: n - 2 * HOUR - 30 * HOUR,
+            end_ms: n - 2 * HOUR,
+            step_ms: STEP,
+            peer_view: None,
+        }
+    }
+
+    fn statement_one(sent: &[String]) -> usize {
+        sent.iter().filter(|s| s.ends_with("\nLIMIT 257")).count()
+    }
+
+    /// **E1**: 300 residents active in the window's last hour: statement
+    /// 1 is not sent, and the stage says why.
+    #[tokio::test]
+    async fn e1_a_lookup_certain_to_be_spent_is_not_sent() {
+        let n = now_unix_ms();
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
+        let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(n)).await;
+        assert_eq!(statement_one(&sent), 0, "{sent:#?}");
+        assert!(notes.iter().any(|x| x.contains(NOTE)), "{notes:#?}");
+    }
+
+    /// **E2**: the threshold, at routing: 256 residents in the window's
+    /// hours (and 50 newer) send statement 1, as today; 257 do not.
+    #[tokio::test]
+    async fn e2_statement_one_is_sent_up_to_256_in_the_windows_hours() {
+        let n = now_unix_ms();
+        for (inside, sends) in [(256usize, 1usize), (257, 0)] {
+            let b = StubServer::start(Mode::Code(60));
+            let c = cache(
+                &b,
+                n,
+                &[(inside, hour_of(n - 2 * HOUR)), (50, hour_of(n))],
+                1_000,
+            )
+            .await;
+            let (sent, notes) = listed(c, r#"m{job="x"}"#, &trailing(n)).await;
+            assert_eq!(statement_one(&sent), sends, "{inside}: {sent:#?}");
+            assert_eq!(
+                notes.iter().any(|x| x.contains(NOTE)),
+                sends == 0,
+                "{inside}: {notes:#?}"
+            );
+        }
+    }
+
+    /// **E3**: an instant query 2 h before the pass, the cache listing at
+    /// most 200 series of the 300: no statement 1.
+    #[tokio::test]
+    async fn e3_an_instant_query_skips_it_too() {
+        let n = now_unix_ms();
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 200).await;
+        let at = n - 2 * HOUR;
+        let p = MetricQueryParams {
+            start_ms: at,
+            end_ms: at,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let (sent, notes) = listed(c, r#"m{job="x"}"#, &p).await;
+        assert_eq!(statement_one(&sent), 0, "{sent:#?}");
+        assert!(notes.iter().any(|x| x.contains(NOTE)), "{notes:#?}");
+    }
+
+    /// **U3**: no count from a cache never built, nor for a matcher that
+    /// needs ClickHouse's regex engine.
+    #[tokio::test]
+    async fn u3_no_count_without_a_built_cache_or_with_a_server_regex() {
+        let n = now_unix_ms();
+        let w = DataWindow {
+            start_ms: n - 32 * HOUR,
+            end_ms: n - 2 * HOUR,
+        };
+        let job = LabelMatcher {
+            key: "job".to_string(),
+            op: MatchOp::Eq,
+            value: "x".to_string(),
+        };
+        let b = StubServer::start(Mode::Code(60));
+        let cold = Arc::new(LabelCache::new(stub_client(&[&b]).await, cache_config()));
+        assert_eq!(
+            cold.resident_count_in_hours(Access::Serve, &tenant(), "m", &[job], w, 10_000, 256),
+            None,
+            "never built"
+        );
+        let warm = cache(&b, n, &[(300, hour_of(n - 2 * HOUR))], 1_000).await;
+        let server_regex = LabelMatcher {
+            key: "i".to_string(),
+            op: MatchOp::Re,
+            value: r"[\p{Alphabetic}]".to_string(),
+        };
+        assert_eq!(
+            warm.resident_count_in_hours(
+                Access::Serve,
+                &tenant(),
+                "m",
+                &[server_regex],
+                w,
+                10_000,
+                256
+            ),
+            None,
+            "a regex for ClickHouse's engine"
+        );
+    }
+
+    /// **E4**: where the cache counted the selector (128 held, the
+    /// window reaching its pass) statement 1 is sent and the count in the
+    /// window's hours is never taken; where it could not (the end 2 h
+    /// behind) it is taken once.
+    #[tokio::test]
+    async fn e4_a_selector_the_cache_counted_is_not_counted_again() {
+        use super::super::labels::hours_probe;
+        let n = now_unix_ms();
+        for (end, calls) in [(n - 60_000, 0u64), (n - 2 * HOUR, 1)] {
+            let b = StubServer::start(Mode::Code(60));
+            let c = cache(&b, n, &[(128, hour_of(n - 2 * HOUR))], 1_000).await;
+            let p = MetricQueryParams {
+                start_ms: end - 30 * HOUR,
+                end_ms: end,
+                step_ms: STEP,
+                peer_view: None,
+            };
+            hours_probe::CALLS.with(|x| x.set(0));
+            let (sent, _) = listed(c, r#"m{job="x"}"#, &p).await;
+            assert_eq!(statement_one(&sent), 1, "{}: {sent:#?}", n - end);
+            assert_eq!(
+                hours_probe::CALLS.with(|x| x.get()),
+                calls,
+                "counts in the window's hours, the end {} ms behind",
+                n - end
+            );
+        }
+    }
+}

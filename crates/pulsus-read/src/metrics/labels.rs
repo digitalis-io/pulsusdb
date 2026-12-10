@@ -1886,6 +1886,43 @@ impl LabelCache {
         })
     }
 
+    /// Issue #983 part 2: how many resident series of `metric_name` that
+    /// `matchers` select have their newest activity hour in `window`'s
+    /// hours, by [`LabelIndex::count_in_hours_bounded`]: a lower bound on
+    /// statement 1's rows. `None` when the cache was never built or a
+    /// matcher needs ClickHouse's regex engine.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resident_count_in_hours(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        #[cfg(test)]
+        hours_probe::CALLS.with(|c| c.set(c.get() + 1));
+        if first_matcher_requiring_re2_authority(matchers).is_some() {
+            return None;
+        }
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 {
+                return None;
+            }
+            index.count_in_hours_bounded(
+                metric_name,
+                matchers,
+                patterns,
+                window,
+                max_candidates,
+                limit,
+            )
+        })
+    }
+
     /// Issue #980 part 3: the resident series of `metric_name` that
     /// `matchers` select, as `(fingerprint, labels)` sorted by fingerprint,
     /// when the cache can list them for a window ending at `window.end_ms`
@@ -4003,5 +4040,14 @@ mod tests {
             }
             other => panic!("the served read answers in process: {other:?}"),
         }
+    }
+}
+
+/// Issue #983 part 2, tests only: the
+/// [`LabelCache::resident_count_in_hours`] calls on this thread.
+#[cfg(test)]
+pub(crate) mod hours_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }

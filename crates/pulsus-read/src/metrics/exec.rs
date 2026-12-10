@@ -695,6 +695,10 @@ const SPLIT_LOOKUP_MAX_SERIES: u64 = 256;
 /// at most this many series for the selector, or cannot count them.
 const SPLIT_LOOKUP_MAX_HELD: usize = 128;
 
+/// Issue #983 part 2: the most label-cache candidates the count of
+/// residents in a window's hours visits before it gives no answer.
+const SPLIT_LOOKUP_MAX_CANDIDATES: usize = 10_000;
+
 /// Issue #980 part 3: the candidates the label cache walks, at most, when
 /// a stale miss whose window ends after now is asked again at now.
 const REASK_MAX_CANDIDATES: usize = 10_000;
@@ -3174,6 +3178,24 @@ impl MetricsEngine {
             );
             if held.is_some_and(|n| n > SPLIT_LOOKUP_MAX_HELD) {
                 inside.insert(id, "over 128 held");
+                continue;
+            }
+            // Issue #983 part 2: where the cache cannot judge the window's
+            // end, it may still hold more residents active in the window's
+            // hours than statement 1 may return, each one a row statement
+            // 1 returns: its answer would be thrown away, so it is not sent.
+            if held.is_none()
+                && self.resolver.resident_count_in_hours(
+                    self.access,
+                    tenant,
+                    name,
+                    &sel.matchers,
+                    window,
+                    SPLIT_LOOKUP_MAX_CANDIDATES,
+                    SPLIT_LOOKUP_MAX_SERIES as usize,
+                ) == Some(SPLIT_LOOKUP_MAX_SERIES as usize + 1)
+            {
+                inside.insert(id, "over 256 resident in the window's hours");
                 continue;
             }
             let sql = split_lookup_query(
