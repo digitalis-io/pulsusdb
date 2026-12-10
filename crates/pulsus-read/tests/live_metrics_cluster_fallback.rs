@@ -539,15 +539,16 @@ async fn engine_returns_exact_samples_across_shards_via_the_local_product_mode_f
         .expect("query_explained must succeed under the local-product-mode fix");
 
     // Proves the fallback path (not the cache-hit path) actually ran: the
-    // nested-subquery `sample_fetch` shape against the `_dist` series
-    // table, exactly the shape AC3 pins as denied without the fix.
-    let fetch_stage = stage(&explain, "sample_fetch");
-    assert!(
-        fetch_stage.sql.contains("FROM metric_series_dist"),
-        "expected the SqlFallback nested-subquery shape naming metric_series_dist, got: {}",
-        fetch_stage.sql
-    );
+    // selector's lookup (issue #980 part 2) nests the `_dist` series table
+    // inside a `_dist` labels read, exactly the double-distributed shape
+    // AC3 pins as denied without the fix.
     let resolution_stage = stage(&explain, "series_resolution");
+    assert!(
+        resolution_stage.sql.contains("FROM metric_labels_dist")
+            && resolution_stage.sql.contains("FROM metric_series_dist"),
+        "expected the lookup naming metric_series_dist, got: {}",
+        resolution_stage.sql
+    );
     assert!(
         resolution_stage
             .note
@@ -1367,13 +1368,14 @@ async fn a_series_landed_through_two_servers_is_read_whole_by_the_fallback() {
             .await
             .expect("the query answers");
         if fallback {
-            let fetch = stage(&explain, "sample_fetch");
-            assert!(
-                fetch.sql.contains("FROM metric_series_dist"),
-                "{query}: the SqlFallback fetch shape: {}",
-                fetch.sql
-            );
+            // Issue #980 part 2: the selector's lookup reads the series
+            // tables; its read names the series it found.
             let resolution = stage(&explain, "series_resolution");
+            assert!(
+                resolution.sql.contains("FROM metric_series_dist"),
+                "{query}: the lookup: {}",
+                resolution.sql
+            );
             assert!(
                 resolution
                     .note

@@ -16294,6 +16294,13 @@ mod one_raw_statement {
         );
     }
 
+    /// Issue #980 part 2: a selector's lookup, sent before its read when
+    /// the label cache cannot list it.
+    fn is_lookup(query: &str) -> bool {
+        query.starts_with("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
+            && query.contains("\nLIMIT 257")
+    }
+
     fn brief(s: &[LoggedStatement]) -> Vec<String> {
         s.iter()
             .map(|x| x.query.chars().take(160).collect())
@@ -16368,9 +16375,10 @@ mod one_raw_statement {
         h.finish().await;
     }
 
-    /// **R2: a selector the cache cannot list** is one statement, its
-    /// samples and its labels; **R2b**: with no sample in the window, the
-    /// same one statement (issue #904 part 5).
+    /// **R2: a selector the cache cannot list** is its lookup, then one
+    /// statement naming the series it found (issue #980 part 2); **R2b**:
+    /// with no series in the window, its lookup, then the one statement of
+    /// its samples and its labels (issue #904 part 5).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r2_an_unlisted_selector_is_its_pair_then_its_labels() {
         skip_unless_live!();
@@ -16382,10 +16390,13 @@ mod one_raw_statement {
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &p).await;
         record("R2", t, &answer);
         assert!(!answer.is_empty());
-        assert_eq!(s.len(), 1, "R2: {:#?}", brief(&s));
+        assert_eq!(s.len(), 2, "R2: {:#?}", brief(&s));
         assert!(
-            s[0].query.contains("toUInt8(2)") && s[0].query.contains("FROM metric_labels"),
-            "R2: the samples and the labels in one statement: {:#?}",
+            is_lookup(&s[0].query)
+                && s[1].query.contains("UNION ALL")
+                && !s[1].query.contains("FROM metric_labels")
+                && !s[1].query.contains("FROM metric_series"),
+            "R2: the lookup, then the read of the series it found: {:#?}",
             brief(&s)
         );
         let empty = MetricQueryParams {
@@ -16396,18 +16407,21 @@ mod one_raw_statement {
         };
         let (answer, s) = sent(&h, &engine, "cpu_seconds", &empty).await;
         assert!(answer.is_empty(), "R2b: no sample in the window");
-        assert_eq!(s.len(), 1, "R2b: {:#?}", brief(&s));
+        assert_eq!(s.len(), 2, "R2b: {:#?}", brief(&s));
         assert!(
-            s[0].query.contains("toUInt8(2)"),
-            "R2b: the same one statement: {:#?}",
+            is_lookup(&s[0].query)
+                && s[1].query.contains("toUInt8(2)")
+                && s[1].query.contains("FROM metric_labels"),
+            "R2b: the lookup found nothing, so the one statement: {:#?}",
             brief(&s)
         );
         h.finish().await;
     }
 
     /// **R3: an `info()` metadata selector the cache cannot list, under
-    /// its cap**: one statement per selector, the metadata cap checked
-    /// inside its statement (issue #904 part 5).
+    /// its cap**: one statement, the metadata cap checked inside it (issue
+    /// #904 part 5); the other selector is its lookup, then its read
+    /// (issue #980 part 2).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_an_info_selector_is_its_probe_pair_and_labels() {
         skip_unless_live!();
@@ -16425,8 +16439,14 @@ mod one_raw_statement {
             .collect();
         assert_eq!(
             s.len(),
-            2,
-            "R3: one statement per selector {:#?}",
+            3,
+            "R3: ra's lookup and read, target_info's statement {:#?}",
+            brief(&s)
+        );
+        assert_eq!(
+            s.iter().filter(|x| is_lookup(&x.query)).count(),
+            1,
+            "R3: ra's lookup alone {:#?}",
             brief(&s)
         );
         assert_eq!(
@@ -16537,9 +16557,8 @@ mod one_raw_statement {
     /// **R2c (issue #904 part 5): a selector the cache cannot list answers
     /// as a listed one.** Ten float series whose values differ by series
     /// and one native-histogram series: the engine over its cache's cap of
-    /// 5 reads them by the one statement, the unpushed engine by the
-    /// cache's list; the answers are equal, and the first sends one
-    /// statement per query.
+    /// 5 reads them by its lookup and one statement (issue #980 part 2), the
+    /// unpushed engine by the cache's list; the answers are equal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r2c_an_unlisted_selector_answers_as_a_listed_one() {
         skip_unless_live!();
@@ -16573,7 +16592,11 @@ mod one_raw_statement {
                 fallback_notes, listed_notes,
                 "R2c {q}: the two routes' annotations"
             );
-            assert_eq!(s.len(), 1, "R2c {q}: {:#?}", brief(&s));
+            assert!(
+                s.len() == 2 && is_lookup(&s[0].query),
+                "R2c {q}: {:#?}",
+                brief(&s)
+            );
         }
         h.finish().await;
     }

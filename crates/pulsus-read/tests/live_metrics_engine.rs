@@ -2465,7 +2465,8 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
             .stages
             .iter()
             .any(|st| st.name == "series_resolution"
-                && st.note.as_deref() == Some("over 256 series: read with the lookup inside")),
+                && st.note.as_deref()
+                    == Some("OutOfWindow; over 256 series: read with the lookup inside")),
         "{:?}",
         explain.stages
     );

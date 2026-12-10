@@ -3154,6 +3154,11 @@ impl MetricsEngine {
             }
         }
         for (id, stage, rows) in listed {
+            // The note leads with why the cache could not list it.
+            let why = match &resolutions[id] {
+                Some(LabelledResolution::SqlFallback { reason, .. }) => format!("{reason:?}; "),
+                _ => String::new(),
+            };
             let note = match rows {
                 Err(e) => format!("lookup failed: read with the lookup inside ({e})"),
                 Ok(rows) if rows.is_empty() => "no series: read with the lookup inside".to_string(),
@@ -3177,7 +3182,7 @@ impl MetricsEngine {
                 }
             };
             if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-                e.stages[i].note = Some(note);
+                e.stages[i].note = Some(format!("{why}{note}"));
             }
         }
         Ok((originals, inside))

@@ -894,10 +894,10 @@ async fn a_lagging_replica_is_skipped_and_shown() {
 /// while ten more minutes of one of shard 1's series land through its
 /// second replica, until the first replica's copy lags 5 s or more. An
 /// engine on the first replica, push off and the label cache never
-/// refreshed, reads with a label matcher: its sample fetch filters through
-/// the series statement in an `IN` subquery, so it is sent without the lag
-/// guard and reads shard 1's part of `metric_samples` locally, as before
-/// this part.
+/// refreshed, reads with a label matcher. Issue #980 part 2: the selector's
+/// lookup is the two-table statement, sent without the lag guard; the read
+/// that follows names its series, so it carries the guard and reads shard
+/// 1's part of `metric_samples` on the replica that does not lag.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_two_table_statement_keeps_the_local_replica() {
     if skipping() {
@@ -992,12 +992,12 @@ async fn a_two_table_statement_keeps_the_local_replica() {
     let hosts = hosts_reading_local(&f, &comment, &table).await;
     exec(&f.shard1, &format!("SYSTEM START FETCHES {table}")).await;
     assert!(
-        hosts.contains(&h1),
-        "the local replica {h1} read no {table}: {hosts:?}"
+        hosts.contains(&h1b),
+        "the replica that does not lag, {h1b}, read no {table}: {hosts:?}"
     );
     assert!(
-        !hosts.contains(&h1b),
-        "the second replica {h1b} read {table}: {hosts:?}"
+        !hosts.contains(&h1),
+        "the lagging local replica {h1} read {table}: {hosts:?}"
     );
     exec(
         &f.bootstrap,
@@ -1381,9 +1381,10 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
     assert!(failures.is_empty(), "E2:\n{}", failures.join("\n"));
 }
 
-/// **T28 (issue #810): an unlisted selector reads on two shards** in one
-/// statement, under the settings a nested series read needs: a label cache
-/// never refreshed, so the statement nests its ID statement.
+/// **T28 (issue #810): an unlisted selector reads on two shards**: a label
+/// cache never refreshed, so the selector's lookup reads its series under
+/// the settings a nested series read needs, then one statement reads them
+/// (issue #980 part 2).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlisted_selector_reads_on_two_shards() {
     if skipping() {
@@ -1424,7 +1425,11 @@ async fn an_unlisted_selector_reads_on_two_shards() {
         ),
     )
     .await;
-    assert_eq!(sent.len(), 1, "T28: statements {sent:#?}");
+    assert_eq!(sent.len(), 2, "T28: statements {sent:#?}");
+    assert!(
+        sent[0].starts_with("SELECT fingerprint, any(name) AS metric_name"),
+        "T28: the lookup first {sent:#?}"
+    );
     assert!(!cells(&b).is_empty(), "T28: an answer");
     assert_eq!(cells(&a), cells(&b), "T28: as routing off");
 }
@@ -1468,10 +1473,11 @@ async fn delays_on(node: &ChClient, comment: &str) -> Vec<(String, String)> {
 /// **T33 (issue #810, addendum r6): an unlisted selector costs only its own
 /// guard**, and T34, its limit. T63's lagging replica, `a` and `b` of 40
 /// series each, a label cache that lists at most 5 series a selector: over
-/// 3 h `a{s="1"}` is listed and `b` is not, so only `a`'s statement carries
-/// the lag guard, and `a` answers as the replica that does not lag; over
-/// 30 h, past the cache's 24 h window, neither is listed and neither
-/// statement carries it, as before #810.
+/// 3 h `a{s="1"}` is listed and `b` is not; over 30 h, past the cache's
+/// 24 h window, neither is listed. Issue #980 part 2: an unlisted
+/// selector's lookup reads the series tables and carries no lag guard; the
+/// reads that follow name their series and carry it, and `a` answers as
+/// the replica that does not lag.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlisted_selector_costs_only_its_own_guard() {
     if skipping() {
@@ -1546,19 +1552,22 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
         let e = engine(shard1b_config(&f.db), comment.clone()).await;
         let (r, _) = e.query(&tenant, &expr, &p).await.expect("query");
         let sent = delays_on(&f.shard1b, &comment).await;
-        let (b_reads, a_reads): (Vec<_>, Vec<_>) = sent
+        let (lookups, reads): (Vec<_>, Vec<_>) = sent
             .iter()
-            .partition(|(q, _)| q.contains("FROM metric_series"));
+            .partition(|(q, _)| q.starts_with("SELECT fingerprint, any(name) AS metric_name"));
         let carries = |x: &Vec<&(String, String)>| x.iter().all(|(_, d)| d == "5");
         let none = |x: &Vec<&(String, String)>| x.iter().all(|(_, d)| d.is_empty());
+        // T33: `b`'s lookup, then `a`'s and `b`'s reads; T34: both lookups.
+        let want_lookups = if case == "T33" { 1 } else { 2 };
+        if lookups.len() != want_lookups || reads.len() != 2 || !none(&lookups) || !carries(&reads)
+        {
+            failures.push(format!(
+                "{case}: lookups {:?}, reads {:?}",
+                lookups.iter().map(|(_, d)| d).collect::<Vec<_>>(),
+                reads.iter().map(|(_, d)| d).collect::<Vec<_>>()
+            ));
+        }
         if case == "T33" {
-            if a_reads.len() != 1 || b_reads.len() != 1 || !carries(&a_reads) || !none(&b_reads) {
-                failures.push(format!(
-                    "T33: a's statements {:?}, b's {:?}",
-                    a_reads.iter().map(|(_, d)| d).collect::<Vec<_>>(),
-                    b_reads.iter().map(|(_, d)| d).collect::<Vec<_>>()
-                ));
-            }
             // `a` answers as the replica that does not lag.
             let one = parse("last_over_time(a{s=\"1\"}[1m])").expect("parse");
             let near = engine(shard1_config(&f.db), format!("{comment}_near")).await;
@@ -1581,11 +1590,6 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
                     want.keys().collect::<Vec<_>>()
                 ));
             }
-        } else if sent.is_empty() || !none(&sent.iter().collect()) {
-            failures.push(format!(
-                "T34: {:?}",
-                sent.iter().map(|(_, d)| d).collect::<Vec<_>>()
-            ));
         }
     }
     exec(
