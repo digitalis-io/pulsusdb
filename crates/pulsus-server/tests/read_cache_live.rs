@@ -1831,8 +1831,12 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
         .await;
     }
     Server::settle_poll();
-    let refresh = l1.shifted(2 * MINUTE);
-    let ahead = refresh.end > now_ms();
+    // Issue #980 part 3: the refresh ends at least 5 min after now, read
+    // here before the server reads its own clock, so A's selector, a stale
+    // miss ending after now, is asked again at now.
+    let shift =
+        (2 * MINUTE).max((now_ms() + 5 * MINUTE - l1.end).div_euclid(MINUTE) * MINUTE + MINUTE);
+    let refresh = l1.shifted(shift);
     let ra = refresh.send(a.port);
     let rb = refresh.send(b.port);
     assert_eq!(rb.status, 422, "T22: B refuses: {}", rb.body);
@@ -1843,22 +1847,13 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
         "T22: the refresh's result rows on A {:?}",
         result_rows_of(&db, &query_id(&ra)).await
     );
-    if ahead {
-        // Issue #980 part 3: the refresh ends after now, so the label cache,
-        // asked again at now, lists A's selector: the read alone.
-        assert_eq!(sent.len(), 1, "T22: A's statements {sent:#?}");
-        assert!(
-            !sent[0].contains("LIMIT 257"),
-            "T22: A's read, no lookup {sent:#?}"
-        );
-    } else {
-        // Issue #980 part 2: A's selector is looked up first, then read.
-        assert_eq!(sent.len(), 2, "T22: A's statements {sent:#?}");
-        assert!(
-            sent[0].starts_with("SELECT fingerprint, any(name) AS metric_name"),
-            "T22: A's lookup first {sent:#?}"
-        );
-    }
+    // Issue #980 part 3: the label cache, asked again at now, lists A's
+    // selector: the read alone.
+    assert_eq!(sent.len(), 1, "T22: A's statements {sent:#?}");
+    assert!(
+        !sent[0].contains("LIMIT 257"),
+        "T22: A's read, no lookup {sent:#?}"
+    );
     drop(a);
     drop(b);
 }
@@ -2613,9 +2608,12 @@ async fn l28_explain_only_follows_the_cache() {
 // -- issue #980 part 3: a request ending in the future ---------------------
 
 /// The main-built `pulsusdb` the future-end cases compare with, from
-/// `PULSUS_TEST_BASE_BIN`.
-fn base_bin() -> Option<String> {
-    std::env::var("PULSUS_TEST_BASE_BIN").ok()
+/// `PULSUS_TEST_BASE_BIN`. A live run without it fails: the cases have
+/// nothing to compare with.
+fn base_bin() -> String {
+    std::env::var("PULSUS_TEST_BASE_BIN").unwrap_or_else(|_| {
+        panic!("set PULSUS_TEST_BASE_BIN to a main-built pulsusdb (CI builds one)")
+    })
 }
 
 /// A database with the fixture and its histograms, and two servers over
@@ -2656,25 +2654,13 @@ fn same_get(a: &Server, b: &Server, path: &str, what: &str) -> Resp {
     ra
 }
 
-macro_rules! skip_without_base {
-    () => {
-        match base_bin() {
-            Some(bin) => bin,
-            None => {
-                eprintln!("skipping: set PULSUS_TEST_BASE_BIN to a main-built pulsusdb");
-                return;
-            }
-        }
-    };
-}
-
 /// **S1 (issue #980 part 3)**: a range ending 10 min ahead is answered as
 /// the main-built server answers it, and A's repeats are read-cache hits;
 /// a float and histogram sum keeps its info.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s1_a_future_end_is_served_as_main_serves_it() {
     skip_unless_live!();
-    let base = skip_without_base!();
+    let base = base_bin();
     let a_port: u16 = 31_922;
     let b_port: u16 = 31_923;
     let r = rig_against_base(
@@ -2708,7 +2694,7 @@ async fn s1_a_future_end_is_served_as_main_serves_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s2_a_future_regex_name_is_the_same_422() {
     skip_unless_live!();
-    let base = skip_without_base!();
+    let base = base_bin();
     let a_port: u16 = 31_927;
     let b_port: u16 = 31_928;
     let r = rig_against_base(
@@ -2745,7 +2731,7 @@ async fn s2_a_future_regex_name_is_the_same_422() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_the_point_limit_is_the_same_ahead() {
     skip_unless_live!();
-    let base = skip_without_base!();
+    let base = base_bin();
     let a_port: u16 = 31_929;
     let b_port: u16 = 31_957;
     let r = rig_against_base(
@@ -2778,7 +2764,7 @@ async fn s3_the_point_limit_is_the_same_ahead() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s4_discovery_ahead_is_unchanged() {
     skip_unless_live!();
-    let base = skip_without_base!();
+    let base = base_bin();
     let a_port: u16 = 31_958;
     let b_port: u16 = 31_959;
     // `rc_total` has 20 residents per tenant.
