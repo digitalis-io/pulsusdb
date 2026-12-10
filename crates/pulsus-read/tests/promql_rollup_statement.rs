@@ -1373,6 +1373,8 @@ async fn l4_runs(client: &ChClient, db: &str, r: u32) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn l4_every_statement_folds_its_members_in_id_order() {
     skip_unless_live!();
+    // Held throughout, so the CPU gate never runs beside this build.
+    let _quiet = FIXTURE.lock().await;
     let db = DB_L4.name().to_string();
     let bootstrap = ChClient::new(test_config("default"))
         .await
