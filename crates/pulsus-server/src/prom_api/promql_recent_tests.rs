@@ -6097,3 +6097,106 @@ async fn l5_a_request_uses_the_view_its_handler_took() {
     }
     m.finish().await;
 }
+
+// -- issue #989 step 0, C4: the PromQL compiler corpus, from memory ---------
+
+const C4_GOLDEN: &str = include_str!("../../../pulsus-read/tests/golden/promql_compiler/c4.tsv");
+
+/// §3.1's `m_total{job="x",i}` in `org` (`t2` with one more, `g`), 15 s
+/// over the 10 minutes before `t`.
+fn c4_series(org: &str, t: i64) -> Vec<Push> {
+    let pods: &[&str] = if org.is_empty() {
+        &["a", "b", "c", "d", "e", "f"]
+    } else {
+        &["a", "b", "c", "d", "e", "f", "g"]
+    };
+    let k0 = if org.is_empty() { 1 } else { 2 };
+    pods.iter()
+        .enumerate()
+        .map(|(s, i)| Push {
+            metric: "m_total".to_string(),
+            labels: lbl(&[("i", i), ("job", "x")]),
+            floats: (1..=40)
+                .map(|n| {
+                    let v = (n * (k0 + s as i64)) as f64;
+                    (t - 600_000 + n * 15_000, v.to_bits())
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// An instant body with its evaluation time as `T`, and its sha256.
+fn c4_digest(bytes: &[u8]) -> String {
+    let mut v: serde_json::Value = serde_json::from_slice(bytes).expect("a JSON body");
+    if let Some(result) = v["data"]["result"].as_array_mut() {
+        assert!(!result.is_empty(), "a series: {v}");
+        for s in result {
+            s["value"][0] = serde_json::json!("T");
+        }
+    }
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(v.to_string().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// C4's records: two queries in both tenants, each served from memory.
+async fn c4_records() -> Vec<String> {
+    let t = anchor();
+    let mut h = h2(&promql_recent_dbs::C4, 4, now_ms() - 3_600_000).await;
+    let tenant = |org: &str| {
+        let header =
+            (!org.is_empty()).then(|| axum::http::HeaderValue::from_str(org).expect("header"));
+        Tenant::from_header(header.as_ref(), false).expect("a tenant")
+    };
+    for org in ["", "t2"] {
+        push_via(&h.writer, &tenant(org), &c4_series(org, t)).await;
+    }
+    h.settle().await;
+    let cache = h.cache.as_ref().expect("settled");
+    for org in ["", "t2"] {
+        cache.refresh_tenant(&tenant(org)).await.expect("a pass");
+    }
+    let mut out = Vec::new();
+    for q in [
+        r#"m_total{job="x"}"#,
+        r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+    ] {
+        for org in ["", "t2"] {
+            // `served_as` requires the memory route to answer: `served` +1.
+            let body = h.served_as(&tenant(org), q, t).await;
+            out.push(format!(
+                "c4\t{q}\t'{org}'\t{}\tserved",
+                c4_digest(&body.bytes)
+            ));
+        }
+    }
+    h.finish().await;
+    out
+}
+
+/// **C4**: the memory route's answers and outcome are main's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c4_the_memory_route_answers_as_main() {
+    skip_unless_live!();
+    let got = c4_records().await;
+    let want: Vec<&str> = C4_GOLDEN.lines().collect();
+    assert_eq!(got, want, "c4.tsv");
+}
+
+/// Writes `c4.tsv` from this tree's code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "regenerates the corpus file"]
+async fn c4_regenerate() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let out = c4_records().await;
+    std::fs::write(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../pulsus-read/tests/golden/promql_compiler/c4.tsv"
+        ),
+        out.join("\n") + "\n",
+    )
+    .expect("write c4.tsv");
+}

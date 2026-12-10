@@ -496,3 +496,44 @@ async fn regenerate() {
     );
     std::fs::write(path, corpus().await).expect("write c1.txt");
 }
+
+/// **U0**: every corpus file is the one its digest in `SHA256SUMS` names,
+/// so a file cannot be edited without its digest.
+#[test]
+fn compiler_corpus_pins_its_files() {
+    use sha2::Digest;
+    let files: [(&str, &[u8]); 5] = [
+        (
+            "c1.txt",
+            include_bytes!("../../tests/golden/promql_compiler/c1.txt"),
+        ),
+        (
+            "c2_answers.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c2_answers.tsv"),
+        ),
+        (
+            "c2_statements.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c2_statements.tsv"),
+        ),
+        (
+            "c3.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c3.tsv"),
+        ),
+        (
+            "c4.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c4.tsv"),
+        ),
+    ];
+    let sums = include_str!("../../tests/golden/promql_compiler/SHA256SUMS");
+    assert_eq!(sums.lines().count(), files.len(), "one digest a file");
+    for (name, bytes) in files {
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            sums.lines().any(|l| l == format!("{digest}  {name}")),
+            "{name}: its digest {digest} is not in SHA256SUMS"
+        );
+    }
+}
