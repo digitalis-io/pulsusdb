@@ -1893,6 +1893,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-read --test live_metrics_rollup_cluster
 
+      # Issue #983 part 1: a long-range level statement names its series
+      # once; answers held to today's on the 2-shard fixture.
+      - name: Live PromQL level IDs cluster tests
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-read --test promql_level_ids
+
       # Issue #778 part 1: the read cache's replica-lag gate, with fetches
       # stopped on shard 1's second replica.
       - name: Live read cache cluster tests

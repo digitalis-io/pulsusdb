@@ -29,8 +29,8 @@ use pulsus_model::{Fingerprint, FpLiteral, LabelSet, Tenant};
 use pulsus_promql::Grouping;
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
 use pulsus_read::metrics::grouped_sql::{
-    BuiltCut, Counts, LevelRead, SideSeries, SideSql, level_aggregate_fetch, members_known,
-    series_steps,
+    BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, SideSeries, SideSql, level_aggregate_fetch,
+    level_members, members_known, range_agg_expression, series_steps,
 };
 use pulsus_read::metrics::rollup::hist_part;
 use pulsus_read::metrics::sample_sql::render_fingerprint_list;
@@ -131,6 +131,23 @@ where
         out.push(row.expect("decode"));
     }
     out
+}
+
+/// [`rows`], an error returned rather than raised, so a statement the
+/// server refuses is one failure among the rest.
+async fn try_rows<R>(client: &ChClient, sql: &str) -> Result<Vec<R>, String>
+where
+    R: pulsus_clickhouse::ChRow,
+{
+    let mut stream = client
+        .query_stream::<R>(sql, &QuerySettings::new())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        out.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
 }
 
 /// The database with the plan's fixture (section 5.5) and `_dist` tables
@@ -375,6 +392,96 @@ impl Case {
     }
 }
 
+/// Issue #983: one case's level statement, with its IDs named once
+/// (`ids_once`) or as today: the members, the list and `hist_n`'s names as
+/// the engine gives them for each.
+fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let mut known: Vec<(u128, LabelSet)> = c
+        .series
+        .iter()
+        .map(|&n| {
+            let (inst, cpu, mode) = (n / 128, (n / 8) % 16, (n % 8) as usize);
+            (
+                fx.fps[&n],
+                LabelSet::from_verbatim([
+                    ("cpu".to_string(), cpu.to_string()),
+                    ("instance".to_string(), format!("i{inst}")),
+                    ("job".to_string(), "node".to_string()),
+                    ("mode".to_string(), MODES[mode].to_string()),
+                ]),
+            )
+        })
+        .collect();
+    known.sort_by_key(|(fp, _)| *fp);
+    let lits: Vec<FpLiteral> = known
+        .iter()
+        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+        .collect();
+    let pairs: Vec<(FpLiteral, &LabelSet)> = lits
+        .iter()
+        .cloned()
+        .zip(known.iter().map(|(_, l)| l))
+        .collect();
+    let members = if ids_once {
+        level_members(&pairs, c.grouping.as_ref())
+    } else {
+        members_known(&pairs)
+    };
+    let list = render_fingerprint_list(&lits);
+    let start = fx.end - c.back;
+    let (lo, hi) = (start - c.range, start + i64::from(c.n - 1) * c.step);
+    let suffix = if c.dist { "_dist" } else { "" };
+    let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
+    let hist_table = format!("metric_hist_samples{suffix}");
+    let names = if ids_once {
+        LEVEL_IDS_SET.to_string()
+    } else {
+        list.clone()
+    };
+    let hist_where = format!("org_id = '' AND ({})", hist_part(&names, (lo, hi)));
+    let side = SideSql {
+        tenant: &tenant,
+        samples_table: "metric_samples",
+        labels_table: "metric_labels",
+        series: SideSeries::Known {
+            list: &list,
+            members: &members,
+        },
+        metric_name: "node_cpu_seconds_total",
+        func: c.func,
+        range_ms: c.range,
+        scale: c.scale,
+        window: (lo, hi),
+        level: Some(LevelRead {
+            table: &table,
+            res_ms: c.res,
+            served: (lo, hi),
+            built: (c.n > 1).then_some(BuiltCut {
+                shard: if c.dist { "_shard_num" } else { "1" },
+                shards: 1,
+            }),
+        }),
+    };
+    let grid = Grid {
+        start_ms: start,
+        step_ms: c.step,
+        points: c.n,
+        lookback_ms: 300_000,
+    };
+    level_aggregate_fetch(
+        &side,
+        &hist_table,
+        c.grouping.as_ref(),
+        grid,
+        c.op,
+        &Counts {
+            hist_where: Some(&hist_where),
+        },
+        ids_once,
+    )
+}
+
 /// The two statements of one case: `(before, after)`, the whole statement
 /// and the level side's steps of each.
 struct Rendered {
@@ -458,6 +565,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
         &Counts {
             hist_where: Some(&hist_where),
         },
+        false,
     );
     let steps_after = series_steps(&side, grid);
     let steps_before = before::series_steps(&side, grid);
@@ -658,6 +766,65 @@ async fn the_level_statement_answers_as_before() {
         eprintln!("D1 {state}: 68 cases, {data_rows} data rows");
     }
     assert!(failures.is_empty(), "D1:\n{}", failures.join("\n"));
+}
+
+/// **Issue #983 (plan section 7.2): the statement that names its IDs
+/// once answers as today's.** Each fixed case, and an `increase` whose
+/// range is not a whole number of 720 s buckets (`[30m]` read as 36 min,
+/// so `scale` is set), runs whole on both texts: the same rows, ordered,
+/// the same values to the bit. Both fixtures.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_level_statement_answers_the_same_with_its_ids_once() {
+    skip_unless_live!();
+    let guard = fixtures().await;
+    let mut all: Vec<Case> = cases().into_iter().map(|(c, _)| c).collect();
+    all.push(Case {
+        func: PushedRangeFn::Increase,
+        scale: Some(30.0 * MIN as f64 / (3 * T) as f64),
+        ..Case::new(edge(), T, 3 * T, 48 * HOUR, T, 241)
+    });
+    let mut failures = Vec::new();
+    for fx in guard.iter() {
+        let state = fx.state;
+        for (i, c) in all.iter().enumerate() {
+            let case = i + 1;
+            let ordered = |s: &str| {
+                format!(
+                    "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
+                )
+            };
+            let today: Vec<AggRow> =
+                rows(&fx.client, &ordered(&level_statement(fx, c, false))).await;
+            let once: Vec<AggRow> =
+                match try_rows(&fx.client, &ordered(&level_statement(fx, c, true))).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        failures.push(format!("{state} case {case}: with the IDs once: {e}"));
+                        continue;
+                    }
+                };
+            if today != once {
+                let first = today
+                    .iter()
+                    .zip(&once)
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(today.len().min(once.len()));
+                failures.push(format!(
+                    "{state} case {case}: {} rows today, {} with the IDs once; first difference at row {first}: {:?} / {:?}",
+                    today.len(),
+                    once.len(),
+                    today.get(first),
+                    once.get(first)
+                ));
+            }
+            if case == all.len() && today.iter().filter(|x| !sentinel(&x.gid)).count() == 0 {
+                failures.push(format!(
+                    "{state} case {case}: the increase case has no data row"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "IDs once:\n{}", failures.join("\n"));
 }
 
 /// The named queries of the plan's section 5.1, on local tables (`dist`
@@ -1133,4 +1300,319 @@ async fn gate(fx: &Fixture) -> (Vec<String>, Vec<String>) {
         table.push(line);
     }
     (failures, table)
+}
+
+// ------------------------------------------- issue #983, L4: the fold order
+
+static DB_L4: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_promql_rollup_statement_l4");
+
+/// The first level's view statement as an insert over `(lo, hi]`: its
+/// `plan` scalar replaced by the literal interval (`live_metrics_rollup.rs`).
+fn l4_first_level_insert(ctx: &RenderCtx, lo: i64, hi: i64) -> String {
+    let first = ctx.rollup_levels[0];
+    let head = format!(
+        "CREATE MATERIALIZED VIEW {}.metric_samples_{first}s_mv",
+        ctx.db
+    );
+    let view = pulsus_schema::rendered_statements(ctx)
+        .into_iter()
+        .find(|s| s.starts_with(&head))
+        .expect("the first level's view");
+    let body = &view[view.find("AS WITH ").expect("AS WITH") + 3..];
+    let start = body
+        .find("(SELECT (lo, hi, lo < hi) FROM (")
+        .expect("the plan scalar");
+    let end = body[start..].find(") AS plan,").expect("the plan alias") + start;
+    format!(
+        "INSERT INTO {}.metric_samples_{first}s\n{}(toInt64({lo}), toInt64({hi}), true{}",
+        ctx.db,
+        &body[..start],
+        &body[end..]
+    )
+}
+
+/// Level `r`'s view statement as an insert, its run capped at the end of
+/// the day rather than ten buckets on (`live_metrics_rollup.rs`).
+fn l4_later_level_insert(ctx: &RenderCtx, r: u32) -> String {
+    let head = format!("CREATE MATERIALIZED VIEW {}.metric_samples_{r}s_mv", ctx.db);
+    let view = pulsus_schema::rendered_statements(ctx)
+        .into_iter()
+        .find(|s| s.starts_with(&head))
+        .expect("the level's view");
+    let body = &view[view.find("AS WITH ").expect("AS WITH") + 3..];
+    let cap = format!(", b + 9 * {r}000)");
+    assert_eq!(body.matches(&cap).count(), 1, "the 10-bucket cap, once");
+    format!(
+        "INSERT INTO {}.metric_samples_{r}s\n{}",
+        ctx.db,
+        body.replacen(&cap, ", (intDiv(b - 1, 86400000) + 1) * 86400000)", 1)
+    )
+}
+
+/// Level `r`'s run rows.
+async fn l4_runs(client: &ChClient, db: &str, r: u32) -> String {
+    rows::<StrRow>(
+        client,
+        &format!("SELECT toString(count()) AS s FROM {db}.metric_samples_{r}s WHERE kind = 1"),
+    )
+    .await
+    .remove(0)
+    .s
+}
+
+/// **L4 (issue #983): the fold order.** Six series rising `i × 60` a
+/// sample, and 300 with samples only before the window; the 720 s level
+/// built. Each statement — the Known side (all 306 IDs) and the Ids side,
+/// each with its IDs named once and as today — has its `sum` replaced by a
+/// fold that writes each member's rounded rate as one decimal digit, in
+/// the order the statement folds them. Every step must read 526341: the
+/// members in ID order, `i` = 1, 4, 3, 6, 2, 5. Rank by label gives
+/// 654321, reverse ID order 143625. Today's text passes, deliberately: it
+/// is the reference.
+#[tokio::test(flavor = "multi_thread")]
+async fn l4_every_statement_folds_its_members_in_id_order() {
+    skip_unless_live!();
+    // Held throughout, so the CPU gate never runs beside this build.
+    let _quiet = FIXTURE.lock().await;
+    let db = DB_L4.name().to_string();
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    let ctx = RenderCtx {
+        rollup_levels: pulsus_schema::DEFAULT_ROLLUP_LEVELS.to_vec(),
+        rollup_ranges: pulsus_schema::DEFAULT_ROLLUP_RANGES.to_vec(),
+        ..RenderCtx::for_tests(&db, 30)
+    };
+    drop_database(&bootstrap, &db).await;
+    run_init(&bootstrap, &ctx).await.expect("run_init");
+    for r in &ctx.rollup_levels {
+        let view = format!("{db}.metric_samples_{r}s_mv");
+        exec(&bootstrap, &format!("SYSTEM WAIT VIEW {view}")).await;
+        exec(&bootstrap, &format!("SYSTEM STOP VIEW {view}")).await;
+        exec(
+            &bootstrap,
+            &format!("TRUNCATE TABLE {db}.metric_samples_{r}s"),
+        )
+        .await;
+        exec(
+            &bootstrap,
+            &format!("TRUNCATE TABLE IF EXISTS {db}.metric_samples_{r}s_stage"),
+        )
+        .await;
+    }
+    let client = ChClient::new(test_config(&db)).await.expect("connect");
+    // T: the database clock floored to the hour, minus 1 h.
+    let t: i64 = rows::<StrRow>(
+        &client,
+        &format!(
+            "SELECT toString(intDiv(toUnixTimestamp64Milli(now64(3)), {HOUR}) * {HOUR} - {HOUR}) AS s"
+        ),
+    )
+    .await
+    .remove(0)
+    .s
+    .parse()
+    .expect("T");
+    let lo = t - 32 * HOUR;
+    // L1's fingerprint rule (`d983_land`). Samples at lo + 60 s × n,
+    // n in (n0, n1]: the six over (T − 26 h, T], the 300 over
+    // (T − 32 h, T − 28 h].
+    let fp = "bitOr(bitShiftLeft(toUInt128(bitShiftRight(cityHash64(metric), 32)), 96), \
+              bitAnd(bitOr(bitShiftLeft(toUInt128(cityHash64(buf)), 64), toUInt128(xxHash64(buf))), \
+                     toUInt128('79228162514264337593543950335')))";
+    exec(
+        &client,
+        &format!(
+            "CREATE TABLE {db}.o983 ENGINE = Memory AS \
+             SELECT metric, i, rise, n0, n1, concat('{{\"i\":\"', i, '\"}}') AS labels, \
+                    concat(metric, unhex('FF'), 'i', unhex('FF'), i, unhex('FF')) AS buf, {fp} AS fp FROM ( \
+               SELECT 'o983_total' AS metric, toString(number + 1) AS i, toFloat64(60 * (number + 1)) AS rise, \
+                      toInt64(360) AS n0, toInt64(1920) AS n1 FROM numbers(6) \
+               UNION ALL SELECT 'o983_total', concat('f', toString(number + 1)), 1., toInt64(0), toInt64(240) \
+                 FROM numbers(300))"
+        ),
+    )
+    .await;
+    exec(
+        &client,
+        &format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                    toInt64({lo}) + toInt64(h.number) * {HOUR} + 1000, labels, 0 \
+             FROM {db}.o983, numbers(32) AS h \
+             WHERE (toInt64(h.number) + 1) * {HOUR} > n0 * 60000 AND toInt64(h.number) * {HOUR} < n1 * 60000"
+        ),
+    )
+    .await;
+    exec(
+        &client,
+        &format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, toInt64({lo}) + n * 60000, rise * toFloat64(n) \
+             FROM {db}.o983, (SELECT toInt64(number) + 1 AS n FROM numbers(1920)) AS s \
+             WHERE n > n0 AND n <= n1"
+        ),
+    )
+    .await;
+    let mut a = lo;
+    while a < t {
+        exec(&client, &l4_first_level_insert(&ctx, a, a + HOUR)).await;
+        a += HOUR;
+    }
+    let later = l4_later_level_insert(&ctx, 720);
+    let mut before = l4_runs(&client, &db, 720).await;
+    for _ in 0..100 {
+        exec(&client, &later).await;
+        let now = l4_runs(&client, &db, 720).await;
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+
+    // The 306 series, by ID.
+    let ids: Vec<(u128, String)> = rows::<FpRow>(
+        &client,
+        &format!("SELECT toUInt64(0) AS n, concat(toString(fp), ' ', i) AS fp FROM {db}.o983"),
+    )
+    .await
+    .into_iter()
+    .map(|r| {
+        let (fp, i) = r.fp.split_once(' ').expect("fp and i");
+        (fp.parse::<u128>().expect("an ID"), i.to_string())
+    })
+    .collect::<std::collections::BTreeMap<_, _>>()
+    .into_iter()
+    .collect();
+    assert_eq!(ids.len(), 306, "306 series");
+    let six: Vec<&str> = ids
+        .iter()
+        .filter(|(_, i)| !i.starts_with('f'))
+        .map(|(_, i)| i.as_str())
+        .collect();
+    assert_eq!(six, ["1", "4", "3", "6", "2", "5"], "the six, by ID");
+    assert!(
+        ids.iter()
+            .find(|(_, i)| i == "1")
+            .is_some_and(|(fp, _)| fp.to_string().starts_with("32948318")),
+        "the plan's IDs: {ids:?}"
+    );
+    let sets: Vec<LabelSet> = ids
+        .iter()
+        .map(|(_, i)| LabelSet::from_verbatim([("i".to_string(), i.clone())]))
+        .collect();
+    let lits: Vec<FpLiteral> = ids
+        .iter()
+        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+        .collect();
+    let pairs: Vec<(FpLiteral, &LabelSet)> = lits.iter().cloned().zip(sets.iter()).collect();
+    let list = render_fingerprint_list(&lits);
+
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let step = 1_440_000;
+    let start = t - 20 * HOUR;
+    let window = (start - step, t);
+    let ids_sql = pulsus_read::metrics::sql::historical_series_subquery(
+        &tenant,
+        "metric_series",
+        "metric_labels",
+        "o983_total",
+        pulsus_read::metrics::matcher::DataWindow {
+            start_ms: window.0,
+            end_ms: window.1,
+        },
+        &[],
+    );
+    let grid = Grid {
+        start_ms: start,
+        step_ms: step,
+        points: 51,
+        lookback_ms: 300_000,
+    };
+    let fold =
+        "  arraySum(arrayMap((x, j) -> round(x) * pow(10, j - 1), vs, arrayEnumerate(vs))) AS agg";
+    let sum = range_agg_expression(RangeAggOp::Sum);
+    let mut failures = Vec::new();
+    for known in [true, false] {
+        for ids_once in [true, false] {
+            let members = if ids_once {
+                level_members(&pairs, None)
+            } else {
+                members_known(&pairs)
+            };
+            let (series, names) = if known {
+                (
+                    SideSeries::Known {
+                        list: &list,
+                        members: &members,
+                    },
+                    list.clone(),
+                )
+            } else {
+                (SideSeries::Ids { ids: &ids_sql }, format!("\n{ids_sql}\n"))
+            };
+            let names = if ids_once {
+                LEVEL_IDS_SET.to_string()
+            } else {
+                names
+            };
+            let hist_where = format!("org_id = '' AND ({})", hist_part(&names, window));
+            let side = SideSql {
+                tenant: &tenant,
+                samples_table: "metric_samples",
+                labels_table: "metric_labels",
+                series,
+                metric_name: "o983_total",
+                func: PushedRangeFn::Rate,
+                range_ms: step,
+                scale: None,
+                window,
+                level: Some(LevelRead {
+                    table: "metric_samples_720s",
+                    res_ms: 720_000,
+                    served: window,
+                    built: Some(BuiltCut {
+                        shard: "1",
+                        shards: 1,
+                    }),
+                }),
+            };
+            let sql = level_aggregate_fetch(
+                &side,
+                "metric_hist_samples",
+                None,
+                grid,
+                RangeAggOp::Sum,
+                &Counts {
+                    hist_where: Some(&hist_where),
+                },
+                ids_once,
+            );
+            let label = format!("known {known}, ids_once {ids_once}");
+            assert_eq!(sql.matches(&sum).count(), 1, "{label}: the sum, once");
+            let sql = sql.replacen(&sum, fold, 1);
+            let got: Result<Vec<StrRow>, String> = try_rows(
+                &client,
+                &format!(
+                    "SELECT concat(toString(count()), ' ', toString(countIf(agg = 526341)), ' ', \
+                            toString(groupUniqArray(toString(agg)))) AS s \
+                     FROM (\n{sql}\n) WHERE NOT (length(gid) = 1 AND gid[1].1 = '')"
+                ),
+            )
+            .await;
+            let got = match got {
+                Ok(r) => r[0].s.clone(),
+                Err(e) => {
+                    failures.push(format!("{label}: {e}"));
+                    continue;
+                }
+            };
+            if !got.starts_with("51 51 ") {
+                failures.push(format!("{label}: steps, steps at 526341, values: {got}"));
+            }
+        }
+    }
+    drop_database(&bootstrap, &db).await;
+    assert!(failures.is_empty(), "L4:\n{}", failures.join("\n"));
 }

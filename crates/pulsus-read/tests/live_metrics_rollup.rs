@@ -7182,12 +7182,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let mut sum_answers = None;
     let mut count_answer = None;
     // The pushed statements' whole text: the query log keeps only the
-    // first 100,000 characters, before the members.
-    let mut full: Vec<String> = Vec::new();
+    // first 100,000 characters, before the members. Each with whether its
+    // node groups.
+    let mut full: Vec<(bool, String)> = Vec::new();
     for q in [sum_q, "sum by (k1) (rate(w904_total[5m]))", count_q] {
         let (a, b, f) = pushed_against_in_process(&on, &off, q, &p).await;
         failures.extend(f);
-        full.extend(a.pushed().iter().map(|s| s.to_string()));
+        full.extend(a.pushed().iter().map(|s| (q != sum_q, s.to_string())));
         if q == sum_q {
             sum_answers = Some((a, b));
         } else if q == count_q {
@@ -7208,7 +7209,9 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ));
     }
 
-    // (c) one statement per aggregate, each with the JSON members.
+    // (c) one statement per aggregate; the grouped ones with the JSON
+    // members, and (issue #983) the ungrouped ones with their IDs named
+    // once, as `level_ids`, and no members.
     let (ratio, _, f) = pushed_against_in_process(
         &on,
         &off,
@@ -7217,7 +7220,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     )
     .await;
     failures.extend(f);
-    full.extend(ratio.pushed().iter().map(|s| s.to_string()));
+    full.extend(ratio.pushed().iter().map(|s| (false, s.to_string())));
     let sent = statements(&built.admin, &comment).await;
     if sent.len() != 5 || full.len() != 5 {
         failures.push(format!(
@@ -7226,9 +7229,18 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
             full.len()
         ));
     }
-    if let Some(q) = full.iter().find(|q| !q.contains(json_members)) {
+    if let Some((_, q)) = full.iter().find(|(g, q)| *g && !q.contains(json_members)) {
         failures.push(format!(
-            "(c) a statement without the JSON members: {}",
+            "(c) a grouped statement without the JSON members: {}",
+            q.lines().next().unwrap_or("")
+        ));
+    }
+    if let Some((_, q)) = full
+        .iter()
+        .find(|(g, q)| !*g && (q.contains(json_members) || q.matches("AS level_ids").count() != 1))
+    {
+        failures.push(format!(
+            "(c) an ungrouped statement with members or without one `level_ids`: {}",
             q.lines().next().unwrap_or("")
         ));
     }
@@ -7264,7 +7276,8 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
 
     // (e) listed, under the member limit, past the series-steps limit:
-    // pushed in one statement.
+    // pushed in one statement, ungrouped, so (issue #983) with its IDs
+    // named once and no members.
     let c_e = format!("{db}_w904e_{}", now_ms());
     let e_engine = built.pushed_engine(Some(&c_e)).await;
     let e_q = "sum(rate(w904_total{k2!=\"b0\"}[5m]))";
@@ -7274,9 +7287,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     // the first 100,000 characters, before them.
     let sent = statements(&built.admin, &c_e).await;
     let e_pushed = e_on.pushed();
-    if sent.len() != 1 || e_pushed.len() != 1 || !e_pushed[0].contains(json_members) {
+    if sent.len() != 1
+        || e_pushed.len() != 1
+        || e_pushed[0].contains(json_members)
+        || e_pushed[0].matches("AS level_ids").count() != 1
+    {
         failures.push(format!(
-            "(e) {} statements, {} pushed, want 1 with the JSON members",
+            "(e) {} statements, {} pushed, want 1 with one `level_ids` and no members",
             sent.len(),
             e_pushed.len()
         ));
@@ -8158,3 +8175,410 @@ async fn a_kept_node_is_refused_as_before() {
 /// T81's charge: what the query charged before the lookup (issue #980
 /// part 2), the cap at which it is answered.
 const T81_CHARGE: u64 = 3_903;
+
+// ------------------------------------- issue #983, T1: the text cap judges
+// the statement sent
+
+static DB_T1A: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_t1a");
+static DB_T1B: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_t1b");
+
+/// T1's cap on the statement text.
+const T1_CAP: usize = 100_000;
+
+/// T1's series: `(metric, count, labels)`, `labels` a ClickHouse
+/// expression over `number`, the series' index. Each series has an ID of
+/// its own, samples every 60 s over `(lo, hi]` and one registration an
+/// hour.
+fn t1_land(db: &str, lo: i64, hi: i64, series: &[(&str, u64, &str)]) -> Vec<String> {
+    let mut out = vec![format!(
+        "CREATE TABLE {db}.t983_series (metric String, i UInt64, labels String, fp UInt128) ENGINE = Memory"
+    )];
+    for (metric, n, labels) in series {
+        out.push(format!(
+            "INSERT INTO {db}.t983_series SELECT '{metric}', number, {labels}, \
+             bitOr(bitShiftLeft(toUInt128(cityHash64('{metric}')), 64), toUInt128(cityHash64('{metric}', number))) \
+             FROM numbers({n})"
+        ));
+    }
+    let hours = (hi - lo) / HOUR;
+    out.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, metric, fp, \
+                toInt64({lo}) + toInt64(h.number) * {HOUR} + 1000, labels, 0 \
+         FROM {db}.t983_series, numbers({hours}) AS h"
+    ));
+    out.push(format!(
+        "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+         SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, metric, fp, \
+                toInt64({lo}) + toInt64(s.number + 1) * {MIN}, toFloat64((s.number + 1) * (1 + i % 3)) \
+         FROM {db}.t983_series, numbers({}) AS s",
+        (hi - lo) / MIN
+    ));
+    out
+}
+
+/// `metric`'s series as the label cache pairs them: by ID, with labels.
+async fn t1_pairs(admin: &ChClient, db: &str, metric: &str) -> Vec<(u128, pulsus_model::LabelSet)> {
+    #[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+    struct P {
+        fp: String,
+        labels: String,
+    }
+    let mut stream = admin
+        .query_stream::<P>(
+            &format!(
+                "SELECT toString(fp) AS fp, labels FROM {db}.t983_series WHERE metric = '{metric}' ORDER BY fp"
+            ),
+            &QuerySettings::new(),
+        )
+        .await
+        .expect("the series");
+    let mut out = Vec::new();
+    while let Some(row) = stream.next().await {
+        let row = row.expect("decode");
+        let map: BTreeMap<String, String> = serde_json::from_str(&row.labels).expect("labels");
+        out.push((
+            row.fp.parse::<u128>().expect("an ID"),
+            pulsus_model::LabelSet::from_verbatim(map),
+        ));
+    }
+    out
+}
+
+/// The grid and the window of `sql`'s first histogram part, as the
+/// engine rendered them: `(start, step, n)` and `(lo, hi)`.
+fn t1_grid(sql: &str) -> ((i64, i64, u32), (i64, i64)) {
+    let num = |after: &str, before: &str| -> i64 {
+        let at = sql.find(before).expect(before);
+        let head = &sql[..at];
+        let from = head.rfind(after).expect(after) + after.len();
+        head[from..].trim().parse().expect("a number")
+    };
+    let start = num("WITH", "AS grid_start");
+    let step = num(",", "AS grid_step");
+    let n = num(",", "AS grid_n") as u32;
+    let lo_at = sql.find("unix_milli > ").expect("a histogram part") + "unix_milli > ".len();
+    let rest = &sql[lo_at..];
+    let lo: i64 = rest[..rest.find(' ').expect("lo")].parse().expect("lo");
+    let hi_at = rest.find("unix_milli <= ").expect("hi") + "unix_milli <= ".len();
+    let rest = &rest[hi_at..];
+    let hi: i64 = rest[..rest.find(')').expect("hi")].parse().expect("hi");
+    ((start, step, n), (lo, hi))
+}
+
+/// The 720 s level statement for `sum(rate(<metric>[24m]))` over `own`,
+/// with the IDs once or as today, and `others`' histogram parts.
+#[allow(clippy::too_many_arguments)]
+fn t1_render(
+    metric: &str,
+    own: &[(u128, pulsus_model::LabelSet)],
+    others: &[&[(u128, pulsus_model::LabelSet)]],
+    grid: (i64, i64, u32),
+    window: (i64, i64),
+    ids_once: bool,
+) -> String {
+    use pulsus_model::{Fingerprint, FpLiteral, LabelSet};
+    use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
+    use pulsus_read::metrics::grouped_sql::{
+        BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, SideSeries, SideSql, level_aggregate_fetch,
+        level_members, members_known,
+    };
+    use pulsus_read::metrics::rollup::hist_part;
+    use pulsus_read::metrics::sample_sql::render_fingerprint_list;
+    let list_of = |s: &[(u128, LabelSet)]| {
+        let lits: Vec<FpLiteral> = s
+            .iter()
+            .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+            .collect();
+        render_fingerprint_list(&lits)
+    };
+    let lits: Vec<FpLiteral> = own
+        .iter()
+        .map(|(fp, _)| Fingerprint::from_raw(*fp).sql_literal())
+        .collect();
+    let pairs: Vec<(FpLiteral, &LabelSet)> = lits
+        .iter()
+        .cloned()
+        .zip(own.iter().map(|(_, l)| l))
+        .collect();
+    let members = if ids_once {
+        level_members(&pairs, None)
+    } else {
+        members_known(&pairs)
+    };
+    let list = list_of(own);
+    let own_names = if ids_once {
+        LEVEL_IDS_SET.to_string()
+    } else {
+        list.clone()
+    };
+    let mut parts = vec![hist_part(&own_names, window)];
+    parts.extend(others.iter().map(|o| hist_part(&list_of(o), window)));
+    let hist_where = format!("org_id = '' AND ({})", parts.join(" OR "));
+    let tenant = no_tenant();
+    let (start, step, n) = grid;
+    let grid_end = start + (i64::from(n) - 1) * step;
+    let side = SideSql {
+        tenant: &tenant,
+        samples_table: "metric_samples",
+        labels_table: "metric_labels",
+        series: SideSeries::Known {
+            list: &list,
+            members: &members,
+        },
+        metric_name: metric,
+        func: PushedRangeFn::Rate,
+        range_ms: 24 * MIN,
+        scale: None,
+        window,
+        level: Some(LevelRead {
+            table: "metric_samples_720s",
+            res_ms: 720_000,
+            served: (window.0, grid_end.min(window.1)),
+            built: Some(BuiltCut {
+                shard: "1",
+                shards: 1,
+            }),
+        }),
+    };
+    level_aggregate_fetch(
+        &side,
+        "metric_hist_samples",
+        None,
+        Grid {
+            start_ms: start,
+            step_ms: step,
+            points: n,
+            lookback_ms: 300_000,
+        },
+        RangeAggOp::Sum,
+        &Counts {
+            hist_where: Some(&hist_where),
+        },
+        ids_once,
+    )
+}
+
+/// The length the cap is checked against: the text with each `?` doubled
+/// (`escape_query_placeholders`).
+fn t1_len(sql: &str) -> usize {
+    sql.len() + sql.matches('?').count()
+}
+
+/// T1's anchor: the hour before this one, and the request over the 20 h
+/// before it at 1440 s, read from the 720 s level.
+fn t1_request() -> (i64, MetricQueryParams) {
+    let t = now_ms().div_euclid(HOUR) * HOUR - HOUR;
+    (t, range(t - 20 * HOUR, t, 1_440_000))
+}
+
+/// **T1a (issue #983, plan section 6): the cap judges the statement sent.**
+/// `t983_total`, 300 series of ten 20-character labels: today's statement
+/// is over the 100,000-byte cap and declines; the one that names its IDs
+/// once is under it and is pushed. `v983_total`, 3,000 series, is over it
+/// from its IDs alone and declines, answering as in process.
+#[tokio::test(flavor = "multi_thread")]
+async fn t1a_the_cap_judges_the_statement_sent() {
+    skip_unless_live!();
+    let db = DB_T1A.name();
+    let (t, p) = t1_request();
+    let labels10 = "concat('{', arrayStringConcat(arrayMap(k -> concat('\"l', toString(k), '\":\"l', \
+                    toString(k), '-', leftPad(toString(number), 4, '0'), '-', repeat('z', 12), '\"'), range(10)), ','), '}')";
+    let land = t1_land(
+        db,
+        t - 22 * HOUR,
+        t,
+        &[
+            ("t983_total", 300, labels10),
+            (
+                "v983_total",
+                3000,
+                "concat('{\"i\":\"', toString(number), '\"}')",
+            ),
+        ],
+    );
+    let built = build(db, DEFAULTS, &land, t - 22 * HOUR, t, &[]).await;
+    let off = built.engine(true, None).await;
+    let wide = built.pushed_engine(None).await;
+    let capped = built
+        .pushed_engine(None)
+        .await
+        .with_statement_cap(T1_CAP as u64);
+    let q = "sum(rate(t983_total[24m]))";
+    let mut failures = Vec::new();
+
+    // The renderer, held to the statement the engine sends without a cap.
+    let own = t1_pairs(&built.admin, db, "t983_total").await;
+    assert_eq!(own.len(), 300);
+    let sent = ask(&wide, &no_tenant(), q, &p).await;
+    let sent = sent
+        .pushed()
+        .first()
+        .expect("pushed with no cap")
+        .to_string();
+    let (grid, window) = t1_grid(&sent);
+    let today = t1_render("t983_total", &own, &[], grid, window, false);
+    let once = t1_render("t983_total", &own, &[], grid, window, true);
+    assert!(
+        sent == today || sent == once,
+        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today}"
+    );
+    assert!(
+        t1_len(&today) >= T1_CAP,
+        "today's text is under the cap: {}",
+        t1_len(&today)
+    );
+
+    // Pushed at the cap, and the answer the in-process route gives.
+    let (a, _, f) = pushed_against_in_process(&capped, &off, q, &p).await;
+    failures.extend(f);
+    if !a.declines().is_empty() {
+        failures.push(format!("{q}: declines {:?}", a.declines()));
+    }
+    if t1_len(&once) >= T1_CAP {
+        failures.push(format!(
+            "the text with the IDs once is not under the cap: {}",
+            t1_len(&once)
+        ));
+    }
+
+    // Over the cap from its IDs alone: declined, answering as in process.
+    let v = "sum(rate(v983_total[24m]))";
+    let v_pairs = t1_pairs(&built.admin, db, "v983_total").await;
+    let v_once = t1_render("v983_total", &v_pairs, &[], grid, window, true);
+    let v_list = {
+        let lits: Vec<pulsus_model::FpLiteral> = v_pairs
+            .iter()
+            .map(|(fp, _)| pulsus_model::Fingerprint::from_raw(*fp).sql_literal())
+            .collect();
+        pulsus_read::metrics::sample_sql::render_fingerprint_list(&lits)
+    };
+    assert!(v_list.len() >= T1_CAP, "v983's IDs: {}", v_list.len());
+    assert!(t1_len(&v_once) >= T1_CAP);
+    let (va, vb) = (
+        ask(&capped, &no_tenant(), v, &p).await,
+        ask(&off, &no_tenant(), v, &p).await,
+    );
+    if va.declines() != ["declined: StatementTooLarge"] || !va.pushed().is_empty() {
+        failures.push(format!(
+            "{v}: declines {:?}, {} pushed",
+            va.declines(),
+            va.pushed().len()
+        ));
+    }
+    if vector_or_matrix(&va) != vector_or_matrix(&vb) || vector_or_matrix(&vb).is_empty() {
+        failures.push(format!("{v}: differs from the in-process answer"));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T1a:\n{}", failures.join("\n"));
+}
+
+/// **T1b (issue #983, plan section 6): the drop check judges the statement
+/// sent.** `sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))`:
+/// today `t983s`'s statement with `u983`'s histogram part is over the cap
+/// and drops the part; with its IDs once it is under the cap and keeps it,
+/// so `u983`'s smallest ID is inside `hist_n`'s condition.
+#[tokio::test(flavor = "multi_thread")]
+async fn t1b_the_drop_check_judges_the_statement_sent() {
+    skip_unless_live!();
+    let db = DB_T1B.name();
+    let (t, p) = t1_request();
+    let land = t1_land(
+        db,
+        t - 22 * HOUR,
+        t,
+        &[
+            (
+                "t983s_total",
+                300,
+                "concat('{\"i\":\"', toString(number), '\",\"k\":\"k', toString(number % 3), '\"}')",
+            ),
+            (
+                "u983_total",
+                930,
+                "concat('{\"i\":\"', toString(number), '\"}')",
+            ),
+        ],
+    );
+    let built = build(db, DEFAULTS, &land, t - 22 * HOUR, t, &[]).await;
+    let wide = built.pushed_engine(None).await;
+    let capped = built
+        .pushed_engine(None)
+        .await
+        .with_statement_cap(T1_CAP as u64);
+    let q = "sum(rate(t983s_total[24m])) + sum(rate(u983_total[24m]))";
+    let own = t1_pairs(&built.admin, db, "t983s_total").await;
+    let other = t1_pairs(&built.admin, db, "u983_total").await;
+    assert_eq!((own.len(), other.len()), (300, 930));
+    // As a list names an ID.
+    let smallest = format!("'{}'", other[0].0);
+    let is_own = |sql: &&str| {
+        let at = sql.find("AS hist_n").expect("hist_n");
+        let own_id = format!("'{}'", own[0].0);
+        sql.contains(&own_id) && !sql[at..].contains(&smallest)
+    };
+
+    // The renderer, held to the statement the engine sends without a cap.
+    let sent = ask(&wide, &no_tenant(), q, &p).await;
+    let sent = sent
+        .pushed()
+        .into_iter()
+        .find(is_own)
+        .unwrap_or_else(|| {
+            panic!(
+                "t983s's statement, with no cap: declines {:?}, pushed heads {:?}",
+                sent.declines(),
+                sent.pushed()
+                    .iter()
+                    .map(|s| (s.len(), s.matches(&smallest).count()))
+                    .collect::<Vec<_>>()
+            )
+        })
+        .to_string();
+    let (grid, window) = t1_grid(&sent);
+    let render = |others: &[&[(u128, pulsus_model::LabelSet)]], ids_once| {
+        t1_render("t983s_total", &own, others, grid, window, ids_once)
+    };
+    let (today_with, today_without) = (render(&[&other], false), render(&[], false));
+    let once_with = render(&[&other], true);
+    assert!(
+        sent == today_with || sent == once_with,
+        "the renderer is not the engine's:\nsent:\n{sent}\ntoday:\n{today_with}"
+    );
+    assert!(
+        t1_len(&today_with) >= T1_CAP,
+        "today's text with the part: {}",
+        t1_len(&today_with)
+    );
+    assert!(
+        t1_len(&today_without) < T1_CAP,
+        "today's text without the part: {}",
+        t1_len(&today_without)
+    );
+
+    // At the cap: u983's smallest ID inside hist_n's condition.
+    let a = ask(&capped, &no_tenant(), q, &p).await;
+    let mut failures = Vec::new();
+    match a.pushed().into_iter().find(is_own) {
+        None => failures.push(format!(
+            "no statement for t983s: declines {:?}",
+            a.declines()
+        )),
+        Some(sql) => {
+            let cond = &sql[..sql.find("AS hist_n").expect("hist_n")];
+            if !cond.contains(&smallest) {
+                failures.push(format!(
+                    "t983s's statement: u983's smallest ID {smallest} is not in hist_n's condition"
+                ));
+            }
+        }
+    }
+    if t1_len(&once_with) >= T1_CAP {
+        failures.push(format!(
+            "the text with the IDs once and the part is not under the cap: {}",
+            t1_len(&once_with)
+        ));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "T1b:\n{}", failures.join("\n"));
+}

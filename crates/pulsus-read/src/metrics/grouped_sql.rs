@@ -1068,6 +1068,19 @@ pub struct Counts<'a> {
 /// cache's pairs, in the order given (ascending fingerprint), ranked from 1.
 /// Issue #904: one ID array and one JSON label string per series.
 pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
+    members_known_for(pairs, None, None)
+}
+
+/// Issue #983: [`members_known`] for a level node. `keep`: only these
+/// label names are written (a `by` grouping reads no other); `ids`: the
+/// statement's ID array by name, in place of a second copy of the list.
+pub fn members_known_for(
+    pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
+    keep: Option<&[String]>,
+    ids: Option<&str>,
+) -> String {
+    #[cfg(test)]
+    members_probe::CALLS.with(|c| c.set(c.get() + 1));
     let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
     let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
     let labels = pairs
@@ -1076,6 +1089,7 @@ pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
             let body = labels
                 .iter()
                 .filter(|(k, _)| *k != "__name__")
+                .filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
                 .map(|(k, v)| format!("{}:{}", json(k), json(v)))
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1083,11 +1097,14 @@ pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let f = match ids {
+        Some(name) => name.to_string(),
+        None => sample_sql::render_fingerprint_array(&fps),
+    };
     format!(
         "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
 FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(String)'))) AS m
-      FROM (SELECT {} AS f))",
-        sample_sql::render_fingerprint_array(&fps)
+      FROM (SELECT {f} AS f))"
     )
 }
 
@@ -1391,6 +1408,28 @@ fn aggregate_over(
     sentinel_where: &str,
     counts: &Counts<'_>,
 ) -> String {
+    aggregate_over_with(
+        grid,
+        op,
+        inner,
+        hist_samples_table,
+        sentinel_where,
+        counts,
+        None,
+    )
+}
+
+/// Issue #983: [`aggregate_over`] with `ids`, a `WITH` entry placed
+/// before `hist_n`, which reads it.
+fn aggregate_over_with(
+    grid: Grid,
+    op: RangeAggOp,
+    inner: &str,
+    hist_samples_table: &str,
+    sentinel_where: &str,
+    counts: &Counts<'_>,
+    ids: Option<&str>,
+) -> String {
     let Grid {
         start_ms,
         step_ms,
@@ -1399,6 +1438,9 @@ fn aggregate_over(
     } = grid;
     let agg = range_agg_expression(op);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
+    if let Some(ids) = ids {
+        with.push_str(&format!(",\n     {ids}"));
+    }
     let mut rows = String::new();
     if let Some(hist_where) = counts.hist_where {
         with.push_str(&format!(
@@ -1447,27 +1489,87 @@ pub fn level_aggregate_fetch(
     grid: Grid,
     op: RangeAggOp,
     counts: &Counts<'_>,
+    ids_once: bool,
 ) -> String {
-    let inner = format!(
-        "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
+    if !ids_once {
+        let inner = format!(
+            "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
 {}
     ) AS s
     INNER JOIN (
 {}
     ) AS m USING (fingerprint)",
-        group_key_over(grouping, "m.kv"),
-        series_steps(side, grid),
-        members(side)
-    );
+            group_key_over(grouping, "m.kv"),
+            series_steps(side, grid),
+            members(side)
+        );
+        let (lo, hi) = side.window;
+        let sentinel = format!(
+            "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
+             AND {}",
+            side.tenant.sql_literal(),
+            side.series.filter(false)
+        );
+        return aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts);
+    }
+    // Issue #983: the side's IDs once, as `level_ids`; every filter reads
+    // them through a set.
+    let ids = match side.series {
+        SideSeries::Known { list, .. } => {
+            format!("CAST([{list}], 'Array(UInt128)') AS {LEVEL_IDS}")
+        }
+        SideSeries::Ids { ids } => {
+            format!("(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS {LEVEL_IDS}")
+        }
+    };
+    let named = SideSql {
+        series: SideSeries::Ids { ids: LEVEL_IDS_SET },
+        ..*side
+    };
+    let inner = match grouping {
+        // One metric name, so the evaluator's `(name, ID)` order is ID
+        // order: with no grouping the members join only ranked, and is
+        // dropped.
+        None => format!(
+            "    SELECT {} AS gid, s.fingerprint AS rank, s.gi AS gi, s.v AS v
+    FROM (
+{}
+    ) AS s",
+            group_key_over(None, "m.kv"),
+            series_steps(&named, grid)
+        ),
+        // The join over the side's own members: a listed side's read
+        // `level_ids`, and an ID-statement side's keep its own lookup.
+        Some(_) => format!(
+            "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
+    FROM (
+{}
+    ) AS s
+    INNER JOIN (
+{}
+    ) AS m USING (fingerprint)",
+            group_key_over(grouping, "m.kv"),
+            series_steps(&named, grid),
+            members(side)
+        ),
+    };
     let (lo, hi) = side.window;
     let sentinel = format!(
         "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
              AND {}",
         side.tenant.sql_literal(),
-        side.series.filter(false)
+        named.series.filter(false)
     );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    aggregate_over_with(
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+        Some(&ids),
+    )
 }
 
 /// Issue #579 part 5: the key of S3c's matching sentinel row — a step at
@@ -1743,6 +1845,41 @@ pub fn join_aggregate_fetch(
         side_histograms(rhs)
     );
     aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+}
+
+/// Issue #983: a listed level side's members, above
+/// [`LEVEL_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
+/// statement has no join, so no label is written or even formatted); for
+/// `by`, only its labels; for `without`, every label. The IDs are read
+/// from `level_ids`.
+pub fn level_members(
+    pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
+    grouping: Option<&Grouping>,
+) -> String {
+    match grouping {
+        None => String::new(),
+        Some(g) => {
+            let keep = (!g.without).then_some(g.labels.as_slice());
+            members_known_for(pairs, keep, Some(LEVEL_IDS))
+        }
+    }
+}
+
+/// Issue #983: the name of a level statement's ID array.
+pub const LEVEL_IDS: &str = "level_ids";
+/// Issue #983: the set over [`LEVEL_IDS`] that a level statement's filters
+/// read.
+pub const LEVEL_IDS_SET: &str = "SELECT arrayJoin(level_ids)";
+/// Issue #983: a listed side names its IDs once only above this many
+/// series; at or below it the statement is today's.
+pub const LEVEL_IDS_KNOWN_ABOVE: usize = 256;
+
+/// Issue #983, tests only: the [`members_known_for`] calls on this thread.
+#[cfg(test)]
+pub(crate) mod members_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 }
 
 #[cfg(test)]
@@ -2503,6 +2640,7 @@ mod tests {
                 grid,
                 RangeAggOp::Sum,
                 &counts,
+                false,
             );
             let counted = (sql.matches("SELECT").count(), sql.matches("->").count());
             assert!(
@@ -3285,6 +3423,263 @@ UNION ALL
                 today.contains("INNER JOIN") && !today.contains("series_n"),
                 "{today}"
             );
+        }
+    }
+
+    // Issue #983 tests U1–U5: the level statement names its IDs once.
+    fn u983_side<'a>(
+        tenant: &'a Tenant,
+        series: SideSeries<'a>,
+        window: (i64, i64),
+    ) -> SideSql<'a> {
+        SideSql {
+            tenant,
+            samples_table: "metric_samples_dist",
+            labels_table: "metric_labels_dist",
+            series,
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 1_440_000,
+            scale: None,
+            window,
+            level: Some(LevelRead {
+                table: "metric_samples_720s_dist",
+                res_ms: 720_000,
+                served: window,
+                built: Some(BuiltCut {
+                    shard: "toUInt32(_shard_num)",
+                    shards: 2,
+                }),
+            }),
+        }
+    }
+
+    fn u983_render(n: u128, grouping: Option<&str>, tenant: &Tenant, ids_once: bool) -> String {
+        use pulsus_model::LabelSet;
+        let sets: Vec<LabelSet> = (1..=n)
+            .map(|i| {
+                LabelSet::from_verbatim([
+                    ("cpu".to_string(), format!("{i}")),
+                    ("mode".to_string(), format!("m{}", i % 3)),
+                ])
+            })
+            .collect();
+        let fps: Vec<FpLiteral> = (1..=n)
+            .map(|i| Fingerprint::from_raw(i).sql_literal())
+            .collect();
+        let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
+        let grouping = grouping.and_then(grouping_of);
+        // The engine's members for a listed level side above 256 series.
+        let members = if ids_once {
+            level_members(&pairs, grouping.as_ref())
+        } else {
+            members_known(&pairs)
+        };
+        let list = sample_sql::render_fingerprint_list(&fps);
+        let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
+        let names = if ids_once {
+            LEVEL_IDS_SET.to_string()
+        } else {
+            list.clone()
+        };
+        let hist_where = format!(
+            "org_id = {} AND ({})",
+            tenant.sql_literal(),
+            crate::metrics::rollup::hist_part(&names, window)
+        );
+        let side = u983_side(
+            tenant,
+            SideSeries::Known {
+                list: &list,
+                members: &members,
+            },
+            window,
+        );
+        let grid = Grid {
+            start_ms: T11_START,
+            step_ms: 1_440_000,
+            points: 5,
+            lookback_ms: 300_000,
+        };
+        level_aggregate_fetch(
+            &side,
+            "metric_hist_samples_dist",
+            grouping.as_ref(),
+            grid,
+            RangeAggOp::Sum,
+            &Counts {
+                hist_where: Some(&hist_where),
+            },
+            ids_once,
+        )
+    }
+
+    /// U1: a long list is written once, with no label text and no join.
+    #[test]
+    fn u1_a_long_list_is_written_once() {
+        let sql = u983_render(300, None, &no_tenant(), true);
+        assert_eq!(sql.matches("'299', '300'").count(), 1, "{sql}");
+        assert_eq!(
+            sql.matches("'Array(UInt128)') AS level_ids").count(),
+            1,
+            "{sql}"
+        );
+        assert_eq!(
+            sql.matches("fingerprint IN (SELECT arrayJoin(level_ids))")
+                .count(),
+            1,
+            "hist_n: {sql}"
+        );
+        assert_eq!(
+            sql.matches("fingerprint GLOBAL IN (\nSELECT arrayJoin(level_ids)\n) AND hist_n = 0")
+                .count(),
+            1,
+            "scan: {sql}"
+        );
+        assert_eq!(
+            sql.matches("AND fingerprint IN (\nSELECT arrayJoin(level_ids)\n))) AS agg")
+                .count(),
+            1,
+            "sentinel: {sql}"
+        );
+        assert!(!sql.contains("'{\""), "no label text: {sql}");
+        assert!(!sql.contains("INNER JOIN"), "no join: {sql}");
+        assert!(sql.contains("s.fingerprint AS rank"), "{sql}");
+    }
+
+    /// U2: the ID statement appears once, inside `level_ids`, and every
+    /// branch carries the request's tenant.
+    #[test]
+    fn u2_the_lookup_is_read_once() {
+        let t2 = Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
+            .expect("tenant");
+        let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
+        let ids = crate::metrics::sql::historical_series_subquery(
+            &t2,
+            "metric_series_dist",
+            "metric_labels_dist",
+            "m",
+            crate::metrics::matcher::DataWindow {
+                start_ms: window.0,
+                end_ms: window.1,
+            },
+            &[],
+        );
+        // the activity read and the label read
+        assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
+        let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
+        let hist_where = format!(
+            "org_id = 't2' AND ({})",
+            crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window)
+        );
+        let grid = Grid {
+            start_ms: T11_START,
+            step_ms: 1_440_000,
+            points: 5,
+            lookback_ms: 300_000,
+        };
+        for grouping in [None, grouping_of("by (mode)")] {
+            let sql = level_aggregate_fetch(
+                &side,
+                "metric_hist_samples_dist",
+                grouping.as_ref(),
+                grid,
+                RangeAggOp::Sum,
+                &Counts {
+                    hist_where: Some(&hist_where),
+                },
+                true,
+            );
+            // the join keeps its own copy (grouped only)
+            assert_eq!(
+                sql.matches(ids.as_str()).count(),
+                if grouping.is_some() { 2 } else { 1 },
+                "{sql}"
+            );
+            assert!(
+                sql.contains(&format!(
+                    "(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS level_ids"
+                )),
+                "{sql}"
+            );
+            // each branch on its own
+            assert!(sql.contains("FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(level_ids))"), "hist_n: {sql}");
+            assert!(
+                sql.contains("WHERE kind = 0 AND org_id = 't2' AND t_end > "),
+                "scan: {sql}"
+            );
+            assert!(
+                sql.contains("FROM metric_hist_samples_dist WHERE org_id = 't2' AND unix_milli > "),
+                "sentinel: {sql}"
+            );
+            if grouping.is_some() {
+                assert!(
+                    sql.contains(
+                        "FROM metric_labels_dist\n  WHERE org_id = 't2' AND metric_name = 'm'"
+                    ),
+                    "members: {sql}"
+                );
+            }
+            // the built markers are the empty tenant's by design (issue #836)
+            assert_eq!(
+                sql.matches("org_id = ''").count(),
+                sql.matches("kind = 1 AND org_id = ''").count(),
+                "tenant: {sql}"
+            );
+            assert_eq!(
+                sql.matches("org_id = 't2'").count(),
+                if grouping.is_some() { 8 } else { 5 },
+                "{sql}"
+            );
+        }
+    }
+
+    /// U5: no grouping formats no member at all; `by` only its labels.
+    #[test]
+    fn u5_level_members_formats_only_what_the_join_reads() {
+        use pulsus_model::LabelSet;
+        let sets: Vec<LabelSet> = (1..=300u128)
+            .map(|i| {
+                LabelSet::from_verbatim([
+                    ("cpu".to_string(), format!("{i}")),
+                    ("mode".to_string(), "m".to_string()),
+                ])
+            })
+            .collect();
+        let fps: Vec<FpLiteral> = (1..=300u128)
+            .map(|i| Fingerprint::from_raw(i).sql_literal())
+            .collect();
+        let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
+        assert_eq!(level_members(&pairs, None), "");
+        let by = level_members(&pairs, grouping_of("by (mode)").as_ref());
+        assert_eq!(by.matches("'{\"mode\":\"m\"}'").count(), 300, "{by}");
+        assert!(
+            !by.contains("cpu") && by.contains("FROM (SELECT level_ids AS f)"),
+            "{by}"
+        );
+    }
+
+    /// U3: a `by` grouping writes only its labels.
+    #[test]
+    fn u3_a_by_grouping_writes_only_its_labels() {
+        let sql = u983_render(300, Some("by (mode)"), &no_tenant(), true);
+        assert!(sql.contains("'{\"mode\":\"m1\"}'"), "{sql}");
+        assert!(!sql.contains("\"cpu\""), "{sql}");
+        assert!(sql.contains("FROM (SELECT level_ids AS f)"), "{sql}");
+        let sql = u983_render(300, Some("without (cpu)"), &no_tenant(), true);
+        assert!(
+            sql.contains("'{\"cpu\":\"1\",\"mode\":\"m1\"}'"),
+            "without keeps all: {sql}"
+        );
+    }
+
+    /// U4: at 256 listed series the statement is today's, byte for byte.
+    #[test]
+    fn u4_a_short_list_keeps_todays_statement() {
+        for g in [None, Some("by (mode)")] {
+            let today = u983_render(256, g, &no_tenant(), false);
+            assert!(!today.contains("level_ids"));
+            assert_eq!(today.matches("'255', '256'").count(), 4, "{today}");
         }
     }
 }
