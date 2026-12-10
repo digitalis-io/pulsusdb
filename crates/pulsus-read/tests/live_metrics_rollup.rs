@@ -8721,6 +8721,33 @@ fn future_end_golden(name: &str) -> Vec<String> {
     .collect()
 }
 
+/// A corpus `make` builds at `end = p_end()`, whose label cache judges a
+/// request ending at `end + 5 h` stale: `end + 5 h > sweep + 3 h`, the TTL
+/// being 1 h × 3, as when L7's and L8's answers were derived. `p_end`
+/// floors to the hour, so a build that runs across the turn of an hour
+/// sweeps 2 h or more after `end`; the request is then a cache hit, on
+/// today's code too, and its answer is another one. The corpus is then
+/// built again on the new hour.
+async fn stale_at_future_end<F, Fut>(db: &str, make: F) -> (Built, i64)
+where
+    F: Fn(i64) -> Fut,
+    Fut: std::future::Future<Output = Built>,
+{
+    for _ in 0..2 {
+        let end = p_end();
+        let built = make(end).await;
+        let sweep = built
+            .cache
+            .sweep_time_ms(&no_tenant())
+            .expect("the label cache is built");
+        if sweep - end < 2 * HOUR {
+            return (built, end);
+        }
+        built.finish().await;
+    }
+    panic!("{db}: the label cache swept 2 h or more after the corpus end twice");
+}
+
 /// Each point as `<step index>:<bits>`.
 fn indexed_bits(res: &QueryResult, p: &MetricQueryParams) -> Vec<String> {
     let mut out = Vec::new();
@@ -8746,9 +8773,8 @@ fn indexed_bits(res: &QueryResult, p: &MetricQueryParams) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_future_end_with_a_histogram_side_answers_as_today() {
     skip_unless_live!();
-    let end = p_end();
     let db = DB_FUT_P.name();
-    let built = corpus_p(db, end).await;
+    let (built, end) = stale_at_future_end(db, |end| corpus_p(db, end)).await;
     exec(
         &built.admin,
         &format!(
@@ -8801,8 +8827,10 @@ async fn a_future_end_with_a_histogram_side_answers_as_today() {
 async fn a_future_end_over_4000_series_is_charged_as_today() {
     skip_unless_live!();
     let db = DB_FUT_W904.name();
-    let end = p_end();
-    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    let (built, end) = stale_at_future_end(db, |end| async move {
+        build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await
+    })
+    .await;
     let end_f = end + 5 * HOUR;
     let p = range(end_f - 345 * MIN, end_f, MIN);
     let mut got = Vec::new();
