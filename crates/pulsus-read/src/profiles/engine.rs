@@ -241,6 +241,16 @@ impl ProfilesEngine {
         self
     }
 
+    /// Issue #914: what this engine withheld since the last take, emptied:
+    /// its one statement, or none. Profile reads keep no explain and no
+    /// statement of theirs decides what is sent next.
+    pub fn take_explain_only(&self) -> crate::logql::WithheldRun {
+        crate::logql::WithheldRun {
+            statements: self.dispatch.take_withheld(),
+            ..Default::default()
+        }
+    }
+
     /// The first server failure this engine's reads met.
     pub fn server_failure(&self) -> Option<pulsus_clickhouse::ServerFailure> {
         self.dispatch.server_failure()
@@ -607,5 +617,35 @@ mod tests {
                 QuerySettings::landing_insert("u", 7).set("log_comment", "rid")
             )
         );
+    }
+
+    /// **U1 (issue #914 part 5)**: an engine whose client withholds lists
+    /// its one statement and sends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u1_an_explain_only_read_lists_its_statement() {
+        use crate::metrics::pass_failure_tests::stub_client;
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let stub = StubServer::start(Mode::Code(60));
+        let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
+        let only = ProfilesEngine::new(
+            stub_client(&[&stub]).await.withhold(),
+            off_default(),
+            tenant.clone(),
+        );
+        let sending = ProfilesEngine::new(stub_client(&[&stub]).await, off_default(), tenant);
+        let a0 = stub.arrived();
+        let r = only.read(&Read::Strings("SELECT 'x' AS s".into())).await;
+        assert!(matches!(r, Err(ProfilesReadError::Internal(_))), "{r:?}");
+        let run = only.take_explain_only();
+        let sqls: Vec<&str> = run.statements.iter().map(|st| st.sql.as_str()).collect();
+        assert_eq!(sqls, ["SELECT 'x' AS s"], "{run:?}");
+        assert!(run.explain.is_none() && !run.lead, "{run:?}");
+        assert!(
+            only.take_explain_only().statements.is_empty(),
+            "a second take lists none"
+        );
+        assert_eq!(stub.arrived(), a0, "nothing reached the server");
+        let _ = sending.read(&Read::Strings("SELECT 'x' AS s".into())).await;
+        assert_eq!(stub.arrived(), a0 + 1, "the ordinary read sends");
     }
 }
