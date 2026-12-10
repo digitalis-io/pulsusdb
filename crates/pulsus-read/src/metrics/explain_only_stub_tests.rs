@@ -725,3 +725,139 @@ mod split_lookup {
         );
     }
 }
+
+// -- issue #983 part 1: a level statement names its series once ------------
+
+mod level_ids {
+    use std::sync::Arc;
+
+    use pulsus_model::{Fingerprint, LabelSet, Tenant};
+
+    use super::super::exec::{MetricQueryParams, MetricsEngine};
+    use super::super::grouped_sql::members_probe;
+    use super::super::labels::LabelCache;
+    use super::super::pass_failure_tests::{cache_config, stub_client};
+    use super::super::promql_label_index::LabelIndex;
+    use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::rollup::{Level, LevelSlot, Levels};
+    use super::super::sample_sql;
+    use super::super::stub_server::{Mode, StubServer};
+    use super::T;
+
+    const HOUR: i64 = 3_600_000;
+    /// The first series' ID; series `i` is `FP + i`.
+    const FP: u128 = 7_000_000;
+
+    /// A label cache over `b` holding `n` series `m{i="1".."n"}` for the
+    /// empty tenant, covering `T − 24 h` to `T`, as `split_lookup::cache`.
+    async fn cache(b: &StubServer, n: usize) -> Arc<LabelCache> {
+        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cache_config()));
+        let mut index = LabelIndex::default();
+        for i in 1..=n {
+            index.apply(
+                Fingerprint::from_raw(FP + i as u128),
+                "m",
+                T - HOUR,
+                0,
+                || LabelSet::from_normalized([("i".to_string(), i.to_string())]).0,
+            );
+        }
+        index.sweep_time_ms = T;
+        index.covered_from_ms = T - 24 * HOUR;
+        index.generation = 1;
+        *cache.tenant_cache(&t).write_index() = index;
+        cache
+    }
+
+    /// An explain-only engine over the cache, with one 720 s level.
+    async fn engine(a: &StubServer, cache: Arc<LabelCache>) -> MetricsEngine {
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: vec![Level {
+                res_ms: 720_000,
+                table: "metric_samples_720s".to_string(),
+                from_ms: 0,
+            }],
+            shards: 1,
+            counter_buckets: 0,
+        });
+        MetricsEngine::new(stub_client(&[a]).await, cache, metrics_config())
+            .with_rollup_levels(Arc::new(slot))
+            .explain_only()
+    }
+
+    /// The statements `q` over `[T − 20 h, T]` at 1440 s would send first.
+    async fn listed(e: &MetricsEngine, q: &str) -> Vec<String> {
+        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let p = MetricQueryParams {
+            start_ms: T - 20 * HOUR,
+            end_ms: T,
+            step_ms: 1_440_000,
+            peer_view: None,
+        };
+        let expr = pulsus_promql::parse(q).expect("parses");
+        e.query_explain_only(&t, &expr, &p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .statements
+            .into_iter()
+            .map(|s| s.sql)
+            .collect()
+    }
+
+    /// The cache's `n` IDs as a statement lists them.
+    fn list(n: usize) -> String {
+        let fps: Vec<_> = (1..=n)
+            .map(|i| Fingerprint::from_raw(FP + i as u128).sql_literal())
+            .collect();
+        sample_sql::render_fingerprint_list(&fps)
+    }
+
+    /// **E1**: the listed route at 256 and 257 series; at 256 the level
+    /// statement is today's (the list four times), at 257 it names the IDs
+    /// once, as `level_ids`.
+    #[tokio::test]
+    async fn e1_a_level_statement_names_its_ids_once_above_256() {
+        for n in [256usize, 257] {
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let e = engine(&a, cache(&b, n).await).await;
+            let sent = listed(&e, "sum(rate(m[24m]))").await;
+            assert_eq!(sent.len(), 1, "{n}: {sent:#?}");
+            let sql = &sent[0];
+            let ids = list(n);
+            assert!(sql.contains(&ids), "{n}: the listed IDs: {sql}");
+            assert!(
+                !sql.contains("metric_series"),
+                "{n}: the listed route: {sql}"
+            );
+            if n == 256 {
+                assert!(!sql.contains("level_ids"), "{sql}");
+                assert_eq!(sql.matches(ids.as_str()).count(), 4, "{sql}");
+            } else {
+                assert_eq!(sql.matches("AS level_ids").count(), 1, "{sql}");
+                assert_eq!(sql.matches(ids.as_str()).count(), 1, "{sql}");
+            }
+        }
+    }
+
+    /// **R1**: a level node over 300 listed series formats no member for
+    /// `sum`, and once for `by` and `without`.
+    #[tokio::test]
+    async fn r1_no_grouping_formats_no_member() {
+        for (q, calls) in [
+            ("sum(rate(m[24m]))", 0u64),
+            ("sum by (i) (rate(m[24m]))", 1),
+            ("sum without (i) (rate(m[24m]))", 1),
+        ] {
+            members_probe::CALLS.with(|c| c.set(0));
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let e = engine(&a, cache(&b, 300).await).await;
+            let sent = listed(&e, q).await;
+            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+            assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{q}");
+        }
+    }
+}

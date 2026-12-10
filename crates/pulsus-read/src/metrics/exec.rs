@@ -3863,6 +3863,7 @@ impl MetricsEngine {
                 grid,
                 r.op,
                 counts,
+                false,
             ),
             NodeShape::Join(j) => match &j.matching {
                 None => super::grouped_sql::join_aggregate_fetch(
