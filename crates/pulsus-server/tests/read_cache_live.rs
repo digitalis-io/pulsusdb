@@ -1831,7 +1831,12 @@ async fn a_routed_hit_past_the_sample_cap_is_refused_in_one_statement() {
         "T22: the refresh's result rows on A {:?}",
         result_rows_of(&db, &query_id(&ra)).await
     );
-    assert_eq!(sent.len(), 1, "T22: A's statements {sent:#?}");
+    // Issue #980 part 2: A's selector is looked up first, then read.
+    assert_eq!(sent.len(), 2, "T22: A's statements {sent:#?}");
+    assert!(
+        sent[0].starts_with("SELECT fingerprint, any(name) AS metric_name"),
+        "T22: A's lookup first {sent:#?}"
+    );
     drop(a);
     drop(b);
 }

@@ -2060,26 +2060,20 @@ async fn a_week_reads_two_hour_rows() {
                 .iter()
                 .find(|s| s.name == "series_resolution")
                 .expect("series_resolution");
+            // Issue #980 part 2: the series and their labels resolve by
+            // their own lookup; the `rollup_piece` statement names them.
             assert!(
-                resolved.sql.starts_with("SELECT"),
-                "{query}: the series resolve by SQL: {resolved:?}"
+                is_lookup(&resolved.sql),
+                "{query}: the series resolve by the lookup: {resolved:?}"
             );
-            let metric = if kind.is_some() { "c_normal" } else { "g" };
-            let hydrate = pulsus_read::metrics::sql::series_labels_by_fingerprint(
-                &no_tenant(),
-                &engine_config(&db, false).labels_table,
-                &[metric.to_string()],
-                &resolved.sql,
-            );
-            // Issue #810 (D11): the one `rollup_piece` statement reads the
-            // series and their labels itself.
             let hydrated = stages
                 .iter()
                 .find(|s| s.name == "rollup_piece")
                 .unwrap_or_else(|| panic!("{query}: no rollup_piece stage: {stages:?}"));
             assert!(
-                hydrated.sql.contains(&hydrate),
-                "{query}: the rollup_piece statement reads the labels: {}",
+                !hydrated.sql.contains("FROM metric_labels")
+                    && !hydrated.sql.contains("FROM metric_series"),
+                "{query}: the rollup_piece statement names the looked-up series: {}",
                 hydrated.sql
             );
             let route = a.stages("rollup_route");
@@ -4443,8 +4437,9 @@ async fn a_pushed_node_reads_no_more_than_in_process() {
     assert!(failures.is_empty(), "T60:\n{}", failures.join("\n"));
 }
 
-/// **T61 (issue #18 part 2c): a side the cache cannot answer keeps its
-/// series statement.**
+/// **T61 (issue #18 part 2c): a side the cache cannot answer is read
+/// through its own lookup** (issue #980 part 2: before, its pushed
+/// statement read the series statement).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_side_the_cache_cannot_answer_keeps_its_series_statement() {
     skip_unless_live!();
@@ -4473,16 +4468,13 @@ async fn a_side_the_cache_cannot_answer_keeps_its_series_statement() {
         .filter(|s| s.name == "series_resolution")
         .map(|s| s.sql.as_str())
         .collect();
-    if resolution.is_empty() || resolution.iter().any(|s| s.starts_with("label cache:")) {
-        failures.push(format!("the cold cache answered: {resolution:?}"));
+    if resolution.is_empty() || !resolution.iter().all(|s| is_lookup(s)) {
+        failures.push(format!("not the lookup: {resolution:?}"));
     }
     let pushed = a.pushed();
-    if !pushed
-        .iter()
-        .any(|s| s.starts_with("WITH ") && s.contains("FROM metric_series"))
-    {
+    if pushed.is_empty() || pushed.iter().any(|s| s.contains("FROM metric_series")) {
         failures.push(format!(
-            "no pushed statement reads metric_series: {} pushed",
+            "a pushed statement reads metric_series, or none: {} pushed",
             pushed.len()
         ));
     }
@@ -5783,6 +5775,13 @@ fn reads_table(r: &LoggedRead, table: &str) -> bool {
 }
 
 /// The tables of every logged statement, one line each.
+/// Issue #980 part 2: statement 1, the lookup a selector the label cache
+/// cannot list sends before its read.
+fn is_lookup(query: &str) -> bool {
+    query.starts_with("SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels")
+        && query.contains("\nLIMIT 257")
+}
+
 fn brief(sent: &[LoggedRead]) -> Vec<String> {
     sent.iter()
         .map(|r| {
@@ -6229,7 +6228,10 @@ async fn an_in_process_routed_selector_is_one_statement() {
             annotations: Default::default(),
         });
         let sent = logged(&built.admin, &comment).await;
-        if sent.len() != 1 {
+        // Issue #980 part 2: the cold cache's selector sends its lookup
+        // first, then the one read.
+        let want = if what == "b" { 2 } else { 1 };
+        if sent.len() != want || (want == 2 && !is_lookup(&sent[0].query)) {
             failures.push(format!(
                 "({what}) {} statements: {:#?}",
                 sent.len(),
@@ -6237,7 +6239,7 @@ async fn an_in_process_routed_selector_is_one_statement() {
             ));
             continue;
         }
-        let s = &sent[0];
+        let s = &sent[want - 1];
         if !reads_table(s, &format!("{db}.metric_samples_60s")) {
             failures.push(format!(
                 "({what}) the 60 s level not read: {:#?}",
@@ -6255,8 +6257,15 @@ async fn an_in_process_routed_selector_is_one_statement() {
             ));
         }
         if what == "b" {
-            if !reads_table(s, &format!("{db}.metric_labels")) {
-                failures.push(format!("(b) the labels not read: {:#?}", brief(&sent)));
+            // Issue #980 part 2: the lookup reads the labels; the read
+            // names them.
+            if !reads_table(&sent[0], &format!("{db}.metric_labels"))
+                || reads_table(s, &format!("{db}.metric_labels"))
+            {
+                failures.push(format!(
+                    "(b) the labels not read by the lookup alone: {:#?}",
+                    brief(&sent)
+                ));
             }
         } else {
             // The fetch window: the range and the lookback before the
@@ -6306,7 +6315,8 @@ async fn a_level_with_no_rows_reads_as_rollup() {
     assert!(failures.is_empty(), "T8:\n{}", failures.join("\n"));
 }
 
-/// **T10 (issue #810, D10): a node the cache cannot list is one statement.**
+/// **T10 (issue #810, D10): a node the cache cannot list is its lookup and
+/// one statement** (issue #980 part 2: the lookup is sent first).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_the_cache_cannot_list_is_one_statement() {
     skip_unless_live!();
@@ -6323,7 +6333,7 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
         cache_config(&db),
     ));
     let mut failures = Vec::new();
-    for (what, want) in [("a", 1usize)] {
+    for (what, want) in [("a", 2usize)] {
         let comment = comment_for(&db, &format!("t10{what}"));
         let e = MetricsEngine::new(
             built.client().await,
@@ -6337,7 +6347,7 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
             failures.push(format!("({what}) differs from the warm pushed engine"));
         }
         let sent = logged(&built.admin, &comment).await;
-        if sent.len() != want {
+        if sent.len() != want || !is_lookup(&sent[0].query) {
             failures.push(format!(
                 "({what}) {} statements: {:#?}",
                 sent.len(),
@@ -6805,7 +6815,8 @@ async fn nothing_after_the_last_step_is_read() {
 }
 
 /// **T15 (issue #810, D10): a listed and an unlisted side are one
-/// statement**, ungated (issue #904 part 3).
+/// statement**, ungated (issue #904 part 3), after the unlisted side's
+/// lookup (issue #980 part 2).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_listed_and_an_unlisted_side_are_one_statement() {
     skip_unless_live!();
@@ -6832,9 +6843,9 @@ async fn a_listed_and_an_unlisted_side_are_one_statement() {
     let (a, b) = futures::join!(ask(&on, &t, q, &p), ask(&off, &t, q, &p));
     let sent = logged(&built.admin, &comment).await;
     let mut failures = Vec::new();
-    if sent.len() != 1 || sent[0].query.contains("series_n") {
+    if sent.len() != 2 || !is_lookup(&sent[0].query) || sent[1].query.contains("series_n") {
         failures.push(format!(
-            "{} statements, want one without series_n: {:#?}",
+            "{} statements, want the lookup and one without series_n: {:#?}",
             sent.len(),
             brief(&sent)
         ));
@@ -7044,7 +7055,8 @@ async fn a_kept_node_is_read_again_raw() {
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
-    if sent.len() != 3 {
+    // Issue #980 part 2: `c`'s lookup, then the three.
+    if sent.len() != 4 || !is_lookup(&sent[0].query) {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
     if a.explain.rollup {
@@ -7079,7 +7091,8 @@ async fn a_kept_node_is_read_again_over_its_tail() {
     let sent = logged(&built.admin, &comment).await;
     built.finish().await;
     let mut failures = Vec::new();
-    if sent.len() != 3 {
+    // Issue #980 part 2: `c`'s lookup, then the three.
+    if sent.len() != 4 || !is_lookup(&sent[0].query) {
         failures.push(format!("{} statements: {:#?}", sent.len(), brief(&sent)));
     }
     if !facts.raw {
@@ -7276,7 +7289,8 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         failures.push(format!("(e) pushed_aggregate notes {notes:?}"));
     }
 
-    // (g) the label cache never refreshed: one statement, no series count.
+    // (g) the label cache never refreshed: the lookup (issue #980 part 2),
+    // then one statement, no series count.
     let c_g = format!("{db}_w904g_{}", now_ms());
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(db)).await.expect("connect"),
@@ -7290,13 +7304,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         failures.push("(g) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_g).await;
-    if sent.len() != 1 || sent[0].0.contains("series_n") {
+    if sent.len() != 2 || !is_lookup(&sent[0].0) || sent[1].0.contains("series_n") {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(g) {} statements, want one without series_n: {heads:?}",
+            "(g) {} statements, want the lookup and one without series_n: {heads:?}",
             sent.len()
         ));
     }

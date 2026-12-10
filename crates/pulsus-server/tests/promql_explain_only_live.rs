@@ -562,21 +562,17 @@ async fn explain_only_lists_what_the_plain_run_sends_and_sends_nothing() {
         p4.body
     );
     let plain4 = plain_statements(&db, &p4.id()).await;
-    assert_eq!(plain4.len(), 1, "L4's plain run: {plain4:?}");
+    // Issue #980 part 2: the label cache cannot list the selector, so the
+    // plain run sends its lookup, then the listed read; the listing is the
+    // lookup, whose rows decide the rest.
+    assert_eq!(plain4.len(), 2, "L4's plain run: {plain4:?}");
     check_s("L4", &listed(&e4), &l4.id(), &plain4, &p4.id(), 1);
-    // Issue #904 part 5: the samples and the labels in one statement.
-    assert!(listed(&e4)[0].sql.contains("toUInt8(2)"), "{e4}");
-    assert!(
-        e4["stages"]
-            .as_array()
-            .expect("stages")
-            .iter()
-            .any(|st| st["note"]
-                .as_str()
-                .is_some_and(|n| n.contains("OutOfWindow"))),
+    assert!(listed(&e4)[0].sql.ends_with("\nLIMIT 257"), "{e4}");
+    assert_eq!(
+        undetermined(&e4),
+        ["statements after these depend on their rows"],
         "{e4}"
     );
-    assert!(undetermined(&e4).is_empty(), "{e4}");
 
     // L5.
     let e5 = explain_of(l5.status, &l5.body);

@@ -2254,8 +2254,8 @@ async fn a_default_tenant_sample_read_keeps_read_in_order() {
 /// **T5 (issue #623; #835): every fetch path reads a selector's float and
 /// histogram samples in one statement.** A [`StatementProbe`] counts the
 /// sample statements in flight: one. A fresh probe per path: the cache's
-/// list, the fallback (a window outside the cache) and the multi-metric
-/// fan-out.
+/// list, the fallback (a window outside the cache, over more series than a
+/// lookup lists: issue #980 part 2) and the multi-metric fan-out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_fetch_path_reads_both_tables_in_one_statement() {
     skip_unless_live!();
@@ -2290,6 +2290,16 @@ async fn every_fetch_path_reads_both_tables_in_one_statement() {
                 value: 1.0,
             });
         }
+    }
+    // Issue #980 part 2: 257 more `up` series at `historical` alone, so the
+    // lookup there lists more than 256 and the read keeps it inside.
+    for k in 0..257u128 {
+        series.push(SeedSeriesRow {
+            metric_name: "up".to_string(),
+            fingerprint: 1_000 + k,
+            unix_milli: historical,
+            labels: format!(r#"{{"job":"api","k":"{k}"}}"#),
+        });
     }
     seed_series(&client, &series).await;
     seed_samples(&client, &samples).await;
@@ -2347,6 +2357,14 @@ async fn every_fetch_path_reads_both_tables_in_one_statement() {
             fetch.contains("UNION ALL") && fetch.contains("FROM metric_hist_samples AS hs"),
             "{path}: one statement over both tables: {fetch}"
         );
+        // Issue #904 part 5: the fallback reads the series' labels in the
+        // same statement (its third arm).
+        if path == "fallback" {
+            assert!(
+                fetch.contains("toUInt8(2)"),
+                "{path}: the labels arm: {fetch}"
+            );
+        }
         assert_eq!(
             probe.max_in_flight(),
             1,
@@ -2359,7 +2377,8 @@ async fn every_fetch_path_reads_both_tables_in_one_statement() {
 
 /// The `SqlFallback` path's `sample_fetch` stage carries the nested-
 /// subquery shape (`fingerprint IN ( <subquery> )`), not the plain
-/// explicit-list shape the cache-hit path uses.
+/// explicit-list shape the cache-hit path uses. Issue #980 part 2: a
+/// selector takes that path past the 256 series its lookup lists.
 #[tokio::test]
 async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
     skip_unless_live!();
@@ -2384,16 +2403,21 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
     let two_days_ms = 2 * 24 * 3_600_000;
     let historical_bucket = ((now - two_days_ms) / bucket) * bucket;
 
-    seed_series(
-        &client,
-        &[SeedSeriesRow {
+    let mut series = vec![SeedSeriesRow {
+        metric_name: "up".to_string(),
+        fingerprint: 1,
+        unix_milli: historical_bucket,
+        labels: r#"{"job":"api"}"#.to_string(),
+    }];
+    for k in 0..256u128 {
+        series.push(SeedSeriesRow {
             metric_name: "up".to_string(),
-            fingerprint: 1,
+            fingerprint: 1_000 + k,
             unix_milli: historical_bucket,
-            labels: r#"{"job":"api"}"#.to_string(),
-        }],
-    )
-    .await;
+            labels: format!(r#"{{"job":"api","k":"{k}"}}"#),
+        });
+    }
+    seed_series(&client, &series).await;
     seed_samples(
         &client,
         &[SeedSampleRow {
@@ -2435,6 +2459,16 @@ async fn explain_carries_the_fallback_subquery_sample_fetch_sql() {
     );
     // Never the cache-hit path's plain explicit-list shape.
     assert!(!fetch_stage.sql.contains("IN (1"));
+    // The lookup listed more than 256 and was spent.
+    assert!(
+        explain
+            .stages
+            .iter()
+            .any(|st| st.name == "series_resolution"
+                && st.note.as_deref() == Some("over 256 series: read with the lookup inside")),
+        "{:?}",
+        explain.stages
+    );
 
     drop_database(&bootstrap, db).await;
 }
@@ -4260,15 +4294,15 @@ async fn selector_regex_matches_prometheus_on_cold_and_warm_resolution() {
 
             if !warm {
                 // The cold leg must actually be the degraded path: the
-                // matcher is inside the `metric_series` sub-query, which
-                // is what makes ClickHouse's RE2 the thing under test.
-                let fetch = stage(&explain, "sample_fetch");
+                // matcher is in the selector's own lookup (issue #980
+                // part 2), inside its `metric_series` sub-query, which is
+                // what makes ClickHouse's RE2 the thing under test.
+                let lookup = stage(&explain, "series_resolution");
                 assert!(
-                    fetch
-                        .sql
-                        .contains("fingerprint IN (\nSELECT fingerprint\nFROM metric_series"),
-                    "[{leg}] {query}: expected the SqlFallback sub-query shape, got: {}",
-                    fetch.sql
+                    lookup.sql.contains("\nFROM metric_series\n")
+                        && lookup.sql.ends_with("\nLIMIT 257"),
+                    "[{leg}] {query}: expected the lookup, got: {}",
+                    lookup.sql
                 );
             }
 
