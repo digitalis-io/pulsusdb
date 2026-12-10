@@ -1860,14 +1860,30 @@ impl LabelCache {
     /// otherwise. Moves no counter.
     pub fn resident_count_upto(
         &self,
-        _access: Access,
-        _tenant: &Tenant,
-        _metric_name: &str,
-        _matchers: &[LabelMatcher],
-        _window: DataWindow,
-        _limit: usize,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        limit: usize,
     ) -> Option<usize> {
-        None
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 {
+                return None;
+            }
+            let tolerance_ms =
+                self.config.ttl.as_millis() as i64 * i64::from(self.config.staleness_multiplier);
+            if window.end_ms.saturating_add(tolerance_ms) < index.sweep_time_ms {
+                return None;
+            }
+            if first_matcher_requiring_re2_authority(matchers).is_some() {
+                return None;
+            }
+            index
+                .count_selected(metric_name, matchers, patterns, limit)
+                .ok()
+        })
     }
 
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.

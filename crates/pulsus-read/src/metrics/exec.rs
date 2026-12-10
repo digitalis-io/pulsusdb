@@ -624,18 +624,42 @@ pub const MEMORY_ENTRY: &str =
 /// ([`super::sql::series_labels_by_fingerprint`]) over the selector's own
 /// ID statement ([`super::sql::historical_series_subquery`]), at most
 /// `cap + 1` rows, so a caller sees when there are more than `cap`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn split_lookup_query(
-    _tenant: &Tenant,
-    _series_table: &str,
-    _labels_table: &str,
-    _metric_name: &str,
-    _window: DataWindow,
-    _matchers: &[super::matcher::LabelMatcher],
-    _cap: u64,
+    tenant: &Tenant,
+    series_table: &str,
+    labels_table: &str,
+    metric_name: &str,
+    window: DataWindow,
+    matchers: &[super::matcher::LabelMatcher],
+    cap: u64,
 ) -> String {
-    String::new()
+    let ids = super::sql::historical_series_subquery(
+        tenant,
+        series_table,
+        labels_table,
+        metric_name,
+        window,
+        matchers,
+    );
+    format!(
+        "{}\nLIMIT {}",
+        super::sql::series_labels_by_fingerprint(
+            tenant,
+            labels_table,
+            &[metric_name.to_string()],
+            &ids
+        ),
+        cap.saturating_add(1)
+    )
 }
+
+/// Issue #980 part 2: the most series statement 1 lists; past it the
+/// selector is read with the lookup inside, as before.
+const SPLIT_LOOKUP_MAX_SERIES: u64 = 256;
+
+/// Issue #980 part 2: statement 1 is sent only when the label cache holds
+/// at most this many series for the selector, or cannot count them.
+const SPLIT_LOOKUP_MAX_HELD: usize = 128;
 
 /// Issue #914: the `undetermined` entry of a run that stopped before its
 /// concurrent fetch.
@@ -1464,6 +1488,16 @@ impl MetricsEngine {
                     _ => (lo, hi),
                 }
             };
+        // Issues #549 and #579: which aggregate nodes the database can
+        // answer. PURE, decided before the resolution; a node that is not
+        // pushed leaves every line below exactly as it was. `node_verdicts`
+        // is the sole reader of `config.grouped_push` and the sole owner of
+        // the grid-overflow guard.
+        let verdicts = if push {
+            super::grouped::node_verdicts(plan, &plan_params, &self.config, &arms)
+        } else {
+            Vec::new()
+        };
         // Issue #810 (addendum r6): every concrete-name selector resolved
         // once, over its read's own fetch window, before any statement is
         // rendered; the reads and every histogram count use it.
@@ -1489,6 +1523,27 @@ impl MetricsEngine {
         if let Some(hook) = &self.after_resolution {
             hook().await;
         }
+        // Issue #980 part 2: a selector the cache cannot list looks up its
+        // series in a statement of its own, then reads them as a cache hit
+        // does. `originals` keeps the miss for the grouped decision;
+        // `inside` says why a miss keeps the lookup inside its read.
+        let (originals, inside) = self
+            .split_lookups(
+                tenant,
+                plan,
+                &verdicts,
+                &arms,
+                &mut resolutions,
+                |sel| {
+                    let (lo, hi) = read_window(sel, &plan_params, read_until);
+                    DataWindow {
+                        start_ms: lo,
+                        end_ms: hi,
+                    }
+                },
+                explain.as_deref_mut(),
+            )
+            .await?;
         let scope = &hist_scope(tenant, plan, raw_plan, &arms, &resolutions);
 
         // Issue #33 architect adjudication (superseding #31's ratified
@@ -1546,11 +1601,6 @@ impl MetricsEngine {
         // Part 4: shape-C nodes in written order, staged after the loop once
         // both sides are recorded.
         let mut joins: Vec<super::grouped::PushShape> = Vec::new();
-        let verdicts = if push {
-            super::grouped::node_verdicts(plan, &plan_params, &self.config, &arms)
-        } else {
-            Vec::new()
-        };
         for (_, verdict) in verdicts {
             match verdict {
                 Ok(node) => {
@@ -1818,7 +1868,13 @@ impl MetricsEngine {
             }
 
             if let Some(e) = explain.as_mut() {
+                let lookup_inside = inside
+                    .get(&selector_id)
+                    .map(|why| format!("; lookup inside: {why}"))
+                    .unwrap_or_default();
                 match &resolution {
+                    // Issue #980 part 2: statement 1's stage is the lookup's.
+                    LabelledResolution::Series(_) if originals.contains_key(&selector_id) => {}
                     LabelledResolution::Series(pairs) => e.push(
                         "series_resolution",
                         format!("label cache: {} matching series", pairs.len()),
@@ -1829,14 +1885,14 @@ impl MetricsEngine {
                         sql.clone(),
                         Some(format!(
                             "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
-                             checked inside the sample statement",
+                             checked inside the sample statement{lookup_inside}",
                             self.config.max_info_series
                         )),
                     ),
                     LabelledResolution::SqlFallback { sql, reason } => e.push(
                         "series_resolution",
                         sql.clone(),
-                        Some(format!("{reason:?}")),
+                        Some(format!("{reason:?}{lookup_inside}")),
                     ),
                 }
             }
@@ -1994,7 +2050,10 @@ impl MetricsEngine {
             // borrows it, so there is no clone and no second resolve.
             match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind)) {
                 Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
-                    match super::grouped::members_of(&resolution, metric_name)
+                    // Issue #980 part 2: a split selector is judged on its
+                    // miss, so the grouped read declines as before.
+                    let judged = originals.get(&selector_id).unwrap_or(&resolution);
+                    match super::grouped::members_of(judged, metric_name)
                         .and_then(|members| super::grouped::decide(shape, &members, shape.grid))
                     {
                         Ok(push) => {
@@ -2799,6 +2858,140 @@ impl MetricsEngine {
             );
         }
         Ok(groups)
+    }
+
+    /// Issue #980 part 2: for each concrete-name selector the label cache
+    /// cannot list (a `SqlFallback` resolution), statement 1 — the series'
+    /// IDs and labels alone — sent before its read, and its rows put in
+    /// place of the miss, so the selector is read as a cache hit reads.
+    /// Not for an `info()` selector, a raw side of a pushed range or join
+    /// aggregate (that statement reads the ID statement whatever the cache
+    /// holds), or a selector the cache holds more than
+    /// [`SPLIT_LOOKUP_MAX_HELD`] series for. The statements go out
+    /// together. Returns the misses replaced, by selector, and why each
+    /// other miss keeps the lookup inside its read.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    async fn split_lookups(
+        &self,
+        tenant: &Tenant,
+        plan: &pulsus_promql::QueryPlan,
+        verdicts: &[(
+            usize,
+            Result<super::grouped::PushShape, super::grouped::NodeDecline>,
+        )],
+        arms: &HashMap<SelectorId, super::grouped::Arm>,
+        resolutions: &mut [Option<LabelledResolution>],
+        window_of: impl Fn(&SelectorSpec) -> DataWindow,
+        mut explain: Option<&mut PlanExplain>,
+    ) -> Result<
+        (
+            HashMap<SelectorId, LabelledResolution>,
+            HashMap<SelectorId, &'static str>,
+        ),
+        ReadError,
+    > {
+        let mut originals = HashMap::new();
+        let mut inside = HashMap::new();
+        let pushed_raw: HashSet<SelectorId> = verdicts
+            .iter()
+            .filter_map(|(_, v)| v.as_ref().ok())
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    super::grouped::PushKind::Range(_) | super::grouped::PushKind::Join(_)
+                )
+            })
+            .flat_map(|node| node.selectors())
+            .filter(|id| matches!(arms.get(id), Some(super::grouped::Arm::Raw)))
+            .collect();
+        // (selector, statement 1, its stage)
+        let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
+        for (id, sel) in plan.selectors.iter().enumerate() {
+            let Some(LabelledResolution::SqlFallback { .. }) = &resolutions[id] else {
+                continue;
+            };
+            let Some(name) = sel.metric_name.as_deref() else {
+                continue;
+            };
+            if super::labels::concrete_name_matches(&sel.name_matchers, name) != Ok(true) {
+                continue;
+            }
+            if sel.info_family {
+                inside.insert(id, "info()");
+                continue;
+            }
+            if pushed_raw.contains(&id) {
+                inside.insert(id, "pushed raw aggregate");
+                continue;
+            }
+            let window = window_of(sel);
+            let held = self.resolver.resident_count_upto(
+                self.access,
+                tenant,
+                name,
+                &sel.matchers,
+                window,
+                SPLIT_LOOKUP_MAX_HELD,
+            );
+            if held.is_some_and(|n| n > SPLIT_LOOKUP_MAX_HELD) {
+                inside.insert(id, "over 128 held");
+                continue;
+            }
+            let sql = split_lookup_query(
+                tenant,
+                &self.config.series_table,
+                &self.config.labels_table,
+                name,
+                window,
+                &sel.matchers,
+                SPLIT_LOOKUP_MAX_SERIES,
+            );
+            // Issue #914 (D8): the stage, with its statement, before the
+            // statement is sent; its note, which the rows decide, after.
+            let stage = explain.as_mut().map(|e| {
+                e.push("series_resolution", sql.clone(), None);
+                e.stages.len() - 1
+            });
+            lookups.push((id, sql, stage));
+        }
+        if lookups.is_empty() {
+            return Ok((originals, inside));
+        }
+        // Issue #914: statement 1's rows decide what each selector sends.
+        self.lead();
+        let answers = join_all(
+            lookups
+                .iter()
+                .map(|(_, sql, _)| self.fetch_series_rows::<super::rows::SeriesRow>(sql.clone())),
+        )
+        .await;
+        let mut listed = Vec::with_capacity(lookups.len());
+        for ((id, _, stage), rows) in lookups.into_iter().zip(answers) {
+            listed.push((id, stage, rows?));
+        }
+        for (id, stage, rows) in listed {
+            let note = if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES {
+                format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
+            } else {
+                let n = rows.len();
+                let pairs: Vec<(Fingerprint, LabelSet)> = rows
+                    .into_iter()
+                    .map(|row| {
+                        (
+                            row.fingerprint,
+                            crate::canonical_labels::parse_canonical_label_set(&row.labels),
+                        )
+                    })
+                    .collect();
+                let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
+                originals.insert(id, miss.expect("a miss was resolved"));
+                format!("label lookup: {n} series")
+            };
+            if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
+                e.stages[i].note = Some(note);
+            }
+        }
+        Ok((originals, inside))
     }
 
     /// Issue #635 part 3: resolves a selector with no metric name and no
