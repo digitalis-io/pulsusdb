@@ -670,11 +670,10 @@ async fn every_answer_is_todays() {
                     if !push {
                         continue;
                     }
-                    // The pushed level statements sent, each told by what its
-                    // body (after `hist_n`) reads: the large selector's list
-                    // (window A) or its name (window B, the lookup), or
-                    // h983's one ID (listed in both: in B by the split
-                    // lookup).
+                    // The pushed level statements sent: h983's, told by its
+                    // one ID in its body (after `hist_n`), listed in both
+                    // windows (in B by the split lookup), and the large
+                    // selector's, every other.
                     let sent: Vec<String> = f
                         .sent(&comment)
                         .await
@@ -685,20 +684,11 @@ async fn every_answer_is_todays() {
                                 && s.contains("AS hist_n")
                         })
                         .collect();
-                    let body = |s: &String| s[s.find("AS hist_n").expect("hist_n")..].to_string();
-                    let list = if qn == "7" { &g983 } else { &m983 };
-                    let reads = |s: &String, list: &str, name: &str| {
-                        if w == "A" {
-                            body(s).contains(list)
-                        } else {
-                            body(s).contains(name)
-                        }
+                    let small_of = |s: &&String| {
+                        s[s.find("AS hist_n").expect("hist_n")..].contains(h983.as_str())
                     };
-                    let name = if qn == "7" { "'g983'" } else { "'m983_total'" };
-                    let big: Vec<&String> = sent
-                        .iter()
-                        .filter(|s| qn != "8h" && reads(s, list, name))
-                        .collect();
+                    let list = if qn == "7" { &g983 } else { &m983 };
+                    let big: Vec<&String> = sent.iter().filter(|s| !small_of(s)).collect();
                     if qn != "8h" && big.len() != 1 {
                         failures.push(format!(
                             "{tag}: {} level statements for the large selector, want 1",
@@ -719,10 +709,7 @@ async fn every_answer_is_todays() {
                         }
                     }
                     if histogram {
-                        let small: Vec<&String> = sent
-                            .iter()
-                            .filter(|s| body(s).contains(h983.as_str()))
-                            .collect();
+                        let small: Vec<&String> = sent.iter().filter(small_of).collect();
                         if small.len() != 1 || small[0].contains("level_ids") {
                             failures.push(format!(
                                 "{tag}: {} h983 statements, want 1 without `level_ids`",

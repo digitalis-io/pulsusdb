@@ -1074,11 +1074,10 @@ pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
 /// Issue #983: [`members_known`] for a level node. `keep`: only these
 /// label names are written (a `by` grouping reads no other); `ids`: the
 /// statement's ID array by name, in place of a second copy of the list.
-/// Stub: today's text.
 pub fn members_known_for(
     pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
-    _keep: Option<&[String]>,
-    _ids: Option<&str>,
+    keep: Option<&[String]>,
+    ids: Option<&str>,
 ) -> String {
     #[cfg(test)]
     members_probe::CALLS.with(|c| c.set(c.get() + 1));
@@ -1090,6 +1089,7 @@ pub fn members_known_for(
             let body = labels
                 .iter()
                 .filter(|(k, _)| *k != "__name__")
+                .filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
                 .map(|(k, v)| format!("{}:{}", json(k), json(v)))
                 .collect::<Vec<_>>()
                 .join(",");
@@ -1097,11 +1097,14 @@ pub fn members_known_for(
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let f = match ids {
+        Some(name) => name.to_string(),
+        None => sample_sql::render_fingerprint_array(&fps),
+    };
     format!(
         "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
 FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(String)'))) AS m
-      FROM (SELECT {} AS f))",
-        sample_sql::render_fingerprint_array(&fps)
+      FROM (SELECT {f} AS f))"
     )
 }
 
@@ -1405,6 +1408,28 @@ fn aggregate_over(
     sentinel_where: &str,
     counts: &Counts<'_>,
 ) -> String {
+    aggregate_over_with(
+        grid,
+        op,
+        inner,
+        hist_samples_table,
+        sentinel_where,
+        counts,
+        None,
+    )
+}
+
+/// Issue #983: [`aggregate_over`] with `ids`, a `WITH` entry placed
+/// before `hist_n`, which reads it.
+fn aggregate_over_with(
+    grid: Grid,
+    op: RangeAggOp,
+    inner: &str,
+    hist_samples_table: &str,
+    sentinel_where: &str,
+    counts: &Counts<'_>,
+    ids: Option<&str>,
+) -> String {
     let Grid {
         start_ms,
         step_ms,
@@ -1413,6 +1438,9 @@ fn aggregate_over(
     } = grid;
     let agg = range_agg_expression(op);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
+    if let Some(ids) = ids {
+        with.push_str(&format!(",\n     {ids}"));
+    }
     let mut rows = String::new();
     if let Some(hist_where) = counts.hist_where {
         with.push_str(&format!(
@@ -1461,28 +1489,87 @@ pub fn level_aggregate_fetch(
     grid: Grid,
     op: RangeAggOp,
     counts: &Counts<'_>,
-    _ids_once: bool,
+    ids_once: bool,
 ) -> String {
-    let inner = format!(
-        "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
+    if !ids_once {
+        let inner = format!(
+            "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
 {}
     ) AS s
     INNER JOIN (
 {}
     ) AS m USING (fingerprint)",
-        group_key_over(grouping, "m.kv"),
-        series_steps(side, grid),
-        members(side)
-    );
+            group_key_over(grouping, "m.kv"),
+            series_steps(side, grid),
+            members(side)
+        );
+        let (lo, hi) = side.window;
+        let sentinel = format!(
+            "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
+             AND {}",
+            side.tenant.sql_literal(),
+            side.series.filter(false)
+        );
+        return aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts);
+    }
+    // Issue #983: the side's IDs once, as `level_ids`; every filter reads
+    // them through a set.
+    let ids = match side.series {
+        SideSeries::Known { list, .. } => {
+            format!("CAST([{list}], 'Array(UInt128)') AS {LEVEL_IDS}")
+        }
+        SideSeries::Ids { ids } => {
+            format!("(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS {LEVEL_IDS}")
+        }
+    };
+    let named = SideSql {
+        series: SideSeries::Ids { ids: LEVEL_IDS_SET },
+        ..*side
+    };
+    let inner = match grouping {
+        // One metric name, so the evaluator's `(name, ID)` order is ID
+        // order: with no grouping the members join only ranked, and is
+        // dropped.
+        None => format!(
+            "    SELECT {} AS gid, s.fingerprint AS rank, s.gi AS gi, s.v AS v
+    FROM (
+{}
+    ) AS s",
+            group_key_over(None, "m.kv"),
+            series_steps(&named, grid)
+        ),
+        // The join over the side's own members: a listed side's read
+        // `level_ids`, and an ID-statement side's keep its own lookup.
+        Some(_) => format!(
+            "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
+    FROM (
+{}
+    ) AS s
+    INNER JOIN (
+{}
+    ) AS m USING (fingerprint)",
+            group_key_over(grouping, "m.kv"),
+            series_steps(&named, grid),
+            members(side)
+        ),
+    };
     let (lo, hi) = side.window;
     let sentinel = format!(
         "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
              AND {}",
         side.tenant.sql_literal(),
-        side.series.filter(false)
+        named.series.filter(false)
     );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    aggregate_over_with(
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+        Some(&ids),
+    )
 }
 
 /// Issue #579 part 5: the key of S3c's matching sentinel row — a step at
@@ -1761,12 +1848,21 @@ pub fn join_aggregate_fetch(
 }
 
 /// Issue #983: a listed level side's members, above
-/// [`LEVEL_IDS_KNOWN_ABOVE`] series. Stub: today's members.
+/// [`LEVEL_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
+/// statement has no join, so no label is written or even formatted); for
+/// `by`, only its labels; for `without`, every label. The IDs are read
+/// from `level_ids`.
 pub fn level_members(
     pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
-    _grouping: Option<&Grouping>,
+    grouping: Option<&Grouping>,
 ) -> String {
-    members_known(pairs)
+    match grouping {
+        None => String::new(),
+        Some(g) => {
+            let keep = (!g.without).then_some(g.labels.as_slice());
+            members_known_for(pairs, keep, Some(LEVEL_IDS))
+        }
+    }
 }
 
 /// Issue #983: the name of a level statement's ID array.
