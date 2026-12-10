@@ -1981,9 +1981,10 @@ fn prepare_source<N: Nodes>(
 
 /// [`prepare_subquery`]'s inner evaluation over `inner_grid`: the inner
 /// expression's nested subqueries and step-invariant subtrees, then every
-/// grid point into `acc`.
+/// grid point into `acc`. `nested` is the evaluator the nested subqueries
+/// choose from, each for its own grid; `points` evaluates this grid.
 #[allow(clippy::type_complexity)]
-fn materialize_inner<N: Nodes>(
+fn materialize_inner<N: Nodes, M: Nodes>(
     sq: &SubqueryPlan,
     (selectors, data, inner_grid, grid_start, lookback_ms): (
         &[SelectorSpec],
@@ -1996,7 +1997,7 @@ fn materialize_inner<N: Nodes>(
     inner_evals: &mut u64,
     classifier: &mut crate::plan::StepInvariance<'_>,
     acc: &mut BTreeMap<SeriesIdentity, (bool, Vec<Sample>)>,
-    nodes: N,
+    (nested, points): (N, M),
 ) -> Result<(), PromqlError> {
     prepare_subqueries(
         &sq.inner,
@@ -2007,7 +2008,7 @@ fn materialize_inner<N: Nodes>(
         caches,
         inner_evals,
         classifier,
-        nodes,
+        nested,
     )?;
 
     // Issue #95: freeze the highest step-invariant subtrees INSIDE
@@ -2029,7 +2030,7 @@ fn materialize_inner<N: Nodes>(
         lookback_ms,
         caches,
         classifier,
-        nodes,
+        points,
     )?;
 
     // Issue #83 plan v2: `inner_grid.points()` visits the DENSE
@@ -2044,7 +2045,7 @@ fn materialize_inner<N: Nodes>(
             return Err(PromqlError::Cancelled);
         }
         *inner_evals += 1;
-        match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, nodes)? {
+        match eval_step(&sq.inner, selectors, data, it, lookback_ms, caches, points)? {
             StepValue::Vector(v) => {
                 for s in v {
                     let mut h = s.h;
@@ -2177,13 +2178,32 @@ fn prepare_subquery<N: Nodes>(
             },
             None => StepGrid::Dense(inner_envelope),
         };
-        // Issue #964 part 3a: a grid of one point reuses nothing, so it
-        // runs without node state.
+        // Issue #964 part 3a: a grid of one point reuses nothing, so it is
+        // evaluated without node state; a nested subquery decides for its
+        // own grid.
         let args = (selectors, data, inner_grid, grid_start, lookback_ms);
         if inner_grid.points().nth(1).is_none() {
-            materialize_inner(sq, args, caches, inner_evals, classifier, &mut acc, NoNodes)?;
+            let evaluators = (nodes, NoNodes);
+            materialize_inner(
+                sq,
+                args,
+                caches,
+                inner_evals,
+                classifier,
+                &mut acc,
+                evaluators,
+            )?;
         } else {
-            materialize_inner(sq, args, caches, inner_evals, classifier, &mut acc, nodes)?;
+            let evaluators = (nodes, nodes);
+            materialize_inner(
+                sq,
+                args,
+                caches,
+                inner_evals,
+                classifier,
+                &mut acc,
+                evaluators,
+            )?;
         }
         caches.range_query.set(saved_range_query);
     }
@@ -3465,8 +3485,13 @@ fn match_set_step(
 ) -> Vec<InstantSample> {
     let mut nodes = maps.borrow_mut();
     if l.is_empty() || r.is_empty() {
+        // The empty-side answers of `binop::set_op`, without its key table.
         nodes.retire_match(expr);
-        return binop::set_op(op, matching, l, r);
+        return match op {
+            crate::plan::SetOp::And => Vec::new(),
+            crate::plan::SetOp::Unless => l.to_vec(),
+            crate::plan::SetOp::Or => l.iter().chain(r).cloned().collect(),
+        };
     }
     let node = nodes.matches.entry(expr as *const PlanExpr).or_default();
     node.set_op(op, matching, l, r)
