@@ -3085,8 +3085,7 @@ fn c3_check(test: &str, got: &[String]) {
 
 /// A fresh database with C3's data, the levels stopped; returns it and
 /// `now0`.
-async fn c3_db(name: &str, loader_port: u16) -> (live_db::ScopedDb, i64) {
-    let db = live_db::ScopedDb::fresh(pulsus_testkit::test_db(name)).await;
+async fn c3_db(db: live_db::ScopedDb, loader_port: u16) -> (live_db::ScopedDb, i64) {
     stop_levels(&db).await;
     // On the 720 s grid, so the samples sit at the same offsets of every
     // request's steps and every level's buckets in every run.
@@ -3102,7 +3101,11 @@ async fn c3_db(name: &str, loader_port: u16) -> (live_db::ScopedDb, i64) {
 async fn c3_case2() -> Vec<String> {
     let a_port: u16 = 31_985;
     let loader_port: u16 = 31_986;
-    let (db, now0) = c3_db("pulsus_read_cache_c3_case2_it", loader_port).await;
+    let (db, now0) = c3_db(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_c3_case2_it")).await,
+        loader_port,
+    )
+    .await;
     let a = Server::spawn(a_port, &db, "64MiB", &[]);
     Server::settle_poll();
     let end = (now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
@@ -3132,7 +3135,11 @@ async fn c3_case8() -> Vec<String> {
     let a_port: u16 = 31_987;
     let b_port: u16 = 31_988;
     let loader_port: u16 = 31_989;
-    let (db, now0) = c3_db("pulsus_read_cache_c3_case8_it", loader_port).await;
+    let (db, now0) = c3_db(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_c3_case8_it")).await,
+        loader_port,
+    )
+    .await;
     let end = (now0 - 30 * MINUTE).div_euclid(MINUTE) * MINUTE;
     let q = r#"sum by (i) (rate(m_total{job="x"}[5m]))"#;
     let r = Range::new(q, end - 2 * HOUR, end, MINUTE).tenant("t2");
@@ -3242,7 +3249,11 @@ fn c3_engine_config(db: &str) -> pulsus_read::MetricsConfig {
 async fn c3_case12() -> Vec<String> {
     let a_port: u16 = 31_997;
     let loader_port: u16 = 31_998;
-    let (db, now0) = c3_db("pulsus_read_cache_c3_case12_it", loader_port).await;
+    let (db, now0) = c3_db(
+        live_db::ScopedDb::fresh(pulsus_testkit::test_db("pulsus_read_cache_c3_case12_it")).await,
+        loader_port,
+    )
+    .await;
     let from = (now0 - 6 * HOUR).div_euclid(720_000) * 720_000;
     let to = (now0 - 10 * MINUTE).div_euclid(720_000) * 720_000;
     write_level(db.name(), from, to).await;
