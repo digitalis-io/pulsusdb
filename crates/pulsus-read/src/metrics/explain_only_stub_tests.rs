@@ -627,10 +627,21 @@ mod split_lookup {
         let sent = since(&a, from);
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert_eq!(sent[0].matches("org_id = 't2'").count(), 3, "{}", sent[0]);
-        for s in &sent {
+        assert!(!sent[0].contains("org_id = ''"), "{}", sent[0]);
+        // The read's float and histogram branches each name the tenant.
+        let branches: Vec<&str> = sent[1].split("UNION ALL").collect();
+        assert_eq!(branches.len(), 2, "{}", sent[1]);
+        for (branch, (table, scope)) in branches.iter().zip([
+            ("FROM metric_samples\n", "WHERE org_id = 't2' AND"),
+            (
+                "FROM metric_hist_samples AS hs",
+                "WHERE hs.org_id = 't2' AND",
+            ),
+        ]) {
+            assert!(branch.contains(table), "{table}: {branch}");
             assert!(
-                s.contains("org_id = 't2'") && !s.contains("org_id = ''"),
-                "{s}"
+                branch.contains(scope) && !branch.contains("org_id = ''"),
+                "{table}: {branch}"
             );
         }
     }
@@ -680,5 +691,37 @@ mod split_lookup {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// **E8**: errors keep today's order. `m` is listed by the cache and
+    /// its read passes the sample cap; `n`'s matcher needs ClickHouse's
+    /// regex engine, so the cache cannot list it and its lookup fails. The
+    /// refusal of the first selector's read is the answer, as before the
+    /// lookup.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn e8_a_failed_lookup_keeps_the_error_order() {
+        let a = StubServer::start(Mode::Route {
+            prefix: "SELECT fingerprint, any(name)",
+            reply: Reply::Code(60),
+            otherwise: paired_rows(&[(FP + 50_000, T - 60_000, 1.0), (FP + 50_000, T, 2.0)]),
+        });
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let mut cfg = metrics_config();
+        cfg.max_samples = 1;
+        let e = engine_over(&a, cache(&b, Some(1), &t).await, cfg).await;
+        let expr =
+            pulsus_promql::parse(r#"m{job="x"} or n{job=~`[\p{Alphabetic}]`}"#).expect("parses");
+        let got = e.query(&t, &expr, &range(T - HOUR, T)).await;
+        assert!(
+            matches!(
+                got,
+                Err(crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::MetricSamples { .. }
+                ))
+            ),
+            "{got:?}: {:#?}",
+            a.requests()
+        );
     }
 }

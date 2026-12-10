@@ -484,6 +484,17 @@ fn want_rate(t0: i64, org: &str, p: &MetricQueryParams) -> Exact {
         .collect()
 }
 
+/// [`QUANTILES`] over `p` in `org`: the left side's one series, `+Inf`
+/// wherever `m` has a sample within the lookback.
+fn want_quantiles(t0: i64, org: &str, p: &MetricQueryParams) -> Exact {
+    let points = steps(p)
+        .into_iter()
+        .filter(|&t| !m_window(t0, org, 0, t - 5 * MINUTE, t).is_empty())
+        .map(|t| (t, float_bits(f64::INFINITY)))
+        .collect();
+    vec![(Vec::new(), points)]
+}
+
 /// `h{job="x"}` at `T` in `org`: its last sample.
 fn want_h(org: &str) -> Exact {
     let h = pulsus_model::NativeHistogram::to_float(&h_value(org, N - 1));
@@ -499,9 +510,41 @@ async fn ask(
     q: &str,
     p: &MetricQueryParams,
 ) -> Result<QueryResult, ReadError> {
-    let expr = parse(q).expect("parse");
-    e.query(&tenant(org), &expr, p).await.map(|(r, _)| r)
+    ask_annotated(e, org, q, p).await.map(|(r, _)| r)
 }
+
+/// `q`'s answer and its annotations as the API renders them, warnings then
+/// infos, each in order.
+async fn ask_annotated(
+    e: &MetricsEngine,
+    org: &str,
+    q: &str,
+    p: &MetricQueryParams,
+) -> Result<(QueryResult, (Vec<String>, Vec<String>)), ReadError> {
+    let expr = parse(q).expect("parse");
+    e.query(&tenant(org), &expr, p)
+        .await
+        .map(|(r, a)| (r, a.as_strings(q, 1_000, 1_000)))
+}
+
+/// The annotations `q` raises over the fixture: none, but for
+/// [`QUANTILES`], whose two out-of-range quantiles warn in written order.
+fn want_annotations(q: &str) -> (Vec<String>, Vec<String>) {
+    let warnings = if q == QUANTILES {
+        QUANTILE_WARNINGS.iter().map(|w| w.to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    (warnings, Vec::new())
+}
+
+/// Two selectors of `m{job="x"}`, each through its own lookup, and two
+/// warnings.
+const QUANTILES: &str = r#"quantile(2, m{job="x"}) or quantile(-1, m{job="x"})"#;
+const QUANTILE_WARNINGS: [&str; 2] = [
+    "PromQL warning: quantile value should be between 0 and 1, got 2 (1:10)",
+    "PromQL warning: quantile value should be between 0 and 1, got -1 (1:37)",
+];
 
 /// **L1.** Each request over two tenants sends statement 1 and the listed
 /// read, and answers the fixture's rule exactly.
@@ -522,28 +565,37 @@ async fn a_selector_the_cache_cannot_list_reads_through_its_own_lookup() {
             range(t - 2 * HOUR, t),
             range(t - 90 * MINUTE, t - 30 * MINUTE),
         ] {
-            for (q, want) in [
-                (r#"m{job="x"}"#, want_m(t, org, &p)),
-                (r#"rate(m{job="x"}[5m])"#, want_rate(t, org, &p)),
+            for (q, want, statements) in [
+                (r#"m{job="x"}"#, want_m(t, org, &p), 2),
+                (r#"rate(m{job="x"}[5m])"#, want_rate(t, org, &p), 2),
+                // Each selector's lookup, then the two listed reads merged
+                // into one statement (issue #904 part 4).
+                (QUANTILES, want_quantiles(t, org, &p), 3),
             ] {
                 case += 1;
                 let c = comment(db, &format!("l1_{case}"));
                 let e = engine(db, &c, 50_000_000).await;
-                let got = ask(&e, org, q, &p)
+                let (got, annotations) = ask_annotated(&e, org, q, &p)
                     .await
                     .unwrap_or_else(|err| panic!("{org:?} {q}: {err:?}"));
                 assert_eq!(exact(&got), want, "{org:?} {q} from {}", p.start_ms);
+                assert_eq!(annotations, want_annotations(q), "{org:?} {q}: annotations");
                 let sent = initiating(&admin, &c).await;
-                assert_eq!(sent.len(), 2, "{org:?} {q}: {sent:#?}");
+                assert_eq!(sent.len(), statements, "{org:?} {q}: {sent:#?}");
             }
         }
         case += 1;
         let c = comment(db, &format!("l1_{case}"));
         let e = engine(db, &c, 50_000_000).await;
-        let got = ask(&e, org, r#"h{job="x"}"#, &instant)
+        let (got, annotations) = ask_annotated(&e, org, r#"h{job="x"}"#, &instant)
             .await
             .unwrap_or_else(|err| panic!("{org:?} h: {err:?}"));
         assert_eq!(exact(&got), want_h(org), "{org:?} h");
+        assert_eq!(
+            annotations,
+            want_annotations(r#"h{job="x"}"#),
+            "{org:?} h: annotations"
+        );
         let sent = initiating(&admin, &c).await;
         assert_eq!(sent.len(), 2, "{org:?} h: {sent:#?}");
     }

@@ -769,6 +769,7 @@ static H: Shared = Shared::new(
         "a_count_past_the_text_cap_drops_other_lists",
         "a_kept_node_is_read_again_raw",
         "a_kept_node_is_read_again_over_its_tail",
+        "a_kept_node_is_refused_as_before",
         "an_unrouted_join_over_histograms_falls_back",
         "a_mixed_join_falls_back_on_its_raw_side",
         "a_level_node_is_read_again_on_another_selectors_histograms",
@@ -784,6 +785,7 @@ static P2: Shared = Shared::new(
         "a_week_reads_the_two_hour_level_pushed",
         "a_pushed_node_reads_no_more_than_in_process",
         "a_side_the_cache_cannot_answer_keeps_its_series_statement",
+        "an_empty_cold_side_is_refused_as_before",
         "the_lag_guard_reaches_every_statement",
         "a_statement_at_the_cap_declines_and_one_below_pushes",
     ],
@@ -2439,7 +2441,8 @@ async fn statements(admin: &ChClient, comment: &str) -> Vec<(String, u64)> {
         .query_stream::<StatementRow>(
             &format!(
                 "SELECT query, toUInt64(result_rows) AS rows FROM system.query_log \
-                 WHERE type = 'QueryFinish' AND log_comment = '{comment}'"
+                 WHERE type = 'QueryFinish' AND log_comment = '{comment}' \
+                 ORDER BY query_start_time_microseconds"
             ),
             &QuerySettings::new(),
         )
@@ -8081,3 +8084,77 @@ async fn explain_only_lists_the_level_read_and_its_routing() {
     );
     built.finish().await;
 }
+
+// ------------------------------------------------------- issue #980, part 2
+
+/// Whether `e` refuses `q` on `p` by the sample cap; any other error panics.
+async fn refused_by_the_cap(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> bool {
+    match e.query(&no_tenant(), &parse(q).expect("parse"), p).await {
+        Ok(_) => false,
+        Err(pulsus_read::ReadError::QueryTooBroad(
+            pulsus_read::logql::TooBroadReason::MetricSamples { .. },
+        )) => true,
+        Err(other) => panic!("{q}: {other:?}"),
+    }
+}
+
+/// **T80 (issue #980 part 2): an empty side the cache cannot list is
+/// refused as before.** A pushed level aggregate over a selector that
+/// matches nothing charges its statement's two histogram-count rows, so a
+/// cap of 1 refuses it and a cap of 2 answers empty, as before the lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_cold_side_is_refused_as_before() {
+    skip_unless_live!();
+    let (built, end) = P2.lease("an_empty_cold_side_is_refused_as_before").await;
+    let db = built.db().to_string();
+    let q = r#"sum(rate(p_rx_total{instance="absent"}[12m]))"#;
+    let p = range(end - DAY, end, 12 * MIN);
+    let mut got = Vec::new();
+    for cap in [1u64, 2] {
+        let cold = Arc::new(LabelCache::new(
+            ChClient::new(test_config(&db)).await.expect("connect"),
+            cache_config(&db),
+        ));
+        let mut cfg = engine_config(&db, true);
+        cfg.max_samples = cap;
+        let e = MetricsEngine::new(built.client().await, cold, cfg)
+            .with_rollup_levels(Arc::clone(&built.slot));
+        got.push((cap, refused_by_the_cap(&e, q, &p).await));
+    }
+    built.finish().await;
+    assert_eq!(got, [(1, true), (2, false)], "T80");
+}
+
+/// **T81 (issue #980 part 2): a kept node is refused as before.** T37's
+/// query, with `c` unlisted: its histograms send `d`'s kept node back to
+/// raw after its level rows were charged, so the cap that answers it and
+/// the one below that refuses it are those before the lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_node_is_refused_as_before() {
+    skip_unless_live!();
+    let (built, end) = H.lease("a_kept_node_is_refused_as_before").await;
+    let db = built.db().to_string();
+    let p = h_range(end);
+    let mut got = Vec::new();
+    for cap in [T81_CHARGE - 1, T81_CHARGE] {
+        let mut cfg = cache_config(&db);
+        cfg.window_ms = 16 * DAY;
+        cfg.cache_max_series = 2;
+        let cache = Arc::new(LabelCache::new(
+            ChClient::new(test_config(&db)).await.expect("connect"),
+            cfg,
+        ));
+        cache.refresh().await.expect("refresh");
+        let mut ecfg = engine_config(&db, true);
+        ecfg.max_samples = cap;
+        let e = MetricsEngine::new(built.client().await, cache, ecfg)
+            .with_rollup_levels(Arc::clone(&built.slot));
+        got.push((cap, refused_by_the_cap(&e, T37_QUERY, &p).await));
+    }
+    built.finish().await;
+    assert_eq!(got, [(T81_CHARGE - 1, true), (T81_CHARGE, false)], "T81");
+}
+
+/// T81's charge: what the query charged before the lookup (issue #980
+/// part 2), the cap at which it is answered.
+const T81_CHARGE: u64 = 3_903;
