@@ -13942,6 +13942,33 @@ mod tests {
                 "{q}: {new} allocations; the step loop {old}"
             );
         }
+        // One output read directly, so a histogram damaged on both routes
+        // alike still fails: at 0 s p1's gauge histogram times b = 24 keeps
+        // its hint, its negative span and its scaled negative buckets.
+        let q = "h * on (pod) group_left (owner) b";
+        let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+        let (r, _) = sf_both(q, &planned, &data);
+        let Ok((QueryValue::Matrix(m), _, _)) = &r else {
+            panic!("a matrix")
+        };
+        let p1 = m
+            .iter()
+            .find(|s| s.labels.get("pod") == Some("p1"))
+            .expect("p1");
+        assert_eq!(p1.points[0].t_ms, 0);
+        let hist = p1.points[0].h.as_deref().expect("a histogram");
+        assert_eq!(
+            hist.counter_reset_hint,
+            pulsus_model::CounterResetHint::Gauge
+        );
+        assert_eq!(
+            hist.negative_spans,
+            vec![pulsus_model::Span {
+                offset: 1,
+                length: 2
+            }]
+        );
+        assert_eq!(hist.negative_buckets, vec![48.0, 72.0]);
     }
 
     /// **P3a-T4**: set operators by ordinal, with a side empty for some steps.
@@ -14642,14 +14669,27 @@ mod tests {
     #[test]
     fn p3a_t18_an_empty_join_keeps_no_node() {
         let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
-        for q in ["a / b", "a * on (pod) group_left () b", "a and on (pod) b"] {
+        // A join answers empty, as the step loop does, with the same
+        // allocations; a set operator answers from the non-empty side
+        // without building a key table, so with fewer.
+        for (q, set_op) in [
+            ("a / b", false),
+            ("a * on (pod) group_left () b", false),
+            ("a and on (pod) b", true),
+            ("a unless on (pod) b", true),
+            ("a or on (pod) b", true),
+        ] {
             let by: ByName<'_> = vec![("a", a.clone()), ("b", Vec::new())];
             let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
             let (_, c) = sf_both(q, &planned, &data);
             assert_eq!(c.with_nodes, 1, "{q}");
             assert_eq!((c.node_entries, c.node_map_capacity), (0, 0), "{q}");
             let (new, old) = p2_allocs(&planned, &data);
-            assert_eq!(new, old, "{q}");
+            if set_op {
+                assert!(new < old, "{q}: {new} allocations; the step loop {old}");
+            } else {
+                assert_eq!(new, old, "{q}");
+            }
         }
     }
 
@@ -14693,6 +14733,15 @@ mod tests {
                 (0, 0),
                 "{q}"
             );
+            // A range ending at 315 s, the first step without `b`: the
+            // node is already gone there.
+            let (planned, data) = planned_named(q, params(0, 315_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(
+                (c.node_entries, c.node_map_capacity),
+                (0, 0),
+                "{q} to 315 s"
+            );
         }
     }
 
@@ -14713,6 +14762,12 @@ mod tests {
         // Two minutes at 60 s over the same steps: grid points at -60 s
         // and 0.
         let q = "max_over_time((a / on (pod) b)[2m:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 2);
+        // A one-point subquery over a nested subquery of two points: the
+        // nested grid chooses for itself and uses the node.
+        let q = "max_over_time((max_over_time((a / on (pod) b)[2m:60s]))[10s:60s])";
         let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
         let (_, c) = sf_both(q, &planned, &data);
         assert_eq!(c.match_steps, 2);
