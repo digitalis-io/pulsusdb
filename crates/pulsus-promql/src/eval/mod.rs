@@ -476,6 +476,12 @@ struct EvalCounts {
     /// Issue #964 part 3a, tests only: the evaluation ran [`WithNodes`].
     #[cfg(test)]
     with_nodes: u64,
+    /// Issue #964 part 3a, tests only: the nodes still held when the
+    /// evaluation ends, and the node maps' capacity.
+    #[cfg(test)]
+    node_entries: u64,
+    #[cfg(test)]
+    node_map_capacity: u64,
 }
 
 impl EvalCounts {
@@ -1275,6 +1281,8 @@ struct NodeMaps {
 #[cfg(test)]
 impl NodeMaps {
     fn add_counts(&self, c: &mut EvalCounts) {
+        c.node_entries += (self.matches.len() + self.relabels.len()) as u64;
+        c.node_map_capacity += (self.matches.capacity() + self.relabels.capacity()) as u64;
         for n in self.matches.values() {
             c.match_steps += n.steps;
             c.pair_hits += n.pair_hits();
@@ -13805,14 +13813,25 @@ mod tests {
             315_000,
             P3_ALL.1,
         ));
-        // Native histograms on the many side.
+        // Native histograms on the many side: p0 a counter histogram, p1
+        // and p2 gauge histograms with negative buckets, so a lost hint or
+        // a lost negative bucket changes the answer.
+        let mut gauge = h1();
+        gauge.counter_reset_hint = pulsus_model::CounterResetHint::Gauge;
+        gauge.negative_spans = vec![pulsus_model::Span {
+            offset: 1,
+            length: 2,
+        }];
+        gauge.negative_buckets = vec![2.0, 3.0];
+        gauge.count += 5.0;
         let h: Vec<FetchedSeries> = p3_pods("h", 300, &[0, 1, 2], 1.0, None, P3_ALL.0, P3_ALL.1)
             .into_iter()
-            .map(|s| FetchedSeries {
+            .enumerate()
+            .map(|(i, s)| FetchedSeries {
                 samples: s
                     .samples
                     .iter()
-                    .map(|x| Sample::hist(x.t_ms, h1()))
+                    .map(|x| Sample::hist(x.t_ms, if i == 0 { h1() } else { gauge.clone() }))
                     .collect(),
                 ..s
             })
@@ -13965,6 +13984,17 @@ mod tests {
         let (r, _) = sf_both(q, &planned, &data);
         let Err(e) = r else { panic!("{q}: an error") };
         assert!(e.to_string().contains("same labelset"), "{e}");
+        // The error is the 45 s step's: a range ending at 30 s answers on
+        // the node route, one ending at 45 s fails.
+        let (planned, data) = planned_named(q, params(0, 30_000, 15_000), &by);
+        let (r, c) = sf_both(q, &planned, &data);
+        assert!(r.is_ok() && c.relabel_steps == 3, "{q}: {r:?}");
+        let (planned, data) = planned_named(q, params(0, 45_000, 15_000), &by);
+        let (r, _) = sf_both(q, &planned, &data);
+        let Err(e) = r else {
+            panic!("{q}: an error at 45 s")
+        };
+        assert!(e.to_string().contains("same labelset"), "{e}");
         let mut ab = p3_pods("a", 1, &[0], 1.0, None, P3_ALL.0, P3_ALL.1);
         ab.extend(p3_pods("b", 2, &[0], 2.0, None, P3_ALL.0, P3_ALL.1));
         let by: ByName<'_> = vec![("", ab)];
@@ -14012,16 +14042,23 @@ mod tests {
                         ..s
                     })
                     .collect();
+                // Each pod's `b` is its `a` times its own factor, so every
+                // pod's quotient differs and a label given to the wrong pod
+                // changes the answer.
                 let b: Vec<FetchedSeries> = p2_scale_down(order, survivors, back)
                     .into_iter()
-                    .map(|s| FetchedSeries {
-                        metric_name: Some("b".into()),
-                        samples: s
-                            .samples
-                            .iter()
-                            .map(|x| Sample::float(x.t_ms, x.v * 7.0))
-                            .collect(),
-                        ..s
+                    .map(|s| {
+                        let pod = s.labels.get("pod").expect("a pod");
+                        let factor = 7.0 + pod[1..].parse::<f64>().expect("p<j>");
+                        FetchedSeries {
+                            metric_name: Some("b".into()),
+                            samples: s
+                                .samples
+                                .iter()
+                                .map(|x| Sample::float(x.t_ms, x.v * factor))
+                                .collect(),
+                            ..s
+                        }
                     })
                     .collect();
                 let by: ByName<'_> = vec![("a", a), ("b", b)];
@@ -14514,6 +14551,88 @@ mod tests {
             };
             assert_eq!(held(true), held(false), "{name}");
         }
+    }
+
+    /// **P3a-T18**: a join with an operand that has no sample keeps no
+    /// node: no map entry, no boxed node, no allocation the step loop does
+    /// not make.
+    #[test]
+    fn p3a_t18_an_empty_join_keeps_no_node() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        for q in ["a / b", "a * on (pod) group_left () b", "a and on (pod) b"] {
+            let by: ByName<'_> = vec![("a", a.clone()), ("b", Vec::new())];
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.with_nodes, 1, "{q}");
+            assert_eq!((c.node_entries, c.node_map_capacity), (0, 0), "{q}");
+            let (new, old) = p2_allocs(&planned, &data);
+            assert_eq!(new, old, "{q}");
+        }
+    }
+
+    /// **P3a-T19**: when the one side goes away for good, the node is
+    /// dropped at the first empty step: nothing it kept is held for the
+    /// remaining steps.
+    #[test]
+    fn p3a_t19_a_vanished_operand_drops_the_node() {
+        let stale = f64::from_bits(STALE_NAN_BITS);
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        // Every `b` ends at 300 s with a stale marker: steps 0-300 s have
+        // it, steps 315-900 s do not.
+        let mut b = p3_pods(
+            "b",
+            100,
+            &[0, 1, 2, 3],
+            2.0,
+            Some(("owner", "rs-1-abc")),
+            P3_ALL.0,
+            300_000,
+        );
+        for s in &mut b {
+            s.samples.push(Sample::float(307_500, stale));
+        }
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        for (q, steps) in [
+            ("a * on (pod) group_left (owner) b", 21),
+            ("a / on (pod) b", 21),
+            ("a and on (pod) b", 21),
+            (
+                r#"label_replace(b, "d", "$1", "owner", "(.*)-[a-z0-9]+")"#,
+                21,
+            ),
+        ] {
+            let (planned, data) = planned_named(q, params(0, 900_000, 15_000), &by);
+            let (_, c) = sf_both(q, &planned, &data);
+            assert_eq!(c.match_steps + c.relabel_steps, steps, "{q}");
+            assert_eq!((c.node_entries, c.node_map_capacity), (0, 0), "{q}");
+            assert_eq!(
+                (c.node_ordinals_kept, c.node_address_capacity),
+                (0, 0),
+                "{q}"
+            );
+        }
+    }
+
+    /// **P3a-T20**: a subquery whose grid is one point runs today's code,
+    /// as the plan says; one with several points uses the node.
+    #[test]
+    fn p3a_t20_a_one_point_subquery_runs_todays_code() {
+        let a = p3_pods("a", 1, &[0, 1, 2, 3], 1.0, None, P3_ALL.0, P3_ALL.1);
+        let b = p3_pods("b", 100, &[0, 1, 2, 3], 2.0, None, P3_ALL.0, P3_ALL.1);
+        let by: ByName<'_> = vec![("a", a), ("b", b)];
+        // Steps 0 and 15 s; the windows (-10 s, 0] and (5 s, 15 s] share
+        // the one 60 s grid point at 0.
+        let q = "max_over_time((a / on (pod) b)[10s:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.with_nodes, 1);
+        assert_eq!((c.match_steps, c.node_entries), (0, 0));
+        // Two minutes at 60 s over the same steps: grid points at -60 s
+        // and 0.
+        let q = "max_over_time((a / on (pod) b)[2m:60s])";
+        let (planned, data) = planned_named(q, params(0, 15_000, 15_000), &by);
+        let (_, c) = sf_both(q, &planned, &data);
+        assert_eq!(c.match_steps, 2);
     }
 
     /// **P3b-T1**: every folding op over a range function answers, through the
