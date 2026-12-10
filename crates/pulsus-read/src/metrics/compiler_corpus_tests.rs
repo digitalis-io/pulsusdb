@@ -68,20 +68,21 @@ fn residents(org: &str) -> Vec<Resident> {
     }
     out.push(("h", vec![("job", "x".to_string())]));
     out.push(("edge", vec![("job", "x".to_string())]));
+    // The wide database's series, `w904_land`'s labels.
     for i in 0..4_000 {
         out.push((
             "w904_total",
             vec![
-                ("job", "w904".to_string()),
-                ("i", i.to_string()),
-                ("a", format!("a{}", i % 7)),
-                ("b", format!("b{}", i % 11)),
-                ("c", format!("c{}", i % 13)),
-                ("d", format!("d{}", i % 17)),
-                ("e", format!("e{}", i % 19)),
-                ("f", format!("f{}", i % 23)),
-                ("k", format!("k{}", i % 29)),
-                ("l", format!("l{}", i % 31)),
+                ("instance", format!("i{i}")),
+                ("job", "api".to_string()),
+                ("k1", format!("a{}", i % 3)),
+                ("k2", format!("b{}", i % 5)),
+                ("k3", format!("c{}", i % 7)),
+                ("k4", format!("d{}", i % 11)),
+                ("k5", format!("e{}", i % 13)),
+                ("k6", format!("f{}", i % 17)),
+                ("k7", format!("g{}", i % 19)),
+                ("k8", format!("h{}", i % 23)),
             ],
         ));
     }
