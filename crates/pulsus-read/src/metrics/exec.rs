@@ -7651,9 +7651,9 @@ mod tests {
         let keys = r#"[[["s","0"]],[["s","1"]],[["s","2"]]]"#;
         for r in [
             row(6, 0, 3, 3.0, keys),
-            row(5, 0, 0, 1.0, ""),
-            row(5, 1, 0, 1.0, ""),
-            row(5, 2, 0, 1.0, ""),
+            row(5, 0, 0, 1.0, "raw"),
+            row(5, 1, 0, 1.0, "raw"),
+            row(5, 2, 0, 1.0, "raw"),
         ] {
             charge.row(&budget, r).expect("charged");
         }
@@ -7704,9 +7704,11 @@ mod tests {
         );
         let rows = || {
             let mut rows = Vec::new();
+            // Review r2: each run carries its node's mode, `raw` for a
+            // node today's threshold declines.
             for g in 0..11u128 {
-                rows.push(mem_row(5, g, 0, 1.0, ""));
-                rows.push(mem_row(5, g, (1i64 << 32) | 1, 5.0, ""));
+                rows.push(mem_row(5, g, 0, 1.0, "raw"));
+                rows.push(mem_row(5, g, (1i64 << 32) | 1, 5.0, "raw"));
             }
             rows.push(mem_row(6, 0, 11, 11.0, &keys));
             rows
@@ -7733,25 +7735,80 @@ mod tests {
             ),
             "{got:?}"
         );
-    }
+        // 54 admitted and the refused 55th, as today's row-by-row charge.
+        assert_eq!(budget.used(), 55);
 
-    /// **Addendum 4 (issue #904 part 6): runs before the sentinel are
-    /// charged once it says the node pushes.**
-    #[test]
-    fn mem_charge_counts_runs_before_the_sentinel() {
-        let budget = SampleBudget::new(100);
+        // Review r2, finding 2: a group's count stops at the first sample
+        // past the cap, where today's charge stopped.
+        let budget = SampleBudget::new(2);
         let mut charge = MemCharge::new(50_000, 1);
-        let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
-        for r in [
-            mem_row(5, 0, 0, 1.0, ""),
-            mem_row(5, 1, 0, 1.0, ""),
-            mem_row(5, 2, 0, 1.0, ""),
-            mem_row(6, 0, 6, 3.0, keys),
-        ] {
-            charge.row(&budget, r).expect("charged");
-        }
+        let got = charge.row(&budget, mem_row(5, 0, (1i64 << 32) | 1, 5.0, "raw"));
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
         assert_eq!(budget.used(), 3);
     }
+
+    /// **Review r2, finding 2: `charge_n` stops at the first unit past the
+    /// cap**, as `n` calls to `charge_one` would.
+    #[test]
+    fn a_batch_charge_stops_at_the_first_refused_unit() {
+        let budget = SampleBudget::new(2);
+        assert!(budget.charge_n(5).is_err());
+        assert_eq!(budget.used(), 3);
+        let budget = SampleBudget::new(10);
+        budget.charge_n(4).expect("within");
+        budget.charge_n(6).expect("at the cap");
+        assert_eq!(budget.used(), 10);
+        assert!(budget.charge_n(3).is_err());
+        assert_eq!(budget.used(), 11);
+    }
+
+    /// **Review r2, findings 1 and 4 (issue #904 part 6): a pushed node's
+    /// runs are charged as they arrive, before the sentinel**, so the
+    /// refusal is the row today refused at, and a later read error never
+    /// replaces it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_run_before_the_sentinel_is_refused_where_today_refused() {
+        use super::super::dispatch::drain_each;
+        use futures::StreamExt;
+        use std::cell::Cell;
+
+        let polls = Cell::new(0u32);
+        let budget = SampleBudget::new(2);
+        let mut charge = MemCharge::new(50_000, 1);
+        let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
+        let stream = futures::stream::iter(vec![
+            Ok(mem_row(5, 0, 0, 1.0, "")),
+            Ok(mem_row(5, 1, 0, 1.0, "")),
+            Ok(mem_row(5, 2, 0, 1.0, "")),
+            Err(ChError::Server {
+                code: 241,
+                message: "memory limit".to_string(),
+            }),
+            Ok(mem_row(6, 0, 6, 3.0, keys)),
+        ])
+        .inspect(|_| polls.set(polls.get() + 1));
+        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        assert!(
+            matches!(
+                got,
+                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                    cap: 2
+                }))
+            ),
+            "{got:?}"
+        );
+        assert_eq!(polls.get(), 3, "refused on the third run");
+        assert_eq!(budget.used(), 3);
+    }
+
     use pulsus_promql::Point;
     use pulsus_promql::eval::aggregation;
 

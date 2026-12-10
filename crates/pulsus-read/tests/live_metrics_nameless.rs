@@ -1078,6 +1078,32 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
             }
         }
     }
+    // Review r2, finding 3: at a series cap of 11, tenant `''`'s 11
+    // members answer, and `t2`'s 12 (its own `t2only` included) refuse.
+    // Either tenant's members resolved from the other's changes the result.
+    let capped = engine(
+        &fx.db,
+        &fx.cache,
+        MetricsConfig {
+            cache_max_series: 11,
+            ..engine_config(&fx.db, true)
+        },
+    )
+    .await;
+    let query = r#"count by (grp) ({job="p6"})"#;
+    for p in [fx.range(), fx.instant()] {
+        run_as(&capped, "", query, &p)
+            .await
+            .unwrap_or_else(|e| panic!("tenant '' at cap 11: {e:?}"));
+        match run_as(&capped, "t2", query, &p).await {
+            Err(ReadError::NamelessSelectorUnresolvable { reason }) => assert!(
+                reason.contains("OverCardinality { matched: 12, cap: 11 }"),
+                "{reason}"
+            ),
+            Err(other) => panic!("t2 at cap 11: {other:?}"),
+            Ok(_) => panic!("t2 at cap 11: answered"),
+        }
+    }
     fx.finish().await;
 }
 
@@ -1242,6 +1268,46 @@ async fn p6c_charges_are_todays() {
                 }
             }
         }
+    }
+    // Review r2, note 1: over a range, a pushed node of multi-series groups
+    // is charged one unit a run; `max` changes every step, so each point is
+    // a run of its own.
+    let query = r#"max by (grp) ({job="p6"})"#;
+    let all = run(&fx.pushed, query, &range)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let runs: usize = floats(&all.result, t).values().map(Vec::len).sum();
+    assert!(runs > 2, "{runs} runs");
+    for cap in [runs as u64, runs as u64 - 1] {
+        let capped = engine(
+            &fx.db,
+            &fx.cache,
+            MetricsConfig {
+                max_samples: cap,
+                ..engine_config(&fx.db, true)
+            },
+        )
+        .await;
+        let marker = fx.marker().await;
+        let got = run(&capped, query, &range).await;
+        if cap == runs as u64 {
+            let got = got.unwrap_or_else(|e| panic!("{query} at {cap}: {e:?}"));
+            assert_eq!(
+                canonical_ordered(&got.result),
+                canonical_ordered(&all.result),
+                "{query} at {cap}"
+            );
+        } else {
+            match got {
+                Err(e) => assert!(
+                    format!("{e:?}").contains(&format!("MetricSamples {{ cap: {cap} }}")),
+                    "{query} at {cap}: {e:?}"
+                ),
+                Ok(_) => panic!("{query} at {cap}: answered"),
+            }
+        }
+        let statements = started_since(&fx, &marker).await;
+        assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
     }
     fx.finish().await;
 }

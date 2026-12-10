@@ -3051,7 +3051,7 @@ SELECT 1
   length(fps) AS series_n,
   length(keys) AS groups_n
 SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,
-  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), '{HIST_TUPLE_L}')] AS h
+  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), '{HIST_TUPLE_L}')] AS h
 FROM (
 {body}
 )
