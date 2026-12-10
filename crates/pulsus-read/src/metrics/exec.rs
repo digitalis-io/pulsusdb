@@ -695,6 +695,10 @@ const SPLIT_LOOKUP_MAX_SERIES: u64 = 256;
 /// at most this many series for the selector, or cannot count them.
 const SPLIT_LOOKUP_MAX_HELD: usize = 128;
 
+/// Issue #980 part 3: the candidates the label cache walks, at most, when
+/// a stale miss whose window ends after now is asked again at now.
+const REASK_MAX_CANDIDATES: usize = 10_000;
+
 /// Issue #914: the `undetermined` entry of a run that stopped before its
 /// concurrent fetch.
 pub const STOPPED_ENTRY: &str = "statements after these depend on their rows";
@@ -3082,6 +3086,7 @@ impl MetricsEngine {
             .collect();
         // (selector, statement 1, its stage)
         let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
+        let now = super::refresh::now_unix_ms();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let Some(LabelledResolution::SqlFallback { .. }) = &resolutions[id] else {
                 continue;
@@ -3101,6 +3106,48 @@ impl MetricsEngine {
                 continue;
             }
             let window = window_of(sel);
+            // Issue #980 part 3: a stale miss whose window ends after now
+            // is asked again at now, and a list of 1 to
+            // min(`PULSUS_CACHE_MAX_SERIES`, 256) series is read as
+            // statement 1's would be.
+            if window.end_ms > now
+                && let Some(LabelledResolution::SqlFallback {
+                    reason: super::labels::FallbackReason::StaleCache { .. },
+                    ..
+                }) = &resolutions[id]
+                && let Some(pairs) = self.resolver.resident_list_upto(
+                    self.access,
+                    tenant,
+                    name,
+                    &sel.matchers,
+                    DataWindow {
+                        start_ms: window.start_ms,
+                        end_ms: now,
+                    },
+                    REASK_MAX_CANDIDATES,
+                    usize::try_from(
+                        self.resolver
+                            .config
+                            .cache_max_series
+                            .min(SPLIT_LOOKUP_MAX_SERIES),
+                    )
+                    .unwrap_or(usize::MAX),
+                )
+            {
+                if let Some(e) = explain.as_mut() {
+                    e.push(
+                        "series_resolution",
+                        format!(
+                            "label cache: {} matching series (end after now)",
+                            pairs.len()
+                        ),
+                        None,
+                    );
+                }
+                let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
+                originals.insert(id, miss.expect("a miss was resolved"));
+                continue;
+            }
             let held = self.resolver.resident_count_upto(
                 self.access,
                 tenant,

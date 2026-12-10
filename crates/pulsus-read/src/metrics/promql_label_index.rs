@@ -696,14 +696,35 @@ impl LabelIndex {
         max_candidates: usize,
         max_matches: usize,
     ) -> Result<Option<Vec<SeriesId>>, FallbackReason> {
-        let _ = (
-            metric_name,
-            matchers,
-            regex_cache,
-            max_candidates,
-            max_matches,
-        );
-        Ok(None)
+        let Some(base) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|metric| self.by_metric.get(&metric))
+        else {
+            return Ok(None);
+        };
+        let Some((mut lists, mut residual)) = self.plan_select(base, matchers) else {
+            return Ok(None);
+        };
+        lists.sort_by_key(|l| l.len());
+        let (walk, others) = lists.split_first().expect("the metric's own list");
+        if walk.len() > max_candidates {
+            return Ok(None);
+        }
+        let mut found = Vec::new();
+        for &id in walk.iter() {
+            #[cfg(test)]
+            count_probe::VISITED.with(|v| v.set(v.get() + 1));
+            if others.iter().all(|l| l.binary_search(&id).is_ok())
+                && self.residual_ok(id, &mut residual, regex_cache)?
+            {
+                if found.len() == max_matches {
+                    return Ok(None);
+                }
+                found.push(id);
+            }
+        }
+        Ok((!found.is_empty()).then_some(found))
     }
 
     /// The posting lists `matchers` intersect (`base` first) and the

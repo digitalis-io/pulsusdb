@@ -1903,16 +1903,29 @@ impl LabelCache {
         max_candidates: usize,
         max_matches: usize,
     ) -> Option<Vec<(Fingerprint, LabelSet)>> {
-        let _ = (
-            access,
-            tenant,
-            metric_name,
-            matchers,
-            window,
-            max_candidates,
-            max_matches,
-        );
-        None
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 || window.start_ms < index.covered_from_ms {
+                return None;
+            }
+            let tolerance_ms =
+                self.config.ttl.as_millis() as i64 * i64::from(self.config.staleness_multiplier);
+            if window.end_ms > index.sweep_time_ms.saturating_add(tolerance_ms) {
+                return None;
+            }
+            if first_matcher_requiring_re2_authority(matchers).is_some() {
+                return None;
+            }
+            let ids = index
+                .select_bounded(metric_name, matchers, patterns, max_candidates, max_matches)
+                .ok()??;
+            let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
+                .iter()
+                .map(|&id| (index.fingerprint(id), index.label_set(id)))
+                .collect();
+            pairs.sort_unstable_by_key(|(fp, _)| *fp);
+            Some(pairs)
+        })
     }
 
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.
