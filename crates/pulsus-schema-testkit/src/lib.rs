@@ -41,7 +41,7 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
     pulsus_schema::check_version(&version)?;
     for stmt in rendered_statements(params) {
         // The client reads a bare `?` as a query argument; `??` sends one.
-        apply(client, &stmt.replace('?', "??")).await?;
+        apply(client, params.cluster.as_deref(), &stmt.replace('?', "??")).await?;
     }
     Ok(())
 }
@@ -54,9 +54,10 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
 /// client's wait while its distributed task still runs on every host, and
 /// the view it makes is there when the resend arrives. Each attempt carries
 /// its own `query_id`, so a resend answered `TABLE_ALREADY_EXISTS` goes on
-/// only when the query log shows an earlier attempt made the object; any
-/// other `TABLE_ALREADY_EXISTS` is the error it always was.
-async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
+/// only when the query log shows an earlier attempt made the object, on
+/// every node of `cluster` when there is one; any other
+/// `TABLE_ALREADY_EXISTS` is the error it always was.
+async fn apply(client: &ChClient, cluster: Option<&str>, sql: &str) -> Result<(), ChError> {
     let base = query_id_base();
     resend(
         |id| {
@@ -67,7 +68,7 @@ async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
                     .await
             }
         },
-        |ids| created_by(client, ids, CREATED_BY_WAIT),
+        |ids| created_by(client, cluster, ids),
         &base,
         ATTEMPT_LIMIT,
         CREATED_BY_WAIT,
@@ -79,7 +80,7 @@ async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
 /// health probe included.
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(180);
 
-/// How long [`created_by`] waits for the creating statement's log row.
+/// How long [`created_by`] may take, its connections included.
 const CREATED_BY_WAIT: Duration = Duration::from_secs(60);
 
 /// A `query_id` prefix no other statement uses: the process, the time and
@@ -94,28 +95,44 @@ fn query_id_base() -> String {
     format!("pulsus-schema-{}-{nanos}-{n}", std::process::id())
 }
 
-/// Whether a statement started as one of `ids` created an object: a
-/// `Create` statement that finished without error with one of them as its
-/// initial query id. On a cluster that is the node's own run of the
-/// distributed task, which carries the initiator's id. The row can reach
-/// the log after its statement ended, so this flushes and reads until it
-/// is there or `wait` has passed.
-async fn created_by(client: &ChClient, ids: Vec<String>, wait: Duration) -> Result<bool, ChError> {
+/// Whether a statement started as one of `ids` created an object, on every
+/// node of `cluster` when there is one: a `Create` that finished without
+/// error with one of them as its initial query id. On a cluster each node
+/// runs the distributed task itself, under the initiator's id, so every
+/// node of the cluster must hold such a row: a node that found someone
+/// else's object holds none. A row can reach the log after its statement
+/// ended, so this flushes and reads until every node shows one; the
+/// caller's limit ends the wait.
+async fn created_by(
+    client: &ChClient,
+    cluster: Option<&str>,
+    ids: Vec<String>,
+) -> Result<bool, ChError> {
     #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
-    struct Count {
-        n: u64,
+    struct Made {
+        hosts: u64,
+        made: u64,
     }
     let list = ids
         .iter()
         .map(|id| format!("'{id}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = format!(
-        "SELECT count() AS n FROM system.query_log \
-         WHERE type = 'QueryFinish' AND exception_code = 0 AND query_kind = 'Create' \
-           AND initial_query_id IN ({list})"
+    let made_here = format!(
+        "type = 'QueryFinish' AND exception_code = 0 AND query_kind = 'Create' \
+         AND initial_query_id IN ({list})"
     );
-    let deadline = tokio::time::Instant::now() + wait;
+    let sql = match cluster {
+        Some(c) => format!(
+            "SELECT toUInt64((SELECT count() FROM system.clusters WHERE cluster = '{c}')) AS hosts, \
+                    toUInt64(countDistinct(hostName())) AS made \
+             FROM clusterAllReplicas('{c}', system.query_log) WHERE {made_here}"
+        ),
+        None => format!(
+            "SELECT toUInt64(1) AS hosts, toUInt64(count() > 0) AS made \
+             FROM system.query_log WHERE {made_here}"
+        ),
+    };
     loop {
         client
             .execute(
@@ -125,17 +142,15 @@ async fn created_by(client: &ChClient, ids: Vec<String>, wait: Duration) -> Resu
             )
             .await?;
         let mut rows = client
-            .query_stream::<Count>(&sql, &QuerySettings::new())
+            .query_stream::<Made>(&sql, &QuerySettings::new())
             .await?;
-        let mut n = 0;
+        let mut everywhere = false;
         while let Some(row) = rows.next().await {
-            n += row?.n;
+            let row = row?;
+            everywhere = row.hosts > 0 && row.made >= row.hosts;
         }
-        if n > 0 {
+        if everywhere {
             return Ok(true);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(false);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -144,7 +159,8 @@ async fn created_by(client: &ChClient, ids: Vec<String>, wait: Duration) -> Resu
 /// [`apply`]'s rule over any `attempt`: attempt `n` is given the id
 /// `<base>-<n>`, each attempt is cut at `limit`, and a later attempt
 /// answered `TABLE_ALREADY_EXISTS` goes on only when `created_by` says one
-/// of the earlier ids made the object.
+/// of the earlier ids made the object, within `evidence_limit`, its reads'
+/// connections included.
 async fn resend<A, AF, C, CF>(
     mut attempt: A,
     created_by: C,
@@ -158,7 +174,6 @@ where
     C: FnOnce(Vec<String>) -> CF,
     CF: std::future::Future<Output = Result<bool, ChError>>,
 {
-    let _ = evidence_limit;
     let mut earlier: Vec<String> = Vec::new();
     loop {
         let id = format!("{base}-{}", earlier.len() + 1);
@@ -174,10 +189,14 @@ where
             Err(e @ ChError::Server { code, .. })
                 if code == TABLE_ALREADY_EXISTS && !earlier.is_empty() =>
             {
-                return if created_by(earlier).await? {
-                    Ok(())
-                } else {
-                    Err(e)
+                return match tokio::time::timeout(evidence_limit, created_by(earlier)).await {
+                    Ok(Ok(true)) => Ok(()),
+                    Ok(Ok(false)) => Err(e),
+                    Ok(Err(lookup)) => Err(lookup),
+                    Err(_) => Err(ChError::Timeout(format!(
+                        "no record within {evidence_limit:?} that an earlier attempt made \
+                         the object a resend found: {e}"
+                    ))),
                 };
             }
             Err(e) if e.is_retryable() && earlier.len() < RESENDS as usize => {

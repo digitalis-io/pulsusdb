@@ -66,7 +66,9 @@ fn script(all: &[String], at: usize, replies: &[Reply]) -> Mode {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resend_that_finds_the_view_goes_on() {
     let (ctx, all, view) = statements();
-    let made = Reply::Rows(vec![("n", "UInt64")], 1u64.to_le_bytes().to_vec());
+    let mut row = 1u64.to_le_bytes().to_vec();
+    row.extend_from_slice(&1u64.to_le_bytes());
+    let made = Reply::Rows(vec![("hosts", "UInt64"), ("made", "UInt64")], row);
     let stub = StubServer::start(script(
         &all,
         view,
