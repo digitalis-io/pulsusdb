@@ -1974,9 +1974,25 @@ impl MetricsEngine {
                                         .iter()
                                         .map(|(fp, l)| (fp.sql_literal(), *l))
                                         .collect();
+                                    // Issue #983: above 256 series a level
+                                    // node's members name the statement's ID
+                                    // array, and only the labels its
+                                    // grouping reads; none with no grouping.
+                                    let members = match &node.kind {
+                                        super::grouped::PushKind::Range(shape)
+                                            if members.len()
+                                                > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
+                                        {
+                                            super::grouped_sql::level_members(
+                                                &members,
+                                                shape.grouping.as_ref(),
+                                            )
+                                        }
+                                        _ => super::grouped_sql::members_known(&members),
+                                    };
                                     Some((
                                         sample_sql::render_fingerprint_list(&sql_literals(&fps)),
-                                        super::grouped_sql::members_known(&members),
+                                        members,
                                     ))
                                 }
                                 RollupSeries::Resolve(_) => None,
@@ -3746,9 +3762,13 @@ impl MetricsEngine {
             .iter()
             .filter(|s| s.level.is_some())
             .map(|s| {
-                let names = match &s.known {
-                    Some((list, _)) => list.clone(),
-                    None => format!("\n{}\n", s.ids_sql),
+                let names = match (&shape, &s.known) {
+                    // Issue #983: a level statement names its IDs once.
+                    (NodeShape::Level(..), _) if s.ids_once() => {
+                        super::grouped_sql::LEVEL_IDS_SET.to_string()
+                    }
+                    (_, Some((list, _))) => list.clone(),
+                    (_, None) => format!("\n{}\n", s.ids_sql),
                 };
                 super::rollup::hist_part(&names, scope.raw_window(s.selector).unwrap_or(s.window))
             })
@@ -3910,6 +3930,7 @@ impl MetricsEngine {
                 grid,
                 r.op,
                 counts,
+                sides[0].ids_once(),
             ),
             NodeShape::Join(j) => match &j.matching {
                 None => super::grouped_sql::join_aggregate_fetch(
@@ -5846,6 +5867,16 @@ struct PushSide {
 }
 
 impl PushSide {
+    /// Issue #983: whether a level statement names this side's IDs once:
+    /// always for the ID statement, and above
+    /// [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series for a list.
+    fn ids_once(&self) -> bool {
+        self.known.is_none()
+            || self
+                .series
+                .is_some_and(|n| n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE)
+    }
+
     /// How the side's statements name its series.
     fn sql_series(&self) -> super::grouped_sql::SideSeries<'_> {
         match &self.known {
