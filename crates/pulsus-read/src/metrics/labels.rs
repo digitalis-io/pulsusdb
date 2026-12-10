@@ -1902,6 +1902,8 @@ impl LabelCache {
         max_candidates: usize,
         limit: usize,
     ) -> Option<usize> {
+        #[cfg(test)]
+        hours_probe::CALLS.with(|c| c.set(c.get() + 1));
         if first_matcher_requiring_re2_authority(matchers).is_some() {
             return None;
         }
@@ -3996,5 +3998,14 @@ mod tests {
             }
             other => panic!("the served read answers in process: {other:?}"),
         }
+    }
+}
+
+/// Issue #983 part 2, tests only: the
+/// [`LabelCache::resident_count_in_hours`] calls on this thread.
+#[cfg(test)]
+pub(crate) mod hours_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }

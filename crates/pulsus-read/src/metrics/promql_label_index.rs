@@ -1226,14 +1226,29 @@ mod tests {
         };
         let job = [matcher("job", MatchOp::Eq, "x")];
         let rc = RegexCache::new(16);
-        for (at_hour, later, want) in [(300usize, 10usize, Some(257)), (256, 50, Some(256))] {
+        // (in the window's last hour, outside it and when, the count, the
+        // candidates visited): the walk stops at the 257th match.
+        for (inside, outside, at, want, visited) in [
+            (300usize, 10usize, hour + 2 * H, Some(257), 257u64),
+            (256, 50, hour + 2 * H, Some(256), 306),
+            // Active only in the hour before the window's first.
+            (256, 1, hour - 31 * H, Some(256), 257),
+        ] {
             let mut ix = LabelIndex::default();
-            residents(&mut ix, 0, at_hour, hour);
-            residents(&mut ix, at_hour, at_hour + later, hour + 2 * H);
+            residents(&mut ix, 0, inside, hour);
+            residents(&mut ix, inside, inside + outside, at);
+            count_probe::VISITED.with(|v| v.set(0));
             assert_eq!(
                 ix.count_in_hours_bounded("m", &job, &rc, window, 10_000, 256),
                 want,
-                "{at_hour} in the window's hours, {later} after it"
+                "{inside} in the window's hours, {outside} at {}",
+                at - hour
+            );
+            assert_eq!(
+                count_probe::VISITED.with(|v| v.get()),
+                visited,
+                "candidates visited: {inside} in the window's hours, {outside} at {}",
+                at - hour
             );
         }
     }

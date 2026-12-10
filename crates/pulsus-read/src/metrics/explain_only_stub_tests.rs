@@ -1057,4 +1057,33 @@ mod trailing_end {
             "a regex for ClickHouse's engine"
         );
     }
+
+    /// **E4**: where the cache counted the selector (128 held, the
+    /// window reaching its pass) statement 1 is sent and the count in the
+    /// window's hours is never taken; where it could not (the end 2 h
+    /// behind) it is taken once.
+    #[tokio::test]
+    async fn e4_a_selector_the_cache_counted_is_not_counted_again() {
+        use super::super::labels::hours_probe;
+        let n = now_unix_ms();
+        for (end, calls) in [(n - 60_000, 0u64), (n - 2 * HOUR, 1)] {
+            let b = StubServer::start(Mode::Code(60));
+            let c = cache(&b, n, &[(128, hour_of(n - 2 * HOUR))], 1_000).await;
+            let p = MetricQueryParams {
+                start_ms: end - 30 * HOUR,
+                end_ms: end,
+                step_ms: STEP,
+                peer_view: None,
+            };
+            hours_probe::CALLS.with(|x| x.set(0));
+            let (sent, _) = listed(c, r#"m{job="x"}"#, &p).await;
+            assert_eq!(statement_one(&sent), 1, "{}: {sent:#?}", n - end);
+            assert_eq!(
+                hours_probe::CALLS.with(|x| x.get()),
+                calls,
+                "counts in the window's hours, the end {} ms behind",
+                n - end
+            );
+        }
+    }
 }
