@@ -1094,6 +1094,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Issue #980 part 3: the base commit the comparisons below build.
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -1135,6 +1138,23 @@ jobs:
             curl -sf http://localhost:19123/ping && break
             sleep 1
           done
+
+      # Issue #980 part 3: `read_cache_live`'s S cases compare this build
+      # with a main-built `pulsusdb` over one database, and fail when it is
+      # missing. The base is the main commit this one is built on (on main
+      # itself, its parent). It is built in the job's own target directory,
+      # so the dependencies the cache holds are reused, and copied out
+      # before the suites rebuild this commit's binary there.
+      - name: Build the main-built pulsusdb
+        run: |
+          set -eu
+          base=$(git merge-base origin/main HEAD)
+          if [ "$base" = "$(git rev-parse HEAD)" ]; then base=$(git rev-parse HEAD^1); fi
+          echo "base commit: $base"
+          git worktree add --detach "$RUNNER_TEMP/base" "$base"
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build -p pulsus-server --bin pulsusdb)
+          cp "$GITHUB_WORKSPACE/target/debug/pulsusdb" "$RUNNER_TEMP/pulsusdb-base"
+          echo "PULSUS_TEST_BASE_BIN=$RUNNER_TEMP/pulsusdb-base" >> "$GITHUB_ENV"
 
       # Issue #843 part 3: this job's live suites, 4 at a time, from
       # ci/suites/schema-it-promql-p3.tsv; the format and the rules are in

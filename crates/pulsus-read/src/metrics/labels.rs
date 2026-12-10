@@ -1923,6 +1923,48 @@ impl LabelCache {
         })
     }
 
+    /// Issue #980 part 3: the resident series of `metric_name` that
+    /// `matchers` select, as `(fingerprint, labels)` sorted by fingerprint,
+    /// when the cache can list them for a window ending at `window.end_ms`
+    /// and the walk finds 1 to `max_matches` of them in at most
+    /// `max_candidates` candidates. `None` otherwise. One read of one
+    /// snapshot; moves no counter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resident_list_upto(
+        &self,
+        access: Access,
+        tenant: &Tenant,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        window: DataWindow,
+        max_candidates: usize,
+        max_matches: usize,
+    ) -> Option<Vec<(Fingerprint, LabelSet)>> {
+        let slot = self.slot(tenant, access);
+        self.read_with(&slot, access, |index, patterns, _| {
+            if index.generation == 0 || window.start_ms < index.covered_from_ms {
+                return None;
+            }
+            let tolerance_ms =
+                self.config.ttl.as_millis() as i64 * i64::from(self.config.staleness_multiplier);
+            if window.end_ms > index.sweep_time_ms.saturating_add(tolerance_ms) {
+                return None;
+            }
+            if first_matcher_requiring_re2_authority(matchers).is_some() {
+                return None;
+            }
+            let ids = index
+                .select_bounded(metric_name, matchers, patterns, max_candidates, max_matches)
+                .ok()??;
+            let mut pairs: Vec<(Fingerprint, LabelSet)> = ids
+                .iter()
+                .map(|&id| (index.fingerprint(id), index.label_set(id)))
+                .collect();
+            pairs.sort_unstable_by_key(|(fp, _)| *fp);
+            Some(pairs)
+        })
+    }
+
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.
     pub fn sweep_time_ms_in(&self, access: Access, tenant: &Tenant) -> Option<i64> {
         let slot = self.slot(tenant, access);

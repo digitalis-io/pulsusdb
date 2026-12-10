@@ -8699,3 +8699,171 @@ async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
     built.finish().await;
     assert!(failures.is_empty(), "L4:\n{}", failures.join("\n"));
 }
+
+// ------------------------------- issue #980 part 3: a request ending later
+
+static DB_FUT_P: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_p");
+static DB_FUT_W904: pulsus_testkit::TestDb =
+    pulsus_testkit::TestDb::new("pulsus_read_it_rollup_fut_w904");
+
+/// The golden file `name` of issue #980 part 3, its first line (the
+/// derivation's clock) dropped.
+fn future_end_golden(name: &str) -> Vec<String> {
+    std::fs::read_to_string(format!(
+        "{}/tests/golden/promql_future_end/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("the golden file")
+    .lines()
+    .skip(1)
+    .map(String::from)
+    .collect()
+}
+
+/// A corpus `make` builds at `end = p_end()`, whose label cache judges a
+/// request ending at `end + 5 h` stale: `end + 5 h > sweep + 3 h`, the TTL
+/// being 1 h × 3, as when L7's and L8's answers were derived. `p_end`
+/// floors to the hour, so a build that runs across the turn of an hour
+/// sweeps 2 h or more after `end`; the request is then a cache hit, on
+/// today's code too, and its answer is another one. The corpus is then
+/// built again on the new hour.
+async fn stale_at_future_end<F, Fut>(db: &str, make: F) -> (Built, i64)
+where
+    F: Fn(i64) -> Fut,
+    Fut: std::future::Future<Output = Built>,
+{
+    for _ in 0..2 {
+        let end = p_end();
+        let built = make(end).await;
+        let sweep = built
+            .cache
+            .sweep_time_ms(&no_tenant())
+            .expect("the label cache is built");
+        if sweep - end < 2 * HOUR {
+            return (built, end);
+        }
+        built.finish().await;
+    }
+    panic!("{db}: the label cache swept 2 h or more after the corpus end twice");
+}
+
+/// Each point as `<step index>:<bits>`.
+fn indexed_bits(res: &QueryResult, p: &MetricQueryParams) -> Vec<String> {
+    let mut out = Vec::new();
+    if let QueryResult::Matrix(m) = res {
+        for s in m {
+            for (t, v) in &s.points {
+                assert_eq!((t - p.start_ms) % p.step_ms, 0, "{t} is on a step");
+                out.push(format!(
+                    "{}:{:016x}",
+                    (t - p.start_ms) / p.step_ms,
+                    v.to_bits()
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// **L7 (issue #980 part 3)**: corpus P with a histogram sample on one
+/// side, `sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))` over
+/// [end − 15 h, end + 5 h] at 2 min: both engines answer as today, the
+/// pushed node declining on the histogram, with today's charges.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_future_end_with_a_histogram_side_answers_as_today() {
+    skip_unless_live!();
+    let db = DB_FUT_P.name();
+    let (built, end) = stale_at_future_end(db, |end| corpus_p(db, end)).await;
+    exec(
+        &built.admin,
+        &format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '', fp, {}, 0, 0., 0, 4, 5., [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM {db}.rp_series WHERE key = 'txi0d0'",
+            end - 2 * HOUR - 7_000
+        ),
+    )
+    .await;
+    let end_f = end + 5 * HOUR;
+    let p = range(end_f - 20 * HOUR, end_f, 2 * MIN);
+    let q = "sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))";
+    let mut got = Vec::new();
+    for pushed in [true, false] {
+        let e = MetricsEngine::new(
+            built.client().await,
+            Arc::clone(&built.cache),
+            engine_config(db, pushed),
+        )
+        .with_rollup_levels(Arc::clone(&built.slot));
+        let (res, ann, facts) = e
+            .query_with_facts(&no_tenant(), &parse(q).expect("parses"), &p)
+            .await
+            .expect("answers");
+        let pts = indexed_bits(&res, &p);
+        let a = ask(&e, &no_tenant(), q, &p).await;
+        got.push(format!(
+            "pushed={pushed}\tcharged {}\treads {:?}\traw {}\tpoints {}\tdeclines {:?}\tannotations {:?}",
+            facts.charged_samples,
+            facts.reads,
+            facts.raw,
+            pts.len(),
+            a.declines(),
+            ann.as_strings("", 10, 10)
+        ));
+        got.push(format!("pushed={pushed}\tpoints\t{}", pts.join(" ")));
+    }
+    built.finish().await;
+    assert_eq!(got, future_end_golden("p3_hist_fut.tsv"));
+}
+
+/// **L8 (issue #980 part 3)**: corpus W904's 4,000 series,
+/// `sum(rate(w904_total[5m]))` over [end + 5 h − 345 min, end + 5 h] at
+/// 60 s, at sample caps 1,000,000,000 and 10,000: answered and charged as
+/// today on both engines, in process refused at 10,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_future_end_over_4000_series_is_charged_as_today() {
+    skip_unless_live!();
+    let db = DB_FUT_W904.name();
+    let (built, end) = stale_at_future_end(db, |end| async move {
+        build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await
+    })
+    .await;
+    let end_f = end + 5 * HOUR;
+    let p = range(end_f - 345 * MIN, end_f, MIN);
+    let mut got = Vec::new();
+    for (cap, label) in [(1_000_000_000u64, "uncapped"), (10_000u64, "cap10000")] {
+        for pushed in [true, false] {
+            let mut cfg = engine_config(db, pushed);
+            cfg.max_samples = cap;
+            let e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+                .with_rollup_levels(Arc::clone(&built.slot));
+            let tag = format!("{label}\tpushed={pushed}");
+            match e
+                .query_with_facts(
+                    &no_tenant(),
+                    &parse("sum(rate(w904_total[5m]))").expect("parses"),
+                    &p,
+                )
+                .await
+            {
+                Err(err) => got.push(format!("{tag}\terr\t{err:?}")),
+                Ok((res, ann, facts)) => {
+                    let pts = indexed_bits(&res, &p);
+                    got.push(format!(
+                        "{tag}\tok\tcharged {}\treads {:?}\tpoints {}\tannotations {:?}",
+                        facts.charged_samples,
+                        facts.reads,
+                        pts.len(),
+                        ann.as_strings("", 10, 10)
+                    ));
+                    got.push(format!("{tag}\tpoints\t{}", pts.join(" ")));
+                }
+            }
+        }
+    }
+    built.finish().await;
+    assert_eq!(got, future_end_golden("p3_w904_fut.tsv"));
+}
