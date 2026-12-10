@@ -610,28 +610,9 @@ impl LabelIndex {
         matchers: &[LabelMatcher],
         regex_cache: &dyn RegexSource,
     ) -> Result<Vec<SeriesId>, FallbackReason> {
-        let mut lists: Vec<&[SeriesId]> = vec![base];
-        let mut residual: Vec<Residual<'_>> = Vec::new();
-        for m in matchers {
-            let key = self.symbols.lookup(&m.key);
-            if m.op == MatchOp::Eq && !m.value.is_empty() {
-                let (Some(k), Some(v)) = (key, self.symbols.lookup(&m.value)) else {
-                    return Ok(Vec::new());
-                };
-                let Some(list) = self.postings.get(&pair_key(k, v)) else {
-                    return Ok(Vec::new());
-                };
-                lists.push(list);
-            } else {
-                residual.push(Residual {
-                    matcher: m,
-                    key,
-                    value: self.symbols.lookup(&m.value),
-                    compiled: None,
-                    verdicts: HashMap::new(),
-                });
-            }
-        }
+        let Some((mut lists, mut residual)) = self.plan_select(base, matchers) else {
+            return Ok(Vec::new());
+        };
         lists.sort_by_key(|l| l.len());
         let mut candidates = lists[0].to_vec();
         for list in &lists[1..] {
@@ -648,49 +629,135 @@ impl LabelIndex {
             if failed.is_some() {
                 return false;
             }
-            for r in residual.iter_mut() {
-                let stored = self.value_of(id, r.key);
-                let ok = match r.matcher.op {
-                    MatchOp::Eq | MatchOp::Neq => {
-                        let equal = match stored {
-                            Some(s) => Some(s) == r.value,
-                            None => r.matcher.value.is_empty(),
-                        };
-                        equal == (r.matcher.op == MatchOp::Eq)
-                    }
-                    MatchOp::Re | MatchOp::Nre => {
-                        let memo = stored.unwrap_or(ABSENT);
-                        let verdict = match r.verdicts.get(&memo) {
-                            Some(&v) => v,
-                            None => {
-                                if r.compiled.is_none() {
-                                    match regex_cache.compiled(&r.matcher.value) {
-                                        Ok(re) => r.compiled = Some(re),
-                                        Err(u) => {
-                                            failed = Some(u.reason(&r.matcher.key));
-                                            return false;
-                                        }
-                                    }
-                                }
-                                let text = stored.map_or("", |s| self.symbols.get(s));
-                                let v = r.compiled.as_ref().is_some_and(|re| re.is_match(text));
-                                r.verdicts.insert(memo, v);
-                                v
-                            }
-                        };
-                        verdict == (r.matcher.op == MatchOp::Re)
-                    }
-                };
-                if !ok {
-                    return false;
+            match self.residual_ok(id, &mut residual, regex_cache) {
+                Ok(ok) => ok,
+                Err(reason) => {
+                    failed = Some(reason);
+                    false
                 }
             }
-            true
         });
         match failed {
             Some(reason) => Err(reason),
             None => Ok(candidates),
         }
+    }
+
+    /// Issue #980 part 2: how many series of `metric_name` every matcher
+    /// selects, up to `limit + 1`. Walks the shortest posting list and
+    /// tests each ID against the other lists and the residual matchers,
+    /// building no list, and stops at the `limit + 1`th match. `Err` as
+    /// [`Self::select`].
+    pub(crate) fn count_selected(
+        &self,
+        metric_name: &str,
+        matchers: &[LabelMatcher],
+        regex_cache: &dyn RegexSource,
+        limit: usize,
+    ) -> Result<usize, FallbackReason> {
+        let Some(base) = self
+            .symbols
+            .lookup(metric_name)
+            .and_then(|metric| self.by_metric.get(&metric))
+        else {
+            return Ok(0);
+        };
+        let Some((mut lists, mut residual)) = self.plan_select(base, matchers) else {
+            return Ok(0);
+        };
+        lists.sort_by_key(|l| l.len());
+        let (walk, others) = lists.split_first().expect("the metric's own list");
+        let mut n = 0usize;
+        for &id in walk.iter() {
+            #[cfg(test)]
+            count_probe::VISITED.with(|v| v.set(v.get() + 1));
+            if others.iter().all(|l| l.binary_search(&id).is_ok())
+                && self.residual_ok(id, &mut residual, regex_cache)?
+            {
+                n += 1;
+                if n > limit {
+                    break;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The posting lists `matchers` intersect (`base` first) and the
+    /// matchers tested per series; `None` when an equality matcher names a
+    /// pair no series holds, so nothing matches.
+    #[allow(clippy::type_complexity)]
+    fn plan_select<'s, 'm>(
+        &'s self,
+        base: &'s [SeriesId],
+        matchers: &'m [LabelMatcher],
+    ) -> Option<(Vec<&'s [SeriesId]>, Vec<Residual<'m>>)> {
+        let mut lists: Vec<&[SeriesId]> = vec![base];
+        let mut residual: Vec<Residual<'_>> = Vec::new();
+        for m in matchers {
+            let key = self.symbols.lookup(&m.key);
+            if m.op == MatchOp::Eq && !m.value.is_empty() {
+                let (Some(k), Some(v)) = (key, self.symbols.lookup(&m.value)) else {
+                    return None;
+                };
+                let list = self.postings.get(&pair_key(k, v))?;
+                lists.push(list);
+            } else {
+                residual.push(Residual {
+                    matcher: m,
+                    key,
+                    value: self.symbols.lookup(&m.value),
+                    compiled: None,
+                    verdicts: HashMap::new(),
+                });
+            }
+        }
+        Some((lists, residual))
+    }
+
+    /// Whether series `id` passes every residual matcher; `Err` names the
+    /// first regex that cannot be evaluated in process.
+    fn residual_ok(
+        &self,
+        id: SeriesId,
+        residual: &mut [Residual<'_>],
+        regex_cache: &dyn RegexSource,
+    ) -> Result<bool, FallbackReason> {
+        for r in residual.iter_mut() {
+            let stored = self.value_of(id, r.key);
+            let ok = match r.matcher.op {
+                MatchOp::Eq | MatchOp::Neq => {
+                    let equal = match stored {
+                        Some(s) => Some(s) == r.value,
+                        None => r.matcher.value.is_empty(),
+                    };
+                    equal == (r.matcher.op == MatchOp::Eq)
+                }
+                MatchOp::Re | MatchOp::Nre => {
+                    let memo = stored.unwrap_or(ABSENT);
+                    let verdict = match r.verdicts.get(&memo) {
+                        Some(&v) => v,
+                        None => {
+                            if r.compiled.is_none() {
+                                match regex_cache.compiled(&r.matcher.value) {
+                                    Ok(re) => r.compiled = Some(re),
+                                    Err(u) => return Err(u.reason(&r.matcher.key)),
+                                }
+                            }
+                            let text = stored.map_or("", |s| self.symbols.get(s));
+                            let v = r.compiled.as_ref().is_some_and(|re| re.is_match(text));
+                            r.verdicts.insert(memo, v);
+                            v
+                        }
+                    };
+                    verdict == (r.matcher.op == MatchOp::Re)
+                }
+            };
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Removes every series whose newest hour starts before
@@ -810,6 +877,15 @@ impl LabelIndex {
         self.sweep_time_ms = now_ms;
         self.watermark_ms = now_ms;
         self.generation = self.generation.saturating_add(1);
+    }
+}
+
+/// Issue #980 part 2, tests only: the candidates
+/// [`LabelIndex::count_selected`] visited on this thread.
+#[cfg(test)]
+pub(crate) mod count_probe {
+    thread_local! {
+        pub(crate) static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 }
 
