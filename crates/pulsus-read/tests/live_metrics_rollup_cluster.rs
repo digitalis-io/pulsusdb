@@ -2140,21 +2140,31 @@ async fn cc_levels(f: &Fixture) {
 
 const CC_DIST: &str = "SETTINGS insert_distributed_sync = 1 ";
 
-/// Registrations of `name`'s series `s` in `org`, one per hour of the data.
+/// The UTC hours holding a sample in `(first − 1, last]`: `(the first
+/// hour's start, the count)`, as the writer registers an occupied bucket.
+fn cc_hours(first: i64, last: i64) -> (i64, i64) {
+    let lo = first.div_euclid(HOUR) * HOUR;
+    (lo, (last.div_euclid(HOUR) * HOUR - lo) / HOUR + 1)
+}
+
+/// Registrations of `name`'s series `s` in `org`, one per UTC hour holding
+/// one of its samples, the first at `first` and the last at `last`.
+#[allow(clippy::too_many_arguments)]
 fn cc_register(
-    f: &Fixture,
     org: &str,
     name: &str,
     s: usize,
     labels: &str,
     value_type: u8,
+    first: i64,
+    last: i64,
 ) -> String {
     let fp = cc_fp(name, s);
+    let (from, hours) = cc_hours(first, last);
     format!(
         "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
          {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, '{name}', {fp}, \
-                toInt64({}) + toInt64(number) * {HOUR} + 1000, '{labels}', {value_type} FROM numbers(6)",
-        f.lo
+                toInt64({from}) + toInt64(number) * {HOUR} + 1000, '{labels}', {value_type} FROM numbers({hours})"
     )
 }
 
@@ -2169,7 +2179,11 @@ async fn cc_land(f: &Fixture) -> [u64; 2] {
                 if t == 0 && metric.t2_only.contains(&s) {
                     continue;
                 }
-                exec(&f.shard1, &cc_register(f, org, metric.name, s, labels, 0)).await;
+                exec(
+                    &f.shard1,
+                    &cc_register(org, metric.name, s, labels, 0, f.lo + CC_SCRAPE, f.hi),
+                )
+                .await;
                 exec(
                     &f.shard1,
                     &format!(
@@ -2189,7 +2203,8 @@ async fn cc_land(f: &Fixture) -> [u64; 2] {
         }
         // `edge`: one sample at `end − 30 min`.
         let labels = r#"{"job":"x"}"#;
-        exec(&f.shard1, &cc_register(f, org, "edge", 0, labels, 0)).await;
+        let s_e = f.hi - 30 * MIN;
+        exec(&f.shard1, &cc_register(org, "edge", 0, labels, 0, s_e, s_e)).await;
         exec(
             &f.shard1,
             &format!(
@@ -2204,7 +2219,11 @@ async fn cc_land(f: &Fixture) -> [u64; 2] {
         rows[t] += 1;
         // `h`: `corpus_h_land`'s rows, `t2`'s count and sum × 3.
         let k = if t == 0 { 1 } else { 3 };
-        exec(&f.shard1, &cc_register(f, org, "h", 0, labels, 1)).await;
+        exec(
+            &f.shard1,
+            &cc_register(org, "h", 0, labels, 1, f.lo + CC_SCRAPE, f.hi),
+        )
+        .await;
         exec(
             &f.shard1,
             &format!(
@@ -2242,8 +2261,9 @@ async fn cc_land_wide(f: &Fixture) -> [u64; 2] {
                 "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
                  {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'w904_total', {fp}, \
                         toInt64({}) + toInt64(h.number) * {HOUR} + 1000, labels, 0 \
-                 FROM ({series}) AS w, numbers(6) AS h",
-                f.lo
+                 FROM ({series}) AS w, numbers({}) AS h",
+                cc_hours(f.lo + MIN, f.hi).0,
+                cc_hours(f.lo + MIN, f.hi).1
             ),
         )
         .await;
@@ -3000,8 +3020,17 @@ async fn drop_database(bootstrap: &ChClient, db: &str) {
 static CC_CORPUS: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceCell::const_new();
 
 fn cc_compare(got: &str, want: &str, file: &str) {
+    // The case a differing line belongs to: the nearest record head.
+    let case_of = |n: usize| {
+        want.lines()
+            .take(n + 1)
+            .filter(|l| l.starts_with("case ") || l.starts_with("=== case "))
+            .last()
+            .map(|l| l.split('\t').take(2).collect::<Vec<_>>().join(" "))
+            .unwrap_or_default()
+    };
     for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
-        assert_eq!(g, w, "{file} line {}", n + 1);
+        assert_eq!(g, w, "{file} line {} ({})", n + 1, case_of(n));
     }
     assert_eq!(got.lines().count(), want.lines().count(), "{file} lines");
 }
