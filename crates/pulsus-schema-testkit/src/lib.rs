@@ -54,12 +54,39 @@ pub async fn run_init(client: &ChClient, params: &SchemaParams) -> Result<(), Sc
 /// `TABLE_ALREADY_EXISTS` found the view its own lost attempt made, and the
 /// build goes on; a first send answered so is the error it always was.
 async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
+    let settings = QuerySettings::new();
+    resend(
+        |_id| client.execute(sql, &settings, Idempotency::NonIdempotent),
+        |_ids| async { Ok(true) },
+        "",
+        ATTEMPT_LIMIT,
+    )
+    .await
+}
+
+/// How long one attempt may take, its connection and the connection's
+/// health probe included.
+const ATTEMPT_LIMIT: Duration = Duration::from_secs(180);
+
+/// [`apply`]'s rule over any `attempt`: each attempt is given its own id,
+/// `<base>-<n>`, and `created_by` says whether any of the given ids made
+/// the object a later attempt found.
+async fn resend<A, AF, C, CF>(
+    mut attempt: A,
+    created_by: C,
+    base: &str,
+    limit: Duration,
+) -> Result<(), ChError>
+where
+    A: FnMut(String) -> AF,
+    AF: std::future::Future<Output = Result<(), ChError>>,
+    C: FnOnce(Vec<String>) -> CF,
+    CF: std::future::Future<Output = Result<bool, ChError>>,
+{
+    let _ = (&created_by, limit);
     let mut resent = 0;
     loop {
-        match client
-            .execute(sql, &QuerySettings::new(), Idempotency::NonIdempotent)
-            .await
-        {
+        match attempt(format!("{base}-{}", resent + 1)).await {
             Ok(()) => return Ok(()),
             Err(ChError::Server { code, .. }) if code == TABLE_ALREADY_EXISTS && resent > 0 => {
                 return Ok(());
@@ -70,5 +97,121 @@ async fn apply(client: &ChClient, sql: &str) -> Result<(), ChError> {
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    fn exists() -> ChError {
+        ChError::Server {
+            code: TABLE_ALREADY_EXISTS,
+            message: "Code: 57. DB::Exception: view exists".to_string(),
+        }
+    }
+
+    /// An attempt that answers each call from `replies`, in order,
+    /// recording the id it was given.
+    fn scripted(
+        replies: Vec<Result<(), ChError>>,
+        ids: Arc<Mutex<Vec<String>>>,
+    ) -> impl FnMut(String) -> std::future::Ready<Result<(), ChError>> {
+        let mut replies = replies.into_iter();
+        move |id| {
+            ids.lock().unwrap().push(id);
+            std::future::ready(replies.next().expect("a reply for every attempt"))
+        }
+    }
+
+    /// **R1 (review r1, finding 1).** The first attempt fails before it is
+    /// sent (no connection), and the second finds the view: nothing this
+    /// build sent made it, so the view is an error.
+    #[tokio::test(start_paused = true)]
+    async fn a_view_no_attempt_of_ours_made_is_an_error() {
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(None));
+        let asked_in = Arc::clone(&asked);
+        let r = resend(
+            scripted(
+                vec![
+                    Err(ChError::Connect("no connection".to_string())),
+                    Err(exists()),
+                ],
+                Arc::clone(&ids),
+            ),
+            move |earlier| {
+                *asked_in.lock().unwrap() = Some(earlier);
+                async { Ok(false) }
+            },
+            "q",
+            ATTEMPT_LIMIT,
+        )
+        .await;
+        assert!(
+            matches!(r, Err(ChError::Server { code: 57, .. })),
+            "a view no attempt of ours made: {r:?}"
+        );
+        assert_eq!(*ids.lock().unwrap(), ["q-1", "q-2"]);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            Some(vec!["q-1".to_string()]),
+            "the earlier attempt is the one asked about"
+        );
+    }
+
+    /// **R2.** The first attempt's answer is lost (`TIMEOUT_EXCEEDED`), and
+    /// the second finds the view the first one made: the build goes on.
+    #[tokio::test(start_paused = true)]
+    async fn a_view_an_earlier_attempt_made_goes_on() {
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let r = resend(
+            scripted(
+                vec![
+                    Err(ChError::Server {
+                        code: 159,
+                        message: "Code: 159. timeout".to_string(),
+                    }),
+                    Err(exists()),
+                ],
+                Arc::clone(&ids),
+            ),
+            |earlier| async move { Ok(earlier == ["q-1"]) },
+            "q",
+            ATTEMPT_LIMIT,
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+
+    /// **R3 (review r1, finding 2).** An attempt that never ends, its
+    /// connection's health probe unanswered, is cut at the attempt limit,
+    /// and the statement fails after its resends instead of waiting for
+    /// ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_that_never_ends_is_cut() {
+        let tries = Arc::new(Mutex::new(0usize));
+        let tries_in = Arc::clone(&tries);
+        let limit = Duration::from_secs(5);
+        let started = tokio::time::Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(3600),
+            resend(
+                move |_id| {
+                    *tries_in.lock().unwrap() += 1;
+                    std::future::pending::<Result<(), ChError>>()
+                },
+                |_earlier| async { Ok(false) },
+                "q",
+                limit,
+            ),
+        )
+        .await;
+        let r = r.expect("the statement fails within its attempts' limits");
+        assert!(matches!(r, Err(ChError::Timeout(_))), "{r:?}");
+        assert_eq!(*tries.lock().unwrap(), 1 + RESENDS as usize);
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 }

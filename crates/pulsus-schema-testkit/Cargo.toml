@@ -17,4 +17,4 @@ tokio = { workspace = true, features = ["time"] }
 # The resend tests answer `run_init` from the shared stub server, which
 # frames its blocks with the vendored driver's LZ4.
 clickhouse.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
