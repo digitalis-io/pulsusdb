@@ -12,6 +12,8 @@
 //! podman rm -f pulsus-ch-test
 //! ```
 
+mod query_log_wait;
+
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -20,6 +22,7 @@ use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint};
 use pulsus_read::{DataWindow, LabelCache, LabelCacheConfig, Resolution, SeriesResolver};
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
+use query_log_wait::settle_query_log;
 
 fn should_run() -> bool {
     pulsus_testkit::live_clickhouse_enabled()
@@ -148,13 +151,18 @@ async fn a_new_series_reaches_the_cache_through_the_feed() {
         "B reached the cache"
     );
 
-    execute(&bootstrap, "SYSTEM FLUSH LOGS").await;
+    // A pass's ending row can reach the log after the pass has its answer,
+    // so the read waits for both passes' rows before it counts them.
+    let passes = format!(
+        "is_initial_query \
+         AND log_comment = 'background:label-cache-sweep' \
+         AND has(databases, '{db}') \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started}))"
+    );
+    settle_query_log(&[&bootstrap], &passes, 2).await;
     let sql = format!(
         "SELECT query, tables FROM system.query_log \
-         WHERE type = 'QueryFinish' AND is_initial_query \
-           AND log_comment = 'background:label-cache-sweep' \
-           AND has(databases, '{db}') \
-           AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started})) \
+         WHERE type = 'QueryFinish' AND {passes} \
          ORDER BY event_time_microseconds"
     );
     let mut stream = bootstrap
@@ -298,13 +306,16 @@ async fn a_pass_returns_a_registration_in_its_fresh_range_and_once_more_in_its_s
         "L resolves after pass 4"
     );
 
-    execute(&bootstrap, "SYSTEM FLUSH LOGS").await;
+    let passes = format!(
+        "is_initial_query \
+         AND log_comment = 'background:label-cache-sweep' \
+         AND has(databases, '{db}') \
+         AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started}))"
+    );
+    settle_query_log(&[&bootstrap], &passes, 4).await;
     let sql = format!(
         "SELECT result_rows FROM system.query_log \
-         WHERE type = 'QueryFinish' AND is_initial_query \
-           AND log_comment = 'background:label-cache-sweep' \
-           AND has(databases, '{db}') \
-           AND query_start_time_microseconds >= fromUnixTimestamp64Milli(toInt64({started})) \
+         WHERE type = 'QueryFinish' AND {passes} \
          ORDER BY event_time_microseconds"
     );
     let mut stream = bootstrap
@@ -399,7 +410,7 @@ async fn a_feed_reads_only_the_key_range_of_its_receipts() {
         "the feed returns the 100 recent registrations"
     );
 
-    execute(&bootstrap, "SYSTEM FLUSH LOGS").await;
+    settle_query_log(&[&bootstrap], &format!("query_id = '{query_id}'"), 1).await;
     let mut stream = bootstrap
         .query_stream::<CostRow>(
             &format!(
