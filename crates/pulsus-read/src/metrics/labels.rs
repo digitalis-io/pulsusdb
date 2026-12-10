@@ -1886,6 +1886,25 @@ impl LabelCache {
         })
     }
 
+    /// Issue #983 part 2: how many resident series of `metric_name` that
+    /// `matchers` select have their newest activity hour in `window`'s
+    /// hours, by [`LabelIndex::count_in_hours_bounded`]: a lower bound on
+    /// statement 1's rows. `None` when the cache was never built or a
+    /// matcher needs ClickHouse's regex engine. Stub: nothing counted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resident_count_in_hours(
+        &self,
+        _access: Access,
+        _tenant: &Tenant,
+        _metric_name: &str,
+        _matchers: &[LabelMatcher],
+        _window: DataWindow,
+        _max_candidates: usize,
+        _limit: usize,
+    ) -> Option<usize> {
+        Some(0)
+    }
+
     /// Issue #914: [`Self::sweep_time_ms`] with `access`.
     pub fn sweep_time_ms_in(&self, access: Access, tenant: &Tenant) -> Option<i64> {
         let slot = self.slot(tenant, access);

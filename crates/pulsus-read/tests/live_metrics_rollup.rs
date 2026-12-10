@@ -8582,3 +8582,120 @@ async fn t1b_the_drop_check_judges_the_statement_sent() {
     built.finish().await;
     assert!(failures.is_empty(), "T1b:\n{}", failures.join("\n"));
 }
+
+// ---------------- issue #983 part 2, L4: a trailing end over the level route
+
+static DB_C2: pulsus_testkit::TestDb = pulsus_testkit::TestDb::new("pulsus_read_it_rollup_c2");
+
+/// Today's level-route answers (plan section 5), each query's first line
+/// cut before its statement counts, which this part changes.
+const C2_LEVEL: &str = include_str!("golden/promql_trailing_end_level.tsv");
+
+/// `line` without its statement counts.
+fn c2_cut(line: &str) -> &str {
+    line.split("\tstatements ").next().unwrap_or(line)
+}
+
+/// **L4 (issue #983 part 2): a trailing end over the level route.** The
+/// w904 fixture (4,000 series) at the default levels to `end`; a 24 h
+/// cache; `[end − 75 × 24 min, end]` at 24 min reads the 720 s level, out of
+/// the cache's window, its end 1-2 h behind the pass. On both engines and
+/// for `sum` and `sum by (k1)`: points, charge, annotations and both caps
+/// as today's, and no `LIMIT 257` statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
+    skip_unless_live!();
+    let db = DB_C2.name();
+    let end = p_end();
+    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    let mut cfg = cache_config(db);
+    cfg.window_ms = 24 * HOUR;
+    cfg.ttl = std::time::Duration::from_secs(60);
+    let cache = Arc::new(LabelCache::new(built.client().await, cfg));
+    cache.refresh().await.expect("refresh");
+    let step = 24 * MIN;
+    let p = range(end - 75 * step, end, step);
+    let mut got = Vec::new();
+    let mut failures = Vec::new();
+    for (qn, q) in [
+        ("sum", "sum(rate(w904_total[24m]))"),
+        ("by", "sum by (k1) (rate(w904_total[24m]))"),
+    ] {
+        for pushed in [true, false] {
+            let comment = format!("{db}_c2_{qn}_{pushed}_{}", now_ms());
+            let e = MetricsEngine::new(
+                built.client().await,
+                Arc::clone(&cache),
+                engine_config(db, pushed),
+            )
+            .with_rollup_levels(Arc::clone(&built.slot))
+            .with_query_log_comment(&comment);
+            let tag = format!("q={qn}\tpushed={pushed}");
+            let (res, ann, facts) = e
+                .query_with_facts(&no_tenant(), &parse(q).expect("parse"), &p)
+                .await
+                .unwrap_or_else(|err| panic!("{tag}: {err:?}"));
+            let mut pts = Vec::new();
+            if let QueryResult::Matrix(m) = &res {
+                for s in m {
+                    let mut l = s.labels.clone();
+                    l.sort();
+                    for (t, v) in &s.points {
+                        let at = if (t - p.start_ms) % step == 0 {
+                            ((t - p.start_ms) / step).to_string()
+                        } else {
+                            format!("off the grid {t}")
+                        };
+                        pts.push(format!("{l:?}@{at}:{:016x}", v.to_bits()));
+                    }
+                }
+            }
+            got.push(format!(
+                "{tag}\tcharged {}\treads {:?}\tpoints {}\tannotations {:?}",
+                facts.charged_samples,
+                facts.reads,
+                pts.len(),
+                ann.as_strings("", 10, 10)
+            ));
+            got.push(format!("{tag}\tpoints\t{}", pts.join(" ")));
+            let sent = statements(&built.admin, &comment).await;
+            let spent = sent.iter().filter(|(s, _)| s.contains("LIMIT 257")).count();
+            if spent != 0 {
+                failures.push(format!("{tag}: {spent} statement 1 sent"));
+            }
+            for cap in [
+                facts.charged_samples,
+                facts.charged_samples.saturating_sub(1),
+            ] {
+                let mut c = engine_config(db, pushed);
+                c.max_samples = cap;
+                let e2 = MetricsEngine::new(built.client().await, Arc::clone(&cache), c)
+                    .with_rollup_levels(Arc::clone(&built.slot));
+                let r = e2
+                    .query_with_facts(&no_tenant(), &parse(q).expect("parse"), &p)
+                    .await;
+                got.push(format!(
+                    "{tag}\tcap {cap}\t{}",
+                    match r {
+                        Ok(_) => "ok".to_string(),
+                        Err(e) => format!("{e:?}"),
+                    }
+                ));
+            }
+        }
+    }
+    let want: Vec<&str> = C2_LEVEL.lines().map(c2_cut).collect();
+    let got: Vec<&str> = got.iter().map(|l| c2_cut(l)).collect();
+    if got != want {
+        let first = got.iter().zip(&want).position(|(a, b)| a != b);
+        failures.push(format!(
+            "{} lines, {} golden; first difference at {first:?}: {:?} / {:?}",
+            got.len(),
+            want.len(),
+            first.and_then(|i| got.get(i)),
+            first.and_then(|i| want.get(i))
+        ));
+    }
+    built.finish().await;
+    assert!(failures.is_empty(), "L4:\n{}", failures.join("\n"));
+}
