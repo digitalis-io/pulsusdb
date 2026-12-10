@@ -1,0 +1,12 @@
+c3_case2_both_tenants	request 1 ''	200	d049a90960d611cca8ca5fd13efa4c13f40c88b7f8e78891a7aac4000bed807b	cache=miss	through=E+0	recent=-
+c3_case2_both_tenants	request 1 't2'	200	711ad73e7b5794efdcd43a1747ca912bee53f1259d6f89879bf40c702862cf6a	cache=miss	through=E+0	recent=-
+c3_case2_both_tenants	request 2 ''	200	a45ab57d8be246ab0156b595557582bc0015a955b6c990b17a4261b64800a307	cache=hit	through=E+0	recent=-
+c3_case2_both_tenants	request 2 't2'	200	261bf5a5a4e2978fb3967fc7e22a74ea921422bbae58592cd65ca062fce4fc08	cache=hit	through=E+0	recent=-
+c3_case8_tail_under_cap	first	200	b405b558b7b42fba9b42e107783413660ca11ddc04084cf36bd74ef0d2cf3dd2	cache=miss	through=E+0	recent=-
+c3_case8_tail_under_cap	hit	200	db9da62bc7f1714dff4596eca8cc52235b3ed96e1f43b83e0e879fd0f98c8f89	cache=hit	through=E+0	recent=-
+c3_case8_tail_under_cap	whole	422	780e52623c74b0fa14a64ba83765e37b870881f282817dbf82a7d8d4e80ce661	cache=-	through=-	recent=-
+c3_case12_level	request 1	200	1f8b534b2eaf632074fdbbcd5a76f3ab11ef82de7cfd9d37b80417e687d2fd75	cache=miss	through=E-720000	recent=-
+c3_case12_level	request 2	200	1f8b534b2eaf632074fdbbcd5a76f3ab11ef82de7cfd9d37b80417e687d2fd75	cache=hit	through=E-720000	recent=-
+c3_refusals	case 21	422	"execution"	"query too broad: name-less selector matched more than 1 metric names, exceeding the fan-out cap (reader.promql_max_metric_fanout)"
+c3_refusals	case 22	400	"bad_data"	"invalid regexp: ^(?:[a--b])$, error: invalid character class range, the start must be <= the end"
+c3_refusals	case 22b	400	"bad_data"	"invalid regexp: ^(?:[a--b])$, error: invalid character class range, the start must be <= the end"

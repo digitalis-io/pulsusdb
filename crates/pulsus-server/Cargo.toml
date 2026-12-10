@@ -115,6 +115,8 @@ http-body-util.workspace = true
 base64 = "0.22"
 
 [dev-dependencies]
+# Issue #989 step 0: the compiler corpus records served bodies by digest.
+sha2.workspace = true
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #817: the profile push tests build `PushRequest` and pprof bodies.
 pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }
