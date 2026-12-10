@@ -1269,6 +1269,52 @@ async fn p6c_charges_are_todays() {
             }
         }
     }
+    // Review r3: a run spans many points. `count by (grp)` is constant in
+    // each of its two groups (6 and 5) over the range's 30 steps with data,
+    // so the node is two runs: admitted at a sample cap of 2, refused at 1,
+    // however many points the runs cover.
+    let query = r#"count by (grp) ({job="p6"})"#;
+    let all = run(&fx.pushed, query, &range)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+    let points = floats(&all.result, t);
+    assert_eq!(points.len(), 2, "{query}: two groups");
+    assert!(
+        points.values().all(|p| p.len() == 30),
+        "{query}: 30 steps each: {points:?}"
+    );
+    for (cap, admitted) in [(2u64, true), (1, false)] {
+        let capped = engine(
+            &fx.db,
+            &fx.cache,
+            MetricsConfig {
+                max_samples: cap,
+                ..engine_config(&fx.db, true)
+            },
+        )
+        .await;
+        let marker = fx.marker().await;
+        let got = run(&capped, query, &range).await;
+        if admitted {
+            let got = got.unwrap_or_else(|e| panic!("{query} at {cap}: {e:?}"));
+            assert_eq!(
+                canonical_ordered(&got.result),
+                canonical_ordered(&all.result),
+                "{query} at {cap}"
+            );
+        } else {
+            match got {
+                Err(e) => assert!(
+                    format!("{e:?}").contains("MetricSamples { cap: 1 }"),
+                    "{query} at {cap}: {e:?}"
+                ),
+                Ok(_) => panic!("{query} at {cap}: answered"),
+            }
+        }
+        let statements = started_since(&fx, &marker).await;
+        assert_eq!(statements.len(), 1, "{query} at {cap}: {statements:#?}");
+    }
+
     // Review r2, note 1: over a range, a pushed node of multi-series groups
     // is charged one unit a run; `max` changes every step, so each point is
     // a run of its own.
