@@ -100,10 +100,10 @@ pub fn scalar_scalar(op: BinOp, l: f64, r: f64) -> f64 {
 /// `annos`, never a hard error — every histogram binop divergence from
 /// float behavior is a drop, not a query failure). `v`/`h` are meaningful
 /// only when `keep = true`.
-struct ElemBinopResult {
-    v: f64,
-    h: Option<FloatHistogram>,
-    keep: bool,
+pub(super) struct ElemBinopResult {
+    pub(super) v: f64,
+    pub(super) h: Option<FloatHistogram>,
+    pub(super) keep: bool,
     /// Issue #154: `true` when the pair was dropped through the pin's
     /// annotation-ERROR channel (`vectorElemBinop` returning
     /// `NewIncompatibleTypesInBinOpInfo`/an incompatible-schema error as
@@ -113,10 +113,10 @@ struct ElemBinopResult {
     /// (engine.go:3229-3232 at 40af9c2) — so an incompatible pair is
     /// dropped even under `bool`, never emitted as `0` (pinned by
     /// `operators.test:576-696,793-837`).
-    incompatible: bool,
+    pub(super) incompatible: bool,
 }
 
-fn vector_elem_binop_hist(
+pub(super) fn vector_elem_binop_hist(
     op: BinOp,
     lv: f64,
     lh: Option<&FloatHistogram>,
@@ -461,7 +461,7 @@ pub fn vector_scalar(
 /// This was already this code's *accidental* behavior before this fix
 /// (`Labels` never carried `__name__` to strip in the first place) — now
 /// pinned as intentional, with tests covering both directions.
-type MatchKey = (Labels, Option<String>);
+pub(super) type MatchKey = (Labels, Option<String>);
 
 /// Builds one side's [`MatchKey`] for [`vector_vector`]. See that type's
 /// own doc for the `__name__`-participation rule.
@@ -492,7 +492,7 @@ fn matching_key(labels: &Labels, metric_name: &Option<String>, matching: &Matchi
 /// filter-mode comparisons (the sole case that ever keeps a name at all —
 /// arithmetic and `bool`-mode always drop, per `vector_vector`'s own
 /// callers below).
-fn name_kept(matching: &Matching) -> bool {
+pub(super) fn name_kept(matching: &Matching) -> bool {
     let name_listed = matching.labels.iter().any(|l| l == "__name__");
     if matching.on {
         name_listed
@@ -849,7 +849,7 @@ fn fmt_metric(labels: &Labels, metric_name: &Option<String>) -> String {
 /// engine.go @ 40af9c2): two one-side samples sharing a match signature
 /// is many-to-many. `swapped` selects the side wording — the one side is
 /// the source rhs normally, the source lhs under `group_right`.
-fn duplicate_one_side(
+pub(super) fn duplicate_one_side(
     key: &MatchKey,
     swapped: bool,
     sample: &InstantSample,
