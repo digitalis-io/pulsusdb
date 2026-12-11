@@ -84,7 +84,14 @@ uuid = { version = "1", features = ["v7"] }
 # request header is (`Tenant::from_header`).
 http.workspace = true
 
+[features]
+# Test seams on the label cache (issue #989): only the test crates enable
+# it, so a production build holds none of them.
+test-support = []
+
 [dev-dependencies]
+# This crate's own integration tests reach its test seams.
+pulsus-read = { path = ".", features = ["test-support"] }
 # Issue #917 stage 3: the stub peers of the shared read cache's tests serve
 # HTTP/2, as the peer listener does.
 hyper = { version = "1", features = ["server", "http2"] }

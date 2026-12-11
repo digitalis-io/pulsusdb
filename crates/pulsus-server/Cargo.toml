@@ -115,6 +115,10 @@ http-body-util.workspace = true
 base64 = "0.22"
 
 [dev-dependencies]
+# The label cache's test seams, for this crate's tests alone (issue #989).
+pulsus-read = { path = "../pulsus-read", features = ["test-support"] }
+# Issue #989 step 0: the compiler corpus records served bodies by digest.
+sha2.workspace = true
 pulsus-schema-testkit = { path = "../pulsus-schema-testkit" }
 # Issue #817: the profile push tests build `PushRequest` and pprof bodies.
 pulsus-profiles-wire = { path = "../pulsus-profiles-wire" }

@@ -1,0 +1,539 @@
+//! Issue #989 step 0, C1: the statements each corpus request would send
+//! first, and its whole explain, recorded from main's code.
+//!
+//! No database: an explain-only engine over stub servers, at a fixed `T`,
+//! with the label cache seeded as `explain_only_stub_tests.rs` seeds it
+//! and the level slot holding the 60 s and 720 s levels. Every case runs
+//! for tenants `''` and `t2`. A listed case covers its request from well
+//! before its start; a lookup case's coverage starts after it. Each case
+//! asserts its resolution before its record is written. The record is
+//! `tests/golden/promql_compiler/c1.txt`; the ignored test `regenerate`
+//! writes it.
+
+use std::sync::Arc;
+
+use pulsus_model::{Fingerprint, LabelSet, Tenant};
+
+use super::exec::{MetricQueryParams, MetricsConfig, MetricsEngine};
+use super::labels::LabelCache;
+use super::pass_failure_tests::{cache_config, stub_client};
+use super::promql_label_index::LabelIndex;
+use super::read_cache_stub_tests::metrics_config;
+use super::rollup::{Level, LevelSlot, Levels};
+use super::stub_server::{Mode, StubServer};
+
+const T: i64 = 1_765_000_000_000;
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 3_600_000;
+const DAY: i64 = 24 * HOUR;
+/// The first resident's ID.
+const FP: u128 = 9_100_000;
+
+/// The tenants every case runs for.
+const TENANTS: [&str; 2] = ["", "t2"];
+
+fn tenant(org: &str) -> Tenant {
+    let header = (!org.is_empty()).then(|| http::HeaderValue::from_str(org).expect("header"));
+    Tenant::from_header(header.as_ref(), false).expect("a tenant")
+}
+
+/// One resident series: its name and labels.
+type Resident = (&'static str, Vec<(&'static str, String)>);
+
+/// §3.1's series in `org`, the wide database's `w904_total` with them.
+fn residents(org: &str) -> Vec<Resident> {
+    let mut out: Vec<Resident> = Vec::new();
+    let pods: &[&str] = if org.is_empty() {
+        &["a", "b", "c", "d", "e", "f"]
+    } else {
+        &["a", "b", "c", "d", "e", "f", "g"]
+    };
+    for name in ["m_total", "n_total"] {
+        for i in pods {
+            out.push((name, vec![("job", "x".to_string()), ("i", i.to_string())]));
+        }
+    }
+    for i in ["a", "b", "c", "d"] {
+        out.push(("g", vec![("job", "x".to_string()), ("i", i.to_string())]));
+        out.push((
+            "target_info",
+            vec![("job", "x".to_string()), ("instance", i.to_string())],
+        ));
+    }
+    for i in 0..300 {
+        out.push((
+            "w_total",
+            vec![("job", "w".to_string()), ("i", i.to_string())],
+        ));
+    }
+    out.push(("h", vec![("job", "x".to_string())]));
+    out.push(("edge", vec![("job", "x".to_string())]));
+    // The wide database's series, `w904_land`'s labels.
+    for i in 0..4_000 {
+        out.push((
+            "w904_total",
+            vec![
+                ("instance", format!("i{i}")),
+                ("job", "api".to_string()),
+                ("k1", format!("a{}", i % 3)),
+                ("k2", format!("b{}", i % 5)),
+                ("k3", format!("c{}", i % 7)),
+                ("k4", format!("d{}", i % 11)),
+                ("k5", format!("e{}", i % 13)),
+                ("k6", format!("f{}", i % 17)),
+                ("k7", format!("g{}", i % 19)),
+                ("k8", format!("h{}", i % 23)),
+            ],
+        ));
+    }
+    out
+}
+
+/// A label cache over `b` holding `org`'s residents, last pass at `T`,
+/// covering from `covered_from`.
+async fn cache(b: &StubServer, org: &str, covered_from: i64) -> Arc<LabelCache> {
+    // The live suites' per-selector cap, so the wide case is listed.
+    let mut config = cache_config();
+    config.cache_max_series = 50_000;
+    let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+    let mut index = LabelIndex::default();
+    for (k, (name, labels)) in residents(org).into_iter().enumerate() {
+        index.apply(
+            Fingerprint::from_raw(FP + k as u128),
+            name,
+            T - HOUR,
+            0,
+            || LabelSet::from_normalized(labels.iter().map(|(k, v)| (k.to_string(), v.clone()))).0,
+        );
+    }
+    index.sweep_time_ms = T;
+    index.covered_from_ms = covered_from;
+    index.generation = 1;
+    *cache.tenant_cache(&tenant(org)).write_index() = index;
+    cache
+}
+
+/// The 60 s and 720 s levels.
+fn levels() -> Arc<LevelSlot> {
+    let slot = LevelSlot::new();
+    slot.set(Levels {
+        levels: vec![
+            Level {
+                res_ms: 60_000,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 0,
+            },
+            Level {
+                res_ms: 720_000,
+                table: "metric_samples_720s".to_string(),
+                from_ms: 0,
+            },
+        ],
+        shards: 1,
+        counter_buckets: 0,
+    });
+    Arc::new(slot)
+}
+
+/// What the label cache can say for a case.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cache {
+    /// Covers the request: the selector is listed.
+    Listed,
+    /// Covers from after the request's start: the selector is looked up.
+    Lookup,
+    /// A name-less selector or a refusal: nothing is asserted.
+    Any,
+}
+
+struct Case {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    cache: Cache,
+    cfg: fn(&mut MetricsConfig),
+}
+
+fn range(span: i64, step: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms: T - span,
+        end_ms: T,
+        step_ms: step,
+        peer_view: None,
+    }
+}
+
+fn instant(at: i64) -> MetricQueryParams {
+    MetricQueryParams {
+        start_ms: at,
+        end_ms: at,
+        step_ms: 0,
+        peer_view: None,
+    }
+}
+
+fn plain(_: &mut MetricsConfig) {}
+
+/// §4's cases that C1 records. Case 20 needs a measured charge and is C2's
+/// alone; case 25 is case 2, 8 and 14 again, as C1 runs every case
+/// explain-only.
+fn cases() -> Vec<Case> {
+    let two_h = || range(2 * HOUR, MINUTE);
+    let s_e = T - 30 * MINUTE;
+    vec![
+        Case {
+            id: "1",
+            q: r#"m_total{job="x"}"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "2",
+            q: r#"m_total{job="x"}"#,
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "2b",
+            q: r#"edge{job="x"}"#,
+            p: instant(s_e + 300_000 - 1),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "3",
+            q: r#"m_total{job="x"} + on(i) m_total{job="x",i=~"a|b"}"#,
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "4",
+            q: r#"{__name__=~"m_total|g",job="x"}"#,
+            p: two_h(),
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "5",
+            q: r#"{job="x"}"#,
+            p: two_h(),
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "6",
+            q: r#"count({job="x"})"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "7",
+            q: r#"max by (i) (g{job="x"})"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "7b",
+            q: r#"max by (job) (g{job="x"})"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "8",
+            q: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "9",
+            q: r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Lookup,
+            cfg: plain,
+        },
+        Case {
+            id: "10",
+            q: "sum(rate(w_total[5m]))",
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "11",
+            q: r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "12",
+            q: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            p: range(48 * HOUR, 12 * MINUTE),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "13",
+            q: "sum(rate(w_total[24m]))",
+            p: range(72 * HOUR, 24 * MINUTE),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "14",
+            q: r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            p: range(48 * HOUR, 12 * MINUTE),
+            cache: Cache::Lookup,
+            cfg: plain,
+        },
+        Case {
+            id: "15",
+            q: "sum(rate(w_total[24m]))",
+            p: range(72 * HOUR, 24 * MINUTE),
+            cache: Cache::Lookup,
+            cfg: plain,
+        },
+        Case {
+            id: "16",
+            q: r#"g{job="x"}"#,
+            p: range(48 * HOUR, 12 * MINUTE),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "17",
+            q: "rate(h[5m])",
+            p: range(48 * HOUR, 12 * MINUTE),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "18",
+            q: "sum(rate(h[5m]))",
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "19",
+            q: r#"info(m_total{job="x"})"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: |c| {
+                c.experimental_functions = true;
+                c.max_info_series = 3;
+            },
+        },
+        Case {
+            id: "21",
+            q: r#"{__name__=~"m_total|g",job="x"}"#,
+            p: two_h(),
+            cache: Cache::Any,
+            cfg: |c| c.max_metric_fanout = 1,
+        },
+        Case {
+            id: "22",
+            q: r#"{__name__=~"[a--b]"}"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "22b",
+            q: r#"{__name__="m_total",__name__=~"[a--b]"}"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "23",
+            q: r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "24",
+            q: "sum(rate(w904_total[5m]))",
+            p: range(345 * MINUTE, MINUTE),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "26",
+            q: r#"m_total{job="x"}"#,
+            p: MetricQueryParams {
+                start_ms: T - HOUR,
+                end_ms: T + HOUR,
+                step_ms: MINUTE,
+                peer_view: None,
+            },
+            cache: Cache::Any,
+            cfg: plain,
+        },
+        Case {
+            id: "27",
+            q: r#"sum(rate(m_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+        },
+        Case {
+            id: "28",
+            q: r#"sum(rate({job="w"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Any,
+            cfg: |c| c.cache_max_series = 300,
+        },
+        Case {
+            id: "28-299",
+            q: r#"sum(rate({job="w"}[5m]))"#,
+            p: two_h(),
+            cache: Cache::Any,
+            cfg: |c| c.cache_max_series = 299,
+        },
+    ]
+}
+
+/// The coverage edge for `case`: a lookback below its first read for a
+/// listed case, after its start for a lookup case.
+fn covered_from(case: &Case) -> i64 {
+    match case.cache {
+        Cache::Lookup => case.p.start_ms + MINUTE,
+        Cache::Listed | Cache::Any => case.p.start_ms - 16 * DAY,
+    }
+}
+
+/// One case's record in one tenant, after its resolution is asserted.
+async fn record(case: &Case, org: &str) -> String {
+    let a = StubServer::start(Mode::Code(60));
+    let b = StubServer::start(Mode::Code(60));
+    let mut cfg = metrics_config();
+    (case.cfg)(&mut cfg);
+    let e = MetricsEngine::new(
+        stub_client(&[&a]).await,
+        cache(&b, org, covered_from(case)).await,
+        cfg,
+    )
+    .with_rollup_levels(levels())
+    .explain_only();
+    let expr = pulsus_promql::parse(case.q).expect("parses");
+    let mut out = format!("=== case {} tenant '{org}': {}\n", case.id, case.q);
+    match e
+        .query_explain_only(&tenant(org), &expr, &case.p, None, false)
+        .await
+    {
+        Err(err) => out.push_str(&format!("err {err:?}\n")),
+        Ok(answer) => {
+            let sqls: Vec<&str> = answer.statements.iter().map(|s| s.sql.as_str()).collect();
+            match case.cache {
+                Cache::Listed => assert!(
+                    answer.explain.stages.iter().any(
+                        |s| s.name == "series_resolution" && s.sql.starts_with("label cache: ")
+                    ),
+                    "case {} '{org}': listed: {:#?}",
+                    case.id,
+                    answer.explain.stages
+                ),
+                Cache::Lookup => assert!(
+                    sqls.iter().any(|s| s.contains("metric_series")),
+                    "case {} '{org}': a lookup is pending: {sqls:#?}",
+                    case.id
+                ),
+                Cache::Any => {}
+            }
+            out.push_str(&format!("-- statements {}\n", sqls.len()));
+            for s in sqls {
+                out.push_str(s);
+                out.push_str("\n-- end\n");
+            }
+            out.push_str(&format!("-- explain\n{:#?}\n", answer.explain));
+            out.push_str(&format!("-- memory {:?}\n", answer.memory));
+        }
+    }
+    out
+}
+
+/// Every case's record, in order.
+async fn corpus() -> String {
+    let mut out = String::new();
+    for case in cases() {
+        for org in TENANTS {
+            out.push_str(&record(&case, org).await);
+        }
+    }
+    out
+}
+
+const EXPECTED: &str = include_str!("../../tests/golden/promql_compiler/c1.txt");
+
+/// **C1**: every first-dispatch statement, every explain field and the
+/// memory verdict are main's.
+#[tokio::test(flavor = "multi_thread")]
+async fn compiler_corpus_c1_matches_main() {
+    let got = corpus().await;
+    let want = EXPECTED;
+    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(g, w, "c1.txt line {}", n + 1);
+    }
+    assert_eq!(got.lines().count(), want.lines().count(), "c1.txt lines");
+}
+
+/// Writes `c1.txt` from this tree's code.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates the corpus file"]
+async fn regenerate() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/promql_compiler/c1.txt"
+    );
+    std::fs::write(path, corpus().await).expect("write c1.txt");
+}
+
+/// **U0**: every corpus file is the one its digest in `SHA256SUMS` names,
+/// so a file cannot be edited without its digest.
+#[test]
+fn compiler_corpus_pins_its_files() {
+    use sha2::Digest;
+    let files: [(&str, &[u8]); 5] = [
+        (
+            "c1.txt",
+            include_bytes!("../../tests/golden/promql_compiler/c1.txt"),
+        ),
+        (
+            "c2_answers.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c2_answers.tsv"),
+        ),
+        (
+            "c2_statements.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c2_statements.tsv"),
+        ),
+        (
+            "c3.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c3.tsv"),
+        ),
+        (
+            "c4.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c4.tsv"),
+        ),
+    ];
+    let sums = include_str!("../../tests/golden/promql_compiler/SHA256SUMS");
+    assert_eq!(sums.lines().count(), files.len(), "one digest a file");
+    for (name, bytes) in files {
+        let digest: String = sha2::Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            sums.lines().any(|l| l == format!("{digest}  {name}")),
+            "{name}: its digest {digest} is not in SHA256SUMS"
+        );
+    }
+}
