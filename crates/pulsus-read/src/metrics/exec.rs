@@ -2900,7 +2900,7 @@ impl MetricsEngine {
                     level_sides: Vec::new(),
                     again: Vec::new(),
                     mem_cap: Some(cap),
-                    keyed: false,
+                    rows: super::grouped_sql::RowFormat::Plain,
                 });
             }
             // `pushed_node` holds only for these two kinds.
@@ -2968,7 +2968,7 @@ impl MetricsEngine {
             level_sides: Vec::new(),
             again: Vec::new(),
             mem_cap: None,
-            keyed: false,
+            rows: super::grouped_sql::RowFormat::Plain,
         });
     }
 
@@ -3846,19 +3846,25 @@ impl MetricsEngine {
                     &super::grouped_sql::Counts { hist_where },
                 )
             };
-            let mut sql = render(others);
-            if droppable && too_large(&sql) {
-                sql = render(without.as_deref());
+            let mut rendered = render(others);
+            if droppable && too_large(&rendered.sql) {
+                rendered = render(without.as_deref());
             }
-            if too_large(&sql) {
+            if too_large(&rendered.sql) {
                 decline(explain);
                 return Ok(Some(sides));
             }
             if let Some(e) = explain.as_mut() {
-                e.push("pushed_aggregate", sql.clone(), None);
+                e.push("pushed_aggregate", rendered.sql.clone(), None);
             }
-            Some(sql)
+            Some(rendered)
         };
+        // Issue #989 step 1: the rows are read in the form the statement
+        // was written in.
+        let rows = sql
+            .as_ref()
+            .map_or(super::grouped_sql::RowFormat::Plain, |r| r.rows);
+        let sql = sql.map(|r| r.sql);
         if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
                 if side.level.is_some() {
@@ -3902,18 +3908,11 @@ impl MetricsEngine {
                 })
                 .collect()
         };
-        // Issue #989 step 1: the statement `render_node` wrote is keyed.
-        let keyed = match &shape {
-            NodeShape::Level(r, _) => sides.first().is_some_and(|s| {
-                s.known.is_some() && s.ids_once() && r.grouping.as_ref().is_some_and(|g| g.without)
-            }),
-            NodeShape::Join(_) => false,
-        };
         pending.push(PendingPush::Range {
             self_pos,
             push,
             sql,
-            keyed,
+            rows,
             fallbacks: sides
                 .into_iter()
                 .map(|s| (s.selector, s.fallback))
@@ -3936,7 +3935,7 @@ impl MetricsEngine {
         specs: &[SideSpec<'_>],
         sides: &[PushSide],
         counts: &super::grouped_sql::Counts<'_>,
-    ) -> String {
+    ) -> super::grouped_sql::Rendered {
         let grid = shape.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
         let sql_sides: Vec<super::grouped_sql::SideSql<'_>> = sides
@@ -3966,7 +3965,7 @@ impl MetricsEngine {
             })
             .collect();
         match shape {
-            NodeShape::Level(r, _) => super::grouped_sql::level_aggregate_fetch(
+            NodeShape::Level(r, _) => super::grouped_sql::level_aggregate_statement(
                 &sql_sides[0],
                 &self.config.hist_samples_table,
                 r.grouping.as_ref(),
@@ -3975,7 +3974,7 @@ impl MetricsEngine {
                 counts,
                 sides[0].ids_once(),
             ),
-            NodeShape::Join(j) => match &j.matching {
+            NodeShape::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
                 None => super::grouped_sql::join_aggregate_fetch(
                     &sql_sides[0],
                     &sql_sides[1],
@@ -4007,7 +4006,7 @@ impl MetricsEngine {
                         counts,
                     )
                 }
-            },
+            }),
         }
     }
 
@@ -4331,7 +4330,7 @@ impl MetricsEngine {
                 level_sides,
                 again,
                 mem_cap,
-                keyed,
+                rows,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
@@ -4356,7 +4355,7 @@ impl MetricsEngine {
                     // Issue #989 step 1: the keyed form; its key rows are
                     // not charged, and each data row gets its key back
                     // before the node is read.
-                    (Some(sql), None) if keyed => {
+                    (Some(sql), None) if rows == super::grouped_sql::RowFormat::Keyed => {
                         let mut decode = super::grouped::KeyedRows::default();
                         self.dispatch
                             .fetch_rows_each::<super::grouped_rows::KeyedAggRow>(
@@ -6063,9 +6062,9 @@ enum PendingPush {
         /// Issue #904 part 6: `sql` reads statement R inside it, under
         /// this series cap.
         mem_cap: Option<u64>,
-        /// Issue #989 step 1: `sql` is the keyed form; its rows are
-        /// [`super::grouped_rows::KeyedAggRow`]s.
-        keyed: bool,
+        /// Issue #989 step 1: the form of `sql`'s rows, as its renderer
+        /// wrote it.
+        rows: super::grouped_sql::RowFormat,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
     /// name, as one statement that reads its runs.

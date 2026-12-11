@@ -1211,13 +1211,14 @@ mod level_ids {
     }
 
     /// **R1**: a level node over 300 listed series formats no member for
-    /// `sum`, and once for `by` and `without`.
+    /// `sum`, once for `by`, and (issue #989 step 1: the keyed form reads
+    /// them from the label table) none for `without`.
     #[tokio::test]
     async fn r1_no_grouping_formats_no_member() {
         for (q, calls) in [
             ("sum(rate(m[24m]))", 0u64),
             ("sum by (i) (rate(m[24m]))", 1),
-            ("sum without (i) (rate(m[24m]))", 1),
+            ("sum without (i) (rate(m[24m]))", 0),
         ] {
             members_probe::CALLS.with(|c| c.set(0));
             let a = StubServer::start(Mode::Code(60));

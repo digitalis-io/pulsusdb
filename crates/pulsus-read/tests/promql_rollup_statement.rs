@@ -27,10 +27,13 @@ use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, Tenant};
 use pulsus_promql::Grouping;
+use pulsus_read::metrics::grouped::KeyedRows;
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
+use pulsus_read::metrics::grouped_rows::KeyedAggRow;
 use pulsus_read::metrics::grouped_sql::{
-    BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, SideSeries, SideSql, level_aggregate_fetch,
-    level_members, members_known, range_agg_expression, series_steps,
+    BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, RowFormat, SideSeries, SideSql,
+    level_aggregate_fetch, level_aggregate_statement, level_members, members_known,
+    range_agg_expression, series_steps,
 };
 use pulsus_read::metrics::rollup::hist_part;
 use pulsus_read::metrics::sample_sql::render_fingerprint_list;
@@ -296,6 +299,22 @@ async fn build_fixture(merged: bool) -> Fixture {
     let fp_of = |n: &str| {
         format!("bitShiftLeft(toUInt128(cityHash64({n})), 64) + toUInt128(cityHash64({n}, 1))")
     };
+    // Issue #989 step 1: every series' labels in the label table, as the
+    // keyed `without` form reads them: the labels `level_statement` lists.
+    exec(
+        &client,
+        &format!(
+            "INSERT INTO {db}.metric_labels (org_id, metric_name, fingerprint, labels, first_seen, last_seen) \
+             SELECT '', 'node_cpu_seconds_total', {}, \
+                    concat('{{\"cpu\":\"', toString(intDiv(number, 8) % 16), '\",\"instance\":\"i', \
+                           toString(intDiv(number, 128)), '\",\"job\":\"node\",\"mode\":\"', \
+                           ['{}'][number % 8 + 1], '\"}}'), \
+                    toInt64({end}), toInt64({end}) FROM numbers(2048)",
+            fp_of("number"),
+            MODES.join("', '")
+        ),
+    )
+    .await;
     // Case 68: series 5000 has no float row and one histogram sample.
     exec(
         &client,
@@ -395,7 +414,11 @@ impl Case {
 /// Issue #983: one case's level statement, with its IDs named once
 /// (`ids_once`) or as today: the members, the list and `hist_n`'s names as
 /// the engine gives them for each.
-fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
+fn level_statement(
+    fx: &Fixture,
+    c: &Case,
+    ids_once: bool,
+) -> pulsus_read::metrics::grouped_sql::Rendered {
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let mut known: Vec<(u128, LabelSet)> = c
         .series
@@ -469,7 +492,7 @@ fn level_statement(fx: &Fixture, c: &Case, ids_once: bool) -> String {
         points: c.n,
         lookback_ms: 300_000,
     };
-    level_aggregate_fetch(
+    level_aggregate_statement(
         &side,
         &hist_table,
         c.grouping.as_ref(),
@@ -793,16 +816,33 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
                     "SELECT gid, gi, reinterpretAsUInt64(agg) AS bits FROM (\n{s}\n) ORDER BY gid, gi"
                 )
             };
-            let today: Vec<AggRow> =
-                rows(&fx.client, &ordered(&level_statement(fx, c, false))).await;
-            let once: Vec<AggRow> =
-                match try_rows(&fx.client, &ordered(&level_statement(fx, c, true))).await {
-                    Ok(r) => r,
+            let mut today: Vec<AggRow> =
+                rows(&fx.client, &ordered(&level_statement(fx, c, false).sql)).await;
+            today.sort_by(|a, b| (&a.gid, a.gi).cmp(&(&b.gid, b.gi)));
+            let once = level_statement(fx, c, true);
+            let once: Vec<AggRow> = match once.rows {
+                RowFormat::Plain => match try_rows::<AggRow>(&fx.client, &ordered(&once.sql)).await
+                {
+                    Ok(mut r) => {
+                        r.sort_by(|a, b| (&a.gid, a.gi).cmp(&(&b.gid, b.gi)));
+                        r
+                    }
                     Err(e) => {
                         failures.push(format!("{state} case {case}: with the IDs once: {e}"));
                         continue;
                     }
-                };
+                },
+                // Issue #989 step 1: the keyed form's rows, given their keys
+                // back by the reader's own decoder, in the plain form's
+                // order.
+                RowFormat::Keyed => match keyed(&fx.client, &once.sql).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        failures.push(format!("{state} case {case}: keyed: {e}"));
+                        continue;
+                    }
+                },
+            };
             if today != once {
                 let first = today
                     .iter()
@@ -825,6 +865,33 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
         }
     }
     assert!(failures.is_empty(), "IDs once:\n{}", failures.join("\n"));
+}
+
+/// A keyed statement's rows read back through the reader's own decoder
+/// ([`KeyedRows`]), each data row given its key, ordered as the plain
+/// statement orders its rows (`gid, gi`).
+async fn keyed(client: &ChClient, sql: &str) -> Result<Vec<AggRow>, String> {
+    let mut decode = KeyedRows::default();
+    for row in try_rows::<KeyedAggRow>(
+        client,
+        &format!("SELECT arm, gx, gid, gi, agg FROM (\n{sql}\n)"),
+    )
+    .await?
+    {
+        decode.row(row);
+    }
+    let mut out: Vec<AggRow> = decode
+        .finish()
+        .map_err(|e| format!("{e:?}"))?
+        .into_iter()
+        .map(|r| AggRow {
+            gid: r.gid,
+            gi: r.gi,
+            bits: r.agg.map(f64::to_bits),
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.gid, a.gi).cmp(&(&b.gid, b.gi)));
+    Ok(out)
 }
 
 /// The named queries of the plan's section 5.1, on local tables (`dist`

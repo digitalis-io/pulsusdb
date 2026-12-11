@@ -1480,8 +1480,37 @@ fn side_histograms(side: &SideSql<'_>) -> String {
     )
 }
 
-/// Issue #579 part 4: shape A over a `Level` arm (S3a):
-/// one row per group per grid index and the histogram count.
+/// Issue #989 step 1: how a pushed statement's rows are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowFormat {
+    /// `gid, gi, agg` rows ([`super::grouped_rows::RangeAggRow`]).
+    Plain,
+    /// The keyed form's rows ([`super::grouped_rows::KeyedAggRow`]).
+    Keyed,
+}
+
+/// Issue #989 step 1: a rendered statement and the form of its rows, so
+/// the runner reads the rows the renderer wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub sql: String,
+    pub rows: RowFormat,
+}
+
+impl Rendered {
+    /// A statement whose rows are `gid, gi, agg`.
+    pub fn plain(sql: String) -> Self {
+        Rendered {
+            sql,
+            rows: RowFormat::Plain,
+        }
+    }
+}
+
+/// Issue #579 part 4: shape A over a `Level` arm (S3a): one row per group
+/// per grid index and the histogram count. The statement text of
+/// [`level_aggregate_statement`].
+#[allow(clippy::too_many_arguments)]
 pub fn level_aggregate_fetch(
     side: &SideSql<'_>,
     hist_samples_table: &str,
@@ -1491,6 +1520,30 @@ pub fn level_aggregate_fetch(
     counts: &Counts<'_>,
     ids_once: bool,
 ) -> String {
+    level_aggregate_statement(
+        side,
+        hist_samples_table,
+        grouping,
+        grid,
+        op,
+        counts,
+        ids_once,
+    )
+    .sql
+}
+
+/// Issue #579 part 4: shape A over a `Level` arm (S3a), with the form of
+/// its rows: [`RowFormat::Keyed`] exactly when it renders the keyed form
+/// (issue #989 step 1).
+pub fn level_aggregate_statement(
+    side: &SideSql<'_>,
+    hist_samples_table: &str,
+    grouping: Option<&Grouping>,
+    grid: Grid,
+    op: RangeAggOp,
+    counts: &Counts<'_>,
+    ids_once: bool,
+) -> Rendered {
     if !ids_once {
         let inner = format!(
             "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
@@ -1511,7 +1564,14 @@ pub fn level_aggregate_fetch(
             side.tenant.sql_literal(),
             side.series.filter(false)
         );
-        return aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts);
+        return Rendered::plain(aggregate_over(
+            grid,
+            op,
+            &inner,
+            hist_samples_table,
+            &sentinel,
+            counts,
+        ));
     }
     // Issue #983: the side's IDs once, as `level_ids`; every filter reads
     // them through a set.
@@ -1528,16 +1588,19 @@ pub fn level_aggregate_fetch(
         ..*side
     };
     if keyed_level(side, grouping, ids_once) {
-        return keyed_level_fetch(
-            side,
-            &named,
-            hist_samples_table,
-            grouping.expect("a keyed node groups"),
-            grid,
-            op,
-            counts,
-            &ids,
-        );
+        return Rendered {
+            sql: keyed_level_fetch(
+                side,
+                &named,
+                hist_samples_table,
+                grouping.expect("a keyed node groups"),
+                grid,
+                op,
+                counts,
+                &ids,
+            ),
+            rows: RowFormat::Keyed,
+        };
     }
     let inner = match grouping {
         // One metric name, so the evaluator's `(name, ID)` order is ID
@@ -1573,7 +1636,7 @@ pub fn level_aggregate_fetch(
         side.tenant.sql_literal(),
         named.series.filter(false)
     );
-    aggregate_over_with(
+    Rendered::plain(aggregate_over_with(
         grid,
         op,
         &inner,
@@ -1581,13 +1644,13 @@ pub fn level_aggregate_fetch(
         &sentinel,
         counts,
         Some(&ids),
-    )
+    ))
 }
 
 /// Issue #989 step 1: whether a level statement takes the keyed form (plan
 /// section 3.2): a side the label cache lists, named once (above
 /// [`LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
-pub fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
+fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
     ids_once
         && matches!(side.series, SideSeries::Known { .. })
         && grouping.is_some_and(|g| g.without)
@@ -1971,10 +2034,10 @@ pub fn level_members(
 ) -> String {
     match grouping {
         None => String::new(),
-        Some(g) => {
-            let keep = (!g.without).then_some(g.labels.as_slice());
-            members_known_for(pairs, keep, Some(LEVEL_IDS))
-        }
+        // Issue #989 step 1: the keyed form reads its members' labels from
+        // the label table, so none is formatted here.
+        Some(g) if g.without => String::new(),
+        Some(g) => members_known_for(pairs, Some(g.labels.as_slice()), Some(LEVEL_IDS)),
     }
 }
 
@@ -3568,6 +3631,15 @@ UNION ALL
     }
 
     fn u983_render(n: u128, grouping: Option<&str>, tenant: &Tenant, ids_once: bool) -> String {
+        u983_statement(n, grouping, tenant, ids_once).sql
+    }
+
+    fn u983_statement(
+        n: u128,
+        grouping: Option<&str>,
+        tenant: &Tenant,
+        ids_once: bool,
+    ) -> Rendered {
         use pulsus_model::LabelSet;
         let sets: Vec<LabelSet> = (1..=n)
             .map(|i| {
@@ -3614,7 +3686,7 @@ UNION ALL
             points: 5,
             lookback_ms: 300_000,
         };
-        level_aggregate_fetch(
+        level_aggregate_statement(
             &side,
             "metric_hist_samples_dist",
             grouping.as_ref(),
@@ -3625,6 +3697,48 @@ UNION ALL
             },
             ids_once,
         )
+    }
+
+    /// **Issue #989 step 1, review r2 note 1**: the row format returned
+    /// with a statement is the one it is written in, for every listed size,
+    /// grouping and form, and for the ID-statement side: keyed exactly when
+    /// the statement has the key arm, and only for a listed `without` named
+    /// once.
+    #[test]
+    fn u7_a_statement_carries_the_form_of_its_rows() {
+        for n in [256u128, 300] {
+            for g in [None, Some("by (mode)"), Some("without (cpu)")] {
+                for once in [false, true] {
+                    let r = u983_statement(n, g, &no_tenant(), once);
+                    let keyed = r.sql.contains("toUInt8(2) AS arm");
+                    assert_eq!(r.rows == RowFormat::Keyed, keyed, "{n} {g:?} {once}");
+                    assert_eq!(
+                        keyed,
+                        once && g == Some("without (cpu)"),
+                        "{n} {g:?} {once}"
+                    );
+                }
+            }
+        }
+        let t = no_tenant();
+        let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
+        let side = u983_side(&t, SideSeries::Ids { ids: "SELECT 1" }, window);
+        let r = level_aggregate_statement(
+            &side,
+            "metric_hist_samples_dist",
+            grouping_of("without (cpu)").as_ref(),
+            Grid {
+                start_ms: T11_START,
+                step_ms: 1_440_000,
+                points: 5,
+                lookback_ms: 300_000,
+            },
+            RangeAggOp::Sum,
+            &Counts::default(),
+            true,
+        );
+        assert_eq!(r.rows, RowFormat::Plain);
+        assert!(!r.sql.contains("toUInt8(2) AS arm"), "{}", r.sql);
     }
 
     /// U1: a long list is written once, with no label text and no join.
