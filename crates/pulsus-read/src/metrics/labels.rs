@@ -1160,36 +1160,13 @@ impl LabelCache {
     }
 
     /// TEST SEAM (issue #946): `tenant`'s cache commits an empty pass that
-    /// started at `watermark_ms`, covering this cache's window. Test builds
-    /// only (issue #989).
-    #[cfg(any(test, feature = "test-support"))]
+    /// started at `watermark_ms`, covering this cache's window.
     #[doc(hidden)]
     pub fn warm_for_test(&self, tenant: &Tenant, watermark_ms: i64) {
         let lower = super::refresh::lower_bound_ms(watermark_ms, self.config.window_ms);
         self.tenant_cache(tenant)
             .write_index()
             .commit(watermark_ms, lower);
-    }
-
-    /// TEST SEAM (issue #989): one pass of `tenant`'s cache as if it started
-    /// at `now_ms`: its rows, covered edge, sweep time and watermark all
-    /// from `now_ms`, none from the clock. Test builds only.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
-    pub async fn refresh_tenant_at_for_test(
-        &self,
-        tenant: &Tenant,
-        now_ms: i64,
-    ) -> Result<(), pulsus_clickhouse::ChError> {
-        let _one_pass = self.pass.lock().await;
-        let slot = self.tenant_cache(tenant);
-        let stamp =
-            super::refresh::pass_tenant_at(&self.client, &self.config, tenant, &slot, now_ms)
-                .await?;
-        self.commit_sweep(super::refresh::SweepOutcome {
-            swept: vec![(tenant.clone(), stamp)],
-            ..Default::default()
-        })
     }
 
     /// TEST SEAM (issue #946): this cache was built at `ms`, and so was the

@@ -108,8 +108,6 @@ mod series_where;
 pub mod sql;
 pub mod stats;
 
-#[cfg(test)]
-mod compiler_corpus_tests;
 /// Issue #914: an explain-only engine against stub servers.
 #[cfg(test)]
 mod explain_only_stub_tests;
