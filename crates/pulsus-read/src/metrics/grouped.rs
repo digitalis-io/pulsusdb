@@ -974,146 +974,188 @@ pub struct RangeCell {
 
 /// Issue #989 step 1 (the OOM fix): a pushed range statement's rows, read
 /// compactly as they arrive: a key table (group → one shared [`Labels`])
-/// and one [`RangeCell`] per data row, with the sentinels' counts. Plain
-/// rows intern their key on arrival; keyed rows fill the table from their
-/// key rows. Stub: the rows as they came.
+/// and one 16-byte [`RangeCell`] per data row, with the sentinels' counts.
+/// A plain row interns its key on arrival and its own vector is dropped; a
+/// keyed statement fills the table from its key rows. No row's labels are
+/// kept or copied per row.
 #[derive(Debug, Default)]
 pub struct RangeRows {
-    raw: Vec<super::grouped_rows::RangeAggRow>,
-    keyed: KeyedRows,
+    keys: HashMap<u32, Labels>,
+    /// A plain row's key → its group, so a repeated key is one group.
+    intern: HashMap<Vec<(String, String)>, u32>,
+    cells: Vec<RangeCell>,
+    histograms: f64,
+    hist_n: f64,
+    matched: bool,
+    /// A data row came with no value: refused when the node is read.
+    null_agg: bool,
 }
 
 impl RangeRows {
-    /// Takes one `gid, gi, agg` row. Stub: kept whole.
+    /// Takes one `gid, gi, agg` row: a sentinel's count, or a data cell in
+    /// its key's group, the key interned the first time it is seen.
     pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
-        self.raw.push(row);
+        if is_histogram_sentinel(&row.gid) {
+            self.histograms += row.agg.unwrap_or(0.0);
+            return;
+        }
+        if is_hist_n_sentinel(&row.gid) {
+            self.hist_n += row.agg.unwrap_or(0.0);
+            return;
+        }
+        if is_series_sentinel(&row.gid) {
+            return;
+        }
+        if is_match_sentinel(&row.gid) {
+            self.matched = true;
+            return;
+        }
+        let Some(v) = row.agg else {
+            self.null_agg = true;
+            return;
+        };
+        let group = match self.intern.get(&row.gid) {
+            Some(g) => *g,
+            None => {
+                let g = self.intern.len() as u32;
+                self.keys.insert(g, Labels::new(row.gid.iter().cloned()));
+                self.intern.insert(row.gid, g);
+                g
+            }
+        };
+        self.cells.push(RangeCell {
+            group,
+            gi: row.gi,
+            v,
+        });
     }
 
-    /// Takes one keyed row; `true` when it is charged (never a key row).
-    /// Stub: [`KeyedRows::row`].
+    /// Takes one keyed row; `true` when it is charged: a data or sentinel
+    /// row, never a key row, as label rows are not charged.
     pub fn push_keyed(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
-        self.keyed.row(row)
+        match row.arm {
+            2 => {
+                self.keys.insert(row.gx, Labels::new(row.gid));
+                false
+            }
+            0 => {
+                match row.agg {
+                    Some(v) => self.cells.push(RangeCell {
+                        group: row.gx,
+                        gi: row.gi,
+                        v,
+                    }),
+                    None => self.null_agg = true,
+                }
+                true
+            }
+            _ => {
+                self.push_plain(super::grouped_rows::RangeAggRow {
+                    gid: row.gid,
+                    gi: row.gi,
+                    agg: row.agg,
+                });
+                true
+            }
+        }
     }
 
-    /// The rows once every row has arrived: each data cell's group has a
-    /// key. Stub: the keyed rows given their keys, row by row.
+    /// The rows once every row has arrived: every data cell's group has a
+    /// key.
     pub fn seal(self) -> Result<RangeRows, PromqlError> {
-        let RangeRows { mut raw, keyed } = self;
-        raw.extend(keyed.finish()?);
-        Ok(RangeRows {
-            raw,
-            keyed: KeyedRows::default(),
-        })
+        if let Some(c) = self
+            .cells
+            .iter()
+            .find(|c| !self.keys.contains_key(&c.group))
+        {
+            return Err(PromqlError::Unsupported {
+                construct: format!("a keyed row of group {} with no key", c.group),
+            });
+        }
+        Ok(self)
     }
 
     /// The histogram sentinel's count (F6).
     pub fn histograms(&self) -> f64 {
-        self.raw
-            .iter()
-            .filter(|r| is_histogram_sentinel(&r.gid))
-            .map(|r| r.agg.unwrap_or(0.0))
-            .sum()
+        self.histograms
     }
 
     /// `hist_n`'s count (issue #810, D9).
     pub fn hist_n(&self) -> f64 {
-        self.raw
-            .iter()
-            .filter(|r| is_hist_n_sentinel(&r.gid))
-            .map(|r| r.agg.unwrap_or(0.0))
-            .sum()
+        self.hist_n
     }
 
     /// Whether a step raised the vector match's error (part 5, F12).
     pub fn matched(&self) -> bool {
-        self.raw.iter().any(|r| is_match_sentinel(&r.gid))
+        self.matched
+    }
+
+    /// No data cell and no count.
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+            && self.histograms == 0.0
+            && self.hist_n == 0.0
+            && !self.matched
+            && !self.null_agg
     }
 }
 
 /// Issue #989 step 1 (the OOM fix): the node from compact rows, the one
-/// decoder every pushed range statement's rows go through. Stub: through
-/// [`range_node`].
+/// decoder every pushed range statement's rows go through. Each step's
+/// samples are in label order and share their group's one [`Labels`].
 pub fn range_rows_node(
     push: &RangePush,
     rows: RangeRows,
     drop_name: bool,
     cancel: &CancelToken,
 ) -> Result<RangeOutcome, PromqlError> {
-    let rows = rows.seal()?;
-    range_node(push, vec![(0, rows.raw)], drop_name, cancel)
-}
-
-pub fn range_node(
-    push: &RangePush,
-    chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
-    drop_name: bool,
-    cancel: &CancelToken,
-) -> Result<RangeOutcome, PromqlError> {
+    if rows.null_agg {
+        return Err(PromqlError::Unsupported {
+            construct: "a NULL aggregate in a pushed node's row".to_string(),
+        });
+    }
+    if rows.histograms > 0.0 {
+        return Ok(RangeOutcome::Histograms(rows.histograms as u64));
+    }
+    let RangeRows { keys, cells, .. } = rows;
     let points = push.grid.points as usize;
-    let mut cells: Vec<Vec<(u32, f64)>> = vec![Vec::new(); points];
-    let mut histograms = 0.0f64;
-    let mut groups: Vec<Labels> = Vec::new();
-    let mut seen: HashMap<Vec<(String, String)>, u32> = HashMap::new();
-    for (g0, rows) in chunks {
-        if cancel.is_cancelled() {
+    // `aggregate_reduce`'s output order: by labels. The name is never part
+    // of a shape-A key (F4).
+    let mut order: Vec<u32> = keys.keys().copied().collect();
+    order.sort_by(|a, b| keys[a].cmp(&keys[b]));
+    let position: HashMap<u32, u32> = order
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (*g, i as u32))
+        .collect();
+    let mut by_step: Vec<Vec<(u32, u32, f64)>> = vec![Vec::new(); points];
+    for (n, c) in cells.into_iter().enumerate() {
+        if n % 65_536 == 0 && cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
-        for row in rows {
-            // Picked out by its key, never by its position: the final
-            // `ORDER BY` binds only to the last `SELECT` of the union.
-            if is_histogram_sentinel(&row.gid) {
-                histograms += row.agg.unwrap_or(0.0);
-                continue;
-            }
-            // Issue #810: the statement's own counts, read by the executor;
-            // issue #904 part 6: the series count, read as the rows arrive.
-            if is_hist_n_sentinel(&row.gid) || is_series_sentinel(&row.gid) {
-                continue;
-            }
-            let Some(agg) = row.agg else {
-                return Err(PromqlError::Unsupported {
-                    construct: "a NULL aggregate in a pushed node's row".to_string(),
-                });
-            };
-            let gi = g0 as usize + row.gi as usize;
-            // Unreachable: `gi` is below the chunk's points.
-            if gi >= points {
-                continue;
-            }
-            let gid = match seen.get(&row.gid) {
-                Some(g) => *g,
-                None => {
-                    let g = groups.len() as u32;
-                    groups.push(Labels::new(row.gid.iter().cloned()));
-                    seen.insert(row.gid, g);
-                    g
-                }
-            };
-            cells[gi].push((gid, agg));
+        let gi = c.gi as usize;
+        // Unreachable: `gi` is below the node's points.
+        if gi >= points {
+            continue;
         }
-    }
-    if histograms > 0.0 {
-        return Ok(RangeOutcome::Histograms(histograms as u64));
-    }
-    // `aggregate_reduce`'s output order: by labels. The name is never
-    // part of a shape-A key (F4).
-    let mut rank: Vec<u32> = (0..groups.len() as u32).collect();
-    rank.sort_by(|a, b| groups[*a as usize].cmp(&groups[*b as usize]));
-    let mut position = vec![0u32; groups.len()];
-    for (i, gid) in rank.iter().enumerate() {
-        position[*gid as usize] = i as u32;
+        let pos = *position
+            .get(&c.group)
+            .ok_or_else(|| PromqlError::Unsupported {
+                construct: format!("a keyed row of group {} with no key", c.group),
+            })?;
+        by_step[gi].push((pos, c.group, c.v));
     }
     let mut steps = Vec::with_capacity(points);
-    for (gi, mut cell) in cells.into_iter().enumerate() {
+    for (gi, mut cell) in by_step.into_iter().enumerate() {
         if gi % 1_024 == 0 && cancel.is_cancelled() {
             return Err(PromqlError::Cancelled);
         }
-        cell.sort_by_key(|(gid, _)| position[*gid as usize]);
+        cell.sort_by_key(|(pos, _, _)| *pos);
         let t_ms = push.grid.start_ms + gi as i64 * push.grid.step_ms;
         steps.push(
             cell.into_iter()
-                .map(|(gid, v)| InstantSample {
-                    labels: groups[gid as usize].clone(),
+                .map(|(_, group, v)| InstantSample {
+                    labels: keys[&group].clone(),
                     metric_name: None,
                     // The group's verdict is the OR of its members': a
                     // range function's, `true`; shape C's, its operator's
@@ -1132,6 +1174,27 @@ pub fn range_node(
         steps,
         annotations: Annotations::new(),
     }))
+}
+
+/// Issue #579: a shape-A node's rows, read back: `chunks` of `(first grid
+/// index, rows)`, read through [`range_rows_node`].
+pub fn range_node(
+    push: &RangePush,
+    chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
+    drop_name: bool,
+    cancel: &CancelToken,
+) -> Result<RangeOutcome, PromqlError> {
+    let mut rows = RangeRows::default();
+    for (g0, chunk) in chunks {
+        if cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        for mut row in chunk {
+            row.gi += g0;
+            rows.push_plain(row);
+        }
+    }
+    range_rows_node(push, rows, drop_name, cancel)
 }
 
 /// Issue #579: a shape-B node's runs, folded into the node's answer.
