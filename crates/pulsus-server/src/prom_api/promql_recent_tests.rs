@@ -6098,7 +6098,7 @@ async fn l5_a_request_uses_the_view_its_handler_took() {
     m.finish().await;
 }
 
-// -- issue #989 step 0, C4: the PromQL compiler baseline, from memory -------
+// -- issue #989 step 0, C4: the PromQL compiler corpus, from memory ---------
 
 const C4_GOLDEN: &str = include_str!("../../../pulsus-read/tests/golden/promql_compiler/c4.tsv");
 
@@ -6187,7 +6187,7 @@ async fn c4_the_memory_route_answers_as_main() {
 
 /// Writes `c4.tsv` from this tree's code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "regenerates the expected file"]
+#[ignore = "regenerates the corpus file"]
 async fn c4_regenerate() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
     let out = c4_records().await;
