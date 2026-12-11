@@ -3659,17 +3659,23 @@ UNION ALL
         );
     }
 
-    /// U3: a `by` grouping writes only its labels.
+    /// U3: a `by` grouping writes only its labels; (issue #989 step 1) a
+    /// `without` grouping writes none, its members' labels read from the
+    /// label table by `level_ids` and its groups numbered.
     #[test]
-    fn u3_a_by_grouping_writes_only_its_labels() {
+    fn u3_by_writes_only_its_labels_and_without_reads_them_by_id() {
         let sql = u983_render(300, Some("by (mode)"), &no_tenant(), true);
         assert!(sql.contains("'{\"mode\":\"m1\"}'"), "{sql}");
         assert!(!sql.contains("\"cpu\""), "{sql}");
         assert!(sql.contains("FROM (SELECT level_ids AS f)"), "{sql}");
         let sql = u983_render(300, Some("without (cpu)"), &no_tenant(), true);
+        assert!(!sql.contains("'{\""), "no label text: {sql}");
+        assert!(sql.contains("dense_rank() OVER (ORDER BY gk)"), "{sql}");
+        assert!(sql.contains("GROUP BY gx, gi"), "{sql}");
         assert!(
-            sql.contains("'{\"cpu\":\"1\",\"mode\":\"m1\"}'"),
-            "without keeps all: {sql}"
+            sql.contains("FROM metric_labels_dist")
+                && sql.contains("fingerprint IN (SELECT arrayJoin(level_ids))"),
+            "labels by level_ids: {sql}"
         );
     }
 

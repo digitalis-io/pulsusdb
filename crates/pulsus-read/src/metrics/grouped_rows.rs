@@ -59,6 +59,19 @@ pub struct RangeAggRow {
     pub agg: Option<f64>,
 }
 
+/// Issue #989 step 1: one row of a keyed `without` level statement
+/// (`level_aggregate_fetch`'s keyed form). `arm` 0: a data row, its group
+/// by number `gx`, `gid` empty; 1: a sentinel, keyed by `gid` as in
+/// [`RangeAggRow`]; 2: group `gx`'s key `gid`, once, `gi` 0, `agg` NULL.
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct KeyedAggRow {
+    pub arm: u8,
+    pub gx: u32,
+    pub gid: Vec<(String, String)>,
+    pub gi: u32,
+    pub agg: Option<f64>,
+}
+
 impl GroupedRunRow {
     pub fn into_run(self) -> super::grouped::Run {
         super::grouped::Run {

@@ -1645,6 +1645,33 @@ mod listed_push {
                 sent[0]
             );
         }
+        // `without` is keyed (plan section 3.2): no label text, its members'
+        // labels read from the label table by `level_ids`, its groups
+        // numbered, and each key returned once, by the same tenant, name
+        // and IDs.
+        let q = "sum without (instance) (rate(m[5m]))";
+        let (sent, _) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+        let sql = &sent[0];
+        assert!(!sql.contains("'{\""), "{q}: label text: {sql}");
+        assert!(
+            sql.contains("dense_rank() OVER (ORDER BY gk)"),
+            "{q}: {sql}"
+        );
+        assert!(sql.contains("GROUP BY gx, gi"), "{q}: {sql}");
+        let member = "FROM metric_labels\n";
+        assert!(sql.contains(member), "{q}: {sql}");
+        let keys = sql
+            .split_once("toUInt8(2) AS arm")
+            .map(|(_, k)| k)
+            .unwrap_or_else(|| panic!("{q}: no key arm: {sql}"));
+        for part in [
+            member,
+            "org_id = ''",
+            "metric_name = 'm'",
+            "fingerprint IN (SELECT arrayJoin(level_ids))",
+        ] {
+            assert!(keys.contains(part), "{q}: the key arm lacks {part}: {keys}");
+        }
     }
 
     /// **U1-3**: a join of two such sides is still declined. Passes on
