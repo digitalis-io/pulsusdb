@@ -1211,13 +1211,14 @@ mod level_ids {
     }
 
     /// **R1**: a level node over 300 listed series formats no member for
-    /// `sum`, and once for `by` and `without`.
+    /// `sum`, once for `by`, and (issue #989 step 1: the keyed form reads
+    /// them from the label table) none for `without`.
     #[tokio::test]
     async fn r1_no_grouping_formats_no_member() {
         for (q, calls) in [
             ("sum(rate(m[24m]))", 0u64),
             ("sum by (i) (rate(m[24m]))", 1),
-            ("sum without (i) (rate(m[24m]))", 1),
+            ("sum without (i) (rate(m[24m]))", 0),
         ] {
             members_probe::CALLS.with(|c| c.set(0));
             let a = StubServer::start(Mode::Code(60));
@@ -1453,5 +1454,256 @@ mod trailing_end {
                 n - end
             );
         }
+    }
+}
+
+// -- issue #989 step 1: a large listed level aggregate is pushed -------------
+
+mod listed_push {
+    use std::sync::Arc;
+
+    use pulsus_model::{Fingerprint, LabelSet, Tenant};
+
+    use super::super::exec::{MetricQueryParams, MetricsEngine};
+    use super::super::labels::LabelCache;
+    use super::super::pass_failure_tests::{cache_config, stub_client};
+    use super::super::promql_label_index::LabelIndex;
+    use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::rollup::{Level, LevelSlot, Levels};
+    use super::super::stub_server::{Mode, StubServer};
+    use super::T;
+
+    const MIN: i64 = 60_000;
+    const HOUR: i64 = 3_600_000;
+    const DECLINED: &str = "declined: SplitListedMembers";
+
+    fn tenant() -> Tenant {
+        Tenant::from_header(None, false).expect("the empty tenant")
+    }
+
+    /// Series `s`'s labels.
+    type Labels<'a> = &'a dyn Fn(usize) -> Vec<(String, String)>;
+
+    /// `w904_land`'s ten labels for series `s`.
+    fn w904_labels(s: usize) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("instance".to_string(), format!("i{s}")),
+            ("job".to_string(), "api".to_string()),
+        ];
+        for (k, m) in [3, 5, 7, 11, 13, 17, 19, 23].into_iter().enumerate() {
+            let key = format!("k{}", k + 1);
+            let letter = (b'a' + k as u8) as char;
+            out.push((key, format!("{letter}{}", s % m)));
+        }
+        out
+    }
+
+    /// A label cache over `b` holding, for each `(metric, n, labels)`, `n`
+    /// series of `metric` labelled by `labels(s)`; its last pass at `T`,
+    /// covered from `from`.
+    async fn cache(
+        b: &StubServer,
+        metrics: &[(&str, usize, Labels<'_>)],
+        from: i64,
+    ) -> Arc<LabelCache> {
+        // Wide enough to list 4,000 series of a metric.
+        let mut cfg = cache_config();
+        cfg.cache_max_series = 50_000;
+        let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, cfg));
+        let mut index = LabelIndex::default();
+        for (m, (metric, n, labels)) in metrics.iter().enumerate() {
+            for s in 0..*n {
+                index.apply(
+                    Fingerprint::from_raw(5_000_000 + (m as u128) * 1_000_000 + s as u128),
+                    metric,
+                    T - HOUR,
+                    0,
+                    || LabelSet::from_normalized(labels(s)).0,
+                );
+            }
+        }
+        index.sweep_time_ms = T;
+        index.covered_from_ms = from;
+        index.generation = 1;
+        *cache.tenant_cache(&tenant()).write_index() = index;
+        cache
+    }
+
+    /// What an explain-only engine with one 60 s level lists for `q` over
+    /// `steps` steps of 60 s ending at `T`: the statements, and the
+    /// explain's `(stage, statement or note)` pairs.
+    async fn listed(
+        cache: Arc<LabelCache>,
+        q: &str,
+        steps: i64,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let a = StubServer::start(Mode::Code(60));
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: vec![Level {
+                res_ms: MIN,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 0,
+            }],
+            shards: 1,
+            counter_buckets: 0,
+        });
+        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
+            .with_rollup_levels(Arc::new(slot))
+            .explain_only();
+        let p = MetricQueryParams {
+            start_ms: T - (steps - 1) * MIN,
+            end_ms: T,
+            step_ms: MIN,
+            peer_view: None,
+        };
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let got = e
+            .query_explain_only(&tenant(), &expr, &p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q}: {err:?}"));
+        let stages = got
+            .explain
+            .stages
+            .iter()
+            .map(|s| {
+                (
+                    s.name.to_string(),
+                    format!("{}\t{}", s.sql, s.note.clone().unwrap_or_default()),
+                )
+            })
+            .collect();
+        (got.statements.into_iter().map(|s| s.sql).collect(), stages)
+    }
+
+    fn declined(stages: &[(String, String)]) -> bool {
+        stages
+            .iter()
+            .any(|(n, s)| n == "pushed_aggregate" && s.starts_with(DECLINED))
+    }
+
+    /// The 4,000-series cache of `metrics`, covered through 346 steps and
+    /// their lookback.
+    async fn four_thousand(b: &StubServer, metrics: &[&str]) -> Arc<LabelCache> {
+        let w: Labels<'_> = &w904_labels;
+        let specs: Vec<(&str, usize, Labels<'_>)> =
+            metrics.iter().map(|m| (*m, 4_000, w)).collect();
+        cache(b, &specs, T - 346 * MIN - 5 * MIN - HOUR).await
+    }
+
+    /// Asserts `q` over 346 steps is pushed in one statement naming its IDs
+    /// once, with no members' label text, no decline and no routed read.
+    async fn pushed_alone(q: &str) {
+        let b = StubServer::start(Mode::Code(60));
+        let (sent, stages) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+        assert!(
+            stages
+                .iter()
+                .any(|(n, s)| n == "series_resolution" && s.contains("label cache: 4000")),
+            "{q}: {stages:#?}"
+        );
+        assert!(!declined(&stages), "{q}: {stages:#?}");
+        assert!(
+            !stages.iter().any(|(n, _)| n == "rollup_piece"),
+            "{q}: a routed read: {stages:#?}"
+        );
+        assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+        assert_eq!(
+            sent[0].matches("AS level_ids").count(),
+            1,
+            "{q}: {}",
+            sent[0]
+        );
+        assert!(
+            !sent[0].contains("JSONExtractKeysAndValues(m.3"),
+            "{q}: members' label text: {}",
+            sent[0]
+        );
+    }
+
+    /// **U1-1**: 4,000 listed series of ten labels, `sum`, over 346 steps:
+    /// one pushed statement.
+    #[tokio::test]
+    async fn u1_1_a_large_listed_sum_is_pushed() {
+        pushed_alone("sum(rate(m[5m]))").await;
+    }
+
+    /// **U1-2**: the same with `by` and `without`.
+    #[tokio::test]
+    async fn u1_2_a_large_listed_grouped_sum_is_pushed() {
+        let b = StubServer::start(Mode::Code(60));
+        for q in [
+            "sum by (k1) (rate(m[5m]))",
+            "sum without (instance) (rate(m[5m]))",
+        ] {
+            let (sent, stages) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+            assert!(!declined(&stages), "{q}: {stages:#?}");
+            assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
+            assert_eq!(
+                sent[0].matches("AS level_ids").count(),
+                1,
+                "{q}: {}",
+                sent[0]
+            );
+        }
+        // `without` is keyed (plan section 3.2): no label text, its members'
+        // labels read from the label table by `level_ids`, its groups
+        // numbered, and each key returned once, by the same tenant, name
+        // and IDs.
+        let q = "sum without (instance) (rate(m[5m]))";
+        let (sent, _) = listed(four_thousand(&b, &["m"]).await, q, 346).await;
+        let sql = &sent[0];
+        assert!(!sql.contains("'{\""), "{q}: label text: {sql}");
+        assert!(
+            sql.contains("dense_rank() OVER (ORDER BY gk)"),
+            "{q}: {sql}"
+        );
+        assert!(sql.contains("GROUP BY gx, gi"), "{q}: {sql}");
+        let member = "FROM metric_labels\n";
+        assert!(sql.contains(member), "{q}: {sql}");
+        let keys = sql
+            .split_once("toUInt8(2) AS arm")
+            .map(|(_, k)| k)
+            .unwrap_or_else(|| panic!("{q}: no key arm: {sql}"));
+        for part in [
+            member,
+            "org_id = ''",
+            "metric_name = 'm'",
+            "fingerprint IN (SELECT arrayJoin(level_ids))",
+        ] {
+            assert!(keys.contains(part), "{q}: the key arm lacks {part}: {keys}");
+        }
+    }
+
+    /// **U1-3**: a join of two such sides is still declined. Passes on
+    /// the base by design.
+    #[tokio::test]
+    async fn u1_3_a_large_listed_join_is_still_declined() {
+        let b = StubServer::start(Mode::Code(60));
+        let q = "sum(rate(m[5m]) / rate(m2[5m]))";
+        let (_, stages) = listed(four_thousand(&b, &["m", "m2"]).await, q, 346).await;
+        assert!(declined(&stages), "{q}: {stages:#?}");
+    }
+
+    /// **U1-4**: 256 listed series of 200 labels over 4,097 steps (the
+    /// counted members past 50,000, series × steps past 1,048,576) is still
+    /// declined. Passes on the base by design.
+    #[tokio::test]
+    async fn u1_4_a_listed_sum_of_256_is_still_declined() {
+        let b = StubServer::start(Mode::Code(60));
+        let wide: Labels<'_> = &|s: usize| {
+            (0..200)
+                .map(|k| (format!("l{k:03}"), format!("v{s}")))
+                .collect()
+        };
+        let c = cache(&b, &[("m", 256, wide)], T - 4_097 * MIN - 5 * MIN - HOUR).await;
+        let (_, stages) = listed(c, "sum(rate(m[5m]))", 4_097).await;
+        assert!(
+            stages
+                .iter()
+                .any(|(n, s)| n == "series_resolution" && s.contains("label cache: 256")),
+            "{stages:#?}"
+        );
+        assert!(declined(&stages), "{stages:#?}");
     }
 }

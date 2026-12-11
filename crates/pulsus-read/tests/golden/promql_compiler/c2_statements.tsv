@@ -3464,17 +3464,8 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "d0c198f8b5ba\tdeclined: SplitListedMembers",
-            note: Some(
-                "issue #904: the node lists too many members to push it split into several statements; the node takes today's route",
-            ),
-        },
-        ExplainStage {
-            name: "rollup_piece",
-            sql: "61db2a46e197\tWITH ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = '' AND ",
-            note: Some(
-                "metric_samples_60s_dist.last, inc served (E-21300000, E+0], built to E+0",
-            ),
+            sql: "4752d6d388ec\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS leve",
+            note: None,
         },
     ],
     routing: Some(
@@ -3487,12 +3478,12 @@ PlanExplain {
     plans: [],
     rollup: true,
     undetermined: [
-        "selector 0: what it sends after this statement depends on its rows",
+        "node 0: its selectors are read again if this statement's rows decline it",
     ],
     fetch_started: true,
 }
 -- statements 1
-6abdaf6a8c95	WITH ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = '' AND 	["''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ce4a67f0afd	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'	[]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 24	tenant 't2': sum(rate(w904_total[5m]))
 -- explain
 PlanExplain {
@@ -3519,17 +3510,8 @@ PlanExplain {
         },
         ExplainStage {
             name: "pushed_aggregate",
-            sql: "d0c198f8b5ba\tdeclined: SplitListedMembers",
-            note: Some(
-                "issue #904: the node lists too many members to push it split into several statements; the node takes today's route",
-            ),
-        },
-        ExplainStage {
-            name: "rollup_piece",
-            sql: "cb0c69ecc327\tWITH ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AN",
-            note: Some(
-                "metric_samples_60s_dist.last, inc served (E-21300000, E+0], built to E+0",
-            ),
+            sql: "49a90e850830\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'], '?') AS leve",
+            note: None,
         },
     ],
     routing: Some(
@@ -3542,12 +3524,12 @@ PlanExplain {
     plans: [],
     rollup: true,
     undetermined: [
-        "selector 0: what it sends after this statement depends on its rows",
+        "node 0: its selectors are read again if this statement's rows decline it",
     ],
     fetch_started: true,
 }
 -- statements 1
-a2aad9c1af12	WITH ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AN	["'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+8ce4a67f0afd	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n,      CAST(['?'	[]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
 === case 26	tenant '': m_total{job="x"}
 -- explain
 PlanExplain {

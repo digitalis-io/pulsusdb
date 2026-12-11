@@ -7149,6 +7149,188 @@ fn w904_land(db: &str, end: i64) -> Vec<String> {
     ]
 }
 
+/// Issue #989 step 1, L1-d9: beside `w904_land`, one native-histogram
+/// series `c{s="h"}`, sampled every 15 s over `(end − 6 h, end]` and
+/// registered each hour, as issue #810's fixture lands it.
+fn d9_hist_land(db: &str, end: i64) -> Vec<String> {
+    let lo = end - 6 * HOUR;
+    let fp = "toUInt128('24000000000000000000000000000000989001')";
+    vec![
+        format!(
+            "INSERT INTO {db}.metric_landing (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'c', {fp}, \
+                    toInt64({lo}) + toInt64(number) * {HOUR} + 1000, '{{\"s\":\"h\"}}', 0 FROM numbers(7)"
+        ),
+        format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                                                   count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
+                                                   neg_span_offsets, neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '', {fp}, toInt64({lo}) + toInt64(number) * {SCRAPE}, 0, 0., 0, 4 + number, \
+                    5. + toFloat64(number), [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM numbers(1, {})",
+            6 * HOUR / SCRAPE
+        ),
+    ]
+}
+
+/// Issue #989 step 1: the charges of L1's queries over `pl` on main's
+/// pushed route, derived on the base (416e1932) before the change: each
+/// query on the cold-cache engine (L1 (g)'s construction, the same node
+/// pushed from the lookup), `charged_samples` recorded. Command and values
+/// in the implementation notes.
+const S1_SUM_CHARGE: u64 = 348;
+const S1_BY_K1_CHARGE: u64 = 1_040;
+const S1_WITHOUT_INSTANCE_CHARGE: u64 = 1_384_002;
+/// L1-d9's total on the base, the listed node declined: its statement
+/// carries `c`'s histogram condition, so it reads `w904_total` raw at once.
+/// After step 1 the total is this plus the pushed statement's own rows,
+/// sentinels included, counted by ClickHouse apart from the code under
+/// test (plan section 4: old `O + R`, new `O + P + R`).
+const D9_OLD_TOTAL: u64 = 5_681_404;
+
+/// `q`'s charge on `e` over `p`, or its error.
+async fn charged(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Result<u64, String> {
+    e.query_with_facts(&no_tenant(), &parse(q).expect("parse"), p)
+        .await
+        .map(|(_, _, f)| f.charged_samples)
+        .map_err(|err| format!("{err:?}"))
+}
+
+/// `built`'s engine with the levels and the pushed nodes at `cap` samples.
+async fn capped(built: &Built, db: &str, cap: u64, comment: Option<&str>) -> MetricsEngine {
+    let mut cfg = engine_config(db, true);
+    cfg.max_samples = cap;
+    let mut e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+        .with_rollup_levels(Arc::clone(&built.slot));
+    if let Some(c) = comment {
+        e = e.with_query_log_comment(c);
+    }
+    e
+}
+
+/// Issue #989 step 1: L1-by, L1-without, L1-or and L1-d9 over L1's
+/// fixture.
+async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64) -> Vec<String> {
+    let mut failures = Vec::new();
+    let t = no_tenant();
+    let off = built.engine(true, None).await;
+    // L1-by, L1-without: the in-process answer, the charge, and the cap
+    // boundary at it.
+    for (q, charge) in [
+        ("sum by (k1) (rate(w904_total[5m]))", S1_BY_K1_CHARGE),
+        (
+            "sum without (instance) (rate(w904_total[5m]))",
+            S1_WITHOUT_INSTANCE_CHARGE,
+        ),
+    ] {
+        let on = ask(&built.pushed_engine(None).await, &t, q, pl).await;
+        let inproc = ask(&off, &t, q, pl).await;
+        if as_returned(&on.result) != as_returned(&inproc.result)
+            || on.annotations.as_strings(q, 10, 10) != inproc.annotations.as_strings(q, 10, 10)
+        {
+            failures.push(format!("{q}: not the in-process answer as returned"));
+        }
+        let got = charged(&built.pushed_engine(None).await, q, pl).await;
+        if got != Ok(charge) {
+            failures.push(format!("{q}: charged {got:?}, want {charge}"));
+        }
+        if let Err(e) = charged(&capped(built, db, charge, None).await, q, pl).await {
+            failures.push(format!("{q}: at {charge}: {e}"));
+        }
+        match charged(&capped(built, db, charge - 1, None).await, q, pl).await {
+            Err(e) if e.contains("MetricSamples") => {}
+            other => failures.push(format!(
+                "{q}: at {}: {other:?}, want MetricSamples",
+                charge - 1
+            )),
+        }
+    }
+    // L1-or: past the newest built bucket, the cold-cache engine's (main's
+    // pushed route) answer.
+    let por = range(end - 346 * MIN, end + 2 * MIN, MIN);
+    let q_or = "sum(rate(w904_total[5m])) or vector(0)";
+    let cold = Arc::new(LabelCache::new(
+        ChClient::new(test_config(db)).await.expect("connect"),
+        cache_config(db),
+    ));
+    let cold_engine = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+        .with_rollup_levels(Arc::clone(&built.slot));
+    let listed = ask(&built.pushed_engine(None).await, &t, q_or, &por).await;
+    let unlisted = ask(&cold_engine, &t, q_or, &por).await;
+    if listed.cells() != unlisted.cells()
+        || as_returned(&listed.result) != as_returned(&unlisted.result)
+    {
+        failures.push(format!("{q_or}: not the cold-cache engine's answer"));
+    }
+    // L1-d9: a histogram elsewhere in the query; the pushed rows are
+    // charged, then `w904_total` is read raw.
+    let q9 = "sum(rate(w904_total[5m])) + count(last_over_time(c{s=\"h\"}[1m]))";
+    // `P`: the rows `w904_total`'s pushed statement returns, sentinels
+    // included, as ClickHouse counts them.
+    let probe = ask(&built.pushed_engine(None).await, &t, q9, pl).await;
+    let pushed: Vec<&str> = probe.pushed();
+    let p_rows = match pushed.as_slice() {
+        [one] => {
+            ints(
+                &built.admin,
+                &format!("SELECT toInt64(count()) AS v FROM (\n{one}\n)"),
+            )
+            .await[0] as u64
+        }
+        other => {
+            failures.push(format!("{q9}: {} pushed statements, want 1", other.len()));
+            0
+        }
+    };
+    if p_rows == 0 {
+        failures.push(format!("{q9}: the pushed statement returns no row"));
+    }
+    let new_total = D9_OLD_TOTAL + p_rows;
+    for cap in [D9_OLD_TOTAL, new_total.saturating_sub(1)] {
+        match charged(&capped(built, db, cap, None).await, q9, pl).await {
+            Err(e) if e.contains("MetricSamples") => {}
+            other => failures.push(format!("{q9}: at {cap}: {other:?}, want MetricSamples")),
+        }
+    }
+    let c9 = format!("{db}_d9_{}", now_ms());
+    let at = ask(&capped(built, db, new_total, Some(&c9)).await, &t, q9, pl).await;
+    let inproc = ask(&off, &t, q9, pl).await;
+    if at.cells() != inproc.cells() {
+        failures.push(format!("{q9}: at {new_total}: not the in-process answer"));
+    }
+    // `w904_total`'s raw read: a statement that read the raw table and
+    // names `w904_total`'s smallest ID, as its sorted list starts.
+    let mut stream = built
+        .admin
+        .query_stream::<StatementRow>(
+            &format!(
+                "SELECT concat(char(39), toString(min(fp)), char(39)) AS query, toUInt64(0) AS rows \
+                 FROM {db}.w904_series"
+            ),
+            &QuerySettings::new(),
+        )
+        .await
+        .expect("the smallest ID");
+    let smallest = stream.next().await.expect("a row").expect("decode").query;
+    // The log keeps a statement's first 100,000 characters: its table list
+    // says what it read.
+    statements(&built.admin, &c9).await;
+    let raw = ints(
+        &built.admin,
+        &format!(
+            "SELECT toInt64(count()) AS v FROM system.query_log \
+             WHERE type = 'QueryFinish' AND log_comment = '{c9}' \
+               AND has(tables, '{db}.metric_samples') AND position(query, '{}') > 0",
+            smallest.replace('\'', "\\'")
+        ),
+    )
+    .await[0];
+    if raw == 0 {
+        failures.push(format!("{q9}: no raw read of w904_total under {c9}"));
+    }
+    failures
+}
+
 /// **L1 (issue #904, part 1): a known side past the syntax tree limit
 /// answers as in process.** 4,000 listed series of 10 labels over 4 h at
 /// 60 s, routed to the 60 s level, where a members list of tuples would
@@ -7167,7 +7349,10 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     skip_unless_live!();
     let db = DB_W904.name();
     let end = p_end();
-    let built = build(db, DEFAULTS, &w904_land(db, end), end - 6 * HOUR, end, &[]).await;
+    // Issue #989 step 1: with `c{s="h"}` beside it for L1-d9.
+    let mut land = w904_land(db, end);
+    land.extend(d9_hist_land(db, end));
+    let built = build(db, DEFAULTS, &land, end - 6 * HOUR, end, &[]).await;
     let comment = format!("{db}_w904_{}", now_ms());
     let on = built.pushed_engine(Some(&comment)).await;
     let off = built.engine(true, None).await;
@@ -7250,29 +7435,33 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     let pl = range(end - 346 * MIN, end - MIN, MIN);
     let off_pl = ask(&off, &t, sum_q, &pl).await;
 
-    // (d) listed, large and past the series-steps limit: today's route,
-    // one statement.
+    // (d) listed, large and past the series-steps limit: (issue #989 step
+    // 1) pushed in one statement that names its IDs once, as the same node
+    // unlisted is (g), charged its pushed rows.
     let c_d = format!("{db}_w904d_{}", now_ms());
-    let d = ask(&built.pushed_engine(Some(&c_d)).await, &t, sum_q, &pl).await;
-    if !d.declines().contains(&"declined: SplitListedMembers") {
+    let d_engine = built.pushed_engine(Some(&c_d)).await;
+    let d = ask(&d_engine, &t, sum_q, &pl).await;
+    if !d.declines().is_empty() {
         failures.push(format!("(d) declines {:?}", d.declines()));
     }
     if vector_or_matrix(&d) != vector_or_matrix(&off_pl) || vector_or_matrix(&off_pl).is_empty() {
         failures.push("(d) differs from the in-process answer".to_string());
     }
     let sent = statements(&built.admin, &c_d).await;
-    if sent.len() != 1
-        || !sent[0].0.starts_with("WITH ifNull(")
-        || sent[0].0.contains("JSONExtractKeysAndValues(m.3")
-        || !d.pushed().is_empty()
-    {
+    let d_pushed = d.pushed();
+    if sent.len() != 1 || d_pushed.len() != 1 || d_pushed[0].matches("AS level_ids").count() != 1 {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(d) statements {heads:?}, want today's route's one"
+            "(d) statements {heads:?}, {} pushed, want one pushed with `AS level_ids` once",
+            d_pushed.len()
         ));
+    }
+    let d_charge = charged(&built.pushed_engine(None).await, sum_q, &pl).await;
+    if d_charge != Ok(S1_SUM_CHARGE) {
+        failures.push(format!("(d) charged {d_charge:?}, want {S1_SUM_CHARGE}"));
     }
 
     // (e) listed, under the member limit, past the series-steps limit:
@@ -7389,6 +7578,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         failures.push(format!("(f) pushed read {r_over} rows, declined {r_at}"));
     }
 
+    failures.extend(step1_checks(&built, db, &pl, end).await);
     built.finish().await;
     assert!(failures.is_empty(), "L1 (#904):\n{}", failures.join("\n"));
 }
