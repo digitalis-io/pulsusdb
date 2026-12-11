@@ -963,6 +963,86 @@ impl KeyedRows {
     }
 }
 
+/// Issue #989 step 1 (the OOM fix): one data cell of a pushed range node:
+/// its group in the node's key table, its grid index and its value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RangeCell {
+    pub group: u32,
+    pub gi: u32,
+    pub v: f64,
+}
+
+/// Issue #989 step 1 (the OOM fix): a pushed range statement's rows, read
+/// compactly as they arrive: a key table (group → one shared [`Labels`])
+/// and one [`RangeCell`] per data row, with the sentinels' counts. Plain
+/// rows intern their key on arrival; keyed rows fill the table from their
+/// key rows. Stub: the rows as they came.
+#[derive(Debug, Default)]
+pub struct RangeRows {
+    raw: Vec<super::grouped_rows::RangeAggRow>,
+    keyed: KeyedRows,
+}
+
+impl RangeRows {
+    /// Takes one `gid, gi, agg` row. Stub: kept whole.
+    pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
+        self.raw.push(row);
+    }
+
+    /// Takes one keyed row; `true` when it is charged (never a key row).
+    /// Stub: [`KeyedRows::row`].
+    pub fn push_keyed(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
+        self.keyed.row(row)
+    }
+
+    /// The rows once every row has arrived: each data cell's group has a
+    /// key. Stub: the keyed rows given their keys, row by row.
+    pub fn seal(self) -> Result<RangeRows, PromqlError> {
+        let RangeRows { mut raw, keyed } = self;
+        raw.extend(keyed.finish()?);
+        Ok(RangeRows {
+            raw,
+            keyed: KeyedRows::default(),
+        })
+    }
+
+    /// The histogram sentinel's count (F6).
+    pub fn histograms(&self) -> f64 {
+        self.raw
+            .iter()
+            .filter(|r| is_histogram_sentinel(&r.gid))
+            .map(|r| r.agg.unwrap_or(0.0))
+            .sum()
+    }
+
+    /// `hist_n`'s count (issue #810, D9).
+    pub fn hist_n(&self) -> f64 {
+        self.raw
+            .iter()
+            .filter(|r| is_hist_n_sentinel(&r.gid))
+            .map(|r| r.agg.unwrap_or(0.0))
+            .sum()
+    }
+
+    /// Whether a step raised the vector match's error (part 5, F12).
+    pub fn matched(&self) -> bool {
+        self.raw.iter().any(|r| is_match_sentinel(&r.gid))
+    }
+}
+
+/// Issue #989 step 1 (the OOM fix): the node from compact rows, the one
+/// decoder every pushed range statement's rows go through. Stub: through
+/// [`range_node`].
+pub fn range_rows_node(
+    push: &RangePush,
+    rows: RangeRows,
+    drop_name: bool,
+    cancel: &CancelToken,
+) -> Result<RangeOutcome, PromqlError> {
+    let rows = rows.seal()?;
+    range_node(push, vec![(0, rows.raw)], drop_name, cancel)
+}
+
 pub fn range_node(
     push: &RangePush,
     chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
@@ -2461,6 +2541,108 @@ mod tests {
             gi: 0,
             agg: Some(agg),
         }
+    }
+
+    /// **U1-7 (issue #989 step 1, the OOM fix)**: the compact decoder
+    /// gives the node `range_node` gives, for plain rows (each key interned
+    /// as it arrives) and for keyed rows, sentinels included.
+    #[test]
+    fn u1_7_compact_rows_read_as_the_node() {
+        use super::super::grouped_rows::KeyedAggRow;
+        let push = range_push(2);
+        let direct = || {
+            vec![
+                row("user", 1, 2.0),
+                row("idle", 0, 3.0),
+                row("user", 0, 1.0),
+                row("idle", 1, 5.0),
+                sentinel(0.0),
+            ]
+        };
+        let node = |o: RangeOutcome| match o {
+            RangeOutcome::Node(n) => format!("{n:?}"),
+            other => panic!("{other:?}"),
+        };
+        let want = node(
+            range_node(&push, vec![(0, direct())], true, &CancelToken::never()).expect("read"),
+        );
+        let mut plain = RangeRows::default();
+        for r in direct() {
+            plain.push_plain(r);
+        }
+        let got = node(range_rows_node(&push, plain, true, &CancelToken::never()).expect("read"));
+        assert_eq!(got, want, "plain");
+        let key = |m: &str| vec![("mode".to_string(), m.to_string())];
+        let mut keyed = RangeRows::default();
+        let charged: Vec<bool> = [
+            KeyedAggRow {
+                arm: 0,
+                gx: 2,
+                gid: Vec::new(),
+                gi: 1,
+                agg: Some(2.0),
+            },
+            KeyedAggRow {
+                arm: 0,
+                gx: 1,
+                gid: Vec::new(),
+                gi: 0,
+                agg: Some(3.0),
+            },
+            KeyedAggRow {
+                arm: 0,
+                gx: 2,
+                gid: Vec::new(),
+                gi: 0,
+                agg: Some(1.0),
+            },
+            KeyedAggRow {
+                arm: 0,
+                gx: 1,
+                gid: Vec::new(),
+                gi: 1,
+                agg: Some(5.0),
+            },
+            KeyedAggRow {
+                arm: 1,
+                gx: 0,
+                gid: vec![(String::new(), String::new())],
+                gi: 0,
+                agg: Some(0.0),
+            },
+            KeyedAggRow {
+                arm: 2,
+                gx: 1,
+                gid: key("idle"),
+                gi: 0,
+                agg: None,
+            },
+            KeyedAggRow {
+                arm: 2,
+                gx: 2,
+                gid: key("user"),
+                gi: 0,
+                agg: None,
+            },
+        ]
+        .into_iter()
+        .map(|r| keyed.push_keyed(r))
+        .collect();
+        assert_eq!(charged, [true, true, true, true, true, false, false]);
+        let got = node(range_rows_node(&push, keyed, true, &CancelToken::never()).expect("read"));
+        assert_eq!(got, want, "keyed");
+        // The sentinels' counts are read off the compact rows.
+        let mut counted = RangeRows::default();
+        counted.push_plain(sentinel(4.0));
+        counted.push_plain(super::super::grouped_rows::RangeAggRow {
+            gid: vec![(String::new(), "hist_n".to_string())],
+            gi: 0,
+            agg: Some(7.0),
+        });
+        assert_eq!(
+            (counted.histograms(), counted.hist_n(), counted.matched()),
+            (4.0, 7.0, false)
+        );
     }
 
     /// **U1-6 (issue #989 step 1)**: a keyed statement's rows, its data
