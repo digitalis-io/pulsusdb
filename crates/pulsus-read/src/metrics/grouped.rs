@@ -917,52 +917,6 @@ pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
 /// is `(0, rows)` of the node's one statement, or empty. Each row's `gid`
 /// is its group's labels; the groups are output in label order,
 /// `aggregate_reduce`'s own.
-/// Issue #989 step 1: a keyed `without` statement's rows, read back into
-/// the rows [`range_node`] reads: each data row given its group's key from
-/// the key rows.
-#[derive(Debug, Default)]
-pub struct KeyedRows {
-    keys: HashMap<u32, Vec<(String, String)>>,
-    rows: Vec<super::grouped_rows::KeyedAggRow>,
-}
-
-impl KeyedRows {
-    /// Takes one row; `true` when it is charged: a data or sentinel row,
-    /// never a key row, as label rows are not charged.
-    pub fn row(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
-        if row.arm == 2 {
-            self.keys.insert(row.gx, row.gid);
-            return false;
-        }
-        self.rows.push(row);
-        true
-    }
-
-    /// The rows with their keys: each data row's group number replaced by
-    /// its key; a sentinel as it came.
-    pub fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, PromqlError> {
-        let KeyedRows { keys, rows } = self;
-        rows.into_iter()
-            .map(|r| {
-                let gid = if r.arm == 0 {
-                    keys.get(&r.gx)
-                        .cloned()
-                        .ok_or_else(|| PromqlError::Unsupported {
-                            construct: format!("a keyed row of group {} with no key", r.gx),
-                        })?
-                } else {
-                    r.gid
-                };
-                Ok(super::grouped_rows::RangeAggRow {
-                    gid,
-                    gi: r.gi,
-                    agg: r.agg,
-                })
-            })
-            .collect()
-    }
-}
-
 /// Issue #989 step 1 (the OOM fix): one data cell of a pushed range node:
 /// its group in the node's key table, its grid index and its value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2606,95 +2560,71 @@ mod tests {
         }
     }
 
-    /// **U1-7 (issue #989 step 1, the OOM fix)**: the compact decoder
-    /// gives the node `range_node` gives, for plain rows (each key interned
-    /// as it arrives) and for keyed rows, sentinels included.
+    /// Issue #989 step 1: a node as `(labels, time, value bits, drop_name)`
+    /// per step.
+    #[allow(clippy::type_complexity)]
+    fn flat(node: &PushedNode) -> Vec<Vec<(Vec<(String, String)>, i64, u64, bool)>> {
+        node.steps
+            .iter()
+            .map(|step| {
+                step.iter()
+                    .map(|s| (s.labels.0.to_vec(), s.t_ms, s.v.to_bits(), s.drop_name))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The node U1-6's and U1-7's rows make, written out by hand: two
+    /// steps of `range_push(2)` (1,000 and 1,010 ms), `mode="idle"` then
+    /// `mode="user"` in each, `drop_name` set.
+    #[allow(clippy::type_complexity)]
+    fn two_modes() -> Vec<Vec<(Vec<(String, String)>, i64, u64, bool)>> {
+        let mode = |m: &str| vec![("mode".to_string(), m.to_string())];
+        vec![
+            vec![
+                (mode("idle"), 1_000, 3.0f64.to_bits(), true),
+                (mode("user"), 1_000, 1.0f64.to_bits(), true),
+            ],
+            vec![
+                (mode("idle"), 1_010, 5.0f64.to_bits(), true),
+                (mode("user"), 1_010, 2.0f64.to_bits(), true),
+            ],
+        ]
+    }
+
+    fn node_of(outcome: RangeOutcome) -> PushedNode {
+        match outcome {
+            RangeOutcome::Node(node) => node,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// **U1-7 (issue #989 step 1, the OOM fix)**: plain rows, each key
+    /// interned as it arrives, read through the production decoder give the
+    /// node written out by hand; the sentinels' counts are read back.
     #[test]
     fn u1_7_compact_rows_read_as_the_node() {
-        use super::super::grouped_rows::KeyedAggRow;
         let push = range_push(2);
-        let direct = || {
-            vec![
-                row("user", 1, 2.0),
-                row("idle", 0, 3.0),
-                row("user", 0, 1.0),
-                row("idle", 1, 5.0),
-                sentinel(0.0),
-            ]
-        };
-        let node = |o: RangeOutcome| match o {
-            RangeOutcome::Node(n) => format!("{n:?}"),
-            other => panic!("{other:?}"),
-        };
-        let want = node(
-            range_node(&push, vec![(0, direct())], true, &CancelToken::never()).expect("read"),
-        );
         let mut plain = RangeRows::default();
-        for r in direct() {
+        for r in [
+            row("user", 1, 2.0),
+            row("idle", 0, 3.0),
+            row("user", 0, 1.0),
+            row("idle", 1, 5.0),
+            sentinel(0.0),
+        ] {
             plain.push_plain(r);
         }
-        let got = node(range_rows_node(&push, plain, true, &CancelToken::never()).expect("read"));
-        assert_eq!(got, want, "plain");
-        let key = |m: &str| vec![("mode".to_string(), m.to_string())];
-        let mut keyed = RangeRows::default();
-        let charged: Vec<bool> = [
-            KeyedAggRow {
-                arm: 0,
-                gx: 2,
-                gid: Vec::new(),
-                gi: 1,
-                agg: Some(2.0),
-            },
-            KeyedAggRow {
-                arm: 0,
-                gx: 1,
-                gid: Vec::new(),
-                gi: 0,
-                agg: Some(3.0),
-            },
-            KeyedAggRow {
-                arm: 0,
-                gx: 2,
-                gid: Vec::new(),
-                gi: 0,
-                agg: Some(1.0),
-            },
-            KeyedAggRow {
-                arm: 0,
-                gx: 1,
-                gid: Vec::new(),
-                gi: 1,
-                agg: Some(5.0),
-            },
-            KeyedAggRow {
-                arm: 1,
-                gx: 0,
-                gid: vec![(String::new(), String::new())],
-                gi: 0,
-                agg: Some(0.0),
-            },
-            KeyedAggRow {
-                arm: 2,
-                gx: 1,
-                gid: key("idle"),
-                gi: 0,
-                agg: None,
-            },
-            KeyedAggRow {
-                arm: 2,
-                gx: 2,
-                gid: key("user"),
-                gi: 0,
-                agg: None,
-            },
-        ]
-        .into_iter()
-        .map(|r| keyed.push_keyed(r))
-        .collect();
-        assert_eq!(charged, [true, true, true, true, true, false, false]);
-        let got = node(range_rows_node(&push, keyed, true, &CancelToken::never()).expect("read"));
-        assert_eq!(got, want, "keyed");
-        // The sentinels' counts are read off the compact rows.
+        let node = node_of(
+            range_rows_node(
+                &push,
+                plain.seal().expect("sealed"),
+                true,
+                &CancelToken::never(),
+            )
+            .expect("read"),
+        );
+        assert_eq!(flat(&node), two_modes());
         let mut counted = RangeRows::default();
         counted.push_plain(sentinel(4.0));
         counted.push_plain(super::super::grouped_rows::RangeAggRow {
@@ -2709,9 +2639,10 @@ mod tests {
     }
 
     /// **U1-6 (issue #989 step 1)**: a keyed statement's rows, its data
-    /// rows out of key order, read back to the node the same rows carrying
-    /// their keys give; key rows are not charged, data and sentinel rows
-    /// are.
+    /// rows out of key order and its keys last, read through the production
+    /// decoder (`push_keyed`, `seal`, `range_rows_node`) give the node
+    /// written out by hand; key rows are not charged, data and sentinel
+    /// rows are; a data row whose group has no key is refused.
     #[test]
     fn u1_6_keyed_rows_read_back_as_their_keys() {
         use super::super::grouped_rows::KeyedAggRow;
@@ -2733,29 +2664,28 @@ mod tests {
             keyed(2, 1, key("idle"), 0, None),
             keyed(2, 2, key("user"), 0, None),
         ];
-        let mut decode = KeyedRows::default();
-        let charged: Vec<bool> = rows.into_iter().map(|r| decode.row(r)).collect();
+        let mut decode = RangeRows::default();
+        let charged: Vec<bool> = rows.into_iter().map(|r| decode.push_keyed(r)).collect();
         assert_eq!(
             charged,
             [true, true, true, true, true, false, false],
             "key rows are not charged"
         );
         let push = range_push(2);
-        let read = |rows| match range_node(&push, vec![(0, rows)], true, &CancelToken::never())
-            .expect("read")
-        {
-            RangeOutcome::Node(node) => node,
-            other => panic!("{other:?}"),
-        };
-        let keyed_node = read(decode.finish().expect("every key"));
-        let direct = read(vec![
-            row("user", 1, 2.0),
-            row("idle", 0, 3.0),
-            row("user", 0, 1.0),
-            row("idle", 1, 5.0),
-            sentinel(0.0),
-        ]);
-        assert_eq!(format!("{keyed_node:?}"), format!("{direct:?}"));
+        let node = node_of(
+            range_rows_node(
+                &push,
+                decode.seal().expect("every key"),
+                true,
+                &CancelToken::never(),
+            )
+            .expect("read"),
+        );
+        assert_eq!(flat(&node), two_modes());
+        let mut missing = RangeRows::default();
+        missing.push_keyed(keyed(0, 3, Vec::new(), 0, Some(1.0)));
+        missing.push_keyed(keyed(2, 1, key("idle"), 0, None));
+        assert!(missing.seal().is_err(), "a group with no key");
     }
 
     /// Rows are placed by `(gid, gi)`, never by position; the sentinel is
