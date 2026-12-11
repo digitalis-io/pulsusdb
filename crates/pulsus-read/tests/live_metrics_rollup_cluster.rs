@@ -3062,10 +3062,48 @@ fn cc_field(field: &str) -> Option<usize> {
 /// row `case, tenant, field, value, step` replaces that one field of its
 /// case's `ok` line. `Err` for a row no step declared, an unknown field,
 /// a case or tenant not in `want`, a value equal to the committed one, or
-/// a declared change with no row. Stub: no override applied.
+/// a declared change with no row.
 fn cc_apply_declared(want: &str, declared: &str) -> Result<String, String> {
-    let _ = (declared, CC_DECLARED, cc_field("charged"));
-    Ok(want.to_string())
+    let mut lines: Vec<String> = want.lines().map(str::to_string).collect();
+    let mut seen = Vec::new();
+    for row in declared.lines() {
+        let cols: Vec<&str> = row.split('\t').collect();
+        let [case, tenant, field, value, step] = cols[..] else {
+            return Err(format!("not five fields: {row:?}"));
+        };
+        let step: u32 = step.parse().map_err(|_| format!("a step: {row:?}"))?;
+        let key = (step, case, tenant, field);
+        if !CC_DECLARED.contains(&key) {
+            return Err(format!("no step declared {row:?}"));
+        }
+        if seen.contains(&key) {
+            return Err(format!("twice: {row:?}"));
+        }
+        seen.push(key);
+        let col = cc_field(field).ok_or_else(|| format!("an unknown field: {row:?}"))?;
+        let head = format!("case {case}\ttenant {tenant}\tok\t");
+        let line = lines
+            .iter_mut()
+            .find(|l| l.starts_with(&head))
+            .ok_or_else(|| format!("not in the committed file: {row:?}"))?;
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        if fields.get(col) == Some(&value) {
+            return Err(format!("the committed value: {row:?}"));
+        }
+        if col >= fields.len() {
+            return Err(format!("no field {col}: {line:?}"));
+        }
+        fields[col] = value;
+        *line = fields.join("\t");
+    }
+    if let Some(missing) = CC_DECLARED.iter().find(|d| !seen.contains(d)) {
+        return Err(format!("declared with no row: {missing:?}"));
+    }
+    let mut out = lines.join("\n");
+    if want.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn cc_compare(got: &str, want: &str, file: &str) {

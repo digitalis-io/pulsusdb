@@ -1959,6 +1959,17 @@ impl MetricsEngine {
                             // answered names the cache's own series and
                             // members, as the in-process route reads them.
                             let known_nodes: usize = match &series {
+                                // Issue #989 step 1: a level range node
+                                // above 256 names its IDs once and writes
+                                // its members as literal arrays, one syntax
+                                // node each whatever the count.
+                                RollupSeries::Known(pairs)
+                                    if matches!(node.kind, super::grouped::PushKind::Range(_))
+                                        && pairs.len()
+                                            > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
+                                {
+                                    0
+                                }
                                 RollupSeries::Known(pairs) => pairs
                                     .iter()
                                     .map(|(_, l)| {
