@@ -2408,10 +2408,22 @@ impl MetricsEngine {
             let result = result?;
             // Issue #810 (D9): the node's own histogram count, and `hist_n`,
             // its `Level` sides' and the other listed routed selectors'.
-            let (own, hist_n) = match &result {
-                PushResult::Range { rows, .. } => (rows.histograms(), rows.hist_n()),
-                PushResult::Instant { .. } => (0.0, 0.0),
-            };
+            let (own, hist_n) =
+                match &result {
+                    PushResult::Range { chunks, .. } => chunks
+                        .iter()
+                        .flat_map(|(_, rows)| rows)
+                        .fold((0.0, 0.0), |(own, n), r| {
+                            if super::grouped::is_histogram_sentinel(&r.gid) {
+                                (own + r.agg.unwrap_or(0.0), n)
+                            } else if super::grouped::is_hist_n_sentinel(&r.gid) {
+                                (own, n + r.agg.unwrap_or(0.0))
+                            } else {
+                                (own, n)
+                            }
+                        }),
+                    PushResult::Instant { .. } => (0.0, 0.0),
+                };
             // `hist_n` counts the node's `Level` sides and the other listed
             // routed selectors; its own sentinel also counts a `Raw` side.
             if hist_n > 0.0 {
@@ -2428,17 +2440,24 @@ impl MetricsEngine {
                 )),
                 // Part 5, F12: a step of the vector match raises today's
                 // matching error.
-                PushResult::Range { rows, .. } if rows.matched() => Some((
-                    "declined: MatchCardinality",
-                    "issue #579 part 5: a step of the vector match raises today's matching \
+                PushResult::Range { chunks, .. }
+                    if chunks
+                        .iter()
+                        .flat_map(|(_, rows)| rows)
+                        .any(|r| super::grouped::is_match_sentinel(&r.gid)) =>
+                {
+                    Some((
+                        "declined: MatchCardinality",
+                        "issue #579 part 5: a step of the vector match raises today's matching \
                          error; the node's selectors take today's route",
-                )),
+                    ))
+                }
                 _ => None,
             };
             let PushResult::Range {
                 self_pos,
                 push,
-                rows,
+                chunks,
                 fallbacks: node_fallbacks,
                 drop_name,
                 level_sides,
@@ -2466,7 +2485,7 @@ impl MetricsEngine {
                 kept.push(PushResult::Range {
                     self_pos,
                     push,
-                    rows,
+                    chunks,
                     fallbacks: Vec::new(),
                     drop_name,
                     level_sides: Vec::new(),
@@ -4315,10 +4334,7 @@ impl MetricsEngine {
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
-                // Issue #989 step 1: every form's rows are read compactly
-                // as they arrive, each key interned or taken from its key
-                // row, never held per row.
-                let read = match (sql, mem_cap) {
+                let chunks = match (sql, mem_cap) {
                     // Issue #904 part 6: statement R inside it; each row
                     // charged as it arrives, the cap judged after.
                     (Some(sql), Some(cap)) => {
@@ -4334,52 +4350,42 @@ impl MetricsEngine {
                                 |row| charge.row(budget, row),
                             )
                             .await?;
-                        charge.finish()?
+                        vec![(0u32, charge.finish()?)]
                     }
                     // Issue #989 step 1: the keyed form; its key rows are
-                    // not charged.
+                    // not charged, and each data row gets its key back
+                    // before the node is read.
                     (Some(sql), None) if rows == super::grouped_sql::RowFormat::Keyed => {
-                        let mut read = super::grouped::RangeRows::default();
+                        let mut decode = super::grouped::KeyedRows::default();
                         self.dispatch
                             .fetch_rows_each::<super::grouped_rows::KeyedAggRow>(
                                 sql,
                                 &self.series_settings(),
                                 |row| {
-                                    if read.push_keyed(row) {
+                                    if decode.row(row) {
                                         budget.charge_one().map_err(ReadError::QueryTooBroad)?;
                                     }
                                     Ok(())
                                 },
                             )
                             .await?;
-                        read.seal().map_err(ReadError::Promql)?
+                        vec![(0u32, decode.finish().map_err(ReadError::Promql)?)]
                     }
-                    // Each row charged, then interned.
-                    (Some(sql), None) => {
-                        let _statement = match &self.statement_probe {
-                            Some(p) => Some(p.enter().await),
-                            None => None,
-                        };
-                        let mut read = super::grouped::RangeRows::default();
-                        self.dispatch
-                            .fetch_rows_each::<super::grouped_rows::RangeAggRow>(
-                                sql,
-                                &self.series_settings(),
-                                |row| {
-                                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                                    read.push_plain(row);
-                                    Ok(())
-                                },
-                            )
-                            .await?;
-                        read
-                    }
-                    (None, _) => super::grouped::RangeRows::default(),
+                    (Some(sql), None) => vec![(
+                        0u32,
+                        self.fetch_rows_with::<super::grouped_rows::RangeAggRow>(
+                            sql,
+                            &self.series_settings(),
+                            Some(budget),
+                        )
+                        .await?,
+                    )],
+                    (None, _) => Vec::new(),
                 };
                 Ok(PushResult::Range {
                     self_pos,
                     push,
-                    rows: read,
+                    chunks,
                     fallbacks,
                     drop_name,
                     level_sides,
@@ -6080,9 +6086,9 @@ enum PushResult {
     Range {
         self_pos: usize,
         push: super::grouped::RangePush,
-        /// The node's statement's rows, read compactly (issue #989 step
-        /// 1); empty when none was sent.
-        rows: super::grouped::RangeRows,
+        /// The node's statement's rows as `(0, rows)`; empty when none was
+        /// sent.
+        chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
         fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
         drop_name: bool,
         /// The node's `Level` sides.
@@ -6457,10 +6463,10 @@ async fn nodes_offloaded(
                 PushResult::Range {
                     self_pos,
                     push,
-                    rows,
+                    chunks,
                     drop_name,
                     ..
-                } => match super::grouped::range_rows_node(&push, rows, drop_name, &token)? {
+                } => match super::grouped::range_node(&push, chunks, drop_name, &token)? {
                     super::grouped::RangeOutcome::Node(node) => out.push((self_pos, node)),
                     // The caller took every result whose sentinel counted
                     // a histogram sample out before this point.
@@ -6824,8 +6830,7 @@ struct RangeCharge {
     /// The histogram-count row arrived before the series row, and is not
     /// charged yet.
     hist_waiting: bool,
-    /// Issue #989 step 1: each row's key interned as it arrives.
-    rows: super::grouped::RangeRows,
+    rows: Vec<super::grouped_rows::RangeAggRow>,
 }
 
 impl RangeCharge {
@@ -6834,7 +6839,7 @@ impl RangeCharge {
             cap,
             series_n: None,
             hist_waiting: false,
-            rows: super::grouped::RangeRows::default(),
+            rows: Vec::new(),
         }
     }
 
@@ -6858,7 +6863,7 @@ impl RangeCharge {
         } else {
             budget.charge_one().map_err(ReadError::QueryTooBroad)?;
         }
-        self.rows.push_plain(row);
+        self.rows.push(row);
         Ok(())
     }
 
@@ -6873,13 +6878,13 @@ impl RangeCharge {
 
     /// After the stream: today's `OverCardinality` past the cap, no rows
     /// when no series matched, else the node's rows.
-    fn finish(self) -> Result<super::grouped::RangeRows, ReadError> {
+    fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, ReadError> {
         let series_n = self.series_n.ok_or_else(no_sentinel)?;
         if series_n > self.cap {
             return Err(over_cardinality(series_n, self.cap));
         }
         if series_n == 0 {
-            return Ok(super::grouped::RangeRows::default());
+            return Ok(Vec::new());
         }
         Ok(self.rows)
     }
