@@ -26,9 +26,9 @@ mod query_log_wait;
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, Idempotency, QuerySettings, Row};
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, Tenant};
-use pulsus_promql::Grouping;
-use pulsus_read::metrics::grouped::KeyedRows;
+use pulsus_promql::{CancelToken, Grouping};
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
+use pulsus_read::metrics::grouped::{RangeOutcome, RangePush, RangeRows, range_rows_node};
 use pulsus_read::metrics::grouped_rows::KeyedAggRow;
 use pulsus_read::metrics::grouped_sql::{
     BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, RowFormat, SideSeries, SideSql,
@@ -832,10 +832,10 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
                         continue;
                     }
                 },
-                // Issue #989 step 1: the keyed form's rows, given their keys
-                // back by the reader's own decoder, in the plain form's
-                // order.
-                RowFormat::Keyed => match keyed(&fx.client, &once.sql).await {
+                // Issue #989 step 1: the keyed form's rows, read through
+                // the reader's own decoder (`push_keyed`, `seal`,
+                // `range_rows_node`), as `gid, gi, bits` rows.
+                RowFormat::Keyed => match keyed(&fx.client, c, fx.end, &once.sql).await {
                     Ok(r) => r,
                     Err(e) => {
                         failures.push(format!("{state} case {case}: keyed: {e}"));
@@ -867,29 +867,64 @@ async fn the_level_statement_answers_the_same_with_its_ids_once() {
     assert!(failures.is_empty(), "IDs once:\n{}", failures.join("\n"));
 }
 
-/// A keyed statement's rows read back through the reader's own decoder
-/// ([`KeyedRows`]), each data row given its key, ordered as the plain
-/// statement orders its rows (`gid, gi`).
-async fn keyed(client: &ChClient, sql: &str) -> Result<Vec<AggRow>, String> {
-    let mut decode = KeyedRows::default();
+/// A keyed statement's rows read through the reader's own decoder
+/// (`RangeRows::push_keyed`, `seal`, `range_rows_node`), as the plain
+/// statement's rows: each output sample as `gid, gi, bits`, its labels
+/// and step from the node; the two sentinels as their counts. Ordered by
+/// `gid, gi`.
+async fn keyed(client: &ChClient, c: &Case, end: i64, sql: &str) -> Result<Vec<AggRow>, String> {
+    let mut rows = RangeRows::default();
     for row in try_rows::<KeyedAggRow>(
         client,
         &format!("SELECT arm, gx, gid, gi, agg FROM (\n{sql}\n)"),
     )
     .await?
     {
-        decode.row(row);
+        rows.push_keyed(row);
     }
-    let mut out: Vec<AggRow> = decode
-        .finish()
-        .map_err(|e| format!("{e:?}"))?
-        .into_iter()
-        .map(|r| AggRow {
-            gid: r.gid,
-            gi: r.gi,
-            bits: r.agg.map(f64::to_bits),
-        })
-        .collect();
+    let rows = rows.seal().map_err(|e| format!("{e:?}"))?;
+    let start = end - c.back;
+    let mut out = vec![
+        AggRow {
+            gid: vec![(String::new(), String::new())],
+            gi: 0,
+            bits: Some(rows.histograms().to_bits()),
+        },
+        AggRow {
+            gid: vec![(String::new(), "hist_n".to_string())],
+            gi: 0,
+            bits: Some(rows.hist_n().to_bits()),
+        },
+    ];
+    let push = RangePush {
+        op: c.op,
+        func: c.func,
+        selector: 0,
+        metric_name: Some("node_cpu_seconds_total".to_string()),
+        grouping: c.grouping.clone(),
+        grid: Grid {
+            start_ms: start,
+            step_ms: c.step,
+            points: c.n,
+            lookback_ms: 300_000,
+        },
+        range_ms: c.range,
+    };
+    match range_rows_node(&push, rows, true, &CancelToken::never()).map_err(|e| format!("{e:?}"))? {
+        RangeOutcome::Node(node) => {
+            for step in &node.steps {
+                for s in step {
+                    out.push(AggRow {
+                        gid: s.labels.0.to_vec(),
+                        gi: ((s.t_ms - start) / c.step) as u32,
+                        bits: Some(s.v.to_bits()),
+                    });
+                }
+            }
+        }
+        // The histogram count is already in the sentinel row.
+        RangeOutcome::Histograms(_) => {}
+    }
     out.sort_by(|a, b| (&a.gid, a.gi).cmp(&(&b.gid, b.gi)));
     Ok(out)
 }
