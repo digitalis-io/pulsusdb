@@ -3042,6 +3042,32 @@ async fn drop_database(bootstrap: &ChClient, db: &str) {
 
 static CC_BASELINE: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceCell::const_new();
 
+/// Every change a step declared to the committed answers (design.md §4):
+/// `(step, case, tenant, field)`. A `c2_declared.tsv` row must name one.
+const CC_DECLARED: [(u32, &str, &str, &str); 2] = [
+    // Issue #989 step 1: case 24, a large listed level sum, is pushed.
+    (1, "24", "''", "charged"),
+    (1, "24", "'t2'", "charged"),
+];
+
+/// The column of each field an override may name, in a `case …\tok` line.
+fn cc_field(field: &str) -> Option<usize> {
+    match field {
+        "charged" => Some(4),
+        _ => None,
+    }
+}
+
+/// The committed answers `want` with `declared`'s overrides applied: each
+/// row `case, tenant, field, value, step` replaces that one field of its
+/// case's `ok` line. `Err` for a row no step declared, an unknown field,
+/// a case or tenant not in `want`, a value equal to the committed one, or
+/// a declared change with no row. Stub: no override applied.
+fn cc_apply_declared(want: &str, declared: &str) -> Result<String, String> {
+    let _ = (declared, CC_DECLARED, cc_field("charged"));
+    Ok(want.to_string())
+}
+
 fn cc_compare(got: &str, want: &str, file: &str) {
     // The case a differing line belongs to: the nearest record head.
     let case_of = |n: usize| {
@@ -3066,11 +3092,12 @@ async fn compiler_baseline_answers_match_main() {
         return;
     }
     let (answers, _) = CC_BASELINE.get_or_init(cc_baseline).await;
-    cc_compare(
-        answers,
+    let want = cc_apply_declared(
         include_str!("golden/promql_compiler/c2_answers.tsv"),
-        "c2_answers.tsv",
-    );
+        include_str!("golden/promql_compiler/c2_declared.tsv"),
+    )
+    .unwrap_or_else(|e| panic!("c2_declared.tsv: {e}"));
+    cc_compare(answers, &want, "c2_answers.tsv");
 }
 
 /// **C2s**: every statement count, shape, tenant literal, kept setting and
@@ -3097,4 +3124,79 @@ async fn regenerate_compiler_baseline() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/promql_compiler");
     std::fs::write(format!("{dir}/c2_answers.tsv"), answers).expect("write");
     std::fs::write(format!("{dir}/c2_statements.tsv"), statements).expect("write");
+}
+
+// ------------------------------- issue #989 step 1, U1-5: declared changes
+
+/// Two `ok` lines in the committed form, and case 24's.
+const CC_DECLARED_WANT: &str = "case 23\ttenant ''\tok\t-\t500\tAllRouted\tfalse\tmatrix\t1\n\
+case 24\ttenant ''\tok\t-\t1420000\tAllRouted\tfalse\tmatrix\t1\n\
+case 24\ttenant ''\tannotations\t([], [])\n\
+case 24\ttenant 't2'\tok\t-\t1420000\tAllRouted\tfalse\tmatrix\t1\n";
+
+/// **U1-5**: an override replaces only its field, in its case and tenant.
+#[test]
+fn u1_5_an_override_replaces_only_its_field() {
+    let got = cc_apply_declared(
+        CC_DECLARED_WANT,
+        "24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t349\t1\n",
+    )
+    .expect("applies");
+    assert_eq!(
+        got,
+        CC_DECLARED_WANT
+            .replacen(
+                "case 24\ttenant ''\tok\t-\t1420000",
+                "case 24\ttenant ''\tok\t-\t348",
+                1
+            )
+            .replacen(
+                "case 24\ttenant 't2'\tok\t-\t1420000",
+                "case 24\ttenant 't2'\tok\t-\t349",
+                1
+            )
+    );
+}
+
+/// **U1-5**: a row no step declared, a value equal to the committed one,
+/// a case not in the committed file, and a declared change with no row
+/// are each refused.
+#[test]
+fn u1_5_an_undeclared_or_idle_override_is_refused() {
+    for (rows, why) in [
+        (
+            "24\t''\tcharged\t348\t2\n24\t't2'\tcharged\t348\t1\n",
+            "a step that declared nothing",
+        ),
+        (
+            "23\t''\tcharged\t9\t1\n24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t348\t1\n",
+            "a case its step did not declare",
+        ),
+        (
+            "24\t''\tseries\tx\t1\n24\t't2'\tcharged\t348\t1\n",
+            "a field its step did not declare",
+        ),
+        (
+            "24\t''\tcharged\t1420000\t1\n24\t't2'\tcharged\t348\t1\n",
+            "a value equal to the committed one",
+        ),
+        (
+            "24\t't2'\tcharged\t348\t1\n",
+            "a declared change with no row",
+        ),
+    ] {
+        assert!(
+            cc_apply_declared(CC_DECLARED_WANT, rows).is_err(),
+            "{why} was accepted"
+        );
+    }
+    // A case declared but missing from the committed file.
+    assert!(
+        cc_apply_declared(
+            "case 23\ttenant ''\tok\t-\t500\tAllRouted\tfalse\tmatrix\t1\n",
+            "24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t348\t1\n"
+        )
+        .is_err(),
+        "a case not in the committed file was accepted"
+    );
 }

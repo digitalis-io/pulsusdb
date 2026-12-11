@@ -502,7 +502,7 @@ async fn regenerate() {
 #[test]
 fn compiler_baseline_pins_its_files() {
     use sha2::Digest;
-    let files: [(&str, &[u8]); 5] = [
+    let files: [(&str, &[u8]); 6] = [
         (
             "c1.txt",
             include_bytes!("../../tests/golden/promql_compiler/c1.txt"),
@@ -510,6 +510,10 @@ fn compiler_baseline_pins_its_files() {
         (
             "c2_answers.tsv",
             include_bytes!("../../tests/golden/promql_compiler/c2_answers.tsv"),
+        ),
+        (
+            "c2_declared.tsv",
+            include_bytes!("../../tests/golden/promql_compiler/c2_declared.tsv"),
         ),
         (
             "c2_statements.tsv",
