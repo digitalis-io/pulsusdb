@@ -61,7 +61,7 @@ The statement reproduces the evaluator's arithmetic, not an approximation of it:
 - **Same samples.** Values are compared as raw bits (`reinterpretAsUInt64`). Stale markers are dropped by their bit pattern.
 - **Same windows.** Each step's window is `(t − r, t]`, with the evaluator's extrapolation.
 - **Same fold order.** The group's values are sorted by `rank`, the evaluator's series order: metric name, then fingerprint (`members`, `grouped_sql.rs:1353`). They are folded with the evaluator's compensated sum (the `terms` expression above), so `sum` and `avg` give the same bits.
-- **Pinned.** The corpus pins this equality, step 0 (`metrics/compiler_corpus_tests.rs`).
+- **Pinned.** The test data pins this equality, step 0 (`metrics/compiler_corpus_tests.rs`).
 
 ### Why it is good for ClickHouse 26.11
 
@@ -101,4 +101,4 @@ Every decline that today reads series into PulsusDB, with its disposition in the
 | `Aggregation`, `RangeFunction`, `Selector` (offset, `@`) | not candidates (`grouped.rs:543`–`720`) | new shapes, each bit-equal to the evaluator | P5–P7 |
 | F6, `count_values`, subqueries, `info()`, `by (__name__)`, `fill`, grid overflow, other functions | read in | residue under the budget ([charges-and-budget.md](charges-and-budget.md)) | — |
 
-**Soundness rule for every new shape (I8).** A shape is enabled only when corpus cases in both tenants show its output bit-equal to the in-process evaluator's: ordered labels, value bits, histogram fields and annotations. A shape that fails stays in the residue.
+**Soundness rule for every new shape (I8).** A shape is enabled only when test cases in both tenants show its output bit-equal to the in-process evaluator's: ordered labels, value bits, histogram fields and annotations. A shape that fails stays in the residue.

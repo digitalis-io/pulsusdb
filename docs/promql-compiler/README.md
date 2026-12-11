@@ -112,7 +112,7 @@ These hold for every compiled plan in the target design. The page named after ea
 
 | step | builds | status |
 |---|---|---|
-| 0 | the corpus that pins today's answers, charges and statements (`metrics/compiler_corpus_tests.rs`, the C2 and C3 tests) | **on main** (#991) |
+| 0 | the step 0 test data that pins today's answers, charges and statements (`metrics/compiler_corpus_tests.rs`, the C2 and C3 tests) | **on main** (#991) |
 | 1 | a large listed level aggregate is pushed (`SplitListedMembers` no longer counts members it does not write) | planned |
 | P1 | the process-wide budget (#990) | planned |
 | P2 | the matching error built from the pushed statement's sentinel | planned |

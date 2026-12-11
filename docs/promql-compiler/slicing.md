@@ -46,7 +46,7 @@ Cost: no parallelism for these nodes.
 
 ### 3.2 Evidence so far
 
-On dev, the blkio panel (4,162 series, level 60 s, `sum(rate(…[5m]))`) in 4 slices matched the unsliced statement on all 601 steps, bit for bit. That panel had no reset crossing a cut, so it does not prove §3.1. The step's corpus cases include resets before and across each cut, and both tenants.
+On dev, the blkio panel (4,162 series, level 60 s, `sum(rate(…[5m]))`) in 4 slices matched the unsliced statement on all 601 steps, bit for bit. That panel had no reset crossing a cut, so it does not prove §3.1. The step's test cases include resets before and across each cut, and both tenants.
 
 ## 4. The built point
 

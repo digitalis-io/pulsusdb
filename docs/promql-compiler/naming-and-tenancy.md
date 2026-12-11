@@ -69,4 +69,4 @@ Every metrics table read carries `org_id = <tenant>`, or `hs.org_id = <tenant>` 
 
 A fingerprint is a hash of the label set, not of the tenant. Two tenants with identical labels therefore share IDs. An ID list from the wrong tenant, or a read missing its predicate, returns the other tenant's rows **under valid IDs**.
 
-The step 0 corpus therefore runs every case in tenants `''` and `t2`, with identical labels, different values, and one series only in `t2`. On dev data copied to two tenants, deleting the predicate from one read of the raw aggregate changed its answer digest from `13b80ae8486f` to `a708e210ad17`, so the fixture detects the defect.
+The step 0 test data therefore runs every case in tenants `''` and `t2`, with identical labels, different values, and one series only in `t2`. On dev data copied to two tenants, deleting the predicate from one read of the raw aggregate changed its answer digest from `13b80ae8486f` to `a708e210ad17`, so the fixture detects the defect.

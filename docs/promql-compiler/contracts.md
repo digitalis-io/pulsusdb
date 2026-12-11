@@ -20,7 +20,7 @@ A failed check is a `500`: it is a compiler defect, never a user error.
 
 **Proof obligations for the checks themselves:**
 - each has a unit test that builds a plan breaking it and expects the `500`;
-- a test runs every step 0 corpus case through the checks and expects no failure.
+- a test runs every step 0 test case through the checks and expects no failure.
 
 ## 2. The render boundary
 
@@ -35,4 +35,4 @@ A keyword scan (rejecting `"SELECT"` in `format!` outside the module) was consid
 
 ## 3. What the boundary does not do
 
-It does not type every expression. Today's builders hold about 10,000 lines of SQL text, and steps 2–10 must reproduce every byte (the step 0 corpus pins them). A typed expression tree would be a rewrite of all of them for no defect the boundary leaves open. Escaping is already in one function (`ch_string`, `logql/escape.rs:52`).
+It does not type every expression. Today's builders hold about 10,000 lines of SQL text, and steps 2–10 must reproduce every byte (the step 0 test data pins them). A typed expression tree would be a rewrite of all of them for no defect the boundary leaves open. Escaping is already in one function (`ch_string`, `logql/escape.rs:52`).

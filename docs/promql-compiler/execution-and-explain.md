@@ -60,7 +60,7 @@ Continuations are resolved before anything is published. A node whose continuati
 
 **Today** stages are pushed from 35 places inside the decisions. The compile core's plan model is rebuilt by a second walk under the header (`compile::plan_shapes`, `exec.rs:2277`).
 
-**Target (step 10)** renders explain from the plan in one function, in today's order, byte-identical to main by the step 0 corpus.
+**Target (step 10)** renders explain from the plan in one function, in today's order, byte-identical to main by the step 0 test data.
 
 ## 4. Explain-only
 
