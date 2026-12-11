@@ -2900,6 +2900,7 @@ impl MetricsEngine {
                     level_sides: Vec::new(),
                     again: Vec::new(),
                     mem_cap: Some(cap),
+                    keyed: false,
                 });
             }
             // `pushed_node` holds only for these two kinds.
@@ -2967,6 +2968,7 @@ impl MetricsEngine {
             level_sides: Vec::new(),
             again: Vec::new(),
             mem_cap: None,
+            keyed: false,
         });
     }
 
@@ -3900,10 +3902,18 @@ impl MetricsEngine {
                 })
                 .collect()
         };
+        // Issue #989 step 1: the statement `render_node` wrote is keyed.
+        let keyed = match &shape {
+            NodeShape::Level(r, _) => sides.first().is_some_and(|s| {
+                s.known.is_some() && s.ids_once() && r.grouping.as_ref().is_some_and(|g| g.without)
+            }),
+            NodeShape::Join(_) => false,
+        };
         pending.push(PendingPush::Range {
             self_pos,
             push,
             sql,
+            keyed,
             fallbacks: sides
                 .into_iter()
                 .map(|s| (s.selector, s.fallback))
@@ -4321,6 +4331,7 @@ impl MetricsEngine {
                 level_sides,
                 again,
                 mem_cap,
+                keyed,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
@@ -4341,6 +4352,25 @@ impl MetricsEngine {
                             )
                             .await?;
                         vec![(0u32, charge.finish()?)]
+                    }
+                    // Issue #989 step 1: the keyed form; its key rows are
+                    // not charged, and each data row gets its key back
+                    // before the node is read.
+                    (Some(sql), None) if keyed => {
+                        let mut decode = super::grouped::KeyedRows::default();
+                        self.dispatch
+                            .fetch_rows_each::<super::grouped_rows::KeyedAggRow>(
+                                sql,
+                                &self.series_settings(),
+                                |row| {
+                                    if decode.row(row) {
+                                        budget.charge_one().map_err(ReadError::QueryTooBroad)?;
+                                    }
+                                    Ok(())
+                                },
+                            )
+                            .await?;
+                        vec![(0u32, decode.finish().map_err(ReadError::Promql)?)]
                     }
                     (Some(sql), None) => vec![(
                         0u32,
@@ -6033,6 +6063,9 @@ enum PendingPush {
         /// Issue #904 part 6: `sql` reads statement R inside it, under
         /// this series cap.
         mem_cap: Option<u64>,
+        /// Issue #989 step 1: `sql` is the keyed form; its rows are
+        /// [`super::grouped_rows::KeyedAggRow`]s.
+        keyed: bool,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
     /// name, as one statement that reads its runs.

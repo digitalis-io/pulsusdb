@@ -927,25 +927,39 @@ pub struct KeyedRows {
 }
 
 impl KeyedRows {
-    /// Takes one row; `true` when it is charged. Stub: every row,
-    /// charged.
+    /// Takes one row; `true` when it is charged: a data or sentinel row,
+    /// never a key row, as label rows are not charged.
     pub fn row(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
+        if row.arm == 2 {
+            self.keys.insert(row.gx, row.gid);
+            return false;
+        }
         self.rows.push(row);
         true
     }
 
-    /// The rows with their keys. Stub: as they came.
+    /// The rows with their keys: each data row's group number replaced by
+    /// its key; a sentinel as it came.
     pub fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, PromqlError> {
-        let _ = &self.keys;
-        Ok(self
-            .rows
-            .into_iter()
-            .map(|r| super::grouped_rows::RangeAggRow {
-                gid: r.gid,
-                gi: r.gi,
-                agg: r.agg,
+        let KeyedRows { keys, rows } = self;
+        rows.into_iter()
+            .map(|r| {
+                let gid = if r.arm == 0 {
+                    keys.get(&r.gx)
+                        .cloned()
+                        .ok_or_else(|| PromqlError::Unsupported {
+                            construct: format!("a keyed row of group {} with no key", r.gx),
+                        })?
+                } else {
+                    r.gid
+                };
+                Ok(super::grouped_rows::RangeAggRow {
+                    gid,
+                    gi: r.gi,
+                    agg: r.agg,
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

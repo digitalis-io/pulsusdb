@@ -1527,6 +1527,18 @@ pub fn level_aggregate_fetch(
         series: SideSeries::Ids { ids: LEVEL_IDS_SET },
         ..*side
     };
+    if keyed_level(side, grouping, ids_once) {
+        return keyed_level_fetch(
+            side,
+            &named,
+            hist_samples_table,
+            grouping.expect("a keyed node groups"),
+            grid,
+            op,
+            counts,
+            &ids,
+        );
+    }
     let inner = match grouping {
         // One metric name, so the evaluator's `(name, ID)` order is ID
         // order: with no grouping the members join only ranked, and is
@@ -1569,6 +1581,107 @@ pub fn level_aggregate_fetch(
         &sentinel,
         counts,
         Some(&ids),
+    )
+}
+
+/// Issue #989 step 1: whether a level statement takes the keyed form (plan
+/// section 3.2): a side the label cache lists, named once (above
+/// [`LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
+pub fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
+    ids_once
+        && matches!(side.series, SideSeries::Known { .. })
+        && grouping.is_some_and(|g| g.without)
+}
+
+/// Issue #989 step 1: the keyed form of a listed level node grouped
+/// `without` (plan section 3.2). The members' labels are read from the
+/// label table by `level_ids`, not written into the statement; each group
+/// key is numbered by `dense_rank()` and the fold groups on the number.
+/// The rows are [`super::grouped_rows::KeyedAggRow`]s: `arm` 0 the data rows
+/// by number, 1 the sentinels as today, 2 each key once, read through the
+/// same members relation (its tenant, name and IDs).
+#[allow(clippy::too_many_arguments)]
+fn keyed_level_fetch(
+    side: &SideSql<'_>,
+    named: &SideSql<'_>,
+    hist_samples_table: &str,
+    grouping: &Grouping,
+    grid: Grid,
+    op: RangeAggOp,
+    counts: &Counts<'_>,
+    ids: &str,
+) -> String {
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        ..
+    } = grid;
+    let members = format!(
+        "  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (
+    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,
+           {} AS gk
+    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM {}
+          WHERE org_id = {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
+          GROUP BY fingerprint))",
+        group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
+        side.labels_table,
+        side.tenant.sql_literal(),
+        ch_string(side.metric_name),
+    );
+    let inner = format!(
+        "    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v
+    FROM (
+{}
+    ) AS s
+    INNER JOIN (
+{members}
+    ) AS m USING (fingerprint)",
+        series_steps(named, grid)
+    );
+    let agg = range_agg_expression(op);
+    let mut with = format!(
+        "{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\n     {ids}"
+    );
+    let mut rows = String::new();
+    if let Some(hist_where) = counts.hist_where {
+        with.push_str(&format!(
+            ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
+        ));
+        rows.push_str(&format!(
+            "\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
+        ));
+    }
+    let (lo, hi) = side.window;
+    let sentinel_where = format!(
+        "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
+             AND {}",
+        side.tenant.sql_literal(),
+        named.series.filter(false)
+    );
+    format!(
+        "WITH {with}
+SELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (
+SELECT gx, gi,
+{agg}
+FROM (
+  SELECT gx, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs
+  FROM (
+{inner}
+  )
+  GROUP BY gx, gi
+)
+)
+UNION ALL
+SELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
+  toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
+UNION ALL
+SELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg
+FROM (
+{members}
+)
+GROUP BY gx
+ORDER BY arm, gx, gi"
     )
 }
 
