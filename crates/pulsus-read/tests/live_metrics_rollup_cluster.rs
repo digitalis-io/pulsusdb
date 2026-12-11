@@ -1959,15 +1959,15 @@ async fn each_shard_finds_its_returning_series_last_samples() {
     .await;
 }
 
-// ------------------------------- PromQL compiler corpus (step 0, issue #989)
+// ----------------------------- PromQL compiler baseline (step 0, issue #989)
 //
 // C2: §4's cases on the 2-shard fixture, recorded from main's code. Two
-// databases, the corpus and the wide one (case 24), each built once per
+// databases, the baseline's and the wide one (case 24), each built once per
 // run. Every request runs twice, unexplained and explained, each under a
 // comment of its own chosen before its engine is built. The answers file
 // holds what a client sees; the statements file what was sent, by shape,
 // tenant literal and effective settings, and the explained run's explain.
-// `regenerate_compiler_corpus` (ignored) writes both files.
+// `regenerate_compiler_baseline` (ignored) writes both files.
 
 const CC_TENANTS: [&str; 2] = ["", "t2"];
 const CC_SCRAPE: i64 = 15_000;
@@ -2049,7 +2049,7 @@ fn cc_floats() -> Vec<CcFloat> {
     ]
 }
 
-/// The corpus's anchor: the server's clock less 60 s, down to 1,440 s.
+/// The baseline's anchor: the server's clock less 60 s, down to 1,440 s.
 async fn cc_anchor(node: &ChClient) -> i64 {
     let now = count_on(
         node,
@@ -2168,7 +2168,7 @@ fn cc_register(
     )
 }
 
-/// §3.1's corpus, both tenants; returns the float sample rows landed per
+/// §3.1's test data, both tenants; returns the float sample rows landed per
 /// tenant.
 async fn cc_land(f: &Fixture) -> [u64; 2] {
     let n = 6 * HOUR / CC_SCRAPE;
@@ -2217,7 +2217,8 @@ async fn cc_land(f: &Fixture) -> [u64; 2] {
         )
         .await;
         rows[t] += 1;
-        // `h`: `corpus_h_land`'s rows, `t2`'s count and sum × 3.
+        // `h`: the rows the memory route's histogram fixture lands
+        // (`promql_recent_tests.rs`), `t2`'s count and sum × 3.
         let k = if t == 0 { 1 } else { 3 };
         exec(
             &f.shard1,
@@ -2930,10 +2931,10 @@ async fn cc_run(
     charge
 }
 
-/// The corpus: both files' text, from both databases.
-async fn cc_corpus() -> (String, String) {
-    let db = pulsus_testkit::test_db("pulsus_read_it_compiler_corpus");
-    let wide_db = pulsus_testkit::test_db("pulsus_read_it_compiler_corpus_wide");
+/// The baseline: both files' text, from both databases.
+async fn cc_baseline() -> (String, String) {
+    let db = pulsus_testkit::test_db("pulsus_read_it_compiler_baseline");
+    let wide_db = pulsus_testkit::test_db("pulsus_read_it_compiler_baseline_wide");
     // One anchor for both databases, read once.
     let end = cc_anchor(
         &ChClient::new(shard1_config("default"))
@@ -3039,7 +3040,7 @@ async fn drop_database(bootstrap: &ChClient, db: &str) {
     .await;
 }
 
-static CC_CORPUS: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceCell::const_new();
+static CC_BASELINE: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceCell::const_new();
 
 fn cc_compare(got: &str, want: &str, file: &str) {
     // The case a differing line belongs to: the nearest record head.
@@ -3060,11 +3061,11 @@ fn cc_compare(got: &str, want: &str, file: &str) {
 /// **C2a**: every answer bit, order, annotation, status, error and charge
 /// is main's, and every case read the route it asserts.
 #[tokio::test(flavor = "multi_thread")]
-async fn compiler_corpus_answers_match_main() {
+async fn compiler_baseline_answers_match_main() {
     if skipping() {
         return;
     }
-    let (answers, _) = CC_CORPUS.get_or_init(cc_corpus).await;
+    let (answers, _) = CC_BASELINE.get_or_init(cc_baseline).await;
     cc_compare(
         answers,
         include_str!("golden/promql_compiler/c2_answers.tsv"),
@@ -3075,11 +3076,11 @@ async fn compiler_corpus_answers_match_main() {
 /// **C2s**: every statement count, shape, tenant literal, kept setting and
 /// explain entry is main's.
 #[tokio::test(flavor = "multi_thread")]
-async fn compiler_corpus_statements_match_main() {
+async fn compiler_baseline_statements_match_main() {
     if skipping() {
         return;
     }
-    let (_, statements) = CC_CORPUS.get_or_init(cc_corpus).await;
+    let (_, statements) = CC_BASELINE.get_or_init(cc_baseline).await;
     cc_compare(
         statements,
         include_str!("golden/promql_compiler/c2_statements.tsv"),
@@ -3089,10 +3090,10 @@ async fn compiler_corpus_statements_match_main() {
 
 /// Writes both C2 files from this tree's code.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "regenerates the corpus files"]
-async fn regenerate_compiler_corpus() {
+#[ignore = "regenerates the expected files"]
+async fn regenerate_compiler_baseline() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
-    let (answers, statements) = cc_corpus().await;
+    let (answers, statements) = cc_baseline().await;
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/promql_compiler");
     std::fs::write(format!("{dir}/c2_answers.tsv"), answers).expect("write");
     std::fs::write(format!("{dir}/c2_statements.tsv"), statements).expect("write");

@@ -2937,7 +2937,7 @@ async fn s5_an_on_time_new_series_appears_after_the_next_pass() {
     drop(b);
 }
 
-// -- issue #989 step 0, C3: the PromQL compiler corpus, served -------------
+// -- issue #989 step 0, C3: the PromQL compiler baseline, served -----------
 //
 // Each test seeds its own data: §3.1's `m_total` and `g` for tenants `''`
 // and `t2`, 15 s over the 6 h before now. It records, per response, the
@@ -3355,7 +3355,7 @@ async fn c3_refusals_are_main_s() {
 
 /// Writes `c3.tsv` from this tree's code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "regenerates the corpus file"]
+#[ignore = "regenerates the expected file"]
 async fn regenerate_c3() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
     let mut out = Vec::new();

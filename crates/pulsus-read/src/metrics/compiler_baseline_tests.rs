@@ -1,4 +1,4 @@
-//! Issue #989 step 0, C1: the statements each corpus request would send
+//! Issue #989 step 0, C1: the statements each baseline request would send
 //! first, and its whole explain, recorded from main's code.
 //!
 //! No database: an explain-only engine over stub servers, at a fixed `T`,
@@ -462,7 +462,7 @@ async fn record(case: &Case, org: &str) -> String {
 }
 
 /// Every case's record, in order.
-async fn corpus() -> String {
+async fn baseline() -> String {
     let mut out = String::new();
     for case in cases() {
         for org in TENANTS {
@@ -477,8 +477,8 @@ const EXPECTED: &str = include_str!("../../tests/golden/promql_compiler/c1.txt")
 /// **C1**: every first-dispatch statement, every explain field and the
 /// memory verdict are main's.
 #[tokio::test(flavor = "multi_thread")]
-async fn compiler_corpus_c1_matches_main() {
-    let got = corpus().await;
+async fn compiler_baseline_c1_matches_main() {
+    let got = baseline().await;
     let want = EXPECTED;
     for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
         assert_eq!(g, w, "c1.txt line {}", n + 1);
@@ -488,19 +488,19 @@ async fn compiler_corpus_c1_matches_main() {
 
 /// Writes `c1.txt` from this tree's code.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "regenerates the corpus file"]
+#[ignore = "regenerates the expected file"]
 async fn regenerate() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/golden/promql_compiler/c1.txt"
     );
-    std::fs::write(path, corpus().await).expect("write c1.txt");
+    std::fs::write(path, baseline().await).expect("write c1.txt");
 }
 
-/// **U0**: every corpus file is the one its digest in `SHA256SUMS` names,
+/// **U0**: every expected file is the one its digest in `SHA256SUMS` names,
 /// so a file cannot be edited without its digest.
 #[test]
-fn compiler_corpus_pins_its_files() {
+fn compiler_baseline_pins_its_files() {
     use sha2::Digest;
     let files: [(&str, &[u8]); 5] = [
         (
