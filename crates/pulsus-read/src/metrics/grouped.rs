@@ -917,52 +917,6 @@ pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
 /// is `(0, rows)` of the node's one statement, or empty. Each row's `gid`
 /// is its group's labels; the groups are output in label order,
 /// `aggregate_reduce`'s own.
-/// Issue #989 step 1: a keyed `without` statement's rows, read back into
-/// the rows [`range_node`] reads: each data row given its group's key from
-/// the key rows.
-#[derive(Debug, Default)]
-pub struct KeyedRows {
-    keys: HashMap<u32, Vec<(String, String)>>,
-    rows: Vec<super::grouped_rows::KeyedAggRow>,
-}
-
-impl KeyedRows {
-    /// Takes one row; `true` when it is charged: a data or sentinel row,
-    /// never a key row, as label rows are not charged.
-    pub fn row(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
-        if row.arm == 2 {
-            self.keys.insert(row.gx, row.gid);
-            return false;
-        }
-        self.rows.push(row);
-        true
-    }
-
-    /// The rows with their keys: each data row's group number replaced by
-    /// its key; a sentinel as it came.
-    pub fn finish(self) -> Result<Vec<super::grouped_rows::RangeAggRow>, PromqlError> {
-        let KeyedRows { keys, rows } = self;
-        rows.into_iter()
-            .map(|r| {
-                let gid = if r.arm == 0 {
-                    keys.get(&r.gx)
-                        .cloned()
-                        .ok_or_else(|| PromqlError::Unsupported {
-                            construct: format!("a keyed row of group {} with no key", r.gx),
-                        })?
-                } else {
-                    r.gid
-                };
-                Ok(super::grouped_rows::RangeAggRow {
-                    gid,
-                    gi: r.gi,
-                    agg: r.agg,
-                })
-            })
-            .collect()
-    }
-}
-
 pub fn range_node(
     push: &RangePush,
     chunks: Vec<(u32, Vec<super::grouped_rows::RangeAggRow>)>,
@@ -2461,56 +2415,6 @@ mod tests {
             gi: 0,
             agg: Some(agg),
         }
-    }
-
-    /// **U1-6 (issue #989 step 1)**: a keyed statement's rows, its data
-    /// rows out of key order, read back to the node the same rows carrying
-    /// their keys give; key rows are not charged, data and sentinel rows
-    /// are.
-    #[test]
-    fn u1_6_keyed_rows_read_back_as_their_keys() {
-        use super::super::grouped_rows::KeyedAggRow;
-        let key = |m: &str| vec![("mode".to_string(), m.to_string())];
-        let keyed =
-            |arm: u8, gx: u32, gid: Vec<(String, String)>, gi: u32, agg: Option<f64>| KeyedAggRow {
-                arm,
-                gx,
-                gid,
-                gi,
-                agg,
-            };
-        let rows = vec![
-            keyed(0, 2, Vec::new(), 1, Some(2.0)),
-            keyed(0, 1, Vec::new(), 0, Some(3.0)),
-            keyed(0, 2, Vec::new(), 0, Some(1.0)),
-            keyed(0, 1, Vec::new(), 1, Some(5.0)),
-            keyed(1, 0, vec![(String::new(), String::new())], 0, Some(0.0)),
-            keyed(2, 1, key("idle"), 0, None),
-            keyed(2, 2, key("user"), 0, None),
-        ];
-        let mut decode = KeyedRows::default();
-        let charged: Vec<bool> = rows.into_iter().map(|r| decode.row(r)).collect();
-        assert_eq!(
-            charged,
-            [true, true, true, true, true, false, false],
-            "key rows are not charged"
-        );
-        let push = range_push(2);
-        let read = |rows| match range_node(&push, vec![(0, rows)], true, &CancelToken::never())
-            .expect("read")
-        {
-            RangeOutcome::Node(node) => node,
-            other => panic!("{other:?}"),
-        };
-        let keyed_node = read(decode.finish().expect("every key"));
-        let direct = read(vec![
-            row("user", 1, 2.0),
-            row("idle", 0, 3.0),
-            row("user", 0, 1.0),
-            row("idle", 1, 5.0),
-            sentinel(0.0),
-        ]);
-        assert_eq!(format!("{keyed_node:?}"), format!("{direct:?}"));
     }
 
     /// Rows are placed by `(gid, gi)`, never by position; the sentinel is
