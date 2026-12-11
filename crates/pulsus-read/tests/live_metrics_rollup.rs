@@ -7183,12 +7183,10 @@ const S1_BY_K1_CHARGE: u64 = 1_040;
 const S1_WITHOUT_INSTANCE_CHARGE: u64 = 1_384_002;
 /// L1-d9's total on the base, the listed node declined: its statement
 /// carries `c`'s histogram condition, so it reads `w904_total` raw at once.
+/// After step 1 the total is this plus the pushed statement's own rows,
+/// sentinels included, counted by ClickHouse apart from the code under
+/// test (plan section 4: old `O + R`, new `O + P + R`).
 const D9_OLD_TOTAL: u64 = 5_681_404;
-/// After step 1: the old total plus the pushed node's own rows, sentinels
-/// included ([`S1_SUM_CHARGE`]), kept when the query is found raw. Derived
-/// apart from the code under test; the cold-cache engine on the base gave
-/// the same total.
-const D9_NEW_TOTAL: u64 = D9_OLD_TOTAL + S1_SUM_CHARGE;
 
 /// `q`'s charge on `e` over `p`, or its error.
 async fn charged(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Result<u64, String> {
@@ -7267,25 +7265,38 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
     // L1-d9: a histogram elsewhere in the query; the pushed rows are
     // charged, then `w904_total` is read raw.
     let q9 = "sum(rate(w904_total[5m])) + count(last_over_time(c{s=\"h\"}[1m]))";
-    for cap in [D9_OLD_TOTAL, D9_NEW_TOTAL - 1] {
+    // `P`: the rows `w904_total`'s pushed statement returns, sentinels
+    // included, as ClickHouse counts them.
+    let probe = ask(&built.pushed_engine(None).await, &t, q9, pl).await;
+    let pushed: Vec<&str> = probe.pushed();
+    let p_rows = match pushed.as_slice() {
+        [one] => {
+            ints(
+                &built.admin,
+                &format!("SELECT toInt64(count()) AS v FROM (\n{one}\n)"),
+            )
+            .await[0] as u64
+        }
+        other => {
+            failures.push(format!("{q9}: {} pushed statements, want 1", other.len()));
+            0
+        }
+    };
+    if p_rows == 0 {
+        failures.push(format!("{q9}: the pushed statement returns no row"));
+    }
+    let new_total = D9_OLD_TOTAL + p_rows;
+    for cap in [D9_OLD_TOTAL, new_total.saturating_sub(1)] {
         match charged(&capped(built, db, cap, None).await, q9, pl).await {
             Err(e) if e.contains("MetricSamples") => {}
             other => failures.push(format!("{q9}: at {cap}: {other:?}, want MetricSamples")),
         }
     }
     let c9 = format!("{db}_d9_{}", now_ms());
-    let at = ask(
-        &capped(built, db, D9_NEW_TOTAL, Some(&c9)).await,
-        &t,
-        q9,
-        pl,
-    )
-    .await;
+    let at = ask(&capped(built, db, new_total, Some(&c9)).await, &t, q9, pl).await;
     let inproc = ask(&off, &t, q9, pl).await;
     if at.cells() != inproc.cells() {
-        failures.push(format!(
-            "{q9}: at {D9_NEW_TOTAL}: not the in-process answer"
-        ));
+        failures.push(format!("{q9}: at {new_total}: not the in-process answer"));
     }
     // `w904_total`'s raw read: a statement that read the raw table and
     // names `w904_total`'s smallest ID, as its sorted list starts.
