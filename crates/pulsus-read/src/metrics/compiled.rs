@@ -45,6 +45,9 @@ pub(super) struct Front<'q> {
     pub kind: Kind,
     /// Stage R's memory verdict, made once (design part 1 §4.2).
     pub memory: MemoryGate,
+    /// The route the evaluation tries the verdict on: set only when the
+    /// compile was asked to serve (`MemoryMode::Serve`).
+    pub serving: Option<&'q Arc<RecentRoute>>,
     pub planned: Result<Planned<'q>, ReadError>,
 }
 
@@ -96,7 +99,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         expr: &Expr,
         p: &'q MetricQueryParams,
-        mode: MemoryMode<'_>,
+        mode: MemoryMode<'q>,
     ) -> Front<'q> {
         let kind = if p.step_ms == 0 {
             Kind::Instant
@@ -109,19 +112,24 @@ impl MetricsEngine {
             self.config.experimental_functions,
             self.lookback_ms,
         )
-        .map(|plan| self.planned(p, plan))
+        .map(|plan| self.planned(p, kind, plan))
         .map_err(ReadError::from);
+        let serving = match mode {
+            MemoryMode::Serve(route) => Some(route),
+            MemoryMode::Off | MemoryMode::Preview { .. } => None,
+        };
         let memory = self.memory_gate(tenant, p, kind, &planned, mode);
         Front {
             grid: p,
             kind,
             memory,
+            serving,
             planned,
         }
     }
 
     /// The level list, read once, and the widths chosen from it.
-    fn planned<'q>(&'q self, p: &'q MetricQueryParams, plan: QueryPlan) -> Planned<'q> {
+    fn planned<'q>(&'q self, p: &'q MetricQueryParams, kind: Kind, plan: QueryPlan) -> Planned<'q> {
         let levels = self
             .rollup_levels
             .as_ref()
@@ -132,7 +140,7 @@ impl MetricsEngine {
             super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
         });
         let grid_routing = levels.as_ref().and_then(|lv| {
-            let res = if p.step_ms == 0 {
+            let res = if kind == Kind::Instant {
                 super::rollup::instant_resolution(&plan, lv)
             } else {
                 width

@@ -1252,14 +1252,13 @@ impl MetricsEngine {
             grid,
             kind,
             memory,
+            serving,
             mut planned,
         } = front;
         // Issue #917: an instant query or a range evaluation is answered
         // from memory when it can be, with no statement; a declined one takes
-        // the path below unchanged.
-        if explain.is_none()
-            && let Some(route) = &self.recent
-        {
+        // the path below unchanged. The compile chose the route, or none.
+        if let Some(route) = serving {
             match memory {
                 MemoryGate::Off | MemoryGate::NoSelector => {}
                 MemoryGate::Declined(outcome) => self.count_pre_slot(route, kind, outcome),
