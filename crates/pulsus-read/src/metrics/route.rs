@@ -10,6 +10,7 @@ use pulsus_promql::{PlanParams, QueryPlan, RollupUse, SelectorId, SelectorSpec};
 use super::compiled::Planned;
 use super::exec::{MetricQueryParams, ReadMix};
 use super::grouped::Arm;
+use super::promql_recent::Kind;
 use super::rollup::{self, Lattice, Levels};
 
 /// Stage R's decisions for one evaluated grid.
@@ -87,12 +88,13 @@ impl<'l> Routes<'l> {
     }
 }
 
-/// Request-grid path, one selector: its arm, and its range rounded in
-/// place (D6) when it is a counter that misses.
+/// Request-grid path, one selector of a `kind` request: its arm, and its
+/// range rounded in place (D6) when it is a counter that misses.
 pub(super) fn select(
     routes: &mut Routes<'_>,
     sel: &mut SelectorSpec,
     p: &PlanParams,
+    kind: Kind,
     res: i64,
 ) -> Arm {
     if !rollup::eligible(sel) {
@@ -101,15 +103,34 @@ pub(super) fn select(
     if let Some(r) = routes.route_once(sel, p, res) {
         return Arm::Level(r);
     }
-    if p.step_ms > 0
-        && sel.rollup_use == Some(RollupUse::Counter)
-        && let Some(r2) = rollup::rounded_counter_range(sel, p, routes.levels, res)
-    {
+    if let Some(r2) = counter_rounding(routes, sel, p, kind, res) {
         // Set whether or not it then routes, as before.
         sel.range_ms = Some(r2);
         return routes.route_once(sel, p, res).map_or(Arm::Raw, Arm::Level);
     }
     Arm::Raw
+}
+
+/// D6, decided here only: the range an eligible counter of a range request
+/// is read with when its asked range has no level at `res`; `None`
+/// otherwise. Its route is asked through the memo, so a caller that has
+/// asked it already costs no evaluation. [`rollup::round_counter_range`]
+/// is this with a fresh memo.
+pub(crate) fn counter_rounding(
+    routes: &mut Routes<'_>,
+    sel: &SelectorSpec,
+    p: &PlanParams,
+    kind: Kind,
+    res: i64,
+) -> Option<i64> {
+    if kind != Kind::Range
+        || sel.rollup_use != Some(RollupUse::Counter)
+        || !rollup::eligible(sel)
+        || routes.route_once(sel, p, res).is_some()
+    {
+        return None;
+    }
+    rollup::rounded_counter_range(sel, p, routes.levels, res)
 }
 
 /// Stage R: the routing of `plan`, the evaluated grid `grid`'s plan, which
@@ -126,7 +147,7 @@ pub(super) fn decide(
     // Issue #18: a range query whose range selects a level, and whose
     // selectors that level serves at its bucket ends, is read at them.
     let lattice = match (levels, planned.width, routes.as_mut()) {
-        (Some(lv), Some(width), Some(routes)) if grid.step_ms > 0 => {
+        (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {
             rollup::lattice_grid(plan, grid, lv, width, routes).map(|(l, g)| (Arc::clone(lv), l, g))
         }
         _ => None,
@@ -164,7 +185,9 @@ pub(super) fn decide(
             let params = plan.params;
             for sel in &mut plan.selectors {
                 let arm = match (&routing, routes.as_mut()) {
-                    (Some((_, res)), Some(routes)) => select(routes, sel, &params, *res),
+                    (Some((_, res)), Some(routes)) => {
+                        select(routes, sel, &params, planned.kind, *res)
+                    }
                     _ => Arm::Raw,
                 };
                 arms.insert(sel.id, arm);
@@ -174,7 +197,7 @@ pub(super) fn decide(
     };
     let read_params = read_grid.plan_params(experimental, lookback_ms);
     let instant_lead = match &routing {
-        Some((lv, res)) if read_grid.step_ms == 0 => rollup::build_age_ms(lv, *res),
+        Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),
         _ => 0,
     };
     Route {

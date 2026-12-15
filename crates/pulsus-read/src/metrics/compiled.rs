@@ -60,7 +60,10 @@ pub(super) struct Planned<'q> {
     pub plan: QueryPlan,
     /// The one level-list read; `None` with no levels.
     pub levels: Option<Arc<Levels>>,
-    /// The range width the whole request's span chooses on the grid's step.
+    /// The request's kind, as `Front.kind`: stage R reads it.
+    pub kind: Kind,
+    /// The range width the whole request's span chooses on the grid's step;
+    /// `None` for an instant request.
     pub width: Option<i64>,
     /// Issue #18: the request grid's routing: an instant query's by its
     /// smallest selector range (issue #810, D5), else `width`.
@@ -101,11 +104,7 @@ impl MetricsEngine {
         p: &'q MetricQueryParams,
         mode: MemoryMode<'q>,
     ) -> Front<'q> {
-        let kind = if p.step_ms == 0 {
-            Kind::Instant
-        } else {
-            Kind::Range
-        };
+        let kind = Kind::of(p.step_ms);
         let planned = plan_query(
             expr,
             p,
@@ -136,9 +135,12 @@ impl MetricsEngine {
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
         let whole = self.request.as_ref().unwrap_or(p);
-        let width = levels.as_ref().and_then(|lv| {
-            super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
-        });
+        let width = levels
+            .as_ref()
+            .filter(|_| kind == Kind::Range)
+            .and_then(|lv| {
+                super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
+            });
         let grid_routing = levels.as_ref().and_then(|lv| {
             let res = if kind == Kind::Instant {
                 super::rollup::instant_resolution(&plan, lv)
@@ -151,6 +153,7 @@ impl MetricsEngine {
             whole,
             plan,
             levels,
+            kind,
             width,
             grid_routing,
         }

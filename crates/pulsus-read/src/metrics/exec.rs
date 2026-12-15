@@ -10593,7 +10593,13 @@ mod routed_series_tests {
         let mut plan =
             pulsus_promql::plan(&pulsus_promql::parse("rate(m[1h])").unwrap(), p).unwrap();
         let mut routes = super::super::route::Routes::new(&levels);
-        let arm = super::super::route::select(&mut routes, &mut plan.selectors[0], &p, 720_000);
+        let arm = super::super::route::select(
+            &mut routes,
+            &mut plan.selectors[0],
+            &p,
+            super::super::promql_recent::Kind::Range,
+            720_000,
+        );
         match arm {
             super::super::grouped::Arm::Level(r) => {
                 assert_eq!(r.table, "metric_samples_720s", "the level's table")

@@ -844,6 +844,18 @@ pub(crate) enum Kind {
     Range,
 }
 
+impl Kind {
+    /// Issue #989 step 2.1: the kind of a grid of step `step_ms`, decided
+    /// here only; the compile keeps it and every routing site reads it.
+    pub(crate) fn of(step_ms: i64) -> Self {
+        if step_ms == 0 {
+            Kind::Instant
+        } else {
+            Kind::Range
+        }
+    }
+}
+
 /// How an evaluation from memory ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {

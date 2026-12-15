@@ -441,19 +441,18 @@ pub fn round_counter_range(
     levels: &Levels,
     res: i64,
 ) -> Option<i64> {
-    if p.step_ms <= 0
-        || sel.rollup_use != Some(RollupUse::Counter)
-        || !eligible(sel)
-        || route(sel, p, levels, res).is_some()
-    {
-        return None;
-    }
-    rounded_counter_range(sel, p, levels, res)
+    super::route::counter_rounding(
+        &mut super::route::Routes::new(levels),
+        sel,
+        p,
+        super::promql_recent::Kind::of(p.step_ms),
+        res,
+    )
 }
 
-/// Issue #989 step 2.1: [`round_counter_range`] for a selector its caller
-/// has already found to be an eligible counter of a range query with no
-/// level at its range.
+/// Issue #989 step 2.1: D6's range for a selector
+/// [`super::route::counter_rounding`] has found to be an eligible counter
+/// of a range request with no level at its range.
 pub(crate) fn rounded_counter_range(
     sel: &SelectorSpec,
     p: &PlanParams,
@@ -521,6 +520,9 @@ pub fn lattice_with(
     levels: &Levels,
     width: i64,
 ) -> Option<Lattice> {
+    if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {
+        return None;
+    }
     lattice_grid(
         plan,
         p,
@@ -542,8 +544,8 @@ pub(crate) struct LatticeGrid {
     pub routes: Vec<Route>,
 }
 
-/// Issue #989 step 2.1: [`lattice_with`], each selector's route asked
-/// through `routes`, and its grid kept.
+/// Issue #989 step 2.1: [`lattice_with`] for a range request, each
+/// selector's route asked through `routes`, and its grid kept.
 pub(crate) fn lattice_grid(
     plan: &QueryPlan,
     p: &MetricQueryParams,
@@ -551,9 +553,6 @@ pub(crate) fn lattice_grid(
     width: i64,
     routes: &mut super::route::Routes<'_>,
 ) -> Option<(Lattice, LatticeGrid)> {
-    if p.step_ms <= 0 {
-        return None;
-    }
     if plan.selectors.is_empty()
         || plan.selectors.iter().any(|s| s.at_ms.is_some())
         || pulsus_promql::reads_eval_time(&plan.root)
@@ -653,7 +652,7 @@ fn fits_time(sel: &SelectorSpec, p: &PlanParams, res: i64) -> bool {
         Some(t) => (t - sel.offset_ms).rem_euclid(res) == 0,
         None => {
             (p.start_ms - sel.fetch.total_offset_ms).rem_euclid(res) == 0
-                && (p.step_ms == 0 || p.step_ms.rem_euclid(res) == 0)
+                && p.step_ms.rem_euclid(res) == 0
         }
     }
 }
