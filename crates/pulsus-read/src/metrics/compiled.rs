@@ -261,18 +261,35 @@ pub(crate) mod plan_probe {
 
 #[cfg(test)]
 mod tests {
-    /// A source file's product text: cut at its first `#[cfg(test)]`
-    /// followed by a `mod` line, comment lines left out.
+    /// A source file's product text: every `#[cfg(test)]` module left out
+    /// (a declaration's line, or an inline module's lines to its closing
+    /// brace), wherever it sits in the file; comment lines left out.
     fn product(src: &str) -> Vec<&str> {
         let mut out = Vec::new();
         let mut prev = "";
+        let mut depth: Option<i64> = None;
         for line in src.lines() {
             let t = line.trim_start();
+            if let Some(d) = depth.as_mut() {
+                *d += line.matches('{').count() as i64 - line.matches('}').count() as i64;
+                if *d <= 0 {
+                    depth = None;
+                }
+                prev = line;
+                continue;
+            }
             let is_mod = t.starts_with("mod ")
                 || t.starts_with("pub mod ")
-                || t.starts_with("pub(crate) mod ");
+                || t.starts_with("pub(crate) mod ")
+                || t.starts_with("pub(super) mod ");
             if prev.trim_start().starts_with("#[cfg(test)]") && is_mod {
-                break;
+                out.pop();
+                let d = line.matches('{').count() as i64 - line.matches('}').count() as i64;
+                if d > 0 {
+                    depth = Some(d);
+                }
+                prev = line;
+                continue;
             }
             prev = line;
             if t.starts_with("//") {
@@ -367,29 +384,9 @@ mod tests {
                  `with_rollup_levels`, `levels_id` and `resolution_ms`"
             ));
         }
-        // Code review r1, finding 6, and r2, finding 1: the request's kind is
-        // decided once, in `Kind::of`; every other site reads the kind. The
-        // one other step test is `resolution_for_span`'s guard on its own
-        // input, which the compile calls only for a range.
+        // The request's kind is classified once: U2-10.
         let rollup = product(include_str!("rollup.rs"));
         for (file, lines) in files.iter().copied().chain([("rollup.rs", &rollup)]) {
-            let tests: usize = [
-                "step_ms == 0",
-                "step_ms != 0",
-                "step_ms > 0",
-                "step_ms >= 0",
-                "step_ms < 0",
-                "step_ms <= 0",
-            ]
-            .iter()
-            .map(|t| count(lines, t))
-            .sum();
-            let want = usize::from(file == "promql_recent.rs" || file == "rollup.rs");
-            if tests != want {
-                failures
-                    .borrow_mut()
-                    .push(format!("{file}: step tests {tests}, want {want}"));
-            }
             // Code review r2, finding 2: whether a counter rounds its range
             // is decided once, in `route::counter_rounding`.
             let counter = count(lines, "rollup_use == Some(RollupUse::Counter)")
@@ -415,4 +412,261 @@ mod tests {
         let failures = failures.into_inner();
         assert!(failures.is_empty(), "U2-3:\n{}", failures.join("\n"));
     }
+
+    /// Every product source file of this crate, as (path under `src/`, its
+    /// product lines). Files of modules declared `#[cfg(test)]` are left
+    /// out.
+    fn crate_product() -> Vec<(String, Vec<String>)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).expect("read_dir") {
+                let path = e.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut paths = Vec::new();
+        walk(&src, &mut paths);
+        let texts: Vec<(std::path::PathBuf, String)> = paths
+            .into_iter()
+            .map(|p| {
+                let t = std::fs::read_to_string(&p).expect("read");
+                (p, t)
+            })
+            .collect();
+        let mut test_mods = std::collections::HashSet::new();
+        for (_, text) in &texts {
+            let mut prev = "";
+            for line in text.lines() {
+                let t = line.trim();
+                if prev.starts_with("#[cfg(test)]") && t.ends_with(';') && t.contains("mod ") {
+                    let name = t.trim_end_matches(';').rsplit(' ').next().unwrap_or("");
+                    test_mods.insert(name.to_string());
+                }
+                prev = t;
+            }
+        }
+        let mut out = Vec::new();
+        for (path, text) in &texts {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let module = if stem == "mod" {
+                path.parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+            } else {
+                stem
+            };
+            if test_mods.contains(module) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&src)
+                .expect("under src")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let lines = product(text)
+                .into_iter()
+                .map(|l| l.trim().to_string())
+                .collect();
+            out.push((rel, lines));
+        }
+        out.sort();
+        out
+    }
+
+    /// `needle` in `line` where it starts an identifier path (the character
+    /// before it is not part of an identifier).
+    fn hits(line: &str, needle: &str) -> usize {
+        line.match_indices(needle)
+            .filter(|(i, _)| {
+                !line[..*i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+            .count()
+    }
+
+    /// **U2-10** (code review r3): the request's kind is classified once,
+    /// by `Kind::of`, at the compile and in two standalone public wrappers;
+    /// every other site reads the kind it is given. Pinned across the
+    /// crate's product code: (a) every reference to `Kind::of`, in any form
+    /// (call, function value, import), and no alias of `Kind`; (b) every
+    /// line naming `Kind::Instant` or `Kind::Range`, so a kind built from
+    /// anything else is a new line; (c) every line of `metrics/` that reads
+    /// a step (`step_ms`), so a step test of any form, or a helper that
+    /// wraps one, is a new line; (d) every line of the compile path that
+    /// reads a grid's point count.
+    #[test]
+    fn u2_10_the_request_kind_is_classified_once() {
+        let files = crate_product();
+        assert!(
+            files.iter().any(|(f, _)| f == "metrics/compiled.rs"),
+            "the walk finds this file"
+        );
+        let mut failures = Vec::new();
+        // (a)
+        let mut of = Vec::new();
+        for (file, lines) in &files {
+            let n: usize = lines.iter().map(|l| hits(l, "Kind::of")).sum();
+            if n > 0 {
+                of.push(format!("{file} {n}"));
+            }
+            let alias: usize = lines
+                .iter()
+                .map(|l| hits(l, "Kind as ") + usize::from(l.contains("Self::of")))
+                .sum();
+            if alias > 0 {
+                failures.push(format!("{file}: {alias} alias of `Kind` or `Self::of`"));
+            }
+        }
+        if of != ["metrics/compiled.rs 1", "metrics/rollup.rs 2"] {
+            failures.push(format!(
+                "`Kind::of` references {of:#?}, want the compile and the two wrappers"
+            ));
+        }
+        // (b), (c), (d)
+        let compile_path = [
+            "metrics/compiled.rs",
+            "metrics/route.rs",
+            "metrics/exec.rs",
+            "metrics/promql_recent.rs",
+            "metrics/rollup.rs",
+        ];
+        let mut kinds = Vec::new();
+        let mut steps = Vec::new();
+        let mut points = Vec::new();
+        for (file, lines) in &files {
+            for l in lines {
+                if hits(l, "Kind::Instant") + hits(l, "Kind::Range") > 0 {
+                    kinds.push(format!("{file}: {l}"));
+                }
+                if file.starts_with("metrics/") && l.contains("step_ms") {
+                    steps.push(format!("{file}: {l}"));
+                }
+                if compile_path.contains(&file.as_str())
+                    && (l.contains("grid.points") || l.contains("grid().points"))
+                {
+                    points.push(format!("{file}: {l}"));
+                }
+            }
+        }
+        for (what, got, want) in [
+            ("kind", &kinds, KIND_LINES),
+            ("step", &steps, STEP_LINES),
+            ("point-count", &points, POINT_LINES),
+        ] {
+            let mut got: Vec<&str> = got.iter().map(String::as_str).collect();
+            let mut want = want.to_vec();
+            got.sort_unstable();
+            want.sort_unstable();
+            if got != want {
+                let extra: Vec<_> = got.iter().filter(|l| !want.contains(l)).collect();
+                let gone: Vec<_> = want.iter().filter(|l| !got.contains(l)).collect();
+                failures.push(format!(
+                    "{what} lines differ (counts {} against {}): new {extra:#?}, gone {gone:#?}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "U2-10:\n{}", failures.join("\n"));
+    }
+
+    /// U2-10 (b): the lines naming a kind on 0fbee739.
+    const KIND_LINES: &[&str] = &[
+        "metrics/compiled.rs: .filter(|_| kind == Kind::Range)",
+        "metrics/compiled.rs: let res = if kind == Kind::Instant {",
+        "metrics/exec.rs: && kind == Kind::Instant",
+        "metrics/exec.rs: Some(b) if kind == Kind::Range => answered_through(result, b),",
+        "metrics/promql_recent.rs: Kind::Instant",
+        "metrics/promql_recent.rs: Kind::Instant => (lo, hi, false),",
+        "metrics/promql_recent.rs: Kind::Instant => self.count(outcome),",
+        "metrics/promql_recent.rs: Kind::Instant => super::exec::read_window(sel, &plan.params, None).0,",
+        "metrics/promql_recent.rs: Kind::Range",
+        "metrics/promql_recent.rs: Kind::Range => sel.memory_window(&plan.params).0,",
+        "metrics/promql_recent.rs: Kind::Range => self.count_range(outcome),",
+        "metrics/promql_recent.rs: Kind::Range => {",
+        "metrics/rollup.rs: if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {",
+        "metrics/route.rs: (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {",
+        "metrics/route.rs: Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),",
+        "metrics/route.rs: if kind != Kind::Range",
+    ];
+    /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739.
+    const STEP_LINES: &[&str] = &[
+        "metrics/compile.rs: step_ns: Some(params.step_ms.saturating_mul(1_000_000)),",
+        "metrics/compiled.rs: let kind = Kind::of(p.step_ms);",
+        "metrics/compiled.rs: super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)",
+        "metrics/exec.rs: (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)",
+        "metrics/exec.rs: let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);",
+        "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
+        "metrics/exec.rs: pub step_ms: i64,",
+        "metrics/exec.rs: step_ms: self.step_ms,",
+        "metrics/exec.rs: super::rollup::duration_text(p.step_ms)",
+        "metrics/grouped.rs: .checked_add(step_ms)?",
+        "metrics/grouped.rs: if params.step_ms < 0 || end_ms < params.start_ms {",
+        "metrics/grouped.rs: instant: params.step_ms == 0,",
+        "metrics/grouped.rs: instant: params.step_ms == 0,",
+        "metrics/grouped.rs: let (end_ms, eval_step) = (params.end_ms, params.step_ms);",
+        "metrics/grouped.rs: let (step_ms, points) = if params.step_ms == 0 {",
+        "metrics/grouped.rs: let index = |t_ms: i64| ((t_ms - push.grid.start_ms) / push.grid.step_ms) as usize;",
+        "metrics/grouped.rs: let t_ms = push.grid.start_ms + gi as i64 * push.grid.step_ms;",
+        "metrics/grouped.rs: pts.push((push.grid.start_ms + i as i64 * push.grid.step_ms, cell.v));",
+        "metrics/grouped.rs: pub step_ms: i64,",
+        "metrics/grouped.rs: step_ms,",
+        "metrics/grouped.rs: step_ms: push.grid.step_ms,",
+        "metrics/grouped.rs: step_ms: push.grid.step_ms,",
+        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
+        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
+        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
+        "metrics/grouped_sql.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
+        "metrics/grouped_sql.rs: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,",
+        "metrics/grouped_sql.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
+        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/promql_cache_peer.rs: key.step_ms,",
+        "metrics/promql_cache_peer.rs: let (step_ms, phase_ms, lookback_ms, resolution_ms) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);",
+        "metrics/promql_cache_peer.rs: step_ms = key.step_ms,",
+        "metrics/promql_cache_peer.rs: step_ms,",
+        "metrics/promql_recent.rs: if step_ms == 0 {",
+        "metrics/promql_recent.rs: pub(crate) fn of(step_ms: i64) -> Self {",
+        "metrics/promql_recent.rs: step_ms = self.step_ms,",
+        "metrics/promql_recent.rs: step_ms: i64,",
+        "metrics/promql_recent.rs: step_ms: plan.params.step_ms,",
+        "metrics/read_cache.rs: && p.start_ms <= e.c1_ms + p.step_ms",
+        "metrics/read_cache.rs: Some(p.start_ms + (k - p.start_ms).div_euclid(p.step_ms) * p.step_ms)",
+        "metrics/read_cache.rs: if p.step_ms <= 0 || p.end_ms < p.start_ms {",
+        "metrics/read_cache.rs: let t_last = p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms;",
+        "metrics/read_cache.rs: phase_ms: p.start_ms.rem_euclid(p.step_ms.max(1)),",
+        "metrics/read_cache.rs: pub step_ms: i64,",
+        "metrics/read_cache.rs: start_ms: e.c1_ms + p.step_ms,",
+        "metrics/read_cache.rs: start_ms: entry.c1_ms + p.step_ms,",
+        "metrics/read_cache.rs: step_ms: p.step_ms,",
+        "metrics/read_cache.rs: step_ms: p.step_ms,",
+        "metrics/read_cache.rs: step_ms: p.step_ms,",
+        "metrics/rollup.rs: && p.step_ms.rem_euclid(res) == 0",
+        "metrics/rollup.rs: i128::from(p.step_ms),",
+        "metrics/rollup.rs: if step_ms <= 0 || span_ms < 0 {",
+        "metrics/rollup.rs: if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {",
+        "metrics/rollup.rs: pub fn resolution_for_span(span_ms: i64, step_ms: i64, levels: &Levels) -> Option<i64> {",
+        "metrics/rollup.rs: resolution_for_span(p.end_ms - p.start_ms, p.step_ms, levels)",
+        "metrics/rollup.rs: step_ms: width,",
+        "metrics/rollup.rs: super::promql_recent::Kind::of(p.step_ms),",
+        "metrics/route.rs: p.step_ms,",
+        "metrics/route.rs: step_ms: l.width,",
+    ];
+    /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
+    const POINT_LINES: &[&str] = &[
+        "metrics/exec.rs: built: (shape.grid().points > 1).then(|| super::grouped_sql::BuiltCut {",
+        "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
+        "metrics/exec.rs: let mut charge = MemCharge::new(cap, shape.grid.points);",
+        "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
+    ];
 }
