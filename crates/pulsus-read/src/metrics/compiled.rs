@@ -364,8 +364,42 @@ mod tests {
                  `with_rollup_levels`, `levels_id` and `resolution_ms`"
             ));
         }
-        // Code review r1, finding 6: the request's kind is decided once.
-        expect("compiled.rs", &compiled, "step_ms == 0", 1);
+        // Code review r1, finding 6, and r2, finding 1: the request's kind is
+        // decided once, in `Kind::of`; every other site reads the kind. The
+        // one other step test is `resolution_for_span`'s guard on its own
+        // input, which the compile calls only for a range.
+        let rollup = product(include_str!("rollup.rs"));
+        for (file, lines) in files.iter().copied().chain([("rollup.rs", &rollup)]) {
+            let tests: usize = [
+                "step_ms == 0",
+                "step_ms != 0",
+                "step_ms > 0",
+                "step_ms >= 0",
+                "step_ms < 0",
+                "step_ms <= 0",
+            ]
+            .iter()
+            .map(|t| count(lines, t))
+            .sum();
+            let want = usize::from(file == "promql_recent.rs" || file == "rollup.rs");
+            if tests != want {
+                failures
+                    .borrow_mut()
+                    .push(format!("{file}: step tests {tests}, want {want}"));
+            }
+            // Code review r2, finding 2: whether a counter rounds its range
+            // is decided once, in `route::counter_rounding`.
+            let counter = count(lines, "rollup_use == Some(RollupUse::Counter)")
+                + count(lines, "rollup_use != Some(RollupUse::Counter)");
+            let rounds =
+                count(lines, "rounded_counter_range(") - count(lines, "fn rounded_counter_range(");
+            let want = usize::from(file == "route.rs");
+            if counter != want || rounds != want {
+                failures.borrow_mut().push(format!(
+                    "{file}: counter tests {counter}, `rounded_counter_range(` calls {rounds}, want {want} each"
+                ));
+            }
+        }
         expect("promql_recent.rs", &recent, "rollup_levels", 0);
         expect("promql_recent.rs", &recent, "instant_resolution(", 0);
         let prechecks =

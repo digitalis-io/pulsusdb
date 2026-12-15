@@ -1483,6 +1483,33 @@ mod level_ids {
     ];
 
     /// The `rollup::route` evaluations on this thread since the last reset.
+    /// **U2-9** (code review r2, finding 2): a counter that misses its level
+    /// on the request grid is read at its rounded range. `rate(m[13m])`
+    /// beside `irate` (so no lattice) at 720 s: 13 min is not a whole
+    /// number of 720 s buckets, so the serving path rounds it to 24 min
+    /// and reads the level from `A − 4 h − 24 min − 5 min`. Without the
+    /// rounding the side reads raw samples only.
+    #[tokio::test]
+    async fn u2_9_a_counter_that_misses_reads_its_rounded_range() {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, cache(&b, 3).await).await;
+        let p = MetricQueryParams {
+            start_ms: A - 4 * HOUR,
+            end_ms: A,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let sent = listed_at(&e, "rate(m[13m]) + irate(m[13m])", &p).await;
+        assert_eq!(sent.len(), 2, "the `irate` side, then both: {sent:#?}");
+        let sql = sent.iter().find(|s| s.contains("FROM metric_samples_720s"));
+        let sql = sql.unwrap_or_else(|| panic!("the rounded side reads the level: {sent:#?}"));
+        assert!(
+            sql.contains("t_end > 1764983220000"),
+            "the 24 min range: {sql}"
+        );
+    }
+
     fn routes_asked() -> u64 {
         super::super::rollup::route_probe::CALLS.with(|c| c.get())
     }
