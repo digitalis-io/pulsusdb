@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::StreamExt;
 use pulsus_clickhouse::request_record::{self, Decision, PeerCalls};
 use pulsus_model::{Fingerprint, HistogramColumns, LabelSet, Tenant};
-use pulsus_promql::parser::Expr;
 use pulsus_promql::{
     Annotations, ByteBound, FetchedSeries, InstantSample, Labels, Point, PromqlError, QueryValue,
     RangeSeries, Sample, SelectorId, SeriesData,
@@ -123,6 +122,15 @@ impl Outcome {
     fn index(self) -> usize {
         self as usize
     }
+}
+
+/// Issue #989 step 2.1: how the memory route ended an evaluation the
+/// compile found a candidate.
+pub(super) enum Recent<'q> {
+    /// Answered from memory: the result, its annotations and plan facts.
+    Served(QueryResult, Annotations, PlanFacts),
+    /// Declined: the plan goes on to storage.
+    Declined(super::compiled::Planned<'q>),
 }
 
 /// Issue #914: what the memory route would do with an explain-only request.
@@ -862,7 +870,7 @@ pub(crate) fn eval_verdict<T>(result: &Result<T, ReadError>, tripped: bool) -> V
 
 /// Why the memory route's checks send a request elsewhere: a decline with
 /// its outcome, or a refusal answered to the client.
-enum Decline {
+pub(super) enum Decline {
     Out(Outcome),
     Refused(ReadError),
 }
@@ -870,17 +878,17 @@ enum Decline {
 /// What the checks before the slot (steps 3 to 5a) hand the rest of the
 /// route: each selector's name-matcher verdict, the membership view, the
 /// removal floor, and whether no other member is asked.
-struct Prechecked {
-    name_match: NameMatch,
+pub(super) struct Prechecked {
+    pub(super) name_match: NameMatch,
     view: Option<Arc<View>>,
-    floor: i64,
+    pub(super) floor: i64,
     alone: bool,
 }
 
 /// What the memory route's resolution (steps 5 and 6) hands the rest of
 /// the route: the selectors, the ones that read a series, where the
 /// resolving snapshot is, and the time step 6 checked.
-struct Checked<'p> {
+pub(super) struct Checked<'p> {
     selected: Vec<Selected<'p>>,
     of_read: Vec<usize>,
     mark: ListingMark,
@@ -892,62 +900,33 @@ struct Checked<'p> {
 type NameMatch = Vec<Option<Result<bool, FallbackReason>>>;
 
 impl MetricsEngine {
-    /// Issue #914: what the memory route would do with `expr` over `p` on
-    /// this server now: its checks run through the label cache's `Preview`
-    /// access, with no slot taken, nothing counted and nothing read.
-    pub(super) fn memory_verdict(
-        &self,
-        route: &Arc<RecentRoute>,
-        tenant: &Tenant,
-        expr: &Expr,
-        p: &MetricQueryParams,
-        stats: bool,
-    ) -> Memory {
-        let kind = if p.step_ms == 0 {
-            Kind::Instant
-        } else {
-            Kind::Range
-        };
-        let plan = super::compiled::plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        );
-        if plan.as_ref().is_ok_and(|plan| plan.selectors.is_empty()) {
-            return Memory::NoSelector;
-        }
-        if stats {
-            return Memory::Declined(Outcome::Request);
-        }
-        let Ok(plan) = plan else {
-            return Memory::Declined(Outcome::Error);
-        };
-        let checked = self
-            .recent_prechecks(route, tenant, &plan, p, kind, Access::Preview)
-            .and_then(|pre| {
-                self.recent_resolve(
-                    route,
-                    tenant,
-                    &plan,
-                    &pre.name_match,
-                    pre.floor,
-                    kind,
-                    Access::Preview,
-                )
-            });
-        match checked {
-            Ok(_) => Memory::Candidate,
-            Err(Decline::Out(outcome)) => Memory::Declined(outcome),
-            Err(Decline::Refused(_)) => Memory::Declined(Outcome::Error),
+    /// Issue #914: what the memory route would do with the request on this
+    /// server now, from its compile's verdict: its checks ran through the
+    /// label cache's `Preview` access, with no slot taken, nothing counted
+    /// and nothing read.
+    pub(super) fn memory_verdict(front: &super::compiled::Front<'_>) -> Memory {
+        use super::compiled::MemoryGate;
+        match &front.memory {
+            MemoryGate::Off => Memory::Off,
+            MemoryGate::NoSelector => Memory::NoSelector,
+            MemoryGate::Declined(outcome) => Memory::Declined(*outcome),
+            MemoryGate::Refused(_) => Memory::Declined(Outcome::Error),
+            MemoryGate::Candidate(_) => Memory::Candidate,
         }
     }
 
-    /// Steps 3 to 5a of the route, before a slot: the rollup check, the
-    /// membership view, this server's bound, the other members' readiness,
+    /// Issue #989 step 2.1: a request the memory route declined before its
+    /// slot, counted under its kind as a decline there always was.
+    pub(super) fn count_pre_slot(&self, route: &RecentRoute, kind: Kind, outcome: Outcome) {
+        route.count_kind(kind, outcome);
+        let _ = self.recent_outcome.set(outcome);
+    }
+
+    /// Steps 3b to 5a of the route, before a slot (the rollup check, step
+    /// 3, is the compile's): the membership view, this server's bound, the other members' readiness,
     /// and the selectors only the database can resolve. Counts nothing
     /// itself.
-    fn recent_prechecks(
+    pub(super) fn recent_prechecks(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
@@ -956,25 +935,6 @@ impl MetricsEngine {
         kind: Kind,
         access: Access,
     ) -> Result<Prechecked, Decline> {
-        // 3 (Q2): an instant request by its smallest selector range; a range
-        // evaluation by the whole request's span, as today's routing reads.
-        if let Some(levels) = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty())
-        {
-            let routed = match kind {
-                Kind::Instant => super::rollup::instant_resolution(plan, &levels).is_some(),
-                Kind::Range => {
-                    super::exec::request_grid_routing(plan, p, Some(levels), self.request.as_ref())
-                        .is_some()
-                }
-            };
-            if routed {
-                return Err(Decline::Out(Outcome::Rollup));
-            }
-        }
         // Per selector, whether its own name matchers keep its metric name:
         // decided once, here, for the checks below and for resolution.
         let name_match: Vec<Option<Result<bool, FallbackReason>>> = plan
@@ -1097,7 +1057,7 @@ impl MetricsEngine {
     /// from one label snapshot, then this server's bound and the removal
     /// floor for every read. Counts nothing itself.
     #[allow(clippy::too_many_arguments)]
-    fn recent_resolve<'p>(
+    pub(super) fn recent_resolve<'p>(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
@@ -1233,27 +1193,47 @@ impl MetricsEngine {
 }
 
 impl MetricsEngine {
-    /// An instant request or range evaluation answered from memory — this
-    /// server's and every other listed server's — or declined.
-    /// `Ok(Some(..))` is the answer and its plan facts, and no statement was
-    /// sent; `Ok(None)` declines, counted with its outcome under its kind
-    /// except for a plan with no selector; `Err` is the answer too, with no
-    /// statement sent: a refusal, a plan, merge or evaluation error, or the
+    /// An instant request or range evaluation the compile found a
+    /// candidate, answered from memory — this server's and every other
+    /// listed server's — or declined. `Served` is the answer and its plan
+    /// facts, and no statement was sent; `Declined` hands the plan back,
+    /// counted with its outcome under its kind; `Err` is the answer too, with
+    /// no statement sent: a refusal, a merge or evaluation error, or the
     /// client gone.
-    pub(super) async fn recent_eval(
+    pub(super) async fn recent_eval<'q>(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
-        expr: &Expr,
-        p: &MetricQueryParams,
+        planned: super::compiled::Planned<'q>,
+        kind: Kind,
+        pre: Prechecked,
+        query: &str,
+    ) -> Result<Recent<'q>, ReadError> {
+        let mut held = Some(planned);
+        match self
+            .recent_eval_in(route, tenant, &mut held, kind, pre, query)
+            .await?
+        {
+            Some((result, annotations, facts)) => Ok(Recent::Served(result, annotations, facts)),
+            // Every decline is before step 12, which takes the plan.
+            None => Ok(Recent::Declined(
+                held.take().expect("a decline gives the plan back"),
+            )),
+        }
+    }
+
+    /// [`MetricsEngine::recent_eval`]'s steps 7 to 12 over the plan `held`
+    /// holds; step 12 takes it. `Ok(None)` declines.
+    async fn recent_eval_in(
+        &self,
+        route: &Arc<RecentRoute>,
+        tenant: &Tenant,
+        held: &mut Option<super::compiled::Planned<'_>>,
+        kind: Kind,
+        pre: Prechecked,
         query: &str,
     ) -> Result<Option<(QueryResult, Annotations, PlanFacts)>, ReadError> {
         let mut phases = PhaseClock::new();
-        let kind = if p.step_ms == 0 {
-            Kind::Instant
-        } else {
-            Kind::Range
-        };
         let limit = route.limit_bytes();
         let ended = std::sync::OnceLock::new();
         // An outcome other than `over_limit` declines, and today's path
@@ -1268,40 +1248,22 @@ impl MetricsEngine {
                 Ok(None)
             }
         };
-        // A plan, merge or evaluation error, or a refusal the read path
-        // makes too: returned as ClickHouse would return it, with no
-        // statement.
+        // A merge or evaluation error, or a refusal the read path makes too:
+        // returned as ClickHouse would return it, with no statement.
         let fail = |e: ReadError| {
             route.count_kind(kind, Outcome::Error);
             let _ = self.recent_outcome.set(Outcome::Error);
             let _ = ended.set(Outcome::Error);
             Err(e)
         };
-        // 0: the plan, with the engine's own parameters.
-        let plan = match super::compiled::plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        ) {
-            Ok(plan) => plan,
-            Err(e) => return fail(e.into()),
-        };
-        // 0b: nothing to read; today's path sends nothing either.
-        if plan.selectors.is_empty() {
-            return Ok(None);
-        }
-        // 3 to 5a: the checks before a slot.
+        let plan = &held.as_ref().expect("the compiled plan").plan;
+        // 3b to 5a ran in the compile.
         let Prechecked {
             name_match,
             view,
             floor,
             alone,
-        } = match self.recent_prechecks(route, tenant, &plan, p, kind, self.access) {
-            Ok(c) => c,
-            Err(Decline::Out(outcome)) => return decline(outcome),
-            Err(Decline::Refused(e)) => return fail(e),
-        };
+        } = pre;
         // 7 (Q6): a slot, waited for, before the selectors are resolved: at
         // most `PULSUS_RECENT_MAX_CONCURRENT` requests hold resolved label
         // sets at once. The request deadline ends the wait.
@@ -1318,7 +1280,7 @@ impl MetricsEngine {
             crossed: None,
             tenant,
             query,
-            step_ms: p.step_ms,
+            step_ms: plan.params.step_ms,
             ended: &ended,
         };
         // Resolution through step 10 runs at most twice: a label pass or an
@@ -1338,7 +1300,7 @@ impl MetricsEngine {
             } = match self.recent_resolve(
                 route,
                 tenant,
-                &plan,
+                plan,
                 &name_match,
                 floor,
                 kind,
@@ -1740,7 +1702,8 @@ impl MetricsEngine {
         // evaluation returns. Each range step adds what it allocated to the
         // merged series' bytes, and the evaluation stops at the next step
         // once they pass the limit.
-        let plan_facts = super::exec::plan_facts_of(&plan);
+        let plan_facts = super::exec::plan_facts_of(plan);
+        let plan = held.take().expect("the compiled plan").plan;
         let bound = ByteBound::new(merged, route.warn_bytes(), limit);
         let hook = self.recent_eval_hook.clone();
         let evaluated = {

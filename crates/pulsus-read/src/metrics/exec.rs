@@ -46,8 +46,10 @@ use pulsus_promql::{
 };
 
 use super::compile;
+use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::{LabelledResolution, MetricSeriesGroup, MultiMetricResolution};
 use super::matcher::{DataWindow, DiscoveryFilter};
+use super::promql_recent::{Kind, Recent};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
     SampleRow,
@@ -895,14 +897,19 @@ impl MetricsEngine {
             self.dispatch.withholding(),
             "explain-only on an engine that sends"
         );
-        let memory = match route {
-            None => Memory::Off,
-            Some(r) => self.memory_verdict(r, tenant, expr, p, stats),
-        };
+        let mode = route.map_or(MemoryMode::Off, |route| MemoryMode::Preview {
+            route,
+            stats,
+        });
+        let front = self.compile_front(tenant, expr, p, mode);
+        let memory = Self::memory_verdict(&front);
         // What an earlier call left, ended by an error, is not this call's.
         let _ = self.dispatch.take_withheld();
         let mut explain = PlanExplain::new("metrics");
-        match self.query_inner(tenant, expr, p, Some(&mut explain)).await {
+        match self
+            .query_inner_facts(tenant, front, Some(&mut explain), None)
+            .await
+        {
             Ok(_) | Err(ReadError::Clickhouse(ChError::NotSent)) => {}
             Err(e) => return Err(e),
         }
@@ -1094,8 +1101,9 @@ impl MetricsEngine {
             reads: ReadMix::Unrouted,
             raw: false,
         };
+        let front = self.compile_front(tenant, expr, p, self.memory_mode(None));
         let (result, annotations) = self
-            .query_inner_facts(tenant, expr, p, None, Some(&mut facts))
+            .query_inner_facts(tenant, front, None, Some(&mut facts))
             .await?;
         Ok((result, annotations, facts))
     }
@@ -1218,176 +1226,119 @@ impl MetricsEngine {
         p: &MetricQueryParams,
         explain: Option<&mut PlanExplain>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
-        self.query_inner_facts(tenant, expr, p, explain, None).await
+        let front = self.compile_front(tenant, expr, p, self.memory_mode(explain.as_deref()));
+        self.query_inner_facts(tenant, front, explain, None).await
+    }
+
+    /// Issue #917: an unexplained evaluation tries the memory route first
+    /// when this engine has one.
+    fn memory_mode(&self, explain: Option<&PlanExplain>) -> MemoryMode<'_> {
+        match &self.recent {
+            Some(route) if explain.is_none() => MemoryMode::Serve(route),
+            _ => MemoryMode::Off,
+        }
     }
 
     async fn query_inner_facts(
         &self,
         tenant: &Tenant,
-        expr: &Expr,
-        p: &MetricQueryParams,
+        front: Front<'_>,
         mut explain: Option<&mut PlanExplain>,
         facts: Option<&mut QueryFacts>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
+        self.evaluations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Front {
+            grid,
+            kind,
+            memory,
+            mut planned,
+        } = front;
         // Issue #917: an instant query or a range evaluation is answered
         // from memory when it can be, with no statement; a declined one takes
         // the path below unchanged.
-        self.evaluations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if explain.is_none()
             && let Some(route) = &self.recent
-            && let Some((result, annotations, plan_facts)) = self
-                .recent_eval(
-                    route,
-                    tenant,
-                    expr,
-                    p,
-                    self.query_text.get().map_or("", String::as_str),
-                )
-                .await?
         {
-            if let Some(f) = facts {
-                *f = QueryFacts {
-                    charged_samples: 0,
-                    plan: plan_facts,
-                    reads: ReadMix::Unrouted,
-                    raw: false,
-                };
-            }
-            return Ok((result, annotations));
-        }
-        let budget = SampleBudget::new(self.config.max_samples);
-        let levels = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty());
-        let has_levels = levels.is_some();
-        let mut plan = super::compiled::plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        )?;
-        let plan_facts = facts.as_ref().map(|_| plan_facts_of(&plan));
-        // Issue #810 (D14): a read cache tail is routed as its whole
-        // request is.
-        let whole = self.request.clone().unwrap_or_else(|| p.clone());
-        // D9: the query planned over the evaluated grid with no routing; a
-        // tail's is the tail's (addendum r6).
-        let raw_plan = super::compiled::plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        )?;
-        // Issue #778: the resolution a range query is routed at, by the
-        // whole request's span.
-        let width = levels.as_ref().and_then(|lv| {
-            super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
-        });
-        // Issue #18: a range query whose range selects a level, and whose
-        // selectors that level serves at its bucket ends, is read at them
-        // (`rollup::lattice`).
-        let lattice = levels.as_ref().filter(|_| p.step_ms > 0).and_then(|lv| {
-            super::rollup::lattice_with(&plan, p, lv, width?)
-                .map(|l| (std::sync::Arc::clone(lv), l))
-        });
-        let (routing, read_params) = match &lattice {
-            None => {
-                let routing = request_grid_routing(&plan, p, levels, self.request.as_ref());
-                round_on_request_grid(&mut plan, routing.as_ref());
-                (routing, plan.params)
-            }
-            Some((lv, l)) => {
-                for sel in &mut plan.selectors {
-                    if let Some(r) = super::rollup::lattice_range(sel, lv, l.width) {
-                        sel.range_ms = Some(r);
+            match memory {
+                MemoryGate::Off | MemoryGate::NoSelector => {}
+                MemoryGate::Declined(outcome) => self.count_pre_slot(route, kind, outcome),
+                MemoryGate::Refused(e) => {
+                    self.count_pre_slot(route, kind, super::promql_recent::Outcome::Error);
+                    return Err(e);
+                }
+                MemoryGate::Candidate(pre) => {
+                    let ready = planned.expect("a candidate's plan");
+                    let query = self.query_text.get().map_or("", String::as_str);
+                    match self
+                        .recent_eval(route, tenant, ready, kind, pre, query)
+                        .await?
+                    {
+                        Recent::Served(result, annotations, plan_facts) => {
+                            if let Some(f) = facts {
+                                *f = QueryFacts {
+                                    charged_samples: 0,
+                                    plan: plan_facts,
+                                    reads: ReadMix::Unrouted,
+                                    raw: false,
+                                };
+                            }
+                            return Ok((result, annotations));
+                        }
+                        Recent::Declined(back) => planned = Ok(back),
                     }
                 }
-                let params = match l.until_ms {
-                    None => plan.params,
-                    Some(gu) => bucket_ends(p, l.width, gu)
-                        .plan_params(self.config.experimental_functions, self.lookback_ms),
-                };
-                (Some((std::sync::Arc::clone(lv), l.width)), params)
             }
-        };
-        // D14: each selector's arm, and how the reads are routed.
-        let arms: Vec<super::grouped::Arm> = plan
-            .selectors
-            .iter()
-            .map(|sel| arm_of(sel, &read_params, routing.as_ref()))
-            .collect();
-        let reads = read_mix(&arms);
+        }
+        let mut compiled = self.compile(grid, planned?);
+        let budget = SampleBudget::new(self.config.max_samples);
+        let plan_facts = facts.as_ref().map(|_| plan_facts_of(&compiled.raw_plan));
+        let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
         if let Some(e) = explain.as_mut() {
             e.set_routing(routing_decision(
-                &arms,
-                reads,
-                has_levels,
-                width.is_some(),
-                lattice.is_some(),
+                &route.arms,
+                route.reads,
+                route.has_levels,
+                route.width.is_some(),
+                route.lattice.is_some(),
             ));
         }
         let rollup_before = explain.as_ref().is_some_and(|e| e.rollup);
-        // Issue #836: the width the reads are routed at.
-        let route_res = match &lattice {
-            None => routing.as_ref().map(|(_, r)| *r),
-            Some((_, l)) => Some(l.width),
-        };
-        let Read { data, raw, built } = match lattice {
-            None => {
-                self.read_selectors(
-                    tenant,
-                    &plan,
-                    p,
-                    routing,
-                    true,
-                    &budget,
-                    explain.as_deref_mut(),
-                    &raw_plan,
-                    None,
-                )
-                .await?
-            }
-            Some((lv, l)) => {
+        let (reads, route_res) = (route.reads, route.route_res);
+        let filled = match &route.lattice {
+            None => false,
+            Some((_, l)) => {
                 // D9: `rollup_lattice` first, then the reads' stages.
                 if let Some(e) = explain.as_mut() {
-                    e.push("rollup_lattice", String::new(), Some(lattice_note(&l, p)));
+                    e.push(
+                        "rollup_lattice",
+                        String::new(),
+                        Some(lattice_note(l, route.read_grid.start_ms)),
+                    );
                     // A filled step takes its bucket's value.
                     e.rollup |= l.until_ms.is_some();
                 }
-                match l.until_ms {
-                    None => {
-                        self.read_selectors(
-                            tenant,
-                            &plan,
-                            p,
-                            Some((lv, l.width)),
-                            true,
-                            &budget,
-                            explain.as_deref_mut(),
-                            &raw_plan,
-                            None,
-                        )
-                        .await?
-                    }
-                    Some(gu) => {
-                        self.read_filled(
-                            tenant,
-                            &mut plan,
-                            p,
-                            (lv, l.width, gu),
-                            &budget,
-                            explain.as_deref_mut(),
-                            &raw_plan,
-                        )
-                        .await?
-                    }
-                }
+                l.until_ms.is_some()
             }
         };
+        let Read { data, raw, built } = if filled {
+            self.read_filled(tenant, &mut compiled, &budget, explain.as_deref_mut())
+                .await?
+        } else {
+            self.read_selectors(
+                tenant,
+                &compiled.plan,
+                &compiled.route,
+                true,
+                &budget,
+                explain.as_deref_mut(),
+                &compiled.raw_plan,
+                compiled.now_ms,
+            )
+            .await?
+        };
+        let p = compiled.grid;
         // D9: a statement counted a native-histogram sample of a routed
         // selector: every read returned, or was read again for, the raw
         // samples, and the query is evaluated as with routing off.
@@ -1395,16 +1346,16 @@ impl MetricsEngine {
             if let Some(e) = explain.as_mut() {
                 e.rollup = rollup_before;
             }
-            raw_plan
+            compiled.raw_plan
         } else {
-            plan
+            compiled.plan
         };
         // Issue #836: no step after the newest bucket every shard has built
         // is answered; an instant query read at a level is evaluated as of
         // that bucket, keeping the request's time.
         let built = built.filter(|_| !raw);
         if let (Some(b), Some(res)) = (built, route_res)
-            && p.step_ms == 0
+            && kind == Kind::Instant
             && reads == ReadMix::AllRouted
             && b < p.end_ms
         {
@@ -1466,48 +1417,44 @@ impl MetricsEngine {
         }
         let result = value_to_query_result(value);
         let result = match built {
-            Some(b) if p.step_ms > 0 => answered_through(result, b),
+            Some(b) if kind == Kind::Range => answered_through(result, b),
             _ => result,
         };
         Ok((result, annotations))
     }
 
     /// Issue #18: a range query filled from a level's bucket ends `(g0,
-    /// gu, L)`. Issue #810 (D3): one read, every selector's fetch window
-    /// ending at the last step less its offset; every step takes the bucket
-    /// that holds it. Sets each selector's `fill`.
-    #[allow(clippy::too_many_arguments)]
+    /// gu, L)`, stage R's read grid. Issue #810 (D3): one read, every
+    /// selector's fetch window ending at the last step less its offset;
+    /// every step takes the bucket that holds it. Sets each selector's
+    /// `fill`.
     async fn read_filled(
         &self,
         tenant: &Tenant,
-        plan: &mut pulsus_promql::QueryPlan,
-        p: &MetricQueryParams,
-        (lv, w, gu): (std::sync::Arc<super::rollup::Levels>, i64, i64),
+        compiled: &mut CompiledQuery<'_>,
         budget: &SampleBudget,
         explain: Option<&mut PlanExplain>,
-        raw_plan: &pulsus_promql::QueryPlan,
     ) -> Result<Read, ReadError> {
-        let qa = bucket_ends(p, w, gu);
-        let mut first = plan.clone();
-        first.params = qa.plan_params(self.config.experimental_functions, self.lookback_ms);
-        let t_last = p.start_ms + (p.end_ms - p.start_ms).div_euclid(p.step_ms) * p.step_ms;
+        let route = &compiled.route;
+        let mut first = compiled.plan.clone();
+        first.params = route.read_params;
         let data = self
             .read_selectors(
                 tenant,
                 &first,
-                &qa,
-                Some((lv, w)),
+                route,
                 true,
                 budget,
                 explain,
-                raw_plan,
-                Some(t_last),
+                &compiled.raw_plan,
+                compiled.now_ms,
             )
             .await?;
-        for s in plan.selectors.iter_mut() {
+        let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);
+        for s in compiled.plan.selectors.iter_mut() {
             s.fill = Some(pulsus_promql::SelectorFill {
-                width_ms: w,
-                until_ms: gu,
+                width_ms,
+                until_ms,
                 tail_range_ms: None,
             });
         }
@@ -1515,37 +1462,32 @@ impl MetricsEngine {
     }
 
     /// Every selector's statements, run, and the pushed nodes' answers: the
-    /// reads of `plan` on the grid `q` (`plan.params` is `q`'s), each
-    /// selector routed by `routing`. With `push` false no node is pushed and
-    /// no push stage is written.
+    /// reads of `plan` on stage R's read grid (`plan.params` is its), each
+    /// selector by its arm. With `push` false no node is pushed and no push
+    /// stage is written.
     #[allow(clippy::too_many_arguments)]
     async fn read_selectors(
         &self,
         tenant: &Tenant,
         plan: &pulsus_promql::QueryPlan,
-        q: &MetricQueryParams,
-        routing: Option<(std::sync::Arc<super::rollup::Levels>, i64)>,
+        route: &super::route::Route,
         push: bool,
         budget: &SampleBudget,
         mut explain: Option<&mut PlanExplain>,
         raw_plan: &pulsus_promql::QueryPlan,
-        read_until: Option<i64>,
+        now_ms: i64,
     ) -> Result<Read, ReadError> {
         let plan_params = plan.params;
-        // Issue #579 part 4: each selector's arm, by `routed_series`' own
-        // test, after the range is rounded and before the verdicts.
-        let arms: HashMap<SelectorId, super::grouped::Arm> = plan
-            .selectors
-            .iter()
-            .map(|sel| (sel.id, arm_of(sel, &plan_params, routing.as_ref())))
-            .collect();
+        let q = &route.read_grid;
+        let read_until = route.read_until;
+        // Issue #579 part 4: each selector's arm, stage R's.
+        let arms = &route.arms;
         // Issue #836: an instant query read at a level starts its window the
         // level's build delay earlier, so it can be evaluated as of the
         // newest bucket built.
-        let instant_lead = match routing.as_ref() {
-            Some((levels, res)) if q.step_ms == 0 => super::rollup::build_age_ms(levels, *res),
-            _ => 0,
-        };
+        let instant_lead = route.instant_lead;
+        // Issue #836: the shard count a level's built point is taken over.
+        let shards = route.shards;
         let read_window =
             |sel: &SelectorSpec, p: &pulsus_promql::PlanParams, until: Option<i64>| {
                 let (lo, hi) = read_window(sel, p, until);
@@ -1560,7 +1502,7 @@ impl MetricsEngine {
         // is the sole reader of `config.grouped_push` and the sole owner of
         // the grid-overflow guard.
         let verdicts = if push {
-            super::grouped::node_verdicts(plan, &plan_params, &self.config, &arms)
+            super::grouped::node_verdicts(plan, &plan_params, &self.config, arms)
         } else {
             Vec::new()
         };
@@ -1592,7 +1534,7 @@ impl MetricsEngine {
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
-        let scope = &hist_scope(tenant, plan, raw_plan, &arms, &resolutions);
+        let scope = &hist_scope(tenant, plan, raw_plan, arms, &resolutions);
         // Issue #980 part 2: a selector the cache cannot list looks up its
         // series in a statement of its own, then reads them as a cache hit
         // does. `originals` keeps the miss for the grouped decision;
@@ -1602,7 +1544,7 @@ impl MetricsEngine {
                 tenant,
                 plan,
                 &verdicts,
-                &arms,
+                arms,
                 &mut resolutions,
                 |sel| {
                     let (lo, hi) = read_window(sel, &plan_params, read_until);
@@ -1612,6 +1554,7 @@ impl MetricsEngine {
                     }
                 },
                 explain.as_deref_mut(),
+                now_ms,
             )
             .await?;
 
@@ -1971,137 +1914,130 @@ impl MetricsEngine {
                 .filter(|n| !matches!(n.kind, super::grouped::PushKind::Instant(_)))
                 .filter(|_| matches!(arms.get(&selector_id), Some(super::grouped::Arm::Level(_))))
                 .cloned();
-            let resolution = match (level_owned, routing.as_ref()) {
-                (Some(node), Some((levels, res))) => {
-                    match routed_series(sel, &plan_params, levels, *res, resolution) {
-                        Ok((route, series)) => {
-                            let count = match &series {
-                                RollupSeries::Known(pairs) => Some(pairs.len()),
-                                RollupSeries::Resolve(_) => None,
-                            };
-                            // Issue #18 part 2c: a side the label cache
-                            // answered names the cache's own series and
-                            // members, as the in-process route reads them.
-                            let known_nodes: usize = match &series {
-                                // Issue #989 step 1: a level range node
-                                // above 256 names its IDs once and writes
-                                // its members as literal arrays, one syntax
-                                // node each whatever the count.
-                                RollupSeries::Known(pairs)
-                                    if matches!(node.kind, super::grouped::PushKind::Range(_))
-                                        && pairs.len()
-                                            > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
-                                {
-                                    0
-                                }
-                                RollupSeries::Known(pairs) => pairs
-                                    .iter()
-                                    .map(|(_, l)| {
-                                        5 + l.iter().filter(|(k, _)| *k != "__name__").count()
-                                    })
-                                    .sum(),
-                                RollupSeries::Resolve(_) => 0,
-                            };
-                            let known = match &series {
-                                RollupSeries::Known(pairs) => {
-                                    let mut sorted: Vec<(Fingerprint, &LabelSet)> =
-                                        pairs.iter().map(|(fp, l)| (*fp, l)).collect();
-                                    sorted.sort_unstable_by_key(|(fp, _)| *fp);
-                                    let fps: Vec<Fingerprint> =
-                                        sorted.iter().map(|(fp, _)| *fp).collect();
-                                    let members: Vec<(FpLiteral, &LabelSet)> = sorted
-                                        .iter()
-                                        .map(|(fp, l)| (fp.sql_literal(), *l))
-                                        .collect();
-                                    // Issue #983: above 256 series a level
-                                    // node's members name the statement's ID
-                                    // array, and only the labels its
-                                    // grouping reads; none with no grouping.
-                                    let members = match &node.kind {
-                                        super::grouped::PushKind::Range(shape)
-                                            if members.len()
-                                                > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
-                                        {
-                                            super::grouped_sql::level_members(
-                                                &members,
-                                                shape.grouping.as_ref(),
-                                            )
-                                        }
-                                        _ => super::grouped_sql::members_known(&members),
-                                    };
-                                    Some((
-                                        sample_sql::render_fingerprint_list(&sql_literals(&fps)),
-                                        members,
-                                    ))
-                                }
-                                RollupSeries::Resolve(_) => None,
-                            };
-                            let ids_sql = super::sql::historical_series_subquery(
-                                tenant,
-                                &self.config.series_table,
-                                &self.config.labels_table,
-                                metric_name,
-                                window,
-                                &sel.matchers,
-                            );
-                            let fallback = self.rollup_fetch_plan(
-                                tenant,
-                                sel,
-                                route.clone(),
-                                series,
-                                (lower_excl, upper_incl),
-                                &plan_params,
-                                None,
-                                scope,
-                            );
-                            if let Some(e) = explain.as_mut() {
-                                push_rollup_route(e, sel, &route, &plan_params);
-                            }
-                            let level = LevelSide {
-                                table: route.table.clone(),
-                                res_ms: route.res_ms,
-                                window: (lower_excl, upper_incl),
-                            };
-                            let side = PushSide {
-                                selector: selector_id,
-                                ids_sql,
-                                known,
-                                known_nodes,
-                                series: count,
-                                window: (lower_excl, upper_incl),
-                                fallback,
-                                level: Some(level),
-                            };
-                            let plan = match &node.kind {
-                                super::grouped::PushKind::Range(shape) => self
-                                    .stage_pushed_node(
-                                        tenant,
-                                        node.self_pos,
-                                        NodeShape::Level(
-                                            shape,
-                                            super::grouped::increase_scale(shape.func, sel),
-                                        ),
-                                        vec![side],
-                                        explain.as_deref_mut(),
-                                        &mut reads,
-                                        &mut pending,
-                                        scope,
-                                    )
-                                    .await?
-                                    // F13: the node takes today's route.
-                                    .and_then(|back| back.into_iter().next())
-                                    .map_or(SelectorFetchPlan::Empty, |s| s.fallback),
-                                _ => {
-                                    sides.entry(node.self_pos).or_default().push(side);
-                                    SelectorFetchPlan::Empty
-                                }
-                            };
-                            fetch_plans.push(plan);
-                            continue;
+            let resolution = match (level_owned, arms.get(&selector_id)) {
+                (Some(node), Some(super::grouped::Arm::Level(route))) => {
+                    let (route, series) = (route.clone(), rollup_series(resolution));
+                    let count = match &series {
+                        RollupSeries::Known(pairs) => Some(pairs.len()),
+                        RollupSeries::Resolve(_) => None,
+                    };
+                    // Issue #18 part 2c: a side the label cache
+                    // answered names the cache's own series and
+                    // members, as the in-process route reads them.
+                    let known_nodes: usize = match &series {
+                        // Issue #989 step 1: a level range node
+                        // above 256 names its IDs once and writes
+                        // its members as literal arrays, one syntax
+                        // node each whatever the count.
+                        RollupSeries::Known(pairs)
+                            if matches!(node.kind, super::grouped::PushKind::Range(_))
+                                && pairs.len() > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
+                        {
+                            0
                         }
-                        // Unreachable: the arm is `routed_series`' own test.
-                        Err(resolution) => resolution,
+                        RollupSeries::Known(pairs) => pairs
+                            .iter()
+                            .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
+                            .sum(),
+                        RollupSeries::Resolve(_) => 0,
+                    };
+                    let known = match &series {
+                        RollupSeries::Known(pairs) => {
+                            let mut sorted: Vec<(Fingerprint, &LabelSet)> =
+                                pairs.iter().map(|(fp, l)| (*fp, l)).collect();
+                            sorted.sort_unstable_by_key(|(fp, _)| *fp);
+                            let fps: Vec<Fingerprint> = sorted.iter().map(|(fp, _)| *fp).collect();
+                            let members: Vec<(FpLiteral, &LabelSet)> = sorted
+                                .iter()
+                                .map(|(fp, l)| (fp.sql_literal(), *l))
+                                .collect();
+                            // Issue #983: above 256 series a level
+                            // node's members name the statement's ID
+                            // array, and only the labels its
+                            // grouping reads; none with no grouping.
+                            let members = match &node.kind {
+                                super::grouped::PushKind::Range(shape)
+                                    if members.len()
+                                        > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
+                                {
+                                    super::grouped_sql::level_members(
+                                        &members,
+                                        shape.grouping.as_ref(),
+                                    )
+                                }
+                                _ => super::grouped_sql::members_known(&members),
+                            };
+                            Some((
+                                sample_sql::render_fingerprint_list(&sql_literals(&fps)),
+                                members,
+                            ))
+                        }
+                        RollupSeries::Resolve(_) => None,
+                    };
+                    let ids_sql = super::sql::historical_series_subquery(
+                        tenant,
+                        &self.config.series_table,
+                        &self.config.labels_table,
+                        metric_name,
+                        window,
+                        &sel.matchers,
+                    );
+                    let fallback = self.rollup_fetch_plan(
+                        tenant,
+                        sel,
+                        route.clone(),
+                        series,
+                        (lower_excl, upper_incl),
+                        &plan_params,
+                        None,
+                        scope,
+                        shards,
+                    );
+                    if let Some(e) = explain.as_mut() {
+                        push_rollup_route(e, sel, &route, &plan_params);
                     }
+                    let level = LevelSide {
+                        table: route.table.clone(),
+                        res_ms: route.res_ms,
+                        window: (lower_excl, upper_incl),
+                        shards,
+                    };
+                    let side = PushSide {
+                        selector: selector_id,
+                        ids_sql,
+                        known,
+                        known_nodes,
+                        series: count,
+                        window: (lower_excl, upper_incl),
+                        fallback,
+                        level: Some(level),
+                    };
+                    let plan = match &node.kind {
+                        super::grouped::PushKind::Range(shape) => self
+                            .stage_pushed_node(
+                                tenant,
+                                node.self_pos,
+                                NodeShape::Level(
+                                    shape,
+                                    super::grouped::increase_scale(shape.func, sel),
+                                ),
+                                vec![side],
+                                explain.as_deref_mut(),
+                                &mut reads,
+                                &mut pending,
+                                scope,
+                            )
+                            .await?
+                            // F13: the node takes today's route.
+                            .and_then(|back| back.into_iter().next())
+                            .map_or(SelectorFetchPlan::Empty, |s| s.fallback),
+                        _ => {
+                            sides.entry(node.self_pos).or_default().push(side);
+                            SelectorFetchPlan::Empty
+                        }
+                    };
+                    fetch_plans.push(plan);
+                    continue;
                 }
                 _ => resolution,
             };
@@ -2110,30 +2046,22 @@ impl MetricsEngine {
             // it, decided before the pushdown, so a routed selector is
             // never pushed down. However its series were found (issue #18
             // follow-up, R4). Part 4: except under a node pushed above.
-            let resolution = match routing.as_ref() {
-                Some((levels, res)) => {
-                    match routed_series(sel, &plan_params, levels, *res, resolution) {
-                        Ok(routed) => Ok((levels, routed)),
-                        Err(resolution) => Err(resolution),
-                    }
-                }
-                None => Err(resolution),
-            };
-            let resolution = match resolution {
-                Err(resolution) => resolution,
-                Ok((_, (route, series))) => {
+            let resolution = match arms.get(&selector_id) {
+                Some(super::grouped::Arm::Level(route)) => {
                     fetch_plans.push(self.rollup_fetch_plan(
                         tenant,
                         sel,
-                        route,
-                        series,
+                        route.clone(),
+                        rollup_series(resolution),
                         (lower_excl, upper_incl),
                         &plan_params,
                         explain.as_deref_mut(),
                         scope,
+                        shards,
                     ));
                     continue;
                 }
+                _ => resolution,
             };
 
             // Issues #549 and #579: the pushed node, decided on the SAME
@@ -3101,6 +3029,7 @@ impl MetricsEngine {
         resolutions: &mut [Option<LabelledResolution>],
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
         mut explain: Option<&mut PlanExplain>,
+        now: i64,
     ) -> Result<
         (
             HashMap<SelectorId, LabelledResolution>,
@@ -3124,7 +3053,6 @@ impl MetricsEngine {
             .collect();
         // (selector, statement 1, its stage)
         let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
-        let now = super::refresh::now_unix_ms();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let Some(LabelledResolution::SqlFallback { .. }) = &resolutions[id] else {
                 continue;
@@ -3964,7 +3892,7 @@ impl MetricsEngine {
                     // built point.
                     built: (shape.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
                         shard: self.shard_expr(),
-                        shards: self.level_shards(),
+                        shards: l.shards,
                     }),
                 }),
             })
@@ -4028,6 +3956,7 @@ impl MetricsEngine {
         p: &pulsus_promql::PlanParams,
         explain: Option<&mut PlanExplain>,
         scope: &HistScope,
+        shards: u32,
     ) -> SelectorFetchPlan {
         let name = sel.metric_name.as_deref().unwrap_or("");
         let (pairs, ids) = match series {
@@ -4073,7 +4002,7 @@ impl MetricsEngine {
             push_rollup_route(e, sel, &route, p);
         }
         SelectorFetchPlan::Rollup(Box::new(RollupFetch {
-            shards: self.level_shards(),
+            shards,
             route,
             pairs,
             known,
@@ -4104,14 +4033,6 @@ impl MetricsEngine {
         } else {
             "1"
         }
-    }
-
-    /// Issue #836: the shard count a level's built point is taken over.
-    fn level_shards(&self) -> u32 {
-        self.rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .map_or(1, |l| l.shards.max(1))
     }
 
     /// Addendum r6: a selector read again raw, its floats and native
@@ -5589,70 +5510,21 @@ fn instant_push_declined(explain: Option<&mut PlanExplain>, reason: super::group
     }
 }
 
-/// Issue #18: a query read at its own steps — the request's grid. Its
-/// range (issue #810: the whole request's, `request`) picks the widest
-/// level a selector may read; each selector reads the widest level at most
-/// that whose buckets end at its window edges (`rollup::route`). Issue
-/// #810 (D5): an instant query by its smallest selector range.
-pub(super) fn request_grid_routing(
-    plan: &pulsus_promql::QueryPlan,
-    p: &MetricQueryParams,
-    levels: Option<std::sync::Arc<super::rollup::Levels>>,
-    request: Option<&MetricQueryParams>,
-) -> Option<(std::sync::Arc<super::rollup::Levels>, i64)> {
-    levels.and_then(|levels| {
-        let res = if p.step_ms == 0 {
-            super::rollup::instant_resolution(plan, &levels)
-        } else {
-            let whole = request.unwrap_or(p);
-            super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, &levels)
-        };
-        res.map(|res| (levels, res))
-    })
-}
-
-/// D6: before the pushdown verdicts and the fetch windows, which read
-/// `range_ms`. `written_range_ms` keeps the range asked.
-fn round_on_request_grid(
-    plan: &mut pulsus_promql::QueryPlan,
-    routing: Option<&(std::sync::Arc<super::rollup::Levels>, i64)>,
-) {
-    if let Some((levels, res)) = routing {
-        let params = plan.params;
-        for sel in &mut plan.selectors {
-            if let Some(r) = super::rollup::round_counter_range(sel, &params, levels, *res) {
-                sel.range_ms = Some(r);
-            }
-        }
-    }
-}
-
-/// Issue #18, D9: the `rollup_lattice` stage's note.
-fn lattice_note(l: &super::rollup::Lattice, p: &MetricQueryParams) -> String {
+/// Issue #18, D9: the `rollup_lattice` stage's note; `g0` is the first
+/// bucket a filled lattice reads.
+fn lattice_note(l: &super::rollup::Lattice, g0: i64) -> String {
     let width = super::rollup::duration_text(l.width);
     let Some(gu) = l.until_ms else {
         return format!("lattice {width} on the request's steps");
     };
-    let g0 = -(-p.start_ms).div_euclid(l.width) * l.width;
     format!("lattice {width} from {g0} to {gu}, each step takes the bucket that holds it")
-}
-
-/// Issue #18: the bucket ends `(⌈start / L⌉ × L, gu, L)` a filled range
-/// query is read at.
-fn bucket_ends(p: &MetricQueryParams, w: i64, gu: i64) -> MetricQueryParams {
-    MetricQueryParams {
-        start_ms: -(-p.start_ms).div_euclid(w) * w,
-        end_ms: gu,
-        step_ms: w,
-        peer_view: p.peer_view.clone(),
-    }
 }
 
 /// Issue #914: the routing decision of a query, from each selector's arm
 /// and how its reads are routed: the level widths the routed selectors
 /// read, never the request's width.
 fn routing_decision(
-    arms: &[super::grouped::Arm],
+    arms: &HashMap<SelectorId, super::grouped::Arm>,
     reads: ReadMix,
     levels: bool,
     width: bool,
@@ -5667,7 +5539,7 @@ fn routing_decision(
         return raw("no rollup levels");
     }
     let mut widths: Vec<i64> = arms
-        .iter()
+        .values()
         .filter_map(|a| match a {
             super::grouped::Arm::Level(route) => Some(route.res_ms),
             super::grouped::Arm::Raw => None,
@@ -5693,7 +5565,7 @@ fn routing_decision(
         ReadMix::AllRouted => rollup(format!("level {ws} ms for every selector{suffix}")),
         ReadMix::Mixed => {
             let k = arms
-                .iter()
+                .values()
                 .filter(|a| matches!(a, super::grouped::Arm::Level(_)))
                 .count();
             rollup(format!(
@@ -5703,20 +5575,6 @@ fn routing_decision(
         }
         ReadMix::Unrouted if width => raw("no selector reads a level"),
         ReadMix::Unrouted => raw("no rollup level serves the request"),
-    }
-}
-
-/// Issue #810 (D14): how a query's reads are routed, from each selector's
-/// arm.
-fn read_mix(arms: &[super::grouped::Arm]) -> ReadMix {
-    let routed = arms
-        .iter()
-        .filter(|a| matches!(a, super::grouped::Arm::Level(_)))
-        .count();
-    match routed {
-        0 => ReadMix::Unrouted,
-        n if n == arms.len() => ReadMix::AllRouted,
-        _ => ReadMix::Mixed,
     }
 }
 
@@ -5845,22 +5703,6 @@ pub(super) fn read_window(
     }
 }
 
-/// Issue #579 part 4: a selector's arm — `Level` exactly where
-/// [`routed_series`] routes it, `Raw` everywhere else.
-fn arm_of(
-    sel: &SelectorSpec,
-    p: &pulsus_promql::PlanParams,
-    routing: Option<&(std::sync::Arc<super::rollup::Levels>, i64)>,
-) -> super::grouped::Arm {
-    match routing {
-        Some((levels, res)) if super::rollup::eligible(sel) => {
-            super::rollup::route(sel, p, levels, *res)
-                .map_or(super::grouped::Arm::Raw, super::grouped::Arm::Level)
-        }
-        _ => super::grouped::Arm::Raw,
-    }
-}
-
 /// Issue #18 part B: a routed selector's `rollup_route` explain stage.
 fn push_rollup_route(
     e: &mut PlanExplain,
@@ -5972,6 +5814,8 @@ struct LevelSide {
     table: String,
     res_ms: i64,
     window: (i64, i64),
+    /// Issue #836: the shard count its built point is taken over.
+    shards: u32,
 }
 
 /// Issue #579 part 4: the node a [`PushSide`] list is staged for: shape A
@@ -6177,36 +6021,14 @@ enum SelectorFetchPlan {
     Rollup(Box<RollupFetch>),
 }
 
-/// Issue #18 follow-up, R4: where routing is decided. A selector that is
-/// eligible and fits a level of width at most `res` routes, however the
-/// label cache resolved its series: from the cache's list, or by the
-/// fallback's series statement. Otherwise the resolution is handed back
-/// for the raw route.
-fn routed_series(
-    sel: &SelectorSpec,
-    p: &pulsus_promql::PlanParams,
-    levels: &super::rollup::Levels,
-    res: i64,
-    resolution: LabelledResolution,
-) -> Result<(super::rollup::Route, RollupSeries), LabelledResolution> {
-    if !super::rollup::eligible(sel) {
-        return Err(resolution);
-    }
-    let Some(route) = super::rollup::route(sel, p, levels, res) else {
-        return Err(resolution);
-    };
-    let series = match resolution {
+/// Issue #18 follow-up, R4: how a routed selector's series are known,
+/// however the label cache resolved them: from the cache's list, or by the
+/// fallback's series statement.
+fn rollup_series(resolution: LabelledResolution) -> RollupSeries {
+    match resolution {
         LabelledResolution::Series(pairs) => RollupSeries::Known(pairs),
         LabelledResolution::SqlFallback { sql, .. } => RollupSeries::Resolve(sql),
-    };
-    Ok((route, series))
-}
-
-/// Issue #18 follow-up, R4: how a routed selector's series are known,
-/// from its resolution.
-#[allow(dead_code)]
-fn rollup_series(_resolution: LabelledResolution) -> RollupSeries {
-    RollupSeries::Known(Vec::new())
+    }
 }
 
 /// Issue #18 follow-up, R4: how a routed selector's series are known.
@@ -10824,8 +10646,10 @@ mod instant_routing_tests {
     /// `rate(x[5m])` is under the first switch point (3 h); `increase(x[30d])`
     /// is past 7 days (2 h) and under 90 days (1 d); `increase(x[30d]) / x`
     /// has a selector with no range, which counts 0.
-    #[test]
-    fn an_instant_query_routes_only_for_a_long_range() {
+    #[tokio::test]
+    async fn an_instant_query_routes_only_for_a_long_range() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
         // A UTC midnight, on every level's grid.
         let t = 1_788_825_600_000;
         let p = MetricQueryParams {
@@ -10834,13 +10658,27 @@ mod instant_routing_tests {
             step_ms: 0,
             peer_view: None,
         };
+        let a = StubServer::start(Mode::Code(60));
+        let slot = super::super::rollup::LevelSlot::new();
+        slot.set((*defaults()).clone());
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
+        )
+        .with_rollup_levels(std::sync::Arc::new(slot));
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         let got = |q: &str| {
-            let plan = pulsus_promql::plan(
-                &pulsus_promql::parse(q).unwrap(),
-                p.plan_params(true, pulsus_promql::DEFAULT_LOOKBACK_MS),
-            )
-            .unwrap();
-            request_grid_routing(&plan, &p, Some(defaults()), None).map(|(_, res)| res)
+            let expr = pulsus_promql::parse(q).unwrap();
+            let front = e.compile_front(&tenant, &expr, &p, MemoryMode::Off);
+            front
+                .planned
+                .expect("plans")
+                .grid_routing
+                .map(|(_, res)| res)
         };
         assert_eq!(got("rate(x[5m])"), None, "rate(x[5m])");
         assert_eq!(got("increase(x[30d])"), Some(7_200_000), "increase(x[30d])");

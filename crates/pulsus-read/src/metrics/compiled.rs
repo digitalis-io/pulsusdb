@@ -1,9 +1,80 @@
-//! Issue #989 step 2.1: one evaluated grid compiles once.
+//! Issue #989 step 2.1: one evaluated grid compiles once: one planner
+//! call, one level-list read, one range width, the memory route's verdict
+//! before its slot, the clock, and stage R ([`super::route`]).
 
+use std::sync::Arc;
+
+use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{PromqlError, QueryPlan};
 
-use super::exec::MetricQueryParams;
+use super::exec::{MetricQueryParams, MetricsEngine};
+use super::labels::Access;
+use super::promql_recent::{Decline, Kind, Outcome, Prechecked, RecentRoute};
+use super::rollup::Levels;
+use super::route::Route;
+use crate::logql::error::ReadError;
+
+/// How a compile treats the memory route.
+pub(super) enum MemoryMode<'r> {
+    /// No memory route, or an explained request.
+    Off,
+    /// The route serves the request when it can.
+    Serve(&'r Arc<RecentRoute>),
+    /// Explain-only: what the route would do, nothing counted.
+    Preview {
+        route: &'r Arc<RecentRoute>,
+        stats: bool,
+    },
+}
+
+/// The memory route's verdict before its slot, made once.
+pub(super) enum MemoryGate {
+    Off,
+    NoSelector,
+    Declined(Outcome),
+    Refused(ReadError),
+    Candidate(Prechecked),
+}
+
+/// The compile's first pass: what both the memory route and storage read.
+pub(super) struct Front<'q> {
+    /// The evaluated grid: the request's, or a read cache tail's.
+    pub grid: &'q MetricQueryParams,
+    /// `Instant` when `grid.step_ms == 0`; kept when planning fails.
+    pub kind: Kind,
+    /// Stage R's memory verdict, made once (design part 1 §4.2).
+    pub memory: MemoryGate,
+    pub planned: Result<Planned<'q>, ReadError>,
+}
+
+/// The one plan of an evaluated grid and the routing inputs read with it.
+pub(super) struct Planned<'q> {
+    /// The whole request (issue #810, D14), else the evaluated grid.
+    #[allow(dead_code)] // the width is chosen from it; step 2.2 reads it
+    pub whole: &'q MetricQueryParams,
+    /// The planner's output; never rounded.
+    pub plan: QueryPlan,
+    /// The one level-list read; `None` with no levels.
+    pub levels: Option<Arc<Levels>>,
+    /// The range width the whole request's span chooses on the grid's step.
+    pub width: Option<i64>,
+    /// Issue #18: the request grid's routing: an instant query's by its
+    /// smallest selector range (issue #810, D5), else `width`.
+    pub grid_routing: Option<(Arc<Levels>, i64)>,
+}
+
+/// One evaluated grid, compiled.
+pub(super) struct CompiledQuery<'q> {
+    pub grid: &'q MetricQueryParams,
+    /// Read once; #987's retry reads it.
+    pub now_ms: i64,
+    /// The planned plan: the routing-off view (D9).
+    pub raw_plan: QueryPlan,
+    /// `raw_plan`, rounded or ranged at the lattice by stage R.
+    pub plan: QueryPlan,
+    pub route: Route,
+}
 
 /// The only planner call in the metrics read path.
 pub(super) fn plan_query(
@@ -15,6 +86,158 @@ pub(super) fn plan_query(
     #[cfg(test)]
     plan_probe::CALLS.with(|c| c.set(c.get() + 1));
     pulsus_promql::plan(expr, p.plan_params(experimental, lookback_ms))
+}
+
+impl MetricsEngine {
+    /// The first pass of `expr` over `p`: its plan, the routing inputs and
+    /// the memory route's verdict before its slot.
+    pub(super) fn compile_front<'q>(
+        &'q self,
+        tenant: &Tenant,
+        expr: &Expr,
+        p: &'q MetricQueryParams,
+        mode: MemoryMode<'_>,
+    ) -> Front<'q> {
+        let kind = if p.step_ms == 0 {
+            Kind::Instant
+        } else {
+            Kind::Range
+        };
+        let planned = plan_query(
+            expr,
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        )
+        .map(|plan| self.planned(p, plan))
+        .map_err(ReadError::from);
+        let memory = self.memory_gate(tenant, p, kind, &planned, mode);
+        Front {
+            grid: p,
+            kind,
+            memory,
+            planned,
+        }
+    }
+
+    /// The level list, read once, and the widths chosen from it.
+    fn planned<'q>(&'q self, p: &'q MetricQueryParams, plan: QueryPlan) -> Planned<'q> {
+        let levels = self
+            .rollup_levels
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .filter(|l| !l.levels.is_empty());
+        let whole = self.request.as_ref().unwrap_or(p);
+        let width = levels.as_ref().and_then(|lv| {
+            super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
+        });
+        let grid_routing = levels.as_ref().and_then(|lv| {
+            let res = if p.step_ms == 0 {
+                super::rollup::instant_resolution(&plan, lv)
+            } else {
+                width
+            };
+            res.map(|res| (Arc::clone(lv), res))
+        });
+        Planned {
+            whole,
+            plan,
+            levels,
+            width,
+            grid_routing,
+        }
+    }
+
+    /// The memory route's verdict before its slot, in each mode's order.
+    fn memory_gate(
+        &self,
+        tenant: &Tenant,
+        p: &MetricQueryParams,
+        kind: Kind,
+        planned: &Result<Planned<'_>, ReadError>,
+        mode: MemoryMode<'_>,
+    ) -> MemoryGate {
+        let (route, preview, stats) = match mode {
+            MemoryMode::Off => return MemoryGate::Off,
+            MemoryMode::Serve(route) => (route, false, false),
+            MemoryMode::Preview { route, stats } => (route, true, stats),
+        };
+        let planned = match planned {
+            Err(_) if stats => return MemoryGate::Declined(Outcome::Request),
+            Err(_) => return MemoryGate::Declined(Outcome::Error),
+            Ok(planned) => planned,
+        };
+        if planned.plan.selectors.is_empty() {
+            return MemoryGate::NoSelector;
+        }
+        if stats {
+            return MemoryGate::Declined(Outcome::Request);
+        }
+        // 3 (Q2): a request today's routing reads at a level.
+        if planned.grid_routing.is_some() {
+            return MemoryGate::Declined(Outcome::Rollup);
+        }
+        let access = if preview {
+            Access::Preview
+        } else {
+            self.access
+        };
+        let pre = match self.recent_prechecks(route, tenant, &planned.plan, p, kind, access) {
+            Ok(pre) => pre,
+            Err(Decline::Out(outcome)) => return MemoryGate::Declined(outcome),
+            Err(Decline::Refused(e)) => return MemoryGate::Refused(e),
+        };
+        if !preview {
+            return MemoryGate::Candidate(pre);
+        }
+        // Preview: the resolution too, with the route and the tenant in hand.
+        match self.recent_resolve(
+            route,
+            tenant,
+            &planned.plan,
+            &pre.name_match,
+            pre.floor,
+            kind,
+            Access::Preview,
+        ) {
+            Ok(_) => MemoryGate::Candidate(pre),
+            Err(Decline::Out(outcome)) => MemoryGate::Declined(outcome),
+            Err(Decline::Refused(_)) => MemoryGate::Declined(Outcome::Error),
+        }
+    }
+
+    /// Stage R over `grid`'s plan, and the clock.
+    pub(super) fn compile<'q>(
+        &self,
+        grid: &'q MetricQueryParams,
+        planned: Planned<'q>,
+    ) -> CompiledQuery<'q> {
+        let now_ms = self.now_ms();
+        let mut plan = planned.plan.clone();
+        let route = super::route::decide(
+            &planned,
+            grid,
+            &mut plan,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        );
+        CompiledQuery {
+            grid,
+            now_ms,
+            raw_plan: planned.plan,
+            plan,
+            route,
+        }
+    }
+
+    /// The clock a compile reads.
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(n) = self.fixed_now_ms {
+            return n;
+        }
+        super::refresh::now_unix_ms()
+    }
 }
 
 /// Tests only: the [`plan_query`] calls on this thread.

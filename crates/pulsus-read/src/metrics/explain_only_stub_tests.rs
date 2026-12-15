@@ -1241,7 +1241,7 @@ mod split_lookup {
                 .stages
                 .iter()
                 .filter(|s| s.name == "series_resolution")
-                .map(|s| s.note.clone().unwrap_or_default())
+                .map(|s| format!("{} {}", s.sql, s.note.clone().unwrap_or_default()))
                 .collect();
             let noted = notes
                 .iter()

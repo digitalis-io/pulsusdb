@@ -448,6 +448,18 @@ pub fn round_counter_range(
     {
         return None;
     }
+    rounded_counter_range(sel, p, levels, res)
+}
+
+/// Issue #989 step 2.1: [`round_counter_range`] for a selector its caller
+/// has already found to be an eligible counter of a range query with no
+/// level at its range.
+pub(crate) fn rounded_counter_range(
+    sel: &SelectorSpec,
+    p: &PlanParams,
+    levels: &Levels,
+    res: i64,
+) -> Option<i64> {
     let r = i128::from(sel.range_ms?);
     let fit: Vec<i128> = levels
         .levels
@@ -509,6 +521,36 @@ pub fn lattice_with(
     levels: &Levels,
     width: i64,
 ) -> Option<Lattice> {
+    lattice_grid(
+        plan,
+        p,
+        levels,
+        width,
+        &mut super::route::Routes::new(levels),
+    )
+    .map(|(l, _)| l)
+}
+
+/// Issue #989 step 2.1: what a lattice attempt computed, kept for the read:
+/// the first bucket `g0`, the evaluated grid's last step, and each
+/// selector's range at the bucket ends and its route, by position.
+#[derive(Debug, Clone)]
+pub(crate) struct LatticeGrid {
+    pub start_ms: i64,
+    pub t_last_ms: i64,
+    pub ranges: Vec<Option<i64>>,
+    pub routes: Vec<Route>,
+}
+
+/// Issue #989 step 2.1: [`lattice_with`], each selector's route asked
+/// through `routes`, and its grid kept.
+pub(crate) fn lattice_grid(
+    plan: &QueryPlan,
+    p: &MetricQueryParams,
+    levels: &Levels,
+    width: i64,
+    routes: &mut super::route::Routes<'_>,
+) -> Option<(Lattice, LatticeGrid)> {
     if p.step_ms <= 0 {
         return None;
     }
@@ -545,14 +587,27 @@ pub fn lattice_with(
             ..plan.params
         },
     };
-    let fits = plan.selectors.iter().all(|sel| {
+    let mut ranges = Vec::with_capacity(plan.selectors.len());
+    let mut fitted = Vec::with_capacity(plan.selectors.len());
+    for sel in &plan.selectors {
         let mut s = sel.clone();
-        if let Some(r) = lattice_range(sel, levels, width) {
+        let range = lattice_range(sel, levels, width);
+        if let Some(r) = range {
             s.range_ms = Some(r);
         }
-        eligible(&s) && route(&s, &epp, levels, width).is_some()
-    });
-    fits.then_some(Lattice { width, until_ms })
+        if !eligible(&s) {
+            return None;
+        }
+        fitted.push(routes.route_once(&s, &epp, width)?);
+        ranges.push(range);
+    }
+    let grid = LatticeGrid {
+        start_ms: i64::try_from(g0).ok()?,
+        t_last_ms: i64::try_from(t_last).ok()?,
+        ranges,
+        routes: fitted,
+    };
+    Some((Lattice { width, until_ms }, grid))
 }
 
 /// Plan section 3 and issue #18 follow-up R3: the largest level of width
