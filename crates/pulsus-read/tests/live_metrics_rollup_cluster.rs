@@ -1387,6 +1387,103 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
     assert!(failures.is_empty(), "E2:\n{}", failures.join("\n"));
 }
 
+/// **U2-6 (issue #989 step 2.1): the built point is taken over every
+/// shard the level list counts.** E2's fixture, then shard 2's run rows
+/// deleted: with no run row on one shard the built point is the read's
+/// window start, so `sum(rate(m[5m]))` over E2's grid answers no step,
+/// pushed and in process, one statement each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shard_with_no_run_row_answers_no_step() {
+    if skipping() {
+        return;
+    }
+    let f = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_s21_u26"),
+        &[],
+        true,
+    )
+    .await;
+    let fp = fp_of(0);
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+             SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', {fp}, \
+                    toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
+             FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h",
+            lo = f.lo
+        ),
+    )
+    .await;
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {fp}, \
+                    toInt64({lo}) + toInt64(i) * 15000 + 2000, toFloat64(i) \
+             FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(1, {}) AS b)",
+            (f.hi - f.lo) / 15_000 - 1,
+            lo = f.lo
+        ),
+    )
+    .await;
+    let behind = f.hi - 20 * MIN;
+    build_level_to(&f, behind).await;
+    exec(&f.shard1, &first_level_insert(&f.ctx, behind, f.hi)).await;
+    exec(
+        &f.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
+    )
+    .await;
+    exec(
+        &f.shard2,
+        &format!(
+            "ALTER TABLE {}.metric_samples_60s DELETE WHERE kind = 1 SETTINGS mutations_sync = 2",
+            f.db
+        ),
+    )
+    .await;
+    let (cache, slot) = warm(&f).await;
+    let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+    let p = MetricQueryParams {
+        start_ms: f.hi - 8 * HOUR,
+        end_ms: f.hi,
+        step_ms: MIN,
+        peer_view: None,
+    };
+    let mut failures = Vec::new();
+    for push in [true, false] {
+        let comment = format!(
+            "{}_u26_{}_{}",
+            f.db,
+            u8::from(push),
+            chrono::Utc::now().timestamp_millis()
+        );
+        let e = level_engine(&f, &cache, &slot, push, Some(&comment)).await;
+        let (r, _) = e
+            .query(&tenant, &parse("sum(rate(m[5m]))").expect("parse"), &p)
+            .await
+            .expect("the panel");
+        let sent = statements(&f.shard1, &comment).await;
+        if sent.len() != 1 {
+            failures.push(format!("push {push}: {} statements", sent.len()));
+        }
+        let points: usize = cells(&r).values().map(Vec::len).sum();
+        if points != 0 {
+            failures.push(format!("push {push}: {points} points, want none"));
+        }
+    }
+    exec(
+        &f.bootstrap,
+        &format!(
+            "DROP DATABASE IF EXISTS {} ON CLUSTER '{CLUSTER_NAME}' SYNC",
+            f.db
+        ),
+    )
+    .await;
+    assert!(failures.is_empty(), "U2-6:\n{}", failures.join("\n"));
+}
+
 /// **T28 (issue #810): an unlisted selector reads on two shards**: a label
 /// cache never refreshed, so the selector's lookup reads its series under
 /// the settings a nested series read needs, then one statement reads them

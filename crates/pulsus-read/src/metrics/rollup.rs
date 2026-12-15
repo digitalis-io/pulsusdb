@@ -558,6 +558,8 @@ pub fn lattice_with(
 /// Plan section 3 and issue #18 follow-up R3: the largest level of width
 /// at most `res` that the selector's time and range fit, or `None`.
 pub fn route(sel: &SelectorSpec, p: &PlanParams, levels: &Levels, res: i64) -> Option<Route> {
+    #[cfg(test)]
+    route_probe::CALLS.with(|c| c.set(c.get() + 1));
     let use_ = sel.rollup_use?;
     if excluded(sel) {
         return None;
@@ -1249,6 +1251,15 @@ pub fn column_of(use_: RollupUse) -> &'static str {
 /// delay read included: a `log_comment` naming the task.
 pub(crate) fn level_settings() -> QuerySettings {
     QuerySettings::new().set("log_comment", "background:rollup-levels")
+}
+
+/// Issue #989 step 2.1, tests only: the [`route`] evaluations on this
+/// thread.
+#[cfg(test)]
+pub(crate) mod route_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 }
 
 #[cfg(test)]

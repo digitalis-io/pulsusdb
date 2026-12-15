@@ -908,9 +908,11 @@ impl MetricsEngine {
         } else {
             Kind::Range
         };
-        let plan = pulsus_promql::plan(
+        let plan = super::compiled::plan_query(
             expr,
-            p.plan_params(self.config.experimental_functions, self.lookback_ms),
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
         );
         if plan.as_ref().is_ok_and(|plan| plan.selectors.is_empty()) {
             return Memory::NoSelector;
@@ -1276,9 +1278,11 @@ impl MetricsEngine {
             Err(e)
         };
         // 0: the plan, with the engine's own parameters.
-        let plan = match pulsus_promql::plan(
+        let plan = match super::compiled::plan_query(
             expr,
-            p.plan_params(self.config.experimental_functions, self.lookback_ms),
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
         ) {
             Ok(plan) => plan,
             Err(e) => return fail(e.into()),

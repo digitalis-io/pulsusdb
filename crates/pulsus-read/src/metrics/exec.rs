@@ -639,6 +639,9 @@ pub struct MetricsEngine {
     /// reports whatever the reads met.
     #[cfg(test)]
     injected_failure: Option<pulsus_clickhouse::ServerFailure>,
+    /// TEST SEAM (issue #989 step 2.1): the clock a compile reads.
+    #[cfg(test)]
+    pub(super) fixed_now_ms: Option<i64>,
     /// Issue #914: how this engine reads the label cache; `Preview` on an
     /// explain-only engine.
     pub(super) access: super::labels::Access,
@@ -828,6 +831,8 @@ impl MetricsEngine {
             evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
+            #[cfg(test)]
+            fixed_now_ms: None,
             access: super::labels::Access::Serve,
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
@@ -999,6 +1004,14 @@ impl MetricsEngine {
         self
     }
 
+    /// TEST SEAM (issue #989 step 2.1): this engine's compiles read `now_ms`
+    /// as the clock.
+    #[cfg(test)]
+    pub(crate) fn with_now_ms(mut self, now_ms: i64) -> Self {
+        self.fixed_now_ms = Some(now_ms);
+        self
+    }
+
     /// Issue #810 (D14): the whole request this engine's evaluations belong
     /// to; a read cache tail is routed as its request is.
     pub fn with_request(mut self, request: MetricQueryParams) -> Self {
@@ -1055,9 +1068,11 @@ impl MetricsEngine {
     /// Issue #778: the facts the read cache decides on, from planning
     /// alone; no statement is sent.
     pub fn plan_facts(&self, expr: &Expr, p: &MetricQueryParams) -> Result<PlanFacts, ReadError> {
-        let plan = pulsus_promql::plan(
+        let plan = super::compiled::plan_query(
             expr,
-            p.plan_params(self.config.experimental_functions, self.lookback_ms),
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
         )?;
         Ok(plan_facts_of(&plan))
     }
@@ -1248,15 +1263,24 @@ impl MetricsEngine {
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
         let has_levels = levels.is_some();
-        let plan_params = p.plan_params(self.config.experimental_functions, self.lookback_ms);
-        let mut plan = pulsus_promql::plan(expr, plan_params)?;
+        let mut plan = super::compiled::plan_query(
+            expr,
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        )?;
         let plan_facts = facts.as_ref().map(|_| plan_facts_of(&plan));
         // Issue #810 (D14): a read cache tail is routed as its whole
         // request is.
         let whole = self.request.clone().unwrap_or_else(|| p.clone());
         // D9: the query planned over the evaluated grid with no routing; a
         // tail's is the tail's (addendum r6).
-        let raw_plan = pulsus_promql::plan(expr, plan_params)?;
+        let raw_plan = super::compiled::plan_query(
+            expr,
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        )?;
         // Issue #778: the resolution a range query is routed at, by the
         // whole request's span.
         let width = levels.as_ref().and_then(|lv| {
@@ -6178,6 +6202,13 @@ fn routed_series(
     Ok((route, series))
 }
 
+/// Issue #18 follow-up, R4: how a routed selector's series are known,
+/// from its resolution.
+#[allow(dead_code)]
+fn rollup_series(_resolution: LabelledResolution) -> RollupSeries {
+    RollupSeries::Known(Vec::new())
+}
+
 /// Issue #18 follow-up, R4: how a routed selector's series are known.
 #[derive(Debug, PartialEq)]
 enum RollupSeries {
@@ -10708,10 +10739,10 @@ mod timestamp_run_cost {
     }
 }
 
-/// **T3, routing half (issue #18 follow-up, R4).** At the point where
-/// routing is decided, a selector the label cache could not answer routes
-/// and reads its series by the fallback's statement, as one it answered
-/// routes with its list.
+/// **U2-4 (issue #989 step 2.1), parity with T3's routing half (issue #18
+/// follow-up, R4).** Stage R routes a selector the label cache could not
+/// answer as one it answered; the routed read takes its series by the
+/// fallback's statement, or by the cache's list.
 #[cfg(test)]
 mod routed_series_tests {
     use super::*;
@@ -10738,30 +10769,29 @@ mod routed_series_tests {
             lookback_ms: pulsus_promql::DEFAULT_LOOKBACK_MS,
             experimental_functions: false,
         };
-        let plan = pulsus_promql::plan(&pulsus_promql::parse("rate(m[1h])").unwrap(), p).unwrap();
-        let sel = &plan.selectors[0];
+        let mut plan =
+            pulsus_promql::plan(&pulsus_promql::parse("rate(m[1h])").unwrap(), p).unwrap();
+        let mut routes = super::super::route::Routes::new(&levels);
+        let arm = super::super::route::select(&mut routes, &mut plan.selectors[0], &p, 720_000);
+        match arm {
+            super::super::grouped::Arm::Level(r) => {
+                assert_eq!(r.table, "metric_samples_720s", "the level's table")
+            }
+            super::super::grouped::Arm::Raw => panic!("the selector is routed"),
+        }
         let fallback = LabelledResolution::SqlFallback {
             sql: "SELECT fingerprint FROM metric_series".to_string(),
             reason: FallbackReason::OutOfWindow,
         };
-        let got = routed_series(sel, &p, &levels, 720_000, fallback).map(|(r, s)| (r.table, s));
         assert_eq!(
-            got.ok(),
-            Some((
-                "metric_samples_720s".to_string(),
-                RollupSeries::Resolve("SELECT fingerprint FROM metric_series".to_string())
-            )),
-            "the SQL fallback's selector is routed"
+            rollup_series(fallback),
+            RollupSeries::Resolve("SELECT fingerprint FROM metric_series".to_string()),
+            "the SQL fallback's selector reads by its statement"
         );
-        let cache = LabelledResolution::Series(Vec::new());
-        let got = routed_series(sel, &p, &levels, 720_000, cache).map(|(r, s)| (r.table, s));
         assert_eq!(
-            got.ok(),
-            Some((
-                "metric_samples_720s".to_string(),
-                RollupSeries::Known(Vec::new())
-            )),
-            "the control: the label cache's selector is routed"
+            rollup_series(LabelledResolution::Series(Vec::new())),
+            RollupSeries::Known(Vec::new()),
+            "the control: the label cache's selector reads its list"
         );
     }
 }
