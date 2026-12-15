@@ -1212,6 +1212,29 @@ mod split_lookup {
         assert!(!since(&a, before).is_empty(), "the storage path ran");
     }
 
+    /// **U2-8 (code review r1, finding 5)**: an evaluation tries the memory
+    /// route its compile chose to serve, and no other: an engine with no
+    /// route of its own still dispatches the compiled verdict, which counts
+    /// the decline on that route.
+    #[tokio::test]
+    async fn u2_8_the_compiled_route_dispatches_the_memory_verdict() {
+        let (a, _b, t, c, before) = setup().await;
+        let route = memory_route(T - HOUR);
+        let e = engine_over(&a, c, metrics_config()).await;
+        let expr = pulsus_promql::parse(r#"{job="x"}"#).expect("parses");
+        let p = instant(T);
+        let front = e.compile_front(
+            &t,
+            &expr,
+            &p,
+            super::super::compiled::MemoryMode::Serve(&route),
+        );
+        let _ = e.query_inner_facts(&t, front, None, None).await;
+        assert_eq!(route.outcome_total(Outcome::Resolution), 1);
+        assert_eq!(e.recent_outcome(), Some(Outcome::Resolution));
+        assert!(!since(&a, before).is_empty(), "the storage path ran");
+    }
+
     /// **U2-2**: #987's retry reads the compile's clock: a window ending
     /// after it is listed by the cache, one ending at it sends statement 1.
     #[tokio::test(flavor = "multi_thread")]
@@ -1236,12 +1259,13 @@ mod split_lookup {
                 .expect("lists");
             let sent: Vec<String> = answer.statements.into_iter().map(|s| s.sql).collect();
             assert_eq!(sent.len(), 1, "now {n}: {sent:#?}");
+            // The stage's text, where the base writes it: its `sql` field.
             let notes: Vec<String> = answer
                 .explain
                 .stages
                 .iter()
                 .filter(|s| s.name == "series_resolution")
-                .map(|s| format!("{} {}", s.sql, s.note.clone().unwrap_or_default()))
+                .map(|s| s.sql.clone())
                 .collect();
             let noted = notes
                 .iter()

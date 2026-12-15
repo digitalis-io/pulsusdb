@@ -356,6 +356,8 @@ mod tests {
                  `with_rollup_levels`, `levels_id` and `resolution_ms`"
             ));
         }
+        // Code review r1, finding 6: the request's kind is decided once.
+        expect("compiled.rs", &compiled, "step_ms == 0", 1);
         expect("promql_recent.rs", &recent, "rollup_levels", 0);
         expect("promql_recent.rs", &recent, "instant_resolution(", 0);
         let prechecks =

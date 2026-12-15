@@ -1239,7 +1239,7 @@ impl MetricsEngine {
         }
     }
 
-    async fn query_inner_facts(
+    pub(super) async fn query_inner_facts(
         &self,
         tenant: &Tenant,
         front: Front<'_>,
