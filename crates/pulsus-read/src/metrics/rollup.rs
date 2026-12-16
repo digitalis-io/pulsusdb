@@ -998,6 +998,37 @@ pub struct RoutedRow {
     pub shard: u32,
 }
 
+/// Issue #989 step 5.1: the routed statement's arms, one predicate each.
+/// TESTS-FIRST STUB.
+pub fn routed_is_level(_row: &RoutedRow) -> bool {
+    false
+}
+
+/// TESTS-FIRST STUB.
+pub fn routed_is_run(_row: &RoutedRow) -> bool {
+    false
+}
+
+/// TESTS-FIRST STUB.
+pub fn routed_is_raw_hist(_row: &RoutedRow) -> bool {
+    false
+}
+
+/// TESTS-FIRST STUB.
+pub fn routed_is_labels(_row: &RoutedRow) -> bool {
+    false
+}
+
+/// TESTS-FIRST STUB.
+pub fn routed_is_raw_float(_row: &RoutedRow) -> bool {
+    false
+}
+
+/// TESTS-FIRST STUB.
+pub fn routed_is_hist_n(_row: &RoutedRow) -> bool {
+    false
+}
+
 /// One data row of a level, as a routed statement's level arm returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Row, Serialize, Deserialize)]
 pub struct LevelRow {

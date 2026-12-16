@@ -1,0 +1,691 @@
+//! Issue #989 step 5.1: each planned statement carries its charge rule, and
+//! each row distinction has one classifier (design part 1 §4.4: "Each
+//! statement in the plan carries a `ChargeRule`, set by its shape; the
+//! executor applies it while draining").
+//!
+//! A statement's caller builds one [`Meter`] from the statement's rule and
+//! the request's [`SampleBudget`]; the one charged drain
+//! (`dispatch::drain_charged`) borrows it and asks each row's
+//! [`Metered::take`] for its class, which charges where the base charged.
+
+use super::exec::{SampleBudget, StatementGuard, StatementProbe};
+use super::grouped_rows::{GroupedCountRow, GroupedRunRow, KeyedAggRow, RangeAggRow};
+use super::rollup::RoutedRow;
+use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
+use crate::logql::error::ReadError;
+
+/// What a statement's rows are charged by, set where it is planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChargeRule {
+    /// Every row, once.
+    Every,
+    /// A labelled read: its sample rows, never its label or ID-count rows.
+    SampleArms,
+    /// A routed read: level points and raw samples, never a run, label or
+    /// `hist_n` row.
+    Routed,
+    /// A routed statement read again raw: its raw samples.
+    RoutedRaw,
+    /// A keyed level statement: its data and sentinel rows, never a key row.
+    KeyedValues,
+    /// Statement R's runs: a pushed node's runs, or a declined one's counts.
+    MemRuns { grid_n: u32 },
+    /// Statement R's range rows: the data rows, and the histogram count once
+    /// the series count shows `0 < n <= cap`.
+    RangeSentinels { cap: u64 },
+    /// The merged listed read: each delivered copy, by its `CopyCharger`.
+    PerCopy,
+}
+
+/// One statement's charging: its rule, the budget, and the rule's state.
+/// Built and owned by the statement's caller; the drain borrows it
+/// mutably; the caller reads it after the drain.
+pub(super) struct Meter<'a> {
+    rule: ChargeRule,
+    budget: &'a SampleBudget,
+    /// `RangeSentinels`: the series count, once its row arrived.
+    series_n: Option<u64>,
+    /// `RangeSentinels`: the histogram count arrived before the series
+    /// count, and is not charged yet.
+    hist_waiting: bool,
+}
+
+impl<'a> Meter<'a> {
+    pub(super) fn new(rule: ChargeRule, budget: &'a SampleBudget) -> Self {
+        Meter {
+            rule,
+            budget,
+            series_n: None,
+            hist_waiting: false,
+        }
+    }
+
+    /// `RangeSentinels`: the series count its sentinel carried, if it came.
+    pub(super) fn series_n(&self) -> Option<u64> {
+        self.series_n
+    }
+
+    /// `PerCopy` only, checked here once, before the drain. The charger
+    /// borrows the budget, not the meter, so the caller holds it while the
+    /// drain borrows the meter.
+    pub(super) fn copy_charger(&self) -> Result<CopyCharger<'a>, ReadError> {
+        match self.rule {
+            ChargeRule::PerCopy => Ok(CopyCharger {
+                budget: self.budget,
+            }),
+            rule => Err(not_taken(rule, "a merged read's copies")),
+        }
+    }
+
+    /// The budget, for a test row type's own `take`.
+    #[cfg(test)]
+    pub(super) fn budget(&self) -> &'a SampleBudget {
+        self.budget
+    }
+
+    /// The rule, for a test row type's own `take`.
+    #[cfg(test)]
+    pub(super) fn rule(&self) -> ChargeRule {
+        self.rule
+    }
+}
+
+/// A row type a charged collector reads. `take` is one `match` on the
+/// meter's rule; each arm runs that rule's classifier and charges where the
+/// base charged. A rule the row type does not take is an error.
+pub(super) trait Metered: Sized {
+    type Class: Copy;
+    fn take(&self, meter: &mut Meter<'_>) -> Result<Self::Class, ReadError>;
+}
+
+/// The merged read's per-copy charge, called at each copy's delivery.
+pub(super) struct CopyCharger<'a> {
+    budget: &'a SampleBudget,
+}
+
+impl CopyCharger<'_> {
+    #[inline]
+    pub(super) fn charge(&self) -> Result<(), ReadError> {
+        self.budget.charge_one().map_err(ReadError::QueryTooBroad)
+    }
+}
+
+/// The in-flight statement probe's token (a test seam): neither `Copy` nor
+/// `Clone`, made only by `MetricsEngine::in_flight()`, moved by value into
+/// one charged dispatch call and held until its drain ends.
+pub(super) struct InFlight<'a>(#[allow(dead_code)] Option<StatementGuard<'a>>);
+
+impl<'a> InFlight<'a> {
+    /// Enters `probe` when one is installed; `None` in production.
+    pub(super) async fn enter(probe: Option<&'a StatementProbe>) -> InFlight<'a> {
+        InFlight(match probe {
+            Some(p) => Some(p.enter().await),
+            None => None,
+        })
+    }
+}
+
+/// A rule a row type does not take.
+fn not_taken(rule: ChargeRule, row: &str) -> ReadError {
+    ReadError::NamelessSelectorUnresolvable {
+        reason: format!("issue #989 step 5.1: the charge rule {rule:?} does not read {row}"),
+    }
+}
+
+/// A labelled read's or statement R's row, by what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LabelledClass {
+    /// Arm 4: the count of series IDs, in `t`.
+    IdCount(i64),
+    /// Arm 2: a series' label row.
+    Label,
+    /// A sample row.
+    Sample,
+    /// Arm 6: statement R's sentinel.
+    Sentinel,
+    /// Arm 5 at the extra grid index: a declined node's raw sample count.
+    Count(u64),
+    /// Arm 5: a run, charged unless its node was declined (`raw`).
+    Run { charged: bool },
+    /// Any other row on statement R's route.
+    Unexpected,
+}
+
+/// TESTS-FIRST STUB.
+pub(super) fn labelled_read_class(_row: &LabelledPairedRow) -> LabelledClass {
+    LabelledClass::Unexpected
+}
+
+/// TESTS-FIRST STUB.
+pub(super) fn mem_runs_class(_row: &LabelledPairedRow, _grid_n: u32) -> LabelledClass {
+    LabelledClass::Unexpected
+}
+
+impl Metered for LabelledPairedRow {
+    type Class = LabelledClass;
+    fn take(&self, _meter: &mut Meter<'_>) -> Result<LabelledClass, ReadError> {
+        Ok(LabelledClass::Unexpected)
+    }
+}
+
+impl Metered for RoutedRow {
+    type Class = ();
+    fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
+        Ok(())
+    }
+}
+
+impl Metered for KeyedAggRow {
+    type Class = super::grouped::KeyedClass;
+    fn take(&self, _meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
+        Ok(super::grouped::KeyedClass::Plain)
+    }
+}
+
+impl Metered for RangeAggRow {
+    type Class = super::grouped::RangeClass;
+    fn take(&self, _meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
+        Ok(super::grouped::RangeClass::Value)
+    }
+}
+
+impl Metered for PairedSampleRow {
+    type Class = ();
+    fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
+        Ok(())
+    }
+}
+
+/// Rows with no arm: `Every` charges each once.
+macro_rules! every_row {
+    ($($row:ty),*) => {$(
+        impl Metered for $row {
+            type Class = ();
+            fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
+                Ok(())
+            }
+        }
+    )*};
+}
+every_row!(
+    MultiSampleRow,
+    MultiHistSampleRow,
+    GroupedRunRow,
+    GroupedCountRow
+);
+
+#[cfg(test)]
+mod tests {
+    use pulsus_model::Fingerprint;
+
+    use super::super::exec::SampleBudget;
+    use super::super::grouped::{KeyedClass, RangeClass, RangeRows, keyed_class, range_class};
+    use super::super::grouped_rows::{KeyedAggRow, RangeAggRow};
+    use super::super::rollup::{
+        HistTuple, LabelledHistTuple, RoutedRow, routed_is_hist_n, routed_is_labels,
+        routed_is_level, routed_is_raw_float, routed_is_raw_hist, routed_is_run,
+    };
+    use super::super::sample_rows::{LabelledPairedRow, PairedSampleRow};
+    use super::*;
+
+    fn hist() -> HistTuple {
+        HistTuple {
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0,
+            count: 0,
+            sum: 0.0,
+            pos_span_offsets: Vec::new(),
+            pos_span_lengths: Vec::new(),
+            pos_bucket_deltas: Vec::new(),
+            neg_span_offsets: Vec::new(),
+            neg_span_lengths: Vec::new(),
+            neg_bucket_deltas: Vec::new(),
+            custom_values: Vec::new(),
+            counter_reset_hint: 0,
+        }
+    }
+
+    fn labelled(arm: u8, t: i64, v: f64, labels: Option<&str>) -> LabelledPairedRow {
+        LabelledPairedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(5),
+            t,
+            v,
+            h: labels
+                .map(|l| LabelledHistTuple {
+                    hist: hist(),
+                    labels: l.to_string(),
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    fn routed(arm: u8, fp: u128) -> RoutedRow {
+        RoutedRow {
+            arm,
+            fingerprint: Fingerprint::from_raw(fp),
+            t: 0,
+            t_last: 0,
+            last: 0.0,
+            min: 0.0,
+            max: 0.0,
+            sum: 0.0,
+            count: 0,
+            inc: 0.0,
+            flags: 0,
+            h: Vec::new(),
+            labels: String::new(),
+            shard: 0,
+        }
+    }
+
+    fn keyed(arm: u8) -> KeyedAggRow {
+        KeyedAggRow {
+            arm,
+            gx: 0,
+            gid: if arm == 1 {
+                vec![(String::new(), "hist_n".to_string())]
+            } else {
+                vec![("job".to_string(), "x".to_string())]
+            },
+            gi: 0,
+            agg: Some(1.0),
+        }
+    }
+
+    fn range(key: Option<&str>, agg: f64) -> RangeAggRow {
+        RangeAggRow {
+            gid: match key {
+                Some(k) => vec![(String::new(), k.to_string())],
+                None => vec![("job".to_string(), "x".to_string())],
+            },
+            gi: 0,
+            agg: Some(agg),
+        }
+    }
+
+    /// Each row's class under `rule`, and the budget's units after each.
+    fn takes<R: Metered>(rule: ChargeRule, rows: &[R]) -> Vec<(R::Class, u64)> {
+        let budget = SampleBudget::new(100);
+        let mut meter = Meter::new(rule, &budget);
+        rows.iter()
+            .map(|r| {
+                let before = budget.used();
+                let class = r.take(&mut meter).expect("the rule reads the row");
+                (class, budget.used() - before)
+            })
+            .collect()
+    }
+
+    /// **T5-2**: each distinction is tested in its one classifier, each
+    /// charge made in its one place, and each rule set where its statement
+    /// is planned.
+    #[test]
+    fn t5_2_each_decision_has_one_owner() {
+        use super::super::series::tests::{block, count, find, metrics_product};
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        // The line ranges of the blocks starting where `starts` holds.
+        let blocks = |lines: &Vec<String>, starts: &dyn Fn(&str) -> bool| -> Vec<(usize, usize)> {
+            (0..lines.len())
+                .filter(|&i| starts(lines[i].trim()))
+                .map(|i| (i, i + block(lines, i).len()))
+                .collect()
+        };
+        let fn_named = |names: &'static [&'static str]| {
+            move |l: &str| {
+                let l = l
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub(super) ")
+                    .trim_start_matches("pub ")
+                    .trim_start_matches("async ");
+                names.iter().any(|n| {
+                    l.starts_with(&format!("fn {n}(")) || l.starts_with(&format!("fn {n}<"))
+                })
+            }
+        };
+        let within =
+            |spans: &[(usize, usize)], i: usize| spans.iter().any(|&(a, b)| i >= a && i < b);
+        let mut failures = Vec::new();
+        // (a) the arm and sentinel tests, in the classifiers only.
+        const CLASSIFIERS: &[&str] = &[
+            "labelled_read_class",
+            "mem_runs_class",
+            "routed_is_level",
+            "routed_is_run",
+            "routed_is_raw_hist",
+            "routed_is_labels",
+            "routed_is_raw_float",
+            "routed_is_hist_n",
+            "keyed_class",
+            "range_class",
+            "paired_is_hist",
+        ];
+        let tests = [
+            ".arm ==",
+            "match row.arm",
+            "matches!(r.arm",
+            "is_series_sentinel(",
+            "is_histogram_sentinel(",
+            "is_hist_n_sentinel(",
+            "is_match_sentinel(",
+        ];
+        for (name, lines) in &files {
+            let owners = blocks(lines, &fn_named(CLASSIFIERS));
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim();
+                if t.starts_with("pub fn is_") || t.starts_with("fn is_") {
+                    continue;
+                }
+                if tests.iter().any(|tok| t.contains(tok)) && !within(&owners, i) {
+                    failures.push(format!("(a) {name}: `{t}` outside the classifiers"));
+                }
+            }
+        }
+        // (b) the budget is charged only by `take`, the copy charger and the
+        // budget itself.
+        for (name, lines) in &files {
+            let owners = blocks(lines, &|l: &str| {
+                l.starts_with("impl Metered for")
+                    || l.starts_with("macro_rules! every_row")
+                    || l.starts_with("impl CopyCharger")
+                    || l.starts_with("impl SampleBudget")
+            });
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim();
+                if (t.contains("charge_one(") || t.contains("charge_n(")) && !within(&owners, i) {
+                    failures.push(format!("(b) {name}: `{t}`"));
+                }
+            }
+        }
+        // (c) the charged dispatch entries and the probe, each in its one
+        // engine function.
+        let exec = file("exec.rs");
+        for (call, owner) in [
+            ("self.dispatch.fetch_rows_charged(", "fetch_charged"),
+            ("self.dispatch.fetch_each_charged(", "fetch_each_charged"),
+        ] {
+            let owners = blocks(exec, &|l: &str| {
+                l.starts_with(&format!("async fn {owner}<"))
+                    || l.starts_with(&format!("async fn {owner}("))
+            });
+            let hits: Vec<usize> = (0..exec.len())
+                .filter(|&i| exec[i].contains(call))
+                .collect();
+            if hits.len() != 1 || !hits.iter().all(|&i| within(&owners, i)) {
+                failures.push(format!(
+                    "(c) `{call}` at {hits:?}, want once in `fn {owner}`"
+                ));
+            }
+        }
+        let probe_owners = blocks(exec, &fn_named(&["in_flight", "with_statement_probe"]));
+        let probes: Vec<usize> = (0..exec.len())
+            .filter(|&i| exec[i].contains("self.statement_probe") && !within(&probe_owners, i))
+            .collect();
+        if !probes.is_empty() || !exec.iter().any(|l| l.contains("fn in_flight(")) {
+            failures.push(format!(
+                "(c) `self.statement_probe` outside `fn in_flight` at {probes:?}"
+            ));
+        }
+        // (d) no closure-era state.
+        for token in ["mem_cap", "fetch_rows_charging"] {
+            for (name, lines) in &files {
+                if count(lines, token) != 0 {
+                    failures.push(format!("(d) {name}: `{token}` {}", count(lines, token)));
+                }
+            }
+        }
+        if let Some(at) = find(exec, 0, |l| l.starts_with("async fn run_push(")) {
+            if count(block(exec, at), "RowFormat::") != 0 {
+                failures.push("(d) `run_push` chooses by `RowFormat::`".to_string());
+            }
+        }
+        // (e) no units callback; the drain takes each row's class.
+        for (name, lines) in &files {
+            if count(lines, "charge_units") != 0 {
+                failures.push(format!("(e) {name}: `charge_units`"));
+            }
+        }
+        let dispatch = file("dispatch.rs");
+        let drain = find(dispatch, 0, |l| {
+            l.starts_with("pub(crate) async fn drain_charged<")
+        })
+        .map(|at| count(block(dispatch, at), ".take("));
+        if drain != Some(1) {
+            failures.push(format!(
+                "(e) `drain_charged` calls `.take(` {drain:?} times, want 1"
+            ));
+        }
+        // (f) a rule is built only where its statement is planned (a
+        // `run_push` arm matches one, which builds none).
+        let setters = blocks(
+            exec,
+            &fn_named(&[
+                "charge",
+                "read_listed_together",
+                "stage_mem_push",
+                "stage_range_push",
+                "stage_pushed_node",
+                "fetch_grouped_runs",
+                "run_push",
+            ]),
+        );
+        for (name, lines) in &files {
+            if name == "charge.rs" {
+                continue;
+            }
+            let owners = if name == "exec.rs" {
+                setters.clone()
+            } else {
+                Vec::new()
+            };
+            for (i, l) in lines.iter().enumerate() {
+                if l.contains("ChargeRule::") && !within(&owners, i) {
+                    failures.push(format!("(f) {name}: `{}`", l.trim()));
+                }
+            }
+        }
+        // (g) the paired split's one predicate, called by `split_paired`.
+        let split = blocks(exec, &fn_named(&["split_paired"]));
+        let calls: Vec<usize> = (0..exec.len())
+            .filter(|&i| {
+                exec[i].contains("paired_is_hist(") && !exec[i].contains("fn paired_is_hist(")
+            })
+            .collect();
+        if calls.is_empty() || !calls.iter().all(|&i| within(&split, i)) {
+            failures.push(format!(
+                "(g) `paired_is_hist(` at {calls:?}, want in `split_paired`"
+            ));
+        }
+        // (h) the copy charger, made once in the merged read before its
+        // drain.
+        let merged = find(exec, 0, |l| l.contains("fn read_listed_together("));
+        let ok = merged.is_some_and(|at| {
+            let body = block(exec, at);
+            let made = body.iter().position(|l| l.contains("copy_charger("));
+            let drained = body.iter().position(|l| l.contains("fetch_each_charged"));
+            count(body, "copy_charger(") == 1 && made.zip(drained).is_some_and(|(m, d)| m < d)
+        });
+        if !ok || count(exec, "copy_charger(") != 1 {
+            failures.push(
+                "(h) `copy_charger(` is not made once, before the merged read's drain".to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T5-2:\n{}", failures.join("\n"));
+    }
+
+    /// **T5-1**: each rule's classes and charges, row by row, as the base
+    /// charged them.
+    #[test]
+    fn t5_1_each_rule_charges_where_the_base_charged() {
+        use LabelledClass::*;
+        // A labelled read: arms 0 to 4.
+        let rows: Vec<LabelledPairedRow> = (0..5)
+            .map(|arm| labelled(arm, 9, 1.0, (arm == 2).then_some("{}")))
+            .collect();
+        assert_eq!(
+            takes(ChargeRule::SampleArms, &rows),
+            vec![
+                (Sample, 1),
+                (Sample, 1),
+                (Label, 0),
+                (Sample, 1),
+                (IdCount(9), 0)
+            ]
+        );
+        // Statement R's runs.
+        let rows = vec![
+            labelled(6, 3, 2.0, Some("[]")),
+            labelled(5, 10 << 32, 7.0, Some("")),
+            labelled(5, 1 << 32, 1.0, Some("raw")),
+            labelled(5, 1 << 32, 1.0, Some("")),
+        ];
+        assert_eq!(
+            takes(ChargeRule::MemRuns { grid_n: 10 }, &rows),
+            vec![
+                (Sentinel, 0),
+                (Count(7), 7),
+                (Run { charged: false }, 0),
+                (Run { charged: true }, 1)
+            ]
+        );
+        // The routed read, and the read again raw by `Again::charge()`.
+        let rows = vec![
+            routed(0, 5),
+            routed(0, 0),
+            routed(1, 5),
+            routed(2, 5),
+            routed(3, 5),
+            routed(3, 0),
+            routed(4, 5),
+        ];
+        let units = |rule, rows: &[RoutedRow]| -> Vec<u64> {
+            takes(rule, rows).into_iter().map(|(_, n)| n).collect()
+        };
+        assert_eq!(units(ChargeRule::Routed, &rows), vec![1, 0, 1, 0, 1, 0, 0]);
+        let again = super::super::exec::Again::empty().charge();
+        assert_eq!(again, ChargeRule::RoutedRaw, "the read again's rule");
+        let raw = vec![routed(1, 5), routed(2, 5), routed(3, 5), routed(3, 0)];
+        assert_eq!(units(again, &raw), vec![1, 0, 1, 1]);
+        // Each routed predicate over arm 0 (level, run), 1, 2, 3 and 4.
+        let six = [
+            routed(0, 5),
+            routed(0, 0),
+            routed(1, 5),
+            routed(2, 5),
+            routed(3, 5),
+            routed(4, 5),
+        ];
+        let on = |p: fn(&RoutedRow) -> bool| six.iter().map(p).collect::<Vec<_>>();
+        let only = |k: usize| (0..6).map(|i| i == k).collect::<Vec<_>>();
+        assert_eq!(on(routed_is_level), only(0));
+        assert_eq!(on(routed_is_run), only(1));
+        assert_eq!(on(routed_is_raw_hist), only(2));
+        assert_eq!(on(routed_is_labels), only(3));
+        assert_eq!(on(routed_is_raw_float), only(4));
+        assert_eq!(on(routed_is_hist_n), only(5));
+        // A keyed level statement.
+        let rows = vec![keyed(0), keyed(1), keyed(2)];
+        assert_eq!(
+            rows.iter().map(keyed_class).collect::<Vec<_>>(),
+            vec![KeyedClass::Cell, KeyedClass::Plain, KeyedClass::Key]
+        );
+        assert_eq!(
+            takes(ChargeRule::KeyedValues, &rows),
+            vec![
+                (KeyedClass::Cell, 1),
+                (KeyedClass::Plain, 1),
+                (KeyedClass::Key, 0)
+            ]
+        );
+        // Range rows: the four sentinels and a value, each charged under
+        // `Every`, then stored by class.
+        let rows = vec![
+            range(Some(""), 2.0),
+            range(Some("hist_n"), 4.0),
+            range(Some("series"), 3.0),
+            range(Some("match"), 1.0),
+            range(None, 5.0),
+        ];
+        let classes = vec![
+            RangeClass::HistSentinel,
+            RangeClass::HistNSentinel,
+            RangeClass::SeriesSentinel(3),
+            RangeClass::MatchSentinel,
+            RangeClass::Value,
+        ];
+        assert_eq!(rows.iter().map(range_class).collect::<Vec<_>>(), classes);
+        assert_eq!(
+            takes(ChargeRule::Every, &rows),
+            classes.iter().map(|c| (*c, 1)).collect::<Vec<_>>()
+        );
+        let mut stored = RangeRows::default();
+        for (row, class) in rows.into_iter().zip(classes) {
+            stored.push_plain_as(row, class);
+        }
+        assert_eq!(
+            (stored.histograms(), stored.hist_n(), stored.matched()),
+            (2.0, 4.0, true)
+        );
+        // Statement R's range sentinels, in each order, under a cap of 5.
+        let sentinels = ChargeRule::RangeSentinels { cap: 5 };
+        let units = |rows: Vec<RangeAggRow>| -> Vec<u64> {
+            takes(sentinels, &rows)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect()
+        };
+        assert_eq!(
+            units(vec![range(Some(""), 2.0), range(Some("series"), 3.0)]),
+            [0, 1]
+        );
+        assert_eq!(
+            units(vec![range(Some("series"), 3.0), range(Some(""), 2.0)]),
+            [0, 1]
+        );
+        assert_eq!(
+            units(vec![range(Some(""), 2.0), range(Some("series"), 6.0)]),
+            [0, 0]
+        );
+        assert_eq!(
+            units(vec![range(Some("series"), 0.0), range(Some(""), 2.0)]),
+            [0, 0]
+        );
+        assert_eq!(units(vec![range(None, 5.0)]), [1]);
+        // The merged read: nothing in the drain; each copy by its charger.
+        let paired = PairedSampleRow {
+            arm: 3,
+            fingerprint: Fingerprint::from_raw(5),
+            t: 0,
+            v: 0.0,
+            h: Vec::new(),
+        };
+        assert_eq!(takes(ChargeRule::PerCopy, &[paired]), vec![((), 0)]);
+        let budget = SampleBudget::new(2);
+        let charger = Meter::new(ChargeRule::PerCopy, &budget)
+            .copy_charger()
+            .expect("a per-copy meter makes a charger");
+        assert!(charger.charge().is_ok() && charger.charge().is_ok());
+        assert!(matches!(
+            charger.charge(),
+            Err(ReadError::QueryTooBroad(
+                crate::logql::error::TooBroadReason::MetricSamples { cap: 2 }
+            ))
+        ));
+        assert!(
+            Meter::new(ChargeRule::Every, &budget)
+                .copy_charger()
+                .is_err()
+        );
+        // A rule the row type does not read.
+        let budget = SampleBudget::new(2);
+        assert!(
+            keyed(0)
+                .take(&mut Meter::new(ChargeRule::Routed, &budget))
+                .is_err()
+        );
+    }
+}

@@ -914,6 +914,39 @@ pub fn push_from_mem(
     ))
 }
 
+/// Issue #989 step 5.1: what a range row is, by its key: one of the four
+/// sentinels, or a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RangeClass {
+    HistSentinel,
+    HistNSentinel,
+    /// The series count, as a whole number.
+    SeriesSentinel(u64),
+    MatchSentinel,
+    Value,
+}
+
+/// TESTS-FIRST STUB.
+pub fn range_class(_row: &super::grouped_rows::RangeAggRow) -> RangeClass {
+    RangeClass::Value
+}
+
+/// Issue #989 step 5.1: what a keyed row is, by its arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyedClass {
+    /// Arm 2: a group's key.
+    Key,
+    /// Arm 0: a data cell.
+    Cell,
+    /// Any other arm: a sentinel, read as a plain row.
+    Plain,
+}
+
+/// TESTS-FIRST STUB.
+pub fn keyed_class(_row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
+    KeyedClass::Plain
+}
+
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
 /// [`super::grouped_sql::MATCH_SENTINEL_KEY`].
 pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
@@ -989,6 +1022,11 @@ impl RangeRows {
             gi: row.gi,
             v,
         });
+    }
+
+    /// TESTS-FIRST STUB: stores `row` as `push_plain` does.
+    pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, _class: RangeClass) {
+        self.push_plain(row);
     }
 
     /// Takes one keyed row; `true` when it is charged: a data or sentinel

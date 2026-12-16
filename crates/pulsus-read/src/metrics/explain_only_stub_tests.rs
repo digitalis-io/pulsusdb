@@ -1989,6 +1989,174 @@ mod split_lookup {
         },
     ];
 
+    // -- issue #989 step 5.1: the in-flight probe holds over the drain ----
+
+    /// One routed row, RowBinary-encoded in `routed_header`'s order: arm 3
+    /// (a raw float) of the series `FP + 60,000`.
+    fn one_routed_row() -> Vec<u8> {
+        let mut out = vec![3u8];
+        out.extend_from_slice(&(FP + 60_000).to_le_bytes());
+        out.extend_from_slice(&(ROUTED_END - HOUR).to_le_bytes()); // t
+        out.extend_from_slice(&0i64.to_le_bytes()); // t_last
+        for _ in 0..4 {
+            out.extend_from_slice(&1.0f64.to_le_bytes()); // last, min, max, sum
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // count
+        out.extend_from_slice(&0.0f64.to_le_bytes()); // inc
+        out.push(0); // flags
+        out.push(0); // h: no histogram
+        out.push(0); // labels: ""
+        out.extend_from_slice(&0u32.to_le_bytes()); // shard
+        out
+    }
+
+    /// A server that answers `SELECT 1`, and every other request with
+    /// `block`'s rows sent as one chunk, then holds the reply open until
+    /// `release` says so (or 30 s pass). `sent` hears once the rows went.
+    fn holding_server(
+        block: Vec<u8>,
+        release: std::sync::mpsc::Receiver<()>,
+        sent: std::sync::mpsc::Sender<()>,
+    ) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let release = Arc::new(std::sync::Mutex::new(release));
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let (block, release, sent) = (block.clone(), Arc::clone(&release), sent.clone());
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    loop {
+                        // One request: its head, then its body.
+                        let head_end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        while buf.len() < head_end + len {
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
+                        buf.drain(..head_end + len);
+                        let ping = body.trim() == "SELECT 1"
+                            || head.contains("query=select%201")
+                            || head.contains("query=select+1");
+                        if ping {
+                            let z = clickhouse::_priv::lz4_compress(b"1\n").expect("lz4");
+                            let reply =
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", z.len());
+                            if sock
+                                .write_all(reply.as_bytes())
+                                .and_then(|()| sock.write_all(&z))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        let z = clickhouse::_priv::lz4_compress(&block).expect("lz4");
+                        let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let chunk = format!("{:x}\r\n", z.len());
+                        let _ = sock
+                            .write_all(start)
+                            .and_then(|()| sock.write_all(chunk.as_bytes()))
+                            .and_then(|()| sock.write_all(&z))
+                            .and_then(|()| sock.write_all(b"\r\n"))
+                            .and_then(|()| sock.flush());
+                        let _ = sent.send(());
+                        let _ = release
+                            .lock()
+                            .expect("the release channel")
+                            .recv_timeout(std::time::Duration::from_secs(30));
+                        let _ = sock.write_all(b"0\r\n\r\n").and_then(|()| sock.flush());
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// **T5-5**: a charged statement is counted in flight until its drain
+    /// ends: `rate(m[12m])` read at S3-5 (c)'s 720 s level, its reply held
+    /// open after one row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_5_a_statement_is_in_flight_until_its_drain_ends() {
+        let mut block = Vec::new();
+        {
+            let header = routed_header();
+            leb(&mut block, header.len());
+            for (name, _) in &header {
+                leb(&mut block, name.len());
+                block.extend_from_slice(name.as_bytes());
+            }
+            for (_, ty) in &header {
+                leb(&mut block, ty.len());
+                block.extend_from_slice(ty.as_bytes());
+            }
+        }
+        block.extend_from_slice(&one_routed_row());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let port = holding_server(block, release_rx, sent_tx);
+        let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: port,
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(60),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the holding server");
+        let b = StubServer::start(Mode::Code(60));
+        let case = routed_case();
+        let cache = cache_labelled(&b, &[("m", 0)], 1_000, &[]).await;
+        let slot = LevelSlot::new();
+        slot.set(case.levels.expect("a level"));
+        let probe = super::super::exec::StatementProbe::new();
+        let e = MetricsEngine::new(client, cache, metrics_config())
+            .with_rollup_levels(Arc::new(slot))
+            .with_statement_probe(Arc::clone(&probe));
+        let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
+        let p = case.p;
+        let task = tokio::spawn(async move { e.query(&tenant(None), &expr, &p).await.map(|_| ()) });
+        tokio::task::spawn_blocking(move || {
+            sent_rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the row is sent")
+        })
+        .await
+        .expect("the wait ends");
+        let held = probe.current();
+        release_tx.send(()).expect("the server waits");
+        let got = task.await.expect("the query ends");
+        assert_eq!(
+            (held, got.is_ok(), probe.current()),
+            (1, true, 0),
+            "in flight while held, then answered and out: {got:?}"
+        );
+    }
+
     // -- issue #989 step 4.1: the push shapes, metered ---------------------
 
     /// A range push's rows header: `gid, gi, agg`.

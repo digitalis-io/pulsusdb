@@ -450,6 +450,12 @@ impl StatementProbe {
         StatementGuard(self)
     }
 
+    /// Issue #989 step 5.1, tests only: the statements in flight now.
+    #[cfg(test)]
+    pub(crate) fn current(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The most statements that were in flight at once.
     pub fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
@@ -5204,7 +5210,7 @@ fn answered_through(result: QueryResult, b: i64) -> QueryResult {
 }
 
 /// Issue #836: the ID a level's run rows carry.
-const RUN_ROW_ID: Fingerprint = Fingerprint::from_raw(0);
+pub(super) const RUN_ROW_ID: Fingerprint = Fingerprint::from_raw(0);
 
 /// What [`MetricsEngine::read_selectors`] returns: the data, whether a
 /// statement counted a native histogram (D9), and (issue #836) the earliest
@@ -5708,13 +5714,31 @@ impl RollupFetch {
 /// Addendum r6: how a selector whose read returned level rows, in a query
 /// found raw, is read again raw: in the form its read took, by the label
 /// cache's list or by its ID statement.
-struct Again {
+pub(super) struct Again {
     /// The series' labels the read had.
     labels: HashMap<Fingerprint, LabelSet>,
     known: Option<String>,
     ids: String,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
+}
+
+impl Again {
+    /// TESTS-FIRST STUB.
+    pub(super) fn charge(&self) -> super::charge::ChargeRule {
+        super::charge::ChargeRule::Every
+    }
+
+    /// Tests only: a read again over nothing.
+    #[cfg(test)]
+    pub(super) fn empty() -> Again {
+        Again {
+            labels: HashMap::new(),
+            known: None,
+            ids: String::new(),
+            raw_window: (0, 0),
+        }
+    }
 }
 
 /// Issue #810 (D11): a routed statement's series labels: the label cache's
@@ -6333,18 +6357,28 @@ impl RangeCharge {
         Ok(())
     }
 
-    /// After the stream: today's `OverCardinality` past the cap, no rows
-    /// when no series matched, else the node's rows.
+    /// After the stream: [`range_finish`].
     fn finish(self) -> Result<super::grouped::RangeRows, ReadError> {
-        let series_n = self.series_n.ok_or_else(no_sentinel)?;
-        if series_n > self.cap {
-            return Err(over_cardinality(series_n, self.cap));
-        }
-        if series_n == 0 {
-            return Ok(super::grouped::RangeRows::default());
-        }
-        Ok(self.rows)
+        range_finish(self.series_n, self.cap, self.rows)
     }
+}
+
+/// Statement R's range rows after the stream: today's `OverCardinality`
+/// past the cap, no rows when no series matched, else the node's rows; no
+/// series count at all is an error.
+pub(super) fn range_finish(
+    series_n: Option<u64>,
+    cap: u64,
+    rows: super::grouped::RangeRows,
+) -> Result<super::grouped::RangeRows, ReadError> {
+    let series_n = series_n.ok_or_else(no_sentinel)?;
+    if series_n > cap {
+        return Err(over_cardinality(series_n, cap));
+    }
+    if series_n == 0 {
+        return Ok(super::grouped::RangeRows::default());
+    }
+    Ok(rows)
 }
 
 /// Issue #904 part 5: a name-less read's series from its sample rows and
