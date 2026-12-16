@@ -29,27 +29,20 @@ pub(super) struct SeriesPlans {
 }
 
 impl SeriesPlans {
-    /// The selector's first answer: the miss a list replaced, else what it
-    /// is read as. Never a clone.
-    pub(super) fn basis(&self, id: SelectorId) -> Option<&LabelledResolution> {
-        self.replaced
-            .get(&id)
-            .or_else(|| self.naming.get(id).and_then(Option::as_ref))
+    /// Tests only: what the selector is read as, before any take.
+    #[cfg(test)]
+    pub(super) fn naming_for_test(&self, id: SelectorId) -> Option<&LabelledResolution> {
+        self.naming.get(id).and_then(Option::as_ref)
     }
 
-    /// What the selector is read as, taken for its read.
-    pub(super) fn take_naming(&mut self, id: SelectorId) -> Option<LabelledResolution> {
-        self.naming.get_mut(id).and_then(Option::take)
-    }
-
-    /// The miss a list replaced.
-    pub(super) fn replaced(&self, id: SelectorId) -> Option<&LabelledResolution> {
-        self.replaced.get(&id)
-    }
-
-    /// Why the selector's miss keeps its lookup inside its read.
-    pub(super) fn inside(&self, id: SelectorId) -> Option<&'static str> {
-        self.inside.get(&id).copied()
+    /// Tests only: why the cache could not list a selector whose miss a
+    /// list replaced.
+    #[cfg(test)]
+    pub(super) fn replaced_reason_for_test(&self, id: SelectorId) -> Option<&FallbackReason> {
+        match self.replaced.get(&id)? {
+            LabelledResolution::SqlFallback { reason, .. } => Some(reason),
+            LabelledResolution::Series(_) => None,
+        }
     }
 
     /// Tests only: a pass's series as given.
@@ -89,6 +82,17 @@ pub(super) enum Note<'a> {
     },
 }
 
+impl Note<'_> {
+    /// Tests only: the inside reason a fallback's note carries.
+    #[cfg(test)]
+    pub(super) fn into_inside(self) -> Option<&'static str> {
+        match self {
+            Note::Fallback { inside, .. } => inside,
+            Note::LookupStaged | Note::Listed(_) => None,
+        }
+    }
+}
+
 /// One concrete-name selector's series, held by its loop iteration.
 pub(super) struct SelectorSeries<'s> {
     id: SelectorId,
@@ -110,32 +114,56 @@ impl SeriesPlans {
         })
     }
 
-    /// TESTS-FIRST STUB.
-    pub(super) fn basis_listed(&self, _id: SelectorId) -> Option<&[(Fingerprint, LabelSet)]> {
-        None
+    /// Before any take: the selector's first answer's list (the histogram
+    /// scope's).
+    pub(super) fn basis_listed(&self, id: SelectorId) -> Option<&[(Fingerprint, LabelSet)]> {
+        let naming = self.naming.get(id)?.as_ref()?;
+        listed(first_answer(self.replaced.get(&id), naming))
     }
 }
 
 impl SelectorSeries<'_> {
-    /// TESTS-FIRST STUB.
+    /// How many series the read names, when it names a list.
     pub(super) fn naming_listed_len(&self) -> Option<usize> {
-        None
+        listed(&self.naming).map(<[_]>::len)
     }
 
-    /// TESTS-FIRST STUB.
+    /// The `info()` cap's input: how many series the first answer lists.
+    /// An `info()` selector keeps its lookup inside (`split`), so its first
+    /// answer is its naming.
     pub(super) fn info_first_answer_len(&self) -> Option<usize> {
-        None
+        debug_assert!(
+            !self.replaced.contains_key(&self.id),
+            "an info() selector is never replaced"
+        );
+        listed(&self.naming).map(<[_]>::len)
     }
 
-    /// TESTS-FIRST STUB.
+    /// The first answer's list: what the grouped instant read is judged on.
     pub(super) fn basis_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
-        None
+        listed(first_answer(self.replaced.get(&self.id), &self.naming))
     }
 
-    /// TESTS-FIRST STUB.
+    /// What the selector's explain stage says.
     pub(super) fn note(&self) -> Note<'_> {
-        let _ = (self.id, self.replaced, self.inside);
-        Note::LookupStaged
+        let inside = self.inside.get(&self.id).copied();
+        match &self.naming {
+            LabelledResolution::Series(pairs) => {
+                if std::ptr::eq(
+                    first_answer(self.replaced.get(&self.id), &self.naming),
+                    &self.naming,
+                ) {
+                    Note::Listed(pairs.len())
+                } else {
+                    Note::LookupStaged
+                }
+            }
+            LabelledResolution::SqlFallback { sql, reason } => Note::Fallback {
+                sql,
+                reason,
+                inside,
+            },
+        }
     }
 
     /// What the read names, by move.
@@ -145,6 +173,22 @@ impl SelectorSeries<'_> {
             LabelledResolution::SqlFallback { sql, .. } => Naming::Lookup(sql),
         }
     }
+}
+
+/// A resolution's list, or `None` for a miss.
+fn listed(r: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
+    match r {
+        LabelledResolution::Series(pairs) => Some(pairs),
+        LabelledResolution::SqlFallback { .. } => None,
+    }
+}
+
+/// A selector's first answer: the miss a list replaced, else its naming.
+fn first_answer<'a>(
+    replaced: Option<&'a LabelledResolution>,
+    naming: &'a LabelledResolution,
+) -> &'a LabelledResolution {
+    replaced.unwrap_or(naming)
 }
 
 /// Issue #980 part 2: the most series statement 1 lists; past it the
@@ -598,7 +642,7 @@ mod tests {
         // series.rs: the two choices, each written once, and every accessor
         // goes through them.
         let series = file("series.rs");
-        for token in ["fn first_answer(", "fn listed("] {
+        for token in ["fn first_answer<", "fn listed("] {
             if count(series, token) != 1 {
                 failures.push(format!("series.rs: `{token}` {}", count(series, token)));
             }
@@ -646,7 +690,7 @@ mod tests {
         // take, calls its own accessor once and no other.
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
-        let taken = find(exec, start, |l| l.contains("series.take(")).unwrap_or(start);
+        let taken = find(exec, start, |l| l.starts_with(".take(selector_id)")).unwrap_or(start);
         let owners = find(exec, taken, |l| {
             l.starts_with("match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind))")
         });

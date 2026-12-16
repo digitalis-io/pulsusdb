@@ -47,7 +47,7 @@ use pulsus_promql::{
 
 use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
-use super::labels::{LabelledResolution, MetricSeriesGroup, MultiMetricResolution};
+use super::labels::{MetricSeriesGroup, MultiMetricResolution};
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::{Kind, Recent};
 use super::sample_rows::{
@@ -55,6 +55,7 @@ use super::sample_rows::{
     SampleRow,
 };
 use super::sample_sql;
+use super::series::{Naming, Note};
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
@@ -1782,8 +1783,8 @@ impl MetricsEngine {
                 }
             }
 
-            let resolution = series
-                .take_naming(selector_id)
+            let sel_series = series
+                .take(selector_id)
                 .expect("a concrete-name selector is resolved in the pass");
 
             // Issue #82 (retroactive re-review, Finding 1): the info()
@@ -1792,44 +1793,41 @@ impl MetricsEngine {
             // an over-cap info-family selector. The degraded (SqlFallback)
             // path's cap is bounded further below, in its own probe.
             if sel.info_family
-                && let LabelledResolution::Series(pairs) = &resolution
+                && let Some(listed) = sel_series.info_first_answer_len()
+                && let Some(reason) =
+                    info_cardinality_bound(listed as u64, self.config.max_info_series)
             {
-                let cap = self.config.max_info_series;
-                if pairs.len() as u64 > cap {
-                    return Err(ReadError::QueryTooBroad(TooBroadReason::InfoCardinality {
-                        matched: pairs.len(),
-                        cap,
-                    }));
-                }
+                return Err(ReadError::QueryTooBroad(reason));
             }
 
             if let Some(e) = explain.as_mut() {
-                let lookup_inside = series
-                    .inside(selector_id)
-                    .map(|why| format!("; lookup inside: {why}"))
-                    .unwrap_or_default();
-                match &resolution {
+                match sel_series.note() {
                     // Issue #980 part 2: statement 1's stage is the lookup's.
-                    LabelledResolution::Series(_) if series.replaced(selector_id).is_some() => {}
-                    LabelledResolution::Series(pairs) => e.push(
+                    Note::LookupStaged => {}
+                    Note::Listed(n) => e.push(
                         "series_resolution",
-                        format!("label cache: {} matching series", pairs.len()),
+                        format!("label cache: {n} matching series"),
                         None,
                     ),
-                    LabelledResolution::SqlFallback { sql, reason } if sel.info_family => e.push(
-                        "series_resolution",
-                        sql.clone(),
-                        Some(format!(
-                            "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
-                             checked inside the sample statement{lookup_inside}",
-                            self.config.max_info_series
-                        )),
-                    ),
-                    LabelledResolution::SqlFallback { sql, reason } => e.push(
-                        "series_resolution",
-                        sql.clone(),
-                        Some(format!("{reason:?}{lookup_inside}")),
-                    ),
+                    Note::Fallback {
+                        sql,
+                        reason,
+                        inside,
+                    } => {
+                        let lookup_inside = inside
+                            .map(|why| format!("; lookup inside: {why}"))
+                            .unwrap_or_default();
+                        let note = if sel.info_family {
+                            format!(
+                                "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
+                                 checked inside the sample statement{lookup_inside}",
+                                self.config.max_info_series
+                            )
+                        } else {
+                            format!("{reason:?}{lookup_inside}")
+                        };
+                        e.push("series_resolution", sql.to_string(), Some(note));
+                    }
                 }
             }
 
@@ -1843,13 +1841,11 @@ impl MetricsEngine {
                 .filter(|n| !matches!(n.kind, super::grouped::PushKind::Instant(_)))
                 .filter(|_| matches!(arms.get(&selector_id), Some(super::grouped::Arm::Level(_))))
                 .cloned();
-            let resolution = match (level_owned, arms.get(&selector_id)) {
+            let sel_series = match (level_owned, arms.get(&selector_id)) {
                 (Some(node), Some(super::grouped::Arm::Level(route))) => {
-                    let (route, series) = (route.clone(), rollup_series(resolution));
-                    let count = match &series {
-                        RollupSeries::Known(pairs) => Some(pairs.len()),
-                        RollupSeries::Resolve(_) => None,
-                    };
+                    let count = sel_series.naming_listed_len();
+                    let member_form = MemberForm::of(&node.kind, count);
+                    let (route, series) = (route.clone(), rollup_series(sel_series.into_naming()));
                     // Issue #18 part 2c: a side the label cache
                     // answered names the cache's own series and
                     // members, as the in-process route reads them.
@@ -1858,12 +1854,7 @@ impl MetricsEngine {
                         // above 256 names its IDs once and writes
                         // its members as literal arrays, one syntax
                         // node each whatever the count.
-                        RollupSeries::Known(pairs)
-                            if matches!(node.kind, super::grouped::PushKind::Range(_))
-                                && pairs.len() > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
-                        {
-                            0
-                        }
+                        RollupSeries::Known(_) if member_form == Some(MemberForm::IdsOnce) => 0,
                         RollupSeries::Known(pairs) => pairs
                             .iter()
                             .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
@@ -1884,16 +1875,14 @@ impl MetricsEngine {
                             // node's members name the statement's ID
                             // array, and only the labels its
                             // grouping reads; none with no grouping.
-                            let members = match &node.kind {
-                                super::grouped::PushKind::Range(shape)
-                                    if members.len()
-                                        > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE =>
-                                {
-                                    super::grouped_sql::level_members(
-                                        &members,
-                                        shape.grouping.as_ref(),
-                                    )
-                                }
+                            let members = match (&node.kind, member_form) {
+                                (
+                                    super::grouped::PushKind::Range(shape),
+                                    Some(MemberForm::IdsOnce),
+                                ) => super::grouped_sql::level_members(
+                                    &members,
+                                    shape.grouping.as_ref(),
+                                ),
                                 _ => super::grouped_sql::members_known(&members),
                             };
                             Some((
@@ -1937,6 +1926,7 @@ impl MetricsEngine {
                         known,
                         known_nodes,
                         series: count,
+                        member_form,
                         window: (lower_excl, upper_incl),
                         fallback,
                         level: Some(level),
@@ -1968,20 +1958,20 @@ impl MetricsEngine {
                     fetch_plans.push(plan);
                     continue;
                 }
-                _ => resolution,
+                _ => sel_series,
             };
 
             // Issue #18 part B: a selector a rollup level can serve reads
             // it, decided before the pushdown, so a routed selector is
             // never pushed down. However its series were found (issue #18
             // follow-up, R4). Part 4: except under a node pushed above.
-            let resolution = match arms.get(&selector_id) {
+            let sel_series = match arms.get(&selector_id) {
                 Some(super::grouped::Arm::Level(route)) => {
                     fetch_plans.push(self.rollup_fetch_plan(
                         tenant,
                         sel,
                         route.clone(),
-                        rollup_series(resolution),
+                        rollup_series(sel_series.into_naming()),
                         (lower_excl, upper_incl),
                         &plan_params,
                         explain.as_deref_mut(),
@@ -1990,7 +1980,7 @@ impl MetricsEngine {
                     ));
                     continue;
                 }
-                _ => resolution,
+                _ => sel_series,
             };
 
             // Issues #549 and #579: the pushed node, decided on the SAME
@@ -2000,8 +1990,7 @@ impl MetricsEngine {
                 Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
                     // Issue #980 part 2: a split selector is judged on its
                     // miss, so the grouped read declines as before.
-                    let judged = series.replaced(selector_id).unwrap_or(&resolution);
-                    match super::grouped::members_of(judged, metric_name)
+                    match super::grouped::members_of(sel_series.basis_listed(), metric_name)
                         .and_then(|members| super::grouped::decide(shape, &members, shape.grid))
                     {
                         Ok(push) => {
@@ -2028,10 +2017,7 @@ impl MetricsEngine {
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let series = match &resolution {
-                        LabelledResolution::Series(pairs) => Some(pairs.len()),
-                        LabelledResolution::SqlFallback { .. } => None,
-                    };
+                    let series = sel_series.naming_listed_len();
                     let ids_sql = super::sql::historical_series_subquery(
                         tenant,
                         &self.config.series_table,
@@ -2046,7 +2032,7 @@ impl MetricsEngine {
                         tenant,
                         selector_id,
                         sel,
-                        resolution,
+                        sel_series.into_naming(),
                         lower_excl,
                         upper_incl,
                         None,
@@ -2072,10 +2058,7 @@ impl MetricsEngine {
                 // Part 4: a shape-C side read raw, recorded with today's
                 // fetch as its fallback.
                 Some((self_pos, super::grouped::PushKind::Join(_))) => {
-                    let series = match &resolution {
-                        LabelledResolution::Series(pairs) => Some(pairs.len()),
-                        LabelledResolution::SqlFallback { .. } => None,
-                    };
+                    let series = sel_series.naming_listed_len();
                     let ids_sql = super::sql::historical_series_subquery(
                         tenant,
                         &self.config.series_table,
@@ -2088,7 +2071,7 @@ impl MetricsEngine {
                         tenant,
                         selector_id,
                         sel,
-                        resolution,
+                        sel_series.into_naming(),
                         lower_excl,
                         upper_incl,
                         None,
@@ -2100,6 +2083,7 @@ impl MetricsEngine {
                         known: None,
                         known_nodes: 0,
                         series,
+                        member_form: None,
                         window: (lower_excl, upper_incl),
                         fallback,
                         level: None,
@@ -2114,7 +2098,7 @@ impl MetricsEngine {
                 tenant,
                 selector_id,
                 sel,
-                resolution,
+                sel_series.into_naming(),
                 lower_excl,
                 upper_incl,
                 explain.as_deref_mut(),
@@ -2450,14 +2434,14 @@ impl MetricsEngine {
         tenant: &Tenant,
         selector_id: SelectorId,
         sel: &SelectorSpec,
-        resolution: LabelledResolution,
+        naming: Naming,
         lower_excl: i64,
         upper_incl: i64,
         mut explain: Option<&mut PlanExplain>,
         reads: Option<&mut compile::SelectorReads>,
     ) -> SelectorFetchPlan {
-        match resolution {
-            LabelledResolution::Series(pairs) => {
+        match naming {
+            Naming::Listed(pairs) => {
                 let labels_by_fp: HashMap<Fingerprint, LabelSet> = pairs.iter().cloned().collect();
                 let fps: Vec<Fingerprint> = pairs.into_iter().map(|(fp, _)| fp).collect();
                 let total_fps = fps.len();
@@ -2531,7 +2515,7 @@ impl MetricsEngine {
                     window: (lower_excl, upper_incl),
                 }
             }
-            LabelledResolution::SqlFallback { sql, .. } => {
+            Naming::Lookup(sql) => {
                 if explain.is_some()
                     && let Some(reads) = reads
                 {
@@ -2919,7 +2903,8 @@ impl MetricsEngine {
         // so the cap is a plain in-memory count check, mirroring the
         // warm labelled path's own `pairs.len()` check.
         if sel.info_family
-            && let Some(reason) = info_cardinality_bound(total_series, self.config.max_info_series)
+            && let Some(reason) =
+                info_cardinality_bound(total_series as u64, self.config.max_info_series)
         {
             return Err(ReadError::QueryTooBroad(reason));
         }
@@ -3283,11 +3268,8 @@ impl MetricsEngine {
                             .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
                                 reason: "issue #904 part 5: the info() count row is missing".into(),
                             })?;
-                    if ids > cap {
-                        return Err(ReadError::QueryTooBroad(TooBroadReason::InfoCardinality {
-                            matched: usize::try_from(ids).unwrap_or(usize::MAX),
-                            cap,
-                        }));
+                    if let Some(reason) = info_cardinality_bound(ids, cap) {
+                        return Err(ReadError::QueryTooBroad(reason));
                     }
                 }
                 let (rows, hist_rows) = split_paired(got.paired);
@@ -3318,7 +3300,7 @@ impl MetricsEngine {
                     });
                 }
                 if let Some(cap) = info_cap
-                    && let Some(reason) = info_cardinality_bound(got.labels.len(), cap)
+                    && let Some(reason) = info_cardinality_bound(got.labels.len() as u64, cap)
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
@@ -5138,9 +5120,9 @@ fn probe_fanout_bound(returned: usize, cap: u64) -> Option<TooBroadReason> {
 /// guard — `total_series as u64 > cap` — is provable at the max
 /// config-accepted cap (`pulsus_config::PROMQL_MAX_INFO_SERIES_CEILING`)
 /// with a synthetic count.
-pub(super) fn info_cardinality_bound(total_series: usize, cap: u64) -> Option<TooBroadReason> {
-    (total_series as u64 > cap).then_some(TooBroadReason::InfoCardinality {
-        matched: total_series,
+pub(super) fn info_cardinality_bound(total_series: u64, cap: u64) -> Option<TooBroadReason> {
+    (total_series > cap).then_some(TooBroadReason::InfoCardinality {
+        matched: usize::try_from(total_series).unwrap_or(usize::MAX),
         cap,
     })
 }
@@ -5387,8 +5369,8 @@ fn hist_scope(
         .collect();
     let mut listed = Vec::new();
     for sel in &plan.selectors {
-        let (Some(super::grouped::Arm::Level(_)), Some(LabelledResolution::Series(pairs))) =
-            (arms.get(&sel.id), series.basis(sel.id))
+        let (Some(super::grouped::Arm::Level(_)), Some(pairs)) =
+            (arms.get(&sel.id), series.basis_listed(sel.id))
         else {
             continue;
         };
@@ -5517,6 +5499,8 @@ struct PushSide {
     known_nodes: usize,
     /// The series count, when the resolution carried a list.
     series: Option<usize>,
+    /// How a listed level range side names its series; `None` otherwise.
+    member_form: Option<MemberForm>,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
     /// Today's fetch for the selector, sent only on F6 or F13.
@@ -5530,10 +5514,7 @@ impl PushSide {
     /// always for the ID statement, and above
     /// [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series for a list.
     fn ids_once(&self) -> bool {
-        self.known.is_none()
-            || self
-                .series
-                .is_some_and(|n| n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE)
+        self.known.is_none() || self.member_form == Some(MemberForm::IdsOnce)
     }
 
     /// How the side's statements name its series.
@@ -5541,6 +5522,35 @@ impl PushSide {
         match &self.known {
             Some((list, members)) => super::grouped_sql::SideSeries::Known { list, members },
             None => super::grouped_sql::SideSeries::Ids { ids: &self.ids_sql },
+        }
+    }
+}
+
+/// Issue #983: how a listed level range side names its series, chosen once
+/// at the side's construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberForm {
+    /// Above [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series: the IDs
+    /// named once, the members compact.
+    IdsOnce,
+    /// The list and its members written out.
+    Listed,
+}
+
+impl MemberForm {
+    /// The form of a level side of `kind` listing `listed` series: `Some`
+    /// only for a range node whose naming is a list. A join side makes no
+    /// comparison.
+    fn of(kind: &super::grouped::PushKind, listed: Option<usize>) -> Option<Self> {
+        match (kind, listed) {
+            (super::grouped::PushKind::Range(_), Some(n)) => {
+                Some(if n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE {
+                    MemberForm::IdsOnce
+                } else {
+                    MemberForm::Listed
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -5761,10 +5771,10 @@ enum SelectorFetchPlan {
 /// Issue #18 follow-up, R4: how a routed selector's series are known,
 /// however the label cache resolved them: from the cache's list, or by the
 /// fallback's series statement.
-fn rollup_series(resolution: LabelledResolution) -> RollupSeries {
-    match resolution {
-        LabelledResolution::Series(pairs) => RollupSeries::Known(pairs),
-        LabelledResolution::SqlFallback { sql, .. } => RollupSeries::Resolve(sql),
+fn rollup_series(naming: Naming) -> RollupSeries {
+    match naming {
+        Naming::Listed(pairs) => RollupSeries::Known(pairs),
+        Naming::Lookup(sql) => RollupSeries::Resolve(sql),
     }
 }
 
@@ -7469,6 +7479,7 @@ mod tests {
     /// a miss is not in it.
     #[test]
     fn the_histogram_scope_reads_each_selectors_first_answer() {
+        use super::super::labels::LabelledResolution;
         let expr = pulsus_promql::parse("rate(a[5m]) + rate(b[5m])").expect("parses");
         let p = MetricQueryParams {
             start_ms: 1_000_000_000,
@@ -7968,13 +7979,13 @@ mod tests {
     fn info_cardinality_bound_still_trips_at_the_max_accepted_cap() {
         let cap = pulsus_config::PROMQL_MAX_INFO_SERIES_CEILING;
         assert_eq!(
-            info_cardinality_bound(cap as usize + 1, cap),
+            info_cardinality_bound(cap + 1, cap),
             Some(TooBroadReason::InfoCardinality {
                 matched: cap as usize + 1,
                 cap,
             })
         );
-        assert_eq!(info_cardinality_bound(cap as usize, cap), None);
+        assert_eq!(info_cardinality_bound(cap, cap), None);
     }
 
     // --- SampleBudget: issue #138 (the per-query evaluation sample
@@ -10353,7 +10364,6 @@ mod timestamp_run_cost {
 #[cfg(test)]
 mod routed_series_tests {
     use super::*;
-    use crate::metrics::labels::FallbackReason;
     use crate::metrics::rollup::{Level, Levels};
 
     #[test]
@@ -10392,17 +10402,14 @@ mod routed_series_tests {
             }
             super::super::grouped::Arm::Raw => panic!("the selector is routed"),
         }
-        let fallback = LabelledResolution::SqlFallback {
-            sql: "SELECT fingerprint FROM metric_series".to_string(),
-            reason: FallbackReason::OutOfWindow,
-        };
+        let fallback = Naming::Lookup("SELECT fingerprint FROM metric_series".to_string());
         assert_eq!(
             rollup_series(fallback),
             RollupSeries::Resolve("SELECT fingerprint FROM metric_series".to_string()),
             "the SQL fallback's selector reads by its statement"
         );
         assert_eq!(
-            rollup_series(LabelledResolution::Series(Vec::new())),
+            rollup_series(Naming::Listed(Vec::new())),
             RollupSeries::Known(Vec::new()),
             "the control: the label cache's selector reads its list"
         );

@@ -1115,13 +1115,21 @@ mod split_lookup {
         }
     }
 
-    /// Each of `n` selectors' (naming, replaced, inside).
+    /// Each of `n` selectors' (naming, replaced, inside): the naming as
+    /// held, the first answer's reason when a list replaced it, and the
+    /// inside reason as the explain note gives it.
     fn plans(mut s: SeriesPlans, n: usize) -> Vec<(String, String, String)> {
         (0..n)
             .map(|id| {
-                let replaced = shown(s.replaced(id));
-                let inside = s.inside(id).unwrap_or("-").to_string();
-                (shown(s.take_naming(id).as_ref()), replaced, inside)
+                let naming = shown(s.naming_for_test(id));
+                let replaced = s
+                    .replaced_reason_for_test(id)
+                    .map_or("-".to_string(), |r| format!("miss {r:?}"));
+                let inside = match s.take(id).map(|sel| sel.note().into_inside()) {
+                    Some(Some(why)) => why.to_string(),
+                    _ => "-".to_string(),
+                };
+                (naming, replaced, inside)
             })
             .collect()
     }
@@ -2529,18 +2537,19 @@ mod trailing_end {
             .series_for(&tenant(), &expr, &trailing(n))
             .await
             .expect("stage S");
-        assert_eq!(
-            s.inside(0),
-            Some("over 256 resident in the window's hours"),
-            "inside"
-        );
-        assert!(s.replaced(0).is_none(), "nothing replaced");
+        assert!(s.replaced_reason_for_test(0).is_none(), "nothing replaced");
         assert!(
             matches!(
-                s.take_naming(0),
+                s.naming_for_test(0),
                 Some(super::super::labels::LabelledResolution::SqlFallback { .. })
             ),
             "the miss is read"
+        );
+        let inside = s.take(0).and_then(|sel| sel.note().into_inside());
+        assert_eq!(
+            inside,
+            Some("over 256 resident in the window's hours"),
+            "inside"
         );
     }
 

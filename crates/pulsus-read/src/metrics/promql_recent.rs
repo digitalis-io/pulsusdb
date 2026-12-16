@@ -1129,7 +1129,7 @@ impl MetricsEngine {
                                 // as it refuses it, before any read.
                                 if sel.info_family
                                     && let Some(reason) = super::exec::info_cardinality_bound(
-                                        pairs.len(),
+                                        pairs.len() as u64,
                                         self.config.max_info_series,
                                     )
                                 {
