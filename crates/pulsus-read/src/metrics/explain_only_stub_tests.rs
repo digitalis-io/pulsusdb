@@ -1571,8 +1571,9 @@ mod split_lookup {
     const S3_5_MIXED_PEAK: i64 = 27_212;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
-    /// peak is 1,710,209.
-    const S3_5_ROUTED_PEAK: i64 = 1_714_885;
+    /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
+    /// 1,714,885 → 1,709,982.
+    const S3_5_ROUTED_PEAK: i64 = 1_709_982;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -1742,11 +1743,13 @@ mod split_lookup {
     /// to 5,429. A list cloned or kept adds hundreds.
     const COUNT_NOISE: u64 = 16;
 
-    /// S3-7: the base's values (8732f13e), 20 runs agreeing.
+    /// S3-7: the base's values (8732f13e), 20 runs agreeing. Step 5.1
+    /// re-recorded the routed case's falls, 20 runs agreeing: peak and
+    /// phase 2 1,714,885 → 1,709,982; phase 3 1,048,394 → 1,034,697.
     const S3_7_ROUTED: Phased = Phased {
         count: 5_429,
-        peak: 1_714_885,
-        phases: [24_683, 1_714_885, 1_048_394],
+        peak: 1_709_982,
+        phases: [24_683, 1_709_982, 1_034_697],
         after_loop: 949_121,
     };
     const S3_7_PUSHED: Phased = Phased {

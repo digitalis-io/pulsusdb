@@ -151,48 +151,172 @@ pub(super) enum LabelledClass {
     Unexpected,
 }
 
-/// TESTS-FIRST STUB.
-pub(super) fn labelled_read_class(_row: &LabelledPairedRow) -> LabelledClass {
-    LabelledClass::Unexpected
+/// A labelled read's row: arm 4 counts the series IDs, arm 2 is a label
+/// row, any other arm a sample.
+pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
+    match row.arm {
+        4 => LabelledClass::IdCount(row.t),
+        2 => LabelledClass::Label,
+        _ => LabelledClass::Sample,
+    }
 }
 
-/// TESTS-FIRST STUB.
-pub(super) fn mem_runs_class(_row: &LabelledPairedRow, _grid_n: u32) -> LabelledClass {
-    LabelledClass::Unexpected
+/// Statement R's row: arm 6 is the sentinel; arm 5 at the extra grid index
+/// `grid_n` is a declined node's raw sample count; any other arm 5 a run,
+/// charged unless its node was declined (`raw`); anything else does not
+/// belong on the route.
+pub(super) fn mem_runs_class(row: &LabelledPairedRow, grid_n: u32) -> LabelledClass {
+    match row.arm {
+        6 => LabelledClass::Sentinel,
+        // A count, so whole and non-negative.
+        5 if row.t >> 32 == i64::from(grid_n) => LabelledClass::Count(row.v as u64),
+        5 => LabelledClass::Run {
+            charged: row.h.first().is_none_or(|x| x.labels != "raw"),
+        },
+        _ => LabelledClass::Unexpected,
+    }
 }
 
 impl Metered for LabelledPairedRow {
     type Class = LabelledClass;
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<LabelledClass, ReadError> {
-        Ok(LabelledClass::Unexpected)
+    fn take(&self, meter: &mut Meter<'_>) -> Result<LabelledClass, ReadError> {
+        match meter.rule {
+            ChargeRule::SampleArms => {
+                let class = labelled_read_class(self);
+                if class == LabelledClass::Sample {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
+                }
+                Ok(class)
+            }
+            ChargeRule::MemRuns { grid_n } => {
+                let class = mem_runs_class(self, grid_n);
+                match class {
+                    LabelledClass::Count(n) => {
+                        meter.budget.charge_n(n).map_err(ReadError::QueryTooBroad)?;
+                    }
+                    LabelledClass::Run { charged: true } => {
+                        meter
+                            .budget
+                            .charge_one()
+                            .map_err(ReadError::QueryTooBroad)?;
+                    }
+                    _ => {}
+                }
+                Ok(class)
+            }
+            rule => Err(not_taken(rule, "a labelled row")),
+        }
     }
 }
 
 impl Metered for RoutedRow {
     type Class = ();
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
+    fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
+        use super::rollup::{routed_is_level, routed_is_raw_float, routed_is_raw_hist};
+        let raw = routed_is_raw_hist(self) || routed_is_raw_float(self);
+        let charged = match meter.rule {
+            // Issue #836: a run row (ID 0) is not charged.
+            ChargeRule::Routed => {
+                routed_is_level(self) || (raw && self.fingerprint != super::exec::RUN_ROW_ID)
+            }
+            ChargeRule::RoutedRaw => raw,
+            rule => return Err(not_taken(rule, "a routed row")),
+        };
+        if charged {
+            meter
+                .budget
+                .charge_one()
+                .map_err(ReadError::QueryTooBroad)?;
+        }
         Ok(())
     }
 }
 
 impl Metered for KeyedAggRow {
     type Class = super::grouped::KeyedClass;
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
-        Ok(super::grouped::KeyedClass::Plain)
+    fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
+        match meter.rule {
+            // A key row, as a label row, is not charged.
+            ChargeRule::KeyedValues => {
+                let class = super::grouped::keyed_class(self);
+                if class != super::grouped::KeyedClass::Key {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
+                }
+                Ok(class)
+            }
+            rule => Err(not_taken(rule, "a keyed row")),
+        }
     }
 }
 
 impl Metered for RangeAggRow {
     type Class = super::grouped::RangeClass;
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
-        Ok(super::grouped::RangeClass::Value)
+    fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
+        use super::grouped::{RangeClass, range_class};
+        match meter.rule {
+            // The base charges before it looks at the key.
+            ChargeRule::Every => {
+                meter
+                    .budget
+                    .charge_one()
+                    .map_err(ReadError::QueryTooBroad)?;
+                Ok(range_class(self))
+            }
+            // Statement R's range rows: each data row once; the histogram
+            // count once both sentinels are in, and only when
+            // `0 < series_n <= cap`; the series count never.
+            ChargeRule::RangeSentinels { cap } => {
+                let class = range_class(self);
+                let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && n <= cap);
+                match class {
+                    RangeClass::SeriesSentinel(n) => {
+                        meter.series_n = Some(n);
+                        if std::mem::take(&mut meter.hist_waiting) && in_cap(meter.series_n) {
+                            meter
+                                .budget
+                                .charge_one()
+                                .map_err(ReadError::QueryTooBroad)?;
+                        }
+                    }
+                    RangeClass::HistSentinel => {
+                        if meter.series_n.is_some() {
+                            if in_cap(meter.series_n) {
+                                meter
+                                    .budget
+                                    .charge_one()
+                                    .map_err(ReadError::QueryTooBroad)?;
+                            }
+                        } else {
+                            meter.hist_waiting = true;
+                        }
+                    }
+                    _ => meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?,
+                }
+                Ok(class)
+            }
+            rule => Err(not_taken(rule, "a range row")),
+        }
     }
 }
 
 impl Metered for PairedSampleRow {
     type Class = ();
-    fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
-        Ok(())
+    fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
+        match meter.rule {
+            ChargeRule::Every => meter.budget.charge_one().map_err(ReadError::QueryTooBroad),
+            // Each copy is charged at its delivery, by its `CopyCharger`.
+            ChargeRule::PerCopy => Ok(()),
+            rule => Err(not_taken(rule, "a paired row")),
+        }
     }
 }
 
@@ -201,8 +325,11 @@ macro_rules! every_row {
     ($($row:ty),*) => {$(
         impl Metered for $row {
             type Class = ();
-            fn take(&self, _meter: &mut Meter<'_>) -> Result<(), ReadError> {
-                Ok(())
+            fn take(&self, meter: &mut Meter<'_>) -> Result<(), ReadError> {
+                match meter.rule {
+                    ChargeRule::Every => meter.budget.charge_one().map_err(ReadError::QueryTooBroad),
+                    rule => Err(not_taken(rule, stringify!($row))),
+                }
             }
         }
     )*};
@@ -412,8 +539,15 @@ mod tests {
                 l.starts_with(&format!("async fn {owner}<"))
                     || l.starts_with(&format!("async fn {owner}("))
             });
+            // rustfmt may break the call after `self.dispatch`.
+            let method = call.trim_start_matches("self.dispatch");
             let hits: Vec<usize> = (0..exec.len())
-                .filter(|&i| exec[i].contains(call))
+                .filter(|&i| {
+                    exec[i].contains(call)
+                        || (exec[i].trim_start().starts_with(method)
+                            && i > 0
+                            && exec[i - 1].trim_end().ends_with("self.dispatch"))
+                })
                 .collect();
             if hits.len() != 1 || !hits.iter().all(|&i| within(&owners, i)) {
                 failures.push(format!(
@@ -438,10 +572,12 @@ mod tests {
                 }
             }
         }
-        if let Some(at) = find(exec, 0, |l| l.starts_with("async fn run_push(")) {
-            if count(block(exec, at), "RowFormat::") != 0 {
+        match find(exec, 0, |l| l.starts_with("async fn run_push(")) {
+            Some(at) if count(block(exec, at), "RowFormat::") != 0 => {
                 failures.push("(d) `run_push` chooses by `RowFormat::`".to_string());
             }
+            Some(_) => {}
+            None => failures.push("(d) no `run_push`".to_string()),
         }
         // (e) no units callback; the drain takes each row's class.
         for (name, lines) in &files {

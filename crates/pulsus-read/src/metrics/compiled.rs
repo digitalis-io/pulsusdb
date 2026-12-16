@@ -897,11 +897,13 @@ mod tests {
         "metrics/route.rs: step_ms: l.width,",
     ];
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
-    /// Step 4.2: `render_node` reads the grid from its `NodePlan`.
+    /// Step 4.2: `render_node` reads the grid from its `NodePlan`. Step 5.1:
+    /// statement R's runs carry the grid's point count in their charge rule,
+    /// set in `stage_mem_push`.
     const POINT_LINES: &[&str] = &[
         "metrics/exec.rs: built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
-        "metrics/exec.rs: let mut charge = MemCharge::new(cap, shape.grid.points);",
+        "metrics/exec.rs: grid_n: shape.grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];
 }

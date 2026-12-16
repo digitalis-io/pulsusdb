@@ -926,9 +926,20 @@ pub enum RangeClass {
     Value,
 }
 
-/// TESTS-FIRST STUB.
-pub fn range_class(_row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    RangeClass::Value
+/// A range row's class, by its key, in the order `push_plain` tested them.
+pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
+    if is_histogram_sentinel(&row.gid) {
+        RangeClass::HistSentinel
+    } else if is_hist_n_sentinel(&row.gid) {
+        RangeClass::HistNSentinel
+    } else if is_series_sentinel(&row.gid) {
+        // A count, so whole and non-negative.
+        RangeClass::SeriesSentinel(row.agg.unwrap_or(0.0) as u64)
+    } else if is_match_sentinel(&row.gid) {
+        RangeClass::MatchSentinel
+    } else {
+        RangeClass::Value
+    }
 }
 
 /// Issue #989 step 5.1: what a keyed row is, by its arm.
@@ -942,9 +953,13 @@ pub enum KeyedClass {
     Plain,
 }
 
-/// TESTS-FIRST STUB.
-pub fn keyed_class(_row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
-    KeyedClass::Plain
+/// A keyed row's class, by its arm.
+pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
+    match row.arm {
+        2 => KeyedClass::Key,
+        0 => KeyedClass::Cell,
+        _ => KeyedClass::Plain,
+    }
 }
 
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
@@ -989,73 +1004,67 @@ impl RangeRows {
     /// Takes one `gid, gi, agg` row: a sentinel's count, or a data cell in
     /// its key's group, the key interned the first time it is seen.
     pub fn push_plain(&mut self, row: super::grouped_rows::RangeAggRow) {
-        if is_histogram_sentinel(&row.gid) {
-            self.histograms += row.agg.unwrap_or(0.0);
-            return;
-        }
-        if is_hist_n_sentinel(&row.gid) {
-            self.hist_n += row.agg.unwrap_or(0.0);
-            return;
-        }
-        if is_series_sentinel(&row.gid) {
-            return;
-        }
-        if is_match_sentinel(&row.gid) {
-            self.matched = true;
-            return;
-        }
-        let Some(v) = row.agg else {
-            self.null_agg = true;
-            return;
-        };
-        let group = match self.intern.get(&row.gid) {
-            Some(g) => *g,
-            None => {
-                let g = self.intern.len() as u32;
-                self.keys.insert(g, Labels::new(row.gid.iter().cloned()));
-                self.intern.insert(row.gid, g);
-                g
-            }
-        };
-        self.cells.push(RangeCell {
-            group,
-            gi: row.gi,
-            v,
-        });
+        let class = range_class(&row);
+        self.push_plain_as(row, class);
     }
 
-    /// TESTS-FIRST STUB: stores `row` as `push_plain` does.
-    pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, _class: RangeClass) {
-        self.push_plain(row);
-    }
-
-    /// Takes one keyed row; `true` when it is charged: a data or sentinel
-    /// row, never a key row, as label rows are not charged.
-    pub fn push_keyed(&mut self, row: super::grouped_rows::KeyedAggRow) -> bool {
-        match row.arm {
-            2 => {
-                self.keys.insert(row.gx, Labels::new(row.gid));
-                false
-            }
-            0 => {
-                match row.agg {
-                    Some(v) => self.cells.push(RangeCell {
-                        group: row.gx,
-                        gi: row.gi,
-                        v,
-                    }),
-                    None => self.null_agg = true,
-                }
-                true
-            }
-            _ => {
-                self.push_plain(super::grouped_rows::RangeAggRow {
-                    gid: row.gid,
+    /// Issue #989 step 5.1: [`Self::push_plain`] with the row's class
+    /// already taken ([`range_class`]).
+    pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, class: RangeClass) {
+        match class {
+            RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
+            RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
+            RangeClass::SeriesSentinel(_) => {}
+            RangeClass::MatchSentinel => self.matched = true,
+            RangeClass::Value => {
+                let Some(v) = row.agg else {
+                    self.null_agg = true;
+                    return;
+                };
+                let group = match self.intern.get(&row.gid) {
+                    Some(g) => *g,
+                    None => {
+                        let g = self.intern.len() as u32;
+                        self.keys.insert(g, Labels::new(row.gid.iter().cloned()));
+                        self.intern.insert(row.gid, g);
+                        g
+                    }
+                };
+                self.cells.push(RangeCell {
+                    group,
                     gi: row.gi,
-                    agg: row.agg,
+                    v,
                 });
-                true
             }
+        }
+    }
+
+    /// Takes one keyed row.
+    pub fn push_keyed(&mut self, row: super::grouped_rows::KeyedAggRow) {
+        let class = keyed_class(&row);
+        self.push_keyed_as(row, class);
+    }
+
+    /// Issue #989 step 5.1: [`Self::push_keyed`] with the row's class
+    /// already taken ([`keyed_class`]).
+    pub fn push_keyed_as(&mut self, row: super::grouped_rows::KeyedAggRow, class: KeyedClass) {
+        match class {
+            KeyedClass::Key => {
+                self.keys.insert(row.gx, Labels::new(row.gid));
+            }
+            KeyedClass::Cell => match row.agg {
+                Some(v) => self.cells.push(RangeCell {
+                    group: row.gx,
+                    gi: row.gi,
+                    v,
+                }),
+                None => self.null_agg = true,
+            },
+            KeyedClass::Plain => self.push_plain(super::grouped_rows::RangeAggRow {
+                gid: row.gid,
+                gi: row.gi,
+                agg: row.agg,
+            }),
         }
     }
 
@@ -2706,7 +2715,15 @@ mod tests {
             keyed(2, 2, key("user"), 0, None),
         ];
         let mut decode = RangeRows::default();
-        let charged: Vec<bool> = rows.into_iter().map(|r| decode.push_keyed(r)).collect();
+        // Issue #989 step 5.1: whether a row is charged is its class's.
+        let charged: Vec<bool> = rows
+            .into_iter()
+            .map(|r| {
+                let class = keyed_class(&r);
+                decode.push_keyed_as(r, class);
+                class != KeyedClass::Key
+            })
+            .collect();
         assert_eq!(
             charged,
             [true, true, true, true, true, false, false],

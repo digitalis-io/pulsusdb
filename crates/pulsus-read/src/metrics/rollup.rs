@@ -999,34 +999,34 @@ pub struct RoutedRow {
 }
 
 /// Issue #989 step 5.1: the routed statement's arms, one predicate each.
-/// TESTS-FIRST STUB.
-pub fn routed_is_level(_row: &RoutedRow) -> bool {
-    false
+/// Arm 0, a level point: not a run row.
+pub fn routed_is_level(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint != super::exec::RUN_ROW_ID
 }
 
-/// TESTS-FIRST STUB.
-pub fn routed_is_run(_row: &RoutedRow) -> bool {
-    false
+/// Arm 0, a run row (issue #836): the newest built bucket of a shard.
+pub fn routed_is_run(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint == super::exec::RUN_ROW_ID
 }
 
-/// TESTS-FIRST STUB.
-pub fn routed_is_raw_hist(_row: &RoutedRow) -> bool {
-    false
+/// Arm 1, a raw native histogram sample.
+pub fn routed_is_raw_hist(row: &RoutedRow) -> bool {
+    row.arm == 1
 }
 
-/// TESTS-FIRST STUB.
-pub fn routed_is_labels(_row: &RoutedRow) -> bool {
-    false
+/// Arm 2, a series' labels.
+pub fn routed_is_labels(row: &RoutedRow) -> bool {
+    row.arm == 2
 }
 
-/// TESTS-FIRST STUB.
-pub fn routed_is_raw_float(_row: &RoutedRow) -> bool {
-    false
+/// Arm 3, a raw float sample.
+pub fn routed_is_raw_float(row: &RoutedRow) -> bool {
+    row.arm == 3
 }
 
-/// TESTS-FIRST STUB.
-pub fn routed_is_hist_n(_row: &RoutedRow) -> bool {
-    false
+/// Arm 4, the window's histogram count (`hist_n`, D9).
+pub fn routed_is_hist_n(row: &RoutedRow) -> bool {
+    row.arm == 4
 }
 
 /// One data row of a level, as a routed statement's level arm returns it.

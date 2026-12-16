@@ -45,6 +45,7 @@ use pulsus_promql::{
     Sample, SelectorId, SelectorSpec, SeriesData,
 };
 
+use super::charge::{ChargeRule, InFlight, LabelledClass, Meter, Metered};
 use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
@@ -2670,6 +2671,9 @@ impl MetricsEngine {
                     shape: shape.clone(),
                     sql,
                     cap,
+                    charge: ChargeRule::MemRuns {
+                        grid_n: shape.grid.points,
+                    },
                 });
             }
             PushedKind::Range(shape) => {
@@ -2730,8 +2734,7 @@ impl MetricsEngine {
                     drop_name: true,
                     level_sides: Vec::new(),
                     again: Vec::new(),
-                    mem_cap: Some(cap),
-                    rows: super::grouped_sql::RowFormat::Plain,
+                    charge: ChargeRule::RangeSentinels { cap },
                 });
             }
         }
@@ -2794,8 +2797,7 @@ impl MetricsEngine {
             drop_name,
             level_sides: Vec::new(),
             again: Vec::new(),
-            mem_cap: None,
-            rows: super::grouped_sql::RowFormat::Plain,
+            charge: ChargeRule::Every,
         });
     }
 
@@ -2872,13 +2874,10 @@ impl MetricsEngine {
     async fn read_labelled(
         &self,
         sql: String,
+        rule: ChargeRule,
         budget: &SampleBudget,
         nameless: bool,
     ) -> Result<Labelled, ReadError> {
-        let _statement = match &self.statement_probe {
-            Some(p) => Some(p.enter().await),
-            None => None,
-        };
         let settings = series_read_settings(
             self.config.read_max_memory_bytes,
             self.config.distributed,
@@ -2890,14 +2889,14 @@ impl MetricsEngine {
             labels: Vec::new(),
             ids_seen: None,
         };
-        self.dispatch
-            .fetch_rows_each::<LabelledPairedRow>(sql, &settings, |row| {
-                if row.arm == 4 {
-                    // Neither charged nor kept: the count of series IDs.
-                    got.ids_seen = Some(u64::try_from(row.t).unwrap_or(0));
-                    return Ok(());
+        let mut meter = Meter::new(rule, budget);
+        self.fetch_each_charged::<LabelledPairedRow>(sql, &settings, &mut meter, |row, class| {
+            match class {
+                // Neither charged nor kept: the count of series IDs.
+                LabelledClass::IdCount(t) => {
+                    got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
                 }
-                if row.arm == 2 {
+                LabelledClass::Label => {
                     let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
                         ReadError::NamelessSelectorUnresolvable {
                             reason: "issue #904 part 5: a label row without its text".into(),
@@ -2914,19 +2913,23 @@ impl MetricsEngine {
                         )
                     };
                     got.labels.push((row.fingerprint, name, labels));
-                    return Ok(());
                 }
-                budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                got.paired.push(PairedSampleRow {
+                LabelledClass::Sample => got.paired.push(PairedSampleRow {
                     arm: row.arm,
                     fingerprint: row.fingerprint,
                     t: row.t,
                     v: row.v,
                     h: row.h.into_iter().map(|x| x.hist).collect(),
-                });
-                Ok(())
-            })
-            .await?;
+                }),
+                other => {
+                    return Err(ReadError::NamelessSelectorUnresolvable {
+                        reason: format!("issue #989 step 5.1: a labelled read's row {other:?}"),
+                    });
+                }
+            }
+            Ok(())
+        })
+        .await?;
         Ok(got)
     }
 
@@ -2967,15 +2970,11 @@ impl MetricsEngine {
                 )),
             );
         }
-        let _statement = match &self.statement_probe {
-            Some(p) => Some(p.enter().await),
-            None => None,
-        };
-        let settings = metrics_read_settings(
-            self.config.read_max_memory_bytes,
-            self.config.skip_unavailable_shards,
-            self.config.max_replica_delay_secs,
-        );
+        let settings = self.sample_settings();
+        // Issue #989 step 5.1: each delivered copy is charged, by the one
+        // charger made before the drain.
+        let mut meter = Meter::new(ChargeRule::PerCopy, budget);
+        let copies = meter.copy_charger()?;
         let unnamed = || ReadError::NamelessSelectorUnresolvable {
             reason: "issue #904 part 4: a merged row names no read".into(),
         };
@@ -3006,48 +3005,47 @@ impl MetricsEngine {
         // Each row goes, as it is decoded, to every read that holds its
         // series and whose window holds its time, copied for all but the
         // last and charged once per copy.
-        self.dispatch
-            .fetch_rows_each::<PairedSampleRow>(sql, &settings, |paired| {
-                let bits = match last_fp {
-                    Some((fp, bits)) if fp == paired.fingerprint => bits,
-                    _ => {
-                        let bits = *held.get(&paired.fingerprint).ok_or_else(unnamed)?;
-                        last_fp = Some((paired.fingerprint, bits));
-                        bits
-                    }
-                };
-                let mut mask = 0u64;
-                let mut rest = bits;
-                while rest != 0 {
-                    let k = rest.trailing_zeros() as usize;
-                    rest &= rest - 1;
-                    let (lo, hi) = windows[k];
-                    if paired.t > lo && paired.t <= hi {
-                        mask |= 1u64 << k;
-                    }
+        self.fetch_each_charged::<PairedSampleRow>(sql, &settings, &mut meter, |paired, ()| {
+            let bits = match last_fp {
+                Some((fp, bits)) if fp == paired.fingerprint => bits,
+                _ => {
+                    let bits = *held.get(&paired.fingerprint).ok_or_else(unnamed)?;
+                    last_fp = Some((paired.fingerprint, bits));
+                    bits
                 }
-                if mask == 0 {
-                    return Err(unnamed());
+            };
+            let mut mask = 0u64;
+            let mut rest = bits;
+            while rest != 0 {
+                let k = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let (lo, hi) = windows[k];
+                if paired.t > lo && paired.t <= hi {
+                    mask |= 1u64 << k;
                 }
-                let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
-                    let read = selectors
-                        .get(k)
-                        .and_then(|&selector| out[selector].as_mut())
-                        .ok_or_else(unnamed)?;
-                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                    read.push(row);
-                    Ok(())
-                };
-                let last = 63 - mask.leading_zeros() as usize;
-                let mut rest = mask & !(1u64 << last);
-                while rest != 0 {
-                    let k = rest.trailing_zeros() as usize;
-                    rest &= rest - 1;
-                    push(k, paired.clone())?;
-                }
-                push(last, paired)
-            })
-            .await?;
+            }
+            if mask == 0 {
+                return Err(unnamed());
+            }
+            let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
+                let read = selectors
+                    .get(k)
+                    .and_then(|&selector| out[selector].as_mut())
+                    .ok_or_else(unnamed)?;
+                copies.charge()?;
+                read.push(row);
+                Ok(())
+            };
+            let last = 63 - mask.leading_zeros() as usize;
+            let mut rest = mask & !(1u64 << last);
+            while rest != 0 {
+                let k = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                push(k, paired.clone())?;
+            }
+            push(last, paired)
+        })
+        .await?;
         Ok(out)
     }
 
@@ -3080,6 +3078,8 @@ impl MetricsEngine {
             Some(p) => Some(p.enter().await),
             None => None,
         };
+        // Issue #989 step 5.1: the read's charge rule, set by its plan.
+        let rule = fetch_plan.charge();
         let series = match fetch_plan {
             SelectorFetchPlan::Empty => Ok(Vec::new()),
             SelectorFetchPlan::Rollup(plan) => {
@@ -3100,8 +3100,14 @@ impl MetricsEngine {
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
+                        let settings = self.sample_settings();
                         fetch_all_concurrently(sqls, |sql| {
-                            self.fetch_sample_rows::<PairedSampleRow>(sql, budget)
+                            let settings = &settings;
+                            async move {
+                                let mut meter = Meter::new(rule, budget);
+                                self.fetch_charged::<PairedSampleRow>(sql, settings, &mut meter)
+                                    .await
+                            }
                         })
                         .await?
                     }
@@ -3133,7 +3139,7 @@ impl MetricsEngine {
             SelectorFetchPlan::Fallback { sql, info_cap } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
-                let got = self.read_labelled(sql, budget, false).await?;
+                let got = self.read_labelled(sql, rule, budget, false).await?;
                 // Issue #82: the cap is judged on the series IDs the
                 // statement counted (addendum 2, note 5); over it no sample
                 // was read.
@@ -3162,7 +3168,7 @@ impl MetricsEngine {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
-                let got = self.read_labelled(sql, budget, true).await?;
+                let got = self.read_labelled(sql, rule, budget, true).await?;
                 if got.labels.len() as u64 > cap {
                     return Err(ReadError::NamelessSelectorUnresolvable {
                         reason: format!(
@@ -3223,15 +3229,18 @@ impl MetricsEngine {
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
+                        let mut meter = Meter::new(rule, budget);
                         let paired: Vec<PairedSampleRow> =
-                            self.fetch_rows_with(sql, &settings, Some(budget)).await?;
+                            self.fetch_charged(sql, &settings, &mut meter).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
                     MultiSql::Two { sql, hist_sql } => {
+                        let (mut floats, mut hists) =
+                            (Meter::new(rule, budget), Meter::new(rule, budget));
                         fetch_dual_concurrently(
-                            self.fetch_rows_with(sql, &settings, Some(budget)),
-                            self.fetch_rows_with(hist_sql, &settings, Some(budget)),
+                            self.fetch_charged(sql, &settings, &mut floats),
+                            self.fetch_charged(hist_sql, &settings, &mut hists),
                         )
                         .await?
                     }
@@ -3366,10 +3375,12 @@ impl MetricsEngine {
             Some(rendered)
         };
         // Issue #989 step 1: the rows are read in the form the statement
-        // was written in.
-        let rows = sql
-            .as_ref()
-            .map_or(super::grouped_sql::RowFormat::Plain, |r| r.rows);
+        // was written in; step 5.1: and charged by it, a keyed statement's
+        // key rows never.
+        let charge = match sql.as_ref().map(|r| r.rows) {
+            Some(super::grouped_sql::RowFormat::Keyed) => ChargeRule::KeyedValues,
+            _ => ChargeRule::Every,
+        };
         let sql = sql.map(|r| r.sql);
         if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
@@ -3418,7 +3429,7 @@ impl MetricsEngine {
             self_pos,
             push,
             sql,
-            rows,
+            charge,
             fallbacks: node
                 .sides
                 .into_iter()
@@ -3427,7 +3438,6 @@ impl MetricsEngine {
             drop_name,
             level_sides,
             again,
-            mem_cap: None,
         });
         Ok(None)
     }
@@ -3625,6 +3635,7 @@ impl MetricsEngine {
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
+        let mut meter = Meter::new(again.charge(), budget);
         let (sql, _) = super::rollup::routed_fetch(
             tenant,
             // The raw form reads no level.
@@ -3640,12 +3651,7 @@ impl MetricsEngine {
             self.statement_cap,
         );
         let rows: Vec<RoutedRow> = self
-            .fetch_rows_charging(
-                sql.clone(),
-                &self.series_settings(),
-                budget,
-                |r: &RoutedRow| matches!(r.arm, 1 | 3),
-            )
+            .fetch_charged(sql.clone(), &self.series_settings(), &mut meter)
             .await?;
         let labels = routed_labels_onto(&rows, again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
@@ -3675,16 +3681,14 @@ impl MetricsEngine {
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::{RoutedRow, Tagged, assemble, column_of};
         let metric_name = concrete_name(sel)?;
+        let mut meter = Meter::new(plan.charge(), budget);
         let rows: Vec<RoutedRow> = self
-            .fetch_rows_charging(
-                plan.sql.clone(),
-                &self.series_settings(),
-                budget,
-                // Issue #836: a run row (ID 0) is not charged.
-                |r: &RoutedRow| matches!(r.arm, 0 | 1 | 3) && r.fingerprint != RUN_ROW_ID,
-            )
+            .fetch_charged(plan.sql.clone(), &self.series_settings(), &mut meter)
             .await?;
-        let hist_n = rows.iter().find(|r| r.arm == 4).map_or(0, |r| r.t);
+        let hist_n = rows
+            .iter()
+            .find(|r| super::rollup::routed_is_hist_n(r))
+            .map_or(0, |r| r.t);
         if hist_n > 0 {
             scope.saw_histograms();
             let (rlo, rhi) = plan.raw_window;
@@ -3716,10 +3720,7 @@ impl MetricsEngine {
             }));
             seq.clear();
         };
-        for r in rows
-            .iter()
-            .filter(|r| r.arm == 0 && r.fingerprint != RUN_ROW_ID)
-        {
+        for r in rows.iter().filter(|r| super::rollup::routed_is_level(r)) {
             if at.is_some_and(|fp| fp != r.fingerprint) {
                 flush(at.expect("a series"), &mut seq, &mut points);
             }
@@ -3755,7 +3756,7 @@ impl MetricsEngine {
         // Issue #836: the newest bucket every shard has built.
         let runs: Vec<(u32, i64)> = rows
             .iter()
-            .filter(|r| r.arm == 0 && r.fingerprint == RUN_ROW_ID)
+            .filter(|r| super::rollup::routed_is_run(r))
             .map(|r| (r.shard, r.t))
             .collect();
         let built = super::rollup::built_point(&runs, plan.shards, lo);
@@ -3803,20 +3804,20 @@ impl MetricsEngine {
                 shape,
                 sql,
                 cap,
+                charge,
             } => {
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
-                let _statement = match &self.statement_probe {
-                    Some(p) => Some(p.enter().await),
-                    None => None,
-                };
-                let mut charge = MemCharge::new(cap, shape.grid.points);
-                self.dispatch
-                    .fetch_rows_each::<LabelledPairedRow>(sql, &self.series_settings(), |row| {
-                        charge.row(budget, row)
-                    })
-                    .await?;
-                let MemRead { keys_json, runs } = charge.finish()?;
+                let mut meter = Meter::new(charge, budget);
+                let mut read = MemRunsRead::default();
+                self.fetch_each_charged::<LabelledPairedRow>(
+                    sql,
+                    &self.series_settings(),
+                    &mut meter,
+                    |row, class| read.row(row, class),
+                )
+                .await?;
+                let MemRead { keys_json, runs } = read.finish(cap)?;
                 let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
                     .map_err(ReadError::Promql)?;
                 Ok(PushResult::Instant {
@@ -3833,71 +3834,72 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again,
-                mem_cap,
-                rows,
+                charge,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
                 // Issue #989 step 1: every form's rows are read compactly
                 // as they arrive, each key interned or taken from its key
-                // row, never held per row.
-                let read = match (sql, mem_cap) {
-                    // Issue #904 part 6: statement R inside it; each row
-                    // charged as it arrives, the cap judged after.
-                    (Some(sql), Some(cap)) => {
-                        let _statement = match &self.statement_probe {
-                            Some(p) => Some(p.enter().await),
-                            None => None,
-                        };
-                        let mut charge = RangeCharge::new(cap);
-                        self.dispatch
-                            .fetch_rows_each::<super::grouped_rows::RangeAggRow>(
-                                sql,
-                                &self.series_settings(),
-                                |row| charge.row(budget, row),
-                            )
-                            .await?;
-                        charge.finish()?
+                // row, never held per row. Step 5.1: the statement's rule
+                // says which rows it is.
+                let Some(sql) = sql else {
+                    return Ok(PushResult::Range {
+                        self_pos,
+                        push,
+                        rows: super::grouped::RangeRows::default(),
+                        fallbacks,
+                        drop_name,
+                        level_sides,
+                        again,
+                    });
+                };
+                let mut meter = Meter::new(charge, budget);
+                let mut read = super::grouped::RangeRows::default();
+                let settings = self.series_settings();
+                let read = match charge {
+                    // Issue #904 part 6: statement R inside it; the cap
+                    // judged after the stream.
+                    ChargeRule::RangeSentinels { cap } => {
+                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
+                            sql,
+                            &settings,
+                            &mut meter,
+                            |row, class| {
+                                read.push_plain_as(row, class);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                        range_finish(meter.series_n(), cap, read)?
                     }
-                    // Issue #989 step 1: the keyed form; its key rows are
-                    // not charged.
-                    (Some(sql), None) if rows == super::grouped_sql::RowFormat::Keyed => {
-                        let mut read = super::grouped::RangeRows::default();
-                        self.dispatch
-                            .fetch_rows_each::<super::grouped_rows::KeyedAggRow>(
-                                sql,
-                                &self.series_settings(),
-                                |row| {
-                                    if read.push_keyed(row) {
-                                        budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                                    }
-                                    Ok(())
-                                },
-                            )
-                            .await?;
+                    // Issue #989 step 1: the keyed form.
+                    ChargeRule::KeyedValues => {
+                        self.fetch_each_charged::<super::grouped_rows::KeyedAggRow>(
+                            sql,
+                            &settings,
+                            &mut meter,
+                            |row, class| {
+                                read.push_keyed_as(row, class);
+                                Ok(())
+                            },
+                        )
+                        .await?;
                         read.seal().map_err(ReadError::Promql)?
                     }
                     // Each row charged, then interned.
-                    (Some(sql), None) => {
-                        let _statement = match &self.statement_probe {
-                            Some(p) => Some(p.enter().await),
-                            None => None,
-                        };
-                        let mut read = super::grouped::RangeRows::default();
-                        self.dispatch
-                            .fetch_rows_each::<super::grouped_rows::RangeAggRow>(
-                                sql,
-                                &self.series_settings(),
-                                |row| {
-                                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                                    read.push_plain(row);
-                                    Ok(())
-                                },
-                            )
-                            .await?;
+                    _ => {
+                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
+                            sql,
+                            &settings,
+                            &mut meter,
+                            |row, class| {
+                                read.push_plain_as(row, class);
+                                Ok(())
+                            },
+                        )
+                        .await?;
                         read
                     }
-                    (None, _) => super::grouped::RangeRows::default(),
                 };
                 Ok(PushResult::Range {
                     self_pos,
@@ -3923,15 +3925,18 @@ impl MetricsEngine {
         use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
+        // Issue #989 step 5.1: every run row is charged.
+        let mut meter = Meter::new(ChargeRule::Every, budget);
+        let settings = self.sample_settings();
         Ok(match push.op {
             GroupedOp::Min | GroupedOp::Max => self
-                .fetch_sample_rows::<GroupedRunRow>(sql, budget)
+                .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
                 .collect(),
             GroupedOp::Count | GroupedOp::Group => self
-                .fetch_sample_rows::<GroupedCountRow>(sql, budget)
+                .fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
@@ -3945,19 +3950,9 @@ impl MetricsEngine {
     /// ([`Self::fetch_series_rows`]), which carry [`series_read_settings`]. Never
     /// charges the sample budget (issue #138): this is the probe/
     /// hydration/discovery dispatch — sample fetches go through
-    /// [`Self::fetch_sample_rows`] (or `fetch_rows_with` with
-    /// `Some(budget)` on the fallback path).
+    /// [`Self::fetch_charged`] and [`Self::fetch_each_charged`].
     async fn fetch_rows<R: ChRow>(&self, sql: String) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(
-            sql,
-            &metrics_read_settings(
-                self.config.read_max_memory_bytes,
-                self.config.skip_unavailable_shards,
-                self.config.max_replica_delay_secs,
-            ),
-            None,
-        )
-        .await
+        self.fetch_rows_with(sql, &self.sample_settings()).await
     }
 
     /// [`series_read_settings`] under this engine's configuration.
@@ -3970,22 +3965,49 @@ impl MetricsEngine {
         )
     }
 
-    /// Issue #810: [`Self::fetch_rows_with`] charging `budget` only for the
-    /// rows `charge` accepts.
-    async fn fetch_rows_charging<R: ChRow>(
+    /// Issue #989 step 5.1: the in-flight statement probe's token (issue
+    /// #623 TEST SEAM), held by a charged statement until its drain ends.
+    /// `None` in production: one `Option` branch.
+    async fn in_flight(&self) -> InFlight<'_> {
+        InFlight::enter(self.statement_probe.as_deref()).await
+    }
+
+    /// Issue #989 step 5.1: one charged statement, its rows collected, each
+    /// charged by `meter` as it arrives.
+    async fn fetch_charged<R: ChRow + Metered>(
         &self,
         sql: String,
         settings: &QuerySettings,
-        budget: &SampleBudget,
-        charge: impl Fn(&R) -> bool,
+        meter: &mut Meter<'_>,
     ) -> Result<Vec<R>, ReadError> {
-        let _statement = match &self.statement_probe {
-            Some(p) => Some(p.enter().await),
-            None => None,
-        };
+        let in_flight = self.in_flight().await;
         self.dispatch
-            .fetch_rows_charging(sql, settings, Some(budget), charge)
+            .fetch_rows_charged(sql, settings, in_flight, meter)
             .await
+    }
+
+    /// Issue #989 step 5.1: one charged statement, each row handed to
+    /// `each` with its class as it arrives.
+    async fn fetch_each_charged<R: ChRow + Metered>(
+        &self,
+        sql: String,
+        settings: &QuerySettings,
+        meter: &mut Meter<'_>,
+        each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let in_flight = self.in_flight().await;
+        self.dispatch
+            .fetch_each_charged(sql, settings, in_flight, meter, each)
+            .await
+    }
+
+    /// [`metrics_read_settings`] under this engine's configuration.
+    fn sample_settings(&self) -> QuerySettings {
+        metrics_read_settings(
+            self.config.read_max_memory_bytes,
+            self.config.skip_unavailable_shards,
+            self.config.max_replica_delay_secs,
+        )
     }
 
     /// [`Self::fetch_rows`] for a series read that nests the label table
@@ -4003,29 +4025,6 @@ impl MetricsEngine {
                 self.config.skip_unavailable_shards,
                 self.config.max_replica_delay_secs,
             ),
-            None,
-        )
-        .await
-    }
-
-    /// Issue #138: [`Self::fetch_rows_with`] under the standard
-    /// [`metrics_read_settings`], charging `budget` per drained row — the
-    /// Chunks and Multi sample dispatches' fetch. The `SqlFallback` sample
-    /// dispatches call `fetch_rows_with` directly (they carry
-    /// [`series_read_settings`]) with `Some(budget)`.
-    async fn fetch_sample_rows<R: ChRow>(
-        &self,
-        sql: String,
-        budget: &SampleBudget,
-    ) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(
-            sql,
-            &metrics_read_settings(
-                self.config.read_max_memory_bytes,
-                self.config.skip_unavailable_shards,
-                self.config.max_replica_delay_secs,
-            ),
-            Some(budget),
         )
         .await
     }
@@ -4033,20 +4032,15 @@ impl MetricsEngine {
     /// Delegates to the sealed [`MetricsDispatch::fetch_rows_with`] —
     /// the metrics path's only ClickHouse dispatch, and (issue #280) the
     /// only place a metrics `ChError` is classified. See that module's
-    /// header for why the handle is sealed rather than held here.
+    /// header for why the handle is sealed rather than held here. Never
+    /// charges the sample budget: a charged statement goes through
+    /// [`Self::fetch_charged`] or [`Self::fetch_each_charged`].
     async fn fetch_rows_with<R: ChRow>(
         &self,
         sql: String,
         settings: &QuerySettings,
-        budget: Option<&SampleBudget>,
     ) -> Result<Vec<R>, ReadError> {
-        // Issue #623 TEST SEAM: every sample statement passes here with a
-        // budget. `None` in production: one `Option` branch.
-        let _statement = match (&self.statement_probe, budget) {
-            (Some(p), Some(_)) => Some(p.enter().await),
-            _ => None,
-        };
-        self.dispatch.fetch_rows_with(sql, settings, budget).await
+        self.dispatch.fetch_rows_with(sql, settings).await
     }
 
     /// Discovery resolution shared by [`MetricsEngine::label_names`],
@@ -4634,7 +4628,6 @@ impl MetricsEngine {
             .fetch_rows_with(
                 exemplar_count_query(tenant, t, filters, window),
                 &settings(ExemplarStatement::Count),
-                None,
             )
             .await?;
         let Some(count) = counts.into_iter().next().filter(|c| c.n > 0) else {
@@ -5554,12 +5547,10 @@ enum PendingPush {
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
-        /// Issue #904 part 6: `sql` reads statement R inside it, under
-        /// this series cap.
-        mem_cap: Option<u64>,
-        /// Issue #989 step 1: the form of `sql`'s rows, as its renderer
-        /// wrote it.
-        rows: super::grouped_sql::RowFormat,
+        /// Issue #989 step 5.1: how `sql`'s rows are charged, which also
+        /// says how they are read: statement R's range rows under its
+        /// series cap, a keyed level statement's rows, or plain rows.
+        charge: ChargeRule,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
     /// name, as one statement that reads its runs.
@@ -5568,6 +5559,8 @@ enum PendingPush {
         shape: super::grouped::GroupedShape,
         sql: String,
         cap: u64,
+        /// Issue #989 step 5.1: `MemRuns` over the node's grid.
+        charge: ChargeRule,
     },
 }
 
@@ -5654,6 +5647,23 @@ enum SelectorFetchPlan {
     Rollup(Box<RollupFetch>),
 }
 
+impl SelectorFetchPlan {
+    /// Issue #989 step 5.1: how the read's rows are charged. A listed or
+    /// fan-out read charges every row; a labelled read its sample rows; a
+    /// routed read by its own rule.
+    fn charge(&self) -> ChargeRule {
+        match self {
+            SelectorFetchPlan::Chunks { .. }
+            | SelectorFetchPlan::Multi { .. }
+            | SelectorFetchPlan::Empty => ChargeRule::Every,
+            SelectorFetchPlan::Fallback { .. } | SelectorFetchPlan::Nameless { .. } => {
+                ChargeRule::SampleArms
+            }
+            SelectorFetchPlan::Rollup(plan) => plan.charge(),
+        }
+    }
+}
+
 /// Issue #18 follow-up, R4: how a routed selector's series are known,
 /// however the label cache resolved them: from the cache's list, or by the
 /// fallback's series statement.
@@ -5672,6 +5682,14 @@ enum RollupSeries {
     /// The series-ID statement the cache's SQL fallback gave: the series
     /// and their labels are read by it before the levels.
     Resolve(String),
+}
+
+impl RollupFetch {
+    /// Issue #989 step 5.1: a routed read charges its level points and raw
+    /// samples, never a run, label or `hist_n` row.
+    fn charge(&self) -> ChargeRule {
+        ChargeRule::Routed
+    }
 }
 
 /// Issue #810 (D11): a routed selector's one statement, decided in phase 1.
@@ -5724,9 +5742,9 @@ pub(super) struct Again {
 }
 
 impl Again {
-    /// TESTS-FIRST STUB.
-    pub(super) fn charge(&self) -> super::charge::ChargeRule {
-        super::charge::ChargeRule::Every
+    /// Issue #989 step 5.1: a read again raw charges its raw samples.
+    pub(super) fn charge(&self) -> ChargeRule {
+        ChargeRule::RoutedRaw
     }
 
     /// Tests only: a read again over nothing.
@@ -5755,7 +5773,7 @@ fn routed_labels_onto(
     rows: &[super::rollup::RoutedRow],
     mut labels: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
-    for r in rows.iter().filter(|r| r.arm == 2) {
+    for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
         labels
             .entry(r.fingerprint)
             .or_insert_with(|| crate::canonical_labels::parse_canonical_label_set(&r.labels));
@@ -5772,7 +5790,7 @@ fn raw_routed_series(
 ) -> Result<Vec<FetchedSeries>, ReadError> {
     let floats: Vec<SampleRow> = rows
         .iter()
-        .filter(|r| r.arm == 3)
+        .filter(|r| super::rollup::routed_is_raw_float(r))
         .map(|r| SampleRow {
             fingerprint: r.fingerprint,
             unix_milli: r.t,
@@ -5781,7 +5799,7 @@ fn raw_routed_series(
         .collect();
     let hists: Vec<HistSampleRow> = rows
         .iter()
-        .filter(|r| r.arm == 1)
+        .filter(|r| super::rollup::routed_is_raw_hist(r))
         .filter_map(|r| {
             r.h.first().map(|h| HistSampleRow {
                 fingerprint: r.fingerprint,
@@ -6202,35 +6220,23 @@ fn no_sentinel() -> ReadError {
 }
 
 /// Issue #904 part 6 (D3): a statement-R-fed shape-B statement's rows,
-/// read and charged one at a time as they arrive, as today charged them
-/// (addendum 4): a node today's threshold pushes (`series_n >= 2 *
-/// groups_n`) is charged one unit a run; one it declines is charged its raw
-/// samples, each group's count arriving on a row at the extra grid index
-/// `grid_n`. Each run carries its node's mode (`raw` when declined), so it
-/// is charged, or not, as it arrives (review r2): a refusal comes at the
-/// row today's refused at. The sentinel is never charged.
-struct MemCharge {
-    cap: u64,
-    grid_n: u32,
+/// stored one at a time as they arrive, by the class `mem_runs_class` gave
+/// each (issue #989 step 5.1: its charge is the statement's `MemRuns`
+/// rule): the sentinel's counts and key text, and each run with its group
+/// index still in the `fingerprint` column. A declined node's raw sample
+/// count is a charge, not a run.
+#[derive(Default)]
+struct MemRunsRead {
     /// The sentinel's `(series_n, groups_n, keys text)`.
     sentinel: Option<(u64, u64, String)>,
     /// Each run with its group index still in the `fingerprint` column.
     runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
 }
 
-impl MemCharge {
-    fn new(cap: u64, grid_n: u32) -> Self {
-        MemCharge {
-            cap,
-            grid_n,
-            sentinel: None,
-            runs: Vec::new(),
-        }
-    }
-
-    fn row(&mut self, budget: &SampleBudget, row: LabelledPairedRow) -> Result<(), ReadError> {
-        match row.arm {
-            6 => {
+impl MemRunsRead {
+    fn row(&mut self, row: LabelledPairedRow, class: LabelledClass) -> Result<(), ReadError> {
+        match class {
+            LabelledClass::Sentinel => {
                 let text = row
                     .h
                     .into_iter()
@@ -6240,19 +6246,8 @@ impl MemCharge {
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
             }
-            // A declined node's raw sample count for one group: today's
-            // charge, not a run.
-            5 if row.t >> 32 == i64::from(self.grid_n) => {
-                // A count, so whole and non-negative.
-                budget
-                    .charge_n(row.v as u64)
-                    .map_err(ReadError::QueryTooBroad)?;
-            }
-            5 => {
-                // A declined node's runs are not charged: its raw count is.
-                if row.h.first().is_none_or(|x| x.labels != "raw") {
-                    budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-                }
+            LabelledClass::Count(_) => {}
+            LabelledClass::Run { .. } => {
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
                 // `t` is `gi_start · 2³² + gi_end`.
                 self.runs.push((
@@ -6273,12 +6268,12 @@ impl MemCharge {
         Ok(())
     }
 
-    /// After the stream: today's `OverCardinality` past the cap, else the
+    /// After the stream: today's `OverCardinality` past `cap`, else the
     /// runs.
-    fn finish(self) -> Result<MemRead, ReadError> {
+    fn finish(self, cap: u64) -> Result<MemRead, ReadError> {
         let (series_n, groups_n, keys_json) = self.sentinel.ok_or_else(no_sentinel)?;
-        if series_n > self.cap {
-            return Err(over_cardinality(series_n, self.cap));
+        if series_n > cap {
+            return Err(over_cardinality(series_n, cap));
         }
         // The group index, read back from the `UInt128` column it rode in.
         let gid_of: HashMap<Fingerprint, u32> = (0..u32::try_from(groups_n).unwrap_or(u32::MAX))
@@ -6297,69 +6292,6 @@ impl MemCharge {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(MemRead { keys_json, runs })
-    }
-}
-
-/// Issue #904 part 6 (D3): a statement-R-fed shape-A statement's rows
-/// ([`super::grouped_sql::range_aggregate_fetch_by_mem`]), charged as they
-/// arrive: each data row once; the histogram-count row once both sentinel
-/// rows are in, and only when `0 < series_n <= cap`; the series row never.
-struct RangeCharge {
-    cap: u64,
-    series_n: Option<u64>,
-    /// The histogram-count row arrived before the series row, and is not
-    /// charged yet.
-    hist_waiting: bool,
-    /// Issue #989 step 1: each row's key interned as it arrives.
-    rows: super::grouped::RangeRows,
-}
-
-impl RangeCharge {
-    fn new(cap: u64) -> Self {
-        RangeCharge {
-            cap,
-            series_n: None,
-            hist_waiting: false,
-            rows: super::grouped::RangeRows::default(),
-        }
-    }
-
-    fn row(
-        &mut self,
-        budget: &SampleBudget,
-        row: super::grouped_rows::RangeAggRow,
-    ) -> Result<(), ReadError> {
-        if super::grouped::is_series_sentinel(&row.gid) {
-            // A count, so whole and non-negative.
-            self.series_n = Some(row.agg.unwrap_or(0.0) as u64);
-            if std::mem::take(&mut self.hist_waiting) {
-                self.charge_histograms(budget)?;
-            }
-        } else if super::grouped::is_histogram_sentinel(&row.gid) {
-            if self.series_n.is_some() {
-                self.charge_histograms(budget)?;
-            } else {
-                self.hist_waiting = true;
-            }
-        } else {
-            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-        }
-        self.rows.push_plain(row);
-        Ok(())
-    }
-
-    /// The histogram-count row, charged as today's statement charged it:
-    /// only where today sent one, with some series and none past the cap.
-    fn charge_histograms(&self, budget: &SampleBudget) -> Result<(), ReadError> {
-        if self.series_n.is_some_and(|n| n > 0 && n <= self.cap) {
-            budget.charge_one().map_err(ReadError::QueryTooBroad)?;
-        }
-        Ok(())
-    }
-
-    /// After the stream: [`range_finish`].
-    fn finish(self) -> Result<super::grouped::RangeRows, ReadError> {
-        range_finish(self.series_n, self.cap, self.rows)
     }
 }
 
@@ -6447,13 +6379,19 @@ fn split_paired_multi(
     )
 }
 
+/// Issue #989 step 5.1: whether a paired row is a histogram sample (arm
+/// 1), else a float.
+fn paired_is_hist(row: &PairedSampleRow) -> bool {
+    row.arm == 1
+}
+
 /// #835 addendum: a paired read's rows split by part, each part's order
 /// kept.
 fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRow>) {
     let mut floats = Vec::new();
     let mut hists = Vec::new();
     for r in rows {
-        if r.arm == 1 {
+        if paired_is_hist(&r) {
             if let Some(h) = r.h.into_iter().next() {
                 hists.push(HistSampleRow {
                     fingerprint: r.fingerprint,
@@ -7419,12 +7357,83 @@ mod tests {
         assert!(!part.contains("'3'") && !part.contains("'4'"), "{part}");
     }
 
+    /// Issue #989 step 5.1: statement R's range rows, charged by
+    /// `RangeSentinels { cap }` through the one charged drain and stored as
+    /// `run_push` stores them.
+    struct RangeDrain<'a> {
+        meter: super::super::charge::Meter<'a>,
+        rows: super::super::grouped::RangeRows,
+        cap: u64,
+    }
+
+    impl<'a> RangeDrain<'a> {
+        fn new(budget: &'a SampleBudget, cap: u64) -> Self {
+            RangeDrain {
+                meter: super::super::charge::Meter::new(ChargeRule::RangeSentinels { cap }, budget),
+                rows: super::super::grouped::RangeRows::default(),
+                cap,
+            }
+        }
+
+        async fn drain(
+            &mut self,
+            stream: impl futures::Stream<
+                Item = Result<super::super::grouped_rows::RangeAggRow, ChError>,
+            > + Unpin,
+        ) -> Result<(), ReadError> {
+            let rows = &mut self.rows;
+            super::super::dispatch::drain_charged(stream, &mut self.meter, 1, |r, c| {
+                rows.push_plain_as(r, c);
+                Ok(())
+            })
+            .await
+        }
+
+        fn finish(self) -> Result<super::super::grouped::RangeRows, ReadError> {
+            range_finish(self.meter.series_n(), self.cap, self.rows)
+        }
+    }
+
+    /// Issue #989 step 5.1: statement R's runs, charged by
+    /// `MemRuns { grid_n }` and stored by class as `run_push` stores them.
+    struct MemDrain<'a> {
+        meter: super::super::charge::Meter<'a>,
+        read: MemRunsRead,
+    }
+
+    impl<'a> MemDrain<'a> {
+        fn new(budget: &'a SampleBudget, grid_n: u32) -> Self {
+            MemDrain {
+                meter: super::super::charge::Meter::new(ChargeRule::MemRuns { grid_n }, budget),
+                read: MemRunsRead::default(),
+            }
+        }
+
+        fn row(&mut self, r: LabelledPairedRow) -> Result<(), ReadError> {
+            use super::super::charge::Metered;
+            let class = r.take(&mut self.meter)?;
+            self.read.row(r, class)
+        }
+
+        async fn drain(
+            &mut self,
+            stream: impl futures::Stream<Item = Result<LabelledPairedRow, ChError>> + Unpin,
+        ) -> Result<(), ReadError> {
+            let read = &mut self.read;
+            super::super::dispatch::drain_charged(stream, &mut self.meter, 1, |r, c| read.row(r, c))
+                .await
+        }
+
+        fn finish(self, cap: u64) -> Result<MemRead, ReadError> {
+            self.read.finish(cap)
+        }
+    }
+
     /// **U5 (issue #904 part 6): a charge that passes the budget stops the
     /// drain at the refused row**; the cap and the empty answer are judged
     /// after the stream with nothing charged.
     #[tokio::test(flavor = "current_thread")]
     async fn charges_stop_the_drain_at_the_refused_row() {
-        use super::super::dispatch::drain_each;
         use super::super::grouped_rows::RangeAggRow;
         use futures::StreamExt;
         use std::cell::Cell;
@@ -7451,7 +7460,7 @@ mod tests {
         // Refused on the second data row, the fourth poll.
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = RangeCharge::new(50_000);
+        let mut charge = RangeDrain::new(&budget, 50_000);
         let stream = futures::stream::iter(vec![
             Ok(series(7.0)),
             Ok(hist()),
@@ -7462,7 +7471,7 @@ mod tests {
             Ok(data(3)),
         ])
         .inspect(|_| polls.set(polls.get() + 1));
-        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let got = charge.drain(stream).await;
         let err = got.expect_err("the third charge passes the budget");
         assert!(refused(&err), "{err:?}");
         assert_eq!(polls.get(), 4);
@@ -7471,11 +7480,9 @@ mod tests {
 
         // Over the cap: nothing charged, today's error after the stream.
         let budget = SampleBudget::new(2);
-        let mut charge = RangeCharge::new(50_000);
+        let mut charge = RangeDrain::new(&budget, 50_000);
         let stream = futures::stream::iter(vec![Ok(series(50_001.0)), Ok(hist())]);
-        drain_each(stream, 1, |r| charge.row(&budget, r))
-            .await
-            .expect("the drain ends normally");
+        charge.drain(stream).await.expect("the drain ends normally");
         assert_eq!(budget.used(), 0);
         let over = format!(
             "{:?}",
@@ -7491,11 +7498,9 @@ mod tests {
 
         // No series: nothing charged, an empty answer.
         let budget = SampleBudget::new(2);
-        let mut charge = RangeCharge::new(50_000);
+        let mut charge = RangeDrain::new(&budget, 50_000);
         let stream = futures::stream::iter(vec![Ok(hist()), Ok(series(0.0))]);
-        drain_each(stream, 1, |r| charge.row(&budget, r))
-            .await
-            .expect("the drain ends normally");
+        charge.drain(stream).await.expect("the drain ends normally");
         assert_eq!(budget.used(), 0);
         assert!(charge.finish().expect("empty").is_empty());
 
@@ -7526,7 +7531,7 @@ mod tests {
         };
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = MemCharge::new(50_000, 1);
+        let mut charge = MemDrain::new(&budget, 1);
         let stream = futures::stream::iter(vec![
             Ok(labelled(6, 4, 1.0, "[[]]")),
             Ok(labelled(5, 1, 1.0, "")),
@@ -7535,7 +7540,7 @@ mod tests {
             Err(failure()),
         ])
         .inspect(|_| polls.set(polls.get() + 1));
-        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let got = charge.drain(stream).await;
         let err = got.expect_err("the third run passes the budget");
         assert!(refused(&err), "{err:?}");
         assert_eq!(polls.get(), 4);
@@ -7548,7 +7553,7 @@ mod tests {
     #[test]
     fn a_name_less_run_statement_keeps_the_runs_route() {
         let budget = SampleBudget::new(100);
-        let mut charge = MemCharge::new(50_000, 1);
+        let mut charge = MemDrain::new(&budget, 1);
         let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(fp),
@@ -7580,9 +7585,9 @@ mod tests {
             row(5, 1, 0, 1.0, "raw"),
             row(5, 2, 0, 1.0, "raw"),
         ] {
-            charge.row(&budget, r).expect("charged");
+            charge.row(r).expect("charged");
         }
-        let MemRead { keys_json, runs } = charge.finish().expect("the runs");
+        let MemRead { keys_json, runs } = charge.finish(50_000).expect("the runs");
         assert_eq!(keys_json, keys);
         assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
     }
@@ -7639,18 +7644,18 @@ mod tests {
             rows
         };
         let budget = SampleBudget::new(55);
-        let mut charge = MemCharge::new(50_000, 1);
+        let mut charge = MemDrain::new(&budget, 1);
         for r in rows() {
-            charge.row(&budget, r).expect("within the budget");
+            charge.row(r).expect("within the budget");
         }
         assert_eq!(budget.used(), 55);
-        let MemRead { runs, .. } = charge.finish().expect("the runs");
+        let MemRead { runs, .. } = charge.finish(50_000).expect("the runs");
         assert_eq!(runs.len(), 11);
         assert!(runs.iter().all(|r| r.1 == 0 && r.2 == 0), "{runs:?}");
 
         let budget = SampleBudget::new(54);
-        let mut charge = MemCharge::new(50_000, 1);
-        let got = rows().into_iter().try_for_each(|r| charge.row(&budget, r));
+        let mut charge = MemDrain::new(&budget, 1);
+        let got = rows().into_iter().try_for_each(|r| charge.row(r));
         assert!(
             matches!(
                 got,
@@ -7666,8 +7671,8 @@ mod tests {
         // Review r2, finding 2: a group's count stops at the first sample
         // past the cap, where today's charge stopped.
         let budget = SampleBudget::new(2);
-        let mut charge = MemCharge::new(50_000, 1);
-        let got = charge.row(&budget, mem_row(5, 0, (1i64 << 32) | 1, 5.0, "raw"));
+        let mut charge = MemDrain::new(&budget, 1);
+        let got = charge.row(mem_row(5, 0, (1i64 << 32) | 1, 5.0, "raw"));
         assert!(
             matches!(
                 got,
@@ -7701,13 +7706,12 @@ mod tests {
     /// replaces it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_run_before_the_sentinel_is_refused_where_today_refused() {
-        use super::super::dispatch::drain_each;
         use futures::StreamExt;
         use std::cell::Cell;
 
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = MemCharge::new(50_000, 1);
+        let mut charge = MemDrain::new(&budget, 1);
         let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
         let stream = futures::stream::iter(vec![
             Ok(mem_row(5, 0, 0, 1.0, "")),
@@ -7720,7 +7724,7 @@ mod tests {
             Ok(mem_row(6, 0, 6, 3.0, keys)),
         ])
         .inspect(|_| polls.set(polls.get() + 1));
-        let got = drain_each(stream, 1, |r| charge.row(&budget, r)).await;
+        let got = charge.drain(stream).await;
         assert!(
             matches!(
                 got,

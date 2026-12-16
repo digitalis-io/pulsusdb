@@ -49,6 +49,7 @@ use pulsus_clickhouse::{ChError, QuerySettings};
 use pulsus_promql::PromqlError;
 
 use crate::logql::error::{ReadError, TooBroadReason};
+#[cfg(test)]
 use crate::metrics::exec::SampleBudget;
 use crate::metrics::exemplars::{AnswerBudget, EXEMPLAR_ANSWER_BYTES};
 
@@ -333,10 +334,10 @@ mod leaf {
 
     use crate::logql::error::ReadError;
     use crate::logql::exec::escape_query_placeholders;
-    use crate::metrics::exec::SampleBudget;
+    use crate::metrics::charge::{InFlight, Meter, Metered};
 
     use super::{
-        Drained, drain_charged_bytes, drain_charging, map_exemplar_read_error,
+        Drained, drain_charged, drain_charged_bytes, drain_each, map_exemplar_read_error,
         map_metrics_read_error,
     };
     use crate::metrics::exemplars::AnswerBudget;
@@ -445,56 +446,69 @@ mod leaf {
             &self,
             sql: String,
             settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
         ) -> Result<Vec<R>, ReadError> {
-            self.fetch_rows_charging(sql, settings, budget, |_| true)
-                .await
+            let stream = self.stream::<R>(sql, settings).await?;
+            let mut out = Vec::new();
+            drain_each(stream, self.read_max_memory_bytes, |row| {
+                out.push(row);
+                Ok(())
+            })
+            .await?;
+            Ok(out)
         }
 
-        /// Issue #810: [`Self::fetch_rows_with`], charging `budget` only for
-        /// the rows `charge` accepts: a routed statement's labels and
-        /// `hist_n` rows are series hydration, never charged.
-        pub(crate) async fn fetch_rows_charging<R: ChRow>(
+        /// Issue #989 step 5.1: one charged statement, its rows collected.
+        /// `meter` charges each row by the statement's rule as it arrives
+        /// ([`drain_charged`]); `in_flight` is held until the drain ends.
+        pub(crate) async fn fetch_rows_charged<R: ChRow + Metered>(
             &self,
             sql: String,
             settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
-            charge: impl Fn(&R) -> bool,
+            in_flight: InFlight<'_>,
+            meter: &mut Meter<'_>,
         ) -> Result<Vec<R>, ReadError> {
-            let sql = escape_query_placeholders(&sql);
-            if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-                return Err(ReadError::QueryTooBroad(reason));
-            }
-            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            drain_charging(stream, budget, self.read_max_memory_bytes, charge).await
+            let mut out = Vec::new();
+            self.fetch_each_charged(sql, settings, in_flight, meter, |row, _| {
+                out.push(row);
+                Ok(())
+            })
+            .await?;
+            Ok(out)
         }
 
-        /// Issue #904 part 4: each row is handed to `each` as it is
-        /// decoded, with no `Vec` of the rows. Both `ChError` seams go
-        /// through `map_metrics_read_error`, as in
-        /// [`Self::fetch_rows_charging`]. The caller charges the budget.
-        pub(crate) async fn fetch_rows_each<R: ChRow>(
+        /// Issue #989 step 5.1: one charged statement, each row handed to
+        /// `each` with its class as it is decoded (issue #904 part 4), with
+        /// no `Vec` of the rows.
+        pub(crate) async fn fetch_each_charged<R: ChRow + Metered>(
             &self,
             sql: String,
             settings: &QuerySettings,
-            each: impl FnMut(R) -> Result<(), ReadError>,
+            in_flight: InFlight<'_>,
+            meter: &mut Meter<'_>,
+            each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
+            let stream = self.stream::<R>(sql, settings).await?;
+            let drained = drain_charged(stream, meter, self.read_max_memory_bytes, each).await;
+            drop(in_flight);
+            drained
+        }
+
+        /// The statement's text checked, its settings and `log_comment`
+        /// set, and its stream opened, the dispatch's error mapped.
+        async fn stream<R: ChRow>(
+            &self,
+            sql: String,
+            settings: &QuerySettings,
+        ) -> Result<ChRowStream<'_, R>, ReadError> {
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
             let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
+            self.client
                 .query_stream::<R>(&sql, settings)
                 .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            super::drain_each(stream, self.read_max_memory_bytes, each).await
+                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))
         }
 
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
@@ -537,8 +551,8 @@ mod leaf {
     }
 }
 
-/// Drains one statement's row stream, charging `budget` **per row as
-/// rows arrive**, and returns the rows.
+/// Drains one statement's row stream, charging the budget **per row as
+/// rows arrive**.
 ///
 /// # Why this is a named function and not four lines inside the dispatch
 ///
@@ -572,28 +586,7 @@ mod leaf {
 /// a row that did not arrive did not cost us memory — and is what makes
 /// the cap-at-charge and one-below readings differ rather than both
 /// answering the budget.
-pub(crate) async fn drain_charging<R, S>(
-    mut stream: S,
-    budget: Option<&SampleBudget>,
-    read_max_memory_bytes: u64,
-    charge: impl Fn(&R) -> bool,
-) -> Result<Vec<R>, ReadError>
-where
-    S: futures::Stream<Item = Result<R, ChError>> + Unpin,
-{
-    let mut out = Vec::new();
-    while let Some(row) = stream.next().await {
-        let row = row.map_err(|e| map_metrics_read_error(e, read_max_memory_bytes))?;
-        if let Some(b) = budget
-            && charge(&row)
-        {
-            b.charge_one().map_err(ReadError::QueryTooBroad)?;
-        }
-        out.push(row);
-    }
-    Ok(out)
-}
-
+///
 /// Issue #989 step 5.1: the one charged drain. Per row, in issue #138's
 /// order: the row's error is mapped first, so a row that did not arrive is
 /// not charged; then the row's class is taken from `meter`, which charges
