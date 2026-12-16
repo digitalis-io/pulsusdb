@@ -2854,7 +2854,7 @@ impl MetricsEngine {
             // microseconds and would otherwise be duplicated per matcher
             // per query, against a resolution the memoized `RegexCache`
             // has already paid for.
-            MultiMetricResolution::Groups(groups) if !groups.is_empty() => groups,
+            MultiMetricResolution::Groups(groups) if groups.names_len() > 0 => groups.into_groups(),
             // Every other outcome leaves at least one matcher unproven, and
             // this path has no SQL fallback to learn the verdict from
             // (#85). Upstream Prometheus compiles every matcher in its
@@ -2874,7 +2874,7 @@ impl MetricsEngine {
                     }));
                 }
                 match outcome {
-                    MultiMetricResolution::Groups(groups) => groups,
+                    MultiMetricResolution::Groups(groups) => groups.into_groups(),
                     MultiMetricResolution::Unresolvable { reason } => {
                         return Err(ReadError::NamelessSelectorUnresolvable {
                             reason: format!("{reason:?}"),
@@ -4474,7 +4474,7 @@ impl MetricsEngine {
             self.config.max_cache_scan,
         );
         let groups: Vec<MetricSeriesGroup> = match resolution {
-            MultiMetricResolution::Groups(groups) => groups,
+            MultiMetricResolution::Groups(groups) => groups.into_groups(),
             MultiMetricResolution::Unresolvable { reason } => {
                 // Issue #96: a degraded/cold cache (cold / stale / out-of-
                 // window / regex-cache-full) no longer surfaces a named

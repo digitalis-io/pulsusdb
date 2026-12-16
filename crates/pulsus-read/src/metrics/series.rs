@@ -11,9 +11,9 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::exec::MetricsEngine;
 use super::grouped::{Arm, NodeDecline, PushKind, PushShape};
-use super::labels::{FallbackReason, LabelledResolution};
-use super::matcher::DataWindow;
-use crate::logql::error::ReadError;
+use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
+use super::matcher::{DataWindow, LabelMatcher};
+use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::explain::PlanExplain;
 
 /// The concrete-name selectors' series for one read pass (design part 1
@@ -191,6 +191,59 @@ fn first_answer<'a>(
     replaced.unwrap_or(naming)
 }
 
+/// Where a selector's series come from, decided from its name and
+/// `__name__` matchers alone (the query path and discovery).
+#[derive(Debug, PartialEq)]
+pub(super) enum Route<'a> {
+    /// A concrete metric name: the label cache's answer.
+    Concrete(&'a str),
+    /// No name and no `__name__` matcher: the label index, in SQL.
+    Index,
+    /// No name, some `__name__` matcher: the label cache's name walk.
+    Cache,
+}
+
+/// TESTS-FIRST STUB.
+pub(super) fn route<'a>(_name: Option<&'a str>, _name_matchers: &[LabelMatcher]) -> Route<'a> {
+    Route::Cache
+}
+
+/// A name-less cache walk's answer, its breaches refused.
+#[derive(Debug, PartialEq)]
+pub(super) enum MultiAnswer {
+    Groups(MetricGroups),
+    Unresolvable(FallbackReason),
+}
+
+/// TESTS-FIRST STUB.
+pub(super) fn multi_answer(_r: MultiMetricResolution) -> Result<MultiAnswer, TooBroadReason> {
+    Ok(MultiAnswer::Unresolvable(FallbackReason::ColdCache))
+}
+
+/// A selector's series, taken at its turn in the read loop.
+pub(super) enum Taken<'s, 'a> {
+    /// A concrete name: its series, and the name borrowed from the
+    /// selector.
+    Concrete {
+        series: SelectorSeries<'s>,
+        name: &'a str,
+    },
+    /// Its name matchers exclude its concrete name: an empty answer.
+    Excluded,
+    /// Read through the label index.
+    ByIndex(ByIndex),
+    /// The label cache's groups.
+    Groups(MetricGroups),
+}
+
+/// A name-less selector read through the label index: statement 1,
+/// rendered once, and the series cap.
+#[derive(Debug, PartialEq)]
+pub(super) struct ByIndex {
+    pub ids_sql: String,
+    pub cap: u64,
+}
+
 /// Issue #980 part 2: the most series statement 1 lists; past it the
 /// selector is read with the lookup inside, as before.
 const SPLIT_LOOKUP_MAX_SERIES: u64 = 256;
@@ -208,6 +261,18 @@ const SPLIT_LOOKUP_MAX_CANDIDATES: usize = 10_000;
 const REASK_MAX_CANDIDATES: usize = 10_000;
 
 impl MetricsEngine {
+    /// TESTS-FIRST STUB.
+    pub(super) fn take_series<'s, 'a>(
+        &self,
+        _tenant: &Tenant,
+        _series: &'s mut SeriesPlans,
+        _id: SelectorId,
+        _sel: &'a SelectorSpec,
+        _window: DataWindow,
+    ) -> Result<Taken<'s, 'a>, ReadError> {
+        Ok(Taken::Excluded)
+    }
+
     /// Stage S, first call (issue #810, addendum r6): every concrete-name
     /// selector resolved once, over its read's own fetch window, before any
     /// statement is rendered; the reads and every histogram count use it.
@@ -462,6 +527,17 @@ impl MetricsEngine {
         expr: &pulsus_promql::parser::Expr,
         p: &super::exec::MetricQueryParams,
     ) -> Result<SeriesPlans, ReadError> {
+        Ok(self.series_for_plan(tenant, expr, p).await?.1)
+    }
+
+    /// [`Self::series_for`], with the compiled plan its selectors are read
+    /// from.
+    pub(super) async fn series_for_plan(
+        &self,
+        tenant: &Tenant,
+        expr: &pulsus_promql::parser::Expr,
+        p: &super::exec::MetricQueryParams,
+    ) -> Result<(QueryPlan, SeriesPlans), ReadError> {
         let whole = self.compile_whole(expr, p);
         let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
         let compiled = self.compile(p, front.planned?);
@@ -486,7 +562,7 @@ impl MetricsEngine {
             compiled.now_ms,
         )
         .await?;
-        Ok(series)
+        Ok((compiled.plan, series))
     }
 }
 
@@ -777,6 +853,126 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "S3-8:\n{}", failures.join("\n"));
+    }
+
+    /// **S3-11**: each name-less decision has one owner: the route, the
+    /// name test, the cache walk and its refusals, statement 1 and the
+    /// series count live in this file; exec.rs reads them.
+    #[test]
+    fn stage_s_owns_the_name_less_decisions() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let mut failures = Vec::new();
+        let exec = file("exec.rs");
+        let series = file("series.rs");
+        for (token, want) in [
+            ("concrete_name_matches(", 0),
+            ("fn resolve_multi(", 0),
+            ("fn invalid_name_matcher_error", 0),
+            ("fn resolves_through_the_label_index", 0),
+            ("fn takes_plain_discovery_route", 0),
+            ("nameless_ids_query(", 0),
+            ("MultiMetricResolution::", 0),
+            ("TooBroadReason::CacheScan {", 0),
+            (".series.len()).sum()", 0),
+            ("name_matchers.is_empty()", 0),
+            ("resolve_multi_metric_in(", 1),
+            ("TooBroadReason::MetricFanout {", 1),
+        ] {
+            if count(exec, token) != want {
+                failures.push(format!(
+                    "exec.rs: `{token}` {}, want {want}",
+                    count(exec, token)
+                ));
+            }
+        }
+        // exec.rs's one walk is discovery's, and its one fan-out refusal is
+        // the probe's bound.
+        for (owner, token) in [
+            ("fn discovery_multi_query(", "resolve_multi_metric_in("),
+            ("fn probe_fanout_bound(", "TooBroadReason::MetricFanout {"),
+        ] {
+            let inside =
+                find(exec, 0, |l| l.contains(owner)).map_or(0, |at| count(block(exec, at), token));
+            if inside != 1 {
+                failures.push(format!(
+                    "exec.rs: `{token}` {inside} inside `{owner}`, want 1"
+                ));
+            }
+        }
+        for (token, want) in [
+            ("resolve_multi_metric_in(", 1),
+            ("concrete_name_matches(", 1),
+            ("nameless_ids_query(", 1),
+            ("MetricFanout {", 1),
+            ("CacheScan {", 1),
+            ("name_matchers.is_empty()", 1),
+            (".series.len()", 0),
+        ] {
+            if count(series, token) != want {
+                failures.push(format!(
+                    "series.rs: `{token}` {}, want {want}",
+                    count(series, token)
+                ));
+            }
+        }
+        for (name, lines) in &files {
+            let n = count(lines, "MultiMetricResolution::");
+            if n > 0 && !["series.rs", "labels.rs"].contains(&name.as_str()) {
+                failures.push(format!("{name}: `MultiMetricResolution::` {n}"));
+            }
+        }
+        assert!(failures.is_empty(), "S3-11:\n{}", failures.join("\n"));
+    }
+
+    /// **S3-15**: the cache walk's answers mapped to their refusals, and
+    /// each route.
+    #[test]
+    fn the_walk_answer_and_the_route_are_decided_once() {
+        use super::super::labels::{FallbackReason, MetricGroups, MultiMetricResolution};
+        use super::super::matcher::{LabelMatcher, MatchOp};
+        use super::{MultiAnswer, Route, multi_answer, route};
+        use crate::logql::error::TooBroadReason;
+        assert_eq!(
+            multi_answer(MultiMetricResolution::FanoutExceeded {
+                matched: 1001,
+                cap: 1000
+            }),
+            Err(TooBroadReason::MetricFanout {
+                matched: 1001,
+                cap: 1000
+            })
+        );
+        assert_eq!(
+            multi_answer(MultiMetricResolution::ScanBudgetExceeded {
+                examined: 5,
+                cap: 4
+            }),
+            Err(TooBroadReason::CacheScan { cap: 4 })
+        );
+        match multi_answer(MultiMetricResolution::Groups(MetricGroups::default())) {
+            Ok(MultiAnswer::Groups(g)) => assert_eq!(g.series_len(), 0),
+            other => panic!("empty groups: {other:?}"),
+        }
+        assert_eq!(
+            multi_answer(MultiMetricResolution::Unresolvable {
+                reason: FallbackReason::OutOfWindow
+            }),
+            Ok(MultiAnswer::Unresolvable(FallbackReason::OutOfWindow))
+        );
+        let name = |op: MatchOp, value: &str| LabelMatcher {
+            key: "__name__".to_string(),
+            op,
+            value: value.to_string(),
+        };
+        assert_eq!(route(Some("m"), &[]), Route::Concrete("m"));
+        assert_eq!(route(None, &[]), Route::Index);
+        assert_eq!(route(None, &[name(MatchOp::Re, "a")]), Route::Cache);
+        assert_eq!(
+            route(Some("m"), &[name(MatchOp::Neq, "m")]),
+            Route::Concrete("m")
+        );
     }
 
     /// **S3-2**: the label cache's answers, the resident probes and the
