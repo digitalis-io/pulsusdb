@@ -144,6 +144,7 @@ pub(crate) use series_where::profile_series;
 pub(crate) use series_where::profile_series_where;
 pub(crate) use series_where::profile_service_terms;
 
+pub use compiled::WholeRequest;
 pub use exec::{
     EvalPhase, ExplainOnly, FetchProbe, MetricMeta, MetricQueryParams, MetricsConfig,
     MetricsEngine, PeerEvent, RecentEvalHook, StatementProbe, TsdbStatus,

@@ -748,7 +748,9 @@ async fn run_range_query(
                 p,
                 Access::Serve,
             )?;
-            let answer = read_cache::answer_range_on(&cache, &engine, tenant, expr, req).await?;
+            let whole = engine.compile_whole(expr, p);
+            let answer =
+                read_cache::answer_range_on(&cache, &engine, tenant, expr, &whole, req).await?;
             Ok((answer, engine.recent_outcome(), engine.evaluated()))
         }
     })

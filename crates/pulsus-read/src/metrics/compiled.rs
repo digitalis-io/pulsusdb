@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
-use pulsus_promql::{PromqlError, QueryPlan};
+use pulsus_promql::{Annotations, PromqlError, QueryPlan};
 
-use super::exec::{MetricQueryParams, MetricsEngine};
+use super::exec::{MetricQueryParams, MetricsEngine, PlanFacts, QueryFacts};
 use super::labels::Access;
 use super::promql_recent::{Decline, Kind, Outcome, Prechecked, RecentRoute};
 use super::rollup::Levels;
 use super::route::Route;
+use crate::logql::QueryResult;
 use crate::logql::error::ReadError;
 
 /// How a compile treats the memory route.
@@ -82,6 +83,33 @@ pub(super) struct CompiledQuery<'q> {
     pub route: Route,
 }
 
+/// A request compiled once, before the read cache chooses (design part 1
+/// §4.2). TESTS-FIRST STUB: today's behaviour; it keeps no plan.
+pub struct WholeRequest {
+    params: MetricQueryParams,
+    facts: Result<PlanFacts, PromqlError>,
+    width: Option<i64>,
+    levels_id: u64,
+}
+
+impl WholeRequest {
+    pub fn params(&self) -> &MetricQueryParams {
+        &self.params
+    }
+
+    pub fn facts(&self) -> Result<PlanFacts, ReadError> {
+        self.facts.clone().map_err(ReadError::from)
+    }
+
+    pub fn resolution_ms(&self) -> Option<i64> {
+        self.width
+    }
+
+    pub fn levels_id(&self) -> u64 {
+        self.levels_id
+    }
+}
+
 /// The only planner call in the metrics read path.
 pub(super) fn plan_query(
     expr: &Expr,
@@ -104,6 +132,19 @@ impl MetricsEngine {
         p: &'q MetricQueryParams,
         mode: MemoryMode<'q>,
     ) -> Front<'q> {
+        self.compile_front_as(tenant, expr, self.request.as_ref(), p, mode)
+    }
+
+    /// TESTS-FIRST STUB: [`MetricsEngine::compile_front`] with `request` as
+    /// the whole request.
+    pub(super) fn compile_front_as<'q>(
+        &'q self,
+        tenant: &Tenant,
+        expr: &Expr,
+        request: Option<&'q MetricQueryParams>,
+        p: &'q MetricQueryParams,
+        mode: MemoryMode<'q>,
+    ) -> Front<'q> {
         let kind = Kind::of(p.step_ms);
         let planned = plan_query(
             expr,
@@ -111,7 +152,7 @@ impl MetricsEngine {
             self.config.experimental_functions,
             self.lookback_ms,
         )
-        .map(|plan| self.planned(p, kind, plan))
+        .map(|plan| self.planned(request, p, kind, plan))
         .map_err(ReadError::from);
         let serving = match mode {
             MemoryMode::Serve(route) => Some(route),
@@ -128,13 +169,19 @@ impl MetricsEngine {
     }
 
     /// The level list, read once, and the widths chosen from it.
-    fn planned<'q>(&'q self, p: &'q MetricQueryParams, kind: Kind, plan: QueryPlan) -> Planned<'q> {
+    fn planned<'q>(
+        &'q self,
+        request: Option<&'q MetricQueryParams>,
+        p: &'q MetricQueryParams,
+        kind: Kind,
+        plan: QueryPlan,
+    ) -> Planned<'q> {
         let levels = self
             .rollup_levels
             .as_ref()
             .and_then(|slot| slot.get())
             .filter(|l| !l.levels.is_empty());
-        let whole = self.request.as_ref().unwrap_or(p);
+        let whole = request.unwrap_or(p);
         let width = levels
             .as_ref()
             .filter(|_| kind == Kind::Range)
@@ -241,6 +288,71 @@ impl MetricsEngine {
         }
     }
 
+    /// TESTS-FIRST STUB: plans `p` and reads the level slot for the width
+    /// and the identity, as today's handler does; keeps no plan.
+    pub fn compile_whole(&self, expr: &Expr, p: &MetricQueryParams) -> WholeRequest {
+        let facts = plan_query(
+            expr,
+            p,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        )
+        .map(|plan| super::exec::plan_facts_of(&plan));
+        WholeRequest {
+            params: p.clone(),
+            facts,
+            width: self.resolution_ms(p),
+            levels_id: self.levels_id(),
+        }
+    }
+
+    /// TESTS-FIRST STUB: [`MetricsEngine::query_with_facts`] over `grid`
+    /// with `whole`'s params as the request.
+    pub async fn query_whole(
+        &self,
+        tenant: &Tenant,
+        expr: &Expr,
+        whole: &WholeRequest,
+        grid: &MetricQueryParams,
+    ) -> Result<(QueryResult, Annotations, QueryFacts), ReadError> {
+        let mut facts = QueryFacts {
+            charged_samples: 0,
+            plan: PlanFacts {
+                shape_allowed: false,
+                oldest_input_ms: i64::MAX,
+                reach_ms: 0,
+            },
+            reads: super::exec::ReadMix::Unrouted,
+            raw: false,
+        };
+        let front = self.compile_front_as(
+            tenant,
+            expr,
+            Some(whole.params()),
+            grid,
+            self.memory_mode(None),
+        );
+        let (result, annotations) = self
+            .query_inner_facts(tenant, front, None, Some(&mut facts))
+            .await?;
+        Ok((result, annotations, facts))
+    }
+
+    /// TESTS-FIRST STUB: [`MetricsEngine::query_explain_only`] over `grid`
+    /// with `whole`'s params as the request.
+    pub async fn query_explain_only_whole(
+        &self,
+        tenant: &Tenant,
+        expr: &Expr,
+        whole: &WholeRequest,
+        grid: &MetricQueryParams,
+        route: Option<&Arc<RecentRoute>>,
+        stats: bool,
+    ) -> Result<super::exec::ExplainOnly, ReadError> {
+        self.query_explain_only_as(tenant, expr, Some(whole.params()), grid, route, stats)
+            .await
+    }
+
     /// The clock a compile reads.
     fn now_ms(&self) -> i64 {
         #[cfg(test)]
@@ -300,11 +412,28 @@ mod tests {
         out
     }
 
+    /// `src` cut at its first `#[cfg(test)]` line followed by a `mod` line.
+    fn before_tests(src: &str) -> &str {
+        let mut at = 0;
+        let mut prev: Option<usize> = None;
+        for line in src.split_inclusive('\n') {
+            if let Some(start) = prev
+                && line.trim_start().starts_with("mod ")
+            {
+                return &src[..start];
+            }
+            prev = line.trim_start().starts_with("#[cfg(test)]").then_some(at);
+            at += line.len();
+        }
+        src
+    }
+
     fn count(lines: &[&str], token: &str) -> usize {
         lines.iter().map(|l| l.matches(token).count()).sum()
     }
 
-    /// **U2-3**: each decision step 2.1 compiles once has one site.
+    /// **U2-3**, extended by **V2-5** (step 2.2): each decision the compile
+    /// makes once has one site.
     #[test]
     fn each_compiled_decision_has_one_site() {
         let exec = product(include_str!("exec.rs"));
@@ -329,11 +458,9 @@ mod tests {
         for (file, lines) in files {
             let planner = usize::from(file == "compiled.rs");
             expect(file, lines, "pulsus_promql::plan(", planner);
+            // V2-5 (step 2.2): the one planner call is the compile's.
             let calls = count(lines, "plan_query(") - count(lines, "fn plan_query(");
-            let want = match file {
-                "compiled.rs" | "exec.rs" => 1,
-                _ => 0,
-            };
+            let want = usize::from(file == "compiled.rs");
             if calls != want {
                 failures
                     .borrow_mut()
@@ -372,16 +499,14 @@ mod tests {
         let mut want = vec![
             "pub(super) rollup_levels: Option<std::sync::Arc<super::rollup::LevelSlot>>,",
             "rollup_levels: None,",
-            ".rollup_levels",
-            ".rollup_levels",
             "pub fn with_rollup_levels(mut self, slot: std::sync::Arc<super::rollup::LevelSlot>) -> Self {",
             "self.rollup_levels = Some(slot);",
         ];
         want.sort_unstable();
         if levels != want {
             failures.borrow_mut().push(format!(
-                "exec.rs: `rollup_levels` lines {levels:#?}, want the field, the default, \
-                 `with_rollup_levels`, `levels_id` and `resolution_ms`"
+                "exec.rs: `rollup_levels` lines {levels:#?}, want the field, the default \
+                 and `with_rollup_levels`"
             ));
         }
         // The request's kind is classified once: U2-10.
@@ -401,6 +526,43 @@ mod tests {
             }
         }
         expect("promql_recent.rs", &recent, "rollup_levels", 0);
+        // V2-5 (step 2.2): the level slot is read once per request, by
+        // `compile_whole`; the server reads no level, plan or facts of a
+        // request beside it. The server's two other mentions are the status
+        // endpoint's level list and the slot handed to each engine.
+        let handlers = product(before_tests(include_str!(
+            "../../../pulsus-server/src/prom_api/handlers.rs"
+        )));
+        let engine = product(before_tests(include_str!(
+            "../../../pulsus-server/src/prom_api/engine.rs"
+        )));
+        for (file, lines, want) in [
+            ("compiled.rs", &compiled, 1),
+            ("exec.rs", &exec, 0),
+            ("route.rs", &route, 0),
+            ("promql_recent.rs", &recent, 0),
+            ("handlers.rs", &handlers, 1),
+            ("engine.rs", &engine, 1),
+        ] {
+            expect(file, lines, ".rollup_levels", want);
+        }
+        for token in [
+            "fn with_request(",
+            "fn levels_id(",
+            "fn resolution_ms(",
+            "fn plan_facts(",
+            "request:",
+        ] {
+            expect("exec.rs", &exec, token, 0);
+        }
+        for token in [
+            "engine.plan_facts(",
+            "engine.resolution_ms(",
+            "engine.levels_id()",
+        ] {
+            expect("handlers.rs", &handlers, token, 0);
+        }
+        expect("engine.rs", &engine, "with_request(", 0);
         expect("promql_recent.rs", &recent, "instant_resolution(", 0);
         let prechecks =
             count(&recent, "recent_prechecks(") - count(&recent, "fn recent_prechecks(");

@@ -227,21 +227,22 @@ async fn w1_case(fail: bool) -> (Header, u64, usize) {
         step_ms: 15_000,
         peer_view: None,
     };
+    let whole = engine.compile_whole(&expr, &p);
     let req = RangeRequest {
         key: CacheKey::new(
             tenant.clone(),
             "1",
             &p,
             engine.lookback_ms(),
-            engine.resolution_ms(&p),
+            whole.resolution_ms(),
         ),
         query: "1",
         params: p.clone(),
-        facts: engine.plan_facts(&expr, &p).expect("facts"),
+        facts: whole.facts().expect("facts"),
         retention_floor_ms: Some(i64::MIN),
         sweep_time_ms: None,
     };
-    let a = answer_range_on(&cache, &engine, &tenant, &expr, req)
+    let a = answer_range_on(&cache, &engine, &tenant, &expr, &whole, req)
         .await
         .expect("answered");
     (a.header, cache.usage().1, s.answered())
@@ -257,6 +258,274 @@ async fn an_engine_with_a_server_failure_stores_no_fill() {
     assert_eq!(header, Header::Bypass, "(a) with a failure: header");
     assert_eq!(kept, 0, "(a) with a failure: nothing kept");
     assert_eq!(sent, 0, "(a) no statement");
+}
+
+// -- issue #989 step 2.2: a range request compiles once ----------------------
+
+mod compile_once {
+    use std::sync::Arc;
+
+    use pulsus_model::Tenant;
+
+    use super::super::compiled::plan_probe;
+    use super::super::exec::{MetricQueryParams, MetricsEngine};
+    use super::super::labels::LabelCache;
+    use super::super::pass_failure_tests::{cache_config, stub_client};
+    use super::super::read_cache::{
+        CacheKey, Header, PollRead, RangeRequest, ReadCache, ReadCacheConfig, answer_range_on,
+        shape_probe,
+    };
+    use super::super::stub_server::{Mode, Reply, StubServer};
+    use super::{T, metrics_config};
+
+    const Q: &str = "sum(rate(m[5m]))";
+
+    fn leb(out: &mut Vec<u8>, mut n: usize) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    fn string(out: &mut Vec<u8>, s: &str) {
+        leb(out, s.len());
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// The series lookup `Q`'s selector sends: one series `m{i="1"}`
+    /// ([`super::super::rows::RegistrationRow`]).
+    fn series() -> Reply {
+        let (labels, _) =
+            pulsus_model::LabelSet::from_normalized([("i".to_string(), "1".to_string())]);
+        let mut out = Vec::new();
+        out.extend_from_slice(&7_000_001u128.to_le_bytes());
+        string(&mut out, "m");
+        out.extend_from_slice(
+            &(T - 3_600_000)
+                .div_euclid(3_600_000)
+                .wrapping_mul(3_600_000)
+                .to_le_bytes(),
+        );
+        string(&mut out, &labels.to_canonical_json());
+        Reply::Rows(
+            vec![
+                ("fingerprint", "UInt128"),
+                ("metric_name", "String"),
+                ("bucket_ms", "Int64"),
+                ("labels", "String"),
+            ],
+            out,
+        )
+    }
+
+    /// The pushed `sum`'s rows: `Q`'s second statement, one group with a
+    /// value at every step of the request.
+    fn agg() -> Reply {
+        let points = (request().end_ms - request().start_ms) / request().step_ms + 1;
+        let mut out = Vec::new();
+        for gi in 0..points {
+            leb(&mut out, 0);
+            out.extend_from_slice(&(gi as u32).to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&1.0f64.to_le_bytes());
+        }
+        Reply::Rows(
+            vec![
+                ("gid", "Array(Tuple(String, String))"),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            out,
+        )
+    }
+
+    /// The header of [`super::super::sample_rows::LabelledPairedRow`].
+    fn e_paired() -> Reply {
+        Reply::Empty(vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("v", "Float64"),
+            (
+                "h",
+                "Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
+                 Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, \
+                 String))",
+            ),
+        ])
+    }
+
+    /// What one request did, counted from before `compile_whole`.
+    #[derive(Debug)]
+    struct Seen {
+        header: Header,
+        through_ms: Option<i64>,
+        plans: u64,
+        shapes: u64,
+        sent: usize,
+    }
+
+    struct Rig {
+        stub: StubServer,
+        engine: MetricsEngine,
+        cache: ReadCache,
+        tenant: Tenant,
+    }
+
+    /// `Q`'s statements: the series lookup, then the pushed `sum`.
+    fn q_stub() -> Mode {
+        Mode::Route {
+            prefix: "WITH",
+            reply: agg(),
+            otherwise: series(),
+        }
+    }
+
+    /// `m @ 100`'s one statement: its labelled samples, answered empty.
+    fn at_stub() -> Mode {
+        Mode::Route {
+            prefix: "",
+            reply: e_paired(),
+            otherwise: e_paired(),
+        }
+    }
+
+    async fn rig(mode: Mode) -> Rig {
+        let stub = StubServer::start(mode);
+        let engine = MetricsEngine::new(
+            stub_client(&[&stub]).await,
+            Arc::new(LabelCache::new(stub_client(&[&stub]).await, cache_config())),
+            metrics_config(),
+        );
+        let cache = ReadCache::new(ReadCacheConfig {
+            budget_bytes: 64 * 1024 * 1024,
+            tenant_share_pct: 50,
+            clustered: false,
+        })
+        .with_clock(|| T);
+        cache.commit_poll(PollRead {
+            lag: None,
+            watermarks: None,
+            shard_watermarks: Vec::new(),
+            identity: (T, vec!["db".to_string()]),
+        });
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        Rig {
+            stub,
+            engine,
+            cache,
+            tenant,
+        }
+    }
+
+    /// Two hours at 15 s ending 60 s before the cache's clock: inside the
+    /// settling window, so a hit evaluates a tail.
+    fn request() -> MetricQueryParams {
+        let end = (T - 60_000).div_euclid(15_000) * 15_000;
+        MetricQueryParams {
+            start_ms: end - 7_200_000,
+            end_ms: end,
+            step_ms: 15_000,
+            peer_view: None,
+        }
+    }
+
+    impl Rig {
+        /// `q` over `p` through the cache, as `run_range_query` sends it.
+        async fn ask(&self, q: &'static str, p: &MetricQueryParams) -> Seen {
+            let expr = pulsus_promql::parse(q).expect("parses");
+            let sent = self.stub.answered();
+            plan_probe::CALLS.with(|c| c.set(0));
+            shape_probe::reset();
+            let whole = self.engine.compile_whole(&expr, p);
+            let req = RangeRequest {
+                key: CacheKey::new(
+                    self.tenant.clone(),
+                    q,
+                    p,
+                    self.engine.lookback_ms(),
+                    whole.resolution_ms(),
+                )
+                .with_levels_id(whole.levels_id()),
+                query: q,
+                params: p.clone(),
+                facts: whole.facts().expect("facts"),
+                retention_floor_ms: Some(i64::MIN),
+                sweep_time_ms: None,
+            };
+            let a = answer_range_on(&self.cache, &self.engine, &self.tenant, &expr, &whole, req)
+                .await
+                .unwrap_or_else(|e| panic!("{q}: {e:?}"));
+            Seen {
+                header: a.header,
+                through_ms: a.through_ms,
+                plans: plan_probe::CALLS.with(|c| c.get()),
+                shapes: shape_probe::calls(),
+                sent: self.stub.answered() - sent,
+            }
+        }
+    }
+
+    /// (a) a miss, (b) the same request again: a hit with a tail, (c) a
+    /// shape bypass (`@`), on a stub of its own that answers its statement,
+    /// and (d) `Q` uncached, on a current-thread runtime.
+    async fn run() -> (Seen, Seen, Seen, u64) {
+        let r = rig(q_stub()).await;
+        let p = request();
+        let a = r.ask(Q, &p).await;
+        let b = r.ask(Q, &p).await;
+        let c = rig(at_stub()).await.ask("m @ 100", &p).await;
+        shape_probe::reset();
+        let expr = pulsus_promql::parse(Q).expect("parses");
+        r.engine.query(&r.tenant, &expr, &p).await.expect("answers");
+        (a, b, c, shape_probe::calls())
+    }
+
+    /// **V2-1**: a miss and a shape bypass plan once; a hit plans the whole
+    /// request and its tail. The statements are the base's.
+    #[tokio::test]
+    async fn v2_1_a_range_request_plans_once() {
+        let (a, b, c, _) = run().await;
+        let p = request();
+        assert_eq!(
+            (a.header, b.header, c.header),
+            (Header::Miss, Header::Hit, Header::Bypass)
+        );
+        let through = b.through_ms.expect("a hit keeps points");
+        assert!(through + p.step_ms <= p.end_ms, "a non-empty tail: {b:?}");
+        assert!(b.sent > 0, "the tail sent a statement: {b:?}");
+        assert_eq!(
+            (a.plans, b.plans, c.plans),
+            (1, 2, 1),
+            "planner calls: {a:?} {b:?} {c:?}"
+        );
+        assert_eq!(
+            (a.sent, b.sent, c.sent),
+            V2_1_SENT,
+            "statements, as on the base: {a:?} {b:?} {c:?}"
+        );
+    }
+
+    /// V2-1: the statements each request sent on the base (1187979d).
+    const V2_1_SENT: (usize, usize, usize) = (1, 1, 2);
+
+    /// **V2-7 (a)–(d)**: the shape gate is decided once per plan: a miss
+    /// once, a hit for the whole request and for its tail, a bypass once,
+    /// and an uncached query not at all.
+    #[tokio::test]
+    async fn v2_7_the_shape_is_decided_once_per_plan() {
+        let (a, b, c, d) = run().await;
+        assert_eq!(
+            (a.shapes, b.shapes, c.shapes, d),
+            (1, 2, 1, 0),
+            "shape decisions: {a:?} {b:?} {c:?}"
+        );
+    }
 }
 
 // -- issue #810: a routed hit is one read ------------------------------------

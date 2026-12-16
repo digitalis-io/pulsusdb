@@ -6585,10 +6585,10 @@ async fn a_raw_tail_answers_its_tail() {
     let t = no_tenant();
     let q = "rate(c[1m])";
     let comment = comment_for(&db, "t21");
-    let on = built.engine(true, Some(&comment)).await.with_request(whole);
+    let on = built.engine(true, Some(&comment)).await;
     let expr = parse(q).expect("parse");
     let (result, _, facts) = on
-        .query_with_facts(&t, &expr, &tail)
+        .query_whole(&t, &expr, &on.compile_whole(&expr, &whole), &tail)
         .await
         .expect("the tail");
     let off = ask(&built.engine(false, None).await, &t, q, &tail).await;
@@ -7082,12 +7082,10 @@ async fn a_kept_node_is_read_again_over_its_tail() {
     let tail = range(whole.end_ms - 10 * MIN, whole.end_ms, SCRAPE);
     let t = no_tenant();
     let comment = comment_for(&db, "t38");
-    let on = two_series_engine(&built, &comment)
-        .await
-        .with_request(whole);
+    let on = two_series_engine(&built, &comment).await;
     let expr = parse(T37_QUERY).expect("parse");
     let (result, _, facts) = on
-        .query_with_facts(&t, &expr, &tail)
+        .query_whole(&t, &expr, &on.compile_whole(&expr, &whole), &tail)
         .await
         .expect("the tail");
     let off = ask(&built.engine(false, None).await, &t, T37_QUERY, &tail).await;

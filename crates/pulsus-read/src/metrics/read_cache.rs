@@ -44,6 +44,7 @@ use pulsus_recent::peer::{CALL_SECONDS_BOUNDS_NS, Hold};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
+use super::compiled::WholeRequest;
 use super::exec::{MetricQueryParams, MetricsEngine, PlanFacts, ReadMix};
 use super::rollup::{LevelSlot, Levels};
 use crate::ReadError;
@@ -1368,9 +1369,31 @@ impl OutSeries {
 /// a fixed-width window ending at `t − offset`, and its labels are decided
 /// by that step alone.
 pub fn shape_allowed(plan: &QueryPlan) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    shape_probe::CALLS.with(|c| c.set(c.get() + 1));
     !plan.uses_duration_expr
         && plan.selectors.iter().all(selector_allowed)
         && node_allowed(&plan.root)
+}
+
+/// TEST SEAM (issue #989 step 2.2): the [`shape_allowed`] calls on this
+/// thread. Test builds only.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod shape_probe {
+    thread_local! {
+        pub(super) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The calls on this thread since the last [`reset`].
+    pub fn calls() -> u64 {
+        CALLS.with(|c| c.get())
+    }
+
+    /// Sets this thread's count to 0.
+    pub fn reset() {
+        CALLS.with(|c| c.set(0));
+    }
 }
 
 fn selector_allowed(s: &SelectorSpec) -> bool {
@@ -1824,10 +1847,11 @@ pub async fn answer_range_on(
     engine: &MetricsEngine,
     tenant: &Tenant,
     expr: &Expr,
+    whole: &WholeRequest,
     req: RangeRequest<'_>,
 ) -> Result<Answer, ReadError> {
     let eval = |q: MetricQueryParams| async move {
-        let (r, a, f) = engine.query_with_facts(tenant, expr, &q).await?;
+        let (r, a, f) = engine.query_whole(tenant, expr, whole, &q).await?;
         let facts = EvalFacts {
             charged: f.charged_samples,
             reads: f.reads,

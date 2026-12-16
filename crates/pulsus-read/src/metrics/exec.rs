@@ -892,6 +892,21 @@ impl MetricsEngine {
         route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
         stats: bool,
     ) -> Result<ExplainOnly, ReadError> {
+        self.query_explain_only_as(tenant, expr, self.request.as_ref(), p, route, stats)
+            .await
+    }
+
+    /// TESTS-FIRST STUB: [`MetricsEngine::query_explain_only`] with
+    /// `request` as the whole request.
+    pub(super) async fn query_explain_only_as(
+        &self,
+        tenant: &Tenant,
+        expr: &Expr,
+        request: Option<&MetricQueryParams>,
+        p: &MetricQueryParams,
+        route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
+        stats: bool,
+    ) -> Result<ExplainOnly, ReadError> {
         use super::promql_recent::Memory;
         assert!(
             self.dispatch.withholding(),
@@ -901,7 +916,7 @@ impl MetricsEngine {
             route,
             stats,
         });
-        let front = self.compile_front(tenant, expr, p, mode);
+        let front = self.compile_front_as(tenant, expr, request, p, mode);
         let memory = Self::memory_verdict(&front);
         // What an earlier call left, ended by an error, is not this call's.
         let _ = self.dispatch.take_withheld();
@@ -1232,7 +1247,7 @@ impl MetricsEngine {
 
     /// Issue #917: an unexplained evaluation tries the memory route first
     /// when this engine has one.
-    fn memory_mode(&self, explain: Option<&PlanExplain>) -> MemoryMode<'_> {
+    pub(super) fn memory_mode(&self, explain: Option<&PlanExplain>) -> MemoryMode<'_> {
         match &self.recent {
             Some(route) if explain.is_none() => MemoryMode::Serve(route),
             _ => MemoryMode::Off,

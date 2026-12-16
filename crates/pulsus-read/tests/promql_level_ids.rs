@@ -866,31 +866,28 @@ async fn a_refresh_tail_names_its_ids_once() {
     let engine = |limit: u64, n: u32| {
         let comment = format!("{run}_{n}");
         let f = Arc::clone(&f);
-        let p = p.clone();
-        async move {
-            (
-                f.engine(true, limit, &comment).await.with_request(p),
-                comment,
-            )
-        }
+        async move { (f.engine(true, limit, &comment).await, comment) }
     };
     let request = |e: &MetricsEngine| {
-        let key = CacheKey::new(te.clone(), q, &p, e.lookback_ms(), e.resolution_ms(&p))
-            .with_levels_id(e.levels_id());
-        RangeRequest {
+        let whole = e.compile_whole(&expr, &p);
+        let key = CacheKey::new(te.clone(), q, &p, e.lookback_ms(), whole.resolution_ms())
+            .with_levels_id(whole.levels_id());
+        let req = RangeRequest {
             key,
             query: q,
             params: p.clone(),
-            facts: e.plan_facts(&expr, &p).expect("plan facts"),
+            facts: whole.facts().expect("plan facts"),
             retention_floor_ms: Some(now - 6 * 86_400_000),
             sweep_time_ms: None,
-        }
+        };
+        (whole, req)
     };
     let mut failures = Vec::new();
 
     // (1) A miss, kept through step 49.
     let (e1, _) = engine(1_000_000, 1).await;
-    let first = answer_range_on(&cache, &e1, &te, &expr, request(&e1))
+    let (w1, r1) = request(&e1);
+    let first = answer_range_on(&cache, &e1, &te, &expr, &w1, r1)
         .await
         .expect("request 1");
     if first.header != Header::Miss || first.through_ms != Some(t - 24 * MIN) {
@@ -902,7 +899,8 @@ async fn a_refresh_tail_names_its_ids_once() {
 
     // (2) A hit with a one-step tail.
     let (e2, c2) = engine(3, 2).await;
-    let second = answer_range_on(&cache, &e2, &te, &expr, request(&e2)).await;
+    let (w2, r2) = request(&e2);
+    let second = answer_range_on(&cache, &e2, &te, &expr, &w2, r2).await;
     match &second {
         Err(e) => failures.push(format!("request 2: {e:?}")),
         Ok(second) => {
@@ -946,7 +944,8 @@ async fn a_refresh_tail_names_its_ids_once() {
 
     // (3) The tail's charge at a limit of 2.
     let (e3, _) = engine(2, 3).await;
-    match answer_range_on(&cache, &e3, &te, &expr, request(&e3)).await {
+    let (w3, r3) = request(&e3);
+    match answer_range_on(&cache, &e3, &te, &expr, &w3, r3).await {
         Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples { cap: 2 })) => {}
         other => failures.push(format!(
             "request 3: {:?}, want the sample budget's error at 2",

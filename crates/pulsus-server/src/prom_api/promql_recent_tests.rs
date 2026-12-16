@@ -608,7 +608,6 @@ impl H2 {
         lookback_ms: Option<i64>,
         comment: &str,
         hook: Option<RecentEvalHook>,
-        request: Option<MetricQueryParams>,
         levels: Option<Arc<LevelSlot>>,
     ) -> MetricsEngine {
         let mut e = MetricsEngine::new(
@@ -628,9 +627,6 @@ impl H2 {
         }
         if let Some(h) = hook {
             e = e.with_recent_eval_hook(h);
-        }
-        if let Some(p) = request {
-            e = e.with_request(p);
         }
         if let Some(slot) = levels {
             e = e.with_rollup_levels(slot);
@@ -709,7 +705,7 @@ impl H2 {
         let (rc, oc) = (self.comment("r"), self.comment("o"));
         let before = outcomes(&self.route);
         let r = Self::ask(
-            &self.engine(true, lookback_ms, &rc, None, None, None).await,
+            &self.engine(true, lookback_ms, &rc, None, None).await,
             tenant,
             query,
             t,
@@ -718,7 +714,7 @@ impl H2 {
         .await;
         let after = outcomes(&self.route);
         let o = Self::ask(
-            &self.engine(false, lookback_ms, &oc, None, None, None).await,
+            &self.engine(false, lookback_ms, &oc, None, None).await,
             tenant,
             query,
             t,
@@ -825,7 +821,7 @@ impl H2 {
         let before = counts(&self.route);
         let warned = self.route.warnings_total();
         let expr = pulsus_promql::parse(query).expect("parse");
-        let engine = self.engine(true, lookback_ms, &rc, None, None, None).await;
+        let engine = self.engine(true, lookback_ms, &rc, None, None).await;
         engine.set_query_text(query);
         let r = engine.query(&self.tenant, &expr, &p).await;
         let after = counts(&self.route);
@@ -858,7 +854,7 @@ impl H2 {
             "{query}: the outcomes moved"
         );
         let o = self
-            .engine(false, lookback_ms, &oc, None, None, None)
+            .engine(false, lookback_ms, &oc, None, None)
             .await
             .query(&self.tenant, &expr, &p)
             .await;
@@ -886,12 +882,12 @@ impl H2 {
         let (rc, oc) = (self.comment("r"), self.comment("o"));
         let expr = pulsus_promql::parse(query).expect("parse");
         let before = outcomes(&self.route);
-        let engine = self.engine(true, lookback_ms, &rc, None, None, None).await;
+        let engine = self.engine(true, lookback_ms, &rc, None, None).await;
         engine.set_query_text(query);
         let r = engine.query(&self.tenant, &expr, &p).await;
         let after = outcomes(&self.route);
         let o = self
-            .engine(false, lookback_ms, &oc, None, None, None)
+            .engine(false, lookback_ms, &oc, None, None)
             .await
             .query(&self.tenant, &expr, &p)
             .await;
@@ -1356,7 +1352,7 @@ async fn s13c_a_request_with_no_slot_free_waits_and_is_served() {
         let h = Arc::clone(&h);
         tokio::spawn(async move {
             let rc = h.comment("r");
-            let e = h.engine(true, LOOKBACK_15S, &rc, hook, None, None).await;
+            let e = h.engine(true, LOOKBACK_15S, &rc, hook, None).await;
             (rc, H2::ask(&e, &h.tenant, S1_QUERY, t, None).await)
         })
     };
@@ -1375,7 +1371,7 @@ async fn s13c_a_request_with_no_slot_free_waits_and_is_served() {
     held.push(fifth);
     let oc = h.comment("o");
     let o = H2::ask(
-        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.tenant,
         S1_QUERY,
         t,
@@ -1441,7 +1437,7 @@ async fn m1_explain_only_names_a_candidate_and_counts_nothing() {
     h.push(&f50(t)).await;
     h.settle().await;
     let e = h
-        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None, None)
+        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None)
         .await
         .explain_only();
     let (outcomes_before, metrics_before) = (
@@ -1488,7 +1484,7 @@ async fn m2_explain_only_names_the_declining_check() {
     h.push(&f50(t)).await;
     h.settle().await;
     let e = h
-        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None, None)
+        .engine(false, LOOKBACK_15S, &h.comment("x"), None, None)
         .await
         .explain_only();
     let before = outcomes(&h.route);
@@ -1551,9 +1547,7 @@ async fn answered_with_every_slot_taken(db: &pulsus_testkit::TestDb, query: &str
             let (h, hook) = (Arc::clone(&h), gate.hook());
             tokio::spawn(async move {
                 let rc = h.comment("r");
-                let e = h
-                    .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
-                    .await;
+                let e = h.engine(true, LOOKBACK_15S, &rc, Some(hook), None).await;
                 (rc, H2::ask(&e, &h.tenant, S1_QUERY, t, None).await)
             })
         })
@@ -1576,7 +1570,7 @@ async fn answered_with_every_slot_taken(db: &pulsus_testkit::TestDb, query: &str
     gate.release();
     let oc = h.comment("o");
     let o = H2::ask(
-        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.tenant,
         S1_QUERY,
         t,
@@ -1618,9 +1612,7 @@ async fn s13e_a_dropped_request_releases_its_slot() {
         let hook = gate.hook();
         tokio::spawn(async move {
             let rc = h.comment("r");
-            let e = h
-                .engine(true, LOOKBACK_15S, &rc, Some(hook), None, None)
-                .await;
+            let e = h.engine(true, LOOKBACK_15S, &rc, Some(hook), None).await;
             H2::ask(&e, &h.tenant, S1_QUERY, t, None).await
         })
     };
@@ -1791,7 +1783,7 @@ async fn s20_a_pass_during_resolution_is_re_resolved() {
     let (rc, oc) = (h.comment("r"), h.comment("o"));
     let before = outcomes(&h.route);
     let r = H2::ask(
-        &h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+        &h.engine(true, LOOKBACK_15S, &rc, None, None)
             .await
             .with_recent_resolution_hook(resolution_hook),
         &h.tenant,
@@ -1804,7 +1796,7 @@ async fn s20_a_pass_during_resolution_is_re_resolved() {
     h.check_hook = None;
     assert_eq!(started.load(Ordering::Relaxed), 2, "resolved twice");
     let o = H2::ask(
-        &h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.tenant,
         q,
         t,
@@ -2308,7 +2300,7 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
     };
     let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
     let engine = bg
-        .block_on(h.h.engine(true, LOOKBACK_15S, &rc, None, None, None))
+        .block_on(h.h.engine(true, LOOKBACK_15S, &rc, None, None))
         .with_recent_peer_hook(hook);
     let before = outcomes(&h.h.route);
     let b_ok = |h: &H2c| h.peers.calls_total("b", Call::Samples, CallResult::Ok);
@@ -2365,7 +2357,7 @@ fn s7b_a_peer_past_the_deadline_declines_at_200_ms() {
     let after = outcomes(&h.h.route);
     let o = bg.block_on(async {
         H2::ask(
-            &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+            &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
             &h.h.tenant,
             q,
             t,
@@ -2726,7 +2718,7 @@ async fn s23_a_series_listed_between_the_snapshots_declines() {
     h.h.check_hook = None;
     let oc = h.h.comment("o");
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.h.tenant,
         "count(m)",
         t,
@@ -2936,7 +2928,7 @@ async fn s28_a_narrow_query_on_a_large_metric_does_not_hold_up_commits() {
     for _ in 0..25 {
         let rc = h.comment("r");
         let r = H2::ask(
-            &h.engine(true, LOOKBACK_15S, &rc, None, None, None).await,
+            &h.engine(true, LOOKBACK_15S, &rc, None, None).await,
             &h.tenant,
             q,
             t,
@@ -3097,7 +3089,7 @@ async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
     let b_before = b_ok(&h);
     let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
     let before = outcomes(&h.h.route);
-    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None).await;
     let tenant = h.h.tenant.clone();
     let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
     wait_for("B's reply", || b_ok(&h) > b_before).await;
@@ -3128,7 +3120,7 @@ async fn s30_a_pass_after_a_peer_replied_is_re_asked() {
         .expect("the request");
     let after = outcomes(&h.h.route);
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.h.tenant,
         q,
         t,
@@ -3198,7 +3190,7 @@ async fn s30b_the_second_attempt_keeps_the_first_deadline() {
     let (rc, oc) = (h.h.comment("r"), h.h.comment("o"));
     let before = outcomes(&h.h.route);
     let engine =
-        h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+        h.h.engine(true, LOOKBACK_15S, &rc, None, None)
             .await
             .with_recent_peer_hook(hook);
     let tenant = h.h.tenant.clone();
@@ -3249,7 +3241,7 @@ async fn s30b_the_second_attempt_keeps_the_first_deadline() {
         w_b + 50
     );
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.h.tenant,
         q,
         t,
@@ -3281,7 +3273,7 @@ async fn s30c_a_peer_call_carries_the_request_deadline_when_it_comes_first() {
     // An 80 ms API timeout, set when the request arrived.
     let expiry = now_ms() + 80;
     let r = H2::ask(
-        &h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+        &h.h.engine(true, LOOKBACK_15S, &rc, None, None)
             .await
             .with_request_expiry(expiry),
         &h.h.tenant,
@@ -3303,7 +3295,7 @@ async fn s30c_a_peer_call_carries_the_request_deadline_when_it_comes_first() {
         );
     }
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.h.tenant,
         S1_QUERY,
         t,
@@ -3349,7 +3341,7 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
     let b_before = b_ok(&h);
     let before = outcomes(&h.h.route);
     let rc = h.h.comment("r");
-    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
+    let engine = h.h.engine(true, LOOKBACK_15S, &rc, None, None).await;
     let tenant = h.h.tenant.clone();
     let request = tokio::spawn(async move { H2::ask(&engine, &tenant, q, t, None).await });
     wait_for("B's reply", || b_ok(&h) > b_before).await;
@@ -3373,7 +3365,7 @@ async fn s31_the_asking_server_reads_its_own_memory_at_the_send() {
     // the database side is asked alone.
     let oc = h.h.comment("o");
     let o = H2::ask(
-        &h.h.engine(false, LOOKBACK_15S, &oc, None, None, None).await,
+        &h.h.engine(false, LOOKBACK_15S, &oc, None, None).await,
         &h.h.tenant,
         q,
         t,
@@ -3446,12 +3438,20 @@ impl H2 {
         engine: &MetricsEngine,
         tenant: &Tenant,
         query: &str,
+        whole: Option<&MetricQueryParams>,
         p: MetricQueryParams,
     ) -> Body {
         let expr = pulsus_promql::parse(query).expect("parse");
         // As the handler does, for the memory route's warning line.
         engine.set_query_text(query);
-        match engine.query(tenant, &expr, &p).await {
+        let got = match whole {
+            Some(w) => engine
+                .query_whole(tenant, &expr, &engine.compile_whole(&expr, w), &p)
+                .await
+                .map(|(r, a, _)| (r, a)),
+            None => engine.query(tenant, &expr, &p).await,
+        };
+        match got {
             Ok((result, annotations)) => Body {
                 ok: true,
                 bytes: encode_range(result, annotations, query, p).await,
@@ -3486,14 +3486,13 @@ impl H2 {
                 lookback_ms,
                 &rc,
                 opts.eval_hook.clone(),
-                opts.request.clone(),
                 opts.levels.clone(),
             )
             .await;
         if let Some(hook) = &opts.resolution_hook {
             re = re.with_recent_resolution_hook(Arc::clone(hook));
         }
-        let r = Self::ask_range(&re, &self.tenant, query, p.clone()).await;
+        let r = Self::ask_range(&re, &self.tenant, query, opts.request.as_ref(), p.clone()).await;
         let after = range_outcomes(&self.route);
         assert_eq!(
             outcomes(&self.route),
@@ -3502,10 +3501,11 @@ impl H2 {
         );
         let o = Self::ask_range(
             &self
-                .engine(false, lookback_ms, &oc, None, opts.request, opts.levels)
+                .engine(false, lookback_ms, &oc, None, opts.levels)
                 .await,
             &self.tenant,
             query,
+            opts.request.as_ref(),
             p,
         )
         .await;
@@ -3926,24 +3926,25 @@ impl H2r {
         let h = &self.c.h;
         let label_cache = h.cache.as_ref().expect("settled");
         let expr = pulsus_promql::parse(query).expect("parse");
+        let whole = engine.compile_whole(&expr, &p);
         let req = RangeRequest {
             key: CacheKey::new(
                 h.tenant.clone(),
                 query,
                 &p,
                 engine.lookback_ms(),
-                engine.resolution_ms(&p),
+                whole.resolution_ms(),
             )
-            .with_levels_id(engine.levels_id()),
+            .with_levels_id(whole.levels_id()),
             query,
             params: p.clone(),
-            facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+            facts: whole.facts().expect("the plan facts"),
             retention_floor_ms: Some(i64::MIN),
             sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
         };
         // The function `run_range_query` calls, imported by name: the source
         // check of its one production call site reads this file too.
-        let a = answer_range_on(cache, engine, &h.tenant, &expr, req)
+        let a = answer_range_on(cache, engine, &h.tenant, &expr, &whole, req)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         CachedSide {
@@ -3975,14 +3976,10 @@ impl H2r {
             .expect("refresh");
         let (rc, oc) = (h.comment("r"), h.comment("o"));
         let before = range_outcomes(&h.route);
-        let re = h
-            .engine(true, lookback_ms, &rc, None, Some(p.clone()), None)
-            .await;
+        let re = h.engine(true, lookback_ms, &rc, None, None).await;
         let r = self.answer(&self.cache_r, &re, query, p.clone()).await;
         let after = range_outcomes(&h.route);
-        let oe = h
-            .engine(false, lookback_ms, &oc, None, Some(p.clone()), None)
-            .await;
+        let oe = h.engine(false, lookback_ms, &oc, None, None).await;
         let o = self.answer(&self.cache_o, &oe, query, p).await;
         assert!(
             r.body == o.body,
@@ -4088,6 +4085,43 @@ async fn s10_a_read_cache_tail_is_served_from_memory() {
         h.first(q, p.clone(), lookback).await;
         h.refresh(q, p.clone(), lookback).await;
     }
+    h.finish().await;
+}
+
+/// **V2-7 (e)** (issue #989 step 2.2): a range miss through the read cache
+/// answered from memory decides its plan's shape once: the handler's facts
+/// are carried to the memory route. On a current-thread runtime, so the
+/// count, kept per thread, sees both sites.
+#[tokio::test(flavor = "current_thread")]
+async fn v2_7e_a_miss_served_from_memory_decides_its_shape_once() {
+    skip_unless_live!();
+    let h = h2r(&promql_recent_dbs::V27E).await;
+    let t = now_ms().div_euclid(15_000) * 15_000;
+    h.c.push_spread(&f60(t)).await;
+    let mut h = h;
+    h.c.h.settle().await;
+    h.c.h
+        .cache
+        .as_ref()
+        .expect("settled")
+        .refresh()
+        .await
+        .expect("refresh");
+    let p = range(t - 600_000, t, 15_000);
+    let rc = h.c.h.comment("r");
+    let engine = h.c.h.engine(true, None, &rc, None, None).await;
+    let before = range_outcomes(&h.c.h.route);
+    read_cache::shape_probe::reset();
+    let r = h.answer(&h.cache_r, &engine, S10_QUERY, p).await;
+    let shapes = read_cache::shape_probe::calls();
+    let after = range_outcomes(&h.c.h.route);
+    assert_eq!(r.header, Header::Miss, "a miss");
+    assert_eq!(
+        moved(&before, &after),
+        [("served", 1)],
+        "served from memory"
+    );
+    assert_eq!(shapes, 1, "shape decisions");
     h.finish().await;
 }
 
@@ -4469,7 +4503,7 @@ async fn refused_past_the_ceiling(db: &pulsus_testkit::TestDb, extra: &str) {
         peer_view: None,
     };
     let r = h
-        .engine(true, LOOKBACK_15S, &rc, None, None, None)
+        .engine(true, LOOKBACK_15S, &rc, None, None)
         .await
         .query(&h.tenant, &expr, &p)
         .await;
@@ -4605,7 +4639,7 @@ async fn a_pattern_the_full_table_does_not_keep_is_compiled_once() {
         for pattern in ["j[01]", "j[12]"] {
             let q = format!(r#"sum(m{{job=~"{pattern}"}})"#);
             let rc = h.h.comment("r");
-            let e = h.h.engine(true, LOOKBACK_15S, &rc, None, None, None).await;
+            let e = h.h.engine(true, LOOKBACK_15S, &rc, None, None).await;
             let compiles = pulsus_read::metrics::REGEX_COMPILES.load(Ordering::Relaxed);
             let checks = pulsus_read::metrics::MATCHER_EVALUATIONS.load(Ordering::Relaxed);
             let started = Instant::now();
@@ -4665,7 +4699,7 @@ async fn a_regex_past_the_ceiling_is_refused_with_no_series_selected() {
         peer_view: None,
     };
     let r =
-        h.h.engine(true, LOOKBACK_15S, &rc, None, None, None)
+        h.h.engine(true, LOOKBACK_15S, &rc, None, None)
             .await
             .query(&h.h.tenant, &expr, &p)
             .await;
@@ -4878,19 +4912,18 @@ impl H2s {
         let label_cache = h.cache.as_ref().expect("settled");
         label_cache.refresh().await.expect("refresh");
         let comment = h.comment("b");
-        let engine = h
-            .engine(false, None, &comment, None, Some(p.clone()), None)
-            .await;
+        let engine = h.engine(false, None, &comment, None, None).await;
         let expr = pulsus_promql::parse(query).expect("parse");
+        let whole = engine.compile_whole(&expr, &p);
         let req = RangeRequest {
             key: self.key(&engine, query, p.clone()),
             query,
             params: p.clone(),
-            facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+            facts: whole.facts().expect("the plan facts"),
             retention_floor_ms: Some(i64::MIN),
             sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
         };
-        let a = answer_range_on(&self.cache_b, &engine, &h.tenant, &expr, req)
+        let a = answer_range_on(&self.cache_b, &engine, &h.tenant, &expr, &whole, req)
             .await
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         (a, comment)
@@ -4899,14 +4932,16 @@ impl H2s {
     /// The key of `query` over `p` on `engine`, as `run_range_query` builds
     /// it.
     fn key(&self, engine: &MetricsEngine, query: &str, p: MetricQueryParams) -> CacheKey {
+        let expr = pulsus_promql::parse(query).expect("parse");
+        let whole = engine.compile_whole(&expr, &p);
         CacheKey::new(
             self.r.c.h.tenant.clone(),
             query,
             &p,
             engine.lookback_ms(),
-            engine.resolution_ms(&p),
+            whole.resolution_ms(),
         )
-        .with_levels_id(engine.levels_id())
+        .with_levels_id(whole.levels_id())
     }
 
     /// The comments of the last [`H2r::cached_pair`]: R's, then O's.
@@ -5000,11 +5035,7 @@ async fn s11_a_miss_copies_another_servers_kept_points() {
     // (1) B fills q1.
     let (b, bc) = h.fill_b(S10_QUERY, p.clone()).await;
     assert_eq!(b.header, Header::Miss, "(1)");
-    let engine =
-        h.r.c
-            .h
-            .engine(false, None, "s11-key", None, Some(p.clone()), None)
-            .await;
+    let engine = h.r.c.h.engine(false, None, "s11-key", None, None).await;
     let key = h.key(&engine, S10_QUERY, p.clone());
     let c1 = h.cache_b.kept_through(&key).expect("B keeps q1");
     assert_eq!(b.through_ms, Some(c1), "(1): the kept points' end");
@@ -5713,27 +5744,26 @@ async fn fill(h: &H2, cache: &ReadCache, query: &str, p: MetricQueryParams) -> r
     let label_cache = h.cache.as_ref().expect("settled");
     label_cache.refresh().await.expect("refresh");
     let comment = h.comment("fill");
-    let engine = h
-        .engine(false, None, &comment, None, Some(p.clone()), None)
-        .await;
+    let engine = h.engine(false, None, &comment, None, None).await;
     let expr = pulsus_promql::parse(query).expect("parse");
+    let whole = engine.compile_whole(&expr, &p);
     let key = CacheKey::new(
         h.tenant.clone(),
         query,
         &p,
         engine.lookback_ms(),
-        engine.resolution_ms(&p),
+        whole.resolution_ms(),
     )
-    .with_levels_id(engine.levels_id());
+    .with_levels_id(whole.levels_id());
     let req = RangeRequest {
         key,
         query,
         params: p.clone(),
-        facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+        facts: whole.facts().expect("the plan facts"),
         retention_floor_ms: Some(i64::MIN),
         sweep_time_ms: label_cache.sweep_time_ms(&h.tenant),
     };
-    answer_range_on(cache, &engine, &h.tenant, &expr, req)
+    answer_range_on(cache, &engine, &h.tenant, &expr, &whole, req)
         .await
         .unwrap_or_else(|e| panic!("{query}: {e:?}"))
 }
@@ -5795,25 +5825,26 @@ async fn c5b_a_copy_through_the_production_listener() {
     let copies = cache_a.snapshot().copies_total;
     h.route = Arc::clone(&a.route);
     let rc = h.comment("r");
-    let engine = h.engine(true, None, &rc, None, Some(p.clone()), None).await;
+    let engine = h.engine(true, None, &rc, None, None).await;
     let expr = pulsus_promql::parse(S10_QUERY).expect("parse");
+    let whole = engine.compile_whole(&expr, &p);
     let key = CacheKey::new(
         h.tenant.clone(),
         S10_QUERY,
         &p,
         engine.lookback_ms(),
-        engine.resolution_ms(&p),
+        whole.resolution_ms(),
     )
-    .with_levels_id(engine.levels_id());
+    .with_levels_id(whole.levels_id());
     let req = RangeRequest {
         key,
         query: S10_QUERY,
         params: p.clone(),
-        facts: engine.plan_facts(&expr, &p).expect("the plan facts"),
+        facts: whole.facts().expect("the plan facts"),
         retention_floor_ms: Some(i64::MIN),
         sweep_time_ms: h.cache.as_ref().expect("settled").sweep_time_ms(&h.tenant),
     };
-    let r = answer_range_on(&cache_a, &engine, &h.tenant, &expr, req)
+    let r = answer_range_on(&cache_a, &engine, &h.tenant, &expr, &whole, req)
         .await
         .expect("A answers");
     assert_eq!(r.header, Header::Hit, "A copied the entry");
