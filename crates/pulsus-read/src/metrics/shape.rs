@@ -5,7 +5,10 @@ use std::collections::HashMap;
 
 use pulsus_promql::SelectorId;
 
-use super::grouped::{Arm, DeclineReason, GroupedPush, GroupedShape, PushShape, RangeShape};
+use super::grouped::{
+    Arm, DeclineReason, GroupedPush, GroupedShape, PushKind, PushShape, RangeShape, members_of,
+    members_of_groups,
+};
 use super::labels::MetricGroups;
 use super::series::{ByIndex, SelectorSeries, Taken};
 
@@ -27,7 +30,6 @@ pub(super) enum Shape<'s, 'n> {
     /// The label cache's groups under a pushed grouped instant read.
     GroupsInstant {
         node: &'n PushShape,
-        shape: &'n GroupedShape,
         push: GroupedPush,
         groups: MetricGroups,
     },
@@ -38,10 +40,7 @@ pub(super) enum Shape<'s, 'n> {
         groups: MetricGroups,
     },
     /// A concrete name, read as listed or through its lookup.
-    Plain {
-        series: SelectorSeries<'s>,
-        name: &'n str,
-    },
+    Plain { series: SelectorSeries<'s> },
     /// A concrete name read at a rollup level.
     Routed {
         route: &'n super::rollup::Route,
@@ -65,10 +64,8 @@ pub(super) enum Shape<'s, 'n> {
     /// A concrete name under a pushed grouped instant read.
     Instant {
         node: &'n PushShape,
-        shape: &'n GroupedShape,
         push: GroupedPush,
         series: SelectorSeries<'s>,
-        name: &'n str,
     },
     /// A concrete name, the raw side of a pushed range node.
     RawRange {
@@ -98,17 +95,118 @@ pub(super) struct Choice<'s, 'n> {
     pub declined: Option<DeclineReason>,
 }
 
-/// TESTS-FIRST STUB: every selector is `Empty`.
+/// The only place a selector's shape is decided, from its source, its push
+/// candidate and its arm, in the order the read always tested them. Pure:
+/// no I/O and no explain. It looks up only what the source needs: an
+/// excluded name nothing, a name-less source its owner, a concrete name its
+/// owner and then its arm.
 pub(super) fn choose<'s, 'n>(
-    _taken: Taken<'s, 'n>,
-    _id: SelectorId,
-    _owners: &'n HashMap<SelectorId, PushShape>,
-    _arms: &'n HashMap<SelectorId, Arm>,
+    taken: Taken<'s, 'n>,
+    id: SelectorId,
+    owners: &'n HashMap<SelectorId, PushShape>,
+    arms: &'n HashMap<SelectorId, Arm>,
 ) -> Choice<'s, 'n> {
-    Choice {
-        shape: Shape::Empty,
+    let chosen = |shape| Choice {
+        shape,
         declined: None,
+    };
+    match taken {
+        Taken::Excluded => chosen(Shape::Empty),
+        Taken::ByIndex(by_index) => {
+            // Issue #904 parts 5 and 6: a pushed instant or range node reads
+            // statement R inside its own statement.
+            let kind = owners.get(&id).and_then(|node| match &node.kind {
+                PushKind::Instant(shape) => Some((node, PushedKind::Instant(shape))),
+                PushKind::Range(shape) => Some((node, PushedKind::Range(shape))),
+                PushKind::Join(_) => None,
+            });
+            chosen(match kind {
+                Some((node, kind)) => Shape::IndexPush {
+                    node,
+                    kind,
+                    by_index,
+                },
+                None => Shape::IndexRead(by_index),
+            })
+        }
+        Taken::Groups(groups) if groups.names_len() == 0 => chosen(Shape::Empty),
+        Taken::Groups(groups) => match owners.get(&id).map(|node| (node, &node.kind)) {
+            Some((node, PushKind::Instant(shape))) => {
+                match instant_push(shape, members_of_groups(groups.groups())) {
+                    Ok(push) => chosen(Shape::GroupsInstant { node, push, groups }),
+                    Err(reason) => Choice {
+                        shape: Shape::FanOut(groups),
+                        declined: Some(reason),
+                    },
+                }
+            }
+            Some((node, PushKind::Range(shape))) => chosen(Shape::GroupsRange {
+                node,
+                shape,
+                groups,
+            }),
+            Some((_, PushKind::Join(_))) | None => chosen(Shape::FanOut(groups)),
+        },
+        Taken::Concrete { series, name } => {
+            let node = owners.get(&id).map(|node| (node, &node.kind));
+            let level = match arms.get(&id) {
+                Some(Arm::Level(route)) => Some(route),
+                _ => None,
+            };
+            match (node, level) {
+                // Issue #579 part 4: a range or join node's side whose arm
+                // is a level reads the level inside the node's statement.
+                (Some((node, PushKind::Range(shape))), Some(route)) => chosen(Shape::LevelRange {
+                    node,
+                    shape,
+                    route,
+                    series,
+                    name,
+                }),
+                (Some((node, PushKind::Join(_))), Some(route)) => chosen(Shape::LevelJoinSide {
+                    node,
+                    route,
+                    series,
+                    name,
+                }),
+                // Issue #18 part B: a routed selector is never pushed below
+                // a grouped instant read.
+                (_, Some(route)) => chosen(Shape::Routed { route, series }),
+                // Issue #980 part 2: a split selector is judged on its first
+                // answer, so the grouped read declines as before the lookup.
+                (Some((node, PushKind::Instant(shape))), None) => {
+                    match members_of(series.basis_listed(), name)
+                        .and_then(|members| instant_push(shape, members))
+                    {
+                        Ok(push) => chosen(Shape::Instant { node, push, series }),
+                        Err(reason) => Choice {
+                            shape: Shape::Plain { series },
+                            declined: Some(reason),
+                        },
+                    }
+                }
+                (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
+                    node,
+                    shape,
+                    series,
+                    name,
+                }),
+                (Some((node, PushKind::Join(_))), None) => {
+                    chosen(Shape::RawJoinSide { node, series, name })
+                }
+                (None, None) => chosen(Shape::Plain { series }),
+            }
+        }
     }
+}
+
+/// Issues #549 and #579: a grouped instant read over `members`, or why it
+/// is declined.
+fn instant_push(
+    shape: &GroupedShape,
+    members: Vec<super::grouped::Member>,
+) -> Result<GroupedPush, DeclineReason> {
+    super::grouped::decide(shape, &members, shape.grid)
 }
 
 /// Tests only: a [`Shape`]'s variant, without its fields.
