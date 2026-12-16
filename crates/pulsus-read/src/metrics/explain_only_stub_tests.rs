@@ -1877,11 +1877,30 @@ mod split_lookup {
                     range(T - HOUR, T),
                 ),
             ),
+            ("f", padded_fan_out()),
         ]
     }
 
+    /// (f) (a)'s fan-out over series each carrying a 4 KiB label: taking
+    /// the groups is the query's peak, because the read then moves their
+    /// labels into its own map. Two copies at the take, a clone of the
+    /// groups, would raise it.
+    fn padded_fan_out() -> MeterCase {
+        let pad: &'static str = Box::leak("p".repeat(4_096).into_boxed_str());
+        let labels: &'static [(&'static str, &'static str)] =
+            Box::leak(vec![("pad", pad)].into_boxed_slice());
+        MeterCase {
+            labels,
+            ..nameless_case(
+                empty_reads(),
+                r#"rate({__name__=~"m|n"}[5m])"#,
+                range(T - HOUR, T),
+            )
+        }
+    }
+
     /// **S3-10**: stage S holds the name-less series no longer than the base
-    /// did: five shapes, each answered and its statements identified; the
+    /// did: six shapes, each answered and its statements identified; the
     /// allocations within [`COUNT_NOISE`] of the base's, every peak and the
     /// live bytes after the loop at most the base's.
     #[tokio::test]
@@ -1893,7 +1912,7 @@ mod split_lookup {
             eprintln!("S3-10 ({case}) {got:?}");
             let holds = |s: &String, ks: &[u128]| ks.iter().all(|k| s.contains(&lit(*k)));
             let reached = match case {
-                "a" => sent.iter().any(|s| holds(s, &[0, 399])),
+                "a" | "f" => sent.iter().any(|s| holds(s, &[0, 399])),
                 "b" => sent.iter().any(|s| holds(s, &[0])) && sent.iter().any(|s| holds(s, &[399])),
                 "c" => sent.iter().any(|s| s.contains("FROM metric_series")),
                 "d" => sent.iter().any(|s| s.contains("gi_start")),
@@ -1928,7 +1947,8 @@ mod split_lookup {
     }
 
     /// S3-10: the base's values (1502b23a), (a) to (e), 20 runs agreeing.
-    const S3_10: [Phased; 5] = [
+    /// With the groups cloned at the take, (f)'s peak is 3,399,664.
+    const S3_10: [Phased; 6] = [
         Phased {
             count: 2_052,
             peak: 112_172,
@@ -1958,6 +1978,14 @@ mod split_lookup {
             peak: 129_497,
             phases: [3_546, 3_724, 129_497],
             after_loop: 88_338,
+        },
+        // (f), added for code review r1's note 1: recorded on 5395d7e3,
+        // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
+        Phased {
+            count: 2_852,
+            peak: 1_770_972,
+            phases: [1_754, 1_872, 1_770_972],
+            after_loop: 1_734_258,
         },
     ];
 
@@ -1996,14 +2024,16 @@ mod split_lookup {
                     format!("index {cap} {}", ids_sql == S3_12_IDS)
                 }
                 Ok(Taken::Groups(g)) => {
-                    let ids: Vec<Vec<String>> = g
+                    let ids: Vec<(String, Vec<String>)> = g
                         .groups()
                         .iter()
                         .map(|grp| {
-                            grp.series
+                            let fps = grp
+                                .series
                                 .iter()
                                 .map(|(fp, _)| fp.sql_literal().to_string())
-                                .collect()
+                                .collect();
+                            (grp.metric_name.clone(), fps)
                         })
                         .collect();
                     format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
@@ -2017,7 +2047,8 @@ mod split_lookup {
                 "concrete m Some(1)".to_string(),
                 "excluded".to_string(),
                 "index 1000 true".to_string(),
-                r#"groups 2 2 [["toUInt128('9060001')"], ["toUInt128('9060002')"]]"#.to_string(),
+                r#"groups 2 2 [("m", ["toUInt128('9060001')"]), ("n", ["toUInt128('9060002')"])]"#
+                    .to_string(),
             ]
         );
         let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
