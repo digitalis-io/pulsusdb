@@ -513,28 +513,32 @@ mod tests {
 
     /// `src` without comment lines and without any item that follows a
     /// `#[cfg(test)]` attribute (at any indentation): each such item is
-    /// skipped to the end of its braces or its `;`, and the scan carries
-    /// on after it.
+    /// skipped to the end of its braces, or of its line for a field or a
+    /// statement (its `,` or `;`), and the scan carries on after it.
     fn without_tests(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut skipping = false;
-        let (mut depth, mut opened) = (0i64, false);
+        // Within a skipped item: its brace depth, whether a brace opened,
+        // and its parenthesis depth (a signature's parameters end in `,`).
+        let (mut depth, mut opened, mut parens) = (0i64, false, 0i64);
         for line in src.lines() {
             let t = line.trim();
             if skipping {
-                let (o, c) = (
-                    line.matches('{').count() as i64,
-                    line.matches('}').count() as i64,
-                );
-                opened |= o > 0;
-                depth += o - c;
-                if (opened && depth <= 0) || (!opened && t.ends_with(';')) {
+                let count = |c: char| line.matches(c).count() as i64;
+                opened |= count('{') > 0;
+                depth += count('{') - count('}');
+                parens += count('(') - count(')');
+                let braced_end = opened && depth <= 0;
+                // A field, a struct literal's entry or a statement ends at
+                // its `,` or `;` when no brace opened.
+                let line_end = !opened && parens <= 0 && (t.ends_with(';') || t.ends_with(','));
+                if braced_end || line_end {
                     skipping = false;
                 }
                 continue;
             }
             if t.starts_with("#[cfg(test)]") {
-                (skipping, depth, opened) = (true, 0, false);
+                (skipping, depth, opened, parens) = (true, 0, false, 0);
                 continue;
             }
             if !t.starts_with("//") {
