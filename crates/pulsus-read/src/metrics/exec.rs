@@ -2746,7 +2746,7 @@ impl MetricsEngine {
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
     ) {
-        let (push, _) = node.push();
+        let (push, drop_name) = node.push();
         let self_pos = node.node.self_pos;
         let Sides::One(side) = node.sides else {
             unreachable!("a range node has one side")
@@ -2785,7 +2785,7 @@ impl MetricsEngine {
             push,
             sql,
             fallbacks: vec![(selector_id, side.fallback)],
-            drop_name: true,
+            drop_name,
             level_sides: Vec::new(),
             again: Vec::new(),
             mem_cap: None,

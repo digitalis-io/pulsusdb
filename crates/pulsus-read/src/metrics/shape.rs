@@ -62,6 +62,11 @@ impl Candidates {
             }
         }
         self.verdicts.retain(|(_, v)| v.is_ok());
+        // With no accepted node left, the allocation is released, as the
+        // base released the verdicts it consumed.
+        if self.verdicts.is_empty() {
+            self.verdicts = Vec::new();
+        }
     }
 }
 
