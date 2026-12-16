@@ -231,9 +231,11 @@ mod split_lookup {
     use super::super::matcher::{DataWindow, LabelMatcher, MatchOp};
     use super::super::pass_failure_tests::{cache_config, stub_client};
     use super::super::promql_label_index::{LabelIndex, count_probe};
+    use super::super::promql_recent::{Outcome, RecentRoute};
     use super::super::read_cache_stub_tests::metrics_config;
     use super::super::stub_server::{Mode, Reply, StubServer};
     use super::T;
+    use pulsus_recent::promql::{PromqlStore, StoreConfig};
 
     const HOUR: i64 = 3_600_000;
     /// The first fixture fingerprint; each is `FP + i`, so its literal
@@ -1092,6 +1094,196 @@ mod split_lookup {
             "a matcher evaluated in process"
         );
     }
+
+    // -- issue #989 step 2.1: one evaluation plans once -------------------
+
+    /// The planner calls on this thread since the last reset.
+    fn calls() -> u64 {
+        super::super::compiled::plan_probe::CALLS.with(|c| c.get())
+    }
+
+    /// A memory route over a store started at `started_ms`: one slot, no
+    /// peers.
+    fn memory_route(started_ms: i64) -> Arc<RecentRoute> {
+        let store = Arc::new(PromqlStore::new(StoreConfig {
+            budget_bytes: 1 << 20,
+            started_ms,
+        }));
+        Arc::new(RecentRoute::new(store, 1, 1 << 20, 1 << 20, None))
+    }
+
+    fn instant(at: i64) -> MetricQueryParams {
+        MetricQueryParams {
+            start_ms: at,
+            end_ms: at,
+            step_ms: 0,
+            peer_view: None,
+        }
+    }
+
+    /// The stubs, the empty tenant's warm cache of three series, the
+    /// planner count reset and `a`'s request count, before any engine is
+    /// built.
+    async fn setup() -> (StubServer, StubServer, Tenant, Arc<LabelCache>, usize) {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let c = cache(&b, Some(3), &t).await;
+        super::super::compiled::plan_probe::CALLS.with(|c| c.set(0));
+        let before = a.requests().len();
+        (a, b, t, c, before)
+    }
+
+    /// **U2-1 (a)**: an instant query read from storage plans once.
+    #[tokio::test]
+    async fn u2_1a_a_storage_evaluation_plans_once() {
+        let (a, _b, t, c, before) = setup().await;
+        let e = engine_over(&a, c, metrics_config()).await;
+        run(&e, &t, r#"m{job="x"}"#, &instant(T)).await;
+        assert_eq!(calls(), 1, "planner calls");
+        assert!(!since(&a, before).is_empty(), "the storage path ran");
+    }
+
+    /// **U2-1 (b)**: an explain-only query with the memory route's
+    /// verdict plans once.
+    #[tokio::test]
+    async fn u2_1b_an_explain_only_query_with_a_verdict_plans_once() {
+        let (a, _b, t, c, _) = setup().await;
+        let route = memory_route(T - HOUR);
+        let e = engine_over(&a, c, metrics_config()).await.explain_only();
+        let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
+        let answer = e
+            .query_explain_only(&t, &expr, &instant(T), Some(&route), false)
+            .await
+            .expect("lists");
+        assert_eq!(calls(), 1, "planner calls");
+        assert!(!answer.statements.is_empty(), "the storage path listed");
+    }
+
+    /// **U2-1 (c)**: a query the memory route declines before its slot,
+    /// then read from storage, plans once. No metric name: step 5a declines
+    /// `resolution` whatever the clock.
+    #[tokio::test]
+    async fn u2_1c_a_query_declined_before_the_slot_plans_once() {
+        let (a, _b, t, c, before) = setup().await;
+        let route = memory_route(T - HOUR);
+        let e = engine_over(&a, c, metrics_config())
+            .await
+            .with_recent(Arc::clone(&route));
+        run(&e, &t, r#"{job="x"}"#, &instant(T)).await;
+        assert_eq!(calls(), 1, "planner calls");
+        assert_eq!(route.outcome_total(Outcome::Resolution), 1);
+        assert!(!since(&a, before).is_empty(), "the storage path ran");
+    }
+
+    /// **U2-1 (d)**: a plan error with the memory route on is counted once
+    /// under the range kind, and planned once.
+    #[tokio::test]
+    async fn u2_1d_a_plan_error_is_counted_once() {
+        let (a, _b, t, c, _) = setup().await;
+        let route = memory_route(T - HOUR);
+        let e = engine_over(&a, c, metrics_config())
+            .await
+            .with_recent(Arc::clone(&route));
+        let expr = pulsus_promql::parse(r#""s""#).expect("parses");
+        let got = e.query(&t, &expr, &range(T - HOUR, T)).await;
+        assert!(got.is_err(), "{got:?}");
+        assert_eq!(route.range_outcome_total(Outcome::Error), 1);
+        assert_eq!(route.outcome_total(Outcome::Error), 0);
+        assert_eq!(e.recent_outcome(), Some(Outcome::Error));
+        assert_eq!(calls(), 1, "planner calls");
+    }
+
+    /// **U2-1 (e)**: a query that passes the checks before the slot, is
+    /// declined by its resolution (the cache's last pass is long before the
+    /// request), then read from storage, plans once.
+    #[tokio::test]
+    async fn u2_1e_a_query_declined_after_the_slot_plans_once() {
+        let (a, _b, t, c, before) = setup().await;
+        let n = now();
+        let route = memory_route(n - HOUR);
+        let e = engine_over(&a, c, metrics_config())
+            .await
+            .with_recent(Arc::clone(&route));
+        run(&e, &t, r#"m{job="x"}"#, &instant(n)).await;
+        assert_eq!(route.resolutions(), 1, "the memory route resolved");
+        assert_eq!(route.outcome_total(Outcome::Resolution), 1);
+        assert_eq!(calls(), 1, "planner calls");
+        assert!(!since(&a, before).is_empty(), "the storage path ran");
+    }
+
+    /// **U2-8 (code review r1, finding 5)**: an evaluation tries the memory
+    /// route its compile chose to serve, and no other: an engine with no
+    /// route of its own still dispatches the compiled verdict, which counts
+    /// the decline on that route.
+    #[tokio::test]
+    async fn u2_8_the_compiled_route_dispatches_the_memory_verdict() {
+        let (a, _b, t, c, before) = setup().await;
+        let route = memory_route(T - HOUR);
+        let e = engine_over(&a, c, metrics_config()).await;
+        let expr = pulsus_promql::parse(r#"{job="x"}"#).expect("parses");
+        let p = instant(T);
+        let front = e.compile_front(
+            &t,
+            &expr,
+            &p,
+            super::super::compiled::MemoryMode::Serve(&route),
+        );
+        let _ = e.query_inner_facts(&t, front, None, None).await;
+        assert_eq!(route.outcome_total(Outcome::Resolution), 1);
+        assert_eq!(e.recent_outcome(), Some(Outcome::Resolution));
+        assert!(!since(&a, before).is_empty(), "the storage path ran");
+    }
+
+    /// **U2-2**: #987's retry reads the compile's clock: a window ending
+    /// after it is listed by the cache, one ending at it sends statement 1.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn u2_2_the_retry_reads_the_compiled_clock() {
+        let p = future(T);
+        for (n, after) in [(T, true), (p.end_ms, false)] {
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(None);
+            let e = engine_over(
+                &a,
+                cache_at(&b, held(3), &t, T, cache_config()).await,
+                metrics_config(),
+            )
+            .await
+            .explain_only()
+            .with_now_ms(n);
+            let expr = pulsus_promql::parse(r#"m{job="x"}"#).expect("parses");
+            let answer = e
+                .query_explain_only(&t, &expr, &p, None, false)
+                .await
+                .expect("lists");
+            let sent: Vec<String> = answer.statements.into_iter().map(|s| s.sql).collect();
+            assert_eq!(sent.len(), 1, "now {n}: {sent:#?}");
+            // The stage's text, where the base writes it: its `sql` field.
+            let notes: Vec<String> = answer
+                .explain
+                .stages
+                .iter()
+                .filter(|s| s.name == "series_resolution")
+                .map(|s| s.sql.clone())
+                .collect();
+            let noted = notes
+                .iter()
+                .any(|s| s.contains("3 matching series (end after now)"));
+            if after {
+                assert!(
+                    (0..3).all(|k| sent[0].contains(&held_lit(k))),
+                    "now {n}: {}",
+                    sent[0]
+                );
+                assert!(!sent[0].contains("metric_series"), "{}", sent[0]);
+                assert!(noted, "now {n}: {notes:#?}");
+            } else {
+                assert!(is_lookup(&sent[0]), "now {n}: {}", sent[0]);
+                assert!(!noted, "now {n}: {notes:#?}");
+            }
+        }
+    }
 }
 
 // -- issue #983 part 1: a level statement names its series once ------------
@@ -1228,6 +1420,155 @@ mod level_ids {
             assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
             assert_eq!(members_probe::CALLS.with(|c| c.get()), calls, "{q}");
         }
+    }
+
+    // -- issue #989 step 2.1: routes decided once -------------------------
+
+    /// On the 720 s grid: `T` is not.
+    const A: i64 = 1_764_999_360_000;
+
+    /// The statements `q` over `p` would send first.
+    async fn listed_at(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Vec<String> {
+        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let expr = pulsus_promql::parse(q).expect("parses");
+        e.query_explain_only(&t, &expr, p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
+            .statements
+            .into_iter()
+            .map(|s| s.sql)
+            .collect()
+    }
+
+    /// **U2-5**: an instant query read at a level starts its level window
+    /// the level's build age earlier (`2 × 720 s + 150 s`); its raw arms
+    /// read the routing-off window.
+    #[tokio::test]
+    async fn u2_5_an_instant_level_read_leads_by_the_build_age() {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, cache(&b, 3).await).await;
+        let p = MetricQueryParams {
+            start_ms: A,
+            end_ms: A,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let sent = listed_at(&e, "rate(m[3h])", &p).await;
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        let sql = &sent[0];
+        assert!(
+            sql.contains("t_end > 1764986670000"),
+            "the level arm: {sql}"
+        );
+        assert!(!sql.contains("t_end > 1764988260000"), "no lead: {sql}");
+        assert!(
+            sql.contains("unix_milli > 1764988260000"),
+            "the raw arms: {sql}"
+        );
+    }
+
+    /// U2-7: the base's first-dispatch statements (d4a72439).
+    const U2_7_A: &[&str] = &[
+        "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = '' AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000\n  AND fingerprint IN ('7000001', '7000002', '7000003')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = '' AND hs.unix_milli > 1764983940000 AND hs.unix_milli <= 1764999360000\n  AND hs.fingerprint IN ('7000001', '7000002', '7000003')\nORDER BY hs.fingerprint, hs.unix_milli)",
+        "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('7000001', '7000002', '7000003') AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = '' AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = '' AND hs.unix_milli > 1764983940000 AND hs.unix_milli <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+    ];
+    /// U2-7: the base's first-dispatch statements (d4a72439).
+    const U2_7_B: &[&str] = &[
+        "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('7000001', '7000002', '7000003') AND unix_milli > 1764988260000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764986670000 AND t_end <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764986670000 AND t_last < 1764999360000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = '' AND unix_milli > 1764988260000 AND unix_milli <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = '' AND hs.unix_milli > 1764988260000 AND hs.unix_milli <= 1764999360000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+    ];
+    /// U2-7: the base's first-dispatch statements (d4a72439).
+    const U2_7_C: &[&str] = &[
+        "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('7000001', '7000002', '7000003') AND unix_milli > 1764926260000 AND unix_milli <= 1765000000000))), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764926340000 AND t_end <= 1765000000000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764926340000 AND t_last < 1765000000000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = '' AND unix_milli > 1764926260000 AND unix_milli <= 1765000000000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = '' AND hs.unix_milli > 1764926260000 AND hs.unix_milli <= 1765000000000 AND fingerprint IN ('7000001', '7000002', '7000003') AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+    ];
+
+    /// The `rollup::route` evaluations on this thread since the last reset.
+    /// **U2-9** (code review r2, finding 2): a counter that misses its level
+    /// on the request grid is read at its rounded range. `rate(m[13m])`
+    /// beside `irate` (so no lattice) at 720 s: 13 min is not a whole
+    /// number of 720 s buckets, so the serving path rounds it to 24 min
+    /// and reads the level from `A − 4 h − 24 min − 5 min`. Without the
+    /// rounding the side reads raw samples only.
+    #[tokio::test]
+    async fn u2_9_a_counter_that_misses_reads_its_rounded_range() {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, cache(&b, 3).await).await;
+        let p = MetricQueryParams {
+            start_ms: A - 4 * HOUR,
+            end_ms: A,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let sent = listed_at(&e, "rate(m[13m]) + irate(m[13m])", &p).await;
+        assert_eq!(sent.len(), 2, "the `irate` side, then both: {sent:#?}");
+        let sql = sent.iter().find(|s| s.contains("FROM metric_samples_720s"));
+        let sql = sql.unwrap_or_else(|| panic!("the rounded side reads the level: {sent:#?}"));
+        assert!(
+            sql.contains("t_end > 1764983220000"),
+            "the 24 min range: {sql}"
+        );
+    }
+
+    fn routes_asked() -> u64 {
+        super::super::rollup::route_probe::CALLS.with(|c| c.get())
+    }
+
+    /// **U2-7**: each selector's route is evaluated once per evaluation:
+    /// (a) a lattice that fails at `irate`, the request grid routing
+    /// `rate`'s side; (b) an instant level read; (c) a filled lattice. The
+    /// statements are the base's.
+    #[tokio::test]
+    async fn u2_7_each_route_is_evaluated_once() {
+        let cases = [
+            (
+                "rate(m[12m]) + irate(m[12m])",
+                MetricQueryParams {
+                    start_ms: A - 4 * HOUR,
+                    end_ms: A,
+                    step_ms: 720_000,
+                    peer_view: None,
+                },
+                U2_7_A,
+            ),
+            (
+                "rate(m[3h])",
+                MetricQueryParams {
+                    start_ms: A,
+                    end_ms: A,
+                    step_ms: 0,
+                    peer_view: None,
+                },
+                U2_7_B,
+            ),
+            (
+                "rate(m[24m])",
+                MetricQueryParams {
+                    start_ms: T - 20 * HOUR,
+                    end_ms: T,
+                    step_ms: 1_440_000,
+                    peer_view: None,
+                },
+                U2_7_C,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (q, p, want) in cases {
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let c = cache(&b, 3).await;
+            super::super::rollup::route_probe::CALLS.with(|c| c.set(0));
+            let e = engine(&a, c).await;
+            let sent = listed_at(&e, q, &p).await;
+            let asked = routes_asked();
+            if asked != 1 {
+                failures.push(format!("{q}: {asked} route evaluations"));
+            }
+            if sent != want {
+                failures.push(format!("{q}: statements {sent:#?}"));
+            }
+        }
+        assert!(failures.is_empty(), "U2-7:\n{}", failures.join("\n"));
     }
 }
 

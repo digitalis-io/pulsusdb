@@ -85,6 +85,7 @@
 //! explicitly).
 
 pub mod compile;
+mod compiled;
 mod dispatch;
 pub mod exec;
 pub mod exemplars;
@@ -101,6 +102,7 @@ mod re2_authority;
 pub mod read_cache;
 pub mod refresh;
 pub mod rollup;
+mod route;
 pub mod rows;
 pub mod sample_rows;
 pub mod sample_sql;
