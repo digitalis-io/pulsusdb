@@ -4112,10 +4112,22 @@ async fn v2_7e_a_miss_served_from_memory_decides_its_shape_once() {
     let engine = h.c.h.engine(true, None, &rc, None, None).await;
     let before = range_outcomes(&h.c.h.route);
     read_cache::shape_probe::reset();
-    let r = h.answer(&h.cache_r, &engine, S10_QUERY, p).await;
+    let r = h.answer(&h.cache_r, &engine, S10_QUERY, p.clone()).await;
     let shapes = read_cache::shape_probe::calls();
     let after = range_outcomes(&h.c.h.route);
+    // O: the same request through its own cache, from ClickHouse; the rig
+    // checks R sent no statement and O at least one.
+    let oc = h.c.h.comment("o");
+    let oe = h.c.h.engine(false, None, &oc, None, None).await;
+    let o = h.answer(&h.cache_o, &oe, S10_QUERY, p).await;
+    h.c.h.sent.lock().expect("sent").push(Sent {
+        query: S10_QUERY.to_string(),
+        r: rc,
+        o: oc,
+        expect: Expect::Served,
+    });
     assert_eq!(r.header, Header::Miss, "a miss");
+    assert!(r.body == o.body, "R and O differ");
     assert_eq!(
         moved(&before, &after),
         [("served", 1)],
