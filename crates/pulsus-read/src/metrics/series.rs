@@ -544,6 +544,38 @@ mod tests {
         out
     }
 
+    /// The scan skips a test-only item, field or statement, and keeps every
+    /// production line after it.
+    #[test]
+    fn the_scan_keeps_what_follows_a_test_item() {
+        let src = "struct S {
+    #[cfg(test)]
+    a: u8,
+    b: LabelledResolution::Kept,
+}
+fn f() {
+    #[cfg(test)]
+    if x {
+        y();
+    }
+    #[cfg(test)]
+    probe::CALLS.with(|c| c.set(1));
+    kept_after_statement();
+}
+#[cfg(test)]
+mod tests {
+    gone();
+}
+";
+        let kept = without_tests(src).join("\n");
+        for line in ["b: LabelledResolution::Kept,", "kept_after_statement();"] {
+            assert!(kept.contains(line), "`{line}` dropped:\n{kept}");
+        }
+        for line in ["a: u8,", "y();", "probe::CALLS", "gone();"] {
+            assert!(!kept.contains(line), "`{line}` kept:\n{kept}");
+        }
+    }
+
     /// The lines of the block that starts at `lines[at]`, to its closing
     /// brace.
     fn block(lines: &[String], at: usize) -> &[String] {

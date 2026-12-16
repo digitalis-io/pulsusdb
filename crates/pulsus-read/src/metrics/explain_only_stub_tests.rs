@@ -1628,6 +1628,12 @@ mod split_lookup {
             let phases = alloc_meter::phase_peaks();
             let peak = alloc_meter::stop();
             answered_empty(case.q, got);
+            assert_ne!(
+                live.load(Ordering::Relaxed),
+                i64::MIN,
+                "{}: the run recorded no live bytes at the end of the loop",
+                case.q
+            );
             runs.push(Phased {
                 count,
                 peak,
