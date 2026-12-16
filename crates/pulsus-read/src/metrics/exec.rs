@@ -1424,19 +1424,11 @@ impl MetricsEngine {
         let read_until = route.read_until;
         // Issue #579 part 4: each selector's arm, stage R's.
         let arms = &route.arms;
-        // Issue #836: an instant query read at a level starts its window the
-        // level's build delay earlier, so it can be evaluated as of the
-        // newest bucket built.
-        let instant_lead = route.instant_lead;
         // Issue #836: the shard count a level's built point is taken over.
         let shards = route.shards;
         let read_window =
             |sel: &SelectorSpec, p: &pulsus_promql::PlanParams, until: Option<i64>| {
-                let (lo, hi) = read_window(sel, p, until);
-                match arms.get(&sel.id) {
-                    Some(super::grouped::Arm::Level(_)) => (lo - instant_lead, hi),
-                    _ => (lo, hi),
-                }
+                routed_window(route, sel, p, until)
             };
         // Issues #549 and #579: which aggregate nodes the database can
         // answer. PURE, decided before the resolution; a node that is not
@@ -1476,7 +1468,13 @@ impl MetricsEngine {
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
-        let scope = &hist_scope(tenant, plan, raw_plan, arms, &resolutions);
+        let first = super::series::SeriesPlans::from_parts(
+            std::mem::take(&mut resolutions),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let scope = &hist_scope(tenant, plan, raw_plan, arms, &first);
+        resolutions = first.into_naming();
         // Issue #980 part 2: a selector the cache cannot list looks up its
         // series in a statement of its own, then reads them as a cache hit
         // does. `originals` keeps the miss for the grouped decision;
@@ -5599,7 +5597,7 @@ fn hist_scope(
     plan: &pulsus_promql::QueryPlan,
     raw_plan: &pulsus_promql::QueryPlan,
     arms: &HashMap<SelectorId, super::grouped::Arm>,
-    resolutions: &[Option<LabelledResolution>],
+    series: &super::series::SeriesPlans,
 ) -> HistScope {
     use super::TenantSql;
     let raw_windows: HashMap<SelectorId, (i64, i64)> = raw_plan
@@ -5608,9 +5606,9 @@ fn hist_scope(
         .map(|r| (r.id, r.fetch_window(&raw_plan.params)))
         .collect();
     let mut listed = Vec::new();
-    for (sel, resolution) in plan.selectors.iter().zip(resolutions) {
+    for sel in &plan.selectors {
         let (Some(super::grouped::Arm::Level(_)), Some(LabelledResolution::Series(pairs))) =
-            (arms.get(&sel.id), resolution)
+            (arms.get(&sel.id), series.naming(sel.id))
         else {
             continue;
         };
@@ -5642,6 +5640,23 @@ pub(super) fn read_window(
     match read_until {
         Some(t) => (lo, hi.min(t - sel.offset_ms)),
         None => (lo, hi),
+    }
+}
+
+/// A selector's fetch window `(lo, hi]` in a read routed by `route`:
+/// [`read_window`], and issue #836: an instant query read at a level starts
+/// its window the level's build delay earlier, so it can be evaluated as of
+/// the newest bucket built.
+pub(super) fn routed_window(
+    route: &super::route::Route,
+    sel: &SelectorSpec,
+    params: &pulsus_promql::PlanParams,
+    read_until: Option<i64>,
+) -> (i64, i64) {
+    let (lo, hi) = read_window(sel, params, read_until);
+    match route.arms.get(&sel.id) {
+        Some(super::grouped::Arm::Level(_)) => (lo - route.instant_lead, hi),
+        _ => (lo, hi),
     }
 }
 
@@ -7667,6 +7682,54 @@ mod tests {
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
+    }
+
+    /// **S3-4 (issue #989 step 3.1)**: the histogram scope lists each
+    /// routed selector by its first answer: a list the split put in place of
+    /// a miss is not in it.
+    #[test]
+    fn the_histogram_scope_reads_each_selectors_first_answer() {
+        let expr = pulsus_promql::parse("rate(a[5m]) + rate(b[5m])").expect("parses");
+        let p = MetricQueryParams {
+            start_ms: 1_000_000_000,
+            end_ms: 1_000_000_000,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let level = super::super::grouped::Arm::Level(super::super::rollup::Route {
+            level: 0,
+            res_ms: 60_000,
+            table: "metric_samples_60s".to_string(),
+            use_: pulsus_promql::RollupUse::Last,
+        });
+        let arms: HashMap<SelectorId, super::super::grouped::Arm> = plan
+            .selectors
+            .iter()
+            .map(|s| (s.id, level.clone()))
+            .collect();
+        let listed = |fps: [u128; 2]| {
+            Some(LabelledResolution::Series(
+                fps.iter()
+                    .map(|fp| (Fingerprint::from_raw(*fp), LabelSet::default()))
+                    .collect(),
+            ))
+        };
+        let miss = LabelledResolution::SqlFallback {
+            sql: String::new(),
+            reason: super::super::labels::FallbackReason::StaleCache { age_ms: 1 },
+        };
+        let series = super::super::series::SeriesPlans::from_parts(
+            vec![listed([1, 2]), listed([3, 4])],
+            HashMap::from([(1, miss)]),
+            HashMap::new(),
+        );
+        let scope = hist_scope(&no_tenant(), &plan, &plan, &arms, &series);
+        let ids: Vec<SelectorId> = scope.listed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [0], "only selector 0 is listed: {:?}", scope.listed);
+        let part = &scope.listed[0].1;
+        assert!(part.contains("'1'") && part.contains("'2'"), "{part}");
+        assert!(!part.contains("'3'") && !part.contains("'4'"), "{part}");
     }
 
     /// **U5 (issue #904 part 6): a charge that passes the budget stops the
