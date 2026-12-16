@@ -539,19 +539,22 @@ mod tests {
                 l.starts_with(&format!("async fn {owner}<"))
                     || l.starts_with(&format!("async fn {owner}("))
             });
-            // rustfmt may break the call after `self.dispatch`.
-            let method = call.trim_start_matches("self.dispatch");
-            let hits: Vec<usize> = (0..exec.len())
-                .filter(|&i| {
-                    exec[i].contains(call)
-                        || (exec[i].trim_start().starts_with(method)
-                            && i > 0
-                            && exec[i - 1].trim_end().ends_with("self.dispatch"))
-                })
-                .collect();
-            if hits.len() != 1 || !hits.iter().all(|&i| within(&owners, i)) {
+            // Counted over the text with its whitespace removed, so a call
+            // rustfmt breaks across lines is still one call.
+            let joined = |lines: &[String]| -> String {
+                lines
+                    .iter()
+                    .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+                    .collect()
+            };
+            let total = joined(exec).matches(call).count();
+            let inside: usize = owners
+                .iter()
+                .map(|&(a, b)| joined(&exec[a..b]).matches(call).count())
+                .sum();
+            if total != 1 || inside != 1 {
                 failures.push(format!(
-                    "(c) `{call}` at {hits:?}, want once in `fn {owner}`"
+                    "(c) `{call}` {total} times, {inside} in `fn {owner}`; want once, there"
                 ));
             }
         }

@@ -4060,6 +4060,49 @@ mod shapes {
         assert_eq!(a.answered(), before, "{q}: no statement");
     }
 
+    /// **T5-6 (d)** (issue #989 step 5.1, review note 2): the production
+    /// range completion reads the drain's meter. `sum(rate({i="1"}[5m]))`
+    /// is a name-less range node read through statement R; its stub reply
+    /// carries the series count and one data row, so the node answers that
+    /// row. A completion that judged a meter other than the drain's would
+    /// see no series count and refuse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_6_d_the_range_completion_reads_the_drains_series_count() {
+        fn row(out: &mut Vec<u8>, gid: &[(&str, &str)], gi: u32, agg: f64) {
+            out.push(gid.len() as u8);
+            for (k, v) in gid {
+                out.push(k.len() as u8);
+                out.extend_from_slice(k.as_bytes());
+                out.push(v.len() as u8);
+                out.extend_from_slice(v.as_bytes());
+            }
+            out.extend_from_slice(&gi.to_le_bytes());
+            out.push(0); // not NULL
+            out.extend_from_slice(&agg.to_le_bytes());
+        }
+        let mut rows = Vec::new();
+        row(&mut rows, &[("", "series")], 0, 1.0);
+        row(&mut rows, &[], 0, 5.0);
+        let a = StubServer::start(Mode::Script(vec![Reply::Rows(
+            vec![
+                ("gid", "Array(Tuple(String, String))"),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            rows,
+        )]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, &b, &Fixture::Cached(d())).await;
+        let q = r#"sum(rate({i="1"}[5m]))"#;
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let got = e.query(&tenant(), &expr, &hour()).await;
+        assert!(
+            matches!(&got, Ok((crate::QueryResult::Matrix(v), _)) if v.len() == 1),
+            "{q}: {got:?}"
+        );
+        assert_eq!(a.answered(), 1, "{q}: statement R's one statement");
+    }
+
     /// **T4-4**: a join owner over a name-less source, which the query path
     /// cannot produce: an index source reads alone, and the cache's groups
     /// fan out, neither declined.
