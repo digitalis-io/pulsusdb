@@ -374,10 +374,7 @@ impl PushShape {
 
     /// Every selector under this node, in written order.
     pub fn selectors(&self) -> Vec<SelectorId> {
-        match &self.kind {
-            PushKind::Join(j) => vec![j.lhs.selector, j.rhs.selector],
-            _ => vec![self.selector()],
-        }
+        self.selector_ids().collect()
     }
 }
 

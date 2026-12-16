@@ -3889,13 +3889,18 @@ mod shapes {
         )
         .expect("plans");
         let arms = HashMap::new();
-        let join =
-            super::super::grouped::node_verdicts(&plan, &plan.params, &metrics_config(), &arms)
-                .into_iter()
-                .filter_map(|(_, v)| v.ok())
-                .find(|node| matches!(node.kind, super::super::grouped::PushKind::Join(_)))
-                .expect("a join candidate");
-        let owners = HashMap::from([(0, join)]);
+        let owners = super::super::shape::Candidates::new(super::super::grouped::node_verdicts(
+            &plan,
+            &plan.params,
+            &metrics_config(),
+            &arms,
+        ));
+        assert!(
+            owners
+                .owner(0)
+                .is_some_and(|node| matches!(node.kind, super::super::grouped::PushKind::Join(_))),
+            "a join candidate owns selector 0"
+        );
         let index = choose(
             Taken::ByIndex(ByIndex {
                 ids_sql: "s".into(),

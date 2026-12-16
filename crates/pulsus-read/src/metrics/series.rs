@@ -2,7 +2,7 @@
 //! one read pass are decided here, once: the label cache's answer, the
 //! split lookup (statement 1) and #987's re-ask (design part 1 §4.1).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use futures::future::join_all;
 use pulsus_clickhouse::ChError;
@@ -10,9 +10,10 @@ use pulsus_model::{Fingerprint, LabelSet, Tenant};
 use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::exec::MetricsEngine;
-use super::grouped::{Arm, NodeDecline, PushKind, PushShape};
+use super::grouped::Arm;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
 use super::matcher::{DataWindow, LabelMatcher};
+use super::shape::Candidates;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::explain::PlanExplain;
 
@@ -514,19 +515,12 @@ impl MetricsEngine {
         tenant: &Tenant,
         plan: &QueryPlan,
         series: &mut SeriesPlans,
-        verdicts: &[(usize, Result<PushShape, NodeDecline>)],
+        candidates: &Candidates,
         arms: &HashMap<SelectorId, Arm>,
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
         mut explain: Option<&mut PlanExplain>,
         now_ms: i64,
     ) -> Result<(), ReadError> {
-        let pushed_raw: HashSet<SelectorId> = verdicts
-            .iter()
-            .filter_map(|(_, v)| v.as_ref().ok())
-            .filter(|node| matches!(node.kind, PushKind::Range(_) | PushKind::Join(_)))
-            .flat_map(|node| node.selectors())
-            .filter(|id| matches!(arms.get(id), Some(Arm::Raw)))
-            .collect();
         // (selector, statement 1, its stage)
         let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
@@ -540,7 +534,7 @@ impl MetricsEngine {
                 series.inside.insert(id, "info()");
                 continue;
             }
-            if pushed_raw.contains(&id) {
+            if candidates.owns_raw_side(id, arms) {
                 series.inside.insert(id, "pushed raw aggregate");
                 continue;
             }
@@ -722,7 +716,12 @@ impl MetricsEngine {
         let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
         let compiled = self.compile(p, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
-        let verdicts = super::grouped::node_verdicts(plan, &plan.params, &self.config, &route.arms);
+        let candidates = Candidates::new(super::grouped::node_verdicts(
+            plan,
+            &plan.params,
+            &self.config,
+            &route.arms,
+        ));
         let window_of = |sel: &SelectorSpec| {
             let (lo, hi) = super::exec::routed_window(route, sel, &plan.params, route.read_until);
             DataWindow {
@@ -735,7 +734,7 @@ impl MetricsEngine {
             tenant,
             plan,
             &mut series,
-            &verdicts,
+            &candidates,
             &route.arms,
             &window_of,
             None,
@@ -980,7 +979,9 @@ mod tests {
         }
         // Each consumer's block calls its own accessor once and no other
         // (step 4.1: the consumers sit in `series_note`, `choose`,
-        // `level_side` and the read loop's `Shape` arms).
+        // `level_side` and the read loop's `Shape` arms; step 4.2: the raw
+        // range and join arms read through `concrete_raw_side`, and call no
+        // accessor themselves).
         let shape = file("shape.rs");
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
@@ -988,7 +989,7 @@ mod tests {
             |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
         // A consumer's block: its file's lines and where it starts.
         type Block<'a> = Option<(&'a Vec<String>, usize)>;
-        let consumers: [(&str, Block<'_>, &str); 6] = [
+        let consumers: [(&str, Block<'_>, &str); 7] = [
             (
                 "info cap",
                 in_exec("if sel.info_family"),
@@ -1010,15 +1011,13 @@ mod tests {
                 "naming_listed_len(",
             ),
             (
-                "range side",
-                in_exec("Shape::RawRange {"),
+                "raw side",
+                find(exec, 0, |l| l.starts_with("fn concrete_raw_side(")).map(|at| (exec, at)),
                 "naming_listed_len(",
             ),
-            (
-                "join side",
-                in_exec("Shape::RawJoinSide {"),
-                "naming_listed_len(",
-            ),
+            // The arms themselves read no accessor (`""` is none).
+            ("range side", in_exec("Shape::RawRange {"), ""),
+            ("join side", in_exec("Shape::RawJoinSide {"), ""),
         ];
         for (consumer, at, own) in consumers {
             let Some((lines, at)) = at else {

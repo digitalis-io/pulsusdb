@@ -58,7 +58,7 @@ use super::sample_sql;
 use super::series::{
     ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
 };
-use super::shape::{Choice, PushedKind, Shape};
+use super::shape::{Candidates, Choice, NodeForm, NodePlan, PushedKind, Shape, Sides};
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
@@ -1453,11 +1453,11 @@ impl MetricsEngine {
         // pushed leaves every line below exactly as it was. `node_verdicts`
         // is the sole reader of `config.grouped_push` and the sole owner of
         // the grid-overflow guard.
-        let verdicts = if push {
+        let mut candidates = Candidates::new(if push {
             super::grouped::node_verdicts(plan, &plan_params, &self.config, arms)
         } else {
             Vec::new()
-        };
+        });
         // Stage S (design part 1 §4.1): each concrete-name selector's
         // series, over its read's own fetch window.
         let window_of = |sel: &SelectorSpec| {
@@ -1479,7 +1479,7 @@ impl MetricsEngine {
             tenant,
             plan,
             &mut series,
-            &verdicts,
+            &candidates,
             arms,
             &window_of,
             explain.as_deref_mut(),
@@ -1542,39 +1542,14 @@ impl MetricsEngine {
         // leaves every line below exactly as it was. `node_verdicts` is
         // the sole reader of `config.grouped_push` and the sole owner of
         // the grid-overflow guard.
-        let mut owners: HashMap<SelectorId, super::grouped::PushShape> = HashMap::new();
-        // Part 4: shape-C nodes in written order, staged after the loop once
-        // both sides are recorded.
-        let mut joins: Vec<super::grouped::PushShape> = Vec::new();
-        for (_, verdict) in verdicts {
-            match verdict {
-                Ok(node) => {
-                    for id in node.selectors() {
-                        owners.insert(id, node.clone());
-                    }
-                    if matches!(node.kind, super::grouped::PushKind::Join(_)) {
-                        joins.push(node);
-                    }
-                }
-                Err(reason) => {
-                    if let Some(e) = explain.as_mut() {
-                        e.push(
-                            "pushed_aggregate",
-                            format!("declined: {reason:?}"),
-                            Some(
-                                "issue #579: this node is evaluated over the sample fetch"
-                                    .to_string(),
-                            ),
-                        );
-                    }
-                }
-            }
-        }
+        // The declined nodes' stages, in verdict order; only the accepted
+        // nodes are held through the loop.
+        candidates.push_declined(explain.as_deref_mut());
         // The pushes a resolution has confirmed: the decision and the
         // statements it renders. A selector is owned by at most one node.
         let mut pending: Vec<PendingPush> = Vec::new();
         // Part 4: each shape-C node's recorded sides, by `self_pos`.
-        let mut sides: HashMap<usize, Vec<PushSide>> = HashMap::new();
+        let mut joined: HashMap<usize, JoinSides<'_>> = HashMap::new();
         for (selector_id, sel) in plan.selectors.iter().enumerate() {
             let (lower_excl, upper_incl) = read_window(sel, &plan_params, read_until);
             let window = DataWindow {
@@ -1611,7 +1586,7 @@ impl MetricsEngine {
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
             let Choice { shape, declined } =
-                super::shape::choose(taken, selector_id, &owners, arms);
+                super::shape::choose(taken, selector_id, &candidates, arms);
             if let Some(reason) = declined {
                 instant_push_declined(explain.as_deref_mut(), reason);
             }
@@ -1745,13 +1720,16 @@ impl MetricsEngine {
                     )?;
                     self.stage_range_push(
                         tenant,
-                        RangeStage {
-                            selector_id,
-                            self_pos: node.self_pos,
-                            push: super::grouped::decide_range(shape),
-                            ids_sql,
-                            series: Some(series),
-                            fallback,
+                        NodePlan {
+                            node,
+                            form: NodeForm::RawRange(shape),
+                            sides: Sides::One(raw_side(
+                                selector_id,
+                                ids_sql,
+                                Some(series),
+                                (lower_excl, upper_incl),
+                                fallback,
+                            )),
                         },
                         explain.as_deref_mut(),
                         &mut reads,
@@ -1798,9 +1776,14 @@ impl MetricsEngine {
                     );
                     self.stage_pushed_node(
                         tenant,
-                        node.self_pos,
-                        NodeShape::Level(shape, super::grouped::increase_scale(shape.func, sel)),
-                        vec![side],
+                        NodePlan {
+                            node,
+                            form: NodeForm::LevelRange(
+                                shape,
+                                super::grouped::increase_scale(shape.func, sel),
+                            ),
+                            sides: Sides::One(side),
+                        },
                         explain.as_deref_mut(),
                         &mut reads,
                         &mut pending,
@@ -1815,6 +1798,7 @@ impl MetricsEngine {
                 // the loop.
                 Shape::LevelJoinSide {
                     node,
+                    shape,
                     route,
                     series,
                     name,
@@ -1833,7 +1817,10 @@ impl MetricsEngine {
                         shards,
                         explain.as_deref_mut(),
                     );
-                    sides.entry(node.self_pos).or_default().push(side);
+                    joined
+                        .entry(node.self_pos)
+                        .or_insert_with(|| JoinSides::new(node, shape))
+                        .place(side);
                     SelectorFetchPlan::Empty
                 }
                 // Issues #549 and #579: the grouped instant read; past the
@@ -1874,36 +1861,14 @@ impl MetricsEngine {
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let series_len = series.naming_listed_len();
-                    let ids_sql = super::sql::historical_series_subquery(
-                        tenant,
-                        &self.config.series_table,
-                        &self.config.labels_table,
-                        name,
-                        window,
-                        &sel.matchers,
-                    );
-                    // F6: today's fetch, built now and sent only if the
-                    // statement counts a histogram sample.
-                    let fallback = self.concrete_fetch_plan(
-                        tenant,
-                        selector_id,
-                        sel,
-                        series.into_naming(),
-                        lower_excl,
-                        upper_incl,
-                        None,
-                        None,
-                    );
+                    let side =
+                        self.concrete_raw_side(tenant, selector_id, sel, name, window, series);
                     self.stage_range_push(
                         tenant,
-                        RangeStage {
-                            selector_id,
-                            self_pos: node.self_pos,
-                            push: super::grouped::decide_range(shape),
-                            ids_sql,
-                            series: series_len,
-                            fallback,
+                        NodePlan {
+                            node,
+                            form: NodeForm::RawRange(shape),
+                            sides: Sides::One(side),
                         },
                         explain.as_deref_mut(),
                         &mut reads,
@@ -1913,37 +1878,18 @@ impl MetricsEngine {
                 }
                 // Part 4: a shape-C side read raw, recorded with today's
                 // fetch as its fallback.
-                Shape::RawJoinSide { node, series, name } => {
-                    let series_len = series.naming_listed_len();
-                    let ids_sql = super::sql::historical_series_subquery(
-                        tenant,
-                        &self.config.series_table,
-                        &self.config.labels_table,
-                        name,
-                        window,
-                        &sel.matchers,
-                    );
-                    let fallback = self.concrete_fetch_plan(
-                        tenant,
-                        selector_id,
-                        sel,
-                        series.into_naming(),
-                        lower_excl,
-                        upper_incl,
-                        None,
-                        None,
-                    );
-                    sides.entry(node.self_pos).or_default().push(PushSide {
-                        selector: selector_id,
-                        ids_sql,
-                        known: None,
-                        known_nodes: 0,
-                        series: series_len,
-                        member_form: None,
-                        window: (lower_excl, upper_incl),
-                        fallback,
-                        level: None,
-                    });
+                Shape::RawJoinSide {
+                    node,
+                    shape,
+                    series,
+                    name,
+                } => {
+                    let side =
+                        self.concrete_raw_side(tenant, selector_id, sel, name, window, series);
+                    joined
+                        .entry(node.self_pos)
+                        .or_insert_with(|| JoinSides::new(node, shape))
+                        .place(side);
                     SelectorFetchPlan::Empty
                 }
                 Shape::Plain { series } => self.concrete_fetch_plan(
@@ -1967,36 +1913,37 @@ impl MetricsEngine {
         // Part 4: each shape-C node with both sides recorded is staged; one
         // with a single side (F11 on the other) gives that side its
         // fallback.
-        for node in &joins {
-            let super::grouped::PushKind::Join(shape) = &node.kind else {
+        for node in candidates.nodes() {
+            let Some(j) = joined.remove(&node.self_pos) else {
                 continue;
             };
-            let Some(mut recorded) = sides.remove(&node.self_pos) else {
-                continue;
-            };
-            if recorded.len() == 2 {
-                recorded.sort_by_key(|s| s.selector != shape.lhs.selector);
-                // F13: the node takes today's route.
-                if let Some(back) = self
-                    .stage_pushed_node(
-                        tenant,
-                        node.self_pos,
-                        NodeShape::Join(shape),
-                        recorded,
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                        scope,
-                    )
-                    .await?
-                {
-                    for side in back {
-                        fetch_plans[side.selector] = side.fallback;
+            match (j.lhs, j.rhs) {
+                (Some(lhs), Some(rhs)) => {
+                    // F13: the node takes today's route.
+                    if let Some(back) = self
+                        .stage_pushed_node(
+                            tenant,
+                            NodePlan {
+                                node: j.node,
+                                form: NodeForm::Join(j.shape),
+                                sides: Sides::Two([lhs, rhs]),
+                            },
+                            explain.as_deref_mut(),
+                            &mut reads,
+                            &mut pending,
+                            scope,
+                        )
+                        .await?
+                    {
+                        for side in back {
+                            fetch_plans[side.selector] = side.fallback;
+                        }
                     }
                 }
-            } else {
-                for side in recorded {
-                    fetch_plans[side.selector] = side.fallback;
+                (lhs, rhs) => {
+                    for side in lhs.into_iter().chain(rhs) {
+                        fetch_plans[side.selector] = side.fallback;
+                    }
                 }
             }
         }
@@ -2495,6 +2442,46 @@ impl MetricsEngine {
         Ok(fetch_plan)
     }
 
+    /// A concrete selector's raw side, for a raw range or a raw join side:
+    /// its listed count, its ID statement — matchers included, warm cache
+    /// or not — and today's fetch as its fallback, sent only on F6.
+    fn concrete_raw_side(
+        &self,
+        tenant: &Tenant,
+        selector_id: SelectorId,
+        sel: &SelectorSpec,
+        metric_name: &str,
+        window: DataWindow,
+        series: super::series::SelectorSeries<'_>,
+    ) -> PushSide {
+        let listed = series.naming_listed_len();
+        let ids_sql = super::sql::historical_series_subquery(
+            tenant,
+            &self.config.series_table,
+            &self.config.labels_table,
+            metric_name,
+            window,
+            &sel.matchers,
+        );
+        let fallback = self.concrete_fetch_plan(
+            tenant,
+            selector_id,
+            sel,
+            series.into_naming(),
+            window.start_ms,
+            window.end_ms,
+            None,
+            None,
+        );
+        raw_side(
+            selector_id,
+            ids_sql,
+            listed,
+            (window.start_ms, window.end_ms),
+            fallback,
+        )
+    }
+
     /// Issue #579 part 4: a level side of a range (`range`) or join node:
     /// it reads its coverage now (S1, one a level from the route's down,
     /// issue #18 part 2a); the node's statements then read the levels and
@@ -2754,26 +2741,24 @@ impl MetricsEngine {
     fn stage_range_push(
         &self,
         tenant: &Tenant,
-        stage: RangeStage,
+        node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
     ) {
-        let RangeStage {
-            selector_id,
-            self_pos,
-            push,
-            ids_sql,
-            series,
-            fallback,
-        } = stage;
-        let sql = (series != Some(0)).then(|| {
+        let (push, _) = node.push();
+        let self_pos = node.node.self_pos;
+        let Sides::One(side) = node.sides else {
+            unreachable!("a range node has one side")
+        };
+        let (selector_id, ids_sql) = (side.selector, &side.ids_sql);
+        let sql = (side.series != Some(0)).then(|| {
             super::grouped_sql::range_aggregate_fetch(
                 tenant,
                 &self.config.samples_table,
                 &self.config.hist_samples_table,
                 &self.config.labels_table,
-                &ids_sql,
+                ids_sql,
                 push.metric_name.as_deref(),
                 push.grouping.as_ref(),
                 push.grid,
@@ -2789,7 +2774,7 @@ impl MetricsEngine {
                 pred: compile::selector_pred(
                     None,
                     &sample_sql::window_predicate(lo, hi),
-                    &sample_sql::subquery_predicate(&ids_sql),
+                    &sample_sql::subquery_predicate(ids_sql),
                 ),
                 shape: compile::PqlShape::Samples,
             });
@@ -2799,7 +2784,7 @@ impl MetricsEngine {
             self_pos,
             push,
             sql,
-            fallbacks: vec![(selector_id, fallback)],
+            fallbacks: vec![(selector_id, side.fallback)],
             drop_name: true,
             level_sides: Vec::new(),
             again: Vec::new(),
@@ -3260,17 +3245,17 @@ impl MetricsEngine {
     async fn stage_pushed_node(
         &self,
         tenant: &Tenant,
-        self_pos: usize,
-        shape: NodeShape<'_>,
-        sides: Vec<PushSide>,
+        node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
         scope: &HistScope,
-    ) -> Result<Option<Vec<PushSide>>, ReadError> {
+    ) -> Result<Option<Sides>, ReadError> {
         let mut explain = explain;
-        let specs = shape.sides();
-        let grid = shape.grid();
+        let specs = node.specs();
+        let grid = node.grid();
+        let self_pos = node.node.self_pos;
+        let sides = node.sides.as_slice();
         let statement_cap = self.statement_cap;
         // Issue #18 part 2c, F13: a statement the dispatcher would refuse
         // (`len >= cap` over its escaped text) declines the node; every
@@ -3313,9 +3298,9 @@ impl MetricsEngine {
             .iter()
             .filter(|s| s.level.is_some())
             .map(|s| {
-                let names = match (&shape, &s.known) {
+                let names = match (node.form, &s.known) {
                     // Issue #983: a level statement names its IDs once.
-                    (NodeShape::Level(..), _) if s.ids_once() => {
+                    (NodeForm::LevelRange(..), _) if s.ids_once() => {
                         super::grouped_sql::LEVEL_IDS_SET.to_string()
                     }
                     (_, Some((list, _))) => list.clone(),
@@ -3348,7 +3333,7 @@ impl MetricsEngine {
             })
         {
             decline_split(explain);
-            return Ok(Some(sides));
+            return Ok(Some(node.sides));
         }
         let sql = if listed == Some(0) {
             None
@@ -3356,9 +3341,8 @@ impl MetricsEngine {
             let render = |hist_where: Option<&str>| {
                 self.render_node(
                     tenant,
-                    &shape,
+                    &node,
                     &specs,
-                    &sides,
                     &super::grouped_sql::Counts { hist_where },
                 )
             };
@@ -3368,7 +3352,7 @@ impl MetricsEngine {
             }
             if too_large(&rendered.sql) {
                 decline(explain);
-                return Ok(Some(sides));
+                return Ok(Some(node.sides));
             }
             if let Some(e) = explain.as_mut() {
                 e.push("pushed_aggregate", rendered.sql.clone(), None);
@@ -3398,7 +3382,7 @@ impl MetricsEngine {
                 });
             }
         }
-        let (push, drop_name) = shape.push();
+        let (push, drop_name) = node.push();
         let level_sides: Vec<SelectorId> = sides
             .iter()
             .filter(|s| s.level.is_some())
@@ -3429,7 +3413,8 @@ impl MetricsEngine {
             push,
             sql,
             rows,
-            fallbacks: sides
+            fallbacks: node
+                .sides
                 .into_iter()
                 .map(|s| (s.selector, s.fallback))
                 .collect(),
@@ -3447,12 +3432,12 @@ impl MetricsEngine {
     fn render_node(
         &self,
         tenant: &Tenant,
-        shape: &NodeShape<'_>,
+        node: &NodePlan<'_>,
         specs: &[SideSpec<'_>],
-        sides: &[PushSide],
         counts: &super::grouped_sql::Counts<'_>,
     ) -> super::grouped_sql::Rendered {
-        let grid = shape.grid();
+        let sides = node.sides.as_slice();
+        let grid = node.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
         let sql_sides: Vec<super::grouped_sql::SideSql<'_>> = sides
             .iter()
@@ -3473,15 +3458,19 @@ impl MetricsEngine {
                     served: (l.window.0, grid_end.min(l.window.1)),
                     // Issue #836: on a range grid, no step after the side's
                     // built point.
-                    built: (shape.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
+                    built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
                         shard: self.shard_expr(),
                         shards: l.shards,
                     }),
                 }),
             })
             .collect();
-        match shape {
-            NodeShape::Level(r, _) => super::grouped_sql::level_aggregate_statement(
+        match node.form {
+            // A raw range node's statement is `stage_range_push`'s.
+            NodeForm::RawRange(_) => {
+                unreachable!("a raw range node is rendered by stage_range_push")
+            }
+            NodeForm::LevelRange(r, _) => super::grouped_sql::level_aggregate_statement(
                 &sql_sides[0],
                 &self.config.hist_samples_table,
                 r.grouping.as_ref(),
@@ -3490,7 +3479,7 @@ impl MetricsEngine {
                 counts,
                 sides[0].ids_once(),
             ),
-            NodeShape::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
+            NodeForm::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
                 None => super::grouped_sql::join_aggregate_fetch(
                     &sql_sides[0],
                     &sql_sides[1],
@@ -5399,7 +5388,7 @@ fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
 }
 
 /// Issue #579 part 4: one side of a pushed node as phase 1 recorded it.
-struct PushSide {
+pub(super) struct PushSide {
     selector: SelectorId,
     /// The selector's series ID statement.
     ids_sql: String,
@@ -5419,6 +5408,57 @@ struct PushSide {
     fallback: SelectorFetchPlan,
     /// `None` for a `Raw` arm.
     level: Option<LevelSide>,
+}
+
+/// A side read raw: its ID statement, its listed count, its fetch window
+/// and today's fetch as its fallback. The one place a raw side is built.
+fn raw_side(
+    selector: SelectorId,
+    ids_sql: String,
+    series: Option<usize>,
+    window: (i64, i64),
+    fallback: SelectorFetchPlan,
+) -> PushSide {
+    PushSide {
+        selector,
+        ids_sql,
+        known: None,
+        known_nodes: 0,
+        series,
+        member_form: None,
+        window,
+        fallback,
+        level: None,
+    }
+}
+
+/// Part 4: a shape-C node's sides as the loop records them, each in its
+/// slot as it arrives.
+struct JoinSides<'n> {
+    node: &'n super::grouped::PushShape,
+    shape: &'n super::grouped::JoinShape,
+    lhs: Option<PushSide>,
+    rhs: Option<PushSide>,
+}
+
+impl<'n> JoinSides<'n> {
+    fn new(node: &'n super::grouped::PushShape, shape: &'n super::grouped::JoinShape) -> Self {
+        JoinSides {
+            node,
+            shape,
+            lhs: None,
+            rhs: None,
+        }
+    }
+
+    /// The side in its slot: the left side's selector goes left.
+    fn place(&mut self, side: PushSide) {
+        if side.selector == self.shape.lhs.selector {
+            self.lhs = Some(side);
+        } else {
+            self.rhs = Some(side);
+        }
+    }
 }
 
 impl PushSide {
@@ -5441,7 +5481,7 @@ impl PushSide {
 /// Issue #983: how a listed level range side names its series, chosen once
 /// at the side's construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MemberForm {
+pub(super) enum MemberForm {
     /// Above [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series: the IDs
     /// named once, the members compact.
     IdsOnce,
@@ -5467,7 +5507,7 @@ impl MemberForm {
 
 /// Issue #579 part 4: a `Level` side's level. Issue #810 (D1): the
 /// route's level alone, over the selector's fetch window.
-struct LevelSide {
+pub(super) struct LevelSide {
     table: String,
     res_ms: i64,
     window: (i64, i64),
@@ -5475,82 +5515,12 @@ struct LevelSide {
     shards: u32,
 }
 
-/// Issue #579 part 4: the node a [`PushSide`] list is staged for: shape A
-/// over a rollup level with its `increase` scale, or shape C.
-enum NodeShape<'a> {
-    Level(&'a super::grouped::RangeShape, Option<f64>),
-    Join(&'a super::grouped::JoinShape),
-}
-
-/// One side of a [`NodeShape`], in side order.
-struct SideSpec<'a> {
-    func: super::grouped::PushedRangeFn,
-    range_ms: i64,
-    scale: Option<f64>,
-    metric_name: &'a str,
-}
-
-impl NodeShape<'_> {
-    fn grid(&self) -> super::grouped::Grid {
-        match self {
-            NodeShape::Level(r, _) => r.grid,
-            NodeShape::Join(j) => j.grid,
-        }
-    }
-
-    fn sides(&self) -> Vec<SideSpec<'_>> {
-        match self {
-            NodeShape::Level(r, scale) => vec![SideSpec {
-                func: r.func,
-                range_ms: r.range_ms,
-                scale: *scale,
-                metric_name: r.metric_name.as_deref().unwrap_or(""),
-            }],
-            NodeShape::Join(j) => [&j.lhs, &j.rhs]
-                .into_iter()
-                .map(|s| SideSpec {
-                    func: s.func,
-                    range_ms: s.range_ms,
-                    scale: s.scale,
-                    metric_name: &s.metric_name,
-                })
-                .collect(),
-        }
-    }
-
-    /// What `range_node` reads the rows by — the grid — and the output's
-    /// delayed name drop.
-    fn push(&self) -> (super::grouped::RangePush, bool) {
-        match self {
-            NodeShape::Level(r, _) => (super::grouped::decide_range(r), true),
-            NodeShape::Join(j) => (
-                super::grouped::RangePush {
-                    op: j.op,
-                    func: j.lhs.func,
-                    selector: j.lhs.selector,
-                    metric_name: Some(j.lhs.metric_name.clone()),
-                    grouping: j.grouping.clone(),
-                    grid: j.grid,
-                    range_ms: j.lhs.range_ms,
-                },
-                j.bool_modifier,
-            ),
-        }
-    }
-}
-
-/// Issue #579: a shape-A node as the phase-1 loop hands it to
-/// `stage_range_push`.
-struct RangeStage {
-    selector_id: SelectorId,
-    self_pos: usize,
-    push: super::grouped::RangePush,
-    /// The selector's series ID statement, which every statement nests.
-    ids_sql: String,
-    /// The series count, when the resolution carried a list.
-    series: Option<usize>,
-    /// Today's fetch for the selector, sent only on F6.
-    fallback: SelectorFetchPlan,
+/// One side of a [`NodePlan`], in side order.
+pub(super) struct SideSpec<'a> {
+    pub(super) func: super::grouped::PushedRangeFn,
+    pub(super) range_ms: i64,
+    pub(super) scale: Option<f64>,
+    pub(super) metric_name: &'a str,
 }
 
 /// Issues #549 and #579: a pushed node whose resolution confirmed it, with
