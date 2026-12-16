@@ -747,7 +747,7 @@ impl MetricsEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// `src` cut at its first `#[cfg(test)]` line followed by a `mod` line;
     /// comment lines left out.
     fn product(src: &str) -> String {
@@ -771,7 +771,7 @@ mod tests {
     /// `#[cfg(test)]` attribute (at any indentation): each such item is
     /// skipped to the end of its braces, or of its line for a field or a
     /// statement (its `,` or `;`), and the scan carries on after it.
-    fn without_tests(src: &str) -> Vec<String> {
+    pub(crate) fn without_tests(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut skipping = false;
         // Within a skipped item: its brace depth, whether a brace opened,
@@ -838,7 +838,7 @@ mod tests {
 
     /// The lines of the block that starts at `lines[at]`, to its closing
     /// brace.
-    fn block(lines: &[String], at: usize) -> &[String] {
+    pub(crate) fn block(lines: &[String], at: usize) -> &[String] {
         let (mut depth, mut opened) = (0i64, false);
         for (i, line) in lines.iter().enumerate().skip(at) {
             let (o, c) = (
@@ -855,17 +855,17 @@ mod tests {
     }
 
     /// The first line at or after `from` that `hit` accepts.
-    fn find(lines: &[String], from: usize, hit: impl Fn(&str) -> bool) -> Option<usize> {
+    pub(crate) fn find(lines: &[String], from: usize, hit: impl Fn(&str) -> bool) -> Option<usize> {
         (from..lines.len()).find(|&i| hit(lines[i].trim()))
     }
 
-    fn count(lines: &[String], token: &str) -> usize {
+    pub(crate) fn count(lines: &[String], token: &str) -> usize {
         lines.iter().map(|l| l.matches(token).count()).sum()
     }
 
     /// The product files of `metrics/`, by name: every `.rs` file except
     /// those `mod.rs` declares under `#[cfg(test)]`.
-    fn metrics_product() -> Vec<(String, Vec<String>)> {
+    pub(crate) fn metrics_product() -> Vec<(String, Vec<String>)> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
         let modrs = std::fs::read_to_string(dir.join("mod.rs")).expect("mod.rs");
         let mut test_mods = Vec::new();
