@@ -640,6 +640,13 @@ pub struct MetricsEngine {
     /// TEST SEAM (issue #989 step 2.1): the clock a compile reads.
     #[cfg(test)]
     pub(super) fixed_now_ms: Option<i64>,
+    /// TEST SEAM (issue #989 step 3.2): run after stage S's split.
+    #[cfg(test)]
+    after_split: Option<TestHook>,
+    /// TEST SEAM (issue #989 step 3.2): run after `read_selectors`' loop,
+    /// before its reads are sent.
+    #[cfg(test)]
+    after_loop: Option<TestHook>,
     /// Issue #914: how this engine reads the label cache; `Preview` on an
     /// explain-only engine.
     pub(super) access: super::labels::Access,
@@ -738,6 +745,10 @@ pub type RecentEvalHook = std::sync::Arc<dyn Fn(EvalPhase) + Send + Sync>;
 /// TEST SEAM (issue #904 part 4): see [`MetricsEngine::with_split_probe`].
 pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Send + Sync>;
 
+/// TEST SEAM (issue #989 step 3.2): a hook `read_selectors` calls.
+#[cfg(test)]
+pub(crate) type TestHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
 pub type AfterResolution = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
@@ -814,6 +825,10 @@ impl MetricsEngine {
             injected_failure: None,
             #[cfg(test)]
             fixed_now_ms: None,
+            #[cfg(test)]
+            after_split: None,
+            #[cfg(test)]
+            after_loop: None,
             access: super::labels::Access::Serve,
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
@@ -1000,6 +1015,21 @@ impl MetricsEngine {
     #[cfg(test)]
     pub(crate) fn with_now_ms(mut self, now_ms: i64) -> Self {
         self.fixed_now_ms = Some(now_ms);
+        self
+    }
+
+    /// TEST SEAM (issue #989 step 3.2): `hook` runs after stage S's split.
+    #[cfg(test)]
+    pub(crate) fn with_after_split(mut self, hook: TestHook) -> Self {
+        self.after_split = Some(hook);
+        self
+    }
+
+    /// TEST SEAM (issue #989 step 3.2): `hook` runs after `read_selectors`'
+    /// loop, before its reads are sent.
+    #[cfg(test)]
+    pub(crate) fn with_after_loop(mut self, hook: TestHook) -> Self {
+        self.after_loop = Some(hook);
         self
     }
 
@@ -1452,6 +1482,10 @@ impl MetricsEngine {
             now_ms,
         )
         .await?;
+        #[cfg(test)]
+        if let Some(hook) = &self.after_split {
+            hook();
+        }
 
         // Issue #33 architect adjudication (superseding #31's ratified
         // zero-ClickHouse `count`/`group` AC and #40's instant-only gate on
@@ -2087,6 +2121,10 @@ impl MetricsEngine {
                 Some(&mut reads),
             );
             fetch_plans.push(fetch_plan);
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.after_loop {
+            hook();
         }
 
         // Part 4: each shape-C node with both sides recorded is staged; one

@@ -2127,7 +2127,12 @@ pub(super) mod tests {
             static BASE: Cell<Option<i64>> = const { Cell::new(None) };
             static PEAK: Cell<i64> = const { Cell::new(0) };
             static COUNT: Cell<u64> = const { Cell::new(0) };
+            static PHASE: Cell<usize> = const { Cell::new(0) };
+            static PHASE_PEAKS: Cell<[i64; PHASES]> = const { Cell::new([0; PHASES]) };
         }
+
+        /// The phases a watched run is split into (issue #989 step 3.2).
+        pub const PHASES: usize = 3;
 
         /// One allocation counted while watching.
         fn counted() {
@@ -2142,6 +2147,13 @@ pub(super) mod tests {
                 c.set(live);
                 if let Ok(Some(base)) = BASE.try_with(Cell::get) {
                     let _ = PEAK.try_with(|p| p.set(p.get().max(live - base)));
+                    if let Ok(phase) = PHASE.try_with(Cell::get) {
+                        let _ = PHASE_PEAKS.try_with(|p| {
+                            let mut peaks = p.get();
+                            peaks[phase] = peaks[phase].max(live - base);
+                            p.set(peaks);
+                        });
+                    }
                 }
             });
         }
@@ -2186,6 +2198,23 @@ pub(super) mod tests {
             BASE.set(Some(LIVE.get()));
             PEAK.set(0);
             COUNT.set(0);
+            PHASE.set(0);
+            PHASE_PEAKS.set([0; PHASES]);
+        }
+
+        /// From now on, peaks count towards `phase` (0 from [`watch`]).
+        pub fn phase(phase: usize) {
+            PHASE.set(phase.min(PHASES - 1));
+        }
+
+        /// Each phase's peak since [`watch`], relative to it.
+        pub fn phase_peaks() -> [i64; PHASES] {
+            PHASE_PEAKS.get()
+        }
+
+        /// The bytes this thread holds now beyond what it held at [`watch`].
+        pub fn live() -> i64 {
+            LIVE.get() - BASE.get().unwrap_or(0)
         }
 
         /// The allocations (and reallocations) since [`watch`].
