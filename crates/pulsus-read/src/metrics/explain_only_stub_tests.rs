@@ -2069,6 +2069,12 @@ mod split_lookup {
                     None,
                 ),
             ),
+            // Step 4.2 review r1, finding 1: a node declined, and no node
+            // accepted.
+            (
+                "f",
+                push_case(empty_reads(), "sum by (job) (m)", range(T - HOUR, T), None),
+            ),
             // Step 4.2: two level join sides.
             (
                 "e",
@@ -2104,6 +2110,7 @@ mod split_lookup {
                         && s.contains("FROM metric_samples_720s")
                         && s.contains("gid, gi, agg")
                 }),
+                "f" => sent.len() == 1,
                 "e" => {
                     sent.len() == 1
                         && sent[0] == T4_3_LEVEL_JOIN
@@ -2140,8 +2147,8 @@ mod split_lookup {
         assert!(failures.is_empty(), "T4-3:\n{}", failures.join("\n"));
     }
 
-    /// T4-3: the base's values (5395d7e3), (a) to (e), 20 runs agreeing.
-    const T4_3: [Phased; 5] = [
+    /// T4-3: the base's values (5395d7e3), (a) to (f), 20 runs agreeing.
+    const T4_3: [Phased; 6] = [
         Phased {
             count: 2_556,
             peak: 83_395,
@@ -2172,6 +2179,13 @@ mod split_lookup {
             peak: 312_185,
             phases: [65_699, 81_299, 312_185],
             after_loop: 153_439,
+        },
+        // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
+        Phased {
+            count: 2_438,
+            peak: 76_523,
+            phases: [34_334, 33_652, 76_523],
+            after_loop: 45_532,
         },
     ];
     /// T4-3 (b): the join's statement on the base (5395d7e3).

@@ -551,6 +551,29 @@ mod tests {
                 ));
             }
         }
+        // Review r1, finding 2: the name drop is the node plan's, read in
+        // both node stagers, never set by them.
+        for stager in ["fn stage_range_push(", "fn stage_pushed_node("] {
+            match find(exec, 0, |l| {
+                l.starts_with(stager)
+                    || l.strip_prefix("async ")
+                        .is_some_and(|l| l.starts_with(stager))
+            }) {
+                Some(at) => {
+                    let body = block(exec, at);
+                    if count(body, "drop_name: true") != 0
+                        || count(body, "let (push, drop_name) = node.push();") != 1
+                    {
+                        failures.push(format!(
+                            "`{stager}`: `drop_name: true` {}, `let (push, drop_name) = node.push();` {}, want 0 and 1",
+                            count(body, "drop_name: true"),
+                            count(body, "let (push, drop_name) = node.push();")
+                        ));
+                    }
+                }
+                None => failures.push(format!("no `{stager}`")),
+            }
+        }
         let series = file("series.rs");
         for token in ["HashSet<SelectorId>", "PushKind::"] {
             if count(series, token) != 0 {
