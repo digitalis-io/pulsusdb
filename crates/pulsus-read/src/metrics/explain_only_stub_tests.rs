@@ -233,6 +233,7 @@ mod split_lookup {
     use super::super::promql_label_index::{LabelIndex, count_probe};
     use super::super::promql_recent::{Outcome, RecentRoute};
     use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::rollup::{Level, LevelSlot, Levels};
     use super::super::series::SeriesPlans;
     use super::super::stub_server::{Mode, Reply, StubServer};
     use super::T;
@@ -1266,90 +1267,242 @@ mod split_lookup {
         "WITH CAST(['9060001', '9060002'], 'Array(UInt128)') AS ids0\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = '' AND (unix_milli > 1764995800000 AND unix_milli <= 1765000000000 AND has(ids0, fingerprint))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = '' AND (hs.unix_milli > 1764995800000 AND hs.unix_milli <= 1765000000000 AND has(ids0, hs.fingerprint))\nORDER BY hs.fingerprint, hs.unix_milli)",
     ];
 
-    /// S3-5: one run of `S3_Q` over `[T − 1 h, T]`, metered on this thread:
-    /// its peak heap bytes, its allocations, and the statements sent. With
-    /// `lookup`, `n` has two residents over a series cap of 1, so its
-    /// lookup is sent and lists both.
-    async fn metered(lookup: bool) -> (i64, u64, Vec<String>) {
+    /// One S3-5 case: the stub's replies, the cache's residents (by
+    /// metric and index) and series cap, the level list the engine reads,
+    /// and the query over its grid.
+    struct MeterCase {
+        stub: Mode,
+        residents: Vec<(&'static str, usize)>,
+        cap: u64,
+        levels: Option<Levels>,
+        q: &'static str,
+        p: MetricQueryParams,
+    }
+
+    /// What one metered run did: its peak heap bytes, its allocations, and
+    /// the statements it sent.
+    struct Metered {
+        peak: i64,
+        count: u64,
+        sent: Vec<String>,
+    }
+
+    /// A run's answer as every S3-5 case expects it: the stubs return no
+    /// rows, so the query answers an empty matrix.
+    fn answered_empty(
+        q: &str,
+        got: Result<(crate::QueryResult, pulsus_promql::Annotations), crate::ReadError>,
+    ) {
+        match got {
+            Ok((crate::QueryResult::Matrix(v), _)) if v.is_empty() => {}
+            other => panic!("{q}: want an empty matrix, got {other:?}"),
+        }
+    }
+
+    /// One run of `case`, metered on this thread, after one unmetered run:
+    /// the client's connection is set up before the metered run, so it
+    /// measures the engine alone. Both runs must answer.
+    async fn metered(case: MeterCase) -> Metered {
         use super::super::promql_recent::tests::alloc_meter;
-        let a = if lookup {
-            let rows: Vec<(u128, String)> = (1..3)
-                .map(|k| {
-                    (
-                        FP + 60_000 + k as u128,
-                        label_text(&[("i", &k.to_string())]),
-                    )
-                })
-                .collect();
-            StubServer::start(Mode::Route {
-                prefix: "SELECT fingerprint, any(name)",
-                reply: series_rows(&rows),
-                otherwise: Reply::Empty(paired_header()),
-            })
-        } else {
-            StubServer::start(empty_reads())
-        };
+        let a = StubServer::start(case.stub);
         let b = StubServer::start(Mode::Code(60));
-        let (residents, cap): (&[(&str, usize)], u64) = if lookup {
-            (&[("m", 0), ("n", 1), ("n", 2)], 1)
-        } else {
-            (&[("m", 0), ("n", 1)], 1_000)
-        };
-        let c = cache_of(&b, residents, cap).await;
-        let e = engine_over(&a, c, metrics_config()).await;
+        let c = cache_of(&b, &case.residents, case.cap).await;
+        let mut e = engine_over(&a, c, metrics_config()).await;
+        if let Some(levels) = case.levels {
+            let slot = LevelSlot::new();
+            slot.set(levels);
+            e = e.with_rollup_levels(Arc::new(slot));
+        }
         let t = tenant(None);
-        let expr = pulsus_promql::parse(S3_Q).expect("parses");
-        let p = range(T - HOUR, T);
-        // One run unmetered first: the client's connection is set up before
-        // the metered run, so it measures the engine alone.
-        let _ = e.query(&t, &expr, &p).await;
+        let expr = pulsus_promql::parse(case.q).expect("parses");
+        answered_empty(case.q, e.query(&t, &expr, &case.p).await);
         let from = a.answered();
         alloc_meter::watch();
-        let _ = e.query(&t, &expr, &p).await;
+        let got = e.query(&t, &expr, &case.p).await;
         let count = alloc_meter::count();
         let peak = alloc_meter::stop();
-        (peak, count, since(&a, from))
+        answered_empty(case.q, got);
+        Metered {
+            peak,
+            count,
+            sent: since(&a, from),
+        }
     }
 
-    /// **S3-5**: stage S holds what the base holds, when it holds it: the
-    /// peak heap bytes and the allocation count of (a) a hit on both
-    /// selectors and (b) a hit beside a lookup equal the base's.
+    /// `n`'s lookup rows: the series `FP + 60,000 + k` for `k` in `ks`,
+    /// each with a label `pad` of `pad` bytes when `pad` is not 0.
+    fn lookup_rows(ks: std::ops::Range<usize>, pad: usize) -> Reply {
+        let padding = "p".repeat(pad);
+        let rows: Vec<(u128, String)> = ks
+            .map(|k| {
+                let i = k.to_string();
+                let labels = if pad == 0 {
+                    label_text(&[("i", &i)])
+                } else {
+                    label_text(&[("i", &i), ("pad", &padding)])
+                };
+                (FP + 60_000 + k as u128, labels)
+            })
+            .collect();
+        series_rows(&rows)
+    }
+
+    /// (a) `S3_Q` over `[T − 1 h, T]`, both selectors cached: a hit.
+    fn hit_case() -> MeterCase {
+        MeterCase {
+            stub: empty_reads(),
+            residents: vec![("m", 0), ("n", 1)],
+            cap: 1_000,
+            levels: None,
+            q: S3_Q,
+            p: range(T - HOUR, T),
+        }
+    }
+
+    /// (b) `S3_Q` over `[T − 1 h, T]`: `m` cached; `n` has two residents
+    /// over a series cap of 1, so its lookup is sent and lists both.
+    fn mixed_case() -> MeterCase {
+        MeterCase {
+            stub: Mode::Route {
+                prefix: "SELECT fingerprint, any(name)",
+                reply: lookup_rows(1..3, 0),
+                otherwise: Reply::Empty(paired_header()),
+            },
+            residents: vec![("m", 0), ("n", 1), ("n", 2)],
+            cap: 1,
+            levels: None,
+            q: S3_Q,
+            p: range(T - HOUR, T),
+        }
+    }
+
+    /// The end of (c)'s grid, on the 720 s lattice.
+    const ROUTED_END: i64 = 1_764_999_360_000;
+
+    /// The query of (c): `m` read at the level from the cache's list;
+    /// `n`'s matcher needs the database's regex engine, so the cache cannot
+    /// list it and its lookup is sent.
+    const ROUTED_Q: &str = r#"rate(m[12m]) / rate(n{i=~`[\p{Alphabetic}\d]+`}[12m])"#;
+
+    /// A routed statement's header, `RoutedRow`'s columns.
+    fn routed_header() -> Vec<(&'static str, &'static str)> {
+        let h: &'static str =
+            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("t_last", "Int64"),
+            ("last", "Float64"),
+            ("min", "Float64"),
+            ("max", "Float64"),
+            ("sum", "Float64"),
+            ("count", "UInt32"),
+            ("inc", "Float64"),
+            ("flags", "UInt8"),
+            ("h", h),
+            ("labels", "String"),
+            ("shard", "UInt32"),
+        ]
+    }
+
+    /// (c) `ROUTED_Q` over `[ROUTED_END − 4 h, ROUTED_END]` at 720 s, one
+    /// 720 s level: `m`'s 200 cached series are read at the level and are
+    /// the histogram scope's list; `n`'s lookup lists 200 series, each with
+    /// a 4 KiB label, so the lookup, while its rows and their parsed labels
+    /// are both held, is the query's peak.
+    fn routed_case() -> MeterCase {
+        MeterCase {
+            stub: Mode::Route {
+                prefix: "SELECT fingerprint, any(name)",
+                reply: lookup_rows(200..400, 4_096),
+                otherwise: Reply::Empty(routed_header()),
+            },
+            residents: (0..200).map(|k| ("m", k)).collect(),
+            cap: 1_000,
+            levels: Some(Levels {
+                levels: vec![Level {
+                    res_ms: 720_000,
+                    table: "metric_samples_720s".to_string(),
+                    from_ms: 0,
+                }],
+                shards: 1,
+                counter_buckets: 0,
+            }),
+            q: ROUTED_Q,
+            p: MetricQueryParams {
+                start_ms: ROUTED_END - 4 * HOUR,
+                end_ms: ROUTED_END,
+                step_ms: 720_000,
+                peer_view: None,
+            },
+        }
+    }
+
+    /// **S3-5**: stage S holds what the base holds, when it holds it. The
+    /// peak heap bytes of (a) a hit on both selectors and (b) a hit beside a
+    /// lookup equal the base's; (c) a hit read at a level beside a lookup
+    /// builds its histogram scope before the lookup, as the base does, which
+    /// sets its peak. Every measured query answers.
     #[tokio::test]
     async fn s3_5_stage_s_allocates_as_the_base() {
-        let (hit_peak, hit_count, hit_sent) = metered(false).await;
-        let (mixed_peak, mixed_count, mixed_sent) = metered(true).await;
-        eprintln!("S3-5 hit {hit_peak} {hit_count} mixed {mixed_peak} {mixed_count}");
-        assert!(
-            !hit_sent.iter().any(|s| is_lookup(s)),
-            "(a) a hit: {hit_sent:#?}"
+        let hit = metered(hit_case()).await;
+        let mixed = metered(mixed_case()).await;
+        let routed = metered(routed_case()).await;
+        eprintln!(
+            "S3-5 hit {} {} mixed {} {} routed {} {}",
+            hit.peak, hit.count, mixed.peak, mixed.count, routed.peak, routed.count
         );
-        assert_eq!(
-            mixed_sent.iter().filter(|s| is_lookup(s)).count(),
-            1,
-            "(b) n's lookup: {mixed_sent:#?}"
-        );
-        let read = mixed_sent.last().expect("a read after the lookup");
         assert!(
-            [1u128, 2]
+            !hit.sent.iter().any(|s| is_lookup(s)),
+            "(a) a hit: {:#?}",
+            hit.sent
+        );
+        // The statement naming every series of `ks`.
+        let naming = |run: &Metered, ks: std::ops::Range<usize>| {
+            run.sent
                 .iter()
-                .all(|k| read.contains(&format!("'{}'", FP + 60_000 + k))),
-            "(b) n's lookup returned both rows, read as a list: {read}"
+                .find(|s| {
+                    ks.clone()
+                        .all(|k| s.contains(&format!("'{}'", FP + 60_000 + k as u128)))
+                })
+                .cloned()
+        };
+        for (case, run, listed) in [("(b)", &mixed, 1..3), ("(c)", &routed, 200..400)] {
+            assert_eq!(
+                run.sent.iter().filter(|s| is_lookup(s)).count(),
+                1,
+                "{case} n's lookup: {:#?}",
+                run.sent
+            );
+            assert!(
+                naming(run, listed).is_some_and(|s| !is_lookup(&s)),
+                "{case} n's lookup returned every row, read as a list: {:#?}",
+                run.sent
+            );
+        }
+        let level = naming(&routed, 0..200).unwrap_or_default();
+        assert!(
+            level.contains("FROM metric_samples_720s"),
+            "(c) m is read at the level from the cache's list: {:#?}",
+            routed.sent
         );
-        assert_eq!(
-            (hit_peak, hit_count),
-            S3_5_HIT,
-            "(a) peak bytes and allocations"
-        );
-        assert_eq!(
-            (mixed_peak, mixed_count),
-            S3_5_MIXED,
-            "(b) peak bytes and allocations"
-        );
+        // Each case's peak is pinned. Its allocation count is printed, not
+        // pinned: it follows when each answer arrives (case (a) read 552
+        // alone and 559 beside the crate's other tests; (c) 5,424 to 5,432
+        // in 20 runs, the same with the scope built after the split).
+        assert_eq!(hit.peak, S3_5_HIT_PEAK, "(a) peak bytes");
+        assert_eq!(mixed.peak, S3_5_MIXED_PEAK, "(b) peak bytes");
+        assert_eq!(routed.peak, S3_5_ROUTED_PEAK, "(c) peak bytes");
     }
 
-    /// S3-5: the base's exact values (6bbab1a5), 20 runs agreeing.
-    const S3_5_HIT: (i64, u64) = (26_449, 552);
-    const S3_5_MIXED: (i64, u64) = (27_212, 1_025);
+    /// S3-5 (a) and (b): the base's exact peaks (6bbab1a5), 20 runs agreeing.
+    const S3_5_HIT_PEAK: i64 = 26_449;
+    const S3_5_MIXED_PEAK: i64 = 27_212;
+    /// S3-5 (c): the peak with the histogram scope built before the split,
+    /// as the base builds it, 20 runs agreeing; built after the split, the
+    /// peak is 1,710,209.
+    const S3_5_ROUTED_PEAK: i64 = 1_714_885;
 
     /// **S3-6**: a completed lookup under explain has one resolution
     /// stage: the lookup's.
