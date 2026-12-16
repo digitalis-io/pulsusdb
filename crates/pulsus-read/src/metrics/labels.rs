@@ -231,12 +231,6 @@ pub struct MetricGroups {
 }
 
 impl MetricGroups {
-    /// TESTS-FIRST STUB: the groups, their series summed.
-    fn summed(groups: Vec<MetricSeriesGroup>) -> Self {
-        let series = groups.iter().map(|g| g.series.len()).sum();
-        MetricGroups { groups, series }
-    }
-
     /// How many series the groups hold.
     pub fn series_len(&self) -> usize {
         self.series
@@ -557,8 +551,10 @@ pub(crate) fn resolve_multi_metric_over(
     groups.sort_unstable_by(|a, b| a.metric_name.cmp(&b.metric_name));
 
     metrics.hits_total.fetch_add(1, Ordering::Relaxed);
-    let _ = total_series;
-    MultiMetricResolution::Groups(MetricGroups::summed(groups))
+    MultiMetricResolution::Groups(MetricGroups {
+        groups,
+        series: total_series,
+    })
 }
 
 /// Pure over the current snapshot. Implemented by [`LabelCache`]; a

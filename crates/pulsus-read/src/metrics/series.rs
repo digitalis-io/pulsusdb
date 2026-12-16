@@ -19,20 +19,76 @@ use crate::logql::explain::PlanExplain;
 /// The concrete-name selectors' series for one read pass (design part 1
 /// §4.1), by selector.
 pub(super) struct SeriesPlans {
-    /// What each selector is read as: the label cache's answer, or the list
-    /// that replaced its miss.
-    naming: Vec<Option<LabelledResolution>>,
+    /// Each selector's source, decided once in `first_answers`.
+    slots: Vec<Slot>,
     /// The first answer of each selector whose miss a list replaced.
     replaced: HashMap<SelectorId, LabelledResolution>,
     /// Why a miss keeps its lookup inside its read.
     inside: HashMap<SelectorId, &'static str>,
+    /// The refusal of a selector whose name matchers cannot be evaluated,
+    /// raised at its turn.
+    refused: HashMap<SelectorId, ReadError>,
 }
 
+/// Stage S's decision for one selector.
+enum Slot {
+    /// A concrete name its matchers accept: what it is read as, the label
+    /// cache's answer or the list that replaced its miss.
+    Concrete(LabelledResolution),
+    /// A concrete name its matchers exclude: an empty answer.
+    Excluded,
+    /// A concrete name whose matchers cannot be evaluated: refused at its
+    /// turn (`SeriesPlans::refused`).
+    Refused,
+    /// No name and no `__name__` matcher: the label index, in SQL.
+    Index,
+    /// No name, some `__name__` matcher: the label cache's name walk.
+    Cache,
+    /// Taken by its read.
+    Taken,
+}
+
+// A slot is the size of the `Option<LabelledResolution>` it replaces, so
+// the pass allocates as before.
+const _: () =
+    assert!(std::mem::size_of::<Slot>() == std::mem::size_of::<Option<LabelledResolution>>());
+
 impl SeriesPlans {
+    /// A concrete selector's naming, before its take.
+    fn concrete(&self, id: SelectorId) -> Option<&LabelledResolution> {
+        match self.slots.get(id) {
+            Some(Slot::Concrete(naming)) => Some(naming),
+            _ => None,
+        }
+    }
+
+    /// Puts `pairs` in place of a concrete selector's miss, kept as its
+    /// first answer.
+    fn list_in_place(&mut self, id: SelectorId, pairs: Vec<(Fingerprint, LabelSet)>) {
+        if let Some(Slot::Concrete(naming)) = self.slots.get_mut(id) {
+            let miss = std::mem::replace(naming, LabelledResolution::Series(pairs));
+            self.replaced.insert(id, miss);
+        }
+    }
+
     /// Tests only: what the selector is read as, before any take.
     #[cfg(test)]
     pub(super) fn naming_for_test(&self, id: SelectorId) -> Option<&LabelledResolution> {
-        self.naming.get(id).and_then(Option::as_ref)
+        self.concrete(id)
+    }
+
+    /// Tests only: a concrete selector's series, taken.
+    #[cfg(test)]
+    pub(super) fn take_for_test(&mut self, id: SelectorId) -> Option<SelectorSeries<'_>> {
+        match std::mem::replace(self.slots.get_mut(id)?, Slot::Taken) {
+            Slot::Concrete(naming) => Some(SelectorSeries {
+                id,
+                naming,
+                replaced: &self.replaced,
+                inside: &self.inside,
+            }),
+            _ => None,
+        }
     }
 
     /// Tests only: why the cache could not list a selector whose miss a
@@ -53,9 +109,13 @@ impl SeriesPlans {
         inside: HashMap<SelectorId, &'static str>,
     ) -> Self {
         Self {
-            naming,
+            slots: naming
+                .into_iter()
+                .map(|n| n.map_or(Slot::Taken, Slot::Concrete))
+                .collect(),
             replaced,
             inside,
+            refused: HashMap::new(),
         }
     }
 }
@@ -102,22 +162,10 @@ pub(super) struct SelectorSeries<'s> {
 }
 
 impl SeriesPlans {
-    /// Moves the selector's naming out for its iteration; the maps are
-    /// borrowed, not probed.
-    pub(super) fn take(&mut self, id: SelectorId) -> Option<SelectorSeries<'_>> {
-        let naming = self.naming.get_mut(id).and_then(Option::take)?;
-        Some(SelectorSeries {
-            id,
-            naming,
-            replaced: &self.replaced,
-            inside: &self.inside,
-        })
-    }
-
     /// Before any take: the selector's first answer's list (the histogram
     /// scope's).
     pub(super) fn basis_listed(&self, id: SelectorId) -> Option<&[(Fingerprint, LabelSet)]> {
-        let naming = self.naming.get(id)?.as_ref()?;
+        let naming = self.concrete(id)?;
         listed(first_answer(self.replaced.get(&id), naming))
     }
 }
@@ -203,9 +251,29 @@ pub(super) enum Route<'a> {
     Cache,
 }
 
-/// TESTS-FIRST STUB.
-pub(super) fn route<'a>(_name: Option<&'a str>, _name_matchers: &[LabelMatcher]) -> Route<'a> {
-    Route::Cache
+/// The source of a selector or a discovery filter with `name` and
+/// `name_matchers`. No regex is compiled.
+pub(super) fn route<'a>(name: Option<&'a str>, name_matchers: &[LabelMatcher]) -> Route<'a> {
+    match name {
+        Some(name) => Route::Concrete(name),
+        None if name_matchers.is_empty() => Route::Index,
+        None => Route::Cache,
+    }
+}
+
+/// The name test of a concrete route (the query path and discovery):
+/// whether `name_matchers` accept `name`, or the refusal when they cannot
+/// be evaluated. Issue #316: an uncompilable `__name__` regex is a
+/// malformed request (`400`), not a degraded cache.
+pub(super) fn name_accepts(name: &str, name_matchers: &[LabelMatcher]) -> Result<bool, ReadError> {
+    super::labels::concrete_name_matches(name_matchers, name).map_err(|reason| {
+        super::re2_authority::first_invalid_regex_detail(&[name_matchers]).map_or_else(
+            || ReadError::NamelessSelectorUnresolvable {
+                reason: format!("{reason:?}"),
+            },
+            |detail| ReadError::Promql(pulsus_promql::PromqlError::InvalidRegexMatcher { detail }),
+        )
+    })
 }
 
 /// A name-less cache walk's answer, its breaches refused.
@@ -215,9 +283,19 @@ pub(super) enum MultiAnswer {
     Unresolvable(FallbackReason),
 }
 
-/// TESTS-FIRST STUB.
-pub(super) fn multi_answer(_r: MultiMetricResolution) -> Result<MultiAnswer, TooBroadReason> {
-    Ok(MultiAnswer::Unresolvable(FallbackReason::ColdCache))
+/// The one mapping of a name-less cache walk's breach to its refusal (the
+/// query path and discovery).
+pub(super) fn multi_answer(r: MultiMetricResolution) -> Result<MultiAnswer, TooBroadReason> {
+    match r {
+        MultiMetricResolution::Groups(groups) => Ok(MultiAnswer::Groups(groups)),
+        MultiMetricResolution::Unresolvable { reason } => Ok(MultiAnswer::Unresolvable(reason)),
+        MultiMetricResolution::FanoutExceeded { matched, cap } => {
+            Err(TooBroadReason::MetricFanout { matched, cap })
+        }
+        MultiMetricResolution::ScanBudgetExceeded { cap, .. } => {
+            Err(TooBroadReason::CacheScan { cap })
+        }
+    }
 }
 
 /// A selector's series, taken at its turn in the read loop.
@@ -261,16 +339,109 @@ const SPLIT_LOOKUP_MAX_CANDIDATES: usize = 10_000;
 const REASK_MAX_CANDIDATES: usize = 10_000;
 
 impl MetricsEngine {
-    /// TESTS-FIRST STUB.
+    /// A selector's series at its turn in the read loop, over `window`:
+    /// a concrete selector's naming moved out; a name-less selector's index
+    /// statement or cache groups made now; an excluded name; or the
+    /// refusal stored for it.
     pub(super) fn take_series<'s, 'a>(
         &self,
-        _tenant: &Tenant,
-        _series: &'s mut SeriesPlans,
-        _id: SelectorId,
-        _sel: &'a SelectorSpec,
-        _window: DataWindow,
+        tenant: &Tenant,
+        series: &'s mut SeriesPlans,
+        id: SelectorId,
+        sel: &'a SelectorSpec,
+        window: DataWindow,
     ) -> Result<Taken<'s, 'a>, ReadError> {
-        Ok(Taken::Excluded)
+        let slot = series
+            .slots
+            .get_mut(id)
+            .map(|slot| std::mem::replace(slot, Slot::Taken));
+        match slot {
+            Some(Slot::Concrete(naming)) => Ok(Taken::Concrete {
+                series: SelectorSeries {
+                    id,
+                    naming,
+                    replaced: &series.replaced,
+                    inside: &series.inside,
+                },
+                name: sel
+                    .metric_name
+                    .as_deref()
+                    .expect("a concrete slot has a name"),
+            }),
+            Some(Slot::Excluded) => Ok(Taken::Excluded),
+            Some(Slot::Refused) => Err(series
+                .refused
+                .remove(&id)
+                .expect("a refused slot keeps its refusal")),
+            Some(Slot::Index) => Ok(Taken::ByIndex(ByIndex {
+                ids_sql: super::sql::nameless_ids_query(
+                    tenant,
+                    self.series_tables(),
+                    &sel.matchers,
+                    window,
+                ),
+                cap: self.config.cache_max_series,
+            })),
+            Some(Slot::Cache) => self.cache_groups(tenant, sel, window).map(Taken::Groups),
+            Some(Slot::Taken) | None => panic!("selector {id} is taken once, after the pass"),
+        }
+    }
+
+    /// Issue #85 (M6-08c): a selector with `__name__` matchers and no name
+    /// resolved from the name-keyed cache, capped by `max_metric_fanout`. A
+    /// degraded cache is a named error, never an unbounded scan.
+    fn cache_groups(
+        &self,
+        tenant: &Tenant,
+        sel: &SelectorSpec,
+        window: DataWindow,
+    ) -> Result<MetricGroups, ReadError> {
+        let resolution = self.resolver.resolve_multi_metric_in(
+            self.access,
+            tenant,
+            &sel.name_matchers,
+            &sel.matchers,
+            window,
+            self.config.max_metric_fanout,
+            self.config.max_cache_scan,
+        );
+        // Issue #316: a NON-EMPTY resolution is its own proof that every
+        // regex matcher compiled — a group exists only if some metric name
+        // passed every name matcher and some series passed every label
+        // matcher, and both walks short-circuit on the first matcher that
+        // cannot be evaluated. Every other outcome leaves a matcher
+        // unproven, and this path has no SQL fallback to learn the verdict
+        // from (#85): an uncompilable matcher is a 400 `bad_data` whatever
+        // the cache is doing.
+        if !matches!(&resolution, MultiMetricResolution::Groups(g) if g.names_len() > 0)
+            && let Some(detail) = super::re2_authority::first_invalid_regex_detail(&[
+                &sel.name_matchers,
+                &sel.matchers,
+            ])
+        {
+            return Err(ReadError::Promql(
+                pulsus_promql::PromqlError::InvalidRegexMatcher { detail },
+            ));
+        }
+        let groups = match multi_answer(resolution).map_err(ReadError::QueryTooBroad)? {
+            MultiAnswer::Groups(groups) => groups,
+            MultiAnswer::Unresolvable(reason) => {
+                return Err(ReadError::NamelessSelectorUnresolvable {
+                    reason: format!("{reason:?}"),
+                });
+            }
+        };
+        // Issue #82 (retroactive re-review, Finding 1): the info()
+        // cardinality cap, on the walk's own count, before any statement.
+        if sel.info_family
+            && let Some(reason) = super::exec::info_cardinality_bound(
+                groups.series_len() as u64,
+                self.config.max_info_series,
+            )
+        {
+            return Err(ReadError::QueryTooBroad(reason));
+        }
+        Ok(groups)
     }
 
     /// Stage S, first call (issue #810, addendum r6): every concrete-name
@@ -283,28 +454,46 @@ impl MetricsEngine {
         plan: &QueryPlan,
         window_of: impl Fn(&SelectorSpec) -> DataWindow,
     ) -> SeriesPlans {
-        let naming = plan
+        let mut refused = HashMap::new();
+        let slots = plan
             .selectors
             .iter()
-            .map(|sel| {
-                sel.metric_name.as_deref().map(|name| {
-                    self.resolver.resolve_labelled_in(
-                        self.access,
-                        tenant,
-                        name,
-                        &sel.matchers,
-                        window_of(sel),
-                    )
-                })
-            })
+            .enumerate()
+            .map(
+                |(id, sel)| match route(sel.metric_name.as_deref(), &sel.name_matchers) {
+                    Route::Index => Slot::Index,
+                    Route::Cache => Slot::Cache,
+                    Route::Concrete(name) => {
+                        // Resolved before the name test, as the read always
+                        // was: the resolution registers a tenant the cache has
+                        // not seen.
+                        let naming = self.resolver.resolve_labelled_in(
+                            self.access,
+                            tenant,
+                            name,
+                            &sel.matchers,
+                            window_of(sel),
+                        );
+                        match name_accepts(name, &sel.name_matchers) {
+                            Ok(true) => Slot::Concrete(naming),
+                            Ok(false) => Slot::Excluded,
+                            Err(e) => {
+                                refused.insert(id, e);
+                                Slot::Refused
+                            }
+                        }
+                    }
+                },
+            )
             .collect();
         if let Some(hook) = &self.after_resolution {
             hook().await;
         }
         SeriesPlans {
-            naming,
+            slots,
             replaced: HashMap::new(),
             inside: HashMap::new(),
+            refused,
         }
     }
 
@@ -341,15 +530,12 @@ impl MetricsEngine {
         // (selector, statement 1, its stage)
         let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            let Some(LabelledResolution::SqlFallback { .. }) = &series.naming[id] else {
+            let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
                 continue;
             };
             let Some(name) = sel.metric_name.as_deref() else {
                 continue;
             };
-            if super::labels::concrete_name_matches(&sel.name_matchers, name) != Ok(true) {
-                continue;
-            }
             if sel.info_family {
                 series.inside.insert(id, "info()");
                 continue;
@@ -367,7 +553,7 @@ impl MetricsEngine {
                 && let Some(LabelledResolution::SqlFallback {
                     reason: super::labels::FallbackReason::StaleCache { .. },
                     ..
-                }) = &series.naming[id]
+                }) = series.concrete(id)
                 && let Some(pairs) = self.resolver.resident_list_upto(
                     self.access,
                     tenant,
@@ -397,10 +583,7 @@ impl MetricsEngine {
                         None,
                     );
                 }
-                let miss = series.naming[id].replace(LabelledResolution::Series(pairs));
-                series
-                    .replaced
-                    .insert(id, miss.expect("a miss was resolved"));
+                series.list_in_place(id, pairs);
                 continue;
             }
             let held = self.resolver.resident_count_upto(
@@ -478,7 +661,7 @@ impl MetricsEngine {
         for (id, stage, rows) in listed {
             // The note, under explain only, leads with why the cache could
             // not list it.
-            let why = match (&explain, &series.naming[id]) {
+            let why = match (&explain, series.concrete(id)) {
                 (Some(_), Some(LabelledResolution::SqlFallback { reason, .. })) => {
                     format!("{reason:?}; ")
                 }
@@ -501,10 +684,7 @@ impl MetricsEngine {
                             )
                         })
                         .collect();
-                    let miss = series.naming[id].replace(LabelledResolution::Series(pairs));
-                    series
-                        .replaced
-                        .insert(id, miss.expect("a miss was resolved"));
+                    series.list_in_place(id, pairs);
                     format!("label lookup: {n} series")
                 }
             };
@@ -802,7 +982,7 @@ mod tests {
         // take, calls its own accessor once and no other.
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
-        let taken = find(exec, start, |l| l.starts_with(".take(selector_id)")).unwrap_or(start);
+        let taken = find(exec, start, |l| l.starts_with("Taken::Concrete {")).unwrap_or(start);
         let owners = find(exec, taken, |l| {
             l.starts_with("match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind))")
         });
@@ -853,6 +1033,14 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "S3-8:\n{}", failures.join("\n"));
+    }
+
+    /// B10 (review note 3): an excluded name carries nothing. With a field,
+    /// `Slot::Excluded` is no longer a unit value and this does not build.
+    #[test]
+    fn the_excluded_slot_has_no_fields() {
+        let slot = super::Slot::Excluded;
+        assert!(matches!(slot, super::Slot::Excluded));
     }
 
     /// **S3-11**: each name-less decision has one owner: the route, the

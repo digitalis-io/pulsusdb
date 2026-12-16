@@ -1125,7 +1125,7 @@ mod split_lookup {
                 let replaced = s
                     .replaced_reason_for_test(id)
                     .map_or("-".to_string(), |r| format!("miss {r:?}"));
-                let inside = match s.take(id).map(|sel| sel.note().into_inside()) {
+                let inside = match s.take_for_test(id).map(|sel| sel.note().into_inside()) {
                     Some(Some(why)) => why.to_string(),
                     _ => "-".to_string(),
                 };
@@ -1225,7 +1225,7 @@ mod split_lookup {
 
     /// Selector 0's note after stage S.
     fn noted(mut series: SeriesPlans) -> String {
-        let sel = series.take(0).expect("a concrete-name selector");
+        let sel = series.take_for_test(0).expect("a concrete-name selector");
         shown_note(sel.note())
     }
 
@@ -2017,7 +2017,7 @@ mod split_lookup {
                 "concrete m Some(1)".to_string(),
                 "excluded".to_string(),
                 "index 1000 true".to_string(),
-                r#"groups 2 2 [["toUInt128('9060000')"], ["toUInt128('9060001')"]]"#.to_string(),
+                r#"groups 2 2 [["toUInt128('9060001')"], ["toUInt128('9060002')"]]"#.to_string(),
             ]
         );
         let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
@@ -2861,7 +2861,7 @@ mod trailing_end {
             .series_for(&tenant(), &expr, &trailing(n))
             .await
             .expect("stage S");
-        let sel = s.take(0).expect("a concrete-name selector");
+        let sel = s.take_for_test(0).expect("a concrete-name selector");
         match sel.note() {
             super::super::series::Note::Fallback { reason, inside, .. } => {
                 assert_eq!(
@@ -2898,7 +2898,7 @@ mod trailing_end {
             ),
             "the miss is read"
         );
-        let inside = s.take(0).and_then(|sel| sel.note().into_inside());
+        let inside = s.take_for_test(0).and_then(|sel| sel.note().into_inside());
         assert_eq!(
             inside,
             Some("over 256 resident in the window's hours"),

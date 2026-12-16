@@ -41,13 +41,13 @@ use pulsus_clickhouse::{ChClient, ChError, ChRow, QuerySettings};
 use pulsus_model::{Fingerprint, FpLiteral, LabelSet, NativeHistogram, Tenant};
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{
-    DEFAULT_LOOKBACK_MS, FetchedSeries, InstantSample, Labels, PlanParams, PromqlError, QueryValue,
-    RangeSeries, Sample, SelectorId, SelectorSpec, SeriesData,
+    DEFAULT_LOOKBACK_MS, FetchedSeries, InstantSample, Labels, PlanParams, QueryValue, RangeSeries,
+    Sample, SelectorId, SelectorSpec, SeriesData,
 };
 
 use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
-use super::labels::{MetricSeriesGroup, MultiMetricResolution};
+use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::promql_recent::{Kind, Recent};
 use super::sample_rows::{
@@ -55,7 +55,9 @@ use super::sample_rows::{
     SampleRow,
 };
 use super::sample_sql;
-use super::series::{Naming, Note};
+use super::series::{
+    ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
+};
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
@@ -1579,213 +1581,203 @@ impl MetricsEngine {
                 end_ms: upper_incl,
             };
 
-            // Issue #85 (M6-08c): a selector without a single concrete
-            // metric name resolves through the name-keyed cache into a
-            // capped per-metric fan-out and ONE flat IN-set fetch — or,
-            // issue #579 part 2, into a pushed node's statements over the
-            // same groups. One resolution on every path.
-            let Some(metric_name) = &sel.metric_name else {
-                // Issue #635 part 3: with no `__name__` matcher either, the
-                // series resolve in SQL through the label index (statement
-                // R, awaited here, in phase 1) and the samples are read by
-                // a sub-query; with one, from the label cache.
-                let by_index = resolves_through_the_label_index(sel);
-                // Issue #904 part 5: unless a pushed instant or range node
-                // owns it (its statement is built from statement R's rows),
-                // the selector's samples and its series' names and labels
-                // are one statement; statement R is not sent.
-                let pushed_node = matches!(
-                    owners.get(&selector_id).map(|n| &n.kind),
-                    Some(super::grouped::PushKind::Instant(_) | super::grouped::PushKind::Range(_))
-                );
-                if by_index && !pushed_node {
-                    let cap = self.config.cache_max_series;
-                    let ids = super::sql::nameless_ids_query(
-                        tenant,
-                        self.series_tables(),
-                        &sel.matchers,
-                        window,
-                    );
-                    let labels = super::sql::nameless_series_labels(
-                        tenant,
-                        &self.config.labels_table,
-                        &ids,
-                        cap,
-                    );
-                    let sql = sample_sql::labelled_paired_fetch(
-                        tenant,
-                        &self.config.samples_table,
-                        &self.config.hist_samples_table,
-                        &ids,
-                        &labels,
-                        "concat(labels, '\\n', metric_name)",
-                        None,
-                        lower_excl,
-                        upper_incl,
-                    );
-                    if let Some(e) = explain.as_mut() {
-                        e.push(
-                            "series_resolution",
-                            format!(
-                                "label index: read in the sample statement \
-                                 (name-less selector, cap {cap})"
-                            ),
-                            None,
-                        );
-                        e.push("sample_fetch", sql.clone(), None);
-                        reads.push(compile::SelectorRead {
-                            selector: selector_id,
-                            pred: compile::selector_pred(
+            // Stage S's source for the selector, taken at its turn (issue
+            // #989 step 3.3): an excluded name, the label index (issue #635
+            // part 3), the label cache's groups (issue #85), or a concrete
+            // name. Each refusal is raised here, in selector order.
+            let (sel_series, metric_name) =
+                match self.take_series(tenant, &mut series, selector_id, sel, window)? {
+                    Taken::Excluded => {
+                        if let Some(e) = explain.as_mut() {
+                            e.push(
+                                "series_resolution",
+                                "name matchers exclude the selector's concrete metric name \
+                                 (empty result)"
+                                    .to_string(),
                                 None,
-                                &sample_sql::window_predicate(lower_excl, upper_incl),
-                                &sample_sql::subquery_predicate(&ids),
-                            ),
-                            shape: compile::PqlShape::Samples,
-                        });
-                    }
-                    fetch_plans.push(SelectorFetchPlan::Nameless {
-                        sql,
-                        cap,
-                        info_cap: sel.info_family.then_some(self.config.max_info_series),
-                    });
-                    continue;
-                }
-                // Issue #904 part 6: a pushed node over the label index is
-                // one statement, statement R inside it; R is not sent.
-                if by_index {
-                    self.stage_mem_push(
-                        tenant,
-                        selector_id,
-                        sel,
-                        owners.get(&selector_id),
-                        (lower_excl, upper_incl),
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
-                    fetch_plans.push(SelectorFetchPlan::Empty);
-                    continue;
-                }
-                let groups = self.resolve_multi(tenant, sel, window, explain.as_deref_mut())?;
-                if groups.is_empty() {
-                    fetch_plans.push(SelectorFetchPlan::Empty);
-                    continue;
-                }
-                match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind)) {
-                    Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
-                        let members = super::grouped::members_of_groups(&groups);
-                        match super::grouped::decide(shape, &members, shape.grid) {
-                            Ok(push) => {
-                                if self.stage_instant_push(
-                                    tenant,
-                                    selector_id,
-                                    self_pos,
-                                    push,
-                                    (lower_excl, upper_incl),
-                                    explain.as_deref_mut(),
-                                    &mut reads,
-                                    &mut pending,
-                                ) {
-                                    fetch_plans.push(SelectorFetchPlan::Empty);
-                                    continue;
-                                }
-                            }
-                            Err(reason) => instant_push_declined(explain.as_deref_mut(), reason),
+                            );
                         }
-                    }
-                    Some((self_pos, super::grouped::PushKind::Range(shape))) => {
-                        // Issue #579 part 3: the statement reads the
-                        // selector's own ID statement; the resolution says
-                        // only whether a listed node has no series.
-                        let series: usize = groups.iter().map(|g| g.series.len()).sum();
-                        let ids_sql = super::sql::name_matcher_ids_query(
-                            tenant,
-                            &self.config.series_table,
-                            &self.config.labels_table,
-                            &sel.name_matchers,
-                            &sel.matchers,
-                            window,
-                        );
-                        // F6: today's multi-name fetch, sent only if the
-                        // statement counts a histogram sample.
-                        let (fallback, _) =
-                            self.multi_fetch_plan(tenant, groups, lower_excl, upper_incl, None)?;
-                        self.stage_range_push(
-                            tenant,
-                            RangeStage {
-                                selector_id,
-                                self_pos,
-                                push: super::grouped::decide_range(shape),
-                                ids_sql,
-                                series: Some(series),
-                                fallback,
-                            },
-                            explain.as_deref_mut(),
-                            &mut reads,
-                            &mut pending,
-                        );
                         fetch_plans.push(SelectorFetchPlan::Empty);
                         continue;
                     }
-                    Some((_, super::grouped::PushKind::Join(_))) | None => {}
-                }
-                let (fetch_plan, read) = self.multi_fetch_plan(
-                    tenant,
-                    groups,
-                    lower_excl,
-                    upper_incl,
-                    explain.as_deref_mut(),
-                )?;
-                if let Some(pred) = read {
-                    reads.push(compile::SelectorRead {
-                        selector: selector_id,
-                        pred,
-                        shape: compile::PqlShape::Samples,
-                    });
-                }
-                fetch_plans.push(fetch_plan);
-                continue;
-            };
-
-            // A concrete-name selector may still carry non-Eq `__name__`
-            // matchers (`up{__name__!~"..."}`), or a redundant/conflicting
-            // duplicate Eq `__name__` matcher (issue #85,
-            // `{__name__="a",__name__="b"}`) — evaluated once, here,
-            // against the one concrete name.
-            match super::labels::concrete_name_matches(&sel.name_matchers, metric_name) {
-                Ok(true) => {}
-                Ok(false) => {
-                    if let Some(e) = explain.as_mut() {
-                        e.push(
-                            "series_resolution",
-                            "name matchers exclude the selector's concrete metric name \
-                             (empty result)"
-                                .to_string(),
-                            None,
+                    Taken::ByIndex(by_index) => {
+                        // Issue #904 part 5: unless a pushed instant or range
+                        // node owns it (its statement is built from statement
+                        // R's rows), the selector's samples and its series'
+                        // names and labels are one statement; statement R is
+                        // not sent.
+                        let pushed_node = matches!(
+                            owners.get(&selector_id).map(|n| &n.kind),
+                            Some(
+                                super::grouped::PushKind::Instant(_)
+                                    | super::grouped::PushKind::Range(_)
+                            )
                         );
+                        // Issue #904 part 6: a pushed node over the label
+                        // index is one statement, statement R inside it; R is
+                        // not sent.
+                        if pushed_node {
+                            self.stage_mem_push(
+                                tenant,
+                                selector_id,
+                                sel,
+                                owners.get(&selector_id),
+                                by_index,
+                                (lower_excl, upper_incl),
+                                explain.as_deref_mut(),
+                                &mut reads,
+                                &mut pending,
+                            );
+                            fetch_plans.push(SelectorFetchPlan::Empty);
+                            continue;
+                        }
+                        let ByIndex { ids_sql: ids, cap } = by_index;
+                        let labels = super::sql::nameless_series_labels(
+                            tenant,
+                            &self.config.labels_table,
+                            &ids,
+                            cap,
+                        );
+                        let sql = sample_sql::labelled_paired_fetch(
+                            tenant,
+                            &self.config.samples_table,
+                            &self.config.hist_samples_table,
+                            &ids,
+                            &labels,
+                            "concat(labels, '\\n', metric_name)",
+                            None,
+                            lower_excl,
+                            upper_incl,
+                        );
+                        if let Some(e) = explain.as_mut() {
+                            e.push(
+                                "series_resolution",
+                                format!(
+                                    "label index: read in the sample statement \
+                                         (name-less selector, cap {cap})"
+                                ),
+                                None,
+                            );
+                            e.push("sample_fetch", sql.clone(), None);
+                            reads.push(compile::SelectorRead {
+                                selector: selector_id,
+                                pred: compile::selector_pred(
+                                    None,
+                                    &sample_sql::window_predicate(lower_excl, upper_incl),
+                                    &sample_sql::subquery_predicate(&ids),
+                                ),
+                                shape: compile::PqlShape::Samples,
+                            });
+                        }
+                        fetch_plans.push(SelectorFetchPlan::Nameless {
+                            sql,
+                            cap,
+                            info_cap: sel.info_family.then_some(self.config.max_info_series),
+                        });
+                        continue;
                     }
-                    fetch_plans.push(SelectorFetchPlan::Empty);
-                    continue;
-                }
-                Err(reason) => {
-                    // Issue #316: an uncompilable `__name__` regex is a
-                    // malformed request, not a degraded cache — and this
-                    // site has no SQL fallback to learn that from. The
-                    // ordinary label matchers below still do, so they are
-                    // deliberately not screened here.
-                    return Err(
-                        invalid_name_matcher_error(&sel.name_matchers).unwrap_or_else(|| {
-                            ReadError::NamelessSelectorUnresolvable {
-                                reason: format!("{reason:?}"),
+                    Taken::Groups(groups) => {
+                        if let Some(e) = explain.as_mut() {
+                            e.push(
+                                "series_resolution",
+                                format!(
+                                    "label cache: {} matching series across {} metric names \
+                                     (name-less selector fan-out, cap {})",
+                                    groups.series_len(),
+                                    groups.names_len(),
+                                    self.config.max_metric_fanout
+                                ),
+                                None,
+                            );
+                        }
+                        if groups.names_len() == 0 {
+                            fetch_plans.push(SelectorFetchPlan::Empty);
+                            continue;
+                        }
+                        match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind)) {
+                            Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
+                                let members = super::grouped::members_of_groups(groups.groups());
+                                match super::grouped::decide(shape, &members, shape.grid) {
+                                    Ok(push) => {
+                                        if self.stage_instant_push(
+                                            tenant,
+                                            selector_id,
+                                            self_pos,
+                                            push,
+                                            (lower_excl, upper_incl),
+                                            explain.as_deref_mut(),
+                                            &mut reads,
+                                            &mut pending,
+                                        ) {
+                                            fetch_plans.push(SelectorFetchPlan::Empty);
+                                            continue;
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        instant_push_declined(explain.as_deref_mut(), reason)
+                                    }
+                                }
                             }
-                        }),
-                    );
-                }
-            }
-
-            let sel_series = series
-                .take(selector_id)
-                .expect("a concrete-name selector is resolved in the pass");
+                            Some((self_pos, super::grouped::PushKind::Range(shape))) => {
+                                // Issue #579 part 3: the statement reads the
+                                // selector's own ID statement; the resolution says
+                                // only whether a listed node has no series.
+                                let series = groups.series_len();
+                                let ids_sql = super::sql::name_matcher_ids_query(
+                                    tenant,
+                                    &self.config.series_table,
+                                    &self.config.labels_table,
+                                    &sel.name_matchers,
+                                    &sel.matchers,
+                                    window,
+                                );
+                                // F6: today's multi-name fetch, sent only if the
+                                // statement counts a histogram sample.
+                                let (fallback, _) = self.multi_fetch_plan(
+                                    tenant,
+                                    groups.into_groups(),
+                                    lower_excl,
+                                    upper_incl,
+                                    None,
+                                )?;
+                                self.stage_range_push(
+                                    tenant,
+                                    RangeStage {
+                                        selector_id,
+                                        self_pos,
+                                        push: super::grouped::decide_range(shape),
+                                        ids_sql,
+                                        series: Some(series),
+                                        fallback,
+                                    },
+                                    explain.as_deref_mut(),
+                                    &mut reads,
+                                    &mut pending,
+                                );
+                                fetch_plans.push(SelectorFetchPlan::Empty);
+                                continue;
+                            }
+                            Some((_, super::grouped::PushKind::Join(_))) | None => {}
+                        }
+                        let (fetch_plan, read) = self.multi_fetch_plan(
+                            tenant,
+                            groups.into_groups(),
+                            lower_excl,
+                            upper_incl,
+                            explain.as_deref_mut(),
+                        )?;
+                        if let Some(pred) = read {
+                            reads.push(compile::SelectorRead {
+                                selector: selector_id,
+                                pred,
+                                shape: compile::PqlShape::Samples,
+                            });
+                        }
+                        fetch_plans.push(fetch_plan);
+                        continue;
+                    }
+                    Taken::Concrete { series, name } => (series, name),
+                };
 
             // Issue #82 (retroactive re-review, Finding 1): the info()
             // cardinality cap on the WARM path, enforced BEFORE
@@ -2625,6 +2617,7 @@ impl MetricsEngine {
         selector_id: SelectorId,
         sel: &SelectorSpec,
         owner: Option<&super::grouped::PushShape>,
+        by_index: ByIndex,
         (lower_excl, upper_incl): (i64, i64),
         mut explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
@@ -2634,7 +2627,7 @@ impl MetricsEngine {
             start_ms: lower_excl,
             end_ms: upper_incl,
         };
-        let cap = self.config.cache_max_series;
+        let ByIndex { ids_sql: ids, cap } = by_index;
         let r_sql = super::sql::nameless_resolution_query(
             tenant,
             self.series_tables(),
@@ -2642,8 +2635,6 @@ impl MetricsEngine {
             window,
             cap,
         );
-        let ids =
-            super::sql::nameless_ids_query(tenant, self.series_tables(), &sel.matchers, window);
         if let Some(e) = explain.as_mut() {
             e.push(
                 "series_resolution",
@@ -2822,111 +2813,9 @@ impl MetricsEngine {
         });
     }
 
-    /// Issue #85 (M6-08c): resolves a name-less/regex-`__name__`
-    /// selector's `(metric_name → fingerprints)` groups from the name-keyed
-    /// cache (capped by `max_metric_fanout`), once, for the fetch
-    /// ([`Self::multi_fetch_plan`]) or a pushed node (issue #579 part 2) to
-    /// consume. A degraded cache is a named error, never an unbounded
-    /// scan.
-    fn resolve_multi(
-        &self,
-        tenant: &Tenant,
-        sel: &SelectorSpec,
-        window: DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-    ) -> Result<Vec<MetricSeriesGroup>, ReadError> {
-        let resolution = self.resolver.resolve_multi_metric_in(
-            self.access,
-            tenant,
-            &sel.name_matchers,
-            &sel.matchers,
-            window,
-            self.config.max_metric_fanout,
-            self.config.max_cache_scan,
-        );
-        let groups: Vec<MetricSeriesGroup> = match resolution {
-            // Issue #316: a NON-EMPTY resolution is its own proof that
-            // every regex matcher compiled — a group exists only if some
-            // metric name passed every name matcher and some series passed
-            // every label matcher, and both walks short-circuit on the
-            // first matcher that cannot be evaluated. So the hot path
-            // needs no check and pays nothing; a compile costs tens of
-            // microseconds and would otherwise be duplicated per matcher
-            // per query, against a resolution the memoized `RegexCache`
-            // has already paid for.
-            MultiMetricResolution::Groups(groups) if groups.names_len() > 0 => groups.into_groups(),
-            // Every other outcome leaves at least one matcher unproven, and
-            // this path has no SQL fallback to learn the verdict from
-            // (#85). Upstream Prometheus compiles every matcher in its
-            // parser, so an uncompilable one is a 400 `bad_data` there
-            // whatever the cache is doing — including the two shapes that
-            // used to answer differently: a cold/out-of-window cache
-            // (`422`) and name matchers matching nothing, which left the
-            // label matchers uncompiled and answered `200` with an empty
-            // result.
-            outcome => {
-                if let Some(detail) = super::re2_authority::first_invalid_regex_detail(&[
-                    &sel.name_matchers,
-                    &sel.matchers,
-                ]) {
-                    return Err(ReadError::Promql(PromqlError::InvalidRegexMatcher {
-                        detail,
-                    }));
-                }
-                match outcome {
-                    MultiMetricResolution::Groups(groups) => groups.into_groups(),
-                    MultiMetricResolution::Unresolvable { reason } => {
-                        return Err(ReadError::NamelessSelectorUnresolvable {
-                            reason: format!("{reason:?}"),
-                        });
-                    }
-                    MultiMetricResolution::FanoutExceeded { matched, cap } => {
-                        return Err(ReadError::QueryTooBroad(TooBroadReason::MetricFanout {
-                            matched,
-                            cap,
-                        }));
-                    }
-                    MultiMetricResolution::ScanBudgetExceeded { cap, .. } => {
-                        return Err(ReadError::QueryTooBroad(TooBroadReason::CacheScan { cap }));
-                    }
-                }
-            }
-        };
-
-        let total_series: usize = groups.iter().map(|g| g.series.len()).sum();
-
-        // Issue #82 (retroactive re-review, Finding 1): the info()
-        // cardinality cap, enforced BEFORE the flat `sample_fetch_multi`
-        // SQL is ever built. This path is already fully cache-resolved
-        // in-memory (`groups`, no series-selection SQL to bound with a
-        // `LIMIT` probe — unlike the concrete-name `SqlFallback` path),
-        // so the cap is a plain in-memory count check, mirroring the
-        // warm labelled path's own `pairs.len()` check.
-        if sel.info_family
-            && let Some(reason) =
-                info_cardinality_bound(total_series as u64, self.config.max_info_series)
-        {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
-
-        if let Some(e) = explain.as_mut() {
-            e.push(
-                "series_resolution",
-                format!(
-                    "label cache: {total_series} matching series across {} metric names \
-                     (name-less selector fan-out, cap {})",
-                    groups.len(),
-                    self.config.max_metric_fanout
-                ),
-                None,
-            );
-        }
-        Ok(groups)
-    }
-
     /// Issue #85 (M6-08c): the fan-out's ONE flat `fingerprint IN (…)`
     /// fetch over every resolved series ID, and its histogram twin, from
-    /// [`Self::resolve_multi`]'s non-empty groups. Records the explain
+    /// a name-less selector's non-empty cache groups. Records the explain
     /// stages and returns the read only when `explain` is given — issue
     /// #579 part 2 builds a pushed shape-A node's F6 fallback without it.
     fn multi_fetch_plan(
@@ -4318,7 +4207,7 @@ impl MetricsEngine {
     /// unchanged from before #472.
     /// Issue #635: the tables a series read may name, the label index
     /// included.
-    fn series_tables(&self) -> super::series_where::SeriesTables<'_> {
+    pub(super) fn series_tables(&self) -> super::series_where::SeriesTables<'_> {
         super::series_where::SeriesTables {
             series: &self.config.series_table,
             labels: &self.config.labels_table,
@@ -4345,7 +4234,10 @@ impl MetricsEngine {
         let mut sqls: Vec<String> = Vec::new();
         let mut rest: Vec<DiscoveryFilter> = Vec::new();
         for filter in effective_filters(filters) {
-            if filter.metric_name.is_none() && filter.name_matchers.is_empty() {
+            if matches!(
+                route(filter.metric_name.as_deref(), &filter.name_matchers),
+                Route::Index
+            ) {
                 sqls.push(match key {
                     None => super::sql::discovery_label_names_query(
                         tenant,
@@ -4407,7 +4299,8 @@ impl MetricsEngine {
         window: DataWindow,
         projection: DiscoveryProjection,
     ) -> Result<Option<DiscoveryQuery>, ReadError> {
-        if !takes_plain_discovery_route(filter) {
+        let route = route(filter.metric_name.as_deref(), &filter.name_matchers);
+        if route == Route::Cache {
             return self.discovery_multi_query(tenant, filter, window);
         }
         // Issue #635: a name-less filter with a positive label matcher
@@ -4423,22 +4316,12 @@ impl MetricsEngine {
                 }
             })
         };
-        let Some(name) = filter.metric_name.as_deref() else {
-            return Ok(Some(discovery_query()));
-        };
-        match super::labels::concrete_name_matches(&filter.name_matchers, name) {
-            Ok(true) => Ok(Some(discovery_query())),
-            Ok(false) => Ok(None),
-            // Issue #316: same reading as the query path's concrete-name
-            // arm — an uncompilable `__name__` regex is a 400, not a
-            // degraded-cache 422.
-            Err(reason) => Err(
-                invalid_name_matcher_error(&filter.name_matchers).unwrap_or_else(|| {
-                    ReadError::NamelessSelectorUnresolvable {
-                        reason: format!("{reason:?}"),
-                    }
-                }),
-            ),
+        match route {
+            // Issue #316: the query path's name test and refusal.
+            Route::Concrete(name) => {
+                Ok(name_accepts(name, &filter.name_matchers)?.then(discovery_query))
+            }
+            Route::Index | Route::Cache => Ok(Some(discovery_query())),
         }
     }
 
@@ -4473,33 +4356,23 @@ impl MetricsEngine {
             self.config.max_metric_fanout,
             self.config.max_cache_scan,
         );
-        let groups: Vec<MetricSeriesGroup> = match resolution {
-            MultiMetricResolution::Groups(groups) => groups.into_groups(),
-            MultiMetricResolution::Unresolvable { reason } => {
-                // Issue #96: a degraded/cold cache (cold / stale / out-of-
-                // window / regex-cache-full) no longer surfaces a named
-                // `422` on the discovery path — it defers to a bounded SQL
-                // probe over `metric_series`. Only the NAME matchers go to
-                // the probe (names-only superset cap, adjudicated); the
-                // label matchers apply in the downstream fetch.
-                return Ok(Some(DiscoveryQuery::Probe {
-                    name_matchers: filter.name_matchers.clone(),
-                    matchers: filter.matchers.clone(),
-                    reason,
-                }));
-            }
-            MultiMetricResolution::FanoutExceeded { matched, cap } => {
-                return Err(ReadError::QueryTooBroad(TooBroadReason::MetricFanout {
-                    matched,
-                    cap,
-                }));
-            }
-            MultiMetricResolution::ScanBudgetExceeded { cap, .. } => {
-                // NOT `Probe`: a warm-cache scan-budget breach is a
-                // genuinely too-broad query, not a degraded cache.
-                return Err(ReadError::QueryTooBroad(TooBroadReason::CacheScan { cap }));
-            }
-        };
+        let groups: Vec<MetricSeriesGroup> =
+            match multi_answer(resolution).map_err(ReadError::QueryTooBroad)? {
+                MultiAnswer::Groups(groups) => groups.into_groups(),
+                MultiAnswer::Unresolvable(reason) => {
+                    // Issue #96: a degraded/cold cache (cold / stale / out-of-
+                    // window / regex-cache-full) no longer surfaces a named
+                    // `422` on the discovery path — it defers to a bounded SQL
+                    // probe over `metric_series`. Only the NAME matchers go to
+                    // the probe (names-only superset cap, adjudicated); the
+                    // label matchers apply in the downstream fetch.
+                    return Ok(Some(DiscoveryQuery::Probe {
+                        name_matchers: filter.name_matchers.clone(),
+                        matchers: filter.matchers.clone(),
+                        reason,
+                    }));
+                }
+            };
         if groups.is_empty() {
             return Ok(None);
         }
@@ -4622,7 +4495,7 @@ impl MetricsEngine {
         let mut narrow_sqls: Vec<String> = Vec::with_capacity(effective.len());
         let mut wide: Vec<DiscoveryFilter> = Vec::new();
         for filter in &effective {
-            if !takes_plain_discovery_route(filter) {
+            if route(filter.metric_name.as_deref(), &filter.name_matchers) == Route::Cache {
                 wide.push(filter.clone());
                 continue;
             }
@@ -5146,20 +5019,6 @@ enum DiscoveryProjection {
     /// `SELECT DISTINCT metric_name …` — fetched as
     /// [`super::rows::MetricNameRow`] (issue #472).
     MetricNamesOnly,
-}
-
-/// `true` iff [`MetricsEngine::discovery_query_for`] resolves `filter` on
-/// the plain [`super::sql::discovery_query`] route — concrete-name or
-/// matcher-only — rather than the name-matcher/probe routes.
-///
-/// **One predicate, two readers:** `discovery_query_for` branches on this
-/// very function, so a caller that asks the question in advance
-/// ([`MetricsEngine::discovery_metric_names`]) and the function that
-/// answers it cannot disagree. Pure and cache-free on purpose — asking it
-/// costs no `PULSUS_PROMQL_MAX_CACHE_SCAN` budget, so no filter is resolved
-/// twice for one request.
-fn takes_plain_discovery_route(filter: &DiscoveryFilter) -> bool {
-    filter.metric_name.is_some() || filter.name_matchers.is_empty()
 }
 
 /// `filters` empty is Prometheus's "no `match[]`" contract (docs/api.md
@@ -5918,24 +5777,6 @@ pub(super) struct RollupTrace {
 
 /// A selector's fetched series and, for a routed selector, its trace.
 type FetchedWithTrace = (Vec<FetchedSeries>, Option<RollupTrace>);
-
-/// Issue #316: the 400 `bad_data` an uncompilable `__name__` regex earns,
-/// for the two concrete-name sites that evaluate name matchers in-process
-/// with nothing to delegate to. `None` when every name matcher compiles —
-/// the caller then keeps its degraded-cache `422`, which is what a screened
-/// (rather than invalid) pattern genuinely is.
-fn invalid_name_matcher_error(name_matchers: &[super::matcher::LabelMatcher]) -> Option<ReadError> {
-    super::re2_authority::first_invalid_regex_detail(&[name_matchers])
-        .map(|detail| ReadError::Promql(PromqlError::InvalidRegexMatcher { detail }))
-}
-
-/// Issue #635 part 3: whether a selector resolves in SQL through the label
-/// index rather than in the label cache — no concrete metric name and no
-/// `__name__` matcher. A `__name__` matcher is resolved against the
-/// cache's names.
-fn resolves_through_the_label_index(sel: &SelectorSpec) -> bool {
-    sel.metric_name.is_none() && sel.name_matchers.is_empty()
-}
 
 /// The order the fan-out answered in before issue #623, when its rows
 /// arrived by name: sorted names, then ascending IDs.
@@ -7937,7 +7778,12 @@ mod tests {
                 .remove(0)
         };
         for q in [r#"{job="api", status=~"5.."}"#, r#"{status=~"5.."}"#] {
-            assert!(resolves_through_the_label_index(&selector(q)), "{q}");
+            let sel = selector(q);
+            assert_eq!(
+                route(sel.metric_name.as_deref(), &sel.name_matchers),
+                Route::Index,
+                "{q}"
+            );
         }
         for q in [
             r#"{__name__=~"m_1.*", job="api"}"#,
@@ -7945,7 +7791,12 @@ mod tests {
             r#"up{job="api"}"#,
             r#"{__name__="up", job="api"}"#,
         ] {
-            assert!(!resolves_through_the_label_index(&selector(q)), "{q}");
+            let sel = selector(q);
+            assert_ne!(
+                route(sel.metric_name.as_deref(), &sel.name_matchers),
+                Route::Index,
+                "{q}"
+            );
         }
     }
 
