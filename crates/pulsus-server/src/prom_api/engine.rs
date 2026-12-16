@@ -65,10 +65,6 @@ async fn engine_for(
         Some(ms) => engine.with_lookback_ms(ms),
         None => engine,
     };
-    let engine = match options.request {
-        Some(request) => engine.with_request(request),
-        None => engine,
-    };
     let engine = match options.expiry_ms {
         Some(ms) => engine.with_request_expiry(ms),
         None => engine,
@@ -82,14 +78,10 @@ async fn engine_for(
 }
 
 /// What a request sets on its engine beyond the defaults: its
-/// `lookback_delta`, and (issues #778 and #810, a range request through the
-/// read cache) the whole request, by which every range evaluation of it is
-/// routed, so a cached answer's tail reads the level its whole request
-/// reads.
+/// `lookback_delta`, and the switches below.
 #[derive(Debug, Clone, Default)]
 pub(super) struct EngineOptions {
     pub(super) lookback_ms: Option<i64>,
-    pub(super) request: Option<pulsus_read::MetricQueryParams>,
     /// Issue #917: the request may be answered from this server's memory.
     pub(super) recent: bool,
     /// Issue #917: when the request's deadline passes, in unix
@@ -105,7 +97,6 @@ impl From<Option<i64>> for EngineOptions {
     fn from(lookback_ms: Option<i64>) -> Self {
         EngineOptions {
             lookback_ms,
-            request: None,
             recent: false,
             expiry_ms: None,
             explain_only: false,

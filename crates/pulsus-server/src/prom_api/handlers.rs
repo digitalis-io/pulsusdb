@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
+use pulsus_read::metrics::WholeRequest;
 use pulsus_read::metrics::read_cache;
 use pulsus_read::{Access, DataWindow, DiscoveryFilter, MetricQueryParams, MetricsEngine};
 
@@ -428,7 +429,6 @@ async fn run_query(
     }
     let engine_options = EngineOptions {
         lookback_ms,
-        request: None,
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
@@ -559,29 +559,28 @@ fn with_read_cache_headers(
     res
 }
 
-/// Issue #778: the read cache's view of the range request `p`, with the
-/// label cache read with `access` (issue #914: `Preview` registers no
-/// tenant).
-#[allow(clippy::too_many_arguments)]
+/// Issue #778: the read cache's view of the range request `whole`, compiled
+/// once (issue #989 step 2.2), with the label cache read with `access`
+/// (issue #914: `Preview` registers no tenant).
 fn range_request<'a>(
     state: &AppState,
     engine: &MetricsEngine,
     cache: &read_cache::ReadCache,
     tenant: &Tenant,
-    expr: &Expr,
     query: &'a str,
-    p: &MetricQueryParams,
+    whole: &WholeRequest,
     access: Access,
 ) -> Result<read_cache::RangeRequest<'a>, ApiError> {
-    let facts = engine.plan_facts(expr, p)?;
+    let p = whole.params();
+    let facts = whole.facts()?;
     let key = read_cache::CacheKey::new(
         tenant.clone(),
         query,
         p,
         engine.lookback_ms(),
-        engine.resolution_ms(p),
+        whole.resolution_ms(),
     )
-    .with_levels_id(engine.levels_id());
+    .with_levels_id(whole.levels_id());
     let now = cache.now_ms();
     Ok(read_cache::RangeRequest {
         key,
@@ -616,9 +615,6 @@ async fn run_explain_only(
     let range = p.step_ms > 0;
     let engine_options = EngineOptions {
         lookback_ms,
-        // The tail is routed by its whole request, as `answer_range_on`
-        // does.
-        request: range.then(|| p.clone()),
         recent: false,
         expiry_ms: Some(expiry_ms),
         explain_only: true,
@@ -628,6 +624,7 @@ async fn run_explain_only(
     let (answer, read_cache_label) = with_engine(state, engine_options, |engine| {
         let cache = cache.clone();
         async move {
+            let whole = engine.compile_whole(expr, p);
             let mut eval_p = p.clone();
             let mut label = None;
             let mut peer_miss = false;
@@ -637,9 +634,8 @@ async fn run_explain_only(
                     &engine,
                     &cache,
                     tenant,
-                    expr,
                     query,
-                    p,
+                    &whole,
                     Access::Preview,
                 )?;
                 let preview = read_cache::preview_range(&cache, &req);
@@ -664,7 +660,14 @@ async fn run_explain_only(
                 }
             }
             let mut answer = engine
-                .query_explain_only(tenant, expr, &eval_p, state.recent.as_ref(), stats)
+                .query_explain_only_whole(
+                    tenant,
+                    expr,
+                    &whole,
+                    &eval_p,
+                    state.recent.as_ref(),
+                    stats,
+                )
                 .await?;
             if peer_miss {
                 answer
@@ -729,7 +732,6 @@ async fn run_range_query(
     let recent = !opts.stats_requested;
     let engine_options = EngineOptions {
         lookback_ms,
-        request: Some(p.clone()),
         recent,
         expiry_ms: Some(expiry_ms),
         explain_only: false,
@@ -738,17 +740,8 @@ async fn run_range_query(
         let cache = std::sync::Arc::clone(&cache);
         async move {
             engine.set_query_text(query);
-            let req = range_request(
-                state,
-                &engine,
-                &cache,
-                tenant,
-                expr,
-                query,
-                p,
-                Access::Serve,
-            )?;
             let whole = engine.compile_whole(expr, p);
+            let req = range_request(state, &engine, &cache, tenant, query, &whole, Access::Serve)?;
             let answer =
                 read_cache::answer_range_on(&cache, &engine, tenant, expr, &whole, req).await?;
             Ok((answer, engine.recent_outcome(), engine.evaluated()))

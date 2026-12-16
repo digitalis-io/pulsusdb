@@ -1251,9 +1251,11 @@ mod split_lookup {
         let e = engine_over(&a, c, metrics_config()).await;
         let expr = pulsus_promql::parse(r#"{job="x"}"#).expect("parses");
         let p = instant(T);
+        let whole = e.compile_whole(&expr, &p);
         let front = e.compile_front(
             &t,
             &expr,
+            &whole,
             &p,
             super::super::compiled::MemoryMode::Serve(&route),
         );

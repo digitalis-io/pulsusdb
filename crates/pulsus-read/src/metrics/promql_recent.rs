@@ -126,11 +126,11 @@ impl Outcome {
 
 /// Issue #989 step 2.1: how the memory route ended an evaluation the
 /// compile found a candidate.
-pub(super) enum Recent<'q> {
+pub(super) enum Recent {
     /// Answered from memory: the result, its annotations and plan facts.
     Served(QueryResult, Annotations, PlanFacts),
     /// Declined: the plan goes on to storage.
-    Declined(super::compiled::Planned<'q>),
+    Declined(super::compiled::Planned),
 }
 
 /// Issue #914: what the memory route would do with an explain-only request.
@@ -1212,15 +1212,15 @@ impl MetricsEngine {
     /// counted with its outcome under its kind; `Err` is the answer too, with
     /// no statement sent: a refusal, a merge or evaluation error, or the
     /// client gone.
-    pub(super) async fn recent_eval<'q>(
+    pub(super) async fn recent_eval(
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
-        planned: super::compiled::Planned<'q>,
+        planned: super::compiled::Planned,
         kind: Kind,
         pre: Prechecked,
         query: &str,
-    ) -> Result<Recent<'q>, ReadError> {
+    ) -> Result<Recent, ReadError> {
         let mut held = Some(planned);
         match self
             .recent_eval_in(route, tenant, &mut held, kind, pre, query)
@@ -1240,7 +1240,7 @@ impl MetricsEngine {
         &self,
         route: &Arc<RecentRoute>,
         tenant: &Tenant,
-        held: &mut Option<super::compiled::Planned<'_>>,
+        held: &mut Option<super::compiled::Planned>,
         kind: Kind,
         pre: Prechecked,
         query: &str,
@@ -1714,7 +1714,7 @@ impl MetricsEngine {
         // evaluation returns. Each range step adds what it allocated to the
         // merged series' bytes, and the evaluation stops at the next step
         // once they pass the limit.
-        let plan_facts = super::exec::plan_facts_of(plan);
+        let plan_facts = held.as_ref().expect("the compiled plan").facts();
         let plan = held.take().expect("the compiled plan").plan;
         let bound = ByteBound::new(merged, route.warn_bytes(), limit);
         let hook = self.recent_eval_hook.clone();

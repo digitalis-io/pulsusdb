@@ -136,7 +136,7 @@ pub(crate) fn counter_rounding(
 /// Stage R: the routing of `plan`, the evaluated grid `grid`'s plan, which
 /// it rounds or sets at the lattice's ranges in place.
 pub(super) fn decide(
-    planned: &Planned<'_>,
+    planned: &Planned,
     grid: &MetricQueryParams,
     plan: &mut QueryPlan,
     experimental: bool,

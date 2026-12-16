@@ -1,14 +1,20 @@
 //! Issue #989 step 2.1: one evaluated grid compiles once: one planner
 //! call, one level-list read, one range width, the memory route's verdict
-//! before its slot, the clock, and stage R ([`super::route`]).
+//! before its slot, the clock, and stage R ([`super::route`]). Step 2.2: a
+//! range request compiles once before the read cache chooses
+//! ([`WholeRequest`]); its key, its plan facts and every evaluation of it
+//! read that one compile.
 
-use std::sync::Arc;
+use std::cell::OnceCell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pulsus_model::Tenant;
 use pulsus_promql::parser::Expr;
 use pulsus_promql::{Annotations, PromqlError, QueryPlan};
 
-use super::exec::{MetricQueryParams, MetricsEngine, PlanFacts, QueryFacts};
+use super::exec::{
+    ExplainOnly, MetricQueryParams, MetricsEngine, PlanFacts, QueryFacts, ReadMix, plan_facts_of,
+};
 use super::labels::Access;
 use super::promql_recent::{Decline, Kind, Outcome, Prechecked, RecentRoute};
 use super::rollup::Levels;
@@ -49,26 +55,33 @@ pub(super) struct Front<'q> {
     /// The route the evaluation tries the verdict on: set only when the
     /// compile was asked to serve (`MemoryMode::Serve`).
     pub serving: Option<&'q Arc<RecentRoute>>,
-    pub planned: Result<Planned<'q>, ReadError>,
+    pub planned: Result<Planned, ReadError>,
 }
 
 /// The one plan of an evaluated grid and the routing inputs read with it.
-pub(super) struct Planned<'q> {
-    /// The whole request (issue #810, D14), else the evaluated grid.
-    #[allow(dead_code)] // the width is chosen from it; step 2.2 reads it
-    pub whole: &'q MetricQueryParams,
+pub(super) struct Planned {
     /// The planner's output; never rounded.
     pub plan: QueryPlan,
-    /// The one level-list read; `None` with no levels.
+    /// The plan's facts, computed the first time they are asked for, or
+    /// carried from the whole request that computed them.
+    facts: OnceCell<PlanFacts>,
+    /// The whole request's level-list read; `None` with no levels.
     pub levels: Option<Arc<Levels>>,
     /// The request's kind, as `Front.kind`: stage R reads it.
     pub kind: Kind,
-    /// The range width the whole request's span chooses on the grid's step;
+    /// The range width the whole request's span chooses on its step;
     /// `None` for an instant request.
     pub width: Option<i64>,
     /// Issue #18: the request grid's routing: an instant query's by its
     /// smallest selector range (issue #810, D5), else `width`.
     pub grid_routing: Option<(Arc<Levels>, i64)>,
+}
+
+impl Planned {
+    /// The plan's facts, computed at most once.
+    pub(super) fn facts(&self) -> PlanFacts {
+        *self.facts.get_or_init(|| plan_facts_of(&self.plan))
+    }
 }
 
 /// One evaluated grid, compiled.
@@ -78,17 +91,36 @@ pub(super) struct CompiledQuery<'q> {
     pub now_ms: i64,
     /// The planned plan: the routing-off view (D9).
     pub raw_plan: QueryPlan,
+    /// `raw_plan`'s facts, carried from [`Planned`].
+    facts: OnceCell<PlanFacts>,
     /// `raw_plan`, rounded or ranged at the lattice by stage R.
     pub plan: QueryPlan,
     pub route: Route,
 }
 
+impl CompiledQuery<'_> {
+    /// `raw_plan`'s facts, computed at most once.
+    pub(super) fn facts(&self) -> PlanFacts {
+        *self.facts.get_or_init(|| plan_facts_of(&self.raw_plan))
+    }
+}
+
 /// A request compiled once, before the read cache chooses (design part 1
-/// §4.2). TESTS-FIRST STUB: today's behaviour; it keeps no plan.
+/// §4.2): its one plan, that plan's facts and one level-list snapshot. The
+/// read cache's key, its decision and every evaluation of the request (the
+/// whole request, or a tail) read them.
 pub struct WholeRequest {
     params: MetricQueryParams,
-    facts: Result<PlanFacts, PromqlError>,
+    /// The one plan, taken by the first compile of its grid.
+    plan: Mutex<Option<Result<QueryPlan, PromqlError>>>,
+    /// Computed from `plan` the first time they are asked for.
+    facts: OnceLock<PlanFacts>,
+    /// The one level-list snapshot; `None` with no levels.
+    levels: Option<Arc<Levels>>,
+    /// The range width the whole request's span chooses: the key's and
+    /// every range evaluation's.
     width: Option<i64>,
+    /// The identity of `levels`.
     levels_id: u64,
 }
 
@@ -97,17 +129,60 @@ impl WholeRequest {
         &self.params
     }
 
+    /// The facts the read cache decides on, computed once from the held
+    /// plan; the planning error as the planner gave it. Asked before the
+    /// request is evaluated: the evaluation takes the plan.
     pub fn facts(&self) -> Result<PlanFacts, ReadError> {
-        self.facts.clone().map_err(ReadError::from)
+        if let Some(facts) = self.facts.get() {
+            return Ok(*facts);
+        }
+        let plan = self.plan.lock().unwrap_or_else(|p| p.into_inner());
+        match plan
+            .as_ref()
+            .expect("facts are asked before the plan is taken")
+        {
+            Ok(plan) => Ok(*self.facts.get_or_init(|| plan_facts_of(plan))),
+            Err(e) => Err(ReadError::from(e.clone())),
+        }
     }
 
+    /// The range width the read cache keys on; `None` raw.
     pub fn resolution_ms(&self) -> Option<i64> {
         self.width
     }
 
+    /// Issue #810 (D14): the identity of the level list the request reads,
+    /// a hash of each level's width, switch point and table, the counter
+    /// bucket count and the shard count; `0` with no levels.
     pub fn levels_id(&self) -> u64 {
         self.levels_id
     }
+
+    /// The whole request's plan, with its facts if already computed, when
+    /// `grid` is the whole request; else `None`. The plan is taken either
+    /// way, so a tail's compile frees it before planning the tail.
+    fn take_plan_for(
+        &self,
+        grid: &MetricQueryParams,
+    ) -> Option<(Result<QueryPlan, PromqlError>, Option<PlanFacts>)> {
+        let plan = self.plan.lock().unwrap_or_else(|p| p.into_inner()).take();
+        plan.filter(|_| *grid == self.params)
+            .map(|plan| (plan, self.facts.get().copied()))
+    }
+}
+
+/// Issue #810 (D14): [`WholeRequest::levels_id`] of `levels`.
+fn levels_id(levels: Option<&Levels>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(lv) = levels else {
+        return 0;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for l in &lv.levels {
+        (l.res_ms, l.from_ms, &l.table).hash(&mut h);
+    }
+    (lv.counter_buckets, lv.shards).hash(&mut h);
+    h.finish().max(1)
 }
 
 /// The only planner call in the metrics read path.
@@ -123,44 +198,108 @@ pub(super) fn plan_query(
 }
 
 impl MetricsEngine {
-    /// The first pass of `expr` over `p`: its plan, the routing inputs and
-    /// the memory route's verdict before its slot.
+    /// `expr` over `grid`, planned with this engine's settings.
+    fn plan(&self, expr: &Expr, grid: &MetricQueryParams) -> Result<QueryPlan, PromqlError> {
+        plan_query(
+            expr,
+            grid,
+            self.config.experimental_functions,
+            self.lookback_ms,
+        )
+    }
+
+    /// `expr` over `p`, compiled once: its plan and one read of the level
+    /// slot. The only reader of the level slot in the metrics read path.
+    pub fn compile_whole(&self, expr: &Expr, p: &MetricQueryParams) -> WholeRequest {
+        let levels = self
+            .rollup_levels
+            .as_ref()
+            .and_then(|slot| slot.get())
+            .filter(|l| !l.levels.is_empty());
+        let width = levels.as_ref().and_then(|lv| {
+            super::rollup::resolution_for_span(p.end_ms - p.start_ms, p.step_ms, lv)
+        });
+        WholeRequest {
+            params: p.clone(),
+            plan: Mutex::new(Some(self.plan(expr, p))),
+            facts: OnceLock::new(),
+            levels_id: levels_id(levels.as_deref()),
+            levels,
+            width,
+        }
+    }
+
+    /// Evaluates `grid` (the whole request, or a read cache tail) of
+    /// `whole`, with what it charged.
+    pub async fn query_whole(
+        &self,
+        tenant: &Tenant,
+        expr: &Expr,
+        whole: &WholeRequest,
+        grid: &MetricQueryParams,
+    ) -> Result<(QueryResult, Annotations, QueryFacts), ReadError> {
+        let mut facts = QueryFacts {
+            charged_samples: 0,
+            plan: PlanFacts {
+                shape_allowed: false,
+                oldest_input_ms: i64::MAX,
+                reach_ms: 0,
+            },
+            reads: ReadMix::Unrouted,
+            raw: false,
+        };
+        let front = self.compile_front(tenant, expr, whole, grid, self.memory_mode(None));
+        let (result, annotations) = self
+            .query_inner_facts(tenant, front, None, Some(&mut facts))
+            .await?;
+        Ok((result, annotations, facts))
+    }
+
+    /// Issue #914: the statements `grid` of `whole` would send first, none
+    /// sent, sorted by text, with the memory route's verdict when `route`
+    /// is given.
+    pub async fn query_explain_only_whole(
+        &self,
+        tenant: &Tenant,
+        expr: &Expr,
+        whole: &WholeRequest,
+        grid: &MetricQueryParams,
+        route: Option<&Arc<RecentRoute>>,
+        stats: bool,
+    ) -> Result<ExplainOnly, ReadError> {
+        let mode = route.map_or(MemoryMode::Off, |route| MemoryMode::Preview {
+            route,
+            stats,
+        });
+        let front = self.compile_front(tenant, expr, whole, grid, mode);
+        self.explain_only_front(tenant, front).await
+    }
+
+    /// The first pass of `grid` of `whole`: its plan, the routing inputs
+    /// and the memory route's verdict before its slot. The plan is the
+    /// whole request's when `grid` is the whole request, else `grid`'s own.
     pub(super) fn compile_front<'q>(
         &'q self,
         tenant: &Tenant,
         expr: &Expr,
-        p: &'q MetricQueryParams,
+        whole: &WholeRequest,
+        grid: &'q MetricQueryParams,
         mode: MemoryMode<'q>,
     ) -> Front<'q> {
-        self.compile_front_as(tenant, expr, self.request.as_ref(), p, mode)
-    }
-
-    /// TESTS-FIRST STUB: [`MetricsEngine::compile_front`] with `request` as
-    /// the whole request.
-    pub(super) fn compile_front_as<'q>(
-        &'q self,
-        tenant: &Tenant,
-        expr: &Expr,
-        request: Option<&'q MetricQueryParams>,
-        p: &'q MetricQueryParams,
-        mode: MemoryMode<'q>,
-    ) -> Front<'q> {
-        let kind = Kind::of(p.step_ms);
-        let planned = plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        )
-        .map(|plan| self.planned(request, p, kind, plan))
-        .map_err(ReadError::from);
+        let kind = Kind::of(grid.step_ms);
+        let (plan, facts) = whole
+            .take_plan_for(grid)
+            .unwrap_or_else(|| (self.plan(expr, grid), None));
+        let planned = plan
+            .map(|plan| Self::planned(whole, kind, plan, facts))
+            .map_err(ReadError::from);
         let serving = match mode {
             MemoryMode::Serve(route) => Some(route),
             MemoryMode::Off | MemoryMode::Preview { .. } => None,
         };
-        let memory = self.memory_gate(tenant, p, kind, &planned, mode);
+        let memory = self.memory_gate(tenant, grid, kind, &planned, mode);
         Front {
-            grid: p,
+            grid,
             kind,
             memory,
             serving,
@@ -168,26 +307,15 @@ impl MetricsEngine {
         }
     }
 
-    /// The level list, read once, and the widths chosen from it.
-    fn planned<'q>(
-        &'q self,
-        request: Option<&'q MetricQueryParams>,
-        p: &'q MetricQueryParams,
+    /// The routing inputs, from the whole request's level list and width.
+    fn planned(
+        whole: &WholeRequest,
         kind: Kind,
         plan: QueryPlan,
-    ) -> Planned<'q> {
-        let levels = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty());
-        let whole = request.unwrap_or(p);
-        let width = levels
-            .as_ref()
-            .filter(|_| kind == Kind::Range)
-            .and_then(|lv| {
-                super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)
-            });
+        facts: Option<PlanFacts>,
+    ) -> Planned {
+        let levels = whole.levels.clone();
+        let width = whole.width.filter(|_| kind == Kind::Range);
         let grid_routing = levels.as_ref().and_then(|lv| {
             let res = if kind == Kind::Instant {
                 super::rollup::instant_resolution(&plan, lv)
@@ -197,8 +325,8 @@ impl MetricsEngine {
             res.map(|res| (Arc::clone(lv), res))
         });
         Planned {
-            whole,
             plan,
+            facts: facts.map_or_else(OnceCell::new, OnceCell::from),
             levels,
             kind,
             width,
@@ -212,7 +340,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         p: &MetricQueryParams,
         kind: Kind,
-        planned: &Result<Planned<'_>, ReadError>,
+        planned: &Result<Planned, ReadError>,
         mode: MemoryMode<'_>,
     ) -> MemoryGate {
         let (route, preview, stats) = match mode {
@@ -268,7 +396,7 @@ impl MetricsEngine {
     pub(super) fn compile<'q>(
         &self,
         grid: &'q MetricQueryParams,
-        planned: Planned<'q>,
+        planned: Planned,
     ) -> CompiledQuery<'q> {
         let now_ms = self.now_ms();
         let mut plan = planned.plan.clone();
@@ -283,74 +411,10 @@ impl MetricsEngine {
             grid,
             now_ms,
             raw_plan: planned.plan,
+            facts: planned.facts,
             plan,
             route,
         }
-    }
-
-    /// TESTS-FIRST STUB: plans `p` and reads the level slot for the width
-    /// and the identity, as today's handler does; keeps no plan.
-    pub fn compile_whole(&self, expr: &Expr, p: &MetricQueryParams) -> WholeRequest {
-        let facts = plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        )
-        .map(|plan| super::exec::plan_facts_of(&plan));
-        WholeRequest {
-            params: p.clone(),
-            facts,
-            width: self.resolution_ms(p),
-            levels_id: self.levels_id(),
-        }
-    }
-
-    /// TESTS-FIRST STUB: [`MetricsEngine::query_with_facts`] over `grid`
-    /// with `whole`'s params as the request.
-    pub async fn query_whole(
-        &self,
-        tenant: &Tenant,
-        expr: &Expr,
-        whole: &WholeRequest,
-        grid: &MetricQueryParams,
-    ) -> Result<(QueryResult, Annotations, QueryFacts), ReadError> {
-        let mut facts = QueryFacts {
-            charged_samples: 0,
-            plan: PlanFacts {
-                shape_allowed: false,
-                oldest_input_ms: i64::MAX,
-                reach_ms: 0,
-            },
-            reads: super::exec::ReadMix::Unrouted,
-            raw: false,
-        };
-        let front = self.compile_front_as(
-            tenant,
-            expr,
-            Some(whole.params()),
-            grid,
-            self.memory_mode(None),
-        );
-        let (result, annotations) = self
-            .query_inner_facts(tenant, front, None, Some(&mut facts))
-            .await?;
-        Ok((result, annotations, facts))
-    }
-
-    /// TESTS-FIRST STUB: [`MetricsEngine::query_explain_only`] over `grid`
-    /// with `whole`'s params as the request.
-    pub async fn query_explain_only_whole(
-        &self,
-        tenant: &Tenant,
-        expr: &Expr,
-        whole: &WholeRequest,
-        grid: &MetricQueryParams,
-        route: Option<&Arc<RecentRoute>>,
-        stats: bool,
-    ) -> Result<super::exec::ExplainOnly, ReadError> {
-        self.query_explain_only_as(tenant, expr, Some(whole.params()), grid, route, stats)
-            .await
     }
 
     /// The clock a compile reads.
@@ -544,7 +608,13 @@ mod tests {
             ("handlers.rs", &handlers, 1),
             ("engine.rs", &engine, 1),
         ] {
-            expect(file, lines, ".rollup_levels", want);
+            // A read of the slot field; `with_rollup_levels` sets it.
+            let reads = count(lines, ".rollup_levels") - count(lines, ".rollup_levels = ");
+            if reads != want {
+                failures.borrow_mut().push(format!(
+                    "{file}: `.rollup_levels` reads {reads}, want {want}"
+                ));
+            }
         }
         for token in [
             "fn with_request(",
@@ -739,9 +809,10 @@ mod tests {
         assert!(failures.is_empty(), "U2-10:\n{}", failures.join("\n"));
     }
 
-    /// U2-10 (b): the lines naming a kind on 0fbee739.
+    /// U2-10 (b): the lines naming a kind on 0fbee739; step 2.2 moved the
+    /// width's line.
     const KIND_LINES: &[&str] = &[
-        "metrics/compiled.rs: .filter(|_| kind == Kind::Range)",
+        "metrics/compiled.rs: let width = whole.width.filter(|_| kind == Kind::Range);",
         "metrics/compiled.rs: let res = if kind == Kind::Instant {",
         "metrics/exec.rs: && kind == Kind::Instant",
         "metrics/exec.rs: Some(b) if kind == Kind::Range => answered_through(result, b),",
@@ -758,11 +829,12 @@ mod tests {
         "metrics/route.rs: Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),",
         "metrics/route.rs: if kind != Kind::Range",
     ];
-    /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739.
+    /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739; step
+    /// 2.2 moved the kind's and the width's lines.
     const STEP_LINES: &[&str] = &[
         "metrics/compile.rs: step_ns: Some(params.step_ms.saturating_mul(1_000_000)),",
-        "metrics/compiled.rs: let kind = Kind::of(p.step_ms);",
-        "metrics/compiled.rs: super::rollup::resolution_for_span(whole.end_ms - whole.start_ms, p.step_ms, lv)",
+        "metrics/compiled.rs: let kind = Kind::of(grid.step_ms);",
+        "metrics/compiled.rs: super::rollup::resolution_for_span(p.end_ms - p.start_ms, p.step_ms, lv)",
         "metrics/exec.rs: (self.start_ms, self.end_ms, self.step_ms) == (other.start_ms, other.end_ms, other.step_ms)",
         "metrics/exec.rs: let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
