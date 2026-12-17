@@ -732,10 +732,22 @@ mod tests {
         );
         let run_push = blocks(exec, &fn_named(&["run_push"]));
         for (i, l) in exec.iter().enumerate() {
-            // Every rule the line names, not only its first (review r2).
+            // Every rule the line names, not only its first (review r2),
+            // must be a pattern: its own arm's `=>` follows, with no
+            // statement between, so a nested `match`'s later arrow does not
+            // count (review r3).
+            let pattern = |rest: &str| {
+                rest.find("=>").is_some_and(|arrow| {
+                    let head = &rest[..arrow];
+                    !head.contains(';')
+                        && !head.contains("match ")
+                        && !head.contains("let ")
+                        && !head.replace("==", "").contains('=')
+                })
+            };
             if within(&run_push, i)
                 && l.match_indices("ChargeRule::")
-                    .any(|(at, _)| !l[at..].contains("=>"))
+                    .any(|(at, _)| !pattern(&l[at..]))
             {
                 failures.push(format!("(f) `run_push` builds a rule: `{}`", l.trim()));
             }
@@ -833,6 +845,31 @@ mod tests {
         assert!(!taken::is_registered(budget), "released when dropped");
         taken::row(budget);
         assert_eq!(probe.drained(), 0, "a later row counts for no probe");
+    }
+
+    /// Review r3: two drains on one budget. When one exits, the other's next
+    /// row still counts; the entry goes when the last exits.
+    #[tokio::test]
+    async fn two_drains_on_one_budget_count_until_the_last_exits() {
+        use super::super::exec::StatementProbe;
+        let probe = StatementProbe::new();
+        let budget = (std::sync::Arc::as_ptr(&probe) as usize) ^ 0x3c3c;
+        let (first, second) =
+            tokio::join!(InFlight::enter(Some(&probe)), InFlight::enter(Some(&probe)));
+        // Each drain's token is dropped in place, by `= None`, as a drain's
+        // token drops with its future.
+        let mut first = Some(first);
+        let mut second = Some(second);
+        taken::register_drain(first.as_ref().expect("the first drain"), budget);
+        taken::register_drain(second.as_ref().expect("the second drain"), budget);
+        first = None;
+        assert!(first.is_none());
+        assert!(taken::is_registered(budget), "the survivor's entry stays");
+        taken::row(budget);
+        assert_eq!(probe.drained(), 1, "the survivor's next row counts");
+        second = None;
+        assert!(second.is_none());
+        assert!(!taken::is_registered(budget), "gone after the last drain");
     }
 
     /// **T5-1**: each rule's classes and charges, row by row, as the base
