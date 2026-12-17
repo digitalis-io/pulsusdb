@@ -25,9 +25,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, QuerySettings, Row};
-use pulsus_read::metrics::rollup::{
-    RoutedFetch, RoutedRow, RoutedTables, RoutedWindow, routed_fetch,
-};
+use pulsus_read::metrics::rollup::{RoutedRow, RoutedTables, RoutedWindow, routed_fetch};
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 
@@ -2777,7 +2775,7 @@ async fn a_routed_read_skips_last_sample_rows() {
             shard: "1",
         };
         let list = format!("toUInt128('{fp}')");
-        let (sql, by_ids) = routed_fetch(
+        let routed = routed_fetch(
             &tenant,
             &tables,
             "m",
@@ -2785,12 +2783,17 @@ async fn a_routed_read_skips_last_sample_rows() {
                 level: (lo, hi),
                 raw: (lo, hi),
             },
-            RoutedFetch::Gated { others: &[] },
-            Some(&list),
-            "SELECT toUInt128(0) WHERE 0",
+            &[],
+            Some(list),
+            "SELECT toUInt128(0) WHERE 0".to_string(),
             pulsus_read::MAX_QUERY_TEXT_BYTES,
         );
-        assert!(!by_ids, "the statement names its one series by the list");
+        assert_eq!(
+            routed.named.as_ref().labels_from(),
+            pulsus_read::metrics::names::LabelSource::List,
+            "the statement names its one series by the list"
+        );
+        let sql = routed.sql;
         let mut stream = client
             .query_stream::<RoutedRow>(&sql, &QuerySettings::new().set("log_comment", &comment))
             .await

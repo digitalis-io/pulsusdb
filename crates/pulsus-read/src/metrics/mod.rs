@@ -275,6 +275,31 @@ pub(crate) mod t6_4 {
     /// Each `(site, text)` against `pins`; an unpinned site prints its
     /// text as a pin row.
     pub(crate) fn check(texts: &[(&str, String)], pins: &[(&str, &str)]) {
+        let mut failures = text_failures(texts, pins);
+        for (site, text) in texts {
+            if text.capacity() != text.len() {
+                failures.push(format!(
+                    "{site}: capacity {} for length {}",
+                    text.capacity(),
+                    text.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T6-4:\n{}", failures.join("\n"));
+    }
+
+    /// [`check`]'s text comparison alone, for texts not built at their
+    /// exact length (issue #989 step 6.2b: an explain's stages). Every pin
+    /// is a text, and every text has its pin.
+    pub(crate) fn check_text(texts: &[(&str, String)], pins: &[(&str, &str)]) {
+        let mut failures = text_failures(texts, pins);
+        if texts.len() != pins.len() {
+            failures.push(format!("{} texts, {} pins", texts.len(), pins.len()));
+        }
+        assert!(failures.is_empty(), "texts:\n{}", failures.join("\n"));
+    }
+
+    fn text_failures(texts: &[(&str, String)], pins: &[(&str, &str)]) -> Vec<String> {
         let mut failures = Vec::new();
         for (site, text) in texts {
             match pins.iter().find(|(s, _)| s == site) {
@@ -287,15 +312,8 @@ pub(crate) mod t6_4 {
                     failures.push(format!("{site}: no pin"));
                 }
             }
-            if text.capacity() != text.len() {
-                failures.push(format!(
-                    "{site}: capacity {} for length {}",
-                    text.capacity(),
-                    text.len()
-                ));
-            }
         }
-        assert!(failures.is_empty(), "T6-4:\n{}", failures.join("\n"));
+        failures
     }
 }
 
