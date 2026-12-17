@@ -2323,6 +2323,97 @@ LIMIT 50001"
         }
     }
 
+    /// **T6-4** (issue #989 step 6.1), sql.rs's sites S1–S9 for tenant `t2`:
+    /// each text equals the base's, at its exact length.
+    #[test]
+    fn t6_4_sql_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let window = DataWindow {
+            start_ms: 1_792_368_000_000,
+            end_ms: 1_792_371_599_999,
+        };
+        let api = DiscoveryFilter {
+            metric_name: Some("m".to_string()),
+            name_matchers: vec![],
+            matchers: vec![eq("job", "api")],
+        };
+        let filters = std::slice::from_ref(&api);
+        let t = exemplar_tables(false);
+        let (lo, hi) = (1_792_368_000_050, 1_792_371_599_594);
+        check(
+            &[
+                ("S1", label_index_build_query(&t2, "metric_labels", 0, 1)),
+                ("S2", label_index_feed_query(&t2, "metric_landing", 0, 0, 0)),
+                (
+                    "S3",
+                    series_labels_by_fingerprint(
+                        &t2,
+                        "metric_labels",
+                        &["up".to_string()],
+                        "SELECT fingerprint FROM ids",
+                    ),
+                ),
+                (
+                    "S4",
+                    nameless_series_labels(&t2, "metric_labels", "IDS", 50_000),
+                ),
+                (
+                    "S5",
+                    metadata_query(&t2, "metric_metadata", Some("m"), Some(1), Some(2)),
+                ),
+                ("S6", exemplar_count_query(&t2, t, filters, window)),
+                ("S7", exemplar_rows_query(&t2, t, filters, window, lo, hi)),
+                (
+                    "S8",
+                    exemplar_thinned_query(&t2, t, filters, window, lo, hi, 100),
+                ),
+                ("S9", exemplar_series_query(&t2, t, "1,2,3")),
+            ],
+            T6_4_SQL,
+        );
+    }
+
+    /// T6-4: sql.rs's texts on the base (ddc06311).
+    const T6_4_SQL: &[(&str, &str)] = &[
+        (
+            "S1",
+            "SELECT fingerprint, metric_name, last_seen AS bucket_ms, labels\nFROM metric_labels\nWHERE org_id = 't2'\n  AND last_seen >= 0\n  AND first_seen <= 1",
+        ),
+        (
+            "S2",
+            "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\nFROM metric_landing\nWHERE kind = 2\n  AND org_id = 't2'\n  AND received_ms >= 0\n  AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= 0\n    OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= 0 AND if(kind = 2, intDiv(received_ms, 60000), 0) <= 0))\n  AND (received_ms >= 0 OR received_ms < 0)",
+        ),
+        (
+            "S3",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('up')\n    AND fingerprint IN (\nSELECT fingerprint FROM ids\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S4",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND fingerprint IN (\nIDS\n    )\n)\nGROUP BY fingerprint\nLIMIT 50001",
+        ),
+        (
+            "S5",
+            "SELECT metric_name, metric_type, help, unit\nFROM metric_metadata\nWHERE org_id = 't2'\n  AND metric_name = 'm'\n  AND metric_name IN (SELECT metric_name FROM metric_metadata WHERE org_id = 't2' AND metric_name = 'm' GROUP BY metric_name ORDER BY metric_name LIMIT 1)\nGROUP BY metric_name, metric_type, help, unit\nORDER BY metric_name, metric_type, help, unit\nLIMIT 2 BY metric_name",
+        ),
+        (
+            "S6",
+            "SELECT count() AS n, min(unix_milli) AS lo, max(unix_milli) AS hi\nFROM metric_exemplars\nWHERE org_id = 't2'\n  AND unix_milli >= 1792368000000 AND unix_milli <= 1792371599999\n  AND (fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-10-19' AND '2026-10-19'\n  AND bitAnd(hours, multiIf(day = '2026-10-19' AND day = '2026-10-19', 1, day = '2026-10-19', 16777215, day = '2026-10-19', 1, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND metric_name = 'm'\n      AND JSONExtractString(labels, 'job') = 'api'\n  )\n))",
+        ),
+        (
+            "S7",
+            "SELECT fingerprint, unix_milli, value, trace_id, span_id, labels\nFROM metric_exemplars\nWHERE org_id = 't2'\n  AND unix_milli >= 1792368000050 AND unix_milli <= 1792371599594\n  AND (fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-10-19' AND '2026-10-19'\n  AND bitAnd(hours, multiIf(day = '2026-10-19' AND day = '2026-10-19', 1, day = '2026-10-19', 16777215, day = '2026-10-19', 1, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND metric_name = 'm'\n      AND JSONExtractString(labels, 'job') = 'api'\n  )\n))\nGROUP BY fingerprint, unix_milli, value, trace_id, span_id, labels\nORDER BY fingerprint, unix_milli, value, trace_id, span_id, labels\nLIMIT 100001",
+        ),
+        (
+            "S8",
+            "SELECT e.1 AS fingerprint, e.2 AS unix_milli, e.3 AS value, e.4 AS trace_id, e.5 AS span_id, e.6 AS labels\nFROM (\n  SELECT intDiv(unix_milli, 100) AS slice,\n         argMin(tuple(fingerprint, unix_milli, value, trace_id, span_id, labels),\n                tuple(-value, unix_milli, fingerprint, trace_id, span_id, labels)) AS e\n  FROM metric_exemplars\n  WHERE org_id = 't2'\n    AND unix_milli >= 1792368000050 AND unix_milli <= 1792371599594\n    AND (fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-10-19' AND '2026-10-19'\n  AND bitAnd(hours, multiIf(day = '2026-10-19' AND day = '2026-10-19', 1, day = '2026-10-19', 16777215, day = '2026-10-19', 1, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND metric_name = 'm'\n      AND JSONExtractString(labels, 'job') = 'api'\n  )\n))\n  GROUP BY slice\n  ORDER BY slice\n  LIMIT 100000\n)",
+        ),
+        (
+            "S9",
+            "SELECT fingerprint, any(metric_name) AS series_name, any(labels) AS series_labels\nFROM metric_labels\nWHERE org_id = 't2'\n  AND metric_name IN (\n    SELECT DISTINCT metric_name\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND fingerprint IN (SELECT toUInt128(arrayJoin(splitByChar(',', '1,2,3'))))\n  )\n  AND fingerprint IN (SELECT toUInt128(arrayJoin(splitByChar(',', '1,2,3'))))\nGROUP BY fingerprint",
+        ),
+    ];
+
     /// U2 (issue #501 part 2): the four exemplar statements render the
     /// design's text exactly, single node and clustered, `{ids_k}` being
     /// the ID statement `/api/v1/series` renders for the same filter; two

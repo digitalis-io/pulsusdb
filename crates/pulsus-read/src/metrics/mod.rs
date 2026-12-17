@@ -243,6 +243,43 @@ pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
 /// tenant, carrying no tenant data.
 pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
 
+/// Issue #989 step 6.1, tests only: T6-4's check, one row per renderer
+/// site: its text for tenant `t2` equals the base's, at its exact length.
+#[cfg(test)]
+pub(crate) mod t6_4 {
+    /// The tenant `t2`.
+    pub(crate) fn t2() -> pulsus_model::Tenant {
+        let header = http::HeaderValue::from_static("t2");
+        pulsus_model::Tenant::from_header(Some(&header), false).expect("a valid tenant")
+    }
+
+    /// Each `(site, text)` against `pins`; an unpinned site prints its
+    /// text as a pin row.
+    pub(crate) fn check(texts: &[(&str, String)], pins: &[(&str, &str)]) {
+        let mut failures = Vec::new();
+        for (site, text) in texts {
+            match pins.iter().find(|(s, _)| s == site) {
+                Some((_, want)) if want == text => {}
+                Some((_, want)) => {
+                    failures.push(format!("{site}: text differs:\n{text}\nwant:\n{want}"))
+                }
+                None => {
+                    eprintln!("PIN ({site:?}, {text:?}),");
+                    failures.push(format!("{site}: no pin"));
+                }
+            }
+            if text.capacity() != text.len() {
+                failures.push(format!(
+                    "{site}: capacity {} for length {}",
+                    text.capacity(),
+                    text.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T6-4:\n{}", failures.join("\n"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TenantSql;
