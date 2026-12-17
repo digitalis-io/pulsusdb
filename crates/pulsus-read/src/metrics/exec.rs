@@ -3497,37 +3497,35 @@ impl MetricsEngine {
         let sides = node.sides.as_slice();
         let grid = node.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
-        let sql_sides: Vec<super::grouped_sql::SideSql<'_>> = sides
+        let node_sides: Vec<render::NodeSide<'_>> = sides
             .iter()
             .zip(specs)
-            .map(|(side, spec)| super::grouped_sql::SideSql {
-                tenant,
-                samples_table: &self.config.samples_table,
-                labels_table: &self.config.labels_table,
-                series: side.form.series(&side.ids_sql),
-                metric_name: spec.metric_name,
-                func: spec.func,
-                range_ms: spec.range_ms,
-                scale: spec.scale,
-                window: side.window,
-                level: side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
-                    table: &l.table,
-                    res_ms: l.res_ms,
-                    served: (l.window.0, grid_end.min(l.window.1)),
-                    // Issue #836: on a range grid, no step after the side's
-                    // built point.
-                    built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
-                        shard: self.shard_expr(),
-                        shards: l.shards,
+            .map(|(side, spec)| {
+                render::NodeSide::new(
+                    &side.form,
+                    &side.ids_sql,
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.labels_table,
+                    spec,
+                    side.window,
+                    side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
+                        table: &l.table,
+                        res_ms: l.res_ms,
+                        served: (l.window.0, grid_end.min(l.window.1)),
+                        // Issue #836: on a range grid, no step after the
+                        // side's built point.
+                        built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
+                            shard: self.shard_expr(),
+                            shards: l.shards,
+                        }),
                     }),
-                }),
+                )
             })
             .collect();
         render::node(
             &node.form,
-            &sql_sides,
-            &sides[0].form,
-            sides.get(1).map(|s| &s.form),
+            &node_sides,
             &self.config.hist_samples_table,
             grid,
             counts,

@@ -9,6 +9,7 @@ use pulsus_promql::Grouping;
 
 use super::charge::ChargeRule;
 use super::exec::ReadShape;
+use super::exec::SideSpec;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
 use super::names::{Form, LabelSource, Named, SideForm};
 use super::shape::NodeForm;
@@ -489,76 +490,137 @@ pub(in crate::metrics) fn range_by_mem(
     )
 }
 
+/// One side of a pushed node, given once (review r2 finding 1): its form
+/// is the one source of both how the statement names the side's series
+/// and the form the statement records. Its fields are private, so the two
+/// cannot be set apart.
+pub(in crate::metrics) struct NodeSide<'a> {
+    form: &'a SideForm,
+    ids_sql: &'a str,
+    tenant: &'a Tenant,
+    samples_table: &'a str,
+    labels_table: &'a str,
+    spec: &'a SideSpec<'a>,
+    window: (i64, i64),
+    level: Option<grouped_sql::LevelRead<'a>>,
+}
+
+impl<'a> NodeSide<'a> {
+    /// The side named by `form`: by its list and members when listed,
+    /// else by its ID statement `ids_sql`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::metrics) fn new(
+        form: &'a SideForm,
+        ids_sql: &'a str,
+        tenant: &'a Tenant,
+        samples_table: &'a str,
+        labels_table: &'a str,
+        spec: &'a SideSpec<'a>,
+        window: (i64, i64),
+        level: Option<grouped_sql::LevelRead<'a>>,
+    ) -> Self {
+        NodeSide {
+            form,
+            ids_sql,
+            tenant,
+            samples_table,
+            labels_table,
+            spec,
+            window,
+            level,
+        }
+    }
+
+    /// The side's builder input, its series named by its form. Made where
+    /// it is read and not stored, so a node's sides hold no more than the
+    /// inputs.
+    fn sql(&self) -> grouped_sql::SideSql<'a> {
+        grouped_sql::SideSql {
+            tenant: self.tenant,
+            samples_table: self.samples_table,
+            labels_table: self.labels_table,
+            series: self.form.series(self.ids_sql),
+            metric_name: self.spec.metric_name,
+            func: self.spec.func,
+            range_ms: self.spec.range_ms,
+            scale: self.spec.scale,
+            window: self.window,
+            level: self.level,
+        }
+    }
+}
+
 /// A pushed node's statement, its text and facts from the same inputs:
 /// the node's form picks the builder, whose rows' form gives the charge
-/// rule; the sides' forms give the sets' forms, the left side first, and
-/// whether a level statement names the IDs once. Review r1 finding 2: no
-/// finished text comes in.
-#[allow(clippy::too_many_arguments)]
+/// rule; each side, given once, gives its builder input and its set's
+/// form, the left side first, and whether a level statement names the
+/// IDs once. Review r1 finding 2: no finished text comes in.
 pub(in crate::metrics) fn node(
     form: &NodeForm<'_>,
-    sides: &[grouped_sql::SideSql<'_>],
-    lhs: &SideForm,
-    rhs: Option<&SideForm>,
+    sides: &[NodeSide<'_>],
     hist_samples_table: &str,
     grid: Grid,
     counts: &grouped_sql::Counts<'_>,
 ) -> Statement {
+    let lhs = sides[0].sql();
     let rendered = match form {
         // A raw range node's statement is `stage_range_push`'s.
         NodeForm::RawRange(_) => {
             unreachable!("a raw range node is rendered by stage_range_push")
         }
         NodeForm::LevelRange(r, _) => grouped_sql::level_aggregate_statement(
-            &sides[0],
+            &lhs,
             hist_samples_table,
             r.grouping.as_ref(),
             grid,
             r.op,
             counts,
-            lhs.level_ids(),
+            sides[0].form.level_ids(),
         ),
-        NodeForm::Join(j) => grouped_sql::Rendered::plain(match &j.matching {
-            None => grouped_sql::join_aggregate_fetch(
-                &sides[0],
-                &sides[1],
-                hist_samples_table,
-                j.grouping.as_ref(),
-                grid,
-                j.op,
-                j.bin,
-                j.bool_modifier,
-                counts,
-            ),
-            // Part 5: S3c, its sides in (many, one) order.
-            Some(spec) => {
-                let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
-                    (&sides[1], &sides[0])
-                } else {
-                    (&sides[0], &sides[1])
-                };
-                grouped_sql::match_aggregate_fetch(
-                    many,
-                    one,
+        NodeForm::Join(j) => {
+            let rhs = sides[1].sql();
+            grouped_sql::Rendered::plain(match &j.matching {
+                None => grouped_sql::join_aggregate_fetch(
+                    &lhs,
+                    &rhs,
                     hist_samples_table,
                     j.grouping.as_ref(),
                     grid,
                     j.op,
                     j.bin,
                     j.bool_modifier,
-                    spec,
                     counts,
-                )
-            }
-        }),
+                ),
+                // Part 5: S3c, its sides in (many, one) order.
+                Some(spec) => {
+                    let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
+                        (&rhs, &lhs)
+                    } else {
+                        (&lhs, &rhs)
+                    };
+                    grouped_sql::match_aggregate_fetch(
+                        many,
+                        one,
+                        hist_samples_table,
+                        j.grouping.as_ref(),
+                        grid,
+                        j.op,
+                        j.bin,
+                        j.bool_modifier,
+                        spec,
+                        counts,
+                    )
+                }
+            })
+        }
     };
     let rule = match rendered.rows {
         grouped_sql::RowFormat::Keyed => ChargeRule::KeyedValues,
         grouped_sql::RowFormat::Plain => ChargeRule::Every,
     };
-    let forms = match rhs {
-        Some(rhs) => Forms::Two(lhs.form(), rhs.form()),
-        None => Forms::One(lhs.form()),
+    let forms = match sides {
+        [l, r] => Forms::Two(l.form.form(), r.form.form()),
+        _ => Forms::One(sides[0].form.form()),
     };
     Statement::new(
         rendered.sql,
@@ -851,7 +913,9 @@ mod tests {
             ),
         );
         // Review r1 finding 2: a node's statement is built from the node's
-        // own inputs; its text is the builder's for the same inputs.
+        // own inputs; its text is the builder's for the same inputs. Review
+        // r2 finding 1: each side is given once, as a `NodeSide`; the text
+        // here is the builder's over a side named, apart, by the same form.
         let listed = |once: bool| {
             let (list, members) = ("L".to_string(), "M".to_string());
             if once {
@@ -859,6 +923,18 @@ mod tests {
             } else {
                 SideForm::Listed { list, members }
             }
+        };
+        let level = grouped_sql::LevelRead {
+            table: "metric_samples_60s",
+            res_ms: 60_000,
+            served: (1_000, 2_000),
+            built: None,
+        };
+        let spec = SideSpec {
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            metric_name: "m",
         };
         let side = |series| grouped_sql::SideSql {
             tenant: &t,
@@ -870,17 +946,14 @@ mod tests {
             range_ms: 300_000,
             scale: None,
             window: (1_000, 2_000),
-            level: Some(grouped_sql::LevelRead {
-                table: "metric_samples_60s",
-                res_ms: 60_000,
-                served: (1_000, 2_000),
-                built: None,
-            }),
+            level: Some(level),
         };
         let raw = |series| grouped_sql::SideSql {
             level: None,
             ..side(series)
         };
+        let node_side =
+            |form, level| NodeSide::new(form, "IDS", &t, "s", "l", &spec, (1_000, 2_000), level);
         let without = Grouping {
             without: true,
             labels: vec!["cpu".to_string()],
@@ -911,11 +984,16 @@ mod tests {
                 Some(without.clone()),
                 (Series, Some(ChargeRule::KeyedValues), one(Array), Rows),
             ),
+            (
+                "node, a level range side named by its lookup",
+                &SideForm::LookupOnce,
+                None,
+                (Series, Some(ChargeRule::Every), one(Array), Rows),
+            ),
         ] {
             let shape = range(grouping.clone());
-            let sides = [side(form.series("IDS"))];
             let text = grouped_sql::level_aggregate_statement(
-                &sides[0],
+                &side(form.series("IDS")),
                 "h",
                 grouping.as_ref(),
                 grid(),
@@ -928,9 +1006,7 @@ mod tests {
                 name,
                 node(
                     &NodeForm::LevelRange(&shape, None),
-                    &sides,
-                    form,
-                    None,
+                    &[node_side(form, Some(level))],
                     "h",
                     grid(),
                     &counts,
@@ -958,10 +1034,9 @@ mod tests {
             matching: None,
         };
         let (lhs, rhs) = (listed(false), SideForm::Lookup);
-        let sides = [side(lhs.series("IDS")), raw(rhs.series("IDS"))];
         let text = grouped_sql::join_aggregate_fetch(
-            &sides[0],
-            &sides[1],
+            &side(lhs.series("IDS")),
+            &raw(rhs.series("IDS")),
             "h",
             None,
             grid(),
@@ -974,9 +1049,7 @@ mod tests {
             "node, a join of a listed level side and a raw side",
             node(
                 &NodeForm::Join(&join),
-                &sides,
-                &lhs,
-                Some(&rhs),
+                &[node_side(&lhs, Some(level)), node_side(&rhs, None)],
                 "h",
                 grid(),
                 &counts,
