@@ -859,8 +859,9 @@ mod tests {
         lines.iter().map(|l| l.matches(token).count()).sum()
     }
 
-    /// The product files of `metrics/`, by name: every `.rs` file except
-    /// those `mod.rs` declares under `#[cfg(test)]`.
+    /// The product files of `metrics/` and its subdirectories, by path
+    /// from `metrics/`: every `.rs` file except those `mod.rs` declares
+    /// under `#[cfg(test)]`.
     pub(crate) fn metrics_product() -> Vec<(String, Vec<String>)> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
         let modrs = std::fs::read_to_string(dir.join("mod.rs")).expect("mod.rs");
@@ -883,16 +884,24 @@ mod tests {
                 cfg_test = false;
             }
         }
-        let mut files: Vec<(String, Vec<String>)> = std::fs::read_dir(&dir)
-            .expect("read_dir")
-            .map(|e| e.expect("entry").path())
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .map(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            })
+        // Issue #989 step 6.3b: the walk descends into `render/`; a file
+        // below `metrics/` is named by its path from there.
+        let mut names = Vec::new();
+        let mut dirs = vec![String::new()];
+        while let Some(sub) = dirs.pop() {
+            for entry in std::fs::read_dir(dir.join(&sub)).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                let name = format!("{sub}{name}");
+                if path.is_dir() {
+                    dirs.push(format!("{name}/"));
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    names.push(name);
+                }
+            }
+        }
+        let mut files: Vec<(String, Vec<String>)> = names
+            .into_iter()
             .filter(|name| !test_mods.contains(name))
             .map(|name| {
                 let text = std::fs::read_to_string(dir.join(&name)).expect("read");

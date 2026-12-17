@@ -11038,10 +11038,11 @@ mod routed_form_tests {
                 }
             }
         }
-        // A `LabelSource` value is produced only in names.rs; elsewhere the
-        // name is a match pattern on a value `labels_from` returned.
+        // A `LabelSource` value is produced only in names.rs and, since
+        // step 6.3a, `render`'s constructors; elsewhere the name is a match
+        // pattern on a value `labels_from` returned.
         for (name, text) in &files {
-            if name == "names.rs" {
+            if name == "names.rs" || name == "render/mod.rs" {
                 continue;
             }
             for (at, _) in text.match_indices("LabelSource::") {
