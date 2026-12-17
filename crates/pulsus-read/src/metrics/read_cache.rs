@@ -1933,16 +1933,23 @@ pub fn watermark_sql(
     };
     Some(
         arms.iter()
-            .map(|&(i, t, from)| {
-                let from = from.map_or_else(String::new, |w| format!(" AND t_end >= {w}"));
-                format!(
-                    "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
-                     FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0{from} GROUP BY level, shard"
-                )
-            })
+            .map(|&(i, t, from)| marker_arm(db, i, t, from, shard))
             .collect::<Vec<_>>()
             .join(" UNION ALL "),
     )
+}
+
+/// Issue #989 step 6.1: one level's watermark arm of [`watermark_sql`].
+fn marker_arm(db: &str, i: usize, t: &str, from: Option<i64>, shard: &str) -> String {
+    let from = std::fmt::from_fn(move |f| match from {
+        Some(w) => write!(f, " AND t_end >= {w}"),
+        None => Ok(()),
+    });
+    super::sql_text(format_args!(
+        "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
+         FROM {db}.{t} WHERE {}{from} GROUP BY level, shard",
+        super::SHARED_MARKERS
+    ))
 }
 
 /// P3: the database identity set.
@@ -4274,4 +4281,36 @@ mod tests {
         assert!(r.cache.lookup(&k("qa")).is_none(), "A, the oldest, evicted");
         assert!(r.cache.lookup(&k("qb")).is_some(), "B kept");
     }
+
+    /// **T6-4** (issue #989 step 6.1), read_cache.rs's site S33: one level's
+    /// watermark arm, whole and from a watermark.
+    #[test]
+    fn t6_4_read_cache_rs_site_is_exact() {
+        use crate::metrics::t6_4::check;
+        check(
+            &[
+                (
+                    "S33 whole",
+                    marker_arm("d", 0, "metric_samples_60s", None, "_shard_num"),
+                ),
+                (
+                    "S33 from",
+                    marker_arm("d", 1, "metric_samples_720s", Some(5), "toUInt32(1)"),
+                ),
+            ],
+            T6_4_READ_CACHE,
+        );
+    }
+
+    /// T6-4: read_cache.rs's texts on the base (ddc06311).
+    const T6_4_READ_CACHE: &[(&str, &str)] = &[
+        (
+            "S33 whole",
+            "SELECT toUInt32(0) AS level, toUInt32(_shard_num) AS shard, max(t_end) AS watermark_ms FROM d.metric_samples_60s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 GROUP BY level, shard",
+        ),
+        (
+            "S33 from",
+            "SELECT toUInt32(1) AS level, toUInt32(toUInt32(1)) AS shard, max(t_end) AS watermark_ms FROM d.metric_samples_720s WHERE kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end >= 5 GROUP BY level, shard",
+        ),
+    ];
 }

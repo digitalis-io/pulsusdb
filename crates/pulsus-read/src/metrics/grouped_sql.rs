@@ -87,9 +87,10 @@ use pulsus_promql::{BinOp, Grouping};
 
 use crate::logql::escape::ch_string;
 
-use super::TenantSql;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::rollup::hist_n;
 use super::sample_sql;
+use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 
 /// The `reinterpretAsUInt64` bit pattern of Prometheus's stale marker
 /// (`pulsus_model::STALE_NAN_BITS`, `0x7FF0_0000_0000_0002`), as the
@@ -176,6 +177,38 @@ fn is_instant(grid: Grid, lower_excl_ms: i64, upper_incl_ms: i64) -> bool {
         && upper_incl_ms == grid.start_ms
 }
 
+/// Issue #989 step 6.1: a grouped run statement's float and histogram
+/// samples in its window, each with its stale flag.
+fn run_samples(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    (lower_excl_ms, upper_incl_ms): (i64, i64),
+    in_set: &str,
+    in_order: &str,
+) -> String {
+    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
+    let lit = TenantLit::of(tenant);
+    let samples = table_read(samples_table, None, &lit);
+    let hist = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
+        "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
+         \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
+         \x20           FROM {samples_from}\n\
+         \x20           WHERE {samples_org} AND {window} AND fingerprint IN {in_set}{in_order}\n\
+         \x20           UNION ALL\n\
+         \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
+         CAST(1, 'UInt8') AS is_hist,\n\
+         \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
+         \x20           FROM {hist_from}\n\
+         \x20           WHERE {hist_org} AND {window} AND fingerprint IN {in_set}",
+        samples_from = samples.from(),
+        samples_org = samples.org(),
+        hist_from = hist.from(),
+        hist_org = hist.org(),
+    ))
+}
+
 /// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
 /// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
 /// text, shared by [`grouped_fetch`] and, issue #904 part 6,
@@ -209,11 +242,6 @@ fn run_body(
         None => "fps".to_string(),
     };
     let decl = cap.map(|_| "series_n < 2 * groups_n");
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
-    );
     // The four templates differ in exactly these four fragments. Every
     // other character — the union, the coverage arithmetic, the run
     // windowing — is one text for all four.
@@ -285,17 +313,13 @@ fn run_body(
 
     // The float and histogram samples of the window, each with its stale
     // flag.
-    let samples = format!(
-        "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
-         \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN {in_set}{in_order}\n\
-         \x20           UNION ALL\n\
-         \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
-         CAST(1, 'UInt8') AS is_hist,\n\
-         \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {hist_samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN {in_set}"
+    let samples = run_samples(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        (lower_excl_ms, upper_incl_ms),
+        &in_set,
+        in_order,
     );
     let coverage = if instant {
         let (count, index, keep) = match decl {
@@ -615,11 +639,7 @@ fn range_aggregate_text(
     members: Members<'_>,
 ) -> String {
     let (lower_excl_ms, upper_incl_ms) = range_window(grid, range_ms);
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
     let Grid {
         start_ms,
         step_ms,
@@ -645,34 +665,30 @@ fn range_aggregate_text(
         } => {
             // Issue #635 part 4: the member read is scoped to the tenant like
             // every other metrics table read.
-            let members_where = match members_scope {
-                Some(name) => format!(
-                    "WHERE org_id = {} AND metric_name = {}\n            AND fingerprint IN (",
-                    tenant.sql_literal(),
-                    ch_string(name)
-                ),
-                None => format!(
-                    "WHERE org_id = {} AND fingerprint IN (",
-                    tenant.sql_literal()
-                ),
+            let name = members_scope.map(ch_string);
+            let member_join = {
+                let lit = TenantLit::of(tenant);
+                let m = table_read(labels_table, None, &lit);
+                sql_text(format_args!(
+                    "      INNER JOIN (
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
+        FROM (
+          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
+          FROM {}
+          WHERE {} AND {}
+          GROUP BY fingerprint
+        )
+      ) AS m USING (fingerprint)",
+                    m.from(),
+                    m.org(),
+                    members_in(name.as_deref(), ids_sql)
+                ))
             };
             (
                 String::new(),
                 format!("fingerprint IN (\n{ids_sql}\n)"),
                 "m.gkey AS gid, m.rank AS rank".to_string(),
-                format!(
-                    "      INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
-        FROM (
-          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-          FROM {labels_table}
-          {members_where}
-{ids_sql}
-            )
-          GROUP BY fingerprint
-        )
-      ) AS m USING (fingerprint)"
-                ),
+                member_join,
                 String::new(),
             )
         }
@@ -699,16 +715,24 @@ fn range_aggregate_text(
             ),
         ),
     };
-    let gather = format!(
-        "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
-                      FROM {samples_table}
-                      WHERE {window} AND {series_in}
+    let gather = {
+        let lit = TenantLit::of(tenant);
+        let r = table_read(samples_table, None, &lit);
+        sql_text(format_args!(
+            "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+                      FROM {}
+                      WHERE {} AND {window} AND {series_in}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
-                      GROUP BY fingerprint"
-    );
+                      GROUP BY fingerprint",
+            r.from(),
+            r.org()
+        ))
+    };
     let windows = series_windows(&gather, "", "range_ms", func);
 
-    format!(
+    let lit = TenantLit::of(tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
@@ -732,10 +756,12 @@ FROM (
 )
 {series_row}UNION ALL
 SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table}
-             WHERE {window} AND {series_in})) AS agg
-ORDER BY gid, gi"
-    )
+  toFloat64((SELECT count() FROM {h_from}
+             WHERE {h_org} AND {window} AND {series_in})) AS agg
+ORDER BY gid, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
 /// Issue #579: the stage that turns each series' gathered points into its
@@ -1060,8 +1086,9 @@ pub enum SideSeries<'a> {
 /// other routed selectors the cache lists (`{HIST_WHERE}`, addendum r6).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts<'a> {
-    // `hist_where`: `hist_n`'s whole condition, its tenant included.
-    pub hist_where: Option<&'a str>,
+    /// `hist_n`'s alternatives, ` OR `-joined, with no tenant and no
+    /// brackets: [`super::rollup::HistN`] writes both.
+    pub hist_parts: Option<&'a str>,
 }
 
 /// Issue #18 part 2c: `MEMBERS_KNOWN` — a side's members from the label
@@ -1157,8 +1184,8 @@ fn level_scan(
     range: &str,
 ) -> String {
     let (lo, hi) = level.served;
-    let table = level.table;
-    let org = tenant.sql_literal();
+    let lit = TenantLit::of(tenant);
+    let r = table_read(level.table, None, &lit);
     let filter = series.filter(true);
     let e = format!(
         "arraySort(groupArrayIf((t_end, t_last, last, inc,
@@ -1170,7 +1197,7 @@ fn level_scan(
     // point: each shard's newest run-row end, the minimum over the shards,
     // `lo` when a shard has none; every row carries it.
     match level.built {
-        Some(BuiltCut { shard, shards }) => format!(
+        Some(BuiltCut { shard, shards }) => sql_text(format_args!(
             "SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
 SELECT fingerprint, {e},
@@ -1181,22 +1208,26 @@ SELECT fingerprint, {e},
      NULL) AS b0
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
-  FROM {table}
-  WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
-     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
+  FROM {from}
+  WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
 )
 GROUP BY fingerprint
 )
 )
-WHERE fingerprint != 0 AND notEmpty(e)"
-        ),
-        None => format!(
+WHERE fingerprint != 0 AND notEmpty(e)",
+            from = r.from(),
+            org = r.org(),
+        )),
+        None => sql_text(format_args!(
             "SELECT fingerprint, {e}
-FROM {table}
-WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+FROM {from}
+WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
 GROUP BY fingerprint
-HAVING notEmpty(e)"
-        ),
+HAVING notEmpty(e)",
+            from = r.from(),
+            org = r.org(),
+        )),
     }
 }
 
@@ -1294,18 +1325,18 @@ pub fn raw_gather_within(
     within: &[(i64, i64)],
 ) -> String {
     let filter = series.filter(false);
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::intervals_predicate("unix_milli", "unix_milli", "<=", within)
-    );
-    format!(
+    let window = sample_sql::intervals_predicate(within);
+    let lit = TenantLit::of(tenant);
+    let r = table_read(samples_table, None, &lit);
+    sql_text(format_args!(
         "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
-                      FROM {samples_table}
-                      WHERE {window} AND {filter}
+                      FROM {}
+                      WHERE {} AND {window} AND {filter}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
-                      GROUP BY fingerprint"
-    )
+                      GROUP BY fingerprint",
+        r.from(),
+        r.org()
+    ))
 }
 
 /// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
@@ -1356,22 +1387,24 @@ pub fn members(side: &SideSql<'_>) -> String {
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
     };
-    format!(
+    let lit = TenantLit::of(side.tenant);
+    let r = table_read(side.labels_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv
 FROM (
   SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
   FROM {}
-  WHERE org_id = {} AND metric_name = {}
+  WHERE {} AND metric_name = {}
     AND fingerprint IN (
 {}
     )
   GROUP BY fingerprint
 )",
-        side.labels_table,
-        side.tenant.sql_literal(),
+        r.from(),
+        r.org(),
         ch_string(side.metric_name),
         ids
-    )
+    ))
 }
 
 /// Issue #579 part 4: [`group_key_expression`]'s rule over label pairs
@@ -1398,9 +1431,10 @@ pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(Strin
 
 /// The groups stage both part-4 statements share: `inner` gives `gid,
 /// rank, gi, v`; the sentinel row carries the histogram count of
-/// `sentinel_where`. Issue #810: with `counts.hist_where`, `hist_n` and
-/// its row.
+/// `sentinel_where`. Issue #810: with `counts.hist_parts`, `hist_n` and
+/// its row. Both counts read `hist_samples_table` for `tenant`.
 fn aggregate_over(
+    tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
     inner: &str,
@@ -1409,6 +1443,7 @@ fn aggregate_over(
     counts: &Counts<'_>,
 ) -> String {
     aggregate_over_with(
+        tenant,
         grid,
         op,
         inner,
@@ -1421,7 +1456,9 @@ fn aggregate_over(
 
 /// Issue #983: [`aggregate_over`] with `ids`, a `WITH` entry placed
 /// before `hist_n`, which reads it.
+#[allow(clippy::too_many_arguments)]
 fn aggregate_over_with(
+    tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
     inner: &str,
@@ -1442,15 +1479,19 @@ fn aggregate_over_with(
         with.push_str(&format!(",\n     {ids}"));
     }
     let mut rows = String::new();
-    if let Some(hist_where) = counts.hist_where {
-        with.push_str(&format!(
-            ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
-        ));
+    if let Some(parts) = counts.hist_parts {
+        {
+            let lit = TenantLit::of(tenant);
+            let h = table_read(hist_samples_table, None, &lit);
+            with.push_str(&sql_text(format_args!(",\n     {}", hist_n(h, parts))));
+        }
         rows.push_str(&format!(
             "\nUNION ALL\nSELECT {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
         ));
     }
-    format!(
+    let lit = TenantLit::of(tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {with}
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
@@ -1465,19 +1506,57 @@ FROM (
 )
 UNION ALL
 SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
-ORDER BY gid, gi"
-    )
+  toFloat64((SELECT count() FROM {h_from} WHERE {h_org} AND {sentinel_where})) AS agg{rows}
+ORDER BY gid, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
-/// `unix_milli > lo AND unix_milli <= hi AND fingerprint IN (ids)`: one
-/// side's histogram samples in its fetch window.
-fn side_histograms(side: &SideSql<'_>) -> String {
-    let (lo, hi) = side.window;
-    format!(
-        "unix_milli > {lo} AND unix_milli <= {hi} AND {}",
-        side.series.filter(false)
-    )
+/// Issue #989 step 6.1: how [`hist_window`] separates the window from the
+/// series filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `"\n             AND "`.
+    Line,
+    /// `" AND "`.
+    Inline,
+}
+
+/// Issue #989 step 6.1: one side's histogram samples in its window: the
+/// one writer of that window and filter.
+fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> String {
+    let sep = match layout {
+        Layout::Line => "\n             AND ",
+        Layout::Inline => " AND ",
+    };
+    sql_text(format_args!(
+        "{}{sep}{}",
+        sample_sql::sample_window(window),
+        series.filter(false)
+    ))
+}
+
+/// Issue #989 step 6.1: the membership condition of the joined member
+/// read: `metric_name = …\n            AND ` when `name` (already quoted) is
+/// given, then `fingerprint IN (\n{ids_sql}\n            )`.
+fn members_in<'a>(name: Option<&'a str>, ids_sql: &'a str) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |f| {
+        if let Some(name) = name {
+            write!(f, "metric_name = {name}\n            AND ")?;
+        }
+        write!(f, "fingerprint IN (\n{ids_sql}\n            )")
+    })
+}
+
+/// Issue #989 step 6.1: the two sides' histogram condition, sides in
+/// written order: `(({lhs}) OR ({rhs}))`.
+fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
+    sql_text(format_args!(
+        "(({}) OR ({}))",
+        hist_window(lhs.window, &lhs.series, Layout::Inline),
+        hist_window(rhs.window, &rhs.series, Layout::Inline)
+    ))
 }
 
 /// Issue #989 step 1: how a pushed statement's rows are read.
@@ -1557,14 +1636,9 @@ pub fn level_aggregate_statement(
             series_steps(side, grid),
             members(side)
         );
-        let (lo, hi) = side.window;
-        let sentinel = format!(
-            "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-            side.tenant.sql_literal(),
-            side.series.filter(false)
-        );
+        let sentinel = hist_window(side.window, &side.series, Layout::Line);
         return Rendered::plain(aggregate_over(
+            side.tenant,
             grid,
             op,
             &inner,
@@ -1629,14 +1703,9 @@ pub fn level_aggregate_statement(
             members(side)
         ),
     };
-    let (lo, hi) = side.window;
-    let sentinel = format!(
-        "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-        side.tenant.sql_literal(),
-        named.series.filter(false)
-    );
+    let sentinel = hist_window(side.window, &named.series, Layout::Line);
     Rendered::plain(aggregate_over_with(
+        side.tenant,
         grid,
         op,
         &inner,
@@ -1680,18 +1749,22 @@ fn keyed_level_fetch(
         points,
         ..
     } = grid;
-    let members = format!(
-        "  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (
+    let members = {
+        let lit = TenantLit::of(side.tenant);
+        let r = table_read(side.labels_table, None, &lit);
+        sql_text(format_args!(
+            "  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (
     SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,
            {} AS gk
     FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM {}
-          WHERE org_id = {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
+          WHERE {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
           GROUP BY fingerprint))",
-        group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
-        side.labels_table,
-        side.tenant.sql_literal(),
-        ch_string(side.metric_name),
-    );
+            group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
+            r.from(),
+            r.org(),
+            ch_string(side.metric_name),
+        ))
+    };
     let inner = format!(
         "    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
@@ -1707,22 +1780,20 @@ fn keyed_level_fetch(
         "{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\n     {ids}"
     );
     let mut rows = String::new();
-    if let Some(hist_where) = counts.hist_where {
-        with.push_str(&format!(
-            ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
-        ));
+    if let Some(parts) = counts.hist_parts {
+        {
+            let lit = TenantLit::of(side.tenant);
+            let h = table_read(hist_samples_table, None, &lit);
+            with.push_str(&sql_text(format_args!(",\n     {}", hist_n(h, parts))));
+        }
         rows.push_str(&format!(
             "\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
         ));
     }
-    let (lo, hi) = side.window;
-    let sentinel_where = format!(
-        "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-        side.tenant.sql_literal(),
-        named.series.filter(false)
-    );
-    format!(
+    let sentinel_where = hist_window(side.window, &named.series, Layout::Line);
+    let lit = TenantLit::of(side.tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {with}
 SELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (
 SELECT gx, gi,
@@ -1737,15 +1808,17 @@ FROM (
 )
 UNION ALL
 SELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
+  toFloat64((SELECT count() FROM {h_from} WHERE {h_org} AND {sentinel_where})) AS agg{rows}
 UNION ALL
 SELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg
 FROM (
 {members}
 )
 GROUP BY gx
-ORDER BY arm, gx, gi"
-    )
+ORDER BY arm, gx, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
 /// Issue #579 part 5: the key of S3c's matching sentinel row — a step at
@@ -1932,13 +2005,16 @@ pub fn match_aggregate_fetch(
     );
     // S3b's histogram condition, its sides in written order.
     let (lhs, rhs) = if right { (one, many) } else { (many, one) };
-    let sentinel = format!(
-        "org_id = {} AND (({}) OR ({}))",
-        lhs.tenant.sql_literal(),
-        side_histograms(lhs),
-        side_histograms(rhs)
-    );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    let sentinel = sides_histograms(lhs, rhs);
+    aggregate_over(
+        lhs.tenant,
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+    )
 }
 
 /// Issue #579 part 4: shape C (S3b): both sides' steps,
@@ -2014,13 +2090,16 @@ pub fn join_aggregate_fetch(
         members(rhs),
         series_steps(rhs, grid),
     );
-    let sentinel = format!(
-        "org_id = {} AND (({}) OR ({}))",
-        lhs.tenant.sql_literal(),
-        side_histograms(lhs),
-        side_histograms(rhs)
-    );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    let sentinel = sides_histograms(lhs, rhs);
+    aggregate_over(
+        lhs.tenant,
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+    )
 }
 
 /// Issue #983: a listed level side's members, above
@@ -2657,8 +2736,8 @@ mod tests {
     /// A level side's statement counts the query's histograms (`hist_n`).
     fn t11_counts() -> Counts<'static> {
         Counts {
-            hist_where: Some(
-                "org_id = '' AND ((fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000))",
+            hist_parts: Some(
+                "(fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000)",
             ),
         }
     }
@@ -2681,6 +2760,231 @@ mod tests {
             .unwrap_or_else(|| panic!("no section {key}"))
             .1
     }
+
+    /// **T6-3** (issue #989 step 6.1), grouped_sql.rs's helpers: the member
+    /// condition, one side's window in both layouts, and the two sides'
+    /// condition in the order given.
+    #[test]
+    fn t6_3_the_window_member_and_side_helpers_write_exactly() {
+        let mut failures = Vec::new();
+        fn eq(failures: &mut Vec<String>, what: &str, got: String, want: &str) {
+            if got != want {
+                failures.push(format!("{what}: {got:?}, want {want:?}"));
+            }
+        }
+        // Review note 1: the name is passed already quoted.
+        eq(
+            &mut failures,
+            "members_in name",
+            members_in(Some("'m'"), "IDS").to_string(),
+            "metric_name = 'm'\n            AND fingerprint IN (\nIDS\n            )",
+        );
+        eq(
+            &mut failures,
+            "members_in",
+            members_in(None, "IDS").to_string(),
+            "fingerprint IN (\nIDS\n            )",
+        );
+        let series = SideSeries::Ids { ids: "IDS" };
+        let line = hist_window((1, 2), &series, Layout::Line);
+        let inline = hist_window((1, 2), &series, Layout::Inline);
+        eq(
+            &mut failures,
+            "hist_window line",
+            line.clone(),
+            "unix_milli > 1 AND unix_milli <= 2\n             AND fingerprint IN (\nIDS\n)",
+        );
+        eq(
+            &mut failures,
+            "hist_window inline",
+            inline.clone(),
+            "unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nIDS\n)",
+        );
+        for (what, got) in [("hist_window line", &line), ("hist_window inline", &inline)] {
+            if got.capacity() != got.len() {
+                failures.push(format!(
+                    "{what}: capacity {} for length {}",
+                    got.capacity(),
+                    got.len()
+                ));
+            }
+        }
+        let tenant = no_tenant();
+        let side = |ids, window| SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Ids { ids },
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            window,
+            level: None,
+        };
+        let (l, r) = (side("L", (1, 2)), side("R", (3, 4)));
+        eq(
+            &mut failures,
+            "sides_histograms",
+            sides_histograms(&l, &r),
+            "((unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nL\n)) OR (unix_milli > 3 AND unix_milli <= 4 AND fingerprint IN (\nR\n)))",
+        );
+        assert!(failures.is_empty(), "T6-3:\n{}", failures.join("\n"));
+    }
+
+    /// T6-4's `Counts` with the count's alternatives `parts`.
+    fn t2_counts(parts: &'static str) -> Counts<'static> {
+        Counts {
+            hist_parts: Some(parts),
+        }
+    }
+
+    /// **T6-4** (issue #989 step 6.1), grouped_sql.rs's sites S19–S27 for
+    /// tenant `t2`: each text equals the base's, at its exact length.
+    #[test]
+    fn t6_4_grouped_sql_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let ids = SideSeries::Ids { ids: "IDS" };
+        let side = |level| SideSql {
+            tenant: &t2,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Ids { ids: "IDS" },
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            window: T11_WINDOW,
+            level,
+        };
+        let raw = side(None);
+        let other = SideSql {
+            metric_name: "n",
+            series: SideSeries::Ids { ids: "IDS2" },
+            ..side(None)
+        };
+        let leveled = side(Some(t11_level()));
+        let without = Grouping {
+            without: true,
+            labels: vec!["i".to_string()],
+        };
+        let range = |members| {
+            range_aggregate_text(
+                &t2,
+                "metric_samples",
+                "metric_hist_samples",
+                None,
+                grid(),
+                300_000,
+                RangeAggOp::Sum,
+                PushedRangeFn::Rate,
+                members,
+            )
+        };
+        check(
+            &[
+                (
+                    "S19",
+                    run_samples(
+                        &t2,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        (1, 2),
+                        "fps",
+                        "",
+                    ),
+                ),
+                (
+                    "S20",
+                    range(Members::Joined {
+                        labels_table: "metric_labels",
+                        ids_sql: "IDS",
+                        members_scope: None,
+                    }),
+                ),
+                (
+                    "S21",
+                    range(Members::Joined {
+                        labels_table: "metric_labels",
+                        ids_sql: "IDS",
+                        members_scope: Some("m"),
+                    }),
+                ),
+                ("S22", level_scan(&t2, &ids, &t11_level(), "RANGE")),
+                (
+                    "S23",
+                    raw_gather_within(&t2, "metric_samples", &ids, &[(1, 2)]),
+                ),
+                ("S24", members(&raw)),
+                (
+                    "S25",
+                    join_aggregate_fetch(
+                        &raw,
+                        &other,
+                        "metric_hist_samples",
+                        None,
+                        grid(),
+                        RangeAggOp::Sum,
+                        BinOp::Add,
+                        false,
+                        &t2_counts("P"),
+                    ),
+                ),
+                (
+                    "S26",
+                    keyed_level_fetch(
+                        &leveled,
+                        &leveled,
+                        "metric_hist_samples",
+                        &without,
+                        grid(),
+                        RangeAggOp::Sum,
+                        &t2_counts("P"),
+                        "IDS",
+                    ),
+                ),
+            ],
+            T6_4_GROUPED_SQL,
+        );
+    }
+
+    /// T6-4: grouped_sql.rs's texts on the base (ddc06311). S27 is S26's
+    /// text: the keyed statement's count and sentinel.
+    const T6_4_GROUPED_SQL: &[(&str, &str)] = &[
+        (
+            "S19",
+            "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN fps\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN fps",
+        ),
+        (
+            "S20",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n, 300000 AS range_ms\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT gid, rank, toUInt32(st.4) AS gi,\n        st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - range_ms)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,\n        result * factor AS v\n    FROM (\n      SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st\n      FROM (\n        SELECT fingerprint,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(empty(rs),\n               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),\n               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),\n                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, rs,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - range_ms, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts\n          FROM (\n            SELECT fingerprint, pts, rs,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - range_ms, 0, least(intDiv(x.1 - (grid_start - range_ms) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,\n                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs\n              FROM (\n                SELECT fingerprint,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n      ) AS s\n      INNER JOIN (\n        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, CAST([], 'Array(Tuple(String, String))') AS gkey\n        FROM (\n          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n          FROM metric_labels\n          WHERE org_id = 't2' AND fingerprint IN (\nIDS\n            )\n          GROUP BY fingerprint\n        )\n      ) AS m USING (fingerprint)\n    )\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples\n             WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n))) AS agg\nORDER BY gid, gi",
+        ),
+        (
+            "S21",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n, 300000 AS range_ms\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT gid, rank, toUInt32(st.4) AS gi,\n        st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - range_ms)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(range_ms) / 1000.) AS factor,\n        result * factor AS v\n    FROM (\n      SELECT m.gkey AS gid, m.rank AS rank, arrayJoin(s.sts) AS st\n      FROM (\n        SELECT fingerprint,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(empty(rs),\n               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),\n               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),\n                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, rs,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - range_ms, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts\n          FROM (\n            SELECT fingerprint, pts, rs,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - range_ms, 0, least(intDiv(x.1 - (grid_start - range_ms) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,\n                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs\n              FROM (\n                SELECT fingerprint,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n      ) AS s\n      INNER JOIN (\n        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, CAST([], 'Array(Tuple(String, String))') AS gkey\n        FROM (\n          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n          FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm'\n            AND fingerprint IN (\nIDS\n            )\n          GROUP BY fingerprint\n        )\n      ) AS m USING (fingerprint)\n    )\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples\n             WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n))) AS agg\nORDER BY gid, gi",
+        ),
+        (
+            "S22",
+            "SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - RANGE, 0, least(intDiv(t_end - (grid_start - RANGE) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint GLOBAL IN (\nIDS\n) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)",
+        ),
+        (
+            "S23",
+            "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint",
+        ),
+        (
+            "S24",
+            "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm'\n    AND fingerprint IN (\nIDS\n    )\n  GROUP BY fingerprint\n)",
+        ),
+        (
+            "S25",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT gid, gi, agg FROM (\nSELECT gid, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gid, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT p.gkey AS gid, p.rank AS rank, l.gi AS gi, l.v + r.v AS v\n    FROM (\nSELECT fingerprint, toUInt32(st.4) AS gi,\n  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n        result * factor AS v\nFROM (\n  SELECT fingerprint, arm, arrayJoin(sts) AS st\n  FROM (\n        SELECT fingerprint, arm,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(empty(rs),\n               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),\n               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),\n                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, arm, rs,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts\n          FROM (\n            SELECT fingerprint, arm, pts, rs,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint, arm,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,\n                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs\n              FROM (\n                SELECT fingerprint, arm,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, arm, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n  )\n)\nWHERE arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, 241)]))\n    ) AS l\n    INNER JOIN (\n      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, CAST([], 'Array(Tuple(String, String))') AS gkey\n      FROM (\nSELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm'\n    AND fingerprint IN (\nIDS\n    )\n  GROUP BY fingerprint\n)\n      ) AS lm\n      INNER JOIN (\nSELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv\nFROM (\n  SELECT fingerprint, any(metric_name) AS name, any(labels) AS l\n  FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'n'\n    AND fingerprint IN (\nIDS2\n    )\n  GROUP BY fingerprint\n)\n      ) AS rm ON lm.kv = rm.kv\n    ) AS p ON l.fingerprint = p.lfp\n    INNER JOIN (\nSELECT fingerprint, toUInt32(st.4) AS gi,\n  st.1.2 AS i_f, st.1.1 AS t_f, st.1.3 AS y_f, st.2.2 AS i_l, st.2.1 AS t_l, st.2.3 AS y_l, st.3 AS result,\n        i_l - i_f + 1 AS n,\n        toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n        toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n        toFloat64(t_l - t_f) / 1000. AS sampled,\n        sampled / toFloat64(n - 1) AS avg_dur,\n        avg_dur * 1.1 AS threshold,\n        if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n        if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n        if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n        if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n        ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n        result * factor AS v\nFROM (\n  SELECT fingerprint, arm, arrayJoin(sts) AS st\n  FROM (\n        SELECT fingerprint, arm,\n          arrayFilter(x -> x.1.2 > 0 AND x.2.2 > x.1.2, arrayZip(firsts, lasts,\n            if(empty(rs),\n               arrayMap((f, l) -> if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3), firsts, lasts),\n               arrayMap((f, l) -> arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > f.2 AND x.1 <= l.2, rs)),\n                                                            if(f.3 < 0., (l.3 - f.3) + 0., l.3 - f.3)))[-1], firsts, lasts)),\n            range(grid_n))) AS sts\n        FROM (\n          SELECT fingerprint, arm, rs,\n            arrayConcat(arrayMap(g -> (grid_start + toInt64(g) * grid_step, toUInt32(0), 0.), range(c[1])),\n                        arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, c, arrayPushBack(arrayPopFront(c), toUInt32(grid_n))))) AS lasts,\n            arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), pts, arrayPushFront(arrayPopBack(d), toUInt32(0)), d)),\n                        arrayMap(g -> (grid_start + toInt64(g) * grid_step - 300000, toUInt32(0), 0.), range(d[-1], grid_n))) AS firsts\n          FROM (\n            SELECT fingerprint, arm, pts, rs,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start, 0, least(intDiv(x.1 - grid_start + grid_step - 1, grid_step), grid_n))), pts) AS c,\n              arrayMap(x -> toUInt32(if(x.1 <= grid_start - 300000, 0, least(intDiv(x.1 - (grid_start - 300000) + grid_step - 1, grid_step), grid_n))), pts) AS d\n            FROM (\n              SELECT fingerprint, arm,\n                arrayMap((t, j, y) -> (t, toUInt32(j), y), ts, arrayEnumerate(ts), ys) AS pts,\n                arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                                    ys, arrayPushFront(arrayPopBack(ys), 0.), arrayEnumerate(ys))) AS rs\n              FROM (\n                SELECT fingerprint, arm,\n                  arrayFilter((t, k) -> k, arrayMap(x -> x.1, raw), keep) AS ts,\n                  arrayMap(b -> reinterpretAsFloat64(b), arrayFilter((b, k) -> k, arrayMap(x -> x.2, raw), keep)) AS ys\n                FROM (\n                  SELECT fingerprint, arm, raw,\n                    arrayMap((x, p) -> x.1 != p.1 OR x.2 != p.2, raw, arrayPushFront(arrayPopBack(raw), (toInt64(-9223372036854775808), toUInt64(0)))) AS keep\n                  FROM (\n                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw\n                      FROM metric_samples\n                      WHERE org_id = 't2' AND unix_milli > 1782906900000 AND unix_milli <= 1782910800000 AND fingerprint IN (\nIDS2\n)\n                        AND reinterpretAsUInt64(value) != 9218868437227405314\n                      GROUP BY fingerprint\n                  )\n                )\n              )\n            )\n          )\n        )\n  )\n)\nWHERE arm = toUInt8(arrayExists(x -> gi >= x.1 AND gi < x.2, [(0, 241)]))\n    ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi\n  )\n  GROUP BY gid, gi\n)\n)\nUNION ALL\nSELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((unix_milli > 1793299800000 AND unix_milli <= 1793386800000 AND fingerprint IN (\nIDS\n)) OR (unix_milli > 1793299800000 AND unix_milli <= 1793386800000 AND fingerprint IN (\nIDS2\n))))) AS agg\nUNION ALL\nSELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nORDER BY gid, gi",
+        ),
+        (
+            "S26",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n     IDS,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (\nSELECT gx, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gx, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v\n    FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n  result * factor AS v\nFROM (\n  SELECT fingerprint, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint,\n      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,\n      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n)))) AS st\n      FROM (\n      SELECT fingerprint, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv\n      FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint GLOBAL IN (\nIDS\n) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)\n      )\n      )\n    )\n  )\n)\n    ) AS s\n    INNER JOIN (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(level_ids))\n          GROUP BY fingerprint))\n    ) AS m USING (fingerprint)\n  )\n  GROUP BY gx, gi\n)\n)\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND unix_milli > 1793299800000 AND unix_milli <= 1793386800000\n             AND fingerprint IN (\nIDS\n))) AS agg\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nUNION ALL\nSELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg\nFROM (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(level_ids))\n          GROUP BY fingerprint))\n)\nGROUP BY gx\nORDER BY arm, gx, gi",
+        ),
+    ];
 
     /// One `p_rx_total` side over `level`, its series by T11's ID statement.
     fn t11_side<'a>(tenant: &'a Tenant, ids: &'a str, level: LevelRead<'a>) -> SideSql<'a> {
@@ -2775,12 +3079,9 @@ mod tests {
         };
         let mode = grouping_of("by (mode)");
         let window = (T11_START - 300_000, T11_START + 4 * 120_000);
-        let hist_where = format!(
-            "org_id = '' AND ({})",
-            crate::metrics::rollup::hist_part(&list, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(&list, window);
         let counts = Counts {
-            hist_where: Some(&hist_where),
+            hist_parts: Some(&hist_parts),
         };
         for (table, res_ms, selects, lambdas) in [
             ("metric_samples_60s", 60_000, 20, 16),
@@ -3210,13 +3511,9 @@ mod tests {
                 .replace("{MEMBERS(M)}", &members(many))
                 .replace("{SERIES_STEPS(O)}", &series_steps(one, t11_grid()))
                 .replace("{MEMBERS(O)}", &members(one));
-            let sentinel = format!(
-                "org_id = {} AND (({}) OR ({}))",
-                tenant.sql_literal(),
-                side_histograms(lhs),
-                side_histograms(rhs)
-            );
+            let sentinel = sides_histograms(lhs, rhs);
             let want = aggregate_over(
+                &tenant,
                 t11_grid(),
                 *op,
                 &matched,
@@ -3667,11 +3964,7 @@ UNION ALL
         } else {
             list.clone()
         };
-        let hist_where = format!(
-            "org_id = {} AND ({})",
-            tenant.sql_literal(),
-            crate::metrics::rollup::hist_part(&names, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(&names, window);
         let side = u983_side(
             tenant,
             SideSeries::Known {
@@ -3693,7 +3986,7 @@ UNION ALL
             grid,
             RangeAggOp::Sum,
             &Counts {
-                hist_where: Some(&hist_where),
+                hist_parts: Some(&hist_parts),
             },
             ids_once,
         )
@@ -3795,10 +4088,7 @@ UNION ALL
         // the activity read and the label read
         assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
         let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
-        let hist_where = format!(
-            "org_id = 't2' AND ({})",
-            crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window);
         let grid = Grid {
             start_ms: T11_START,
             step_ms: 1_440_000,
@@ -3813,7 +4103,7 @@ UNION ALL
                 grid,
                 RangeAggOp::Sum,
                 &Counts {
-                    hist_where: Some(&hist_where),
+                    hist_parts: Some(&hist_parts),
                 },
                 true,
             );

@@ -541,3 +541,106 @@ fn compiler_baseline_pins_its_files() {
         );
     }
 }
+
+/// **T6-2** (issue #989 step 6.1, design part 1 §4.5): in every statement
+/// C1 pins for tenant `t2`, each metrics table read names `t2` in its
+/// `WHERE`, `org_id = ''` appears only in the shared marker, and the
+/// marker appears exactly where the base has it.
+#[test]
+fn t6_2_every_read_of_the_t2_statements_names_its_tenant() {
+    const MARKER: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
+    const MARKERS: &[(&str, usize, usize)] = &[
+        ("2", 1, 1),
+        ("3", 1, 1),
+        ("3", 2, 1),
+        ("8", 1, 1),
+        ("10", 1, 1),
+        ("11", 1, 2),
+        ("12", 1, 1),
+        ("13", 1, 1),
+        ("15", 1, 1),
+        ("16", 1, 1),
+        ("17", 1, 1),
+        ("18", 1, 1),
+        ("23", 1, 2),
+        ("24", 1, 1),
+    ];
+    let tables = |rest: &str| -> bool {
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        matches!(
+            name.as_str(),
+            "metric_samples"
+                | "metric_hist_samples"
+                | "metric_series"
+                | "metric_labels"
+                | "metric_label_index"
+        ) || (name.starts_with("metric_samples_")
+            && name.ends_with('s')
+            && name["metric_samples_".len()..name.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_digit()))
+    };
+    let mut failures = Vec::new();
+    let mut statements = 0;
+    let mut case = String::new();
+    let mut lines = EXPECTED.lines();
+    while let Some(line) = lines.next() {
+        if let Some(head) = line.strip_prefix("=== case ") {
+            case = head.split(' ').next().unwrap_or_default().to_string();
+            if !head.contains("tenant 't2'") {
+                case.clear();
+            }
+            continue;
+        }
+        if case.is_empty() || !line.starts_with("-- statements ") {
+            continue;
+        }
+        let n: usize = line["-- statements ".len()..].parse().expect("a count");
+        for k in 1..=n {
+            let mut text = String::new();
+            for l in lines.by_ref() {
+                if l == "-- end" {
+                    break;
+                }
+                text.push_str(l);
+                text.push('\n');
+            }
+            statements += 1;
+            for (at, _) in text.match_indices("FROM ") {
+                let rest = &text[at + 5..];
+                if !tables(rest) {
+                    continue;
+                }
+                let where_line = rest
+                    .find("WHERE ")
+                    .map(|w| rest[w..].lines().next().unwrap_or_default());
+                if !where_line.is_some_and(|w| w.contains("org_id = 't2'")) {
+                    failures.push(format!(
+                        "case {case} statement {k}: `FROM {}` reads without `t2`: {where_line:?}",
+                        rest.lines().next().unwrap_or_default()
+                    ));
+                }
+            }
+            let markers = text.matches(MARKER).count();
+            if text.matches("org_id = ''").count() != markers {
+                failures.push(format!(
+                    "case {case} statement {k}: `org_id = ''` outside the marker"
+                ));
+            }
+            let want = MARKERS
+                .iter()
+                .find(|(c, s, _)| *c == case && *s == k)
+                .map_or(0, |(_, _, m)| *m);
+            if markers != want {
+                failures.push(format!(
+                    "case {case} statement {k}: {markers} markers, want {want}"
+                ));
+            }
+        }
+    }
+    assert!(statements >= 20, "only {statements} statements read");
+    assert!(failures.is_empty(), "T6-2:\n{}", failures.join("\n"));
+}

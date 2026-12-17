@@ -193,6 +193,111 @@ impl TenantSql for pulsus_model::Tenant {
     }
 }
 
+/// Issue #989 step 6.1: the tenant's SQL literal (`'t2'`), made once per
+/// renderer and borrowed by its reads.
+#[derive(Debug)]
+pub(crate) struct TenantLit(String);
+
+impl TenantLit {
+    /// The only product caller of [`TenantSql::sql_literal`].
+    pub(crate) fn of(tenant: &pulsus_model::Tenant) -> Self {
+        TenantLit(tenant.sql_literal())
+    }
+}
+
+/// Issue #989 step 6.1 (design part 1 §4.5): one table read, its table,
+/// alias and tenant bound together. It allocates nothing.
+pub(crate) struct TableRead<'a> {
+    table: &'a str,
+    alias: Option<&'static str>,
+    lit: &'a TenantLit,
+}
+
+/// The one constructor of a metrics table read.
+pub(crate) fn table_read<'a>(
+    table: &'a str,
+    alias: Option<&'static str>,
+    lit: &'a TenantLit,
+) -> TableRead<'a> {
+    TableRead { table, alias, lit }
+}
+
+impl TableRead<'_> {
+    /// The read's `FROM` target: `metric_samples`, `metric_hist_samples AS hs`.
+    pub(crate) fn from(&self) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |f| match self.alias {
+            Some(alias) => write!(f, "{} AS {alias}", self.table),
+            None => f.write_str(self.table),
+        })
+    }
+
+    /// The read's tenant predicate: `org_id = 't2'`, `hs.org_id = 't2'`.
+    pub(crate) fn org(&self) -> impl std::fmt::Display + '_ {
+        std::fmt::from_fn(move |f| match self.alias {
+            Some(alias) => write!(f, "{alias}.org_id = {}", self.lit.0),
+            None => write!(f, "org_id = {}", self.lit.0),
+        })
+    }
+}
+
+/// A statement text at its exact length: one counting pass over `args`,
+/// then one allocation.
+pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = std::fmt::write(&mut count, args);
+    let mut text = String::with_capacity(count.0);
+    let _ = std::fmt::write(&mut text, args);
+    text
+}
+
+/// Shared build markers (design part 1 §4.5): stored once for every
+/// tenant, carrying no tenant data.
+pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
+
+/// Issue #989 step 6.1, tests only: T6-4's check, one row per renderer
+/// site: its text for tenant `t2` equals the base's, at its exact length.
+#[cfg(test)]
+pub(crate) mod t6_4 {
+    /// The tenant `t2`.
+    pub(crate) fn t2() -> pulsus_model::Tenant {
+        let header = http::HeaderValue::from_static("t2");
+        pulsus_model::Tenant::from_header(Some(&header), false).expect("a valid tenant")
+    }
+
+    /// Each `(site, text)` against `pins`; an unpinned site prints its
+    /// text as a pin row.
+    pub(crate) fn check(texts: &[(&str, String)], pins: &[(&str, &str)]) {
+        let mut failures = Vec::new();
+        for (site, text) in texts {
+            match pins.iter().find(|(s, _)| s == site) {
+                Some((_, want)) if want == text => {}
+                Some((_, want)) => {
+                    failures.push(format!("{site}: text differs:\n{text}\nwant:\n{want}"))
+                }
+                None => {
+                    eprintln!("PIN ({site:?}, {text:?}),");
+                    failures.push(format!("{site}: no pin"));
+                }
+            }
+            if text.capacity() != text.len() {
+                failures.push(format!(
+                    "{site}: capacity {} for length {}",
+                    text.capacity(),
+                    text.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T6-4:\n{}", failures.join("\n"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TenantSql;
@@ -200,6 +305,482 @@ mod tests {
 
     #[test]
     fn crate_compiles() {}
+
+    /// The text of `lines` without comment lines.
+    fn code(lines: &[String]) -> String {
+        lines
+            .iter()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    }
+
+    /// The byte ranges of every `fn name` block in `text`.
+    fn fn_spans(text: &str, name: &str) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
+        for (at, _) in text.match_indices(&format!("fn {name}")) {
+            let rest = &text[at + 3 + name.len()..];
+            if !(rest.starts_with('(') || rest.starts_with('<')) {
+                continue;
+            }
+            if let Some(end) = block_end(text, at) {
+                spans.push((at, end));
+            }
+        }
+        spans
+    }
+
+    /// The end of the brace block that opens after `at`, skipping string
+    /// and character literals.
+    fn block_end(text: &str, at: usize) -> Option<usize> {
+        let open = at + text[at..].find('{')?;
+        matching(text, open, '{', '}')
+    }
+
+    /// The index just past the bracket that closes the one at `open`,
+    /// skipping string literals (plain and raw) and character literals.
+    fn matching(text: &str, open: usize, o: char, c: char) -> Option<usize> {
+        let b = text.as_bytes();
+        let (mut i, mut depth) = (open, 0i64);
+        while i < b.len() {
+            match b[i] {
+                b'r' if b.get(i + 1) == Some(&b'#')
+                    || (b.get(i + 1) == Some(&b'"')
+                        && !b[i.saturating_sub(1)].is_ascii_alphanumeric()) =>
+                {
+                    let hashes = b[i + 1..].iter().take_while(|&&x| x == b'#').count();
+                    if b.get(i + 1 + hashes) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let from = i + 2 + hashes;
+                        i = from + text[from..].find(&close)? + close.len();
+                        continue;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+                b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 3,
+                x if x == o as u8 => depth += 1,
+                x if x == c as u8 => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The spans of every call `opener` in `text` (`opener` ends with `(`).
+    fn call_spans(text: &str, opener: &str) -> Vec<(usize, usize)> {
+        text.match_indices(opener)
+            .filter_map(|(at, _)| {
+                let open = at + opener.len() - 1;
+                matching(text, open, '(', ')').map(|end| (at, end))
+            })
+            .collect()
+    }
+
+    fn inside(spans: &[(usize, usize)], at: usize) -> bool {
+        spans.iter().any(|&(a, b)| at > a && at < b)
+    }
+
+    /// **T6-1** (issue #989 step 6.1): every metrics table read is made by
+    /// `table_read` and writes its tenant through it; one shared marker; no
+    /// value carries a tenant away from its table; each stripped fragment
+    /// has one writer.
+    #[test]
+    fn t6_1_every_table_read_writes_its_own_tenant() {
+        use super::series::tests::metrics_product;
+        let files: Vec<(String, String)> = metrics_product()
+            .into_iter()
+            .map(|(n, lines)| (n, code(&lines)))
+            .collect();
+        let text = |name: &str| -> &str { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let mut failures = Vec::new();
+        let module = text("mod.rs");
+        let org_fn = fn_spans(module, "org");
+        let markers: Vec<(usize, usize)> = module
+            .match_indices("pub(crate) const SHARED_MARKERS")
+            .map(|(at, _)| (at, at + module[at..].find(';').unwrap_or(0)))
+            .collect();
+        // (a), (b), (c)
+        for (name, t) in &files {
+            for (at, _) in t.match_indices("org_id") {
+                let allowed = name == "mod.rs" && (inside(&org_fn, at) || inside(&markers, at));
+                if !allowed {
+                    let line = t[..at].matches('\n').count() + 1;
+                    failures.push(format!("(a) {name}:{line} writes `org_id`"));
+                }
+            }
+            if name != "mod.rs" && t.contains("TenantSql") {
+                failures.push(format!("(b) {name} names `TenantSql`"));
+            }
+            for (at, _) in t.match_indices("kind = 1") {
+                if !(name == "mod.rs" && inside(&markers, at)) {
+                    failures.push(format!("(c) {name}: `kind = 1` outside `SHARED_MARKERS`"));
+                }
+            }
+        }
+        // (d), (e)
+        let display_impls: Vec<(String, Vec<(usize, usize)>)> = files
+            .iter()
+            .map(|(n, t)| {
+                let mut spans = Vec::new();
+                for head in [
+                    "impl TableRead<'_> {",
+                    "impl std::fmt::Display for HistN<'_> {",
+                ] {
+                    for (at, _) in t.match_indices(head) {
+                        if let Some(end) = block_end(t, at) {
+                            spans.push((at, end));
+                        }
+                    }
+                }
+                (n.clone(), spans)
+            })
+            .collect();
+        for (name, t) in &files {
+            let exempt = &display_impls
+                .iter()
+                .find(|(n, _)| n == name)
+                .expect("spans")
+                .1;
+            let texts = call_spans(t, "sql_text(format_args!(");
+            let formats = call_spans(t, "format!(");
+            for (at, _) in t.match_indices("table_read(") {
+                if t[..at].ends_with("fn ") {
+                    continue;
+                }
+                let head = &t[t[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+                let binding = head
+                    .trim()
+                    .strip_prefix("let ")
+                    .and_then(|h| h.strip_suffix(" ="))
+                    .map(str::trim);
+                let Some(n) = binding else {
+                    failures.push(format!(
+                        "(d) {name}: `table_read(` not bound by `let <n> =`: `{}`",
+                        head.trim()
+                    ));
+                    continue;
+                };
+                let body = t[..at]
+                    .rfind("fn ")
+                    .and_then(|f| block_end(t, f).map(|e| &t[f..e]))
+                    .unwrap_or_default();
+                let both =
+                    body.contains(&format!("{n}.from()")) && body.contains(&format!("{n}.org()"));
+                let whole = body.contains(&format!("hist_n({n},"))
+                    || body.contains(&format!("hist_n({n})"));
+                if !both && !whole {
+                    failures.push(format!(
+                        "(d) {name}: `{n}` does not write both its `from()` and `org()`"
+                    ));
+                }
+            }
+            for token in [".from()", ".org()", "hist_n("] {
+                for (at, _) in t.match_indices(token) {
+                    let before = t[..at].chars().next_back();
+                    if token == "hist_n("
+                        && (t[..at].ends_with("fn ")
+                            || before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.'))
+                    {
+                        continue;
+                    }
+                    if inside(exempt, at) || (token != "hist_n(" && t[..at].ends_with("String:")) {
+                        continue;
+                    }
+                    let in_text = texts
+                        .iter()
+                        .filter(|&&(a, b)| at > a && at < b)
+                        .map(|&(a, _)| a)
+                        .max();
+                    let in_format = formats
+                        .iter()
+                        .filter(|&&(a, b)| at > a && at < b)
+                        .map(|&(a, _)| a)
+                        .max();
+                    let ok = match (in_text, in_format) {
+                        (Some(st), Some(fm)) => st > fm,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if !ok {
+                        let line = t[..at].matches('\n').count() + 1;
+                        failures.push(format!(
+                            "(e) {name}:{line}: `{token}` outside `sql_text(format_args!(`"
+                        ));
+                    }
+                }
+            }
+        }
+        // (f)
+        for (name, t) in &files {
+            for token in ["hist_where", "scope.tenant"] {
+                if t.contains(token) {
+                    failures.push(format!("(f) {name}: `{token}`"));
+                }
+            }
+        }
+        for (file, ty) in [
+            ("series_where.rs", "struct SeriesWhere"),
+            ("exec.rs", "struct HistScope"),
+        ] {
+            let t = text(file);
+            let fields = t
+                .find(ty)
+                .and_then(|at| block_end(t, at).map(|e| &t[at..e]))
+                .unwrap_or_default();
+            if fields.contains("tenant:") {
+                failures.push(format!("(f) {file}: `{ty}` has a `tenant` field"));
+            }
+        }
+        // (g)
+        let histn = &display_impls
+            .iter()
+            .find(|(n, _)| n == "rollup.rs")
+            .expect("rollup.rs")
+            .1;
+        for (name, t) in &files {
+            for (at, _) in t.match_indices("AS hist_n") {
+                let line_start = t[..at].rfind('\n').map_or(0, |n| n + 1);
+                let line_end = at + t[at..].find('\n').unwrap_or(0);
+                if t[line_start..line_end].contains("count()")
+                    && !(name == "rollup.rs" && inside(histn, at))
+                {
+                    let line = t[..at].matches('\n').count() + 1;
+                    failures.push(format!(
+                        "(g) {name}:{line}: a `count() … AS hist_n` outside `HistN`"
+                    ));
+                }
+            }
+            // No text that writes a tenant writes ` AND ({` straight after
+            // a placeholder (the exemplar selection's ` AND ({` follows a
+            // line's indent, and is no grouping).
+            for (a, b) in call_spans(t, "sql_text(format_args!(") {
+                let call = &t[a..b];
+                if call.contains(".org()") && call.contains("} AND ({") {
+                    let line = t[..a].matches('\n').count() + 1;
+                    failures.push(format!(
+                        "(g) {name}:{line}: ` AND ({{` after a tenant outside `HistN`"
+                    ));
+                }
+            }
+            for (at, _) in t.match_indices("org_id = {} AND ({") {
+                let line = t[..at].matches('\n').count() + 1;
+                failures.push(format!(
+                    "(g) {name}:{line}: ` AND ({{` after a tenant outside `HistN`"
+                ));
+            }
+        }
+        // (h) the stripped fragments' single writers. Review note 2: the
+        // endpoint search covers the stripped-window writers' files, so a
+        // read that keeps its tenant (rollup.rs's `hist_part`, its raw arm)
+        // is not counted.
+        for name in ["sample_sql.rs", "grouped_sql.rs"] {
+            let t = text(name);
+            let window = fn_spans(t, "sample_window");
+            for (at, _) in t.match_indices("unix_milli > {") {
+                if t[..at].ends_with("hs.") || inside(&window, at) {
+                    continue;
+                }
+                let line = t[..at].matches('\n').count() + 1;
+                failures.push(format!(
+                    "(h) {name}:{line}: a window's endpoints outside `sample_window`"
+                ));
+            }
+        }
+        let grouped = text("grouped_sql.rs");
+        let members = fn_spans(grouped, "members_in");
+        // The member read's scope as the base wrote it: its open, ending
+        // a fragment, and its close under `{ids_sql}`. The gather's own
+        // `fingerprint IN (\n{ids_sql}\n)` is no member scope.
+        for f in fn_spans(grouped, "range_aggregate_text") {
+            let body = &grouped[f.0..f.1];
+            let hits = body
+                .match_indices("fingerprint IN (\",")
+                .chain(body.match_indices("{ids_sql}\n            )"));
+            for (at, _) in hits {
+                if !inside(&members, f.0 + at) {
+                    failures.push(
+                        "(h) grouped_sql.rs: the member scope outside `members_in`".to_string(),
+                    );
+                }
+            }
+        }
+        let sides = fn_spans(grouped, "sides_histograms");
+        for (name, t) in &files {
+            for (at, _) in t.match_indices("(({}) OR ({}))") {
+                if !(name == "grouped_sql.rs" && inside(&sides, at)) {
+                    failures.push(format!(
+                        "(h) {name}: `(({{}}) OR ({{}}))` outside `sides_histograms`"
+                    ));
+                }
+            }
+        }
+        let alternatives = fn_spans(text("rollup.rs"), "hist_alternatives");
+        for (name, t) in &files {
+            if name != "exec.rs" && name != "rollup.rs" {
+                continue;
+            }
+            for (at, _) in t.match_indices(".join(\" OR \")") {
+                if !(name == "rollup.rs" && inside(&alternatives, at)) {
+                    let line = t[..at].matches('\n').count() + 1;
+                    failures.push(format!(
+                        "(h) {name}:{line}: a ` OR ` join outside `hist_alternatives`"
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "T6-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T6-3** (issue #989 step 6.1): the table read, the statement text
+    /// and the shared helpers, exactly.
+    #[test]
+    fn t6_3_the_table_read_and_its_helpers_write_exactly() {
+        use super::rollup::{hist_alternatives, hist_n};
+        use super::sample_sql::{intervals_predicate, sample_window, window_predicate};
+        use super::{TenantLit, sql_text, table_read};
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        use std::fmt::Write;
+        let tenant = |v: Option<&str>| {
+            let header = v.map(|v| http::HeaderValue::from_str(v).expect("a header value"));
+            Tenant::from_header(header.as_ref(), false).expect("a valid tenant")
+        };
+        let (empty, t2) = (
+            TenantLit::of(&tenant(None)),
+            TenantLit::of(&tenant(Some("t2"))),
+        );
+        let mut failures = Vec::new();
+        fn eq(failures: &mut Vec<String>, what: &str, got: String, want: &str) {
+            if got != want {
+                failures.push(format!("{what}: {got:?}, want {want:?}"));
+            }
+        }
+        for (lit, name) in [(&empty, "''"), (&t2, "'t2'")] {
+            let plain = table_read("metric_samples", None, lit);
+            let hs = table_read("metric_hist_samples", Some("hs"), lit);
+            eq(
+                &mut failures,
+                "from",
+                plain.from().to_string(),
+                "metric_samples",
+            );
+            eq(
+                &mut failures,
+                "from hs",
+                hs.from().to_string(),
+                "metric_hist_samples AS hs",
+            );
+            eq(
+                &mut failures,
+                "org",
+                plain.org().to_string(),
+                &format!("org_id = {name}"),
+            );
+            eq(
+                &mut failures,
+                "org hs",
+                hs.org().to_string(),
+                &format!("hs.org_id = {name}"),
+            );
+        }
+        // Building a read and writing it into reserved capacity allocates
+        // nothing.
+        let mut out = String::with_capacity(64);
+        alloc_meter::watch();
+        let read = table_read("metric_hist_samples", Some("hs"), &t2);
+        let _ = write!(out, "{} {}", read.from(), read.org());
+        let allocated = alloc_meter::count();
+        alloc_meter::stop();
+        if allocated != 0 {
+            failures.push(format!("a table read allocated {allocated} times"));
+        }
+        let text = sql_text(format_args!("{} x", 7));
+        eq(&mut failures, "sql_text", text.clone(), "7 x");
+        if text.capacity() != text.len() {
+            failures.push(format!(
+                "sql_text: capacity {} for length {}",
+                text.capacity(),
+                text.len()
+            ));
+        }
+        eq(
+            &mut failures,
+            "hist_n",
+            hist_n(table_read("metric_hist_samples", None, &t2), "A OR B").to_string(),
+            "ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (A OR B)), 0) AS hist_n",
+        );
+        eq(
+            &mut failures,
+            "sample_window",
+            sample_window((1000, 9000)).to_string(),
+            "unix_milli > 1000 AND unix_milli <= 9000",
+        );
+        for (what, got, want) in [
+            (
+                "window_predicate",
+                window_predicate(1, 2),
+                "unix_milli > 1 AND unix_milli <= 2",
+            ),
+            ("intervals_predicate []", intervals_predicate(&[]), "0"),
+            (
+                "intervals_predicate [1]",
+                intervals_predicate(&[(1, 2)]),
+                "unix_milli > 1 AND unix_milli <= 2",
+            ),
+            (
+                "intervals_predicate [2]",
+                intervals_predicate(&[(1, 2), (3, 4)]),
+                "((unix_milli > 1 AND unix_milli <= 2) OR (unix_milli > 3 AND unix_milli <= 4))",
+            ),
+        ] {
+            if got.capacity() != got.len() {
+                failures.push(format!(
+                    "{what}: capacity {} for length {}",
+                    got.capacity(),
+                    got.len()
+                ));
+            }
+            eq(&mut failures, what, got, want);
+        }
+        eq(
+            &mut failures,
+            "hist_alternatives",
+            format!("{:?}", hist_alternatives(&["A"], &["B", "C"])),
+            "Some(\"A OR B OR C\")",
+        );
+        eq(
+            &mut failures,
+            "hist_alternatives own",
+            format!("{:?}", hist_alternatives(&["A"], &[])),
+            "Some(\"A\")",
+        );
+        eq(
+            &mut failures,
+            "hist_alternatives none",
+            format!("{:?}", hist_alternatives(&[], &[])),
+            "None",
+        );
+        if let Some(parts) = hist_alternatives(&["A"], &["B", "C"])
+            && parts.capacity() != parts.len()
+        {
+            failures.push("hist_alternatives: capacity above length".to_string());
+        }
+        assert!(failures.is_empty(), "T6-3:\n{}", failures.join("\n"));
+    }
 
     /// **T7 (issue #635 part 4): a tenant's SQL literal is the crate's
     /// string escaper over its text**, for every character a tenant may

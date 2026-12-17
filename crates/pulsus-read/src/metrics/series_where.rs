@@ -142,8 +142,8 @@
 use crate::logql::escape::{ch_regex_anchored_promql_re2, ch_string};
 use pulsus_model::LabelMatcher as Matcher;
 
-use super::TenantSql;
 use super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
+use super::{TenantLit, sql_text, table_read};
 use pulsus_model::Tenant;
 
 /// Capability token (issue #240). Possession proves the caller is on the
@@ -270,9 +270,9 @@ pub(super) struct SeriesWhere {
     /// decided in-process, and at least one matcher that does not match
     /// `""`. Rendered on the index only when both index tables are named.
     index: Option<Vec<(LabelMatcher, bool)>>,
-    /// Issue #635 part 4: `org_id = <the tenant>`, the term every metrics
-    /// table this read names carries in its own `WHERE`.
-    tenant: String,
+    /// Issue #635 part 4: the tenant's literal, which every metrics table
+    /// this read names carries in its own `WHERE` (issue #989 step 6.1).
+    lit: TenantLit,
 }
 
 impl SeriesWhere {
@@ -282,11 +282,12 @@ impl SeriesWhere {
     pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {
         let (first, _) = day_and_hour(window.start_ms);
         let (last, _) = day_and_hour(window.end_ms);
-        let tenant = format!("org_id = {}", tenant.sql_literal());
-        let mut activity = vec![
-            tenant.clone(),
-            format!("day BETWEEN '{}' AND '{}'", day_text(first), day_text(last)),
-        ];
+        let lit = TenantLit::of(tenant);
+        let mut activity = vec![format!(
+            "day BETWEEN '{}' AND '{}'",
+            day_text(first),
+            day_text(last)
+        )];
         for literal in lookup
             .name_matchers
             .iter()
@@ -327,7 +328,7 @@ impl SeriesWhere {
             activity,
             lookup: lookup_preds,
             index,
-            tenant,
+            lit,
         }
     }
 
@@ -362,38 +363,43 @@ impl SeriesWhere {
     /// ID the activity read finds in the window, with its own name and
     /// labels, once.
     pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {
-        let labels_table = t.labels;
-        let mut out = format!(
+        let r = table_read(t.labels, None, &self.lit);
+        // On the index route the ID set decides every matcher, so the
+        // outer read repeats none of them.
+        let on_index = self.index_route(t).is_some();
+        let preds = std::fmt::from_fn(|f| {
+            if !on_index {
+                for pred in &self.lookup {
+                    writeln!(f, "    AND {pred}")?;
+                }
+            }
+            Ok(())
+        });
+        sql_text(format_args!(
             "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
              FROM (\n\
              \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-             \x20 FROM {labels_table}\n"
-        );
-        out.push_str(&format!("  WHERE {}\n", self.tenant));
-        // On the index route the ID set decides every matcher, so the
-        // outer read repeats none of them.
-        if self.index_route(t).is_none() {
-            for pred in &self.lookup {
-                out.push_str(&format!("    AND {pred}\n"));
-            }
-        }
-        out.push_str(&format!(
-            "    AND fingerprint IN (\n\
+             \x20 FROM {}\n\
+             \x20 WHERE {}\n\
+             {preds}\
+             \x20   AND fingerprint IN (\n\
              \x20     SELECT fingerprint\n\
              {}\n\
              \x20   )\n\
              )\n\
              GROUP BY fingerprint\n\
              ORDER BY metric_name, fingerprint",
+            r.from(),
+            r.org(),
             self.activity_read(t, "      ")
-        ));
-        out
+        ))
     }
 
     /// Issue #635: the distinct label keys of the series this read selects,
     /// from the label index.
     pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {
-        format!(
+        let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
+        sql_text(format_args!(
             "SELECT DISTINCT key\n\
              FROM {}\n\
              WHERE {}\n\
@@ -402,16 +408,17 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY key",
-            t.label_index.unwrap_or_default(),
-            self.tenant,
+            r.from(),
+            r.org(),
             self.activity_read(t, "    ")
-        )
+        ))
     }
 
     /// Issue #635: the distinct values of `key` over the series this read
     /// selects, from the label index.
     pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {
-        format!(
+        let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
+        sql_text(format_args!(
             "SELECT DISTINCT value\n\
              FROM {}\n\
              WHERE {}\n\
@@ -421,11 +428,11 @@ impl SeriesWhere {
              {}\n\
              \x20 )\n\
              ORDER BY value",
-            t.label_index.unwrap_or_default(),
-            self.tenant,
+            r.from(),
+            r.org(),
             ch_string(key),
             self.activity_read(t, "    ")
-        )
+        ))
     }
 
     /// The index route's matchers and both index tables, when the read may
@@ -462,20 +469,24 @@ impl SeriesWhere {
         t: SeriesTables<'_>,
         indent: &str,
     ) -> (Vec<String>, Option<Vec<String>>) {
-        let mut lines = vec![format!("{indent}FROM {}", t.series)];
-        let mut keyword = "WHERE";
+        let series = table_read(t.series, None, &self.lit);
+        let mut lines = vec![
+            sql_text(format_args!("{indent}FROM {}", series.from())),
+            sql_text(format_args!("{indent}WHERE {}", series.org())),
+        ];
         for cond in &self.activity {
-            lines.push(format!("{indent}{keyword} {cond}"));
-            keyword = "  AND";
+            lines.push(format!("{indent}  AND {cond}"));
         }
         let mut set = Vec::new();
         if let Some((roles, index_table, values_table)) = self.index_route(t) {
             let row = |m: &LabelMatcher, e: bool| {
-                format!(
-                    "SELECT fingerprint FROM {index_table} WHERE {} AND {}",
-                    self.tenant,
-                    index_row(m, e, values_table, &self.tenant)
-                )
+                let r = table_read(index_table, None, &self.lit);
+                sql_text(format_args!(
+                    "SELECT fingerprint FROM {} WHERE {} AND {}",
+                    r.from(),
+                    r.org(),
+                    index_row(m, e, values_table, &self.lit)
+                ))
             };
             let positive: Vec<String> = roles
                 .iter()
@@ -507,9 +518,10 @@ impl SeriesWhere {
                 }
             }
         } else if !self.lookup.is_empty() {
+            let r = table_read(t.labels, None, &self.lit);
             set.push(format!("{indent}    SELECT fingerprint"));
-            set.push(format!("{indent}    FROM {}", t.labels));
-            set.push(format!("{indent}    WHERE {}", self.tenant));
+            set.push(sql_text(format_args!("{indent}    FROM {}", r.from())));
+            set.push(sql_text(format_args!("{indent}    WHERE {}", r.org())));
             for pred in &self.lookup {
                 set.push(format!("{indent}      AND {pred}"));
             }
@@ -542,16 +554,8 @@ pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelM
 /// One line, as [`profile_series`], so the census reads the whole
 /// declaration; `Matcher` is `LabelMatcher`, aliased to fit it.
 pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {
-    let (first, _) = day_and_hour(w.start_ms);
-    let (last, _) = day_and_hour(w.end_ms);
     let mut lines = vec![
-        format!("FROM {f}"),
-        format!(
-            "WHERE org_id = {} AND day BETWEEN '{}' AND '{}'",
-            t.sql_literal(),
-            day_text(first),
-            day_text(last)
-        ),
+        profile_head(t, w, f),
         format!("  AND bitAnd(hours, {}) != 0", hour_mask(w)),
     ];
     for m in ms {
@@ -561,6 +565,22 @@ pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Mat
         lines.push(format!("  AND 0 * match('', {literal}) = 0"));
     }
     lines.join("\n")
+}
+
+/// Issue #989 step 6.1: a profile series read's `FROM` and `WHERE` lines,
+/// its table and its tenant from one read.
+fn profile_head(t: &Tenant, w: DataWindow, f: &str) -> String {
+    let (first, _) = day_and_hour(w.start_ms);
+    let (last, _) = day_and_hour(w.end_ms);
+    let lit = TenantLit::of(t);
+    let r = table_read(f, None, &lit);
+    sql_text(format_args!(
+        "FROM {}\nWHERE {} AND day BETWEEN '{}' AND '{}'",
+        r.from(),
+        r.org(),
+        day_text(first),
+        day_text(last)
+    ))
 }
 
 /// Issue #823: each `service_name` matcher of `ms`, in order, on a sample
@@ -648,7 +668,7 @@ fn predicate(m: &LabelMatcher, target: MatcherTarget) -> String {
 /// it fails for, and a series without the key satisfies it. A stored empty
 /// value reads as absent, exactly as `JSONExtractString` reads it: the two
 /// rows that test presence carry `value != ''`.
-fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, tenant: &str) -> String {
+fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, lit: &TenantLit) -> String {
     let key = ch_string(&m.key);
     let value = ch_string(&m.value);
     match m.op {
@@ -665,10 +685,13 @@ fn index_row(m: &LabelMatcher, matches_empty: bool, values_table: &str, tenant: 
             } else {
                 "match"
             };
-            format!(
-                "key = {key} AND value IN (SELECT value FROM {values_table} WHERE {tenant} AND key = {key} AND {test}(value, {}))",
+            let r = table_read(values_table, None, lit);
+            sql_text(format_args!(
+                "key = {key} AND value IN (SELECT value FROM {} WHERE {} AND key = {key} AND {test}(value, {}))",
+                r.from(),
+                r.org(),
                 anchored_re2_literal(&m.value)
-            )
+            ))
         }
     }
 }
@@ -1199,6 +1222,70 @@ mod tests {
     }
 
     // ------------------------------------------------------- issue #635
+
+    /// **T6-4** (issue #989 step 6.1), series_where.rs's sites S29 and S30
+    /// for tenant `t2`: each read's text equals the base's, at its exact
+    /// length.
+    #[test]
+    fn t6_4_series_where_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let names = [m(MatchOp::Re, "__name__", "up|down")];
+        let labels = [m(MatchOp::Eq, "job", "api"), m(MatchOp::Re, "k", "a.*")];
+        let w = SeriesWhere::activity(
+            &t2,
+            evening(),
+            Lookup {
+                scope: &[],
+                name_matchers: &names,
+                matchers: &labels,
+            },
+        );
+        check(
+            &[
+                ("S29 ids", w.ids_from_where(lookup())),
+                ("S29 labels", w.with_labels(lookup())),
+                ("S29 keys", w.label_keys(lookup())),
+                ("S29 values", w.label_values("job", lookup())),
+                ("S29 index", w.ids_from_where(indexed())),
+                ("S29 index labels", w.with_labels(indexed())),
+                ("S30", profile_head(&t2, evening(), "metric_profile_series")),
+            ],
+            T6_4_SERIES_WHERE,
+        );
+    }
+
+    /// T6-4: series_where.rs's texts on the base (ddc06311).
+    const T6_4_SERIES_WHERE: &[(&str, &str)] = &[
+        (
+            "S29 ids",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S29 keys",
+            "SELECT DISTINCT key\nFROM \nWHERE org_id = 't2'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY key",
+        ),
+        (
+            "S29 values",
+            "SELECT DISTINCT value\nFROM \nWHERE org_id = 't2'\n  AND key = 'job'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY value",
+        ),
+        (
+            "S29 index",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 index labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S30",
+            "FROM metric_profile_series\nWHERE org_id = 't2' AND day BETWEEN '2026-09-07' AND '2026-09-07'",
+        ),
+    ];
 
     fn lookup() -> SeriesTables<'static> {
         SeriesTables {

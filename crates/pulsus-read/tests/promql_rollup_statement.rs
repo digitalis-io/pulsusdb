@@ -462,7 +462,7 @@ fn level_statement(
     } else {
         list.clone()
     };
-    let hist_where = format!("org_id = '' AND ({})", hist_part(&names, (lo, hi)));
+    let hist_parts = hist_part(&names, (lo, hi));
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -499,7 +499,7 @@ fn level_statement(
         grid,
         c.op,
         &Counts {
-            hist_where: Some(&hist_where),
+            hist_parts: Some(&hist_parts),
         },
         ids_once,
     )
@@ -549,7 +549,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
     let suffix = if c.dist { "_dist" } else { "" };
     let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
-    let hist_where = format!("org_id = '' AND ({})", hist_part(&list, (lo, hi)));
+    let hist_parts = hist_part(&list, (lo, hi));
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -586,7 +586,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
         grid,
         c.op,
         &Counts {
-            hist_where: Some(&hist_where),
+            hist_parts: Some(&hist_parts),
         },
         false,
     );
@@ -1659,7 +1659,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             } else {
                 names
             };
-            let hist_where = format!("org_id = '' AND ({})", hist_part(&names, window));
+            let hist_parts = hist_part(&names, window);
             let side = SideSql {
                 tenant: &tenant,
                 samples_table: "metric_samples",
@@ -1687,7 +1687,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                 grid,
                 RangeAggOp::Sum,
                 &Counts {
-                    hist_where: Some(&hist_where),
+                    hist_parts: Some(&hist_parts),
                 },
                 ids_once,
             );

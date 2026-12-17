@@ -8502,7 +8502,7 @@ fn t1_render(
     };
     let mut parts = vec![hist_part(&own_names, window)];
     parts.extend(others.iter().map(|o| hist_part(&list_of(o), window)));
-    let hist_where = format!("org_id = '' AND ({})", parts.join(" OR "));
+    let hist_parts = parts.join(" OR ");
     let tenant = no_tenant();
     let (start, step, n) = grid;
     let grid_end = start + (i64::from(n) - 1) * step;
@@ -8541,7 +8541,7 @@ fn t1_render(
         },
         RangeAggOp::Sum,
         &Counts {
-            hist_where: Some(&hist_where),
+            hist_parts: Some(&hist_parts),
         },
         ids_once,
     )
