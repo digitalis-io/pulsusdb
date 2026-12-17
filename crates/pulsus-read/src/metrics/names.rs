@@ -28,6 +28,16 @@ pub enum Col {
     S,
 }
 
+impl Col {
+    fn name(self) -> &'static str {
+        match self {
+            Col::Fp => "fingerprint",
+            Col::Hs => "hs.fingerprint",
+            Col::S => "s.fingerprint",
+        }
+    }
+}
+
 /// A series set, as a read names it.
 #[derive(Debug, Clone, Copy)]
 pub enum Set<'a> {
@@ -79,27 +89,53 @@ impl Member<'_> {
         }
     }
 
-    /// The text's exact length, without writing it. TESTS-FIRST STUB.
-    pub fn len(&self) -> usize {
-        let _ = (self.col, self.set, self.global, self.close);
-        0
+    /// Whether this test writes `GLOBAL`: a lookup only.
+    fn is_global(&self) -> bool {
+        self.global && matches!(self.set, Set::Lookup(_))
     }
 
-    /// Whether the text is empty: never, for a set. TESTS-FIRST STUB.
+    /// The text's exact length, without writing it.
+    pub fn len(&self) -> usize {
+        let head = self.col.name().len()
+            + if self.is_global() {
+                " GLOBAL IN ".len()
+            } else {
+                " IN ".len()
+            };
+        head + match self.set {
+            Set::List(list) => list.len() + 2,
+            Set::Literals(fps) => pulsus_model::FpSet(fps).rendered_len() + 2,
+            Set::Lookup(q) => q.len() + "(\n\n)".len() + self.close.len(),
+            Set::LevelIds => LEVEL_IDS_SELECT.len() + 2,
+            Set::Tuple(e) => e.len(),
+        }
+    }
+
+    /// Whether the text is empty: never, for a set.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The text in one allocation of [`Member::len`]. TESTS-FIRST STUB.
+    /// The text in one allocation of [`Member::len`].
     pub fn text(&self) -> String {
-        String::new()
+        use fmt::Write;
+        let mut text = String::with_capacity(self.len());
+        let _ = write!(text, "{self}");
+        text
     }
 }
 
 impl fmt::Display for Member<'_> {
-    /// TESTS-FIRST STUB.
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        Ok(())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let col = self.col.name();
+        let op = if self.is_global() { "GLOBAL IN" } else { "IN" };
+        match self.set {
+            Set::List(list) => write!(f, "{col} {op} ({list})"),
+            Set::Literals(fps) => write!(f, "{col} {op} ({})", pulsus_model::FpSet(fps)),
+            Set::Lookup(q) => write!(f, "{col} {op} (\n{q}\n{})", self.close),
+            Set::LevelIds => write!(f, "{col} {op} ({LEVEL_IDS_SELECT})"),
+            Set::Tuple(e) => write!(f, "{col} {op} {e}"),
+        }
     }
 }
 
@@ -117,16 +153,20 @@ pub struct Scope<'a> {
 pub fn scope<'a>(name: Option<&'a str>, set: Set<'a>, indent: Option<&'static str>) -> Scope<'a> {
     Scope {
         name,
-        member: member(Col::Fp, set),
+        member: member(Col::Fp, set).close(indent.unwrap_or("")),
         indent,
     }
 }
 
 impl fmt::Display for Scope<'_> {
-    /// TESTS-FIRST STUB.
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = (self.name, self.member, self.indent);
-        Ok(())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(name) = self.name {
+            match self.indent {
+                Some(i) => write!(f, "metric_name = {name}\n{i}AND ")?,
+                None => write!(f, "metric_name = {name} AND ")?,
+            }
+        }
+        write!(f, "{}", self.member)
     }
 }
 
@@ -139,24 +179,27 @@ pub enum LevelIdsFrom<'a> {
     Lookup(&'a str),
 }
 
-/// The `AS level_ids` declaration. TESTS-FIRST STUB.
+/// The `AS level_ids` declaration.
 pub fn level_ids_decl(from: LevelIdsFrom<'_>) -> impl fmt::Display + '_ {
-    let _ = from;
-    ""
+    fmt::from_fn(move |f| match from {
+        LevelIdsFrom::List(list) => {
+            write!(f, "CAST([{list}], 'Array(UInt128)') AS {LEVEL_IDS}")
+        }
+        LevelIdsFrom::Lookup(q) => write!(
+            f,
+            "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {LEVEL_IDS}"
+        ),
+    })
 }
 
 /// `has(ids{w}, {col})`, the merged read's test of window `w`.
-/// TESTS-FIRST STUB.
 pub fn has(w: usize, col: Col) -> impl fmt::Display {
-    let _ = (w, col);
-    ""
+    fmt::from_fn(move |f| write!(f, "has(ids{w}, {})", col.name()))
 }
 
 /// `{array} AS ids{w}`, the merged read's declaration of window `w`.
-/// TESTS-FIRST STUB.
 pub fn has_decl(w: usize, array: &str) -> impl fmt::Display + '_ {
-    let _ = (w, array);
-    ""
+    fmt::from_fn(move |f| write!(f, "{array} AS ids{w}"))
 }
 
 /// What a pushed side's builder already knows about it (step 4.1's shape,
@@ -193,28 +236,42 @@ pub enum SideForm {
     ListedOnce { list: String, members: String },
 }
 
-/// The one comparison against [`LEVEL_IDS_KNOWN_ABOVE`] (issue #983).
-/// TESTS-FIRST STUB.
+/// The one comparison against [`LEVEL_IDS_KNOWN_ABOVE`] (issue #983): a
+/// level range side names its IDs once, as a list above the threshold
+/// and always as a lookup; a join side names them in place; a raw side
+/// by its ID statement.
 pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
-    let _ = (role, listed);
-    FormKind::Lookup
+    match (role, listed) {
+        (SideRole::LevelRange, Some(n)) if n > LEVEL_IDS_KNOWN_ABOVE => FormKind::ListedOnce,
+        (SideRole::LevelRange, Some(_)) | (SideRole::LevelJoin, Some(_)) => FormKind::Listed,
+        (SideRole::LevelRange, None) => FormKind::LookupOnce,
+        (SideRole::LevelJoin, None) | (SideRole::Raw, _) => FormKind::Lookup,
+    }
 }
 
 impl SideForm {
-    /// How the side's statements name its series. TESTS-FIRST STUB.
+    /// How the side's statements name its series.
     pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
-        SideSeries::Ids { ids: ids_sql }
+        match self {
+            SideForm::Listed { list, members } | SideForm::ListedOnce { list, members } => {
+                SideSeries::Known { list, members }
+            }
+            SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
+        }
     }
 
-    /// Whether a level statement names the side's IDs once. TESTS-FIRST
-    /// STUB.
+    /// Whether a level statement names the side's IDs once.
     pub fn level_ids(&self) -> bool {
-        false
+        matches!(self, SideForm::LookupOnce | SideForm::ListedOnce { .. })
     }
 
-    /// The set the statement's histogram count reads. TESTS-FIRST STUB.
+    /// The set the statement's histogram count reads.
     pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
-        Set::Lookup(ids_sql)
+        match self {
+            SideForm::LookupOnce | SideForm::ListedOnce { .. } => Set::LevelIds,
+            SideForm::Listed { list, .. } => Set::List(list),
+            SideForm::Lookup => Set::Lookup(ids_sql),
+        }
     }
 }
 
