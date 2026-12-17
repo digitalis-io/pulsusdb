@@ -5542,19 +5542,19 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | quantity | at this revision |
 |---|---|
 | citation occurrences in the five artefacts | 650 |
-| of those, citing a bare basename | 472 |
+| of those, citing a bare basename | 471 |
 | of those, written as a continuation of a citation earlier in the paragraph | 65 |
 | of those continuations, on a later line than the citation they continue | 26 |
 | `(document, token)` pairs the rule resolves | 256 |
-| occurrences those resolved pairs cover | 349 |
-| `(document, token)` pairs it cannot resolve | 194 |
-| occurrences those frozen pairs cover | 301 |
+| occurrences those resolved pairs cover | 350 |
+| `(document, token)` pairs it cannot resolve | 193 |
+| occurrences those frozen pairs cover | 300 |
 | resolved rows anchored on a token the citing prose prints | 139 |
 | resolved rows anchored on a snapshot of the cited line | 117 |
 
 | reason it cannot be resolved | pairs | what it means |
 |---|---|---|
-| `ambiguous_basename` | 85 | the basename matches several tracked files and the citing line prints no identifier that separates them |
+| `ambiguous_basename` | 84 | the basename matches several tracked files and the citing line prints no identifier that separates them |
 | `not_a_tracked_file` | 109 | the citation names a file the tree does not hold: a throwaway probe that was never committed, which §10 records deliberately, a file of the previous search engine that #602 part 2c-2b deleted, or a file of the previous metrics and graph SQL that #602 part 3a deleted |
 
 | the reviewed verdict on a fallback disagreement | cases |
@@ -5568,7 +5568,7 @@ The block below, tables and sentences alike, is rendered from the two citation d
 | `prose` | a token the citing prose prints, so the claim and its evidence are reviewable side by side |
 | `line` | a snapshot of the cited line, taken because the citing prose prints no such token: it detects the line moving or changing and cannot show the citation means the right thing |
 
-Of the 650 citation occurrences the five artefacts make, 472 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 256 `(document, token)` pairs covering 349 occurrences, and cannot resolve 194 covering 301. Of the resolved rows, 139 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
+Of the 650 citation occurrences the five artefacts make, 471 name a bare basename and 65 are written as a continuation of a citation earlier on the same line. The rule resolves 256 `(document, token)` pairs covering 350 occurrences, and cannot resolve 193 covering 300. Of the resolved rows, 139 are anchored on a token the citing prose prints and 117 on a snapshot of the cited line.
 
 The language fallback and the anchor rule disagree on 0 citations, all of them read one at a time. 0 are citations where the fallback answers a file the citing prose does not describe, which is why it is not applied.
 

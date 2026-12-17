@@ -2127,7 +2127,8 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
     // `profile_series`, rendered by the leaf like the others. Issue #913
     // adds four to `series_where.rs`, in U2's expectations of statement 1
     // whole: the probe line and the label-values regex in each.
-    ("pulsus-read/src/metrics/series_where.rs", 31),
+    // Issue #989 step 6.1: 28 of them are T6-4's pinned statement texts.
+    ("pulsus-read/src/metrics/series_where.rs", 59),
     ("pulsus-read/src/metrics/sql.rs", 24),
     // Issue #821: the catalogue reads' legacy label-name rule, in the label
     // names and series statements and their two test expectations. A fixed
@@ -2160,7 +2161,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
 
 /// The separately-asserted total, so "a file appeared" reads differently
 /// from "a file grew".
-const MATCH_RENDER_TOTAL: usize = 139;
+const MATCH_RENDER_TOTAL: usize = 167;
 
 /// Every string-literal CONTENT in a Rust source: ordinary `"…"`, raw
 /// `r"…"`/`r#"…"#`, byte `b"…"` and byte-raw. Comments are dropped.
