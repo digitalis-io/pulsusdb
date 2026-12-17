@@ -212,6 +212,47 @@ pub struct MetricsConfig {
     pub max_replica_delay_secs: u64,
 }
 
+/// Issue #989 step 5.2: every cap a read is refused against (design part 1
+/// §4.4): a view of the one `MetricsConfig` and the planning text cap. The
+/// caps stay in the config; every read of them goes through these
+/// accessors.
+#[derive(Clone, Copy)]
+pub(super) struct Limits<'e> {
+    config: &'e MetricsConfig,
+    text_cap: u64,
+}
+
+impl Limits<'_> {
+    pub(super) fn max_samples(&self) -> u64 {
+        self.config.max_samples
+    }
+    pub(super) fn cache_max_series(&self) -> u64 {
+        self.config.cache_max_series
+    }
+    pub(super) fn max_metric_fanout(&self) -> u64 {
+        self.config.max_metric_fanout
+    }
+    pub(super) fn max_cache_scan(&self) -> u64 {
+        self.config.max_cache_scan
+    }
+    pub(super) fn max_info_series(&self) -> u64 {
+        self.config.max_info_series
+    }
+    /// The planning text cap: a statement at or past it is not sent as
+    /// planned.
+    pub(super) fn text_cap(&self) -> u64 {
+        self.text_cap
+    }
+    /// The one text test: `sql`'s escaped length under the planning cap.
+    pub(super) fn fits_text(&self, sql: &str) -> bool {
+        fits_text(sql, self.text_cap)
+    }
+    /// The one `info()` refusal: `n` series past the info cap.
+    pub(super) fn info_bound(&self, n: u64) -> Option<TooBroadReason> {
+        info_cardinality_bound(n, self.max_info_series())
+    }
+}
+
 /// Issue #82 (retroactive re-review, Finding 1): the info() degraded-path
 /// cardinality probe's result row
 /// ([`super::sql::info_series_cardinality_probe`]'s `SELECT fingerprint`).
@@ -640,7 +681,7 @@ pub struct MetricsEngine {
     /// TEST SEAM (issue #18 part 2c): the statement-size cap F13 refuses a
     /// pushed node at; [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
-    statement_cap: u64,
+    text_cap: u64,
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
     pub(super) after_resolution: Option<AfterResolution>,
@@ -851,7 +892,7 @@ impl MetricsEngine {
             lookback_ms: DEFAULT_LOOKBACK_MS,
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
             rollup_levels: None,
-            statement_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
+            text_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
             after_resolution: None,
             recent: None,
             recent_eval_hook: None,
@@ -1110,8 +1151,16 @@ impl MetricsEngine {
     /// pushed node at, [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
     #[doc(hidden)]
+    /// Issue #989 step 5.2: every cap, read through one view.
+    pub(super) fn limits(&self) -> Limits<'_> {
+        Limits {
+            config: &self.config,
+            text_cap: self.text_cap,
+        }
+    }
+
     pub fn with_statement_cap(mut self, cap: u64) -> Self {
-        self.statement_cap = cap;
+        self.text_cap = cap;
         self
     }
 
@@ -1288,7 +1337,7 @@ impl MetricsEngine {
             }
         }
         let mut compiled = self.compile(grid, planned?);
-        let budget = SampleBudget::new(self.config.max_samples);
+        let budget = SampleBudget::new(self.limits().max_samples());
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
@@ -1611,14 +1660,13 @@ impl MetricsEngine {
                 // own probe.
                 if sel.info_family
                     && let Some(listed) = sel_series.info_first_answer_len()
-                    && let Some(reason) =
-                        info_cardinality_bound(listed as u64, self.config.max_info_series)
+                    && let Some(reason) = self.limits().info_bound(listed as u64)
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
             }
             if let Some(e) = explain.as_mut() {
-                series_note(e, &taken, sel, &self.config);
+                series_note(e, &taken, sel, &self.limits());
             }
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
@@ -1674,7 +1722,7 @@ impl MetricsEngine {
                     SelectorFetchPlan::Nameless {
                         sql,
                         cap,
-                        info_cap: sel.info_family.then_some(self.config.max_info_series),
+                        info: sel.info_family,
                     }
                 }
                 // Issue #904 part 6: a pushed node over the label index is
@@ -2293,7 +2341,7 @@ impl MetricsEngine {
                     fps,
                     lower_excl,
                     upper_incl,
-                    self.statement_cap,
+                    self.limits().text_cap(),
                 );
                 // Issue #548: the leaf carries the FIRST statement's
                 // fingerprint list — the whole list, or past the text
@@ -2370,7 +2418,7 @@ impl MetricsEngine {
                 // the series' labels in one statement; for `info()`'s
                 // metadata selector, its cap checked inside it.
                 let name = sel.metric_name.as_deref().unwrap_or_default();
-                let guard = sel.info_family.then_some(self.config.max_info_series);
+                let guard = sel.info_family.then_some(self.limits().max_info_series());
                 let fetch_sql = sample_sql::labelled_paired_fetch(
                     tenant,
                     &self.config.samples_table,
@@ -2392,7 +2440,7 @@ impl MetricsEngine {
                 }
                 SelectorFetchPlan::Fallback {
                     sql: fetch_sql,
-                    info_cap: guard,
+                    info: guard.is_some(),
                 }
             }
         }
@@ -2423,7 +2471,7 @@ impl MetricsEngine {
             upper_incl,
         );
         if let Some(sql) = &sql
-            && !fits_text(sql, self.statement_cap)
+            && !self.limits().fits_text(sql)
         {
             instant_push_declined(explain, super::grouped::DeclineReason::StatementTooLarge);
             return false;
@@ -2743,7 +2791,7 @@ impl MetricsEngine {
                         upper_incl,
                     ),
                     cap,
-                    info_cap: None,
+                    info: false,
                 };
                 if let Some(e) = explain {
                     let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
@@ -2874,7 +2922,7 @@ impl MetricsEngine {
             &sql_literals(&fps),
             lower_excl,
             upper_incl,
-            self.statement_cap,
+            self.limits().text_cap(),
         )
         .map_err(ReadError::QueryTooBroad)?;
         if let Some(e) = explain.as_mut() {
@@ -2985,7 +3033,7 @@ impl MetricsEngine {
             &self.config.hist_samples_table,
             plans,
             pushed,
-            self.statement_cap,
+            self.limits().text_cap(),
         ) else {
             return Ok(out);
         };
@@ -3168,20 +3216,20 @@ impl MetricsEngine {
                     group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
                 }
             }
-            SelectorFetchPlan::Fallback { sql, info_cap } => {
+            SelectorFetchPlan::Fallback { sql, info } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
                 let got = self.read_labelled(sql, rule, budget, false).await?;
                 // Issue #82: the cap is judged on the series IDs the
                 // statement counted (addendum 2, note 5); over it no sample
                 // was read.
-                if let Some(cap) = info_cap {
+                if info {
                     let ids =
                         got.ids_seen
                             .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
                                 reason: "issue #904 part 5: the info() count row is missing".into(),
                             })?;
-                    if let Some(reason) = info_cardinality_bound(ids, cap) {
+                    if let Some(reason) = self.limits().info_bound(ids) {
                         return Err(ReadError::QueryTooBroad(reason));
                     }
                 }
@@ -3196,7 +3244,7 @@ impl MetricsEngine {
                     .collect();
                 group_merged_rows(rows, hist_rows, &labels_by_fp, concrete_name(sel)?)
             }
-            SelectorFetchPlan::Nameless { sql, cap, info_cap } => {
+            SelectorFetchPlan::Nameless { sql, cap, info } => {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
@@ -3212,9 +3260,7 @@ impl MetricsEngine {
                         ),
                     });
                 }
-                if let Some(cap) = info_cap
-                    && let Some(reason) = info_cardinality_bound(got.labels.len() as u64, cap)
-                {
+                if info && let Some(reason) = self.limits().info_bound(got.labels.len() as u64) {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
                 nameless_series(got)
@@ -3303,13 +3349,11 @@ impl MetricsEngine {
         let grid = node.grid();
         let self_pos = node.node.self_pos;
         let sides = node.sides.as_slice();
-        let statement_cap = self.statement_cap;
+        let limits = self.limits();
         // Issue #18 part 2c, F13: a statement the dispatcher would refuse
         // (`len >= cap` over its escaped text) declines the node; every
         // selector takes today's route.
-        let too_large = |sql: &str| {
-            crate::logql::exec::escape_query_placeholders(sql).len() as u64 >= statement_cap
-        };
+        let too_large = |sql: &str| !limits.fits_text(sql);
         let decline = |explain: Option<&mut PlanExplain>| {
             if let Some(e) = explain {
                 e.push(
@@ -3616,7 +3660,7 @@ impl MetricsEngine {
             super::rollup::RoutedFetch::Gated { others: &others },
             known.as_deref(),
             &ids,
-            self.statement_cap,
+            self.limits().text_cap(),
         );
         if let Some(e) = explain {
             push_rollup_route(e, sel, &route, p);
@@ -3680,7 +3724,7 @@ impl MetricsEngine {
             super::rollup::RoutedFetch::Raw,
             again.known.as_deref(),
             &again.ids,
-            self.statement_cap,
+            self.limits().text_cap(),
         );
         let rows: Vec<RoutedRow> = self
             .fetch_charged(sql.clone(), &self.series_settings(), &mut meter)
@@ -4371,8 +4415,8 @@ impl MetricsEngine {
             &filter.name_matchers,
             &filter.matchers,
             window,
-            self.config.max_metric_fanout,
-            self.config.max_cache_scan,
+            self.limits().max_metric_fanout(),
+            self.limits().max_cache_scan(),
         );
         let groups: Vec<MetricSeriesGroup> =
             match multi_answer(resolution).map_err(ReadError::QueryTooBroad)? {
@@ -4438,7 +4482,7 @@ impl MetricsEngine {
         window: DataWindow,
         reason: &super::labels::FallbackReason,
     ) -> Result<Vec<String>, ReadError> {
-        let cap = self.config.max_metric_fanout;
+        let cap = self.limits().max_metric_fanout();
         let sql = super::sql::distinct_metric_names_probe(
             tenant,
             &self.config.series_table,
@@ -5086,7 +5130,7 @@ fn series_note(
     e: &mut PlanExplain,
     taken: &Taken<'_, '_>,
     sel: &SelectorSpec,
-    config: &MetricsConfig,
+    limits: &Limits<'_>,
 ) {
     match taken {
         Taken::Excluded => e.push(
@@ -5102,7 +5146,7 @@ fn series_note(
                  (name-less selector fan-out, cap {})",
                 groups.series_len(),
                 groups.names_len(),
-                config.max_metric_fanout
+                limits.max_metric_fanout()
             ),
             None,
         ),
@@ -5125,7 +5169,7 @@ fn series_note(
                     format!(
                         "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
                          checked inside the sample statement{lookup_inside}",
-                        config.max_info_series
+                        limits.max_info_series()
                     )
                 } else {
                     format!("{reason:?}{lookup_inside}")
@@ -5646,7 +5690,7 @@ enum SelectorFetchPlan {
         /// selector, whose statement checks the cap before it reads a
         /// sample (issue #904 part 5); more label rows than the cap is
         /// `InfoCardinality`.
-        info_cap: Option<u64>,
+        info: bool,
     },
     /// Issue #85 (M6-08c): the name-less/regex-`__name__` fan-out — one
     /// `fingerprint IN (…)` read over every resolved series ID, each ID's
@@ -5668,11 +5712,7 @@ enum SelectorFetchPlan {
     },
     /// Issue #904 part 5: a selector with no metric name, its samples and
     /// its series' names and labels in one statement.
-    Nameless {
-        sql: String,
-        cap: u64,
-        info_cap: Option<u64>,
-    },
+    Nameless { sql: String, cap: u64, info: bool },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
     /// or a fan-out that matched zero metric names.
@@ -6160,7 +6200,7 @@ fn listed_statements(
 
 /// Whether `sql` is under the dispatcher's text limit `cap`, measured over
 /// its escaped text as the dispatcher measures it.
-fn fits_text(sql: &str, cap: u64) -> bool {
+pub(super) fn fits_text(sql: &str, cap: u64) -> bool {
     (crate::logql::exec::escape_query_placeholders(sql).len() as u64) < cap
 }
 
@@ -9868,7 +9908,7 @@ mod tests {
         // Sent as today.
         let fallback = SelectorFetchPlan::Fallback {
             sql: "SELECT 1".to_string(),
-            info_cap: None,
+            info: false,
         };
         let rollup = SelectorFetchPlan::Rollup(Box::new(RollupFetch {
             route: super::super::rollup::Route {
@@ -9932,7 +9972,7 @@ mod tests {
                     SelectorFetchPlan::Nameless {
                         sql: "SELECT 1".to_string(),
                         cap: 1,
-                        info_cap: None,
+                        info: false,
                     },
                 ],
                 false,
@@ -10485,5 +10525,253 @@ mod split_lookup_query_tests {
         let got = split_lookup_query(&t2, "metric_series", "metric_labels", "m", w, &m, 256);
         assert_eq!(got.matches("org_id = 't2'").count(), 3, "{got}");
         assert!(!got.contains("org_id = ''"), "{got}");
+    }
+}
+
+/// Issue #989 step 5.2: the caps' one view.
+#[cfg(test)]
+mod limits_tests {
+    use super::super::series::tests::{block, find, metrics_product};
+    use super::*;
+
+    /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
+    /// and on step 5.1's head (a8c56fd9): 752 bytes on both.
+    const ENGINE_BYTES: usize = 752;
+
+    /// **T5-9**: the view adds nothing to the engine, which is built per
+    /// request.
+    #[test]
+    fn t5_9_the_engine_is_the_size_it_was() {
+        assert_eq!(std::mem::size_of::<MetricsEngine>(), ENGINE_BYTES);
+    }
+
+    /// **T5-8**: each accessor reads its own cap; the text test is `<` the
+    /// cap over the escaped length; the info refusal is past the cap.
+    #[tokio::test]
+    async fn t5_8_each_cap_is_read_through_its_accessor() {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
+        config.max_samples = 1;
+        config.cache_max_series = 2;
+        config.max_metric_fanout = 3;
+        config.max_cache_scan = 4;
+        config.max_info_series = 5;
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            config,
+        )
+        .with_statement_cap(100);
+        let l = e.limits();
+        assert_eq!(
+            (
+                l.max_samples(),
+                l.cache_max_series(),
+                l.max_metric_fanout(),
+                l.max_cache_scan(),
+                l.max_info_series(),
+                l.text_cap()
+            ),
+            (1, 2, 3, 4, 5, 100)
+        );
+        let text = |n: usize| "x".repeat(n);
+        assert_eq!(
+            crate::logql::exec::escape_query_placeholders(&text(99)).len(),
+            99
+        );
+        assert!(l.fits_text(&text(99)), "99 escaped bytes fit a cap of 100");
+        assert!(!l.fits_text(&text(100)), "100 do not");
+        assert_eq!(l.info_bound(5), None);
+        assert!(
+            matches!(
+                l.info_bound(6),
+                Some(TooBroadReason::InfoCardinality { matched: 6, cap: 5 })
+            ),
+            "{:?}",
+            l.info_bound(6)
+        );
+    }
+
+    /// Whether `text` holds `ident` as a whole identifier at `at`.
+    fn whole(text: &str, at: usize, ident: &str) -> bool {
+        let before = text[..at].chars().next_back();
+        let after = text[at + ident.len()..].chars().next();
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !part(before) && !part(after)
+    }
+
+    /// The whole-identifier hits of `ident` in `text`.
+    fn hits(text: &str, ident: &str) -> usize {
+        text.match_indices(ident)
+            .filter(|(at, _)| whole(text, *at, ident))
+            .count()
+    }
+
+    /// Lines without their comments, joined with their whitespace removed,
+    /// so a chain rustfmt breaks over lines reads as one.
+    fn joined(lines: &[String]) -> String {
+        lines
+            .iter()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+            .collect()
+    }
+
+    /// **T5-7**: every cap is read through `Limits`, the text test is
+    /// `fits_text` alone, and the info refusal is `info_bound` alone. Review
+    /// note 2: the caps that reach the cache's resolver (`fanout_cap`,
+    /// `scan_budget`), the discovery fan-out cap and the explain text are
+    /// read through `Limits` too; `max_matches` is the cache's own setting.
+    #[test]
+    fn t5_7_every_cap_is_read_through_limits() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let exec = file("exec.rs");
+        let limits = find(exec, 0, |l| l.starts_with("impl Limits<'_> {"))
+            .map(|at| joined(block(exec, at)))
+            .unwrap_or_default();
+        let mut failures = Vec::new();
+        // Each cap read from the config only inside `impl Limits`. The
+        // cache's own readers are named exceptions.
+        for cap in [
+            "config.max_samples",
+            "config.max_metric_fanout",
+            "config.max_cache_scan",
+            "config.max_info_series",
+            "config.cache_max_series",
+        ] {
+            for (name, lines) in &files {
+                if name == "labels.rs" || name == "stats.rs" {
+                    continue;
+                }
+                let text = joined(lines);
+                let mut n = hits(&text, cap);
+                if cap == "config.cache_max_series" {
+                    n -= hits(&text, "resolver.config.cache_max_series")
+                        + hits(&text, "cache.config.cache_max_series");
+                }
+                if name == "exec.rs" {
+                    n -= hits(&limits, cap);
+                }
+                if n != 0 {
+                    failures.push(format!("{name}: `{cap}` {n} times outside `impl Limits`"));
+                }
+            }
+            if hits(&limits, cap) != 1 {
+                failures.push(format!(
+                    "`impl Limits` reads `{cap}` {} times, want 1",
+                    hits(&limits, cap)
+                ));
+            }
+        }
+        // No `statement_cap`, as a whole identifier; no `info_cap`.
+        for (name, lines) in &files {
+            let text = joined(lines);
+            for ident in ["statement_cap", "info_cap"] {
+                if hits(&text, ident) != 0 {
+                    failures.push(format!("{name}: `{ident}` {}", hits(&text, ident)));
+                }
+            }
+        }
+        // One escaped-length comparison, in `fn fits_text`.
+        let mut lengths = 0;
+        for (name, lines) in &files {
+            let text = joined(lines);
+            for (at, _) in text.match_indices("escape_query_placeholders(") {
+                let rest = &text[at + "escape_query_placeholders(".len()..];
+                let mut depth = 1;
+                let close = rest.char_indices().find(|&(_, c)| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0
+                });
+                if close.is_some_and(|(i, _)| rest[i + 1..].starts_with(".len()")) {
+                    lengths += 1;
+                    let in_fits = name == "exec.rs"
+                        && text[..at].rfind("fnfits_text(").is_some_and(|f| {
+                            !text[f..at].contains("\nfn") && text[f..at].matches("fn").count() == 1
+                        });
+                    if !in_fits {
+                        failures.push(format!(
+                            "{name}: an escaped length compared outside `fn fits_text`"
+                        ));
+                    }
+                }
+            }
+        }
+        if lengths != 1 {
+            failures.push(format!("{lengths} escaped-length comparisons, want 1"));
+        }
+        // The info refusal is `Limits::info_bound`'s alone.
+        let bounds: usize = files
+            .iter()
+            .map(|(_, lines)| {
+                let text = joined(lines);
+                text.matches("info_cardinality_bound(").count()
+                    - text.matches("fninfo_cardinality_bound(").count()
+            })
+            .sum();
+        if bounds != 1 || limits.matches("info_cardinality_bound(").count() != 1 {
+            failures.push(format!(
+                "`info_cardinality_bound(` called {bounds} times, want once, in `impl Limits`"
+            ));
+        }
+        // Review note 2: each reader the caps reach reads them through
+        // `Limits`.
+        let series = joined(file("series.rs"));
+        let exec_text = joined(exec);
+        for (name, text, read, want) in [
+            (
+                "series.rs, the resolver's `fanout_cap`",
+                &series,
+                "limits().max_metric_fanout()",
+                1,
+            ),
+            (
+                "series.rs, the resolver's `scan_budget`",
+                &series,
+                "limits().max_cache_scan()",
+                1,
+            ),
+            (
+                "series.rs, the cache series cap",
+                &series,
+                "limits().cache_max_series()",
+                1,
+            ),
+            (
+                "exec.rs, discovery's `fanout_cap` and fan-out cap",
+                &exec_text,
+                "limits().max_metric_fanout()",
+                2,
+            ),
+            (
+                "exec.rs, discovery's `scan_budget`",
+                &exec_text,
+                "limits().max_cache_scan()",
+                1,
+            ),
+        ] {
+            if text.matches(read).count() < want {
+                failures.push(format!(
+                    "{name}: `{read}` {} times, want {want}",
+                    text.matches(read).count()
+                ));
+            }
+        }
+        if !exec_text.contains("fnseries_note(") || !exec_text.contains("limits:&Limits") {
+            failures.push("`series_note` does not take `&Limits`".to_string());
+        }
+        if hits(&series, "resolver.config.cache_max_series") != 1 {
+            failures.push(
+                "series.rs: `max_matches` is not the cache's own `cache_max_series`".to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T5-7:\n{}", failures.join("\n"));
     }
 }
