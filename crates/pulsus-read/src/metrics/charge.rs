@@ -116,10 +116,13 @@ impl CopyCharger<'_> {
 pub(super) struct InFlight<'a>(#[allow(dead_code)] Option<StatementGuard<'a>>);
 
 impl<'a> InFlight<'a> {
-    /// Tests only: the probe this statement entered, if one is installed.
+    /// Tests only: this statement's guard and the probe it entered, by
+    /// address, if a probe is installed.
     #[cfg(test)]
-    pub(super) fn probe_addr(&self) -> Option<usize> {
-        self.0.as_ref().map(StatementGuard::probe_addr)
+    pub(super) fn guard_and_probe(&self) -> Option<(usize, usize)> {
+        self.0
+            .as_ref()
+            .map(|guard| (std::ptr::from_ref(guard) as usize, guard.probe_addr()))
     }
 
     /// Enters `probe` when one is installed; `None` in production.
@@ -348,55 +351,70 @@ every_row!(
 );
 
 /// Issue #989 step 5.1, tests only: the rows each charged drain takes,
-/// counted for the statement probe its statement entered. A statement's
-/// budget names its drain; the table holds nothing while no probe is
-/// installed, and nothing here is held across an await, so the drain's
-/// state is the same size as in production.
+/// counted for the statement probe its statement entered.
+///
+/// A drain registers its budget against its statement's probe token
+/// ([`InFlight`]); the token's guard releases the registration when it
+/// drops, whether the drain returned or was cancelled (review r2, finding
+/// 2). A probe's count lives as long as the probe (finding 1). Nothing here
+/// adds state to a drain: the guard is already held across its awaits.
 #[cfg(test)]
 pub(super) mod taken {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// Budget address → the address of the probe its statement entered.
-    static PROBE_OF: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+    /// Budget address → the probe its statements entered, and how many of
+    /// them are registered.
+    static PROBE_OF: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+    /// A statement guard's address → the budget it registered.
+    static BUDGET_OF: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
     /// Probe address → rows taken.
     static ROWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
 
     pub(in super::super) fn register(budget: usize, probe: usize) {
-        PROBE_OF
-            .lock()
-            .expect("the probe table")
+        let mut table = PROBE_OF.lock().expect("the probe table");
+        let entry = table
             .get_or_insert_with(HashMap::new)
-            .insert(budget, probe);
+            .entry(budget)
+            .or_insert((probe, 0));
+        *entry = (probe, entry.1 + 1);
     }
 
     pub(in super::super) fn unregister(budget: usize) {
-        if let Some(map) = PROBE_OF.lock().expect("the probe table").as_mut() {
-            map.remove(&budget);
+        let mut table = PROBE_OF.lock().expect("the probe table");
+        if let Some(map) = table.as_mut()
+            && let Some(entry) = map.get_mut(&budget)
+        {
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                map.remove(&budget);
+            }
         }
     }
 
-    pub(in super::super) fn row(budget: usize) {
-        let probe = PROBE_OF
-            .lock()
-            .expect("the probe table")
-            .as_ref()
-            .and_then(|map| map.get(&budget).copied());
-        if let Some(probe) = probe {
-            *ROWS
-                .lock()
-                .expect("the row table")
-                .get_or_insert_with(HashMap::new)
-                .entry(probe)
-                .or_default() += 1;
-        }
-    }
-
-    /// TESTS-FIRST STUB: the drain at `budget` counts for the probe
-    /// `in_flight` entered.
+    /// The drain at `budget` counts for the probe `in_flight` entered, until
+    /// `in_flight`'s guard drops. `in_flight` must not move afterwards.
     pub(in super::super) fn register_drain(in_flight: &super::InFlight<'_>, budget: usize) {
-        if let Some(probe) = in_flight.probe_addr() {
+        if let Some((guard, probe)) = in_flight.guard_and_probe() {
             register(budget, probe);
+            BUDGET_OF
+                .lock()
+                .expect("the guard table")
+                .get_or_insert_with(HashMap::new)
+                .insert(guard, budget);
+        }
+    }
+
+    /// The statement guard at `guard` is dropping: its drain's registration
+    /// ends.
+    pub(in super::super) fn release(guard: usize) {
+        let budget = BUDGET_OF
+            .lock()
+            .expect("the guard table")
+            .as_mut()
+            .and_then(|map| map.remove(&guard));
+        if let Some(budget) = budget {
+            unregister(budget);
         }
     }
 
@@ -409,12 +427,35 @@ pub(super) mod taken {
             .is_some_and(|map| map.contains_key(&budget))
     }
 
+    pub(in super::super) fn row(budget: usize) {
+        let probe = PROBE_OF
+            .lock()
+            .expect("the probe table")
+            .as_ref()
+            .and_then(|map| map.get(&budget).map(|(probe, _)| *probe));
+        if let Some(probe) = probe {
+            *ROWS
+                .lock()
+                .expect("the row table")
+                .get_or_insert_with(HashMap::new)
+                .entry(probe)
+                .or_default() += 1;
+        }
+    }
+
     pub(in super::super) fn of(probe: usize) -> usize {
         ROWS.lock()
             .expect("the row table")
             .as_ref()
             .and_then(|map| map.get(&probe).copied())
             .unwrap_or(0)
+    }
+
+    /// The probe at `probe` is made or gone: its count starts again at 0.
+    pub(in super::super) fn forget(probe: usize) {
+        if let Some(map) = ROWS.lock().expect("the row table").as_mut() {
+            map.remove(&probe);
+        }
     }
 }
 
@@ -691,9 +732,10 @@ mod tests {
         );
         let run_push = blocks(exec, &fn_named(&["run_push"]));
         for (i, l) in exec.iter().enumerate() {
+            // Every rule the line names, not only its first (review r2).
             if within(&run_push, i)
-                && let Some(at) = l.find("ChargeRule::")
-                && !l[at..].contains("=>")
+                && l.match_indices("ChargeRule::")
+                    .any(|(at, _)| !l[at..].contains("=>"))
             {
                 failures.push(format!("(f) `run_push` builds a rule: `{}`", l.trim()));
             }

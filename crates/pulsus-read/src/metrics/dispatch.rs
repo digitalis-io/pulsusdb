@@ -483,23 +483,22 @@ mod leaf {
             &self,
             sql: String,
             settings: &QuerySettings,
-            in_flight: InFlight<'_>,
+            // Held, not read, until the drain ends: it drops with this
+            // future, in place.
+            #[cfg_attr(not(test), allow(unused_variables))] in_flight: InFlight<'_>,
             meter: &mut Meter<'_>,
             each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
             let stream = self.stream::<R>(sql, settings).await?;
+            // Tests only: the drain's rows count for the statement's probe
+            // until `in_flight` drops, here at the end, or with this future
+            // if it is cancelled. It is not moved after this.
             #[cfg(test)]
-            if let Some(probe) = in_flight.probe_addr() {
-                crate::metrics::charge::taken::register(
-                    std::ptr::from_ref(meter.budget()) as usize,
-                    probe,
-                );
-            }
-            let drained = drain_charged(stream, meter, self.read_max_memory_bytes, each).await;
-            #[cfg(test)]
-            crate::metrics::charge::taken::unregister(std::ptr::from_ref(meter.budget()) as usize);
-            drop(in_flight);
-            drained
+            crate::metrics::charge::taken::register_drain(
+                &in_flight,
+                std::ptr::from_ref(meter.budget()) as usize,
+            );
+            drain_charged(stream, meter, self.read_max_memory_bytes, each).await
         }
 
         /// The statement's text checked, its settings and `log_comment`

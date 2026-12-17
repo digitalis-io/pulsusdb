@@ -426,11 +426,15 @@ impl StatementProbe {
 
     pub fn new() -> std::sync::Arc<Self> {
         let (entered, _rx) = tokio::sync::watch::channel(0);
-        std::sync::Arc::new(Self {
+        let probe = std::sync::Arc::new(Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             max_in_flight: std::sync::atomic::AtomicUsize::new(0),
             entered,
-        })
+        });
+        // Issue #989 step 5.1, tests only: a new probe counts from 0.
+        #[cfg(test)]
+        super::charge::taken::forget(std::sync::Arc::as_ptr(&probe) as usize);
+        probe
     }
 
     /// Counts this statement in, records the high-water mark, then waits
@@ -483,8 +487,19 @@ impl StatementGuard<'_> {
     }
 }
 
+/// Issue #989 step 5.1, tests only: a probe's row count goes with it.
+#[cfg(test)]
+impl Drop for StatementProbe {
+    fn drop(&mut self) {
+        super::charge::taken::forget(std::ptr::from_ref(self) as usize);
+    }
+}
+
 impl Drop for StatementGuard<'_> {
     fn drop(&mut self) {
+        // Issue #989 step 5.1, tests only: its drain's registration ends.
+        #[cfg(test)]
+        super::charge::taken::release(std::ptr::from_ref(self) as usize);
         self.0
             .in_flight
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
