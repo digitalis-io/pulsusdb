@@ -789,43 +789,31 @@ pub fn routed_fetch(
 ) -> Routed {
     let fits = |sql: &str| super::exec::fits_text(sql, text_cap);
     let fetch = RoutedFetch::Gated;
-    let render = |named: NamedRef<'_>, with: &[&str]| {
-        routed_statement(tenant, tables, name, window, fetch, named, with)
+    // Each form is built once, rendered from its borrowed view, and
+    // returned as it was rendered.
+    let fitting = |named: &Named, with: &[&str]| {
+        let sql = routed_statement(tenant, tables, name, window, fetch, named.as_ref(), with);
+        fits(&sql).then_some(sql)
     };
     if let Some(list) = known {
-        let named = NamedRef::Inline(&list);
-        if !others.is_empty() {
-            let sql = render(named, others);
-            if fits(&sql) {
-                return Routed {
-                    sql,
-                    named: Named::Inline { list },
-                };
-            }
+        let named = Named::Inline { list };
+        if !others.is_empty()
+            && let Some(sql) = fitting(&named, others)
+        {
+            return Routed { sql, named };
         }
-        let sql = render(named, &[]);
-        if fits(&sql) {
-            return Routed {
-                sql,
-                named: Named::Inline { list },
-            };
+        if let Some(sql) = fitting(&named, &[]) {
+            return Routed { sql, named };
         }
     }
-    let named = NamedRef::Lookup(&ids);
-    if !others.is_empty() {
-        let sql = render(named, others);
-        if fits(&sql) {
-            return Routed {
-                sql,
-                named: Named::Lookup { ids },
-            };
-        }
+    let named = Named::Lookup { ids };
+    if !others.is_empty()
+        && let Some(sql) = fitting(&named, others)
+    {
+        return Routed { sql, named };
     }
-    let sql = render(named, &[]);
-    Routed {
-        sql,
-        named: Named::Lookup { ids },
-    }
+    let sql = routed_statement(tenant, tables, name, window, fetch, named.as_ref(), &[]);
+    Routed { sql, named }
 }
 
 /// Issue #989 step 6.2b: the raw re-read in the recorded form: the raw arms
@@ -880,8 +868,10 @@ fn routed_statement(
         member(Col::Fp, named.set()).global(),
         member(Col::Fp, named.set()),
     );
-    let labels_arm = match (named.labels_from(), named.set()) {
-        (LabelSource::Rows, Set::Lookup(ids)) => format!(
+    // The labels arm is written exactly when the labels come from the
+    // statement's rows: the lookup's own text names its series.
+    let labels_arm = match named.labels_from() {
+        LabelSource::Rows => format!(
             "  UNION ALL
   SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
          0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, labels, toUInt32(0) AS shard
@@ -893,10 +883,10 @@ fn routed_statement(
                 tenant,
                 tables.labels,
                 &[name.to_string()],
-                ids
+                named.text()
             )
         ),
-        _ => String::new(),
+        LabelSource::List => String::new(),
     };
     let raw_arms = |gate: &str| {
         sql_text(format_args!(

@@ -263,12 +263,14 @@ impl SideForm {
 
     /// The side as a routed read names it, by its ID statement `ids` or by
     /// its list.
+    /// From [`SideForm::series`], so the side's variants are classified
+    /// once.
     pub fn named(&self, ids: &str) -> Named {
-        match self {
-            SideForm::Listed { list, .. } | SideForm::ListedOnce { list, .. } => {
-                Named::Inline { list: list.clone() }
-            }
-            SideForm::Lookup | SideForm::LookupOnce => Named::Lookup {
+        match self.series(ids) {
+            SideSeries::Known { list, .. } => Named::Inline {
+                list: list.to_string(),
+            },
+            SideSeries::Ids { ids } => Named::Lookup {
                 ids: ids.to_string(),
             },
         }
@@ -355,6 +357,13 @@ impl NamedRef<'_> {
         match self {
             NamedRef::Inline(_) => Form::Inline,
             NamedRef::Lookup(_) => Form::Lookup,
+        }
+    }
+
+    /// The named text: the list, or the ID statement.
+    pub fn text(&self) -> &str {
+        match *self {
+            NamedRef::Inline(text) | NamedRef::Lookup(text) => text,
         }
     }
 
