@@ -598,8 +598,9 @@ mod tests {
                 "(e) `drain_charged` calls `.take(` {drain:?} times, want 1"
             ));
         }
-        // (f) a rule is built only where its statement is planned (a
-        // `run_push` arm matches one, which builds none).
+        // (f) a rule is built only where its statement is planned.
+        // `run_push` may only match one: each of its lines that names a
+        // rule names it as a pattern, before the arm's `=>`.
         let setters = blocks(
             exec,
             &fn_named(&[
@@ -608,10 +609,19 @@ mod tests {
                 "stage_mem_push",
                 "stage_range_push",
                 "stage_pushed_node",
-                "fetch_grouped_runs",
-                "run_push",
+                "stage_instant_push",
             ]),
         );
+        let run_push = blocks(exec, &fn_named(&["run_push"]));
+        for (i, l) in exec.iter().enumerate() {
+            if within(&run_push, i)
+                && let Some(at) = l.find("ChargeRule::")
+                && !l[at..].contains("=>")
+            {
+                failures.push(format!("(f) `run_push` builds a rule: `{}`", l.trim()));
+            }
+        }
+        let setters: Vec<(usize, usize)> = setters.into_iter().chain(run_push).collect();
         for (name, lines) in &files {
             if name == "charge.rs" {
                 continue;

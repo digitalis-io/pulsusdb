@@ -2015,32 +2015,62 @@ mod split_lookup {
 
     /// A server that answers `SELECT 1`, and every other request with
     /// `block`'s rows sent as one chunk, then holds the reply open until
-    /// `release` says so (or 30 s pass). `sent` hears once the rows went.
+    /// `release` says so (or 30 s pass). It stops accepting, and its
+    /// connections stop reading, once `stop` is set.
     fn holding_server(
         block: Vec<u8>,
         release: std::sync::mpsc::Receiver<()>,
-        sent: std::sync::mpsc::Sender<()>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> u16 {
         use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking accept");
         let port = listener.local_addr().expect("addr").port();
         let release = Arc::new(std::sync::Mutex::new(release));
         std::thread::spawn(move || {
-            for sock in listener.incoming() {
-                let Ok(mut sock) = sock else { return };
-                let (block, release, sent) = (block.clone(), Arc::clone(&release), sent.clone());
+            while !stop.load(Ordering::Relaxed) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let (block, release, stop) =
+                    (block.clone(), Arc::clone(&release), Arc::clone(&stop));
                 std::thread::spawn(move || {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(100)));
                     let mut buf = Vec::new();
                     let mut tmp = [0u8; 4096];
+                    let mut read_more = |sock: &mut std::net::TcpStream, buf: &mut Vec<u8>| loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        match sock.read(&mut tmp) {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                return true;
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => return false,
+                        }
+                    };
                     loop {
                         // One request: its head, then its body.
                         let head_end = loop {
                             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                                 break i + 4;
                             }
-                            match sock.read(&mut tmp) {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            if !read_more(&mut sock, &mut buf) {
+                                return;
                             }
                         };
                         let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
@@ -2050,9 +2080,8 @@ mod split_lookup {
                             .and_then(|v| v.trim().parse().ok())
                             .unwrap_or(0);
                         while buf.len() < head_end + len {
-                            match sock.read(&mut tmp) {
-                                Ok(0) | Err(_) => return,
-                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            if !read_more(&mut sock, &mut buf) {
+                                return;
                             }
                         }
                         let body =
@@ -2083,7 +2112,6 @@ mod split_lookup {
                             .and_then(|()| sock.write_all(&z))
                             .and_then(|()| sock.write_all(b"\r\n"))
                             .and_then(|()| sock.flush());
-                        let _ = sent.send(());
                         let _ = release
                             .lock()
                             .expect("the release channel")
@@ -2116,8 +2144,8 @@ mod split_lookup {
         }
         block.extend_from_slice(&one_routed_row());
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
-        let port = holding_server(block, release_rx, sent_tx);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let port = holding_server(block, release_rx, Arc::clone(&stop));
         let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
             endpoints: vec![pulsus_clickhouse::ChEndpoint {
                 host: "127.0.0.1".to_string(),
@@ -2143,16 +2171,19 @@ mod split_lookup {
         let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
         let p = case.p;
         let task = tokio::spawn(async move { e.query(&tenant(None), &expr, &p).await.map(|_| ()) });
-        tokio::task::spawn_blocking(move || {
-            sent_rx
-                .recv_timeout(std::time::Duration::from_secs(20))
-                .expect("the row is sent")
+        // Review r1, note 2: the probe is read once the client's drain has
+        // taken the row, while the reply is still held open.
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while probe.drained() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         })
-        .await
-        .expect("the wait ends");
+        .await;
         let held = probe.current();
         release_tx.send(()).expect("the server waits");
         let got = task.await.expect("the query ends");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(read.is_ok(), "the drain took no row within 20 s");
         assert_eq!(
             (held, got.is_ok(), probe.current()),
             (1, true, 0),

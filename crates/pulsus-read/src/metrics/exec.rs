@@ -457,6 +457,13 @@ impl StatementProbe {
         self.in_flight.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Issue #989 step 5.1, tests only: the rows charged drains have
+    /// taken while this probe was entered. TESTS-FIRST STUB.
+    #[cfg(test)]
+    pub(crate) fn drained(&self) -> usize {
+        0
+    }
+
     /// The most statements that were in flight at once.
     pub fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
