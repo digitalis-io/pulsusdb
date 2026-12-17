@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use super::exec::MetricQueryParams;
-use super::names::{Col, Set, member};
+use super::names::{Col, LabelSource, Named, NamedRef, Set, member};
 use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 use crate::logql::escape::ch_string;
 
@@ -701,12 +701,11 @@ pub struct RoutedWindow {
 
 /// Issue #810 (D9, addendum r6): what a routed statement reads.
 #[derive(Debug, Clone, Copy)]
-pub enum RoutedFetch<'a> {
+enum RoutedFetch {
     /// The level arm, and the raw arms gated on `hist_n`: the statement's
     /// own series' native-histogram samples, named as it reads them, and
-    /// `others`', each another routed selector's listed condition. The
-    /// `others` are dropped when the statement would pass the text cap.
-    Gated { others: &'a [&'a str] },
+    /// the other routed selectors' listed conditions `routed_fetch` keeps.
+    Gated,
     /// The raw arms alone, ungated: a selector read again raw.
     Raw,
 }
@@ -764,48 +763,82 @@ Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)"
 pub const HIST_TUPLE_L: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
 Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)";
 
-/// Issue #810 (D11): one routed selector's one statement, and whether it
-/// names its series by `ids` (with the labels arm) rather than `known`.
-/// `known` is used when the statement it renders is under `text_cap`,
-/// measured over its escaped text as the dispatcher measures it.
+/// Issue #989 step 6.2b: a routed statement and the form it named its
+/// series in.
+#[derive(Debug)]
+pub struct Routed {
+    pub sql: String,
+    pub named: Named,
+}
+
+/// Issue #989 step 6.2b: the routed statement, its form chosen by text fit,
+/// the one choice: the list with the others' parts, the list alone, the
+/// lookup with the others, the lookup alone, the first whose escaped text
+/// passes `text_cap` (the last whatever its length). It keeps the text the
+/// statement used and drops the other.
 #[allow(clippy::too_many_arguments)]
 pub fn routed_fetch(
     tenant: &Tenant,
     tables: &RoutedTables<'_>,
     name: &str,
     window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
+    others: &[&str],
+    known: Option<String>,
+    ids: String,
     text_cap: u64,
-) -> (String, bool) {
+) -> Routed {
     let fits = |sql: &str| super::exec::fits_text(sql, text_cap);
-    let others: &[&str] = match fetch {
-        RoutedFetch::Gated { others } => others,
-        RoutedFetch::Raw => &[],
+    let fetch = RoutedFetch::Gated;
+    // Each form is built once, rendered from its borrowed view, and
+    // returned as it was rendered.
+    let fitting = |named: &Named, with: &[&str]| {
+        let sql = routed_statement(tenant, tables, name, window, fetch, named.as_ref(), with);
+        fits(&sql).then_some(sql)
     };
-    // The statement's own form first, by the list's fit; then the others'
-    // lists, kept only while the statement fits.
-    let mut forms: Vec<(Option<&str>, &[&str])> = Vec::with_capacity(4);
     if let Some(list) = known {
-        if !others.is_empty() {
-            forms.push((Some(list), others));
+        let named = Named::Inline { list };
+        if !others.is_empty()
+            && let Some(sql) = fitting(&named, others)
+        {
+            return Routed { sql, named };
         }
-        forms.push((Some(list), &[]));
-    }
-    if !others.is_empty() {
-        forms.push((None, others));
-    }
-    let last = (None, &[][..]);
-    for (list, with) in forms {
-        let sql = routed_statement(tenant, tables, name, window, fetch, list, ids, with);
-        if fits(&sql) {
-            return (sql, list.is_none());
+        if let Some(sql) = fitting(&named, &[]) {
+            return Routed { sql, named };
         }
     }
-    (
-        routed_statement(tenant, tables, name, window, fetch, last.0, ids, last.1),
-        true,
+    let named = Named::Lookup { ids };
+    if !others.is_empty()
+        && let Some(sql) = fitting(&named, others)
+    {
+        return Routed { sql, named };
+    }
+    let sql = routed_statement(tenant, tables, name, window, fetch, named.as_ref(), &[]);
+    Routed { sql, named }
+}
+
+/// Issue #989 step 6.2b: the raw re-read in the recorded form: the raw arms
+/// alone, ungated, over `raw_window`, and the labels arm when the form
+/// reads its labels from its rows. No fit test: the raw text is shorter
+/// than the gated text that fitted with the same set.
+pub fn routed_again(
+    tenant: &Tenant,
+    tables: &RoutedTables<'_>,
+    name: &str,
+    raw_window: (i64, i64),
+    named: &Named,
+) -> String {
+    let window = RoutedWindow {
+        level: raw_window,
+        raw: raw_window,
+    };
+    routed_statement(
+        tenant,
+        tables,
+        name,
+        &window,
+        RoutedFetch::Raw,
+        named.as_ref(),
+        &[],
     )
 }
 
@@ -821,9 +854,8 @@ fn routed_statement(
     tables: &RoutedTables<'_>,
     name: &str,
     window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
+    fetch: RoutedFetch,
+    named: NamedRef<'_>,
     others: &[&str],
 ) -> String {
     let lit = TenantLit::of(tenant);
@@ -832,19 +864,14 @@ fn routed_statement(
     let (lo, hi) = window.level;
     let (rlo, rhi) = window.raw;
     let hist = format!("Array({HIST_TUPLE})");
-    let (level_filter, raw_filter) = match known {
-        Some(list) => (
-            member(Col::Fp, Set::List(list)),
-            member(Col::Fp, Set::List(list)),
-        ),
-        None => (
-            member(Col::Fp, Set::Lookup(ids)).global(),
-            member(Col::Fp, Set::Lookup(ids)),
-        ),
-    };
-    let labels_arm = match known {
-        Some(_) => String::new(),
-        None => format!(
+    let (level_filter, raw_filter) = (
+        member(Col::Fp, named.set()).global(),
+        member(Col::Fp, named.set()),
+    );
+    // The labels arm is written exactly when the labels come from the
+    // statement's rows: the lookup's own text names its series.
+    let labels_arm = match named.labels_from() {
+        LabelSource::Rows => format!(
             "  UNION ALL
   SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
          0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, labels, toUInt32(0) AS shard
@@ -856,9 +883,10 @@ fn routed_statement(
                 tenant,
                 tables.labels,
                 &[name.to_string()],
-                ids
+                named.text()
             )
         ),
+        LabelSource::List => String::new(),
     };
     let raw_arms = |gate: &str| {
         sql_text(format_args!(
@@ -890,10 +918,7 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
         ));
     }
     // The statement's own series as it names them, then the others'.
-    let own = match known {
-        Some(list) => hist_part(Set::List(list), (rlo, rhi)),
-        None => hist_part(Set::Lookup(ids), (rlo, rhi)),
-    };
+    let own = hist_part(named.set(), (rlo, rhi));
     let hist_parts = hist_alternatives(&[&own], others).unwrap_or_default();
     let h = table_read(tables.hist, None, &lit);
     let level = table_read(tables.level, None, &lit);
@@ -1752,43 +1777,112 @@ mod tests {
         assert_eq!(l.width, 60_000, "the width");
         assert_eq!(l.until_ms, Some(BASE + 13 * HOUR + MIN), "until");
     }
-
-    /// **T12 (issue #810): a long list reads by its IDs.** The cache's list
-    /// of 10 series renders under the statement cap; at a cap of 200 bytes
-    /// the statement names its series by the ID statement and reads their
-    /// labels in its own arm.
-    #[test]
-    fn a_long_list_reads_by_its_ids() {
-        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
-        let list = (1..=10)
-            .map(|i| format!("toUInt128('{i}')"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tables = RoutedTables {
+    fn t62b_tables() -> RoutedTables<'static> {
+        RoutedTables {
             level: "metric_samples_60s",
             samples: "metric_samples",
             hist: "metric_hist_samples",
             labels: "metric_labels",
             shard: "1",
-        };
-        let window = RoutedWindow {
+        }
+    }
+
+    fn t62b_window() -> RoutedWindow {
+        RoutedWindow {
             level: (1_000, 2_000),
             raw: (900, 2_000),
-        };
-        let ids = "SELECT fingerprint FROM metric_series";
-        let gated = RoutedFetch::Gated { others: &[] };
-        let (small, by_ids) =
-            routed_fetch(&tenant, &tables, "m", &window, gated, Some(&list), ids, 200);
-        assert!(by_ids, "at 200 bytes: by the IDs");
-        assert!(small.contains("fingerprint GLOBAL IN ("), "{small}");
-        assert!(small.contains("toUInt8(2) AS arm"), "{small}");
-        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let (big, by_ids) =
-            routed_fetch(&tenant, &tables, "m", &window, gated, Some(&list), ids, cap);
-        assert!(!by_ids, "at the cap: by the list");
-        assert!(big.contains(&list), "{big}");
-        assert!(!big.contains("toUInt8(2)"), "{big}");
+        }
     }
+
+    /// **T62b-1** (issue #989 step 6.2b): `routed_fetch` records the form it
+    /// sent. At 200 bytes a 4-ID list does not fit: the lookup, its labels
+    /// from the rows. At the cap: the list, its labels from the list, no
+    /// labels arm. At a cap the list alone fits and the list with another
+    /// selector's part does not: the list, without that part.
+    #[test]
+    fn t62b_1_the_routed_read_records_the_form_it_sent() {
+        use crate::metrics::names::{Form, LabelSource};
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let list = (1..=4)
+            .map(|i| format!("'{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ids = "SELECT fingerprint FROM metric_series";
+        let fetch = |others: &[&str], cap: u64| {
+            routed_fetch(
+                &tenant,
+                &t62b_tables(),
+                "m",
+                &t62b_window(),
+                others,
+                Some(list.clone()),
+                ids.to_string(),
+                cap,
+            )
+        };
+        let mut failures = Vec::new();
+        let small = fetch(&[], 200);
+        if (small.named.form(), small.named.as_ref().labels_from())
+            != (Form::Lookup, LabelSource::Rows)
+            || !small.sql.contains("fingerprint GLOBAL IN (")
+            || !small.sql.contains("toUInt8(2) AS arm")
+        {
+            failures.push(format!("at 200: {:?}\n{}", small.named, small.sql));
+        }
+        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
+        let big = fetch(&[], cap);
+        if (big.named.form(), big.named.as_ref().labels_from()) != (Form::Inline, LabelSource::List)
+            || !big.sql.contains(&list)
+            || big.sql.contains("toUInt8(2)")
+        {
+            failures.push(format!("at the cap: {:?}\n{}", big.named, big.sql));
+        }
+        let other = "(fingerprint IN ('99') AND unix_milli > 900 AND unix_milli <= 2000)";
+        let alone = crate::logql::exec::escape_query_placeholders(&big.sql).len() as u64;
+        let middle = fetch(&[other], alone + 1);
+        if middle.named.form() != Form::Inline
+            || middle.sql.contains("'99'")
+            || middle.sql != big.sql
+        {
+            failures.push(format!(
+                "the list alone: {:?}\n{}",
+                middle.named, middle.sql
+            ));
+        }
+        assert!(failures.is_empty(), "T62b-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T62b-2** (issue #989 step 6.2b): the raw re-read in each recorded
+    /// form writes the base's re-read text for the same inputs, tenant `t2`:
+    /// by the list with no labels arm, by the lookup with one.
+    #[test]
+    fn t62b_2_the_raw_re_read_writes_the_recorded_form() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let (list, ids) = ("'1', '2'", "SELECT fingerprint FROM metric_series");
+        let again = |named: Named| routed_again(&t2, &t62b_tables(), "m", (900, 2_000), &named);
+        let inline = again(Named::Inline {
+            list: list.to_string(),
+        });
+        let lookup = again(Named::Lookup {
+            ids: ids.to_string(),
+        });
+        assert!(!inline.contains("toUInt8(2) AS arm"), "{inline}");
+        assert!(lookup.contains("toUInt8(2) AS arm"), "{lookup}");
+        check(&[("inline", inline), ("lookup", lookup)], T62B_2);
+    }
+
+    /// T62b-2: the re-read texts on the base (6.2a's head, 723d5f6e).
+    const T62B_2: &[(&str, &str)] = &[
+        (
+            "inline",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN ('1', '2')\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN ('1', '2')\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "lookup",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+    ];
 
     /// **T6-4** (issue #989 step 6.1), rollup.rs's site S28 for tenant `t2`:
     /// the routed statement, by the cache's list and by its IDs, with one
@@ -1797,32 +1891,32 @@ mod tests {
     fn t6_4_rollup_rs_site_is_exact() {
         use crate::metrics::t6_4::{check, t2};
         let t2 = t2();
-        let tables = RoutedTables {
-            level: "metric_samples_60s",
-            samples: "metric_samples",
-            hist: "metric_hist_samples",
-            labels: "metric_labels",
-            shard: "1",
-        };
-        let window = RoutedWindow {
-            level: (1_000, 2_000),
-            raw: (900, 2_000),
-        };
         let ids = "SELECT fingerprint FROM metric_series";
-        let gated = RoutedFetch::Gated { others: &["OTHER"] };
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let (listed, _) = routed_fetch(
+        let fetch = |known: Option<&str>| {
+            routed_fetch(
+                &t2,
+                &t62b_tables(),
+                "m",
+                &t62b_window(),
+                &["OTHER"],
+                known.map(str::to_string),
+                ids.to_string(),
+                cap,
+            )
+            .sql
+        };
+        let listed = fetch(Some("toUInt128('1')"));
+        let by_ids = fetch(None);
+        let raw = routed_again(
             &t2,
-            &tables,
+            &t62b_tables(),
             "m",
-            &window,
-            gated,
-            Some("toUInt128('1')"),
-            ids,
-            cap,
+            t62b_window().raw,
+            &Named::Lookup {
+                ids: ids.to_string(),
+            },
         );
-        let (by_ids, _) = routed_fetch(&t2, &tables, "m", &window, gated, None, ids, cap);
-        let (raw, _) = routed_fetch(&t2, &tables, "m", &window, RoutedFetch::Raw, None, ids, cap);
         check(
             &[
                 ("S28 listed", listed),

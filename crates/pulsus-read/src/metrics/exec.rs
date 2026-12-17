@@ -50,6 +50,7 @@ use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
+use super::names::LabelSource;
 use super::promql_recent::{Kind, Recent};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
@@ -3471,8 +3472,7 @@ impl MetricsEngine {
                 .map(|s| {
                     let again = Again {
                         labels: HashMap::new(),
-                        known: None,
-                        ids: s.ids_sql.clone(),
+                        named: s.form.named(&s.ids_sql),
                         raw_window: scope.raw_window(s.selector).unwrap_or(s.window),
                     };
                     (s.selector, again)
@@ -3627,7 +3627,7 @@ impl MetricsEngine {
         // Addendum r6: the statement counts its own series as it names them
         // and the other routed selectors the label cache lists.
         let others = scope.others(&[sel.id]);
-        let (sql, by_ids) = super::rollup::routed_fetch(
+        let super::rollup::Routed { sql, named } = super::rollup::routed_fetch(
             tenant,
             &self.routed_tables(&route.table),
             name,
@@ -3635,11 +3635,14 @@ impl MetricsEngine {
                 level: window,
                 raw: raw_window,
             },
-            super::rollup::RoutedFetch::Gated { others: &others },
-            known.as_deref(),
-            &ids,
+            &others,
+            known,
+            ids,
             self.limits().text_cap(),
         );
+        // Issue #989 step 6.2b: the pairs are held only while the labels
+        // come from them.
+        let pairs = pairs.filter(|_| matches!(named.as_ref().labels_from(), LabelSource::List));
         if let Some(e) = explain {
             push_rollup_route(e, sel, &route, p);
         }
@@ -3647,9 +3650,7 @@ impl MetricsEngine {
             shards,
             route,
             pairs,
-            known,
-            ids,
-            by_ids,
+            named,
             sql,
             window,
             raw_window,
@@ -3690,19 +3691,13 @@ impl MetricsEngine {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
         let mut meter = Meter::new(again.charge(), budget);
-        let (sql, _) = super::rollup::routed_fetch(
+        let sql = super::rollup::routed_again(
             tenant,
             // The raw form reads no level.
             &self.routed_tables(""),
             metric_name,
-            &super::rollup::RoutedWindow {
-                level: again.raw_window,
-                raw: again.raw_window,
-            },
-            super::rollup::RoutedFetch::Raw,
-            again.known.as_deref(),
-            &again.ids,
-            self.limits().text_cap(),
+            again.raw_window,
+            &again.named,
         );
         let rows: Vec<RoutedRow> = self
             .fetch_charged(
@@ -3711,7 +3706,7 @@ impl MetricsEngine {
                 &mut meter,
             )
             .await?;
-        let labels = routed_labels_onto(&rows, again.labels);
+        let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
         let (rlo, rhi) = again.raw_window;
         let trace = RollupTrace {
@@ -3751,7 +3746,13 @@ impl MetricsEngine {
         if hist_n > 0 {
             scope.saw_histograms();
             let (rlo, rhi) = plan.raw_window;
-            let labels = routed_labels(&rows, plan.pairs.filter(|_| !plan.by_ids));
+            let labels = routed_labels(
+                &rows,
+                plan.named.as_ref().labels_from(),
+                plan.pairs
+                    .map(|p| p.into_iter().collect())
+                    .unwrap_or_default(),
+            );
             let series = raw_routed_series(&rows, &labels, metric_name)?;
             let trace = RollupTrace {
                 stages: vec![(
@@ -3764,7 +3765,13 @@ impl MetricsEngine {
             };
             return Ok((series, Some(trace)));
         }
-        let labels_by_fp = routed_labels(&rows, plan.pairs.filter(|_| !plan.by_ids));
+        let labels_by_fp = routed_labels(
+            &rows,
+            plan.named.as_ref().labels_from(),
+            plan.pairs
+                .map(|p| p.into_iter().collect())
+                .unwrap_or_default(),
+        );
         let use_ = plan.route.use_;
         let res_ms = plan.route.res_ms;
         let mut points = Vec::new();
@@ -3807,8 +3814,7 @@ impl MetricsEngine {
         // Addendum r6: read again in the form this read took.
         let again = Again {
             labels: labels_by_fp,
-            known: plan.known.filter(|_| !plan.by_ids),
-            ids: plan.ids,
+            named: plan.named,
             raw_window: plan.raw_window,
         };
         let (lo, hi) = plan.window;
@@ -5730,14 +5736,12 @@ impl RollupFetch {
 /// Issue #810 (D11): a routed selector's one statement, decided in phase 1.
 struct RollupFetch {
     route: super::rollup::Route,
-    /// The label cache's series, ascending, when it listed them.
+    /// The label cache's series, ascending, held only when the statement's
+    /// labels come from them.
     pairs: Option<Vec<(Fingerprint, LabelSet)>>,
-    /// Their literal list.
-    known: Option<String>,
-    /// The selector's series ID statement.
-    ids: String,
-    /// The statement names its series by `ids`, and reads their labels.
-    by_ids: bool,
+    /// Issue #989 step 6.2b: the form the statement named its series in:
+    /// the cache's list or the selector's ID statement.
+    named: super::names::Named,
     sql: String,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
@@ -5751,14 +5755,8 @@ impl RollupFetch {
     /// How the selector is read again raw, its statement unsent.
     fn into_again(self) -> Again {
         Again {
-            labels: self
-                .pairs
-                .filter(|_| !self.by_ids)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-            known: self.known.filter(|_| !self.by_ids),
-            ids: self.ids,
+            labels: self.pairs.unwrap_or_default().into_iter().collect(),
+            named: self.named,
             raw_window: self.raw_window,
         }
     }
@@ -5770,8 +5768,8 @@ impl RollupFetch {
 pub(super) struct Again {
     /// The series' labels the read had.
     labels: HashMap<Fingerprint, LabelSet>,
-    known: Option<String>,
-    ids: String,
+    /// The form the read took, which the re-read takes too.
+    named: super::names::Named,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
 }
@@ -5787,33 +5785,32 @@ impl Again {
     pub(super) fn empty() -> Again {
         Again {
             labels: HashMap::new(),
-            known: None,
-            ids: String::new(),
+            named: super::names::Named::Lookup { ids: String::new() },
             raw_window: (0, 0),
         }
     }
 }
 
-/// Issue #810 (D11): a routed statement's series labels: the label cache's
-/// `pairs`, and the labels arm's rows.
+/// Issue #810 (D11): a routed statement's series labels, from where its
+/// form says (issue #989 step 6.2b): from the list, the labels `given`; from
+/// the rows, `given` and each labels-arm row's labels where its series has
+/// none.
 fn routed_labels(
     rows: &[super::rollup::RoutedRow],
-    pairs: Option<Vec<(Fingerprint, LabelSet)>>,
+    from: LabelSource,
+    mut given: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
-    routed_labels_onto(rows, pairs.unwrap_or_default().into_iter().collect())
-}
-
-/// [`routed_labels`] onto labels already known.
-fn routed_labels_onto(
-    rows: &[super::rollup::RoutedRow],
-    mut labels: HashMap<Fingerprint, LabelSet>,
-) -> HashMap<Fingerprint, LabelSet> {
-    for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
-        labels
-            .entry(r.fingerprint)
-            .or_insert_with(|| crate::canonical_labels::parse_canonical_label_set(&r.labels));
+    match from {
+        LabelSource::List => given,
+        LabelSource::Rows => {
+            for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
+                given.entry(r.fingerprint).or_insert_with(|| {
+                    crate::canonical_labels::parse_canonical_label_set(&r.labels)
+                });
+            }
+            given
+        }
     }
-    labels
 }
 
 /// Issue #810 (D9): a routed statement's raw arms as series: its floats
@@ -9877,9 +9874,9 @@ mod tests {
                 use_: pulsus_promql::RollupUse::Last,
             },
             pairs: None,
-            known: None,
-            ids: "SELECT 1".to_string(),
-            by_ids: true,
+            named: super::super::names::Named::Lookup {
+                ids: "SELECT 1".to_string(),
+            },
             sql: "SELECT 1".to_string(),
             window: (0, 300_000),
             raw_window: (0, 300_000),
@@ -10938,5 +10935,234 @@ mod read_settings_tests {
             );
         }
         assert!(failures.is_empty(), "T5-11:\n{}", failures.join("\n"));
+    }
+}
+
+/// Issue #989 step 6.2b: the routed read's form and label source, recorded
+/// once.
+#[cfg(test)]
+mod routed_form_tests {
+    use super::super::names::{Form, LabelSource};
+    use super::super::rollup::RoutedRow;
+    use super::*;
+
+    fn set(v: &str) -> LabelSet {
+        LabelSet::from_normalized([("i".to_string(), v.to_string())]).0
+    }
+
+    fn label_row(fp: u128, labels: &LabelSet) -> RoutedRow {
+        RoutedRow {
+            arm: 2,
+            fingerprint: Fingerprint::from_raw(fp),
+            t: 0,
+            t_last: 0,
+            last: 0.,
+            min: 0.,
+            max: 0.,
+            sum: 0.,
+            count: 0,
+            inc: 0.,
+            flags: 0,
+            h: Vec::new(),
+            labels: labels.to_canonical_json(),
+            shard: 0,
+        }
+    }
+
+    /// **T62b-3**: from the list, exactly the labels given; from the rows,
+    /// the labels given and each labels-arm row's labels where the series
+    /// has none.
+    #[test]
+    fn t62b_3_labels_come_from_where_the_form_says() {
+        let rows = vec![label_row(7, &set("row7")), label_row(5, &set("row5"))];
+        let given = || HashMap::from([(Fingerprint::from_raw(5), set("given5"))]);
+        assert_eq!(
+            routed_labels(&rows, LabelSource::List, given()),
+            given(),
+            "from the list"
+        );
+        let mut want = given();
+        want.insert(Fingerprint::from_raw(7), set("row7"));
+        assert_eq!(
+            routed_labels(&rows, LabelSource::Rows, given()),
+            want,
+            "from the rows"
+        );
+    }
+
+    /// **T62b-4**: the form and the label source are decided once, where
+    /// the statement is chosen, and every consumer reads them.
+    #[test]
+    fn t62b_4_no_consumer_re_derives_the_form() {
+        use crate::metrics::series::tests::metrics_product;
+        use crate::metrics::tests::{code, fn_spans};
+        let files: Vec<(String, String)> = metrics_product()
+            .into_iter()
+            .map(|(name, lines)| (name, code(&lines)))
+            .collect();
+        let file = |n: &str| {
+            files
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, t)| t.as_str())
+                .unwrap_or_else(|| panic!("no {n}"))
+        };
+        let (exec, rollup) = (file("exec.rs"), file("rollup.rs"));
+        // A function's whole text, by its bare name.
+        let body = |text: &str, name: &str| -> String {
+            fn_spans(text, name)
+                .into_iter()
+                .map(|(a, b)| text[a..b].to_string())
+                .collect()
+        };
+        let mut failures = Vec::new();
+        for (name, text) in [("exec.rs", exec), ("rollup.rs", rollup)] {
+            if text.contains("by_ids") {
+                failures.push(format!("{name}: `by_ids`"));
+            }
+        }
+        for item in ["struct RollupFetch {", "struct Again {"] {
+            let at = exec.find(item).unwrap_or_else(|| panic!("no `{item}`"));
+            let end = at + exec[at..].find("\n}").expect("the struct's end");
+            for field in ["known:", " ids:", "labels_from:"] {
+                if exec[at..end].contains(field) {
+                    failures.push(format!("`{item}` has `{field}`"));
+                }
+            }
+        }
+        // A `LabelSource` value is produced only in names.rs; elsewhere the
+        // name is a match pattern on a value `labels_from` returned.
+        for (name, text) in &files {
+            if name == "names.rs" {
+                continue;
+            }
+            for (at, _) in text.match_indices("LabelSource::") {
+                let line_start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+                let line_end = at + text[at..].find('\n').unwrap_or(text.len() - at);
+                let arm = text[at..line_end].contains("=>");
+                let tested = text[line_start..at].ends_with("labels_from(), ");
+                if !arm && !tested {
+                    let line = text[..at].matches('\n').count() + 1;
+                    failures.push(format!("{name}:{line}: a `LabelSource` decided here"));
+                }
+            }
+        }
+        for (name, text) in [
+            ("routed_statement", body(rollup, "routed_statement")),
+            ("rollup_fetch_plan", body(exec, "rollup_fetch_plan")),
+            ("fetch_rollup", body(exec, "fetch_rollup")),
+            ("fetch_raw_again", body(exec, "fetch_raw_again")),
+        ] {
+            if !text.contains(".labels_from()") {
+                failures.push(format!("`{name}` does not call `.labels_from()`"));
+            }
+            for variant in ["NamedRef::", "Named::"] {
+                if text.contains(variant) {
+                    failures.push(format!("`{name}` matches on `{variant}`"));
+                }
+            }
+        }
+        if body(exec, "fetch_raw_again").contains("fits_text(") {
+            failures.push("`fetch_raw_again` tests the text cap".to_string());
+        }
+        for (name, token, want) in [
+            ("exec.rs", "routed_labels_onto", 0),
+            ("exec.rs", "routed_fetch(", 1),
+            ("rollup.rs", "fits_text(", 1),
+        ] {
+            let n = file(name).matches(token).count();
+            if n != want {
+                failures.push(format!("{name}: `{token}` {n}, want {want}"));
+            }
+        }
+        if !body(rollup, "routed_fetch").contains("fits_text(") {
+            failures.push("`routed_fetch` does not test the text cap".to_string());
+        }
+        for (name, text) in &files {
+            if name != "rollup.rs" && text.contains("RoutedFetch::") {
+                failures.push(format!("{name}: `RoutedFetch::`"));
+            }
+            if name != "names.rs"
+                && name != "rollup.rs"
+                && (text.contains("Named::Lookup {") || text.contains("Named::Inline {"))
+            {
+                failures.push(format!("{name}: builds a `Named`"));
+            }
+        }
+        assert!(failures.is_empty(), "T62b-4:\n{}", failures.join("\n"));
+    }
+
+    /// **T62b-6**: a routed plan whose list does not fit the cap holds the
+    /// lookup and no pairs; at the default cap, the list and its pairs.
+    #[tokio::test]
+    async fn t62b_6_a_lookup_plan_keeps_no_pairs() {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
+        let end = 1_764_999_360_000;
+        let p = MetricQueryParams {
+            start_ms: end - 4 * 3_600_000,
+            end_ms: end,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let sel = &plan.selectors[0];
+        let route = super::super::rollup::Route {
+            level: 0,
+            res_ms: 720_000,
+            table: "metric_samples_720s".to_string(),
+            use_: pulsus_promql::RollupUse::Max,
+        };
+        let pairs: Vec<(Fingerprint, LabelSet)> = (0..300u128)
+            .map(|k| (Fingerprint::from_raw(9_100_000 + k), set(&k.to_string())))
+            .collect();
+        let scope = HistScope {
+            listed: Vec::new(),
+            raw_windows: HashMap::new(),
+            seen: std::sync::atomic::AtomicBool::new(false),
+        };
+        let window = sel.fetch_window(&plan.params);
+        let mut failures = Vec::new();
+        for (cap, form, held) in [
+            (Some(2_000), Form::Lookup, false),
+            (None, Form::Inline, true),
+        ] {
+            let e = MetricsEngine::new(
+                stub_client(&[&a]).await,
+                std::sync::Arc::new(super::super::labels::LabelCache::new(
+                    stub_client(&[&a]).await,
+                    cache_config(),
+                )),
+                crate::metrics::read_cache_stub_tests::metrics_config(),
+            );
+            let e = match cap {
+                Some(c) => e.with_statement_cap(c),
+                None => e,
+            };
+            let got = e.rollup_fetch_plan(
+                &Tenant::from_header(None, false).expect("the empty tenant"),
+                sel,
+                route.clone(),
+                RollupSeries::Known(pairs.clone()),
+                window,
+                &plan.params,
+                None,
+                &scope,
+                1,
+            );
+            let SelectorFetchPlan::Rollup(rf) = got else {
+                panic!("a routed plan")
+            };
+            if (rf.named.form(), rf.pairs.is_some()) != (form, held) {
+                failures.push(format!(
+                    "cap {cap:?}: form {:?}, pairs held {}",
+                    rf.named.form(),
+                    rf.pairs.is_some()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T62b-6:\n{}", failures.join("\n"));
     }
 }

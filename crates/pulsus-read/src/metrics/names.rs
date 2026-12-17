@@ -261,6 +261,21 @@ impl SideForm {
         }
     }
 
+    /// The side as a routed read names it, by its ID statement `ids` or by
+    /// its list.
+    /// From [`SideForm::series`], so the side's variants are classified
+    /// once.
+    pub fn named(&self, ids: &str) -> Named {
+        match self.series(ids) {
+            SideSeries::Known { list, .. } => Named::Inline {
+                list: list.to_string(),
+            },
+            SideSeries::Ids { ids } => Named::Lookup {
+                ids: ids.to_string(),
+            },
+        }
+    }
+
     /// How the side's statements name its series.
     pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
         match self {
@@ -282,6 +297,92 @@ impl SideForm {
             SideForm::LookupOnce | SideForm::ListedOnce { .. } => Set::LevelIds,
             SideForm::Listed { list, .. } => Set::List(list),
             SideForm::Lookup => Set::Lookup(ids_sql),
+        }
+    }
+}
+
+/// The series set a statement named, as it named it (issue #989 step
+/// 6.2b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Named {
+    /// The cache's list, written into the statement.
+    Inline { list: String },
+    /// The selector's ID statement, nested in the statement.
+    Lookup { ids: String },
+}
+
+/// How a statement named its series. Step 6.3 adds the array and legacy
+/// forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Inline,
+    Lookup,
+}
+
+/// Where a statement's series labels come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelSource {
+    /// The cache's list, held with the plan.
+    List,
+    /// The statement's labels arm (arm 2).
+    Rows,
+}
+
+/// A candidate form with its text, borrowed: what a routed statement
+/// renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedRef<'a> {
+    Inline(&'a str),
+    Lookup(&'a str),
+}
+
+impl Named {
+    /// The form the statement took.
+    pub fn form(&self) -> Form {
+        self.as_ref().form()
+    }
+
+    /// The form borrowed, as its renderer and decoders read it.
+    pub fn as_ref(&self) -> NamedRef<'_> {
+        match self {
+            Named::Inline { list } => NamedRef::Inline(list),
+            Named::Lookup { ids } => NamedRef::Lookup(ids),
+        }
+    }
+}
+
+impl NamedRef<'_> {
+    /// The form.
+    pub fn form(&self) -> Form {
+        match self {
+            NamedRef::Inline(_) => Form::Inline,
+            NamedRef::Lookup(_) => Form::Lookup,
+        }
+    }
+
+    /// The named text: the list, or the ID statement.
+    pub fn text(&self) -> &str {
+        match *self {
+            NamedRef::Inline(text) | NamedRef::Lookup(text) => text,
+        }
+    }
+
+    /// The set the statement's filters name.
+    pub fn set(&self) -> Set<'_> {
+        match *self {
+            NamedRef::Inline(list) => Set::List(list),
+            NamedRef::Lookup(ids) => Set::Lookup(ids),
+        }
+    }
+
+    /// Where the statement's labels come from: the one owner of that
+    /// decision. A statement naming the list has no labels arm, and its
+    /// labels are the list's; one naming its lookup reads them in its
+    /// labels arm.
+    pub fn labels_from(&self) -> LabelSource {
+        match self {
+            NamedRef::Inline(_) => LabelSource::List,
+            NamedRef::Lookup(_) => LabelSource::Rows,
         }
     }
 }
@@ -447,6 +548,66 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "T62-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T62b-7**: a pushed side's routed form follows its side form: the
+    /// lookup forms name the ID statement, the listed forms the list, and
+    /// the form and label source agree.
+    #[test]
+    fn t62b_7_a_side_names_its_series_as_its_form_says() {
+        let listed = |once: bool| {
+            let (list, members) = ("L".to_string(), "M".to_string());
+            if once {
+                SideForm::ListedOnce { list, members }
+            } else {
+                SideForm::Listed { list, members }
+            }
+        };
+        let mut failures = Vec::new();
+        for (form, want) in [
+            (
+                SideForm::Lookup,
+                Named::Lookup {
+                    ids: "Q".to_string(),
+                },
+            ),
+            (
+                SideForm::LookupOnce,
+                Named::Lookup {
+                    ids: "Q".to_string(),
+                },
+            ),
+            (
+                listed(false),
+                Named::Inline {
+                    list: "L".to_string(),
+                },
+            ),
+            (
+                listed(true),
+                Named::Inline {
+                    list: "L".to_string(),
+                },
+            ),
+        ] {
+            let got = form.named("Q");
+            if got != want {
+                failures.push(format!("{form:?}: {got:?}, want {want:?}"));
+            }
+            let agree = match (got.form(), got.as_ref().labels_from()) {
+                (Form::Lookup, LabelSource::Rows) => matches!(got, Named::Lookup { .. }),
+                (Form::Inline, LabelSource::List) => matches!(got, Named::Inline { .. }),
+                _ => false,
+            };
+            if !agree {
+                failures.push(format!(
+                    "{got:?}: form {:?}, labels {:?}",
+                    got.form(),
+                    got.as_ref().labels_from()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T62b-7:\n{}", failures.join("\n"));
     }
 
     /// The metrics product files' code, cut at `mod tests`, with comment

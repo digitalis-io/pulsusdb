@@ -1509,6 +1509,162 @@ mod split_lookup {
         }
     }
 
+    /// T62b-5's routed rows: per series `FP + 60,000 + k`, a level row
+    /// (arm 0) at each step end in `ends` with `max` = `k`, and a labels-arm
+    /// row (arm 2) with the labels `{i="row<k>"}`; and the level's run row,
+    /// built to `ends[0]`.
+    fn t62b_5_rows(n: usize, ends: &[i64]) -> Reply {
+        let mut out = Vec::new();
+        let mut row =
+            |arm: u8, fp: u128, t: i64, max: f64, count: u32, labels: &str, shard: u32| {
+                out.push(arm);
+                out.extend_from_slice(&fp.to_le_bytes());
+                out.extend_from_slice(&t.to_le_bytes());
+                out.extend_from_slice(&t.to_le_bytes());
+                for v in [max, max, max, max] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&0f64.to_le_bytes());
+                out.push(0);
+                leb(&mut out, 0);
+                string(&mut out, labels);
+                out.extend_from_slice(&shard.to_le_bytes());
+            };
+        // The level's run row: built to the last step end, on shard 1.
+        row(0, 0, ends[0], 0., 0, "", 1);
+        for k in 0..n {
+            let fp = FP + 60_000 + k as u128;
+            for &t in ends {
+                row(0, fp, t, k as f64, 1, "", 0);
+            }
+        }
+        for k in 0..n {
+            let fp = FP + 60_000 + k as u128;
+            row(
+                2,
+                fp,
+                0,
+                0.,
+                0,
+                &label_text(&[("i", &format!("row{k}"))]),
+                0,
+            );
+        }
+        Reply::Rows(routed_header(), out)
+    }
+
+    /// **T62b-5** (issue #989 step 6.2b): a routed selector whose list does
+    /// not fit the statement cap is read by its lookup, and its series take
+    /// their labels from the statement's labels arm, not from the cache. The
+    /// explain is the base's for this input.
+    #[tokio::test]
+    async fn t62b_5_a_routed_lookup_answers_with_its_rows_labels() {
+        const N: usize = 300;
+        let ends: Vec<i64> = (0..=20).map(|j| ROUTED_END - j * 720_000).collect();
+        let a = StubServer::start(Mode::Route {
+            prefix: "WITH ifNull((SELECT count()",
+            reply: t62b_5_rows(N, &ends),
+            otherwise: Reply::Empty(routed_header()),
+        });
+        let b = StubServer::start(Mode::Code(60));
+        let residents: Vec<(&str, usize)> = (0..N).map(|k| ("m", k)).collect();
+        let c = cache_labelled(&b, &residents, 1_000, &[]).await;
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: vec![Level {
+                res_ms: 720_000,
+                table: "metric_samples_720s".to_string(),
+                from_ms: 0,
+            }],
+            shards: 1,
+            counter_buckets: 0,
+        });
+        let e = engine_over(&a, c, metrics_config())
+            .await
+            .with_rollup_levels(Arc::new(slot))
+            .with_statement_cap(T62B_5_CAP);
+        let expr = pulsus_promql::parse("max_over_time(m[12m])").expect("parses");
+        let p = MetricQueryParams {
+            start_ms: ROUTED_END - 4 * HOUR,
+            end_ms: ROUTED_END,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let from = a.answered();
+        let (result, _, explain) = e
+            .query_explained(&tenant(None), &expr, &p)
+            .await
+            .expect("answers");
+        let sent = since(&a, from);
+        assert!(
+            sent.iter().any(|s| s.contains("toUInt8(2) AS arm")),
+            "the lookup with its labels arm: {sent:#?}"
+        );
+        let crate::QueryResult::Matrix(series) = &result else {
+            panic!("a matrix: {result:?}")
+        };
+        assert_eq!(series.len(), N, "every series answers");
+        // Series `k` answers `k`, and its labels are its own row's.
+        for s in series {
+            let i = s
+                .labels
+                .iter()
+                .find(|(k, _)| k == "i")
+                .map_or("", |(_, v)| v.as_str());
+            let k = s.points.first().map_or(-1.0, |(_, v)| *v);
+            assert_eq!(
+                i,
+                format!("row{k}"),
+                "labels from its own row: {:?}",
+                s.labels
+            );
+        }
+        let stages: Vec<(String, String)> = explain
+            .stages
+            .iter()
+            .map(|s| {
+                let note = s.note.as_deref().unwrap_or("-");
+                (s.name.to_string(), format!("{}\n-- note: {note}", s.sql))
+            })
+            .collect();
+        let keys: Vec<String> = stages
+            .iter()
+            .enumerate()
+            .map(|(n, (name, _))| format!("{n} {name}"))
+            .collect();
+        let texts: Vec<(&str, String)> = keys
+            .iter()
+            .zip(&stages)
+            .map(|(key, (_, sql))| (key.as_str(), sql.clone()))
+            .collect();
+        crate::metrics::t6_4::check_text(&texts, T62B_5_EXPLAIN);
+    }
+
+    /// T62b-5's statement cap: the routed statement naming the 300-ID list
+    /// does not fit it; the one naming the lookup, 5,866 bytes, does.
+    const T62B_5_CAP: u64 = 10_000;
+
+    /// T62b-5: the explain's stages on the base (6.2a's head, 723d5f6e).
+    const T62B_5_EXPLAIN: &[(&str, &str)] = &[
+        (
+            "0 rollup_lattice",
+            "\n-- note: lattice 12m on the request's steps",
+        ),
+        (
+            "1 series_resolution",
+            "label cache: 300 matching series\n-- note: -",
+        ),
+        (
+            "2 rollup_route",
+            "\n-- note: metric_samples_720s, use Max, step 12m, range 12m",
+        ),
+        (
+            "3 rollup_piece",
+            "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 62, day = '2025-12-06', 16777214, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm'\n    ))) AS fingerprint\n  )\n) AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000))), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_720s\n  WHERE kind = 0 AND org_id = '' AND t_end > 1764983940000 AND t_end <= 1764999360000 AND fingerprint GLOBAL IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 62, day = '2025-12-06', 16777214, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm'\n    ))) AS fingerprint\n  )\n) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1764983940000 AND t_last < 1764999360000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = '' AND unix_milli > 1764983940000 AND unix_milli <= 1764999360000 AND fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 62, day = '2025-12-06', 16777214, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm'\n    ))) AS fingerprint\n  )\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = '' AND hs.unix_milli > 1764983940000 AND hs.unix_milli <= 1764999360000 AND fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 62, day = '2025-12-06', 16777214, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm'\n    ))) AS fingerprint\n  )\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = ''\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 62, day = '2025-12-06', 16777214, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint\n      FROM metric_labels\n      WHERE org_id = ''\n        AND metric_name = 'm'\n    ))) AS fingerprint\n  )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)\n-- note: metric_samples_720s.max served (1764983940000, 1764999360000], built to 1764999360000",
+        ),
+    ];
+
     /// **S3-5**: stage S holds what the base holds, when it holds it. The
     /// peak heap bytes of (a) a hit on both selectors and (b) a hit beside a
     /// lookup equal the base's; (c) a hit read at a level beside a lookup
@@ -1759,11 +1915,14 @@ mod split_lookup {
     /// case's falls, 20 runs agreeing (its count the most frequent, 5,371
     /// to 5,375): count 5,393 → 5,375, peak and phase 2 1,709,980 →
     /// 1,707,830, phase 3 1,027,693 → 1,025,543, live 942,117 → 939,967.
+    /// Step 6.2b, 20 runs agreeing (its count the most frequent, 5,369 to
+    /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
+    /// 939,967 → 938,857.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_375,
+        count: 5_373,
         peak: 1_707_830,
-        phases: [24_656, 1_707_830, 1_025_543],
-        after_loop: 939_967,
+        phases: [24_656, 1_707_830, 1_024_433],
+        after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
         count: 4_779,
@@ -2877,7 +3036,10 @@ mod split_lookup {
     /// 2,506; (b) count 4,791 → 4,729; (c) count 4,369 → 4,350, peak 127,851
     /// → 123,551, phase 2 45,564 → 44,206, live 75,015 → 72,865; (e) count
     /// 8,465 → 8,427, peak 264,605 → 256,005, phase 2 81,299 → 77,919, live
-    /// 143,625 → 139,325; (f) count 2,434 → 2,409.
+    /// 143,625 → 139,325; (f) count 2,434 → 2,409. Step 6.2b, 20 runs
+    /// agreeing: (c) count 4,350 → 4,349, peak 123,551 → 123,069, live
+    /// 72,865 → 72,383; (e) count 8,427 → 8,425, peak 256,005 → 255,041,
+    /// live 139,325 → 138,361.
     const T4_3: [Phased; 6] = [
         Phased {
             count: 2_506,
@@ -2892,10 +3054,10 @@ mod split_lookup {
             after_loop: 85_637,
         },
         Phased {
-            count: 4_350,
-            peak: 123_551,
-            phases: [34_394, 44_206, 123_551],
-            after_loop: 72_865,
+            count: 4_349,
+            peak: 123_069,
+            phases: [34_394, 44_206, 123_069],
+            after_loop: 72_383,
         },
         Phased {
             count: 7_975,
@@ -2906,10 +3068,10 @@ mod split_lookup {
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
         Phased {
-            count: 8_427,
-            peak: 256_005,
-            phases: [65_699, 77_919, 256_005],
-            after_loop: 139_325,
+            count: 8_425,
+            peak: 255_041,
+            phases: [65_699, 77_919, 255_041],
+            after_loop: 138_361,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
