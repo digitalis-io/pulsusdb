@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use super::exec::MetricQueryParams;
-use super::names::{Col, Named, Set, member};
+use super::names::{Col, LabelSource, Named, NamedRef, Set, member};
 use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 use crate::logql::escape::ch_string;
 
@@ -701,12 +701,11 @@ pub struct RoutedWindow {
 
 /// Issue #810 (D9, addendum r6): what a routed statement reads.
 #[derive(Debug, Clone, Copy)]
-pub enum RoutedFetch<'a> {
+enum RoutedFetch {
     /// The level arm, and the raw arms gated on `hist_n`: the statement's
     /// own series' native-histogram samples, named as it reads them, and
-    /// `others`', each another routed selector's listed condition. The
-    /// `others` are dropped when the statement would pass the text cap.
-    Gated { others: &'a [&'a str] },
+    /// the other routed selectors' listed conditions `routed_fetch` keeps.
+    Gated,
     /// The raw arms alone, ungated: a selector read again raw.
     Raw,
 }
@@ -764,51 +763,6 @@ Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)"
 pub const HIST_TUPLE_L: &str = "Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), \
 Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)";
 
-/// Issue #810 (D11): one routed selector's one statement, and whether it
-/// names its series by `ids` (with the labels arm) rather than `known`.
-/// `known` is used when the statement it renders is under `text_cap`,
-/// measured over its escaped text as the dispatcher measures it.
-#[allow(clippy::too_many_arguments)]
-pub fn routed_fetch_flagged(
-    tenant: &Tenant,
-    tables: &RoutedTables<'_>,
-    name: &str,
-    window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
-    text_cap: u64,
-) -> (String, bool) {
-    let fits = |sql: &str| super::exec::fits_text(sql, text_cap);
-    let others: &[&str] = match fetch {
-        RoutedFetch::Gated { others } => others,
-        RoutedFetch::Raw => &[],
-    };
-    // The statement's own form first, by the list's fit; then the others'
-    // lists, kept only while the statement fits.
-    let mut forms: Vec<(Option<&str>, &[&str])> = Vec::with_capacity(4);
-    if let Some(list) = known {
-        if !others.is_empty() {
-            forms.push((Some(list), others));
-        }
-        forms.push((Some(list), &[]));
-    }
-    if !others.is_empty() {
-        forms.push((None, others));
-    }
-    let last = (None, &[][..]);
-    for (list, with) in forms {
-        let sql = routed_statement(tenant, tables, name, window, fetch, list, ids, with);
-        if fits(&sql) {
-            return (sql, list.is_none());
-        }
-    }
-    (
-        routed_statement(tenant, tables, name, window, fetch, last.0, ids, last.1),
-        true,
-    )
-}
-
 /// Issue #989 step 6.2b: a routed statement and the form it named its
 /// series in.
 #[derive(Debug)]
@@ -817,9 +771,11 @@ pub struct Routed {
     pub named: Named,
 }
 
-/// Issue #989 step 6.2b: the routed statement, its form chosen by text fit
-/// (the one choice). TESTS-FIRST STUB: today's body, always reporting the
-/// lookup.
+/// Issue #989 step 6.2b: the routed statement, its form chosen by text fit,
+/// the one choice: the list with the others' parts, the list alone, the
+/// lookup with the others, the lookup alone, the first whose escaped text
+/// passes `text_cap` (the last whatever its length). It keeps the text the
+/// statement used and drops the other.
 #[allow(clippy::too_many_arguments)]
 pub fn routed_fetch(
     tenant: &Tenant,
@@ -831,24 +787,51 @@ pub fn routed_fetch(
     ids: String,
     text_cap: u64,
 ) -> Routed {
-    let (sql, _) = routed_fetch_flagged(
-        tenant,
-        tables,
-        name,
-        window,
-        RoutedFetch::Gated { others },
-        known.as_deref(),
-        &ids,
-        text_cap,
-    );
+    let fits = |sql: &str| super::exec::fits_text(sql, text_cap);
+    let fetch = RoutedFetch::Gated;
+    let render = |named: NamedRef<'_>, with: &[&str]| {
+        routed_statement(tenant, tables, name, window, fetch, named, with)
+    };
+    if let Some(list) = known {
+        let named = NamedRef::Inline(&list);
+        if !others.is_empty() {
+            let sql = render(named, others);
+            if fits(&sql) {
+                return Routed {
+                    sql,
+                    named: Named::Inline { list },
+                };
+            }
+        }
+        let sql = render(named, &[]);
+        if fits(&sql) {
+            return Routed {
+                sql,
+                named: Named::Inline { list },
+            };
+        }
+    }
+    let named = NamedRef::Lookup(&ids);
+    if !others.is_empty() {
+        let sql = render(named, others);
+        if fits(&sql) {
+            return Routed {
+                sql,
+                named: Named::Lookup { ids },
+            };
+        }
+    }
+    let sql = render(named, &[]);
     Routed {
         sql,
         named: Named::Lookup { ids },
     }
 }
 
-/// Issue #989 step 6.2b: the raw re-read in the recorded form, with no fit
-/// test. TESTS-FIRST STUB.
+/// Issue #989 step 6.2b: the raw re-read in the recorded form: the raw arms
+/// alone, ungated, over `raw_window`, and the labels arm when the form
+/// reads its labels from its rows. No fit test: the raw text is shorter
+/// than the gated text that fitted with the same set.
 pub fn routed_again(
     tenant: &Tenant,
     tables: &RoutedTables<'_>,
@@ -856,8 +839,19 @@ pub fn routed_again(
     raw_window: (i64, i64),
     named: &Named,
 ) -> String {
-    let _ = (tenant, tables, name, raw_window, named);
-    String::new()
+    let window = RoutedWindow {
+        level: raw_window,
+        raw: raw_window,
+    };
+    routed_statement(
+        tenant,
+        tables,
+        name,
+        &window,
+        RoutedFetch::Raw,
+        named.as_ref(),
+        &[],
+    )
 }
 
 /// Plan section 2.3: the level arm, the raw arms (read only with
@@ -872,9 +866,8 @@ fn routed_statement(
     tables: &RoutedTables<'_>,
     name: &str,
     window: &RoutedWindow,
-    fetch: RoutedFetch<'_>,
-    known: Option<&str>,
-    ids: &str,
+    fetch: RoutedFetch,
+    named: NamedRef<'_>,
     others: &[&str],
 ) -> String {
     let lit = TenantLit::of(tenant);
@@ -883,19 +876,12 @@ fn routed_statement(
     let (lo, hi) = window.level;
     let (rlo, rhi) = window.raw;
     let hist = format!("Array({HIST_TUPLE})");
-    let (level_filter, raw_filter) = match known {
-        Some(list) => (
-            member(Col::Fp, Set::List(list)),
-            member(Col::Fp, Set::List(list)),
-        ),
-        None => (
-            member(Col::Fp, Set::Lookup(ids)).global(),
-            member(Col::Fp, Set::Lookup(ids)),
-        ),
-    };
-    let labels_arm = match known {
-        Some(_) => String::new(),
-        None => format!(
+    let (level_filter, raw_filter) = (
+        member(Col::Fp, named.set()).global(),
+        member(Col::Fp, named.set()),
+    );
+    let labels_arm = match (named.labels_from(), named.set()) {
+        (LabelSource::Rows, Set::Lookup(ids)) => format!(
             "  UNION ALL
   SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,
          0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], '{hist}') AS h, labels, toUInt32(0) AS shard
@@ -910,6 +896,7 @@ fn routed_statement(
                 ids
             )
         ),
+        _ => String::new(),
     };
     let raw_arms = |gate: &str| {
         sql_text(format_args!(
@@ -941,10 +928,7 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
         ));
     }
     // The statement's own series as it names them, then the others'.
-    let own = match known {
-        Some(list) => hist_part(Set::List(list), (rlo, rhi)),
-        None => hist_part(Set::Lookup(ids), (rlo, rhi)),
-    };
+    let own = hist_part(named.set(), (rlo, rhi));
     let hist_parts = hist_alternatives(&[&own], others).unwrap_or_default();
     let h = table_read(tables.hist, None, &lit);
     let level = table_read(tables.level, None, &lit);

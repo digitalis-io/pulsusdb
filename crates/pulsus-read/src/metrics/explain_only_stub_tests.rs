@@ -1896,11 +1896,14 @@ mod split_lookup {
     /// case's falls, 20 runs agreeing (its count the most frequent, 5,371
     /// to 5,375): count 5,393 → 5,375, peak and phase 2 1,709,980 →
     /// 1,707,830, phase 3 1,027,693 → 1,025,543, live 942,117 → 939,967.
+    /// Step 6.2b, 20 runs agreeing (its count the most frequent, 5,369 to
+    /// 5,373): count 5,375 → 5,373, phase 3 1,025,543 → 1,024,433, live
+    /// 939,967 → 938,857.
     const S3_7_ROUTED: Phased = Phased {
-        count: 5_375,
+        count: 5_373,
         peak: 1_707_830,
-        phases: [24_656, 1_707_830, 1_025_543],
-        after_loop: 939_967,
+        phases: [24_656, 1_707_830, 1_024_433],
+        after_loop: 938_857,
     };
     const S3_7_PUSHED: Phased = Phased {
         count: 4_779,
@@ -3014,7 +3017,10 @@ mod split_lookup {
     /// 2,506; (b) count 4,791 → 4,729; (c) count 4,369 → 4,350, peak 127,851
     /// → 123,551, phase 2 45,564 → 44,206, live 75,015 → 72,865; (e) count
     /// 8,465 → 8,427, peak 264,605 → 256,005, phase 2 81,299 → 77,919, live
-    /// 143,625 → 139,325; (f) count 2,434 → 2,409.
+    /// 143,625 → 139,325; (f) count 2,434 → 2,409. Step 6.2b, 20 runs
+    /// agreeing: (c) count 4,350 → 4,349, peak 123,551 → 123,069, live
+    /// 72,865 → 72,383; (e) count 8,427 → 8,425, peak 256,005 → 255,041,
+    /// live 139,325 → 138,361.
     const T4_3: [Phased; 6] = [
         Phased {
             count: 2_506,
@@ -3029,10 +3035,10 @@ mod split_lookup {
             after_loop: 85_637,
         },
         Phased {
-            count: 4_350,
-            peak: 123_551,
-            phases: [34_394, 44_206, 123_551],
-            after_loop: 72_865,
+            count: 4_349,
+            peak: 123_069,
+            phases: [34_394, 44_206, 123_069],
+            after_loop: 72_383,
         },
         Phased {
             count: 7_975,
@@ -3043,10 +3049,10 @@ mod split_lookup {
         // (e), step 4.2: recorded on 96a4aea1 (5395d7e3's product code),
         // 20 runs agreeing.
         Phased {
-            count: 8_427,
-            peak: 256_005,
-            phases: [65_699, 77_919, 256_005],
-            after_loop: 139_325,
+            count: 8_425,
+            peak: 255_041,
+            phases: [65_699, 77_919, 255_041],
+            after_loop: 138_361,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {

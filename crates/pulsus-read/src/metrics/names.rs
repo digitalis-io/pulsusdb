@@ -262,10 +262,15 @@ impl SideForm {
     }
 
     /// The side as a routed read names it, by its ID statement `ids` or by
-    /// its list. TESTS-FIRST STUB.
+    /// its list.
     pub fn named(&self, ids: &str) -> Named {
-        Named::Lookup {
-            ids: ids.to_string(),
+        match self {
+            SideForm::Listed { list, .. } | SideForm::ListedOnce { list, .. } => {
+                Named::Inline { list: list.clone() }
+            }
+            SideForm::Lookup | SideForm::LookupOnce => Named::Lookup {
+                ids: ids.to_string(),
+            },
         }
     }
 
@@ -345,9 +350,12 @@ impl Named {
 }
 
 impl NamedRef<'_> {
-    /// The form. TESTS-FIRST STUB.
+    /// The form.
     pub fn form(&self) -> Form {
-        Form::Lookup
+        match self {
+            NamedRef::Inline(_) => Form::Inline,
+            NamedRef::Lookup(_) => Form::Lookup,
+        }
     }
 
     /// The set the statement's filters name.
@@ -359,9 +367,14 @@ impl NamedRef<'_> {
     }
 
     /// Where the statement's labels come from: the one owner of that
-    /// decision. TESTS-FIRST STUB.
+    /// decision. A statement naming the list has no labels arm, and its
+    /// labels are the list's; one naming its lookup reads them in its
+    /// labels arm.
     pub fn labels_from(&self) -> LabelSource {
-        LabelSource::Rows
+        match self {
+            NamedRef::Inline(_) => LabelSource::List,
+            NamedRef::Lookup(_) => LabelSource::Rows,
+        }
     }
 }
 

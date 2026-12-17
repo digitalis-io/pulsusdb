@@ -50,6 +50,7 @@ use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
+use super::names::LabelSource;
 use super::promql_recent::{Kind, Recent};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
@@ -3471,8 +3472,7 @@ impl MetricsEngine {
                 .map(|s| {
                     let again = Again {
                         labels: HashMap::new(),
-                        known: None,
-                        ids: s.ids_sql.clone(),
+                        named: s.form.named(&s.ids_sql),
                         raw_window: scope.raw_window(s.selector).unwrap_or(s.window),
                     };
                     (s.selector, again)
@@ -3627,7 +3627,7 @@ impl MetricsEngine {
         // Addendum r6: the statement counts its own series as it names them
         // and the other routed selectors the label cache lists.
         let others = scope.others(&[sel.id]);
-        let (sql, by_ids) = super::rollup::routed_fetch_flagged(
+        let super::rollup::Routed { sql, named } = super::rollup::routed_fetch(
             tenant,
             &self.routed_tables(&route.table),
             name,
@@ -3635,11 +3635,14 @@ impl MetricsEngine {
                 level: window,
                 raw: raw_window,
             },
-            super::rollup::RoutedFetch::Gated { others: &others },
-            known.as_deref(),
-            &ids,
+            &others,
+            known,
+            ids,
             self.limits().text_cap(),
         );
+        // Issue #989 step 6.2b: the pairs are held only while the labels
+        // come from them.
+        let pairs = pairs.filter(|_| matches!(named.as_ref().labels_from(), LabelSource::List));
         if let Some(e) = explain {
             push_rollup_route(e, sel, &route, p);
         }
@@ -3647,10 +3650,7 @@ impl MetricsEngine {
             shards,
             route,
             pairs,
-            known,
-            ids,
-            by_ids,
-            named: super::names::Named::Lookup { ids: String::new() },
+            named,
             sql,
             window,
             raw_window,
@@ -3691,19 +3691,13 @@ impl MetricsEngine {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
         let mut meter = Meter::new(again.charge(), budget);
-        let (sql, _) = super::rollup::routed_fetch_flagged(
+        let sql = super::rollup::routed_again(
             tenant,
             // The raw form reads no level.
             &self.routed_tables(""),
             metric_name,
-            &super::rollup::RoutedWindow {
-                level: again.raw_window,
-                raw: again.raw_window,
-            },
-            super::rollup::RoutedFetch::Raw,
-            again.known.as_deref(),
-            &again.ids,
-            self.limits().text_cap(),
+            again.raw_window,
+            &again.named,
         );
         let rows: Vec<RoutedRow> = self
             .fetch_charged(
@@ -3712,7 +3706,7 @@ impl MetricsEngine {
                 &mut meter,
             )
             .await?;
-        let labels = routed_labels_onto(&rows, again.labels);
+        let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
         let (rlo, rhi) = again.raw_window;
         let trace = RollupTrace {
@@ -3754,9 +3748,8 @@ impl MetricsEngine {
             let (rlo, rhi) = plan.raw_window;
             let labels = routed_labels(
                 &rows,
-                super::names::LabelSource::Rows,
+                plan.named.as_ref().labels_from(),
                 plan.pairs
-                    .filter(|_| !plan.by_ids)
                     .map(|p| p.into_iter().collect())
                     .unwrap_or_default(),
             );
@@ -3774,9 +3767,8 @@ impl MetricsEngine {
         }
         let labels_by_fp = routed_labels(
             &rows,
-            super::names::LabelSource::Rows,
+            plan.named.as_ref().labels_from(),
             plan.pairs
-                .filter(|_| !plan.by_ids)
                 .map(|p| p.into_iter().collect())
                 .unwrap_or_default(),
         );
@@ -3822,8 +3814,7 @@ impl MetricsEngine {
         // Addendum r6: read again in the form this read took.
         let again = Again {
             labels: labels_by_fp,
-            known: plan.known.filter(|_| !plan.by_ids),
-            ids: plan.ids,
+            named: plan.named,
             raw_window: plan.raw_window,
         };
         let (lo, hi) = plan.window;
@@ -5745,17 +5736,11 @@ impl RollupFetch {
 /// Issue #810 (D11): a routed selector's one statement, decided in phase 1.
 struct RollupFetch {
     route: super::rollup::Route,
-    /// The label cache's series, ascending, when it listed them.
+    /// The label cache's series, ascending, held only when the statement's
+    /// labels come from them.
     pairs: Option<Vec<(Fingerprint, LabelSet)>>,
-    /// Their literal list.
-    known: Option<String>,
-    /// The selector's series ID statement.
-    ids: String,
-    /// The statement names its series by `ids`, and reads their labels.
-    by_ids: bool,
-    /// Issue #989 step 6.2b: the form the statement named its series in.
-    /// TESTS-FIRST STUB: always the lookup, unread.
-    #[allow(dead_code)]
+    /// Issue #989 step 6.2b: the form the statement named its series in:
+    /// the cache's list or the selector's ID statement.
     named: super::names::Named,
     sql: String,
     /// The selector's fetch window `(lo, hi]`.
@@ -5770,14 +5755,8 @@ impl RollupFetch {
     /// How the selector is read again raw, its statement unsent.
     fn into_again(self) -> Again {
         Again {
-            labels: self
-                .pairs
-                .filter(|_| !self.by_ids)
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-            known: self.known.filter(|_| !self.by_ids),
-            ids: self.ids,
+            labels: self.pairs.unwrap_or_default().into_iter().collect(),
+            named: self.named,
             raw_window: self.raw_window,
         }
     }
@@ -5789,8 +5768,8 @@ impl RollupFetch {
 pub(super) struct Again {
     /// The series' labels the read had.
     labels: HashMap<Fingerprint, LabelSet>,
-    known: Option<String>,
-    ids: String,
+    /// The form the read took, which the re-read takes too.
+    named: super::names::Named,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
 }
@@ -5806,36 +5785,32 @@ impl Again {
     pub(super) fn empty() -> Again {
         Again {
             labels: HashMap::new(),
-            known: None,
-            ids: String::new(),
+            named: super::names::Named::Lookup { ids: String::new() },
             raw_window: (0, 0),
         }
     }
 }
 
 /// Issue #810 (D11): a routed statement's series labels, from where its
-/// form says: the label cache's labels `given`, and the labels arm's rows.
-/// TESTS-FIRST STUB: the base merge for both sources.
+/// form says (issue #989 step 6.2b): from the list, the labels `given`; from
+/// the rows, `given` and each labels-arm row's labels where its series has
+/// none.
 fn routed_labels(
     rows: &[super::rollup::RoutedRow],
-    from: super::names::LabelSource,
-    given: HashMap<Fingerprint, LabelSet>,
+    from: LabelSource,
+    mut given: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
-    let _ = from;
-    routed_labels_onto(rows, given)
-}
-
-/// [`routed_labels`] onto labels already known.
-fn routed_labels_onto(
-    rows: &[super::rollup::RoutedRow],
-    mut labels: HashMap<Fingerprint, LabelSet>,
-) -> HashMap<Fingerprint, LabelSet> {
-    for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
-        labels
-            .entry(r.fingerprint)
-            .or_insert_with(|| crate::canonical_labels::parse_canonical_label_set(&r.labels));
+    match from {
+        LabelSource::List => given,
+        LabelSource::Rows => {
+            for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
+                given.entry(r.fingerprint).or_insert_with(|| {
+                    crate::canonical_labels::parse_canonical_label_set(&r.labels)
+                });
+            }
+            given
+        }
     }
-    labels
 }
 
 /// Issue #810 (D9): a routed statement's raw arms as series: its floats
@@ -9899,9 +9874,6 @@ mod tests {
                 use_: pulsus_promql::RollupUse::Last,
             },
             pairs: None,
-            known: None,
-            ids: "SELECT 1".to_string(),
-            by_ids: true,
             named: super::super::names::Named::Lookup {
                 ids: "SELECT 1".to_string(),
             },
@@ -11036,14 +11008,13 @@ mod routed_form_tests {
                 .unwrap_or_else(|| panic!("no {n}"))
         };
         let (exec, rollup) = (file("exec.rs"), file("rollup.rs"));
-        let body = |text: &'static str, name: &str| -> String {
+        // A function's whole text, by its bare name.
+        let body = |text: &str, name: &str| -> String {
             fn_spans(text, name)
                 .into_iter()
                 .map(|(a, b)| text[a..b].to_string())
                 .collect()
         };
-        let exec: &'static str = Box::leak(exec.to_string().into_boxed_str());
-        let rollup: &'static str = Box::leak(rollup.to_string().into_boxed_str());
         let mut failures = Vec::new();
         for (name, text) in [("exec.rs", exec), ("rollup.rs", rollup)] {
             if text.contains("by_ids") {
@@ -11077,10 +11048,10 @@ mod routed_form_tests {
             }
         }
         for (name, text) in [
-            ("routed_statement", body(rollup, "routed_statement(")),
-            ("rollup_fetch_plan", body(exec, "rollup_fetch_plan(")),
-            ("fetch_rollup", body(exec, "fetch_rollup(")),
-            ("fetch_raw_again", body(exec, "fetch_raw_again(")),
+            ("routed_statement", body(rollup, "routed_statement")),
+            ("rollup_fetch_plan", body(exec, "rollup_fetch_plan")),
+            ("fetch_rollup", body(exec, "fetch_rollup")),
+            ("fetch_raw_again", body(exec, "fetch_raw_again")),
         ] {
             if !text.contains(".labels_from()") {
                 failures.push(format!("`{name}` does not call `.labels_from()`"));
@@ -11091,7 +11062,7 @@ mod routed_form_tests {
                 }
             }
         }
-        if body(exec, "fetch_raw_again(").contains("fits_text(") {
+        if body(exec, "fetch_raw_again").contains("fits_text(") {
             failures.push("`fetch_raw_again` tests the text cap".to_string());
         }
         for (name, token, want) in [
@@ -11104,7 +11075,7 @@ mod routed_form_tests {
                 failures.push(format!("{name}: `{token}` {n}, want {want}"));
             }
         }
-        if !body(rollup, "routed_fetch(").contains("fits_text(") {
+        if !body(rollup, "routed_fetch").contains("fits_text(") {
             failures.push("`routed_fetch` does not test the text cap".to_string());
         }
         for (name, text) in &files {
