@@ -31,10 +31,10 @@ use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
 use pulsus_read::metrics::grouped::{RangeOutcome, RangePush, RangeRows, range_rows_node};
 use pulsus_read::metrics::grouped_rows::KeyedAggRow;
 use pulsus_read::metrics::grouped_sql::{
-    BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, RowFormat, SideSeries, SideSql,
-    level_aggregate_fetch, level_aggregate_statement, level_members, members_known,
-    range_agg_expression, series_steps,
+    BuiltCut, Counts, LevelRead, RowFormat, SideSeries, SideSql, level_aggregate_fetch,
+    level_aggregate_statement, level_members, members_known, range_agg_expression, series_steps,
 };
+use pulsus_read::metrics::names::Set;
 use pulsus_read::metrics::rollup::hist_part;
 use pulsus_read::metrics::sample_sql::render_fingerprint_list;
 use pulsus_schema::RenderCtx;
@@ -458,11 +458,11 @@ fn level_statement(
     let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
     let names = if ids_once {
-        LEVEL_IDS_SET.to_string()
+        Set::LevelIds
     } else {
-        list.clone()
+        Set::List(&list)
     };
-    let hist_parts = hist_part(&names, (lo, hi));
+    let hist_parts = hist_part(names, (lo, hi));
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -549,7 +549,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
     let suffix = if c.dist { "_dist" } else { "" };
     let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
-    let hist_parts = hist_part(&list, (lo, hi));
+    let hist_parts = hist_part(Set::List(&list), (lo, hi));
     let side = SideSql {
         tenant: &tenant,
         samples_table: "metric_samples",
@@ -1649,17 +1649,13 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                         list: &list,
                         members: &members,
                     },
-                    list.clone(),
+                    Set::List(&list),
                 )
             } else {
-                (SideSeries::Ids { ids: &ids_sql }, format!("\n{ids_sql}\n"))
+                (SideSeries::Ids { ids: &ids_sql }, Set::Lookup(&ids_sql))
             };
-            let names = if ids_once {
-                LEVEL_IDS_SET.to_string()
-            } else {
-                names
-            };
-            let hist_parts = hist_part(&names, window);
+            let names = if ids_once { Set::LevelIds } else { names };
+            let hist_parts = hist_part(names, window);
             let side = SideSql {
                 tenant: &tenant,
                 samples_table: "metric_samples",

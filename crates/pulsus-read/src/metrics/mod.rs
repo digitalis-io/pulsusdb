@@ -95,6 +95,7 @@ pub mod grouped_rows;
 pub mod grouped_sql;
 pub mod labels;
 pub mod matcher;
+pub mod names;
 pub mod promql_cache_peer;
 mod promql_label_index;
 pub mod promql_label_peer;
@@ -307,7 +308,7 @@ mod tests {
     fn crate_compiles() {}
 
     /// The text of `lines` without comment lines.
-    fn code(lines: &[String]) -> String {
+    pub(crate) fn code(lines: &[String]) -> String {
         lines
             .iter()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -316,7 +317,7 @@ mod tests {
     }
 
     /// The byte ranges of every `fn name` block in `text`.
-    fn fn_spans(text: &str, name: &str) -> Vec<(usize, usize)> {
+    pub(crate) fn fn_spans(text: &str, name: &str) -> Vec<(usize, usize)> {
         let mut spans = Vec::new();
         for (at, _) in text.match_indices(&format!("fn {name}")) {
             let rest = &text[at + 3 + name.len()..];
@@ -391,7 +392,7 @@ mod tests {
             .collect()
     }
 
-    fn inside(spans: &[(usize, usize)], at: usize) -> bool {
+    pub(crate) fn inside(spans: &[(usize, usize)], at: usize) -> bool {
         spans.iter().any(|&(a, b)| at > a && at < b)
     }
 
@@ -602,21 +603,24 @@ mod tests {
             }
         }
         let grouped = text("grouped_sql.rs");
-        let members = fn_spans(grouped, "members_in");
-        // The member read's scope as the base wrote it: its open, ending
-        // a fragment, and its close under `{ids_sql}`. The gather's own
-        // `fingerprint IN (\n{ids_sql}\n)` is no member scope.
+        // Step 6.2a: the member read's scope is `names::scope`'s, and every
+        // set's text is names.rs's (T62-2). The member read calls `scope`,
+        // and writes neither form the base wrote: its open, ending a
+        // fragment, and its close under `{ids_sql}`.
         for f in fn_spans(grouped, "range_aggregate_text") {
             let body = &grouped[f.0..f.1];
+            if !body.contains("scope(") {
+                failures.push(
+                    "(h) grouped_sql.rs: the member read does not call `names::scope`".to_string(),
+                );
+            }
             let hits = body
                 .match_indices("fingerprint IN (\",")
                 .chain(body.match_indices("{ids_sql}\n            )"));
-            for (at, _) in hits {
-                if !inside(&members, f.0 + at) {
-                    failures.push(
-                        "(h) grouped_sql.rs: the member scope outside `members_in`".to_string(),
-                    );
-                }
+            for _ in hits {
+                failures.push(
+                    "(h) grouped_sql.rs: the member scope outside `names::scope`".to_string(),
+                );
             }
         }
         let sides = fn_spans(grouped, "sides_histograms");

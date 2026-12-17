@@ -687,7 +687,7 @@ mod tests {
                 ));
             }
         }
-        for owner in ["fn stage_mem_push(", "fn level_side(", "impl MemberForm {"] {
+        for owner in ["fn stage_mem_push(", "fn level_side("] {
             let lines = find(exec, 0, |l| l.contains(owner)).map_or(&[][..], |at| block(exec, at));
             if lines.is_empty() {
                 failures.push(format!("exec.rs: no `{owner}`"));
@@ -697,6 +697,20 @@ mod tests {
                     failures.push(format!("`{owner}`: `{token}` {}", count(lines, token)));
                 }
             }
+        }
+        // Step 6.2a: the side's form is decided in `names::side_form`, from
+        // the role its builder already knows, never from the node's kind.
+        let names = file("names.rs");
+        let lines = find(names, 0, |l| l.contains("pub fn side_form("))
+            .map_or(&[][..], |at| block(names, at));
+        if lines.is_empty() {
+            failures.push("names.rs: no `pub fn side_form(`".to_string());
+        }
+        if count(lines, "PushKind::") != 0 {
+            failures.push(format!(
+                "`fn side_form`: `PushKind::` {}",
+                count(lines, "PushKind::")
+            ));
         }
         let shape = file("shape.rs");
         for (token, want) in [

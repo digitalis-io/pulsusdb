@@ -8468,9 +8468,10 @@ fn t1_render(
     use pulsus_model::{Fingerprint, FpLiteral, LabelSet};
     use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
     use pulsus_read::metrics::grouped_sql::{
-        BuiltCut, Counts, LEVEL_IDS_SET, LevelRead, SideSeries, SideSql, level_aggregate_fetch,
-        level_members, members_known,
+        BuiltCut, Counts, LevelRead, SideSeries, SideSql, level_aggregate_fetch, level_members,
+        members_known,
     };
+    use pulsus_read::metrics::names::Set;
     use pulsus_read::metrics::rollup::hist_part;
     use pulsus_read::metrics::sample_sql::render_fingerprint_list;
     let list_of = |s: &[(u128, LabelSet)]| {
@@ -8496,12 +8497,13 @@ fn t1_render(
     };
     let list = list_of(own);
     let own_names = if ids_once {
-        LEVEL_IDS_SET.to_string()
+        Set::LevelIds
     } else {
-        list.clone()
+        Set::List(&list)
     };
-    let mut parts = vec![hist_part(&own_names, window)];
-    parts.extend(others.iter().map(|o| hist_part(&list_of(o), window)));
+    let other_lists: Vec<String> = others.iter().map(|o| list_of(o)).collect();
+    let mut parts = vec![hist_part(own_names, window)];
+    parts.extend(other_lists.iter().map(|l| hist_part(Set::List(l), window)));
     let hist_parts = parts.join(" OR ");
     let tenant = no_tenant();
     let (start, step, n) = grid;

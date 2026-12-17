@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use super::exec::MetricQueryParams;
+use super::names::{Col, Set, member};
 use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 use crate::logql::escape::ch_string;
 
@@ -747,8 +748,11 @@ pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String>
     Some(parts.join(" OR "))
 }
 
-pub fn hist_part(series: &str, (rlo, rhi): (i64, i64)) -> String {
-    format!("(fingerprint IN ({series}) AND unix_milli > {rlo} AND unix_milli <= {rhi})")
+pub fn hist_part(set: Set<'_>, (rlo, rhi): (i64, i64)) -> String {
+    sql_text(format_args!(
+        "({} AND unix_milli > {rlo} AND unix_milli <= {rhi})",
+        member(Col::Fp, set)
+    ))
 }
 
 /// Issue #810 (D11): `metric_hist_samples`' value columns as one tuple.
@@ -830,12 +834,12 @@ fn routed_statement(
     let hist = format!("Array({HIST_TUPLE})");
     let (level_filter, raw_filter) = match known {
         Some(list) => (
-            format!("fingerprint IN ({list})"),
-            format!("fingerprint IN ({list})"),
+            member(Col::Fp, Set::List(list)),
+            member(Col::Fp, Set::List(list)),
         ),
         None => (
-            format!("fingerprint GLOBAL IN (\n{ids}\n)"),
-            format!("fingerprint IN (\n{ids}\n)"),
+            member(Col::Fp, Set::Lookup(ids)).global(),
+            member(Col::Fp, Set::Lookup(ids)),
         ),
     };
     let labels_arm = match known {
@@ -887,8 +891,8 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
     }
     // The statement's own series as it names them, then the others'.
     let own = match known {
-        Some(list) => hist_part(list, (rlo, rhi)),
-        None => hist_part(&format!("\n{ids}\n"), (rlo, rhi)),
+        Some(list) => hist_part(Set::List(list), (rlo, rhi)),
+        None => hist_part(Set::Lookup(ids), (rlo, rhi)),
     };
     let hist_parts = hist_alternatives(&[&own], others).unwrap_or_default();
     let h = table_read(tables.hist, None, &lit);

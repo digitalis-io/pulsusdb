@@ -44,6 +44,7 @@ use pulsus_model::{FpLiteral, Tenant};
 use crate::logql::escape::ch_string;
 
 use super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
+use super::names::{Col, Set, member};
 use super::series_where::{Lookup, SeriesTables, SeriesWhere};
 use super::{TenantLit, sql_text, table_read};
 
@@ -69,7 +70,7 @@ fn names_scope(metric_names: &[String]) -> String {
 /// the list folds into one parse-tree node, so its length is bounded by the
 /// text limit alone, which [`discovery_fetch_multi`] checks first.
 fn ids_scope(fps: &[FpLiteral]) -> String {
-    format!("fingerprint IN ({})", pulsus_model::FpSet(fps))
+    member(Col::Fp, Set::Literals(fps)).text()
 }
 
 /// One series read (issue #623): the window on the activity table and every
@@ -247,15 +248,14 @@ pub fn series_labels_by_fingerprint(
          \x20 FROM {}\n\
          \x20 WHERE {}\n\
          \x20   AND {}\n\
-         \x20   AND fingerprint IN (\n\
-         {ids_sql}\n\
-         \x20   )\n\
+         \x20   AND {}\n\
          )\n\
          GROUP BY fingerprint\n\
          ORDER BY metric_name, fingerprint",
         r.from(),
         r.org(),
         names_scope(metric_names),
+        member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
     ))
 }
 
@@ -375,14 +375,13 @@ pub(super) fn nameless_series_labels(
          \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
          \x20 FROM {}\n\
          \x20 WHERE {}\n\
-         \x20   AND fingerprint IN (\n\
-         {ids_sql}\n\
-         \x20   )\n\
+         \x20   AND {}\n\
          )\n\
          GROUP BY fingerprint\n\
          LIMIT {}",
         r.from(),
         r.org(),
+        member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
         cap.saturating_add(1)
     ))
 }
@@ -757,6 +756,29 @@ pub(super) fn exemplar_series_query(tenant: &Tenant, t: ExemplarTables<'_>, fps:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **T62-6** (issue #989 step 6.2a): `ids_scope` over 2,000 literals is
+    /// one allocation of its exact length, streamed, and the base's text.
+    #[test]
+    fn t62_6_ids_scope_is_one_exact_allocation() {
+        use crate::metrics::names::{Col, Set, member};
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let lits: Vec<FpLiteral> = (0..2000u128)
+            .map(|v| pulsus_model::Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
+            .collect();
+        let want = format!("fingerprint IN ({})", pulsus_model::FpSet(&lits));
+        let len = member(Col::Fp, Set::Literals(&lits)).len();
+        alloc_meter::watch();
+        let text = ids_scope(&lits);
+        let count = alloc_meter::count();
+        let peak = alloc_meter::stop();
+        assert_eq!(text, want, "the base's text");
+        assert_eq!(
+            (count, peak, len),
+            (1, want.len() as i64, want.len()),
+            "(allocations, peak bytes, Member::len)"
+        );
+    }
 
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
