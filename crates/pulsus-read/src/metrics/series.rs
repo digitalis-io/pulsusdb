@@ -381,7 +381,7 @@ impl MetricsEngine {
                     &sel.matchers,
                     window,
                 ),
-                cap: self.config.cache_max_series,
+                cap: self.limits().cache_max_series(),
             })),
             Some(Slot::Cache) => self.cache_groups(tenant, sel, window).map(Taken::Groups),
             Some(Slot::Taken) | None => panic!("selector {id} is taken once, after the pass"),
@@ -403,8 +403,8 @@ impl MetricsEngine {
             &sel.name_matchers,
             &sel.matchers,
             window,
-            self.config.max_metric_fanout,
-            self.config.max_cache_scan,
+            self.limits().max_metric_fanout(),
+            self.limits().max_cache_scan(),
         );
         // Issue #316: a NON-EMPTY resolution is its own proof that every
         // regex matcher compiled — a group exists only if some metric name
@@ -435,10 +435,7 @@ impl MetricsEngine {
         // Issue #82 (retroactive re-review, Finding 1): the info()
         // cardinality cap, on the walk's own count, before any statement.
         if sel.info_family
-            && let Some(reason) = super::exec::info_cardinality_bound(
-                groups.series_len() as u64,
-                self.config.max_info_series,
-            )
+            && let Some(reason) = self.limits().info_bound(groups.series_len() as u64)
         {
             return Err(ReadError::QueryTooBroad(reason));
         }

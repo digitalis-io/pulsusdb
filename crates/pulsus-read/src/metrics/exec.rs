@@ -223,38 +223,33 @@ pub(super) struct Limits<'e> {
 }
 
 impl Limits<'_> {
-    /// TESTS-FIRST STUB.
     pub(super) fn max_samples(&self) -> u64 {
-        let _ = (self.config, self.text_cap);
-        0
+        self.config.max_samples
     }
-    /// TESTS-FIRST STUB.
     pub(super) fn cache_max_series(&self) -> u64 {
-        0
+        self.config.cache_max_series
     }
-    /// TESTS-FIRST STUB.
     pub(super) fn max_metric_fanout(&self) -> u64 {
-        0
+        self.config.max_metric_fanout
     }
-    /// TESTS-FIRST STUB.
     pub(super) fn max_cache_scan(&self) -> u64 {
-        0
+        self.config.max_cache_scan
     }
-    /// TESTS-FIRST STUB.
     pub(super) fn max_info_series(&self) -> u64 {
-        0
+        self.config.max_info_series
     }
-    /// TESTS-FIRST STUB.
+    /// The planning text cap: a statement at or past it is not sent as
+    /// planned.
     pub(super) fn text_cap(&self) -> u64 {
-        0
+        self.text_cap
     }
-    /// TESTS-FIRST STUB.
-    pub(super) fn fits_text(&self, _sql: &str) -> bool {
-        false
+    /// The one text test: `sql`'s escaped length under the planning cap.
+    pub(super) fn fits_text(&self, sql: &str) -> bool {
+        fits_text(sql, self.text_cap)
     }
-    /// TESTS-FIRST STUB.
-    pub(super) fn info_bound(&self, _n: u64) -> Option<TooBroadReason> {
-        None
+    /// The one `info()` refusal: `n` series past the info cap.
+    pub(super) fn info_bound(&self, n: u64) -> Option<TooBroadReason> {
+        info_cardinality_bound(n, self.max_info_series())
     }
 }
 
@@ -686,7 +681,7 @@ pub struct MetricsEngine {
     /// TEST SEAM (issue #18 part 2c): the statement-size cap F13 refuses a
     /// pushed node at; [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
-    statement_cap: u64,
+    text_cap: u64,
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
     pub(super) after_resolution: Option<AfterResolution>,
@@ -897,7 +892,7 @@ impl MetricsEngine {
             lookback_ms: DEFAULT_LOOKBACK_MS,
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
             rollup_levels: None,
-            statement_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
+            text_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
             after_resolution: None,
             recent: None,
             recent_eval_hook: None,
@@ -1160,12 +1155,12 @@ impl MetricsEngine {
     pub(super) fn limits(&self) -> Limits<'_> {
         Limits {
             config: &self.config,
-            text_cap: self.statement_cap,
+            text_cap: self.text_cap,
         }
     }
 
     pub fn with_statement_cap(mut self, cap: u64) -> Self {
-        self.statement_cap = cap;
+        self.text_cap = cap;
         self
     }
 
@@ -1342,7 +1337,7 @@ impl MetricsEngine {
             }
         }
         let mut compiled = self.compile(grid, planned?);
-        let budget = SampleBudget::new(self.config.max_samples);
+        let budget = SampleBudget::new(self.limits().max_samples());
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
@@ -1665,14 +1660,13 @@ impl MetricsEngine {
                 // own probe.
                 if sel.info_family
                     && let Some(listed) = sel_series.info_first_answer_len()
-                    && let Some(reason) =
-                        info_cardinality_bound(listed as u64, self.config.max_info_series)
+                    && let Some(reason) = self.limits().info_bound(listed as u64)
                 {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
             }
             if let Some(e) = explain.as_mut() {
-                series_note(e, &taken, sel, &self.config);
+                series_note(e, &taken, sel, &self.limits());
             }
             // Stage P (design part 1 §4.3): what the selector is read as,
             // chosen once.
@@ -1728,7 +1722,7 @@ impl MetricsEngine {
                     SelectorFetchPlan::Nameless {
                         sql,
                         cap,
-                        info_cap: sel.info_family.then_some(self.config.max_info_series),
+                        info: sel.info_family,
                     }
                 }
                 // Issue #904 part 6: a pushed node over the label index is
@@ -2347,7 +2341,7 @@ impl MetricsEngine {
                     fps,
                     lower_excl,
                     upper_incl,
-                    self.statement_cap,
+                    self.limits().text_cap(),
                 );
                 // Issue #548: the leaf carries the FIRST statement's
                 // fingerprint list — the whole list, or past the text
@@ -2424,7 +2418,7 @@ impl MetricsEngine {
                 // the series' labels in one statement; for `info()`'s
                 // metadata selector, its cap checked inside it.
                 let name = sel.metric_name.as_deref().unwrap_or_default();
-                let guard = sel.info_family.then_some(self.config.max_info_series);
+                let guard = sel.info_family.then_some(self.limits().max_info_series());
                 let fetch_sql = sample_sql::labelled_paired_fetch(
                     tenant,
                     &self.config.samples_table,
@@ -2446,7 +2440,7 @@ impl MetricsEngine {
                 }
                 SelectorFetchPlan::Fallback {
                     sql: fetch_sql,
-                    info_cap: guard,
+                    info: guard.is_some(),
                 }
             }
         }
@@ -2477,7 +2471,7 @@ impl MetricsEngine {
             upper_incl,
         );
         if let Some(sql) = &sql
-            && !fits_text(sql, self.statement_cap)
+            && !self.limits().fits_text(sql)
         {
             instant_push_declined(explain, super::grouped::DeclineReason::StatementTooLarge);
             return false;
@@ -2797,7 +2791,7 @@ impl MetricsEngine {
                         upper_incl,
                     ),
                     cap,
-                    info_cap: None,
+                    info: false,
                 };
                 if let Some(e) = explain {
                     let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
@@ -2928,7 +2922,7 @@ impl MetricsEngine {
             &sql_literals(&fps),
             lower_excl,
             upper_incl,
-            self.statement_cap,
+            self.limits().text_cap(),
         )
         .map_err(ReadError::QueryTooBroad)?;
         if let Some(e) = explain.as_mut() {
@@ -3039,7 +3033,7 @@ impl MetricsEngine {
             &self.config.hist_samples_table,
             plans,
             pushed,
-            self.statement_cap,
+            self.limits().text_cap(),
         ) else {
             return Ok(out);
         };
@@ -3222,20 +3216,20 @@ impl MetricsEngine {
                     group_merged_rows(rows, hist_rows, &labels_by_fp, metric_name)
                 }
             }
-            SelectorFetchPlan::Fallback { sql, info_cap } => {
+            SelectorFetchPlan::Fallback { sql, info } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
                 let got = self.read_labelled(sql, rule, budget, false).await?;
                 // Issue #82: the cap is judged on the series IDs the
                 // statement counted (addendum 2, note 5); over it no sample
                 // was read.
-                if let Some(cap) = info_cap {
+                if info {
                     let ids =
                         got.ids_seen
                             .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
                                 reason: "issue #904 part 5: the info() count row is missing".into(),
                             })?;
-                    if let Some(reason) = info_cardinality_bound(ids, cap) {
+                    if let Some(reason) = self.limits().info_bound(ids) {
                         return Err(ReadError::QueryTooBroad(reason));
                     }
                 }
@@ -3250,7 +3244,7 @@ impl MetricsEngine {
                     .collect();
                 group_merged_rows(rows, hist_rows, &labels_by_fp, concrete_name(sel)?)
             }
-            SelectorFetchPlan::Nameless { sql, cap, info_cap } => {
+            SelectorFetchPlan::Nameless { sql, cap, info } => {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
@@ -3266,9 +3260,7 @@ impl MetricsEngine {
                         ),
                     });
                 }
-                if let Some(cap) = info_cap
-                    && let Some(reason) = info_cardinality_bound(got.labels.len() as u64, cap)
-                {
+                if info && let Some(reason) = self.limits().info_bound(got.labels.len() as u64) {
                     return Err(ReadError::QueryTooBroad(reason));
                 }
                 nameless_series(got)
@@ -3357,13 +3349,11 @@ impl MetricsEngine {
         let grid = node.grid();
         let self_pos = node.node.self_pos;
         let sides = node.sides.as_slice();
-        let statement_cap = self.statement_cap;
+        let limits = self.limits();
         // Issue #18 part 2c, F13: a statement the dispatcher would refuse
         // (`len >= cap` over its escaped text) declines the node; every
         // selector takes today's route.
-        let too_large = |sql: &str| {
-            crate::logql::exec::escape_query_placeholders(sql).len() as u64 >= statement_cap
-        };
+        let too_large = |sql: &str| !limits.fits_text(sql);
         let decline = |explain: Option<&mut PlanExplain>| {
             if let Some(e) = explain {
                 e.push(
@@ -3670,7 +3660,7 @@ impl MetricsEngine {
             super::rollup::RoutedFetch::Gated { others: &others },
             known.as_deref(),
             &ids,
-            self.statement_cap,
+            self.limits().text_cap(),
         );
         if let Some(e) = explain {
             push_rollup_route(e, sel, &route, p);
@@ -3734,7 +3724,7 @@ impl MetricsEngine {
             super::rollup::RoutedFetch::Raw,
             again.known.as_deref(),
             &again.ids,
-            self.statement_cap,
+            self.limits().text_cap(),
         );
         let rows: Vec<RoutedRow> = self
             .fetch_charged(sql.clone(), &self.series_settings(), &mut meter)
@@ -4425,8 +4415,8 @@ impl MetricsEngine {
             &filter.name_matchers,
             &filter.matchers,
             window,
-            self.config.max_metric_fanout,
-            self.config.max_cache_scan,
+            self.limits().max_metric_fanout(),
+            self.limits().max_cache_scan(),
         );
         let groups: Vec<MetricSeriesGroup> =
             match multi_answer(resolution).map_err(ReadError::QueryTooBroad)? {
@@ -4492,7 +4482,7 @@ impl MetricsEngine {
         window: DataWindow,
         reason: &super::labels::FallbackReason,
     ) -> Result<Vec<String>, ReadError> {
-        let cap = self.config.max_metric_fanout;
+        let cap = self.limits().max_metric_fanout();
         let sql = super::sql::distinct_metric_names_probe(
             tenant,
             &self.config.series_table,
@@ -5140,7 +5130,7 @@ fn series_note(
     e: &mut PlanExplain,
     taken: &Taken<'_, '_>,
     sel: &SelectorSpec,
-    config: &MetricsConfig,
+    limits: &Limits<'_>,
 ) {
     match taken {
         Taken::Excluded => e.push(
@@ -5156,7 +5146,7 @@ fn series_note(
                  (name-less selector fan-out, cap {})",
                 groups.series_len(),
                 groups.names_len(),
-                config.max_metric_fanout
+                limits.max_metric_fanout()
             ),
             None,
         ),
@@ -5179,7 +5169,7 @@ fn series_note(
                     format!(
                         "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
                          checked inside the sample statement{lookup_inside}",
-                        config.max_info_series
+                        limits.max_info_series()
                     )
                 } else {
                     format!("{reason:?}{lookup_inside}")
@@ -5700,7 +5690,7 @@ enum SelectorFetchPlan {
         /// selector, whose statement checks the cap before it reads a
         /// sample (issue #904 part 5); more label rows than the cap is
         /// `InfoCardinality`.
-        info_cap: Option<u64>,
+        info: bool,
     },
     /// Issue #85 (M6-08c): the name-less/regex-`__name__` fan-out — one
     /// `fingerprint IN (…)` read over every resolved series ID, each ID's
@@ -5722,11 +5712,7 @@ enum SelectorFetchPlan {
     },
     /// Issue #904 part 5: a selector with no metric name, its samples and
     /// its series' names and labels in one statement.
-    Nameless {
-        sql: String,
-        cap: u64,
-        info_cap: Option<u64>,
-    },
+    Nameless { sql: String, cap: u64, info: bool },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
     /// or a fan-out that matched zero metric names.
@@ -6214,7 +6200,7 @@ fn listed_statements(
 
 /// Whether `sql` is under the dispatcher's text limit `cap`, measured over
 /// its escaped text as the dispatcher measures it.
-fn fits_text(sql: &str, cap: u64) -> bool {
+pub(super) fn fits_text(sql: &str, cap: u64) -> bool {
     (crate::logql::exec::escape_query_placeholders(sql).len() as u64) < cap
 }
 
@@ -9922,7 +9908,7 @@ mod tests {
         // Sent as today.
         let fallback = SelectorFetchPlan::Fallback {
             sql: "SELECT 1".to_string(),
-            info_cap: None,
+            info: false,
         };
         let rollup = SelectorFetchPlan::Rollup(Box::new(RollupFetch {
             route: super::super::rollup::Route {
@@ -9986,7 +9972,7 @@ mod tests {
                     SelectorFetchPlan::Nameless {
                         sql: "SELECT 1".to_string(),
                         cap: 1,
-                        info_cap: None,
+                        info: false,
                     },
                 ],
                 false,

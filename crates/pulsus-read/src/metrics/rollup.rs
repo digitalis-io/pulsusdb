@@ -741,8 +741,7 @@ pub fn routed_fetch(
     ids: &str,
     text_cap: u64,
 ) -> (String, bool) {
-    let fits =
-        |sql: &str| (crate::logql::exec::escape_query_placeholders(sql).len() as u64) < text_cap;
+    let fits = |sql: &str| super::exec::fits_text(sql, text_cap);
     let others: &[&str] = match fetch {
         RoutedFetch::Gated { others } => others,
         RoutedFetch::Raw => &[],
