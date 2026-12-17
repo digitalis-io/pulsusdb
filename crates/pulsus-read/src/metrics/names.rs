@@ -250,6 +250,17 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
 }
 
 impl SideForm {
+    /// The form of `kind`, with the list and members its builder wrote for
+    /// a listed kind (`listed`, `Some` exactly when the naming is a list).
+    pub fn new(kind: FormKind, listed: Option<(String, String)>) -> Self {
+        match (kind, listed) {
+            (FormKind::Listed, Some((list, members))) => SideForm::Listed { list, members },
+            (FormKind::ListedOnce, Some((list, members))) => SideForm::ListedOnce { list, members },
+            (FormKind::ListedOnce | FormKind::LookupOnce, _) => SideForm::LookupOnce,
+            (FormKind::Listed | FormKind::Lookup, _) => SideForm::Lookup,
+        }
+    }
+
     /// How the side's statements name its series.
     pub fn series<'a>(&'a self, ids_sql: &'a str) -> SideSeries<'a> {
         match self {
@@ -538,7 +549,7 @@ mod tests {
                 failures.push(format!("{form:?}: count set {set:?}, want {count:?}"));
             }
             let got = match form.series("IDS") {
-                SideSeries::Ids { ids } if ids == "IDS" => "Ids",
+                SideSeries::Ids { ids: "IDS" } => "Ids",
                 SideSeries::Known { list, members } if list == "'1'" && members == "M" => "Known",
                 _ => "other",
             };

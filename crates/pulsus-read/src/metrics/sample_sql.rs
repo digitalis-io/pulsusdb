@@ -30,6 +30,7 @@
 
 use pulsus_model::{FpLiteral, Tenant};
 
+use super::names::{Col, Set, has, has_decl, member};
 use super::{TenantLit, sql_text, table_read};
 use crate::logql::escape::ch_string;
 
@@ -99,14 +100,14 @@ pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
 /// `fingerprint IN ('101', '205')` — the resolved fingerprint set, in the
 /// set form (issue #399).
 pub fn fingerprints_predicate(fps: &[FpLiteral]) -> String {
-    format!("fingerprint IN ({})", render_fingerprint_list(fps))
+    member(Col::Fp, Set::Literals(fps)).text()
 }
 
 /// `fingerprint IN (\n<subquery>\n  )` — the degraded-cache path's
 /// inlined series selection, layout included because the sub-query is
 /// rendered on its own lines.
 pub fn subquery_predicate(subquery: &str) -> String {
-    format!("fingerprint IN (\n{subquery}\n  )")
+    member(Col::Fp, Set::Lookup(subquery)).close("  ").text()
 }
 
 /// The §2.3 fast-path fetch: an explicit, sorted `fingerprint IN (...)`
@@ -252,11 +253,11 @@ fn paired_fetch_as(
     let (float_series, hist_series) = match series {
         PairedSeries::List(fps) => (
             fingerprints_predicate(fps),
-            format!("hs.fingerprint IN ({})", render_fingerprint_list(fps)),
+            member(Col::Hs, Set::Literals(fps)),
         ),
         PairedSeries::Ids(ids) => (
             subquery_predicate(ids),
-            format!("hs.fingerprint IN (\n{ids}\n  )"),
+            member(Col::Hs, Set::Lookup(ids)).close("  "),
         ),
     };
     let hist_columns = HIST_VALUE_COLUMNS
@@ -406,34 +407,35 @@ pub fn paired_fetch_merged(
         windows
             .iter()
             .enumerate()
-            .map(|(w, (_, series))| format!("{} AS ids{w}", ids(series)))
+            .map(|(w, (_, series))| sql_text(format_args!("{}", has_decl(w, &ids(series)))))
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // The filter, the `OR` over the windows; `prefix` is the table's alias.
-    let filter = |prefix: &str| {
-        let id_col = format!("{prefix}fingerprint");
-        let time = format!("{prefix}unix_milli");
-        windows
+    // The filter, the `OR` over the windows on `col` and its time column,
+    // bracketed once when there is more than one window.
+    let filter = |col: Col, time: &str| {
+        let or = windows
             .iter()
             .enumerate()
             .map(|(w, (window, _))| {
-                format!("({} AND has(ids{w}, {id_col}))", in_window(&time, *window))
+                sql_text(format_args!(
+                    "({} AND {})",
+                    in_window(time, *window),
+                    has(w, col)
+                ))
             })
             .collect::<Vec<_>>()
-            .join(" OR ")
+            .join(" OR ");
+        if windows.len() == 1 {
+            or
+        } else {
+            sql_text(format_args!("({or})"))
+        }
     };
-    let (float_filter, hist_filter) = (filter(""), filter("hs."));
-    let float_filter = if windows.len() == 1 {
-        float_filter
-    } else {
-        format!("({float_filter})")
-    };
-    let hist_filter = if windows.len() == 1 {
-        hist_filter
-    } else {
-        format!("({hist_filter})")
-    };
+    let (float_filter, hist_filter) = (
+        filter(Col::Fp, "unix_milli"),
+        filter(Col::Hs, "hs.unix_milli"),
+    );
     sql_text(format_args!(
         "{with}\n\
 SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array({HIST_TUPLE})') AS h\n\

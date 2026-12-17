@@ -2591,7 +2591,12 @@ impl MetricsEngine {
     ) -> PushSide {
         let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
         let count = sel_series.naming_listed_len();
-        let member_form = MemberForm::of(range, count);
+        let role = if range.is_some() {
+            super::names::SideRole::LevelRange
+        } else {
+            super::names::SideRole::LevelJoin
+        };
+        let kind = super::names::side_form(role, count);
         let (route, series) = (route.clone(), rollup_series(sel_series.into_naming()));
         // Issue #18 part 2c: a side the label cache
         // answered names the cache's own series and
@@ -2601,7 +2606,7 @@ impl MetricsEngine {
             // above 256 names its IDs once and writes
             // its members as literal arrays, one syntax
             // node each whatever the count.
-            RollupSeries::Known(_) if member_form == Some(MemberForm::IdsOnce) => 0,
+            RollupSeries::Known(_) if kind == super::names::FormKind::ListedOnce => 0,
             RollupSeries::Known(pairs) => pairs
                 .iter()
                 .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
@@ -2622,10 +2627,11 @@ impl MetricsEngine {
                 // node's members name the statement's ID
                 // array, and only the labels its
                 // grouping reads; none with no grouping.
-                let members = match (range, member_form) {
-                    (Some(shape), Some(MemberForm::IdsOnce)) => {
-                        super::grouped_sql::level_members(&members, shape.grouping.as_ref())
-                    }
+                let members = match kind {
+                    super::names::FormKind::ListedOnce => super::grouped_sql::level_members(
+                        &members,
+                        range.and_then(|shape| shape.grouping.as_ref()),
+                    ),
                     _ => super::grouped_sql::members_known(&members),
                 };
                 Some((
@@ -2635,6 +2641,7 @@ impl MetricsEngine {
             }
             RollupSeries::Resolve(_) => None,
         };
+        let form = super::names::SideForm::new(kind, known);
         let ids_sql = super::sql::historical_series_subquery(
             tenant,
             &self.config.series_table,
@@ -2666,10 +2673,9 @@ impl MetricsEngine {
         PushSide {
             selector: selector_id,
             ids_sql,
-            known,
+            form,
             known_nodes,
             series: count,
-            member_form,
             window: (lower_excl, upper_incl),
             fallback,
             level: Some(level),
@@ -3369,15 +3375,11 @@ impl MetricsEngine {
             .iter()
             .filter(|s| s.level.is_some())
             .map(|s| {
-                let names = match (node.form, &s.known) {
-                    // Issue #983: a level statement names its IDs once.
-                    (NodeForm::LevelRange(..), _) if s.ids_once() => {
-                        super::grouped_sql::LEVEL_IDS_SET.to_string()
-                    }
-                    (_, Some((list, _))) => list.clone(),
-                    (_, None) => format!("\n{}\n", s.ids_sql),
-                };
-                super::rollup::hist_part(&names, scope.raw_window(s.selector).unwrap_or(s.window))
+                // Issue #983: a level statement names its IDs once.
+                super::rollup::hist_part(
+                    s.form.count_set(&s.ids_sql),
+                    scope.raw_window(s.selector).unwrap_or(s.window),
+                )
             })
             .collect();
         let other_parts = scope.others(&own);
@@ -3514,7 +3516,7 @@ impl MetricsEngine {
                 tenant,
                 samples_table: &self.config.samples_table,
                 labels_table: &self.config.labels_table,
-                series: side.sql_series(),
+                series: side.form.series(&side.ids_sql),
                 metric_name: spec.metric_name,
                 func: spec.func,
                 range_ms: spec.range_ms,
@@ -3545,7 +3547,7 @@ impl MetricsEngine {
                 grid,
                 r.op,
                 counts,
-                sides[0].ids_once(),
+                sides[0].form.level_ids(),
             ),
             NodeForm::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
                 None => super::grouped_sql::join_aggregate_fetch(
@@ -5342,7 +5344,10 @@ fn hist_scope(
         let mut fps: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
         fps.sort_unstable();
         let list = sample_sql::render_fingerprint_list(&sql_literals(&fps));
-        listed.push((sel.id, super::rollup::hist_part(&list, *window)));
+        listed.push((
+            sel.id,
+            super::rollup::hist_part(super::names::Set::List(&list), *window),
+        ));
     }
     HistScope {
         listed,
@@ -5451,16 +5456,15 @@ pub(super) struct PushSide {
     selector: SelectorId,
     /// The selector's series ID statement.
     ids_sql: String,
-    /// Issue #18 part 2c: for a `Level` side the label cache answered, its
-    /// fingerprints as a literal list and its members, in ascending
-    /// fingerprint order.
-    known: Option<(String, String)>,
+    /// How the side names its series, decided once where it is built
+    /// (issue #989 step 6.2a). Issue #18 part 2c: a listed side carries the
+    /// label cache's fingerprints as a literal list and its members, in
+    /// ascending fingerprint order.
+    form: super::names::SideForm,
     /// Issue #904: Σ(5 + labels) over the listed members; 0 when not listed.
     known_nodes: usize,
     /// The series count, when the resolution carried a list.
     series: Option<usize>,
-    /// How a listed level range side names its series; `None` otherwise.
-    member_form: Option<MemberForm>,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
     /// Today's fetch for the selector, sent only on F6 or F13.
@@ -5481,10 +5485,12 @@ fn raw_side(
     PushSide {
         selector,
         ids_sql,
-        known: None,
+        form: super::names::SideForm::new(
+            super::names::side_form(super::names::SideRole::Raw, None),
+            None,
+        ),
         known_nodes: 0,
         series,
-        member_form: None,
         window,
         fallback,
         level: None,
@@ -5516,50 +5522,6 @@ impl<'n> JoinSides<'n> {
             self.lhs = Some(side);
         } else {
             self.rhs = Some(side);
-        }
-    }
-}
-
-impl PushSide {
-    /// Issue #983: whether a level statement names this side's IDs once:
-    /// always for the ID statement, and above
-    /// [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series for a list.
-    fn ids_once(&self) -> bool {
-        self.known.is_none() || self.member_form == Some(MemberForm::IdsOnce)
-    }
-
-    /// How the side's statements name its series.
-    fn sql_series(&self) -> super::grouped_sql::SideSeries<'_> {
-        match &self.known {
-            Some((list, members)) => super::grouped_sql::SideSeries::Known { list, members },
-            None => super::grouped_sql::SideSeries::Ids { ids: &self.ids_sql },
-        }
-    }
-}
-
-/// Issue #983: how a listed level range side names its series, chosen once
-/// at the side's construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemberForm {
-    /// Above [`super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE`] series: the IDs
-    /// named once, the members compact.
-    IdsOnce,
-    /// The list and its members written out.
-    Listed,
-}
-
-impl MemberForm {
-    /// The form of a level side listing `listed` series: `Some` only for a
-    /// range node's side (`range`) whose naming is a list. A join side makes
-    /// no comparison.
-    fn of(range: Option<&super::grouped::RangeShape>, listed: Option<usize>) -> Option<Self> {
-        match (range, listed) {
-            (Some(_), Some(n)) => Some(if n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE {
-                MemberForm::IdsOnce
-            } else {
-                MemberForm::Listed
-            }),
-            _ => None,
         }
     }
 }

@@ -88,6 +88,7 @@ use pulsus_promql::{BinOp, Grouping};
 use crate::logql::escape::ch_string;
 
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::names::{self, Col, LevelIdsFrom, Set, level_ids_decl, member, scope};
 use super::rollup::hist_n;
 use super::sample_sql;
 use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
@@ -195,13 +196,14 @@ fn run_samples(
         "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {samples_from}\n\
-         \x20           WHERE {samples_org} AND {window} AND fingerprint IN {in_set}{in_order}\n\
+         \x20           WHERE {samples_org} AND {window} AND {set}{in_order}\n\
          \x20           UNION ALL\n\
          \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
          CAST(1, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
          \x20           FROM {hist_from}\n\
-         \x20           WHERE {hist_org} AND {window} AND fingerprint IN {in_set}",
+         \x20           WHERE {hist_org} AND {window} AND {set}",
+        set = member(Col::Fp, Set::Tuple(in_set)),
         samples_from = samples.from(),
         samples_org = samples.org(),
         hist_from = hist.from(),
@@ -681,12 +683,12 @@ fn range_aggregate_text(
       ) AS m USING (fingerprint)",
                     m.from(),
                     m.org(),
-                    members_in(name.as_deref(), ids_sql)
+                    scope(name.as_deref(), Set::Lookup(ids_sql), Some("            "))
                 ))
             };
             (
                 String::new(),
-                format!("fingerprint IN (\n{ids_sql}\n)"),
+                (member(Col::Fp, Set::Lookup(ids_sql)), None),
                 "m.gkey AS gid, m.rank AS rank".to_string(),
                 member_join,
                 String::new(),
@@ -704,17 +706,25 @@ fn range_aggregate_text(
   )) AS mem, mem.1 AS fps, arrayDistinct(mem.2) AS keys,
   arrayEnumerateDense(mem.2) AS gids, length(fps) AS series_n"
             ),
-            format!("fingerprint IN fps AND series_n <= {cap}"),
+            (member(Col::Fp, Set::Tuple("fps")), Some(cap)),
             "keys[transform(s.fingerprint, fps, gids, toUInt32(0))] AS gid, \
              transform(s.fingerprint, fps, arrayEnumerate(fps), toUInt32(0)) AS rank"
                 .to_string(),
-            "      WHERE s.fingerprint IN fps".to_string(),
+            sql_text(format_args!(
+                "      WHERE {}",
+                member(Col::S, Set::Tuple("fps"))
+            )),
             format!(
                 "UNION ALL\nSELECT {SERIES_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, \
                  toFloat64(series_n) AS agg\n"
             ),
         ),
     };
+    let (series_set, series_cap) = series_in;
+    let series_in = std::fmt::from_fn(|f| match series_cap {
+        Some(cap) => write!(f, "{series_set} AND series_n <= {cap}"),
+        None => write!(f, "{series_set}"),
+    });
     let gather = {
         let lit = TenantLit::of(tenant);
         let r = table_read(samples_table, None, &lit);
@@ -1135,16 +1145,13 @@ FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(St
     )
 }
 
-impl SideSeries<'_> {
-    /// The statements' series filter: the literal list for a known side,
-    /// else `fingerprint [GLOBAL ]IN (ids)`.
-    pub fn filter(&self, global: bool) -> String {
-        match self {
-            SideSeries::Ids { ids } => {
-                let global = if global { "GLOBAL " } else { "" };
-                format!("fingerprint {global}IN (\n{ids}\n)")
-            }
-            SideSeries::Known { list, .. } => format!("fingerprint IN ({list})"),
+impl<'a> SideSeries<'a> {
+    /// The set the side's statements name: the literal list for a known
+    /// side, else its ID statement (issue #989 step 6.2a).
+    pub fn set(&self) -> Set<'a> {
+        match *self {
+            SideSeries::Ids { ids } => Set::Lookup(ids),
+            SideSeries::Known { list, .. } => Set::List(list),
         }
     }
 }
@@ -1186,7 +1193,7 @@ fn level_scan(
     let (lo, hi) = level.served;
     let lit = TenantLit::of(tenant);
     let r = table_read(level.table, None, &lit);
-    let filter = series.filter(true);
+    let filter = member(Col::Fp, series.set()).global();
     let e = format!(
         "arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
@@ -1324,7 +1331,7 @@ pub fn raw_gather_within(
     series: &SideSeries<'_>,
     within: &[(i64, i64)],
 ) -> String {
-    let filter = series.filter(false);
+    let filter = member(Col::Fp, series.set());
     let window = sample_sql::intervals_predicate(within);
     let lit = TenantLit::of(tenant);
     let r = table_read(samples_table, None, &lit);
@@ -1387,6 +1394,7 @@ pub fn members(side: &SideSql<'_>) -> String {
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
     };
+    let name = ch_string(side.metric_name);
     let lit = TenantLit::of(side.tenant);
     let r = table_read(side.labels_table, None, &lit);
     sql_text(format_args!(
@@ -1394,16 +1402,12 @@ pub fn members(side: &SideSql<'_>) -> String {
 FROM (
   SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
   FROM {}
-  WHERE {} AND metric_name = {}
-    AND fingerprint IN (
-{}
-    )
+  WHERE {} AND {}
   GROUP BY fingerprint
 )",
         r.from(),
         r.org(),
-        ch_string(side.metric_name),
-        ids
+        scope(Some(&name), Set::Lookup(ids), Some("    "))
     ))
 }
 
@@ -1533,20 +1537,8 @@ fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> S
     sql_text(format_args!(
         "{}{sep}{}",
         sample_sql::sample_window(window),
-        series.filter(false)
+        member(Col::Fp, series.set())
     ))
-}
-
-/// Issue #989 step 6.1: the membership condition of the joined member
-/// read: `metric_name = …\n            AND ` when `name` (already quoted) is
-/// given, then `fingerprint IN (\n{ids_sql}\n            )`.
-fn members_in<'a>(name: Option<&'a str>, ids_sql: &'a str) -> impl std::fmt::Display + 'a {
-    std::fmt::from_fn(move |f| {
-        if let Some(name) = name {
-            write!(f, "metric_name = {name}\n            AND ")?;
-        }
-        write!(f, "fingerprint IN (\n{ids_sql}\n            )")
-    })
 }
 
 /// Issue #989 step 6.1: the two sides' histogram condition, sides in
@@ -1651,14 +1643,17 @@ pub fn level_aggregate_statement(
     // them through a set.
     let ids = match side.series {
         SideSeries::Known { list, .. } => {
-            format!("CAST([{list}], 'Array(UInt128)') AS {LEVEL_IDS}")
+            sql_text(format_args!("{}", level_ids_decl(LevelIdsFrom::List(list))))
         }
-        SideSeries::Ids { ids } => {
-            format!("(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS {LEVEL_IDS}")
-        }
+        SideSeries::Ids { ids } => sql_text(format_args!(
+            "{}",
+            level_ids_decl(LevelIdsFrom::Lookup(ids))
+        )),
     };
     let named = SideSql {
-        series: SideSeries::Ids { ids: LEVEL_IDS_SET },
+        series: SideSeries::Ids {
+            ids: names::LEVEL_IDS_SELECT,
+        },
         ..*side
     };
     if keyed_level(side, grouping, ids_once) {
@@ -1718,7 +1713,7 @@ pub fn level_aggregate_statement(
 
 /// Issue #989 step 1: whether a level statement takes the keyed form (plan
 /// section 3.2): a side the label cache lists, named once (above
-/// [`LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
+/// [`names::LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
 fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
     ids_once
         && matches!(side.series, SideSeries::Known { .. })
@@ -1757,12 +1752,12 @@ fn keyed_level_fetch(
     SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,
            {} AS gk
     FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM {}
-          WHERE {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
+          WHERE {} AND {}
           GROUP BY fingerprint))",
             group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
             r.from(),
             r.org(),
-            ch_string(side.metric_name),
+            scope(Some(&ch_string(side.metric_name)), Set::LevelIds, None),
         ))
     };
     let inner = format!(
@@ -2103,7 +2098,7 @@ pub fn join_aggregate_fetch(
 }
 
 /// Issue #983: a listed level side's members, above
-/// [`LEVEL_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
+/// [`names::LEVEL_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
 /// statement has no join, so no label is written or even formatted); for
 /// `by`, only its labels; for `without`, every label. The IDs are read
 /// from `level_ids`.
@@ -2116,18 +2111,9 @@ pub fn level_members(
         // Issue #989 step 1: the keyed form reads its members' labels from
         // the label table, so none is formatted here.
         Some(g) if g.without => String::new(),
-        Some(g) => members_known_for(pairs, Some(g.labels.as_slice()), Some(LEVEL_IDS)),
+        Some(g) => members_known_for(pairs, Some(g.labels.as_slice()), Some(names::LEVEL_IDS)),
     }
 }
-
-/// Issue #983: the name of a level statement's ID array.
-pub const LEVEL_IDS: &str = "level_ids";
-/// Issue #983: the set over [`LEVEL_IDS`] that a level statement's filters
-/// read.
-pub const LEVEL_IDS_SET: &str = "SELECT arrayJoin(level_ids)";
-/// Issue #983: a listed side names its IDs once only above this many
-/// series; at or below it the statement is today's.
-pub const LEVEL_IDS_KNOWN_ABOVE: usize = 256;
 
 /// Issue #983, tests only: the [`members_known_for`] calls on this thread.
 #[cfg(test)]
@@ -3089,7 +3075,8 @@ mod tests {
         };
         let mode = grouping_of("by (mode)");
         let window = (T11_START - 300_000, T11_START + 4 * 120_000);
-        let hist_parts = crate::metrics::rollup::hist_part(&list, window);
+        let hist_parts =
+            crate::metrics::rollup::hist_part(crate::metrics::names::Set::List(&list), window);
         let counts = Counts {
             hist_parts: Some(&hist_parts),
         };
@@ -3970,11 +3957,11 @@ UNION ALL
         let list = sample_sql::render_fingerprint_list(&fps);
         let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
         let names = if ids_once {
-            LEVEL_IDS_SET.to_string()
+            crate::metrics::names::Set::LevelIds
         } else {
-            list.clone()
+            crate::metrics::names::Set::List(&list)
         };
-        let hist_parts = crate::metrics::rollup::hist_part(&names, window);
+        let hist_parts = crate::metrics::rollup::hist_part(names, window);
         let side = u983_side(
             tenant,
             SideSeries::Known {
@@ -4098,7 +4085,8 @@ UNION ALL
         // the activity read and the label read
         assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
         let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
-        let hist_parts = crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window);
+        let hist_parts =
+            crate::metrics::rollup::hist_part(crate::metrics::names::Set::LevelIds, window);
         let grid = Grid {
             start_ms: T11_START,
             step_ms: 1_440_000,

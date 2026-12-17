@@ -13,6 +13,7 @@ use pulsus_read::metrics::grouped::{Grid, PushedRangeFn};
 use pulsus_read::metrics::grouped_sql::{
     BuiltCut, LevelRead, SideSeries, SideSql, range_window, raw_gather_within,
 };
+use pulsus_read::metrics::names::{Col, member};
 
 const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 
@@ -157,7 +158,7 @@ GROUP BY fingerprint
 )
 WHERE fingerprint != 0",
             tenant.sql_literal(),
-            series.filter(true),
+            member(Col::Fp, series.set()).global(),
         );
     }
     format!(
@@ -169,7 +170,7 @@ FROM (
 )
 GROUP BY fingerprint",
         tenant.sql_literal(),
-        series.filter(true),
+        member(Col::Fp, series.set()).global(),
     )
 }
 
