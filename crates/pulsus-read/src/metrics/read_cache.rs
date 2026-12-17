@@ -1941,11 +1941,15 @@ pub fn watermark_sql(
 
 /// Issue #989 step 6.1: one level's watermark arm of [`watermark_sql`].
 fn marker_arm(db: &str, i: usize, t: &str, from: Option<i64>, shard: &str) -> String {
-    let from = from.map_or_else(String::new, |w| format!(" AND t_end >= {w}"));
-    format!(
+    let from = std::fmt::from_fn(move |f| match from {
+        Some(w) => write!(f, " AND t_end >= {w}"),
+        None => Ok(()),
+    });
+    super::sql_text(format_args!(
         "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
-         FROM {db}.{t} WHERE kind = 1 AND org_id = '' AND fingerprint = 0{from} GROUP BY level, shard"
-    )
+         FROM {db}.{t} WHERE {}{from} GROUP BY level, shard",
+        super::SHARED_MARKERS
+    ))
 }
 
 /// P3: the database identity set.

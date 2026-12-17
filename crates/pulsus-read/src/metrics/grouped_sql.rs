@@ -87,9 +87,10 @@ use pulsus_promql::{BinOp, Grouping};
 
 use crate::logql::escape::ch_string;
 
-use super::TenantSql;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::rollup::hist_n;
 use super::sample_sql;
+use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 
 /// The `reinterpretAsUInt64` bit pattern of Prometheus's stale marker
 /// (`pulsus_model::STALE_NAN_BITS`, `0x7FF0_0000_0000_0002`), as the
@@ -186,23 +187,26 @@ fn run_samples(
     in_set: &str,
     in_order: &str,
 ) -> String {
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
-    );
-    format!(
+    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
+    let lit = TenantLit::of(tenant);
+    let samples = table_read(samples_table, None, &lit);
+    let hist = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(value) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN {in_set}{in_order}\n\
+         \x20           FROM {samples_from}\n\
+         \x20           WHERE {samples_org} AND {window} AND fingerprint IN {in_set}{in_order}\n\
          \x20           UNION ALL\n\
          \x20           SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, \
          CAST(1, 'UInt8') AS is_hist,\n\
          \x20                  reinterpretAsUInt64(sum) = {STALE_NAN_DECIMAL} AS stale\n\
-         \x20           FROM {hist_samples_table}\n\
-         \x20           WHERE {window} AND fingerprint IN {in_set}"
-    )
+         \x20           FROM {hist_from}\n\
+         \x20           WHERE {hist_org} AND {window} AND fingerprint IN {in_set}",
+        samples_from = samples.from(),
+        samples_org = samples.org(),
+        hist_from = hist.from(),
+        hist_org = hist.org(),
+    ))
 }
 
 /// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
@@ -635,11 +639,7 @@ fn range_aggregate_text(
     members: Members<'_>,
 ) -> String {
     let (lower_excl_ms, upper_incl_ms) = range_window(grid, range_ms);
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::window_predicate(lower_excl_ms, upper_incl_ms)
-    );
+    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
     let Grid {
         start_ms,
         step_ms,
@@ -665,34 +665,30 @@ fn range_aggregate_text(
         } => {
             // Issue #635 part 4: the member read is scoped to the tenant like
             // every other metrics table read.
-            let members_where = match members_scope {
-                Some(name) => format!(
-                    "WHERE org_id = {} AND metric_name = {}\n            AND fingerprint IN (",
-                    tenant.sql_literal(),
-                    ch_string(name)
-                ),
-                None => format!(
-                    "WHERE org_id = {} AND fingerprint IN (",
-                    tenant.sql_literal()
-                ),
+            let name = members_scope.map(ch_string);
+            let member_join = {
+                let lit = TenantLit::of(tenant);
+                let m = table_read(labels_table, None, &lit);
+                sql_text(format_args!(
+                    "      INNER JOIN (
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
+        FROM (
+          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
+          FROM {}
+          WHERE {} AND {}
+          GROUP BY fingerprint
+        )
+      ) AS m USING (fingerprint)",
+                    m.from(),
+                    m.org(),
+                    members_in(name.as_deref(), ids_sql)
+                ))
             };
             (
                 String::new(),
                 format!("fingerprint IN (\n{ids_sql}\n)"),
                 "m.gkey AS gid, m.rank AS rank".to_string(),
-                format!(
-                    "      INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
-        FROM (
-          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-          FROM {labels_table}
-          {members_where}
-{ids_sql}
-            )
-          GROUP BY fingerprint
-        )
-      ) AS m USING (fingerprint)"
-                ),
+                member_join,
                 String::new(),
             )
         }
@@ -719,16 +715,24 @@ fn range_aggregate_text(
             ),
         ),
     };
-    let gather = format!(
-        "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
-                      FROM {samples_table}
-                      WHERE {window} AND {series_in}
+    let gather = {
+        let lit = TenantLit::of(tenant);
+        let r = table_read(samples_table, None, &lit);
+        sql_text(format_args!(
+            "                      SELECT fingerprint, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
+                      FROM {}
+                      WHERE {} AND {window} AND {series_in}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
-                      GROUP BY fingerprint"
-    );
+                      GROUP BY fingerprint",
+            r.from(),
+            r.org()
+        ))
+    };
     let windows = series_windows(&gather, "", "range_ms", func);
 
-    format!(
+    let lit = TenantLit::of(tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
@@ -752,10 +756,12 @@ FROM (
 )
 {series_row}UNION ALL
 SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table}
-             WHERE {window} AND {series_in})) AS agg
-ORDER BY gid, gi"
-    )
+  toFloat64((SELECT count() FROM {h_from}
+             WHERE {h_org} AND {window} AND {series_in})) AS agg
+ORDER BY gid, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
 /// Issue #579: the stage that turns each series' gathered points into its
@@ -1080,8 +1086,9 @@ pub enum SideSeries<'a> {
 /// other routed selectors the cache lists (`{HIST_WHERE}`, addendum r6).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts<'a> {
-    // `hist_where`: `hist_n`'s whole condition, its tenant included.
-    pub hist_where: Option<&'a str>,
+    /// `hist_n`'s alternatives, ` OR `-joined, with no tenant and no
+    /// brackets: [`super::rollup::HistN`] writes both.
+    pub hist_parts: Option<&'a str>,
 }
 
 /// Issue #18 part 2c: `MEMBERS_KNOWN` — a side's members from the label
@@ -1177,8 +1184,8 @@ fn level_scan(
     range: &str,
 ) -> String {
     let (lo, hi) = level.served;
-    let table = level.table;
-    let org = tenant.sql_literal();
+    let lit = TenantLit::of(tenant);
+    let r = table_read(level.table, None, &lit);
     let filter = series.filter(true);
     let e = format!(
         "arraySort(groupArrayIf((t_end, t_last, last, inc,
@@ -1190,7 +1197,7 @@ fn level_scan(
     // point: each shard's newest run-row end, the minimum over the shards,
     // `lo` when a shard has none; every row carries it.
     match level.built {
-        Some(BuiltCut { shard, shards }) => format!(
+        Some(BuiltCut { shard, shards }) => sql_text(format_args!(
             "SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
 SELECT fingerprint, {e},
@@ -1201,22 +1208,26 @@ SELECT fingerprint, {e},
      NULL) AS b0
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
-  FROM {table}
-  WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
-     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
+  FROM {from}
+  WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
 )
 GROUP BY fingerprint
 )
 )
-WHERE fingerprint != 0 AND notEmpty(e)"
-        ),
-        None => format!(
+WHERE fingerprint != 0 AND notEmpty(e)",
+            from = r.from(),
+            org = r.org(),
+        )),
+        None => sql_text(format_args!(
             "SELECT fingerprint, {e}
-FROM {table}
-WHERE kind = 0 AND org_id = {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+FROM {from}
+WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
 GROUP BY fingerprint
-HAVING notEmpty(e)"
-        ),
+HAVING notEmpty(e)",
+            from = r.from(),
+            org = r.org(),
+        )),
     }
 }
 
@@ -1314,18 +1325,18 @@ pub fn raw_gather_within(
     within: &[(i64, i64)],
 ) -> String {
     let filter = series.filter(false);
-    let window = format!(
-        "org_id = {} AND {}",
-        tenant.sql_literal(),
-        sample_sql::intervals_predicate(within)
-    );
-    format!(
+    let window = sample_sql::intervals_predicate(within);
+    let lit = TenantLit::of(tenant);
+    let r = table_read(samples_table, None, &lit);
+    sql_text(format_args!(
         "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
-                      FROM {samples_table}
-                      WHERE {window} AND {filter}
+                      FROM {}
+                      WHERE {} AND {window} AND {filter}
                         AND reinterpretAsUInt64(value) != {STALE_NAN_DECIMAL}
-                      GROUP BY fingerprint"
-    )
+                      GROUP BY fingerprint",
+        r.from(),
+        r.org()
+    ))
 }
 
 /// Issue #579 part 4: `SERIES_STEPS` — one row per series and grid index,
@@ -1376,22 +1387,24 @@ pub fn members(side: &SideSql<'_>) -> String {
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
     };
-    format!(
+    let lit = TenantLit::of(side.tenant);
+    let r = table_read(side.labels_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, JSONExtractKeysAndValues(l, 'String') AS kv
 FROM (
   SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
   FROM {}
-  WHERE org_id = {} AND metric_name = {}
+  WHERE {} AND metric_name = {}
     AND fingerprint IN (
 {}
     )
   GROUP BY fingerprint
 )",
-        side.labels_table,
-        side.tenant.sql_literal(),
+        r.from(),
+        r.org(),
         ch_string(side.metric_name),
         ids
-    )
+    ))
 }
 
 /// Issue #579 part 4: [`group_key_expression`]'s rule over label pairs
@@ -1418,9 +1431,10 @@ pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(Strin
 
 /// The groups stage both part-4 statements share: `inner` gives `gid,
 /// rank, gi, v`; the sentinel row carries the histogram count of
-/// `sentinel_where`. Issue #810: with `counts.hist_where`, `hist_n` and
-/// its row.
+/// `sentinel_where`. Issue #810: with `counts.hist_parts`, `hist_n` and
+/// its row. Both counts read `hist_samples_table` for `tenant`.
 fn aggregate_over(
+    tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
     inner: &str,
@@ -1429,6 +1443,7 @@ fn aggregate_over(
     counts: &Counts<'_>,
 ) -> String {
     aggregate_over_with(
+        tenant,
         grid,
         op,
         inner,
@@ -1441,7 +1456,9 @@ fn aggregate_over(
 
 /// Issue #983: [`aggregate_over`] with `ids`, a `WITH` entry placed
 /// before `hist_n`, which reads it.
+#[allow(clippy::too_many_arguments)]
 fn aggregate_over_with(
+    tenant: &Tenant,
     grid: Grid,
     op: RangeAggOp,
     inner: &str,
@@ -1462,15 +1479,19 @@ fn aggregate_over_with(
         with.push_str(&format!(",\n     {ids}"));
     }
     let mut rows = String::new();
-    if let Some(hist_where) = counts.hist_where {
-        with.push_str(&format!(
-            ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
-        ));
+    if let Some(parts) = counts.hist_parts {
+        {
+            let lit = TenantLit::of(tenant);
+            let h = table_read(hist_samples_table, None, &lit);
+            with.push_str(&sql_text(format_args!(",\n     {}", hist_n(h, parts))));
+        }
         rows.push_str(&format!(
             "\nUNION ALL\nSELECT {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
         ));
     }
-    format!(
+    let lit = TenantLit::of(tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {with}
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
@@ -1485,9 +1506,11 @@ FROM (
 )
 UNION ALL
 SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
-ORDER BY gid, gi"
-    )
+  toFloat64((SELECT count() FROM {h_from} WHERE {h_org} AND {sentinel_where})) AS agg{rows}
+ORDER BY gid, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
 /// Issue #989 step 6.1: how [`hist_window`] separates the window from the
@@ -1507,7 +1530,7 @@ fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> S
         Layout::Line => "\n             AND ",
         Layout::Inline => " AND ",
     };
-    crate::metrics::sql_text(format_args!(
+    sql_text(format_args!(
         "{}{sep}{}",
         sample_sql::sample_window(window),
         series.filter(false)
@@ -1529,21 +1552,11 @@ fn members_in<'a>(name: Option<&'a str>, ids_sql: &'a str) -> impl std::fmt::Dis
 /// Issue #989 step 6.1: the two sides' histogram condition, sides in
 /// written order: `(({lhs}) OR ({rhs}))`.
 fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
-    crate::metrics::sql_text(format_args!(
+    sql_text(format_args!(
         "(({}) OR ({}))",
         hist_window(lhs.window, &lhs.series, Layout::Inline),
         hist_window(rhs.window, &rhs.series, Layout::Inline)
     ))
-}
-
-/// `unix_milli > lo AND unix_milli <= hi AND fingerprint IN (ids)`: one
-/// side's histogram samples in its fetch window.
-fn side_histograms(side: &SideSql<'_>) -> String {
-    let (lo, hi) = side.window;
-    format!(
-        "unix_milli > {lo} AND unix_milli <= {hi} AND {}",
-        side.series.filter(false)
-    )
 }
 
 /// Issue #989 step 1: how a pushed statement's rows are read.
@@ -1623,14 +1636,9 @@ pub fn level_aggregate_statement(
             series_steps(side, grid),
             members(side)
         );
-        let (lo, hi) = side.window;
-        let sentinel = format!(
-            "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-            side.tenant.sql_literal(),
-            side.series.filter(false)
-        );
+        let sentinel = hist_window(side.window, &side.series, Layout::Line);
         return Rendered::plain(aggregate_over(
+            side.tenant,
             grid,
             op,
             &inner,
@@ -1695,14 +1703,9 @@ pub fn level_aggregate_statement(
             members(side)
         ),
     };
-    let (lo, hi) = side.window;
-    let sentinel = format!(
-        "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-        side.tenant.sql_literal(),
-        named.series.filter(false)
-    );
+    let sentinel = hist_window(side.window, &named.series, Layout::Line);
     Rendered::plain(aggregate_over_with(
+        side.tenant,
         grid,
         op,
         &inner,
@@ -1746,18 +1749,22 @@ fn keyed_level_fetch(
         points,
         ..
     } = grid;
-    let members = format!(
-        "  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (
+    let members = {
+        let lit = TenantLit::of(side.tenant);
+        let r = table_read(side.labels_table, None, &lit);
+        sql_text(format_args!(
+            "  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (
     SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,
            {} AS gk
     FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM {}
-          WHERE org_id = {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
+          WHERE {} AND metric_name = {} AND fingerprint IN ({LEVEL_IDS_SET})
           GROUP BY fingerprint))",
-        group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
-        side.labels_table,
-        side.tenant.sql_literal(),
-        ch_string(side.metric_name),
-    );
+            group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
+            r.from(),
+            r.org(),
+            ch_string(side.metric_name),
+        ))
+    };
     let inner = format!(
         "    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
@@ -1773,22 +1780,20 @@ fn keyed_level_fetch(
         "{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\n     {ids}"
     );
     let mut rows = String::new();
-    if let Some(hist_where) = counts.hist_where {
-        with.push_str(&format!(
-            ",\n     ifNull((SELECT count() FROM {hist_samples_table} WHERE {hist_where}), 0) AS hist_n"
-        ));
+    if let Some(parts) = counts.hist_parts {
+        {
+            let lit = TenantLit::of(side.tenant);
+            let h = table_read(hist_samples_table, None, &lit);
+            with.push_str(&sql_text(format_args!(",\n     {}", hist_n(h, parts))));
+        }
         rows.push_str(&format!(
             "\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HIST_N_SENTINEL_KEY} AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg"
         ));
     }
-    let (lo, hi) = side.window;
-    let sentinel_where = format!(
-        "org_id = {} AND unix_milli > {lo} AND unix_milli <= {hi}
-             AND {}",
-        side.tenant.sql_literal(),
-        named.series.filter(false)
-    );
-    format!(
+    let sentinel_where = hist_window(side.window, &named.series, Layout::Line);
+    let lit = TenantLit::of(side.tenant);
+    let h = table_read(hist_samples_table, None, &lit);
+    sql_text(format_args!(
         "WITH {with}
 SELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (
 SELECT gx, gi,
@@ -1803,15 +1808,17 @@ FROM (
 )
 UNION ALL
 SELECT toUInt8(1) AS arm, toUInt32(0) AS gx, {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
-  toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
+  toFloat64((SELECT count() FROM {h_from} WHERE {h_org} AND {sentinel_where})) AS agg{rows}
 UNION ALL
 SELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg
 FROM (
 {members}
 )
 GROUP BY gx
-ORDER BY arm, gx, gi"
-    )
+ORDER BY arm, gx, gi",
+        h_from = h.from(),
+        h_org = h.org(),
+    ))
 }
 
 /// Issue #579 part 5: the key of S3c's matching sentinel row — a step at
@@ -1998,13 +2005,16 @@ pub fn match_aggregate_fetch(
     );
     // S3b's histogram condition, its sides in written order.
     let (lhs, rhs) = if right { (one, many) } else { (many, one) };
-    let sentinel = format!(
-        "org_id = {} AND (({}) OR ({}))",
-        lhs.tenant.sql_literal(),
-        side_histograms(lhs),
-        side_histograms(rhs)
-    );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    let sentinel = sides_histograms(lhs, rhs);
+    aggregate_over(
+        lhs.tenant,
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+    )
 }
 
 /// Issue #579 part 4: shape C (S3b): both sides' steps,
@@ -2080,13 +2090,16 @@ pub fn join_aggregate_fetch(
         members(rhs),
         series_steps(rhs, grid),
     );
-    let sentinel = format!(
-        "org_id = {} AND (({}) OR ({}))",
-        lhs.tenant.sql_literal(),
-        side_histograms(lhs),
-        side_histograms(rhs)
-    );
-    aggregate_over(grid, op, &inner, hist_samples_table, &sentinel, counts)
+    let sentinel = sides_histograms(lhs, rhs);
+    aggregate_over(
+        lhs.tenant,
+        grid,
+        op,
+        &inner,
+        hist_samples_table,
+        &sentinel,
+        counts,
+    )
 }
 
 /// Issue #983: a listed level side's members, above
@@ -2723,8 +2736,8 @@ mod tests {
     /// A level side's statement counts the query's histograms (`hist_n`).
     fn t11_counts() -> Counts<'static> {
         Counts {
-            hist_where: Some(
-                "org_id = '' AND ((fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000))",
+            hist_parts: Some(
+                "(fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 1782906600000 AND unix_milli <= 1782993600000)",
             ),
         }
     }
@@ -2819,13 +2832,10 @@ mod tests {
         assert!(failures.is_empty(), "T6-3:\n{}", failures.join("\n"));
     }
 
-    /// T6-4's `Counts` for tenant `t2` with the count's alternatives
-    /// `parts`, as the base carries them.
+    /// T6-4's `Counts` with the count's alternatives `parts`.
     fn t2_counts(parts: &'static str) -> Counts<'static> {
         Counts {
-            hist_where: Some(Box::leak(
-                format!("org_id = 't2' AND ({parts})").into_boxed_str(),
-            )),
+            hist_parts: Some(parts),
         }
     }
 
@@ -3069,12 +3079,9 @@ mod tests {
         };
         let mode = grouping_of("by (mode)");
         let window = (T11_START - 300_000, T11_START + 4 * 120_000);
-        let hist_where = format!(
-            "org_id = '' AND ({})",
-            crate::metrics::rollup::hist_part(&list, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(&list, window);
         let counts = Counts {
-            hist_where: Some(&hist_where),
+            hist_parts: Some(&hist_parts),
         };
         for (table, res_ms, selects, lambdas) in [
             ("metric_samples_60s", 60_000, 20, 16),
@@ -3504,13 +3511,9 @@ mod tests {
                 .replace("{MEMBERS(M)}", &members(many))
                 .replace("{SERIES_STEPS(O)}", &series_steps(one, t11_grid()))
                 .replace("{MEMBERS(O)}", &members(one));
-            let sentinel = format!(
-                "org_id = {} AND (({}) OR ({}))",
-                tenant.sql_literal(),
-                side_histograms(lhs),
-                side_histograms(rhs)
-            );
+            let sentinel = sides_histograms(lhs, rhs);
             let want = aggregate_over(
+                &tenant,
                 t11_grid(),
                 *op,
                 &matched,
@@ -3961,11 +3964,7 @@ UNION ALL
         } else {
             list.clone()
         };
-        let hist_where = format!(
-            "org_id = {} AND ({})",
-            tenant.sql_literal(),
-            crate::metrics::rollup::hist_part(&names, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(&names, window);
         let side = u983_side(
             tenant,
             SideSeries::Known {
@@ -3987,7 +3986,7 @@ UNION ALL
             grid,
             RangeAggOp::Sum,
             &Counts {
-                hist_where: Some(&hist_where),
+                hist_parts: Some(&hist_parts),
             },
             ids_once,
         )
@@ -4089,10 +4088,7 @@ UNION ALL
         // the activity read and the label read
         assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
         let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
-        let hist_where = format!(
-            "org_id = 't2' AND ({})",
-            crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window)
-        );
+        let hist_parts = crate::metrics::rollup::hist_part(LEVEL_IDS_SET, window);
         let grid = Grid {
             start_ms: T11_START,
             step_ms: 1_440_000,
@@ -4107,7 +4103,7 @@ UNION ALL
                 grid,
                 RangeAggOp::Sum,
                 &Counts {
-                    hist_where: Some(&hist_where),
+                    hist_parts: Some(&hist_parts),
                 },
                 true,
             );

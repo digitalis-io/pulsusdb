@@ -195,6 +195,7 @@ impl TenantSql for pulsus_model::Tenant {
 
 /// Issue #989 step 6.1: the tenant's SQL literal (`'t2'`), made once per
 /// renderer and borrowed by its reads.
+#[derive(Debug)]
 pub(crate) struct TenantLit(String);
 
 impl TenantLit {
@@ -564,10 +565,12 @@ mod tests {
                     ));
                 }
             }
-            // No text that writes a tenant writes ` AND ({` after it.
+            // No text that writes a tenant writes ` AND ({` straight after
+            // a placeholder (the exemplar selection's ` AND ({` follows a
+            // line's indent, and is no grouping).
             for (a, b) in call_spans(t, "sql_text(format_args!(") {
                 let call = &t[a..b];
-                if call.contains(".org()") && call.contains(" AND ({") {
+                if call.contains(".org()") && call.contains("} AND ({") {
                     let line = t[..a].matches('\n').count() + 1;
                     failures.push(format!(
                         "(g) {name}:{line}: ` AND ({{` after a tenant outside `HistN`"
@@ -600,8 +603,15 @@ mod tests {
         }
         let grouped = text("grouped_sql.rs");
         let members = fn_spans(grouped, "members_in");
+        // The member read's scope as the base wrote it: its open, ending
+        // a fragment, and its close under `{ids_sql}`. The gather's own
+        // `fingerprint IN (\n{ids_sql}\n)` is no member scope.
         for f in fn_spans(grouped, "range_aggregate_text") {
-            for (at, _) in grouped[f.0..f.1].match_indices("fingerprint IN (\\n") {
+            let body = &grouped[f.0..f.1];
+            let hits = body
+                .match_indices("fingerprint IN (\",")
+                .chain(body.match_indices("{ids_sql}\n            )"));
+            for (at, _) in hits {
                 if !inside(&members, f.0 + at) {
                     failures.push(
                         "(h) grouped_sql.rs: the member scope outside `members_in`".to_string(),

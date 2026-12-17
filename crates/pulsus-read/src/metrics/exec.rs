@@ -1557,7 +1557,7 @@ impl MetricsEngine {
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
-        let scope = &hist_scope(tenant, plan, raw_plan, arms, &series);
+        let scope = &hist_scope(plan, raw_plan, arms, &series);
         // Issue #980 part 2: a selector the cache cannot list looks up its
         // series in a statement of its own, then reads them as a cache hit
         // does.
@@ -3381,16 +3381,12 @@ impl MetricsEngine {
             })
             .collect();
         let other_parts = scope.others(&own);
-        let hist_where = |with_others: bool| {
-            let parts: Vec<&str> = own_parts
-                .iter()
-                .map(String::as_str)
-                .chain(other_parts.iter().copied().filter(|_| with_others))
-                .collect();
-            (!parts.is_empty())
-                .then(|| format!("org_id = {} AND ({})", scope.tenant, parts.join(" OR ")))
+        let hist_parts = |with_others: bool| {
+            let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
+            let others: &[&str] = if with_others { &other_parts } else { &[] };
+            super::rollup::hist_alternatives(&own, others)
         };
-        let (with, without) = (hist_where(true), hist_where(false));
+        let (with, without) = (hist_parts(true), hist_parts(false));
         // The count with the others, and without them when there are any.
         let others = with.as_deref();
         let droppable = !other_parts.is_empty();
@@ -3409,12 +3405,12 @@ impl MetricsEngine {
         let sql = if listed == Some(0) {
             None
         } else {
-            let render = |hist_where: Option<&str>| {
+            let render = |hist_parts: Option<&str>| {
                 self.render_node(
                     tenant,
                     &node,
                     &specs,
-                    &super::grouped_sql::Counts { hist_where },
+                    &super::grouped_sql::Counts { hist_parts },
                 )
             };
             let mut rendered = render(others);
@@ -5288,8 +5284,6 @@ struct Read {
 /// routing-off plan; every selector's window there; and whether any
 /// statement counted a native-histogram sample.
 struct HistScope {
-    /// `org_id = {tenant}`'s literal.
-    tenant: String,
     /// Each listed routed selector's condition, by its literal list.
     listed: Vec<(SelectorId, String)>,
     raw_windows: HashMap<SelectorId, (i64, i64)>,
@@ -5324,13 +5318,11 @@ impl HistScope {
 /// whose resolution is a list, by that list over its fetch window in
 /// `raw_plan`, the routing-off plan.
 fn hist_scope(
-    tenant: &Tenant,
     plan: &pulsus_promql::QueryPlan,
     raw_plan: &pulsus_promql::QueryPlan,
     arms: &HashMap<SelectorId, super::grouped::Arm>,
     series: &super::series::SeriesPlans,
 ) -> HistScope {
-    use super::TenantSql;
     let raw_windows: HashMap<SelectorId, (i64, i64)> = raw_plan
         .selectors
         .iter()
@@ -5353,7 +5345,6 @@ fn hist_scope(
         listed.push((sel.id, super::rollup::hist_part(&list, *window)));
     }
     HistScope {
-        tenant: tenant.sql_literal(),
         listed,
         raw_windows,
         seen: std::sync::atomic::AtomicBool::new(false),
@@ -7431,7 +7422,7 @@ mod tests {
             HashMap::from([(1, miss)]),
             HashMap::new(),
         );
-        let scope = hist_scope(&no_tenant(), &plan, &plan, &arms, &series);
+        let scope = hist_scope(&plan, &plan, &arms, &series);
         let ids: Vec<SelectorId> = scope.listed.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, [0], "only selector 0 is listed: {:?}", scope.listed);
         let part = &scope.listed[0].1;

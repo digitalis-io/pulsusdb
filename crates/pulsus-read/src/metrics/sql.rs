@@ -566,16 +566,6 @@ pub fn metadata_query(
         Some(_) => write!(f, "\n {scope}"),
         None => Ok(()),
     });
-    let limited = std::fmt::from_fn(|f| match limit {
-        Some(n) => write!(
-            f,
-            "\n  AND metric_name IN (SELECT metric_name FROM {} WHERE {}{scope} \
-             GROUP BY metric_name ORDER BY metric_name LIMIT {n})",
-            r.from(),
-            r.org()
-        ),
-        None => Ok(()),
-    });
     let per_metric = std::fmt::from_fn(|f| match limit_per_metric.filter(|k| *k > 0) {
         Some(k) => write!(f, "\nLIMIT {k} BY metric_name"),
         None => Ok(()),
@@ -585,7 +575,17 @@ pub fn metadata_query(
          GROUP BY metric_name, metric_type, help, unit\n\
          ORDER BY metric_name, metric_type, help, unit{per_metric}",
         r.from(),
-        r.org()
+        r.org(),
+        limited = std::fmt::from_fn(|f| match limit {
+            Some(n) => write!(
+                f,
+                "\n  AND metric_name IN (SELECT metric_name FROM {} WHERE {}{scope} \
+                 GROUP BY metric_name ORDER BY metric_name LIMIT {n})",
+                r.from(),
+                r.org()
+            ),
+            None => Ok(()),
+        }),
     ))
 }
 
