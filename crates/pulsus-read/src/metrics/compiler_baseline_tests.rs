@@ -740,6 +740,20 @@ async fn t63a_5_every_case_sends_its_statements_with_their_settings() {
                 ));
             }
             let c1 = c1_statements(case.id, org);
+            // Review r1 note 2: a statement sent more often than C1 holds
+            // it is a duplicate standing in for another expected send.
+            for (text, _) in &sent {
+                let (n, held) = (
+                    sent.iter().filter(|(t, _)| t == text).count(),
+                    c1.iter().filter(|s| **s == text).count(),
+                );
+                if held > 0 && n > held {
+                    failures.push(format!(
+                        "case {} '{org}': a statement sent {n} times, C1 holds it {held}",
+                        case.id
+                    ));
+                }
+            }
             for (text, settings) in sent {
                 let Some(idx) = c1.iter().position(|s| *s == text) else {
                     failures.push(format!(

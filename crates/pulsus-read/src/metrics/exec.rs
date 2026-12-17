@@ -11293,12 +11293,15 @@ mod statement_tests {
         );
         let mut failures = Vec::new();
         let from = a.answered();
-        if Meter::of(lookup, &budget, &e.limits()).is_ok() {
-            failures.push("a lookup's meter".to_string());
+        // Review r1 finding 1: each breach is an internal error.
+        let of = Meter::of(lookup, &budget, &e.limits()).map(|_| ());
+        if !matches!(of, Err(ReadError::Internal { .. })) {
+            failures.push(format!("a lookup's meter: {of:?}"));
         }
         let stmt = charged("SELECT 2", ChargeRule::Every);
-        if e.fetch_lookup::<PairedSampleRow>(&stmt).await.is_ok() {
-            failures.push("a charged statement sent as a lookup".to_string());
+        let looked = e.fetch_lookup::<PairedSampleRow>(&stmt).await.map(|_| ());
+        if !matches!(looked, Err(ReadError::Internal { .. })) {
+            failures.push(format!("a charged statement sent as a lookup: {looked:?}"));
         }
         if a.answered() != from {
             failures.push(format!("{} sent before the meter", a.answered() - from));
@@ -11310,7 +11313,7 @@ mod statement_tests {
         let other = e
             .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
             .await;
-        if other.is_ok() || a.answered() != from {
+        if !matches!(other, Err(ReadError::Internal { .. })) || a.answered() != from {
             failures.push(format!(
                 "another rule's meter: {other:?}, {} sent",
                 a.answered() - from
