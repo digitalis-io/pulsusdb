@@ -109,8 +109,7 @@ use pulsus_promql::{
 };
 
 use super::exec::MetricsConfig;
-use super::labels::LabelledResolution;
-use pulsus_model::Fingerprint;
+use pulsus_model::{Fingerprint, LabelSet};
 
 /// The four aggregations that are exactly reproducible in a statement
 /// with no runtime condition.
@@ -774,10 +773,10 @@ pub struct Member {
 /// Issue #579 part 2: a concrete-name selector's members. A `SqlFallback`
 /// resolution has no fingerprint list to assign groups over.
 pub fn members_of(
-    resolution: &LabelledResolution,
+    listed: Option<&[(Fingerprint, LabelSet)]>,
     metric_name: &str,
 ) -> Result<Vec<Member>, DeclineReason> {
-    let LabelledResolution::Series(pairs) = resolution else {
+    let Some(pairs) = listed else {
         return Err(DeclineReason::ResolutionNotFingerprints);
     };
     Ok(pairs
@@ -1757,11 +1756,11 @@ mod tests {
     /// The members of one concrete name, `m`, as `members_of` builds them.
     fn resolution(pairs: &[(u128, &[(&str, &str)])]) -> Vec<Member> {
         members_of(
-            &LabelledResolution::Series(
-                pairs
+            Some(
+                &pairs
                     .iter()
                     .map(|(fp, l)| (Fingerprint::from_raw(*fp), ls(l)))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             ),
             "m",
         )
@@ -1843,12 +1842,8 @@ mod tests {
     #[test]
     fn a_sql_fallback_resolution_declines() {
         let s = shape_for("max by (status) (m)");
-        let r = LabelledResolution::SqlFallback {
-            sql: "SELECT fingerprint FROM metric_series".to_string(),
-            reason: crate::FallbackReason::ColdCache,
-        };
         assert_eq!(
-            members_of(&r, "m").and_then(|members| decide(&s, &members, s.grid)),
+            members_of(None, "m").and_then(|members| decide(&s, &members, s.grid)),
             Err(DeclineReason::ResolutionNotFingerprints)
         );
     }

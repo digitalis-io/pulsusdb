@@ -11,7 +11,7 @@ use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
 use super::exec::MetricsEngine;
 use super::grouped::{Arm, NodeDecline, PushKind, PushShape};
-use super::labels::LabelledResolution;
+use super::labels::{FallbackReason, LabelledResolution};
 use super::matcher::DataWindow;
 use crate::logql::error::ReadError;
 use crate::logql::explain::PlanExplain;
@@ -29,27 +29,20 @@ pub(super) struct SeriesPlans {
 }
 
 impl SeriesPlans {
-    /// The selector's first answer: the miss a list replaced, else what it
-    /// is read as. Never a clone.
-    pub(super) fn basis(&self, id: SelectorId) -> Option<&LabelledResolution> {
-        self.replaced
-            .get(&id)
-            .or_else(|| self.naming.get(id).and_then(Option::as_ref))
+    /// Tests only: what the selector is read as, before any take.
+    #[cfg(test)]
+    pub(super) fn naming_for_test(&self, id: SelectorId) -> Option<&LabelledResolution> {
+        self.naming.get(id).and_then(Option::as_ref)
     }
 
-    /// What the selector is read as, taken for its read.
-    pub(super) fn take_naming(&mut self, id: SelectorId) -> Option<LabelledResolution> {
-        self.naming.get_mut(id).and_then(Option::take)
-    }
-
-    /// The miss a list replaced.
-    pub(super) fn replaced(&self, id: SelectorId) -> Option<&LabelledResolution> {
-        self.replaced.get(&id)
-    }
-
-    /// Why the selector's miss keeps its lookup inside its read.
-    pub(super) fn inside(&self, id: SelectorId) -> Option<&'static str> {
-        self.inside.get(&id).copied()
+    /// Tests only: why the cache could not list a selector whose miss a
+    /// list replaced.
+    #[cfg(test)]
+    pub(super) fn replaced_reason_for_test(&self, id: SelectorId) -> Option<&FallbackReason> {
+        match self.replaced.get(&id)? {
+            LabelledResolution::SqlFallback { reason, .. } => Some(reason),
+            LabelledResolution::Series(_) => None,
+        }
     }
 
     /// Tests only: a pass's series as given.
@@ -65,6 +58,137 @@ impl SeriesPlans {
             inside,
         }
     }
+}
+
+/// What a read names, moved out of a selector's resolution: its listed
+/// series, or the statement that looks them up.
+pub(super) enum Naming {
+    Listed(Vec<(Fingerprint, LabelSet)>),
+    Lookup(String),
+}
+
+/// What a selector's explain stage says (issue #980 part 2).
+#[derive(Debug, PartialEq)]
+pub(super) enum Note<'a> {
+    /// Its lookup's stage is already pushed.
+    LookupStaged,
+    /// The label cache listed this many series.
+    Listed(usize),
+    /// The read looks its series up inside it.
+    Fallback {
+        sql: &'a str,
+        reason: &'a FallbackReason,
+        inside: Option<&'static str>,
+    },
+}
+
+impl Note<'_> {
+    /// Tests only: the inside reason a fallback's note carries.
+    #[cfg(test)]
+    pub(super) fn into_inside(self) -> Option<&'static str> {
+        match self {
+            Note::Fallback { inside, .. } => inside,
+            Note::LookupStaged | Note::Listed(_) => None,
+        }
+    }
+}
+
+/// One concrete-name selector's series, held by its loop iteration.
+pub(super) struct SelectorSeries<'s> {
+    id: SelectorId,
+    naming: LabelledResolution,
+    replaced: &'s HashMap<SelectorId, LabelledResolution>,
+    inside: &'s HashMap<SelectorId, &'static str>,
+}
+
+impl SeriesPlans {
+    /// Moves the selector's naming out for its iteration; the maps are
+    /// borrowed, not probed.
+    pub(super) fn take(&mut self, id: SelectorId) -> Option<SelectorSeries<'_>> {
+        let naming = self.naming.get_mut(id).and_then(Option::take)?;
+        Some(SelectorSeries {
+            id,
+            naming,
+            replaced: &self.replaced,
+            inside: &self.inside,
+        })
+    }
+
+    /// Before any take: the selector's first answer's list (the histogram
+    /// scope's).
+    pub(super) fn basis_listed(&self, id: SelectorId) -> Option<&[(Fingerprint, LabelSet)]> {
+        let naming = self.naming.get(id)?.as_ref()?;
+        listed(first_answer(self.replaced.get(&id), naming))
+    }
+}
+
+impl SelectorSeries<'_> {
+    /// How many series the read names, when it names a list.
+    pub(super) fn naming_listed_len(&self) -> Option<usize> {
+        listed(&self.naming).map(<[_]>::len)
+    }
+
+    /// The `info()` cap's input: how many series the first answer lists.
+    /// An `info()` selector keeps its lookup inside (`split`), so its first
+    /// answer is its naming.
+    pub(super) fn info_first_answer_len(&self) -> Option<usize> {
+        debug_assert!(
+            !self.replaced.contains_key(&self.id),
+            "an info() selector is never replaced"
+        );
+        listed(&self.naming).map(<[_]>::len)
+    }
+
+    /// The first answer's list: what the grouped instant read is judged on.
+    pub(super) fn basis_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
+        listed(first_answer(self.replaced.get(&self.id), &self.naming))
+    }
+
+    /// What the selector's explain stage says.
+    pub(super) fn note(&self) -> Note<'_> {
+        let inside = self.inside.get(&self.id).copied();
+        match &self.naming {
+            LabelledResolution::Series(pairs) => {
+                if std::ptr::eq(
+                    first_answer(self.replaced.get(&self.id), &self.naming),
+                    &self.naming,
+                ) {
+                    Note::Listed(pairs.len())
+                } else {
+                    Note::LookupStaged
+                }
+            }
+            LabelledResolution::SqlFallback { sql, reason } => Note::Fallback {
+                sql,
+                reason,
+                inside,
+            },
+        }
+    }
+
+    /// What the read names, by move.
+    pub(super) fn into_naming(self) -> Naming {
+        match self.naming {
+            LabelledResolution::Series(pairs) => Naming::Listed(pairs),
+            LabelledResolution::SqlFallback { sql, .. } => Naming::Lookup(sql),
+        }
+    }
+}
+
+/// A resolution's list, or `None` for a miss.
+fn listed(r: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
+    match r {
+        LabelledResolution::Series(pairs) => Some(pairs),
+        LabelledResolution::SqlFallback { .. } => None,
+    }
+}
+
+/// A selector's first answer: the miss a list replaced, else its naming.
+fn first_answer<'a>(
+    replaced: Option<&'a LabelledResolution>,
+    naming: &'a LabelledResolution,
+) -> &'a LabelledResolution {
+    replaced.unwrap_or(naming)
 }
 
 /// Issue #980 part 2: the most series statement 1 lists; past it the
@@ -385,6 +509,274 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `src` without comment lines and without any item that follows a
+    /// `#[cfg(test)]` attribute (at any indentation): each such item is
+    /// skipped to the end of its braces, or of its line for a field or a
+    /// statement (its `,` or `;`), and the scan carries on after it.
+    fn without_tests(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut skipping = false;
+        // Within a skipped item: its brace depth, whether a brace opened,
+        // and its parenthesis depth (a signature's parameters end in `,`).
+        let (mut depth, mut opened, mut parens) = (0i64, false, 0i64);
+        for line in src.lines() {
+            let t = line.trim();
+            if skipping {
+                let count = |c: char| line.matches(c).count() as i64;
+                opened |= count('{') > 0;
+                depth += count('{') - count('}');
+                parens += count('(') - count(')');
+                let braced_end = opened && depth <= 0;
+                // A field, a struct literal's entry or a statement ends at
+                // its `,` or `;` when no brace opened.
+                let line_end = !opened && parens <= 0 && (t.ends_with(';') || t.ends_with(','));
+                if braced_end || line_end {
+                    skipping = false;
+                }
+                continue;
+            }
+            if t.starts_with("#[cfg(test)]") {
+                (skipping, depth, opened, parens) = (true, 0, false, 0);
+                continue;
+            }
+            if !t.starts_with("//") {
+                out.push(line.to_string());
+            }
+        }
+        out
+    }
+
+    /// The scan skips a test-only item, field or statement, and keeps every
+    /// production line after it.
+    #[test]
+    fn the_scan_keeps_what_follows_a_test_item() {
+        let src = "struct S {
+    #[cfg(test)]
+    a: u8,
+    b: LabelledResolution::Kept,
+}
+fn f() {
+    #[cfg(test)]
+    if x {
+        y();
+    }
+    #[cfg(test)]
+    probe::CALLS.with(|c| c.set(1));
+    kept_after_statement();
+}
+#[cfg(test)]
+mod tests {
+    gone();
+}
+";
+        let kept = without_tests(src).join("\n");
+        for line in ["b: LabelledResolution::Kept,", "kept_after_statement();"] {
+            assert!(kept.contains(line), "`{line}` dropped:\n{kept}");
+        }
+        for line in ["a: u8,", "y();", "probe::CALLS", "gone();"] {
+            assert!(!kept.contains(line), "`{line}` kept:\n{kept}");
+        }
+    }
+
+    /// The lines of the block that starts at `lines[at]`, to its closing
+    /// brace.
+    fn block(lines: &[String], at: usize) -> &[String] {
+        let (mut depth, mut opened) = (0i64, false);
+        for (i, line) in lines.iter().enumerate().skip(at) {
+            let (o, c) = (
+                line.matches('{').count() as i64,
+                line.matches('}').count() as i64,
+            );
+            opened |= o > 0;
+            depth += o - c;
+            if opened && depth <= 0 {
+                return &lines[at..=i];
+            }
+        }
+        &lines[at..]
+    }
+
+    /// The first line at or after `from` that `hit` accepts.
+    fn find(lines: &[String], from: usize, hit: impl Fn(&str) -> bool) -> Option<usize> {
+        (from..lines.len()).find(|&i| hit(lines[i].trim()))
+    }
+
+    fn count(lines: &[String], token: &str) -> usize {
+        lines.iter().map(|l| l.matches(token).count()).sum()
+    }
+
+    /// The product files of `metrics/`, by name: every `.rs` file except
+    /// those `mod.rs` declares under `#[cfg(test)]`.
+    fn metrics_product() -> Vec<(String, Vec<String>)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
+        let modrs = std::fs::read_to_string(dir.join("mod.rs")).expect("mod.rs");
+        let mut test_mods = Vec::new();
+        let mut cfg_test = false;
+        for line in modrs.lines() {
+            let t = line.trim();
+            if t.starts_with("#[cfg(test)]") {
+                cfg_test = true;
+            } else if cfg_test && t.starts_with("#[") {
+                // another attribute on the same item
+            } else {
+                if cfg_test
+                    && let Some(name) = t
+                        .strip_prefix("mod ")
+                        .or_else(|| t.strip_prefix("pub(crate) mod "))
+                {
+                    test_mods.push(format!("{}.rs", name.trim_end_matches(';')));
+                }
+                cfg_test = false;
+            }
+        }
+        let mut files: Vec<(String, Vec<String>)> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .map(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|name| !test_mods.contains(name))
+            .map(|name| {
+                let text = std::fs::read_to_string(dir.join(&name)).expect("read");
+                (name, without_tests(&text))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// The accessors of a selector's series, as its consumers call them.
+    const ACCESSORS: [&str; 4] = [
+        "info_first_answer_len(",
+        ".note(",
+        "basis_listed(",
+        "naming_listed_len(",
+    ];
+
+    /// **S3-8 (U3-2)**: each consumer of a selector's series reads one
+    /// field, through one owner: the first-answer choice and the listed read
+    /// are written once in this file, and every consumer in `read_selectors`
+    /// calls its own accessor and no other.
+    #[test]
+    fn each_consumer_reads_one_field_through_its_owner() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let mut failures = Vec::new();
+        for (name, lines) in &files {
+            let n = count(lines, "LabelledResolution::");
+            if n > 0 && !["series.rs", "labels.rs", "promql_recent.rs"].contains(&name.as_str()) {
+                failures.push(format!("{name}: `LabelledResolution::` {n}"));
+            }
+        }
+        // series.rs: the two choices, each written once, and every accessor
+        // goes through them.
+        let series = file("series.rs");
+        for token in ["fn first_answer<", "fn listed("] {
+            if count(series, token) != 1 {
+                failures.push(format!("series.rs: `{token}` {}", count(series, token)));
+            }
+        }
+        for (accessor, calls) in [
+            (
+                "fn basis_listed(&self, id: SelectorId)",
+                &["first_answer(", "listed("][..],
+            ),
+            ("fn basis_listed(&self)", &["first_answer(", "listed("][..]),
+            ("fn naming_listed_len(", &["listed("][..]),
+            ("fn info_first_answer_len(", &["listed("][..]),
+            ("fn note(", &["first_answer("][..]),
+        ] {
+            match find(series, 0, |l| l.contains(accessor)) {
+                None => failures.push(format!("series.rs: no `{accessor}`")),
+                Some(at) => {
+                    let body = block(series, at);
+                    for call in calls {
+                        if count(&body[1..], call) == 0 {
+                            failures
+                                .push(format!("series.rs: `{accessor}` does not call `{call}`"));
+                        }
+                    }
+                }
+            }
+        }
+        // exec.rs: no map read, the threshold compared once, one refusal.
+        let exec = file("exec.rs");
+        for (token, want) in [
+            (".replaced(", 0),
+            (".inside(", 0),
+            ("take_naming(", 0),
+            ("LEVEL_IDS_KNOWN_ABOVE", 1),
+            ("TooBroadReason::InfoCardinality {", 1),
+        ] {
+            if count(exec, token) != want {
+                failures.push(format!(
+                    "exec.rs: `{token}` {}, want {want}",
+                    count(exec, token)
+                ));
+            }
+        }
+        // Each consumer's block in `read_selectors`, after the selector's
+        // take, calls its own accessor once and no other.
+        let start =
+            find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
+        let taken = find(exec, start, |l| l.starts_with(".take(selector_id)")).unwrap_or(start);
+        let owners = find(exec, taken, |l| {
+            l.starts_with("match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind))")
+        });
+        let arm = |kind: &str| {
+            owners.and_then(|o| {
+                let end = o + block(exec, o).len();
+                find(exec, o, |l| {
+                    l.starts_with(&format!("Some((self_pos, super::grouped::PushKind::{kind}"))
+                })
+                .filter(|&i| i < end)
+            })
+        };
+        let consumers: [(&str, Option<usize>, &str); 6] = [
+            (
+                "info cap",
+                find(exec, taken, |l| l.starts_with("if sel.info_family")),
+                "info_first_answer_len(",
+            ),
+            (
+                "explain",
+                find(exec, taken, |l| {
+                    l.starts_with("if let Some(e) = explain.as_mut()")
+                }),
+                ".note(",
+            ),
+            (
+                "level side",
+                find(exec, taken, |l| {
+                    l.starts_with("(Some(node), Some(super::grouped::Arm::Level(route))) =>")
+                }),
+                "naming_listed_len(",
+            ),
+            ("grouped instant", arm("Instant(shape)"), "basis_listed("),
+            ("range side", arm("Range(shape)"), "naming_listed_len("),
+            ("join side", arm("Join(_)"), "naming_listed_len("),
+        ];
+        for (consumer, at, own) in consumers {
+            let Some(at) = at else {
+                failures.push(format!("read_selectors: no {consumer} block"));
+                continue;
+            };
+            let body = block(exec, at);
+            for accessor in ACCESSORS {
+                let (got, want) = (count(body, accessor), usize::from(accessor == own));
+                if got != want {
+                    failures.push(format!("{consumer}: `{accessor}` {got}, want {want}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "S3-8:\n{}", failures.join("\n"));
     }
 
     /// **S3-2**: the label cache's answers, the resident probes and the
