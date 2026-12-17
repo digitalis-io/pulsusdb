@@ -1774,6 +1774,65 @@ mod tests {
         assert!(!big.contains("toUInt8(2)"), "{big}");
     }
 
+    /// **T6-4** (issue #989 step 6.1), rollup.rs's site S28 for tenant `t2`:
+    /// the routed statement, by the cache's list and by its IDs, with one
+    /// other selector's count.
+    #[test]
+    fn t6_4_rollup_rs_site_is_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let tables = RoutedTables {
+            level: "metric_samples_60s",
+            samples: "metric_samples",
+            hist: "metric_hist_samples",
+            labels: "metric_labels",
+            shard: "1",
+        };
+        let window = RoutedWindow {
+            level: (1_000, 2_000),
+            raw: (900, 2_000),
+        };
+        let ids = "SELECT fingerprint FROM metric_series";
+        let gated = RoutedFetch::Gated { others: &["OTHER"] };
+        let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
+        let (listed, _) = routed_fetch(
+            &t2,
+            &tables,
+            "m",
+            &window,
+            gated,
+            Some("toUInt128('1')"),
+            ids,
+            cap,
+        );
+        let (by_ids, _) = routed_fetch(&t2, &tables, "m", &window, gated, None, ids, cap);
+        let (raw, _) = routed_fetch(&t2, &tables, "m", &window, RoutedFetch::Raw, None, ids, cap);
+        check(
+            &[
+                ("S28 listed", listed),
+                ("S28 ids", by_ids),
+                ("S28 raw", raw),
+            ],
+            T6_4_ROLLUP,
+        );
+    }
+
+    /// T6-4: rollup.rs's texts on the base (ddc06311).
+    const T6_4_ROLLUP: &[(&str, &str)] = &[
+        (
+            "S28 listed",
+            "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (toUInt128('1')) AND unix_milli > 900 AND unix_milli <= 2000) OR OTHER)), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_60s\n  WHERE kind = 0 AND org_id = 't2' AND t_end > 1000 AND t_end <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1000 AND t_last < 2000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (toUInt128('1')) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "S28 ids",
+            "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND ((fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND unix_milli > 900 AND unix_milli <= 2000) OR OTHER)), 0) AS hist_n\nSELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,\n         CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(1) AS shard\n  FROM metric_samples_60s\n  WHERE kind = 0 AND org_id = 't2' AND t_end > 1000 AND t_end <= 2000 AND fingerprint GLOBAL IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n = 0\n     OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1000 AND t_last < 2000 AND hist_n = 0\n  UNION ALL\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n) AND hist_n > 0\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n  UNION ALL\n  SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,\n         0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels,\n         toUInt32(0) AS shard\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+        (
+            "S28 raw",
+            "SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, labels, shard FROM (\n  SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, toInt64(0) AS t_last, value AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_samples\n  WHERE org_id = 't2' AND unix_milli > 900 AND unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(1) AS arm, hs.fingerprint AS fingerprint, hs.unix_milli AS t, toInt64(0) AS t_last,\n         0. AS last, 0. AS min, 0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags,\n         [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets,\n                hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths,\n                hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')] AS h, '' AS labels, toUInt32(0) AS shard\n  FROM metric_hist_samples AS hs\n  WHERE hs.org_id = 't2' AND hs.unix_milli > 900 AND hs.unix_milli <= 2000 AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n)\n  UNION ALL\n  SELECT toUInt8(2) AS arm, fingerprint, toInt64(0) AS t, toInt64(0) AS t_last, 0. AS last, 0. AS min,\n         0. AS max, 0. AS sum, toUInt32(0) AS count, 0. AS inc, toUInt8(0) AS flags, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h, labels, toUInt32(0) AS shard\n  FROM (\nSELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND metric_name IN ('m')\n    AND fingerprint IN (\nSELECT fingerprint FROM metric_series\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint\n  )\n)\nORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
+        ),
+    ];
+
     fn all() -> Levels {
         levels(&[60, 720, 7200, 86400])
     }

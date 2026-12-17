@@ -542,16 +542,8 @@ pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelM
 /// One line, as [`profile_series`], so the census reads the whole
 /// declaration; `Matcher` is `LabelMatcher`, aliased to fit it.
 pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {
-    let (first, _) = day_and_hour(w.start_ms);
-    let (last, _) = day_and_hour(w.end_ms);
     let mut lines = vec![
-        format!("FROM {f}"),
-        format!(
-            "WHERE org_id = {} AND day BETWEEN '{}' AND '{}'",
-            t.sql_literal(),
-            day_text(first),
-            day_text(last)
-        ),
+        profile_head(t, w, f),
         format!("  AND bitAnd(hours, {}) != 0", hour_mask(w)),
     ];
     for m in ms {
@@ -561,6 +553,19 @@ pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Mat
         lines.push(format!("  AND 0 * match('', {literal}) = 0"));
     }
     lines.join("\n")
+}
+
+/// Issue #989 step 6.1: a profile series read's `FROM` and `WHERE` lines,
+/// its table and its tenant from one read.
+fn profile_head(t: &Tenant, w: DataWindow, f: &str) -> String {
+    let (first, _) = day_and_hour(w.start_ms);
+    let (last, _) = day_and_hour(w.end_ms);
+    format!(
+        "FROM {f}\nWHERE org_id = {} AND day BETWEEN '{}' AND '{}'",
+        t.sql_literal(),
+        day_text(first),
+        day_text(last)
+    )
 }
 
 /// Issue #823: each `service_name` matcher of `ms`, in order, on a sample
@@ -1199,6 +1204,70 @@ mod tests {
     }
 
     // ------------------------------------------------------- issue #635
+
+    /// **T6-4** (issue #989 step 6.1), series_where.rs's sites S29 and S30
+    /// for tenant `t2`: each read's text equals the base's, at its exact
+    /// length.
+    #[test]
+    fn t6_4_series_where_rs_sites_are_exact() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let names = [m(MatchOp::Re, "__name__", "up|down")];
+        let labels = [m(MatchOp::Eq, "job", "api"), m(MatchOp::Re, "k", "a.*")];
+        let w = SeriesWhere::activity(
+            &t2,
+            evening(),
+            Lookup {
+                scope: &[],
+                name_matchers: &names,
+                matchers: &labels,
+            },
+        );
+        check(
+            &[
+                ("S29 ids", w.ids_from_where(lookup())),
+                ("S29 labels", w.with_labels(lookup())),
+                ("S29 keys", w.label_keys(lookup())),
+                ("S29 values", w.label_values("job", lookup())),
+                ("S29 index", w.ids_from_where(indexed())),
+                ("S29 index labels", w.with_labels(indexed())),
+                ("S30", profile_head(&t2, evening(), "metric_profile_series")),
+            ],
+            T6_4_SERIES_WHERE,
+        );
+    }
+
+    /// T6-4: series_where.rs's texts on the base (ddc06311).
+    const T6_4_SERIES_WHERE: &[(&str, &str)] = &[
+        (
+            "S29 ids",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S29 keys",
+            "SELECT DISTINCT key\nFROM \nWHERE org_id = 't2'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY key",
+        ),
+        (
+            "S29 values",
+            "SELECT DISTINCT value\nFROM \nWHERE org_id = 't2'\n  AND key = 'job'\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_series\n    WHERE org_id = 't2'\n      AND day BETWEEN '2026-09-07' AND '2026-09-07'\n      AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n      AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n      AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n      AND fingerprint IN (\n        SELECT fingerprint\n        FROM metric_labels\n        WHERE org_id = 't2'\n          AND match(metric_name, '(?-s)^(?:up|down)$')\n          AND JSONExtractString(labels, 'job') = 'api'\n          AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n      )\n  )\nORDER BY value",
+        ),
+        (
+            "S29 index",
+            "FROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2026-09-07' AND '2026-09-07'\n  AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n  AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n  AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT fingerprint\n    FROM metric_labels\n    WHERE org_id = 't2'\n      AND match(metric_name, '(?-s)^(?:up|down)$')\n      AND JSONExtractString(labels, 'job') = 'api'\n      AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n  )",
+        ),
+        (
+            "S29 index labels",
+            "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\nFROM (\n  SELECT fingerprint, metric_name AS name, labels AS label_text\n  FROM metric_labels\n  WHERE org_id = 't2'\n    AND match(metric_name, '(?-s)^(?:up|down)$')\n    AND JSONExtractString(labels, 'job') = 'api'\n    AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n    AND fingerprint IN (\n      SELECT fingerprint\n      FROM metric_series\n      WHERE org_id = 't2'\n        AND day BETWEEN '2026-09-07' AND '2026-09-07'\n        AND 0 * match('', '(?-s)^(?:up|down)$') = 0\n        AND 0 * match('', '(?-s)^(?:a.*)$') = 0\n        AND bitAnd(hours, multiIf(day = '2026-09-07' AND day = '2026-09-07', 12582912, day = '2026-09-07', 12582912, day = '2026-09-07', 16777215, 16777215)) != 0\n        AND fingerprint IN (\n          SELECT fingerprint\n          FROM metric_labels\n          WHERE org_id = 't2'\n            AND match(metric_name, '(?-s)^(?:up|down)$')\n            AND JSONExtractString(labels, 'job') = 'api'\n            AND match(JSONExtractString(labels, 'k'), '(?-s)^(?:a.*)$')\n        )\n    )\n)\nGROUP BY fingerprint\nORDER BY metric_name, fingerprint",
+        ),
+        (
+            "S30",
+            "FROM metric_profile_series\nWHERE org_id = 't2' AND day BETWEEN '2026-09-07' AND '2026-09-07'",
+        ),
+    ];
 
     fn lookup() -> SeriesTables<'static> {
         SeriesTables {
