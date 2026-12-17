@@ -2775,14 +2775,24 @@ mod tests {
         // Review note 1: the name is passed already quoted.
         eq(
             &mut failures,
-            "members_in name",
-            members_in(Some("'m'"), "IDS").to_string(),
+            "scope name",
+            crate::metrics::names::scope(
+                Some("'m'"),
+                crate::metrics::names::Set::Lookup("IDS"),
+                Some("            "),
+            )
+            .to_string(),
             "metric_name = 'm'\n            AND fingerprint IN (\nIDS\n            )",
         );
         eq(
             &mut failures,
-            "members_in",
-            members_in(None, "IDS").to_string(),
+            "scope",
+            crate::metrics::names::scope(
+                None,
+                crate::metrics::names::Set::Lookup("IDS"),
+                Some("            "),
+            )
+            .to_string(),
             "fingerprint IN (\nIDS\n            )",
         );
         let series = SideSeries::Ids { ids: "IDS" };

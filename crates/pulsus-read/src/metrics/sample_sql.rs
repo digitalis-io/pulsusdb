@@ -1213,6 +1213,88 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
         );
     }
 
+    /// **T62-5** (issue #989 step 6.2a): the merged read with one window
+    /// and with two, tenant `t2`, as the base writes it; the bracket over
+    /// the windows' `OR` is written once, for two or more.
+    #[test]
+    fn t62_5_the_merged_read_brackets_as_the_base() {
+        use crate::metrics::t6_4::{check, t2};
+        let t2 = t2();
+        let (a, b) = (
+            [Fingerprint::from_raw(101).sql_literal()],
+            [
+                Fingerprint::from_raw(101).sql_literal(),
+                Fingerprint::from_raw(205).sql_literal(),
+            ],
+        );
+        let one = [PairedPart {
+            fps: &b,
+            lower_excl_ms: 1,
+            upper_incl_ms: 2,
+        }];
+        let two = [
+            PairedPart {
+                fps: &a,
+                lower_excl_ms: 1,
+                upper_incl_ms: 2,
+            },
+            PairedPart {
+                fps: &b,
+                lower_excl_ms: 3,
+                upper_incl_ms: 4,
+            },
+        ];
+        check(
+            &[
+                (
+                    "one window",
+                    paired_fetch_merged(&t2, "metric_samples", "metric_hist_samples", &one),
+                ),
+                (
+                    "two windows",
+                    paired_fetch_merged(&t2, "metric_samples", "metric_hist_samples", &two),
+                ),
+            ],
+            T62_5,
+        );
+    }
+
+    /// T62-5: the merged read's texts on the base (6.1's head, 42a3b989).
+    const T62_5: &[(&str, &str)] = &[
+        (
+            "one window",
+            "WITH CAST(['101', '205'], 'Array(UInt128)') AS ids0\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND (unix_milli > 1 AND unix_milli <= 2 AND has(ids0, fingerprint))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND (hs.unix_milli > 1 AND hs.unix_milli <= 2 AND has(ids0, hs.fingerprint))\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+        (
+            "two windows",
+            "WITH CAST(['101'], 'Array(UInt128)') AS ids0, CAST(['101', '205'], 'Array(UInt128)') AS ids1\nSELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND ((unix_milli > 1 AND unix_milli <= 2 AND has(ids0, fingerprint)) OR (unix_milli > 3 AND unix_milli <= 4 AND has(ids1, fingerprint)))\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value)\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND ((hs.unix_milli > 1 AND hs.unix_milli <= 2 AND has(ids0, hs.fingerprint)) OR (hs.unix_milli > 3 AND hs.unix_milli <= 4 AND has(ids1, hs.fingerprint)))\nORDER BY hs.fingerprint, hs.unix_milli)",
+        ),
+    ];
+
+    /// **T62-6** (issue #989 step 6.2a): `fingerprints_predicate` over 2,000
+    /// literals is one allocation of its exact length, with no list string
+    /// built first, and the base's text.
+    #[test]
+    fn t62_6_fingerprints_predicate_is_one_exact_allocation() {
+        use crate::metrics::names::{Col, Set, member};
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let lits: Vec<FpLiteral> = (0..2000u128)
+            .map(|v| Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
+            .collect();
+        let want = format!("fingerprint IN ({})", pulsus_model::FpSet(&lits));
+        let len = member(Col::Fp, Set::Literals(&lits)).len();
+        alloc_meter::watch();
+        let text = fingerprints_predicate(&lits);
+        let count = alloc_meter::count();
+        let peak = alloc_meter::stop();
+        assert_eq!(text, want, "the base's text");
+        assert_eq!(
+            (count, peak, len),
+            (1, want.len() as i64, want.len()),
+            "(allocations, peak bytes, Member::len)"
+        );
+    }
+
     /// **T6-4** (issue #989 step 6.1), sample_sql.rs's sites S10–S18 for
     /// tenant `t2`: each text equals the base's, at its exact length.
     #[test]

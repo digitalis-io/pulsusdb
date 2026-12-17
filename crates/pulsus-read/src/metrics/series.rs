@@ -964,7 +964,8 @@ mod tests {
             (".replaced(", 0),
             (".inside(", 0),
             ("take_naming(", 0),
-            ("LEVEL_IDS_KNOWN_ABOVE", 1),
+            // Step 6.2a: the threshold is compared inside `names::side_form`.
+            ("LEVEL_IDS_KNOWN_ABOVE", 0),
             ("TooBroadReason::InfoCardinality {", 1),
         ] {
             if count(exec, token) != want {
@@ -973,6 +974,15 @@ mod tests {
                     count(exec, token)
                 ));
             }
+        }
+        let names = file("names.rs");
+        let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
+            .map_or(&[][..], |at| block(names, at));
+        if count(side_form, "LEVEL_IDS_KNOWN_ABOVE") != 1 {
+            failures.push(format!(
+                "names.rs: `LEVEL_IDS_KNOWN_ABOVE` {} in `fn side_form`, want 1",
+                count(side_form, "LEVEL_IDS_KNOWN_ABOVE")
+            ));
         }
         // Each consumer's block calls its own accessor once and no other
         // (step 4.1: the consumers sit in `series_note`, `choose`,

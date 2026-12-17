@@ -758,6 +758,29 @@ pub(super) fn exemplar_series_query(tenant: &Tenant, t: ExemplarTables<'_>, fps:
 mod tests {
     use super::*;
 
+    /// **T62-6** (issue #989 step 6.2a): `ids_scope` over 2,000 literals is
+    /// one allocation of its exact length, streamed, and the base's text.
+    #[test]
+    fn t62_6_ids_scope_is_one_exact_allocation() {
+        use crate::metrics::names::{Col, Set, member};
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let lits: Vec<FpLiteral> = (0..2000u128)
+            .map(|v| pulsus_model::Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
+            .collect();
+        let want = format!("fingerprint IN ({})", pulsus_model::FpSet(&lits));
+        let len = member(Col::Fp, Set::Literals(&lits)).len();
+        alloc_meter::watch();
+        let text = ids_scope(&lits);
+        let count = alloc_meter::count();
+        let peak = alloc_meter::stop();
+        assert_eq!(text, want, "the base's text");
+        assert_eq!(
+            (count, peak, len),
+            (1, want.len() as i64, want.len()),
+            "(allocations, peak bytes, Member::len)"
+        );
+    }
+
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
