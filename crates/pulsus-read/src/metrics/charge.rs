@@ -392,6 +392,23 @@ pub(super) mod taken {
         }
     }
 
+    /// TESTS-FIRST STUB: the drain at `budget` counts for the probe
+    /// `in_flight` entered.
+    pub(in super::super) fn register_drain(in_flight: &super::InFlight<'_>, budget: usize) {
+        if let Some(probe) = in_flight.probe_addr() {
+            register(budget, probe);
+        }
+    }
+
+    /// Whether a drain at `budget` is registered.
+    pub(in super::super) fn is_registered(budget: usize) -> bool {
+        PROBE_OF
+            .lock()
+            .expect("the probe table")
+            .as_ref()
+            .is_some_and(|map| map.contains_key(&budget))
+    }
+
     pub(in super::super) fn of(probe: usize) -> usize {
         ROWS.lock()
             .expect("the row table")
@@ -724,6 +741,56 @@ mod tests {
             );
         }
         assert!(failures.is_empty(), "T5-2:\n{}", failures.join("\n"));
+    }
+
+    /// Review r2, finding 1: a probe's row count lives exactly as long as
+    /// the probe, so a probe made later at the same address starts at 0.
+    #[test]
+    fn the_drained_count_lives_with_its_probe() {
+        use super::super::exec::StatementProbe;
+        let probe = StatementProbe::new();
+        let addr = std::sync::Arc::as_ptr(&probe) as usize;
+        let budget = addr ^ 0x5a5a;
+        taken::register(budget, addr);
+        taken::row(budget);
+        taken::unregister(budget);
+        assert_eq!(probe.drained(), 1);
+        drop(probe);
+        assert_eq!(taken::of(addr), 0, "the count went with its probe");
+        let later = StatementProbe::new();
+        assert_eq!(later.drained(), 0, "a new probe counts from 0");
+    }
+
+    /// Review r2, finding 2: a drain dropped while it waits, as a cancelled
+    /// request drops it, releases its registration with its statement's
+    /// probe token, so a later row at the same budget counts for no probe.
+    #[tokio::test]
+    async fn a_cancelled_drain_releases_its_registration() {
+        use super::super::exec::StatementProbe;
+        use std::future::Future;
+        let probe = StatementProbe::new();
+        let budget = (std::sync::Arc::as_ptr(&probe) as usize) ^ 0xa5a5;
+        let held = std::sync::Arc::clone(&probe);
+        let mut drain = Box::pin(async move {
+            // Two statements enter, so neither waits for a second.
+            let (in_flight, other) =
+                tokio::join!(InFlight::enter(Some(&held)), InFlight::enter(Some(&held)));
+            drop(other);
+            taken::register_drain(&in_flight, budget);
+            std::future::pending::<()>().await;
+            drop(in_flight);
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // The first entrant sees the second on its next poll.
+        for _ in 0..4 {
+            assert!(drain.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(taken::is_registered(budget), "registered while it waits");
+        drop(drain);
+        assert!(!taken::is_registered(budget), "released when dropped");
+        taken::row(budget);
+        assert_eq!(probe.drained(), 0, "a later row counts for no probe");
     }
 
     /// **T5-1**: each rule's classes and charges, row by row, as the base
