@@ -713,6 +713,32 @@ pub enum RoutedFetch<'a> {
 /// Issue #810 (addendum r6): one routed selector's native-histogram
 /// samples over its raw window, its series named by `series` (a literal
 /// list, or an ID statement on lines of its own).
+/// Issue #989 step 6.1: `hist_n`, the statement's native-histogram count:
+/// the one writer of its tenant grouping.
+pub(crate) struct HistN<'a> {
+    read: super::TableRead<'a>,
+    parts: &'a str,
+}
+
+/// [`HistN`] over `read` and the count's alternatives `parts`.
+pub(crate) fn hist_n<'a>(read: super::TableRead<'a>, parts: &'a str) -> HistN<'a> {
+    HistN { read, parts }
+}
+
+impl std::fmt::Display for HistN<'_> {
+    /// TESTS-FIRST STUB.
+    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = (&self.read, self.parts);
+        Ok(())
+    }
+}
+
+/// TESTS-FIRST STUB: the count's alternatives, `own` then `others`.
+pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String> {
+    let _ = (own, others);
+    None
+}
+
 pub fn hist_part(series: &str, (rlo, rhi): (i64, i64)) -> String {
     format!("(fingerprint IN ({series}) AND unix_milli > {rlo} AND unix_milli <= {rhi})")
 }

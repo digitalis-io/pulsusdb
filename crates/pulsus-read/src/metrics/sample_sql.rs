@@ -65,11 +65,17 @@ pub fn window_predicate(lower_excl_ms: i64, upper_incl_ms: i64) -> String {
     format!("unix_milli > {lower_excl_ms} AND unix_milli <= {upper_incl_ms}")
 }
 
-/// `lo_col > a AND hi_col <op> b` for one interval; for more,
-/// `((lo_col > a1 AND hi_col <op> b1) OR (lo_col > a2 AND hi_col <op> b2))`;
-/// `0` for none (issue #18).
-pub fn intervals_predicate(lo_col: &str, hi_col: &str, op: &str, within: &[(i64, i64)]) -> String {
-    let one = |&(a, b): &(i64, i64)| format!("{lo_col} > {a} AND {hi_col} {op} {b}");
+/// TESTS-FIRST STUB: the raw sample window.
+pub fn sample_window((lo, hi): (i64, i64)) -> impl std::fmt::Display {
+    let _ = (lo, hi);
+    ""
+}
+
+/// `unix_milli > a AND unix_milli <= b` for one interval; for more,
+/// `((unix_milli > a1 AND unix_milli <= b1) OR (unix_milli > a2 AND
+/// unix_milli <= b2))`; `0` for none (issue #18).
+pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
+    let one = |&(a, b): &(i64, i64)| format!("unix_milli > {a} AND unix_milli <= {b}");
     match within {
         [] => "0".to_string(),
         [x] => one(x),
@@ -129,7 +135,7 @@ pub fn sample_fetch_within(
     let window = format!(
         "org_id = {} AND {}",
         tenant.sql_literal(),
-        intervals_predicate("unix_milli", "unix_milli", "<=", within)
+        intervals_predicate(within)
     );
     let fps = fingerprints_predicate(fps);
     format!(

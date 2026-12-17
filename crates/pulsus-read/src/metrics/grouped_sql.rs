@@ -1297,7 +1297,7 @@ pub fn raw_gather_within(
     let window = format!(
         "org_id = {} AND {}",
         tenant.sql_literal(),
-        sample_sql::intervals_predicate("unix_milli", "unix_milli", "<=", within)
+        sample_sql::intervals_predicate(within)
     );
     format!(
         "                      SELECT fingerprint, toUInt8(1) AS arm, arraySort(arrayZip(groupArray(unix_milli), arrayMap(v -> reinterpretAsUInt64(v), groupArray(value)))) AS raw
@@ -1468,6 +1468,34 @@ SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
   toFloat64((SELECT count() FROM {hist_samples_table} WHERE {sentinel_where})) AS agg{rows}
 ORDER BY gid, gi"
     )
+}
+
+/// Issue #989 step 6.1: how [`hist_window`] separates the window from the
+/// series filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `"\n             AND "`.
+    Line,
+    /// `" AND "`.
+    Inline,
+}
+
+/// TESTS-FIRST STUB: one side's histogram samples in its window.
+fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> String {
+    let _ = (window, series, layout);
+    String::new()
+}
+
+/// TESTS-FIRST STUB: the membership condition of the joined member read.
+fn members_in<'a>(name: Option<&'a str>, ids_sql: &'a str) -> impl std::fmt::Display + 'a {
+    let _ = (name, ids_sql);
+    ""
+}
+
+/// TESTS-FIRST STUB: the two sides' histogram condition, in written order.
+fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
+    let _ = (lhs, rhs);
+    String::new()
 }
 
 /// `unix_milli > lo AND unix_milli <= hi AND fingerprint IN (ids)`: one
@@ -2680,6 +2708,77 @@ mod tests {
             .find(|(k, _)| k == key)
             .unwrap_or_else(|| panic!("no section {key}"))
             .1
+    }
+
+    /// **T6-3** (issue #989 step 6.1), grouped_sql.rs's helpers: the member
+    /// condition, one side's window in both layouts, and the two sides'
+    /// condition in the order given.
+    #[test]
+    fn t6_3_the_window_member_and_side_helpers_write_exactly() {
+        let mut failures = Vec::new();
+        fn eq(failures: &mut Vec<String>, what: &str, got: String, want: &str) {
+            if got != want {
+                failures.push(format!("{what}: {got:?}, want {want:?}"));
+            }
+        }
+        // Review note 1: the name is passed already quoted.
+        eq(
+            &mut failures,
+            "members_in name",
+            members_in(Some("'m'"), "IDS").to_string(),
+            "metric_name = 'm'\n            AND fingerprint IN (\nIDS\n            )",
+        );
+        eq(
+            &mut failures,
+            "members_in",
+            members_in(None, "IDS").to_string(),
+            "fingerprint IN (\nIDS\n            )",
+        );
+        let series = SideSeries::Ids { ids: "IDS" };
+        let line = hist_window((1, 2), &series, Layout::Line);
+        let inline = hist_window((1, 2), &series, Layout::Inline);
+        eq(
+            &mut failures,
+            "hist_window line",
+            line.clone(),
+            "unix_milli > 1 AND unix_milli <= 2\n             AND fingerprint IN (\nIDS\n)",
+        );
+        eq(
+            &mut failures,
+            "hist_window inline",
+            inline.clone(),
+            "unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nIDS\n)",
+        );
+        for (what, got) in [("hist_window line", &line), ("hist_window inline", &inline)] {
+            if got.capacity() != got.len() {
+                failures.push(format!(
+                    "{what}: capacity {} for length {}",
+                    got.capacity(),
+                    got.len()
+                ));
+            }
+        }
+        let tenant = no_tenant();
+        let side = |ids, window| SideSql {
+            tenant: &tenant,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series: SideSeries::Ids { ids },
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            window,
+            level: None,
+        };
+        let (l, r) = (side("L", (1, 2)), side("R", (3, 4)));
+        eq(
+            &mut failures,
+            "sides_histograms",
+            sides_histograms(&l, &r),
+            "((unix_milli > 1 AND unix_milli <= 2 AND fingerprint IN (\nL\n)) OR (unix_milli > 3 AND unix_milli <= 4 AND fingerprint IN (\nR\n)))",
+        );
+        assert!(failures.is_empty(), "T6-3:\n{}", failures.join("\n"));
     }
 
     /// One `p_rx_total` side over `level`, its series by T11's ID statement.
