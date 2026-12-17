@@ -10948,6 +10948,22 @@ mod read_settings_tests {
                 }
             }
         }
+        // Plan §5: every metrics file. The builders are exec.rs's own; no
+        // other file calls them.
+        for (name, lines) in &files {
+            if name == "exec.rs" {
+                continue;
+            }
+            for call in [
+                "metrics_read_settings(",
+                "series_read_settings(",
+                "exemplar_settings(",
+            ] {
+                if count(lines, call) != 0 {
+                    failures.push(format!("{name}: calls `{call}`"));
+                }
+            }
+        }
         if count(exec, "series_settings(") != 0 {
             failures.push(format!(
                 "exec.rs: `series_settings(` {}",
