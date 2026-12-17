@@ -1255,4 +1255,84 @@ mod tests {
         }
         assert!(failures.is_empty(), "T63a-4:\n{}", failures.join("\n"));
     }
+
+    /// **Review r2, finding 1**: a pushed node's side is given once, so the
+    /// way its statement names the side's series and the form the statement
+    /// records cannot disagree. `node` takes neither a builder input nor a
+    /// form apart; a side's builder input is made in one place, `NodeSide`'s
+    /// own `impl`, its series from the side's form; and `NodeSide`'s fields
+    /// are private, so no caller sets one without the other.
+    #[test]
+    fn a_node_side_is_given_once() {
+        use crate::metrics::series::tests::{metrics_product, without_tests};
+        use crate::metrics::tests::code;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
+        let render = std::fs::read_to_string(dir.join("render/mod.rs")).expect("render/mod.rs");
+        let render = code(&without_tests(&render));
+        let mut failures = Vec::new();
+        let head = "pub(in crate::metrics) fn node(";
+        match render.find(head) {
+            None => failures.push(format!("render/mod.rs: no `{head}`")),
+            Some(at) => {
+                let sig = &render[at..at + render[at..].find('{').unwrap_or(0)];
+                for apart in ["SideSql", "SideForm"] {
+                    if sig.contains(apart) {
+                        failures.push(format!("`node` takes a `{apart}` apart: {sig}"));
+                    }
+                }
+                if !sig.contains("NodeSide") {
+                    failures.push(format!("`node` does not take `NodeSide`s: {sig}"));
+                }
+            }
+        }
+        match render.find("struct NodeSide") {
+            None => failures.push("render/mod.rs: no `struct NodeSide`".to_string()),
+            Some(at) => {
+                let body = &render[at..at + render[at..].find("\n}").unwrap_or(0)];
+                if body.lines().any(|l| l.trim_start().starts_with("pub")) {
+                    failures.push(format!("`NodeSide` has a public field:\n{body}"));
+                }
+            }
+        }
+        // Every place the product builds a side's builder input, but the
+        // builders' own module, which re-names a side it was given.
+        let mut files: Vec<(String, String)> = metrics_product()
+            .into_iter()
+            .map(|(name, lines)| (name, code(&lines)))
+            .collect();
+        files.push(("render/mod.rs".to_string(), render.clone()));
+        let mut built = Vec::new();
+        for (name, text) in files.iter().filter(|(name, _)| name != "grouped_sql.rs") {
+            for (at, _) in text.match_indices("SideSql {") {
+                let before = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+                if before.ends_with("struct ") {
+                    continue;
+                }
+                let line = text[..at].matches('\n').count() + 1;
+                // The top-level item the site is in: the last line before it
+                // that starts with a letter.
+                let item = text[..at]
+                    .lines()
+                    .rev()
+                    .find(|l| l.starts_with(|c: char| c.is_ascii_alphabetic()))
+                    .unwrap_or("");
+                let fields = &text[at..at + text[at..].find('}').unwrap_or(0)];
+                let owned = name == "render/mod.rs"
+                    && item.starts_with("impl")
+                    && item.contains("NodeSide")
+                    && fields.contains("series: self.form.series(");
+                built.push((format!("{name}:{line}"), owned));
+            }
+        }
+        if built.len() != 1 || !built[0].1 {
+            failures.push(format!(
+                "a side's builder input is built at {built:?}, want once, in `NodeSide`'s `impl`"
+            ));
+        }
+        assert!(
+            failures.is_empty(),
+            "review r2 finding 1:\n{}",
+            failures.join("\n")
+        );
+    }
 }
