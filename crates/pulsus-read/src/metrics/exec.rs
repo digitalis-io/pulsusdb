@@ -4969,9 +4969,28 @@ fn series_read_settings(
     }
 }
 
+/// Issue #989 step 5.3: which read settings a statement carries (design
+/// part 1 §4.4), set by its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadShape {
+    /// Nests no series table: `metrics_read_settings`.
+    Samples,
+    /// Nests the series tables: `series_read_settings`.
+    Series,
+    /// An exemplar statement: `exemplar_settings`.
+    Exemplar(ExemplarStatement),
+}
+
+impl MetricsEngine {
+    /// TESTS-FIRST STUB.
+    pub(super) fn read_settings(&self, _shape: ReadShape) -> QuerySettings {
+        QuerySettings::new()
+    }
+}
+
 /// The four exemplar statements (issue #501 part 2), for their settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExemplarStatement {
+pub(super) enum ExemplarStatement {
     /// C, the count and window.
     Count,
     /// A, every distinct exemplar, refused past the cap.
@@ -5724,6 +5743,11 @@ enum SelectorFetchPlan {
 }
 
 impl SelectorFetchPlan {
+    /// TESTS-FIRST STUB.
+    fn read_shape(&self) -> ReadShape {
+        ReadShape::Samples
+    }
+
     /// Issue #989 step 5.1: how the read's rows are charged. A listed or
     /// fan-out read charges every row; a labelled read its sample rows; a
     /// routed read by its own rule.
@@ -10773,5 +10797,195 @@ mod limits_tests {
             );
         }
         assert!(failures.is_empty(), "T5-7:\n{}", failures.join("\n"));
+    }
+}
+
+/// Issue #989 step 5.3: the settings each statement's shape resolves to.
+#[cfg(test)]
+mod read_settings_tests {
+    use super::super::series::tests::{block, count, metrics_product};
+    use super::*;
+
+    /// An engine over a config with the plan's values.
+    async fn engine(distributed: bool) -> MetricsEngine {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
+        config.read_max_memory_bytes = 1_000;
+        config.skip_unavailable_shards = true;
+        config.max_replica_delay_secs = 30;
+        config.distributed = distributed;
+        MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            config,
+        )
+    }
+
+    /// **T5-10**: each shape resolves to its builder's settings, and to
+    /// the fixed values of the keys that tell the shapes apart.
+    #[tokio::test]
+    async fn t5_10_each_shape_resolves_to_its_settings() {
+        use ExemplarStatement::{Count, Rows, Series, Thinned};
+        let shown = |s: &QuerySettings| format!("{s:?}");
+        let mut failures = Vec::new();
+        for distributed in [false, true] {
+            let e = engine(distributed).await;
+            let mut check = |name: String,
+                             got: QuerySettings,
+                             want: QuerySettings,
+                             keys: &[(&str, Option<&str>)]| {
+                if shown(&got) != shown(&want) {
+                    failures.push(format!(
+                        "{name}: {} against the builder's {}",
+                        shown(&got),
+                        shown(&want)
+                    ));
+                }
+                for (key, value) in keys {
+                    if got.get(key) != *value {
+                        failures.push(format!(
+                            "{name}: `{key}` {:?}, want {value:?}",
+                            got.get(key)
+                        ));
+                    }
+                }
+            };
+            let product = distributed.then_some("local");
+            let common = |extra: &[(&'static str, Option<&'static str>)]| -> Vec<(&'static str, Option<&'static str>)> {
+                let mut keys = vec![
+                    ("max_query_size", Some("8388608")),
+                    ("max_memory_usage", Some("1000")),
+                    ("max_replica_delay_for_distributed_queries", Some("30")),
+                    ("fallback_to_stale_replicas_for_distributed_queries", Some("1")),
+                    ("prefer_localhost_replica", Some("1")),
+                ];
+                keys.extend_from_slice(extra);
+                keys
+            };
+            check(
+                format!("Samples ({distributed})"),
+                e.read_settings(ReadShape::Samples),
+                metrics_read_settings(1_000, true, 30),
+                &common(&[("join_algorithm", None), ("distributed_product_mode", None)]),
+            );
+            check(
+                format!("Series ({distributed})"),
+                e.read_settings(ReadShape::Series),
+                series_read_settings(1_000, distributed, true, 30),
+                &[
+                    common(&[("join_algorithm", Some("hash"))]).as_slice(),
+                    &[("distributed_product_mode", product)],
+                ]
+                .concat(),
+            );
+            for st in [Count, Rows, Thinned, Series] {
+                let bytes = (st != Count).then_some("268435456");
+                let block = if st == Count { "65409" } else { "4096" };
+                let sharding = (distributed && matches!(st, Rows | Series)).then_some("0");
+                check(
+                    format!("Exemplar({st:?}) ({distributed})"),
+                    e.read_settings(ReadShape::Exemplar(st)),
+                    exemplar_settings(st, 1_000, distributed, true, 30),
+                    &common(&[
+                        ("join_algorithm", Some("hash")),
+                        ("distributed_product_mode", product),
+                        ("max_rows_to_group_by", (st == Rows).then_some("100000")),
+                        ("max_result_bytes", bytes),
+                        ("max_block_size", Some(block)),
+                        ("optimize_distributed_group_by_sharding_key", sharding),
+                    ]),
+                );
+            }
+        }
+        assert!(failures.is_empty(), "T5-10:\n{}", failures.join("\n"));
+    }
+
+    /// **T5-12 (d)**: a fan-out read's shape follows whether it nests the
+    /// series tables.
+    #[test]
+    fn t5_12_d_a_fan_out_read_nests_or_not() {
+        let multi = |nested| SelectorFetchPlan::Multi {
+            sql: MultiSql::One(String::new()),
+            labels_by: HashMap::new(),
+            nested,
+            window: (0, 0),
+        };
+        assert_eq!(multi(true).read_shape(), ReadShape::Series);
+        assert_eq!(multi(false).read_shape(), ReadShape::Samples);
+    }
+
+    /// **T5-11**: each settings builder is called only by the one function
+    /// that resolves a shape (and the builders that build on each other);
+    /// the dispatcher computes the sent settings in one function.
+    #[test]
+    fn t5_11_settings_are_chosen_by_shape_in_one_place() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let exec = file("exec.rs");
+        let mut failures = Vec::new();
+        let owners = |names: &[&str]| -> Vec<(usize, usize)> {
+            (0..exec.len())
+                .filter(|&i| {
+                    let l = exec[i]
+                        .trim()
+                        .trim_start_matches("pub(super) ")
+                        .trim_start_matches("pub(crate) ");
+                    names.iter().any(|n| l.starts_with(&format!("fn {n}(")))
+                })
+                .map(|i| (i, i + block(exec, i).len()))
+                .collect()
+        };
+        for (call, allowed) in [
+            (
+                "metrics_read_settings(",
+                &["read_settings", "series_read_settings"][..],
+            ),
+            (
+                "series_read_settings(",
+                &["read_settings", "exemplar_settings"][..],
+            ),
+            ("exemplar_settings(", &["read_settings"][..]),
+        ] {
+            let spans = owners(allowed);
+            for (i, l) in exec.iter().enumerate() {
+                let t = l.trim();
+                if t.starts_with("fn ") || t.starts_with("pub(super) fn ") || t.starts_with("//") {
+                    continue;
+                }
+                if t.contains(call)
+                    && !t.contains(&format!("_{call}"))
+                    && !spans.iter().any(|&(a, b)| i > a && i < b)
+                {
+                    failures.push(format!("exec.rs: `{t}` calls `{call}` outside {allowed:?}"));
+                }
+            }
+        }
+        if count(exec, "series_settings(") != 0 {
+            failures.push(format!(
+                "exec.rs: `series_settings(` {}",
+                count(exec, "series_settings(")
+            ));
+        }
+        let dispatch = file("dispatch.rs");
+        if count(dispatch, "charged_bytes_settings") != 0
+            || count(dispatch, "rows_with_settings") != 0
+            || dispatch
+                .iter()
+                .filter(|l| l.contains("fn sent_settings("))
+                .count()
+                != 1
+        {
+            failures.push(
+                "dispatch.rs: the sent settings are not computed by one `fn sent_settings`"
+                    .to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T5-11:\n{}", failures.join("\n"));
     }
 }
