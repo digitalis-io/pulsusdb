@@ -58,6 +58,7 @@ use super::sample_sql;
 use super::series::{
     ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
 };
+use super::shape::{Choice, PushedKind, Shape};
 use crate::compile::fold::Pred;
 use crate::logql::error::{ReadError, TooBroadReason};
 use crate::logql::exec::{
@@ -1585,436 +1586,300 @@ impl MetricsEngine {
             // #989 step 3.3): an excluded name, the label index (issue #635
             // part 3), the label cache's groups (issue #85), or a concrete
             // name. Each refusal is raised here, in selector order.
-            let (sel_series, metric_name) =
-                match self.take_series(tenant, &mut series, selector_id, sel, window)? {
-                    Taken::Excluded => {
-                        if let Some(e) = explain.as_mut() {
-                            e.push(
-                                "series_resolution",
-                                "name matchers exclude the selector's concrete metric name \
-                                 (empty result)"
-                                    .to_string(),
-                                None,
-                            );
-                        }
-                        fetch_plans.push(SelectorFetchPlan::Empty);
-                        continue;
-                    }
-                    Taken::ByIndex(by_index) => {
-                        // Issue #904 part 5: unless a pushed instant or range
-                        // node owns it (its statement is built from statement
-                        // R's rows), the selector's samples and its series'
-                        // names and labels are one statement; statement R is
-                        // not sent.
-                        let pushed_node = matches!(
-                            owners.get(&selector_id).map(|n| &n.kind),
-                            Some(
-                                super::grouped::PushKind::Instant(_)
-                                    | super::grouped::PushKind::Range(_)
-                            )
-                        );
-                        // Issue #904 part 6: a pushed node over the label
-                        // index is one statement, statement R inside it; R is
-                        // not sent.
-                        if pushed_node {
-                            self.stage_mem_push(
-                                tenant,
-                                selector_id,
-                                sel,
-                                owners.get(&selector_id),
-                                by_index,
-                                (lower_excl, upper_incl),
-                                explain.as_deref_mut(),
-                                &mut reads,
-                                &mut pending,
-                            );
-                            fetch_plans.push(SelectorFetchPlan::Empty);
-                            continue;
-                        }
-                        let ByIndex { ids_sql: ids, cap } = by_index;
-                        let labels = super::sql::nameless_series_labels(
-                            tenant,
-                            &self.config.labels_table,
-                            &ids,
-                            cap,
-                        );
-                        let sql = sample_sql::labelled_paired_fetch(
-                            tenant,
-                            &self.config.samples_table,
-                            &self.config.hist_samples_table,
-                            &ids,
-                            &labels,
-                            "concat(labels, '\\n', metric_name)",
-                            None,
-                            lower_excl,
-                            upper_incl,
-                        );
-                        if let Some(e) = explain.as_mut() {
-                            e.push(
-                                "series_resolution",
-                                format!(
-                                    "label index: read in the sample statement \
-                                         (name-less selector, cap {cap})"
-                                ),
-                                None,
-                            );
-                            e.push("sample_fetch", sql.clone(), None);
-                            reads.push(compile::SelectorRead {
-                                selector: selector_id,
-                                pred: compile::selector_pred(
-                                    None,
-                                    &sample_sql::window_predicate(lower_excl, upper_incl),
-                                    &sample_sql::subquery_predicate(&ids),
-                                ),
-                                shape: compile::PqlShape::Samples,
-                            });
-                        }
-                        fetch_plans.push(SelectorFetchPlan::Nameless {
-                            sql,
-                            cap,
-                            info_cap: sel.info_family.then_some(self.config.max_info_series),
-                        });
-                        continue;
-                    }
-                    Taken::Groups(groups) => {
-                        if let Some(e) = explain.as_mut() {
-                            e.push(
-                                "series_resolution",
-                                format!(
-                                    "label cache: {} matching series across {} metric names \
-                                     (name-less selector fan-out, cap {})",
-                                    groups.series_len(),
-                                    groups.names_len(),
-                                    self.config.max_metric_fanout
-                                ),
-                                None,
-                            );
-                        }
-                        if groups.names_len() == 0 {
-                            fetch_plans.push(SelectorFetchPlan::Empty);
-                            continue;
-                        }
-                        match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind)) {
-                            Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
-                                let members = super::grouped::members_of_groups(groups.groups());
-                                match super::grouped::decide(shape, &members, shape.grid) {
-                                    Ok(push) => {
-                                        if self.stage_instant_push(
-                                            tenant,
-                                            selector_id,
-                                            self_pos,
-                                            push,
-                                            (lower_excl, upper_incl),
-                                            explain.as_deref_mut(),
-                                            &mut reads,
-                                            &mut pending,
-                                        ) {
-                                            fetch_plans.push(SelectorFetchPlan::Empty);
-                                            continue;
-                                        }
-                                    }
-                                    Err(reason) => {
-                                        instant_push_declined(explain.as_deref_mut(), reason)
-                                    }
-                                }
-                            }
-                            Some((self_pos, super::grouped::PushKind::Range(shape))) => {
-                                // Issue #579 part 3: the statement reads the
-                                // selector's own ID statement; the resolution says
-                                // only whether a listed node has no series.
-                                let series = groups.series_len();
-                                let ids_sql = super::sql::name_matcher_ids_query(
-                                    tenant,
-                                    &self.config.series_table,
-                                    &self.config.labels_table,
-                                    &sel.name_matchers,
-                                    &sel.matchers,
-                                    window,
-                                );
-                                // F6: today's multi-name fetch, sent only if the
-                                // statement counts a histogram sample.
-                                let (fallback, _) = self.multi_fetch_plan(
-                                    tenant,
-                                    groups.into_groups(),
-                                    lower_excl,
-                                    upper_incl,
-                                    None,
-                                )?;
-                                self.stage_range_push(
-                                    tenant,
-                                    RangeStage {
-                                        selector_id,
-                                        self_pos,
-                                        push: super::grouped::decide_range(shape),
-                                        ids_sql,
-                                        series: Some(series),
-                                        fallback,
-                                    },
-                                    explain.as_deref_mut(),
-                                    &mut reads,
-                                    &mut pending,
-                                );
-                                fetch_plans.push(SelectorFetchPlan::Empty);
-                                continue;
-                            }
-                            Some((_, super::grouped::PushKind::Join(_))) | None => {}
-                        }
-                        let (fetch_plan, read) = self.multi_fetch_plan(
-                            tenant,
-                            groups.into_groups(),
-                            lower_excl,
-                            upper_incl,
-                            explain.as_deref_mut(),
-                        )?;
-                        if let Some(pred) = read {
-                            reads.push(compile::SelectorRead {
-                                selector: selector_id,
-                                pred,
-                                shape: compile::PqlShape::Samples,
-                            });
-                        }
-                        fetch_plans.push(fetch_plan);
-                        continue;
-                    }
-                    Taken::Concrete { series, name } => (series, name),
-                };
-
-            // Issue #82 (retroactive re-review, Finding 1): the info()
-            // cardinality cap on the WARM path, enforced BEFORE
-            // `listed_statements` — the sample query is never issued for
-            // an over-cap info-family selector. The degraded (SqlFallback)
-            // path's cap is bounded further below, in its own probe.
-            if sel.info_family
-                && let Some(listed) = sel_series.info_first_answer_len()
-                && let Some(reason) =
-                    info_cardinality_bound(listed as u64, self.config.max_info_series)
+            let taken = self.take_series(tenant, &mut series, selector_id, sel, window)?;
+            if let Taken::Concrete {
+                series: sel_series, ..
+            } = &taken
             {
-                return Err(ReadError::QueryTooBroad(reason));
-            }
-
-            if let Some(e) = explain.as_mut() {
-                match sel_series.note() {
-                    // Issue #980 part 2: statement 1's stage is the lookup's.
-                    Note::LookupStaged => {}
-                    Note::Listed(n) => e.push(
-                        "series_resolution",
-                        format!("label cache: {n} matching series"),
-                        None,
-                    ),
-                    Note::Fallback {
-                        sql,
-                        reason,
-                        inside,
-                    } => {
-                        let lookup_inside = inside
-                            .map(|why| format!("; lookup inside: {why}"))
-                            .unwrap_or_default();
-                        let note = if sel.info_family {
-                            format!(
-                                "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
-                                 checked inside the sample statement{lookup_inside}",
-                                self.config.max_info_series
-                            )
-                        } else {
-                            format!("{reason:?}{lookup_inside}")
-                        };
-                        e.push("series_resolution", sql.to_string(), Some(note));
-                    }
+                // Issue #82 (retroactive re-review, Finding 1): the info()
+                // cardinality cap on the WARM path, enforced BEFORE
+                // `listed_statements` — the sample query is never issued for
+                // an over-cap info-family selector. The degraded
+                // (SqlFallback) path's cap is bounded further below, in its
+                // own probe.
+                if sel.info_family
+                    && let Some(listed) = sel_series.info_first_answer_len()
+                    && let Some(reason) =
+                        info_cardinality_bound(listed as u64, self.config.max_info_series)
+                {
+                    return Err(ReadError::QueryTooBroad(reason));
                 }
             }
-
-            // Issue #579 part 4: a selector of a shape-A or shape-C node
-            // whose arm is a level reads its coverage now (S1, one a level
-            // from the route's down, issue #18 part 2a); the node's
-            // statements then read the levels and the raw samples. Its
-            // fallback is today's route.
-            let level_owned = owners
-                .get(&selector_id)
-                .filter(|n| !matches!(n.kind, super::grouped::PushKind::Instant(_)))
-                .filter(|_| matches!(arms.get(&selector_id), Some(super::grouped::Arm::Level(_))))
-                .cloned();
-            let sel_series = match (level_owned, arms.get(&selector_id)) {
-                (Some(node), Some(super::grouped::Arm::Level(route))) => {
-                    let count = sel_series.naming_listed_len();
-                    let member_form = MemberForm::of(&node.kind, count);
-                    let (route, series) = (route.clone(), rollup_series(sel_series.into_naming()));
-                    // Issue #18 part 2c: a side the label cache
-                    // answered names the cache's own series and
-                    // members, as the in-process route reads them.
-                    let known_nodes: usize = match &series {
-                        // Issue #989 step 1: a level range node
-                        // above 256 names its IDs once and writes
-                        // its members as literal arrays, one syntax
-                        // node each whatever the count.
-                        RollupSeries::Known(_) if member_form == Some(MemberForm::IdsOnce) => 0,
-                        RollupSeries::Known(pairs) => pairs
-                            .iter()
-                            .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
-                            .sum(),
-                        RollupSeries::Resolve(_) => 0,
-                    };
-                    let known = match &series {
-                        RollupSeries::Known(pairs) => {
-                            let mut sorted: Vec<(Fingerprint, &LabelSet)> =
-                                pairs.iter().map(|(fp, l)| (*fp, l)).collect();
-                            sorted.sort_unstable_by_key(|(fp, _)| *fp);
-                            let fps: Vec<Fingerprint> = sorted.iter().map(|(fp, _)| *fp).collect();
-                            let members: Vec<(FpLiteral, &LabelSet)> = sorted
-                                .iter()
-                                .map(|(fp, l)| (fp.sql_literal(), *l))
-                                .collect();
-                            // Issue #983: above 256 series a level
-                            // node's members name the statement's ID
-                            // array, and only the labels its
-                            // grouping reads; none with no grouping.
-                            let members = match (&node.kind, member_form) {
-                                (
-                                    super::grouped::PushKind::Range(shape),
-                                    Some(MemberForm::IdsOnce),
-                                ) => super::grouped_sql::level_members(
-                                    &members,
-                                    shape.grouping.as_ref(),
-                                ),
-                                _ => super::grouped_sql::members_known(&members),
-                            };
-                            Some((
-                                sample_sql::render_fingerprint_list(&sql_literals(&fps)),
-                                members,
-                            ))
-                        }
-                        RollupSeries::Resolve(_) => None,
-                    };
-                    let ids_sql = super::sql::historical_series_subquery(
+            if let Some(e) = explain.as_mut() {
+                series_note(e, &taken, sel, &self.config);
+            }
+            // Stage P (design part 1 §4.3): what the selector is read as,
+            // chosen once.
+            let Choice { shape, declined } =
+                super::shape::choose(taken, selector_id, &owners, arms);
+            if let Some(reason) = declined {
+                instant_push_declined(explain.as_deref_mut(), reason);
+            }
+            let fetch_plan = match shape {
+                Shape::Empty => SelectorFetchPlan::Empty,
+                Shape::IndexRead(by_index) => {
+                    // Issue #904 part 5: the selector's samples and its
+                    // series' names and labels are one statement; statement
+                    // R is not sent.
+                    let ByIndex { ids_sql: ids, cap } = by_index;
+                    let labels = super::sql::nameless_series_labels(
+                        tenant,
+                        &self.config.labels_table,
+                        &ids,
+                        cap,
+                    );
+                    let sql = sample_sql::labelled_paired_fetch(
+                        tenant,
+                        &self.config.samples_table,
+                        &self.config.hist_samples_table,
+                        &ids,
+                        &labels,
+                        "concat(labels, '\\n', metric_name)",
+                        None,
+                        lower_excl,
+                        upper_incl,
+                    );
+                    if let Some(e) = explain.as_mut() {
+                        e.push(
+                            "series_resolution",
+                            format!(
+                                "label index: read in the sample statement \
+                                     (name-less selector, cap {cap})"
+                            ),
+                            None,
+                        );
+                        e.push("sample_fetch", sql.clone(), None);
+                        reads.push(compile::SelectorRead {
+                            selector: selector_id,
+                            pred: compile::selector_pred(
+                                None,
+                                &sample_sql::window_predicate(lower_excl, upper_incl),
+                                &sample_sql::subquery_predicate(&ids),
+                            ),
+                            shape: compile::PqlShape::Samples,
+                        });
+                    }
+                    SelectorFetchPlan::Nameless {
+                        sql,
+                        cap,
+                        info_cap: sel.info_family.then_some(self.config.max_info_series),
+                    }
+                }
+                // Issue #904 part 6: a pushed node over the label index is
+                // one statement, statement R inside it; R is not sent.
+                Shape::IndexPush {
+                    node,
+                    kind,
+                    by_index,
+                } => {
+                    self.stage_mem_push(
+                        tenant,
+                        selector_id,
+                        sel,
+                        node.self_pos,
+                        kind,
+                        by_index,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    );
+                    SelectorFetchPlan::Empty
+                }
+                Shape::FanOut(groups) => self.fan_out_plan(
+                    tenant,
+                    selector_id,
+                    groups,
+                    (lower_excl, upper_incl),
+                    explain.as_deref_mut(),
+                    &mut reads,
+                )?,
+                Shape::GroupsInstant { node, push, groups } => {
+                    if self.stage_instant_push(
+                        tenant,
+                        selector_id,
+                        node.self_pos,
+                        push,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    ) {
+                        SelectorFetchPlan::Empty
+                    } else {
+                        self.fan_out_plan(
+                            tenant,
+                            selector_id,
+                            groups,
+                            (lower_excl, upper_incl),
+                            explain.as_deref_mut(),
+                            &mut reads,
+                        )?
+                    }
+                }
+                Shape::GroupsRange {
+                    node,
+                    shape,
+                    groups,
+                } => {
+                    // Issue #579 part 3: the statement reads the selector's
+                    // own ID statement; the resolution says only whether a
+                    // listed node has no series.
+                    let series = groups.series_len();
+                    let ids_sql = super::sql::name_matcher_ids_query(
                         tenant,
                         &self.config.series_table,
                         &self.config.labels_table,
-                        metric_name,
-                        window,
+                        &sel.name_matchers,
                         &sel.matchers,
+                        window,
                     );
-                    let fallback = self.rollup_fetch_plan(
+                    // F6: today's multi-name fetch, sent only if the
+                    // statement counts a histogram sample.
+                    let (fallback, _) = self.multi_fetch_plan(
                         tenant,
-                        sel,
-                        route.clone(),
-                        series,
-                        (lower_excl, upper_incl),
-                        &plan_params,
+                        groups.into_groups(),
+                        lower_excl,
+                        upper_incl,
                         None,
-                        scope,
-                        shards,
+                    )?;
+                    self.stage_range_push(
+                        tenant,
+                        RangeStage {
+                            selector_id,
+                            self_pos: node.self_pos,
+                            push: super::grouped::decide_range(shape),
+                            ids_sql,
+                            series: Some(series),
+                            fallback,
+                        },
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
                     );
-                    if let Some(e) = explain.as_mut() {
-                        push_rollup_route(e, sel, &route, &plan_params);
-                    }
-                    let level = LevelSide {
-                        table: route.table.clone(),
-                        res_ms: route.res_ms,
-                        window: (lower_excl, upper_incl),
-                        shards,
-                    };
-                    let side = PushSide {
-                        selector: selector_id,
-                        ids_sql,
-                        known,
-                        known_nodes,
-                        series: count,
-                        member_form,
-                        window: (lower_excl, upper_incl),
-                        fallback,
-                        level: Some(level),
-                    };
-                    let plan = match &node.kind {
-                        super::grouped::PushKind::Range(shape) => self
-                            .stage_pushed_node(
-                                tenant,
-                                node.self_pos,
-                                NodeShape::Level(
-                                    shape,
-                                    super::grouped::increase_scale(shape.func, sel),
-                                ),
-                                vec![side],
-                                explain.as_deref_mut(),
-                                &mut reads,
-                                &mut pending,
-                                scope,
-                            )
-                            .await?
-                            // F13: the node takes today's route.
-                            .and_then(|back| back.into_iter().next())
-                            .map_or(SelectorFetchPlan::Empty, |s| s.fallback),
-                        _ => {
-                            sides.entry(node.self_pos).or_default().push(side);
-                            SelectorFetchPlan::Empty
-                        }
-                    };
-                    fetch_plans.push(plan);
-                    continue;
+                    SelectorFetchPlan::Empty
                 }
-                _ => sel_series,
-            };
-
-            // Issue #18 part B: a selector a rollup level can serve reads
-            // it, decided before the pushdown, so a routed selector is
-            // never pushed down. However its series were found (issue #18
-            // follow-up, R4). Part 4: except under a node pushed above.
-            let sel_series = match arms.get(&selector_id) {
-                Some(super::grouped::Arm::Level(route)) => {
-                    fetch_plans.push(self.rollup_fetch_plan(
+                // Issue #18 part B: a selector a rollup level can serve
+                // reads it, however its series were found (issue #18
+                // follow-up, R4).
+                Shape::Routed { route, series } => self.rollup_fetch_plan(
+                    tenant,
+                    sel,
+                    route.clone(),
+                    rollup_series(series.into_naming()),
+                    (lower_excl, upper_incl),
+                    &plan_params,
+                    explain.as_deref_mut(),
+                    scope,
+                    shards,
+                ),
+                // Issue #579 part 4: a range node's level side is staged
+                // now; the node then reads the levels and the raw samples.
+                Shape::LevelRange {
+                    node,
+                    shape,
+                    route,
+                    series,
+                    name,
+                } => {
+                    let side = self.level_side(
                         tenant,
                         sel,
-                        route.clone(),
-                        rollup_series(sel_series.into_naming()),
-                        (lower_excl, upper_incl),
+                        selector_id,
+                        Some(shape),
+                        route,
+                        series,
+                        name,
+                        window,
                         &plan_params,
-                        explain.as_deref_mut(),
                         scope,
                         shards,
-                    ));
-                    continue;
+                        explain.as_deref_mut(),
+                    );
+                    self.stage_pushed_node(
+                        tenant,
+                        node.self_pos,
+                        NodeShape::Level(shape, super::grouped::increase_scale(shape.func, sel)),
+                        vec![side],
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                        scope,
+                    )
+                    .await?
+                    // F13: the node takes today's route.
+                    .and_then(|back| back.into_iter().next())
+                    .map_or(SelectorFetchPlan::Empty, |s| s.fallback)
                 }
-                _ => sel_series,
-            };
-
-            // Issues #549 and #579: the pushed node, decided on the SAME
-            // resolution the declining path then consumes — `members_of`
-            // borrows it, so there is no clone and no second resolve.
-            match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind)) {
-                Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
-                    // Issue #980 part 2: a split selector is judged on its
-                    // miss, so the grouped read declines as before.
-                    match super::grouped::members_of(sel_series.basis_listed(), metric_name)
-                        .and_then(|members| super::grouped::decide(shape, &members, shape.grid))
-                    {
-                        Ok(push) => {
-                            if self.stage_instant_push(
-                                tenant,
-                                selector_id,
-                                self_pos,
-                                push,
-                                (lower_excl, upper_incl),
-                                explain.as_deref_mut(),
-                                &mut reads,
-                                &mut pending,
-                            ) {
-                                fetch_plans.push(SelectorFetchPlan::Empty);
-                                continue;
-                            }
-                        }
-                        Err(reason) => instant_push_declined(explain.as_deref_mut(), reason),
+                // Part 4: a join's level side, staged with the node after
+                // the loop.
+                Shape::LevelJoinSide {
+                    node,
+                    route,
+                    series,
+                    name,
+                } => {
+                    let side = self.level_side(
+                        tenant,
+                        sel,
+                        selector_id,
+                        None,
+                        route,
+                        series,
+                        name,
+                        window,
+                        &plan_params,
+                        scope,
+                        shards,
+                        explain.as_deref_mut(),
+                    );
+                    sides.entry(node.self_pos).or_default().push(side);
+                    SelectorFetchPlan::Empty
+                }
+                // Issues #549 and #579: the grouped instant read; past the
+                // statement-size cap, today's read.
+                Shape::Instant { node, push, series } => {
+                    if self.stage_instant_push(
+                        tenant,
+                        selector_id,
+                        node.self_pos,
+                        push,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    ) {
+                        SelectorFetchPlan::Empty
+                    } else {
+                        self.concrete_fetch_plan(
+                            tenant,
+                            selector_id,
+                            sel,
+                            series.into_naming(),
+                            lower_excl,
+                            upper_incl,
+                            explain.as_deref_mut(),
+                            Some(&mut reads),
+                        )
                     }
                 }
-                Some((self_pos, super::grouped::PushKind::Range(shape))) => {
+                Shape::RawRange {
+                    node,
+                    shape,
+                    series,
+                    name,
+                } => {
                     // Issue #579 part 3: pushed whatever the resolution.
                     // The statement reads the selector's ID statement —
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let series = sel_series.naming_listed_len();
+                    let series_len = series.naming_listed_len();
                     let ids_sql = super::sql::historical_series_subquery(
                         tenant,
                         &self.config.series_table,
                         &self.config.labels_table,
-                        metric_name,
+                        name,
                         window,
                         &sel.matchers,
                     );
@@ -2024,7 +1889,7 @@ impl MetricsEngine {
                         tenant,
                         selector_id,
                         sel,
-                        sel_series.into_naming(),
+                        series.into_naming(),
                         lower_excl,
                         upper_incl,
                         None,
@@ -2034,28 +1899,27 @@ impl MetricsEngine {
                         tenant,
                         RangeStage {
                             selector_id,
-                            self_pos,
+                            self_pos: node.self_pos,
                             push: super::grouped::decide_range(shape),
                             ids_sql,
-                            series,
+                            series: series_len,
                             fallback,
                         },
                         explain.as_deref_mut(),
                         &mut reads,
                         &mut pending,
                     );
-                    fetch_plans.push(SelectorFetchPlan::Empty);
-                    continue;
+                    SelectorFetchPlan::Empty
                 }
                 // Part 4: a shape-C side read raw, recorded with today's
                 // fetch as its fallback.
-                Some((self_pos, super::grouped::PushKind::Join(_))) => {
-                    let series = sel_series.naming_listed_len();
+                Shape::RawJoinSide { node, series, name } => {
+                    let series_len = series.naming_listed_len();
                     let ids_sql = super::sql::historical_series_subquery(
                         tenant,
                         &self.config.series_table,
                         &self.config.labels_table,
-                        metric_name,
+                        name,
                         window,
                         &sel.matchers,
                     );
@@ -2063,39 +1927,36 @@ impl MetricsEngine {
                         tenant,
                         selector_id,
                         sel,
-                        sel_series.into_naming(),
+                        series.into_naming(),
                         lower_excl,
                         upper_incl,
                         None,
                         None,
                     );
-                    sides.entry(self_pos).or_default().push(PushSide {
+                    sides.entry(node.self_pos).or_default().push(PushSide {
                         selector: selector_id,
                         ids_sql,
                         known: None,
                         known_nodes: 0,
-                        series,
+                        series: series_len,
                         member_form: None,
                         window: (lower_excl, upper_incl),
                         fallback,
                         level: None,
                     });
-                    fetch_plans.push(SelectorFetchPlan::Empty);
-                    continue;
+                    SelectorFetchPlan::Empty
                 }
-                None => {}
-            }
-
-            let fetch_plan = self.concrete_fetch_plan(
-                tenant,
-                selector_id,
-                sel,
-                sel_series.into_naming(),
-                lower_excl,
-                upper_incl,
-                explain.as_deref_mut(),
-                Some(&mut reads),
-            );
+                Shape::Plain { series } => self.concrete_fetch_plan(
+                    tenant,
+                    selector_id,
+                    sel,
+                    series.into_naming(),
+                    lower_excl,
+                    upper_incl,
+                    explain.as_deref_mut(),
+                    Some(&mut reads),
+                ),
+            };
             fetch_plans.push(fetch_plan);
         }
         #[cfg(test)]
@@ -2606,6 +2467,141 @@ impl MetricsEngine {
         true
     }
 
+    /// Issue #85 (M6-08c): a name-less selector's groups read in ONE flat
+    /// `fingerprint IN (…)` fetch, with its read recorded under explain.
+    fn fan_out_plan(
+        &self,
+        tenant: &Tenant,
+        selector_id: SelectorId,
+        groups: super::labels::MetricGroups,
+        (lower_excl, upper_incl): (i64, i64),
+        explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+    ) -> Result<SelectorFetchPlan, ReadError> {
+        let (fetch_plan, read) = self.multi_fetch_plan(
+            tenant,
+            groups.into_groups(),
+            lower_excl,
+            upper_incl,
+            explain,
+        )?;
+        if let Some(pred) = read {
+            reads.push(compile::SelectorRead {
+                selector: selector_id,
+                pred,
+                shape: compile::PqlShape::Samples,
+            });
+        }
+        Ok(fetch_plan)
+    }
+
+    /// Issue #579 part 4: a level side of a range (`range`) or join node:
+    /// it reads its coverage now (S1, one a level from the route's down,
+    /// issue #18 part 2a); the node's statements then read the levels and
+    /// the raw samples. Its fallback is today's route.
+    #[allow(clippy::too_many_arguments)]
+    fn level_side(
+        &self,
+        tenant: &Tenant,
+        sel: &SelectorSpec,
+        selector_id: SelectorId,
+        range: Option<&super::grouped::RangeShape>,
+        route: &super::rollup::Route,
+        sel_series: super::series::SelectorSeries<'_>,
+        metric_name: &str,
+        window: DataWindow,
+        plan_params: &pulsus_promql::PlanParams,
+        scope: &HistScope,
+        shards: u32,
+        mut explain: Option<&mut PlanExplain>,
+    ) -> PushSide {
+        let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
+        let count = sel_series.naming_listed_len();
+        let member_form = MemberForm::of(range, count);
+        let (route, series) = (route.clone(), rollup_series(sel_series.into_naming()));
+        // Issue #18 part 2c: a side the label cache
+        // answered names the cache's own series and
+        // members, as the in-process route reads them.
+        let known_nodes: usize = match &series {
+            // Issue #989 step 1: a level range node
+            // above 256 names its IDs once and writes
+            // its members as literal arrays, one syntax
+            // node each whatever the count.
+            RollupSeries::Known(_) if member_form == Some(MemberForm::IdsOnce) => 0,
+            RollupSeries::Known(pairs) => pairs
+                .iter()
+                .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
+                .sum(),
+            RollupSeries::Resolve(_) => 0,
+        };
+        let known = match &series {
+            RollupSeries::Known(pairs) => {
+                let mut sorted: Vec<(Fingerprint, &LabelSet)> =
+                    pairs.iter().map(|(fp, l)| (*fp, l)).collect();
+                sorted.sort_unstable_by_key(|(fp, _)| *fp);
+                let fps: Vec<Fingerprint> = sorted.iter().map(|(fp, _)| *fp).collect();
+                let members: Vec<(FpLiteral, &LabelSet)> = sorted
+                    .iter()
+                    .map(|(fp, l)| (fp.sql_literal(), *l))
+                    .collect();
+                // Issue #983: above 256 series a level
+                // node's members name the statement's ID
+                // array, and only the labels its
+                // grouping reads; none with no grouping.
+                let members = match (range, member_form) {
+                    (Some(shape), Some(MemberForm::IdsOnce)) => {
+                        super::grouped_sql::level_members(&members, shape.grouping.as_ref())
+                    }
+                    _ => super::grouped_sql::members_known(&members),
+                };
+                Some((
+                    sample_sql::render_fingerprint_list(&sql_literals(&fps)),
+                    members,
+                ))
+            }
+            RollupSeries::Resolve(_) => None,
+        };
+        let ids_sql = super::sql::historical_series_subquery(
+            tenant,
+            &self.config.series_table,
+            &self.config.labels_table,
+            metric_name,
+            window,
+            &sel.matchers,
+        );
+        let fallback = self.rollup_fetch_plan(
+            tenant,
+            sel,
+            route.clone(),
+            series,
+            (lower_excl, upper_incl),
+            plan_params,
+            None,
+            scope,
+            shards,
+        );
+        if let Some(e) = explain.as_mut() {
+            push_rollup_route(e, sel, &route, plan_params);
+        }
+        let level = LevelSide {
+            table: route.table.clone(),
+            res_ms: route.res_ms,
+            window: (lower_excl, upper_incl),
+            shards,
+        };
+        PushSide {
+            selector: selector_id,
+            ids_sql,
+            known,
+            known_nodes,
+            series: count,
+            member_form,
+            window: (lower_excl, upper_incl),
+            fallback,
+            level: Some(level),
+        }
+    }
+
     /// Issue #904 part 6: a pushed node over a selector with no metric name
     /// and no `__name__` matcher, as one statement reading statement R
     /// inside it: shape B's reads its runs; shape A's falls back
@@ -2616,7 +2612,8 @@ impl MetricsEngine {
         tenant: &Tenant,
         selector_id: SelectorId,
         sel: &SelectorSpec,
-        owner: Option<&super::grouped::PushShape>,
+        self_pos: usize,
+        kind: PushedKind<'_>,
         by_index: ByIndex,
         (lower_excl, upper_incl): (i64, i64),
         mut explain: Option<&mut PlanExplain>,
@@ -2644,8 +2641,8 @@ impl MetricsEngine {
                 None,
             );
         }
-        match owner.map(|n| (n.self_pos, &n.kind)) {
-            Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
+        match kind {
+            PushedKind::Instant(shape) => {
                 let name_in_key = shape
                     .grouping
                     .as_ref()
@@ -2682,7 +2679,7 @@ impl MetricsEngine {
                     cap,
                 });
             }
-            Some((self_pos, super::grouped::PushKind::Range(shape))) => {
+            PushedKind::Range(shape) => {
                 let push = super::grouped::decide_range(shape);
                 let sql = super::grouped_sql::range_aggregate_fetch_by_mem(
                     tenant,
@@ -2744,8 +2741,6 @@ impl MetricsEngine {
                     rows: super::grouped_sql::RowFormat::Plain,
                 });
             }
-            // `pushed_node` holds only for these two kinds.
-            Some((_, super::grouped::PushKind::Join(_))) | None => {}
         }
     }
 
@@ -5061,6 +5056,64 @@ struct ProbeSpec {
 }
 
 /// Issue #549: the explain entry of a shape-B node `decide` declined.
+/// A selector's `series_resolution` stage, from its source: why an excluded
+/// name reads nothing, the cache's fan-out, or a concrete name's note
+/// (issue #980 part 2: a looked-up selector's stage is the lookup's). An
+/// index read's stage is its renderer's.
+fn series_note(
+    e: &mut PlanExplain,
+    taken: &Taken<'_, '_>,
+    sel: &SelectorSpec,
+    config: &MetricsConfig,
+) {
+    match taken {
+        Taken::Excluded => e.push(
+            "series_resolution",
+            "name matchers exclude the selector's concrete metric name (empty result)".to_string(),
+            None,
+        ),
+        Taken::ByIndex(_) => {}
+        Taken::Groups(groups) => e.push(
+            "series_resolution",
+            format!(
+                "label cache: {} matching series across {} metric names \
+                 (name-less selector fan-out, cap {})",
+                groups.series_len(),
+                groups.names_len(),
+                config.max_metric_fanout
+            ),
+            None,
+        ),
+        Taken::Concrete { series, .. } => match series.note() {
+            Note::LookupStaged => {}
+            Note::Listed(n) => e.push(
+                "series_resolution",
+                format!("label cache: {n} matching series"),
+                None,
+            ),
+            Note::Fallback {
+                sql,
+                reason,
+                inside,
+            } => {
+                let lookup_inside = inside
+                    .map(|why| format!("; lookup inside: {why}"))
+                    .unwrap_or_default();
+                let note = if sel.info_family {
+                    format!(
+                        "{reason:?}; issue #904 part 5: info() cardinality cap {}, \
+                         checked inside the sample statement{lookup_inside}",
+                        config.max_info_series
+                    )
+                } else {
+                    format!("{reason:?}{lookup_inside}")
+                };
+                e.push("series_resolution", sql.to_string(), Some(note));
+            }
+        },
+    }
+}
+
 fn instant_push_declined(explain: Option<&mut PlanExplain>, reason: super::grouped::DeclineReason) {
     if let Some(e) = explain {
         e.push(
@@ -5397,18 +5450,16 @@ enum MemberForm {
 }
 
 impl MemberForm {
-    /// The form of a level side of `kind` listing `listed` series: `Some`
-    /// only for a range node whose naming is a list. A join side makes no
-    /// comparison.
-    fn of(kind: &super::grouped::PushKind, listed: Option<usize>) -> Option<Self> {
-        match (kind, listed) {
-            (super::grouped::PushKind::Range(_), Some(n)) => {
-                Some(if n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE {
-                    MemberForm::IdsOnce
-                } else {
-                    MemberForm::Listed
-                })
-            }
+    /// The form of a level side listing `listed` series: `Some` only for a
+    /// range node's side (`range`) whose naming is a list. A join side makes
+    /// no comparison.
+    fn of(range: Option<&super::grouped::RangeShape>, listed: Option<usize>) -> Option<Self> {
+        match (range, listed) {
+            (Some(_), Some(n)) => Some(if n > super::grouped_sql::LEVEL_IDS_KNOWN_ABOVE {
+                MemberForm::IdsOnce
+            } else {
+                MemberForm::Listed
+            }),
             _ => None,
         }
     }

@@ -747,7 +747,7 @@ impl MetricsEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// `src` cut at its first `#[cfg(test)]` line followed by a `mod` line;
     /// comment lines left out.
     fn product(src: &str) -> String {
@@ -771,7 +771,7 @@ mod tests {
     /// `#[cfg(test)]` attribute (at any indentation): each such item is
     /// skipped to the end of its braces, or of its line for a field or a
     /// statement (its `,` or `;`), and the scan carries on after it.
-    fn without_tests(src: &str) -> Vec<String> {
+    pub(crate) fn without_tests(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut skipping = false;
         // Within a skipped item: its brace depth, whether a brace opened,
@@ -838,7 +838,7 @@ mod tests {
 
     /// The lines of the block that starts at `lines[at]`, to its closing
     /// brace.
-    fn block(lines: &[String], at: usize) -> &[String] {
+    pub(crate) fn block(lines: &[String], at: usize) -> &[String] {
         let (mut depth, mut opened) = (0i64, false);
         for (i, line) in lines.iter().enumerate().skip(at) {
             let (o, c) = (
@@ -855,17 +855,17 @@ mod tests {
     }
 
     /// The first line at or after `from` that `hit` accepts.
-    fn find(lines: &[String], from: usize, hit: impl Fn(&str) -> bool) -> Option<usize> {
+    pub(crate) fn find(lines: &[String], from: usize, hit: impl Fn(&str) -> bool) -> Option<usize> {
         (from..lines.len()).find(|&i| hit(lines[i].trim()))
     }
 
-    fn count(lines: &[String], token: &str) -> usize {
+    pub(crate) fn count(lines: &[String], token: &str) -> usize {
         lines.iter().map(|l| l.matches(token).count()).sum()
     }
 
     /// The product files of `metrics/`, by name: every `.rs` file except
     /// those `mod.rs` declares under `#[cfg(test)]`.
-    fn metrics_product() -> Vec<(String, Vec<String>)> {
+    pub(crate) fn metrics_product() -> Vec<(String, Vec<String>)> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
         let modrs = std::fs::read_to_string(dir.join("mod.rs")).expect("mod.rs");
         let mut test_mods = Vec::new();
@@ -978,53 +978,54 @@ mod tests {
                 ));
             }
         }
-        // Each consumer's block in `read_selectors`, after the selector's
-        // take, calls its own accessor once and no other.
+        // Each consumer's block calls its own accessor once and no other
+        // (step 4.1: the consumers sit in `series_note`, `choose`,
+        // `level_side` and the read loop's `Shape` arms).
+        let shape = file("shape.rs");
         let start =
             find(exec, 0, |l| l.starts_with("async fn read_selectors(")).expect("read_selectors");
-        let taken = find(exec, start, |l| l.starts_with("Taken::Concrete {")).unwrap_or(start);
-        let owners = find(exec, taken, |l| {
-            l.starts_with("match owners.get(&selector_id).map(|n| (n.self_pos, &n.kind))")
-        });
-        let arm = |kind: &str| {
-            owners.and_then(|o| {
-                let end = o + block(exec, o).len();
-                find(exec, o, |l| {
-                    l.starts_with(&format!("Some((self_pos, super::grouped::PushKind::{kind}"))
-                })
-                .filter(|&i| i < end)
-            })
-        };
-        let consumers: [(&str, Option<usize>, &str); 6] = [
+        let in_exec =
+            |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
+        // A consumer's block: its file's lines and where it starts.
+        type Block<'a> = Option<(&'a Vec<String>, usize)>;
+        let consumers: [(&str, Block<'_>, &str); 6] = [
             (
                 "info cap",
-                find(exec, taken, |l| l.starts_with("if sel.info_family")),
+                in_exec("if sel.info_family"),
                 "info_first_answer_len(",
             ),
             (
                 "explain",
-                find(exec, taken, |l| {
-                    l.starts_with("if let Some(e) = explain.as_mut()")
-                }),
+                find(exec, 0, |l| l.starts_with("fn series_note(")).map(|at| (exec, at)),
                 ".note(",
             ),
             (
+                "grouped instant",
+                find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
+                "basis_listed(",
+            ),
+            (
                 "level side",
-                find(exec, taken, |l| {
-                    l.starts_with("(Some(node), Some(super::grouped::Arm::Level(route))) =>")
-                }),
+                find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
                 "naming_listed_len(",
             ),
-            ("grouped instant", arm("Instant(shape)"), "basis_listed("),
-            ("range side", arm("Range(shape)"), "naming_listed_len("),
-            ("join side", arm("Join(_)"), "naming_listed_len("),
+            (
+                "range side",
+                in_exec("Shape::RawRange {"),
+                "naming_listed_len(",
+            ),
+            (
+                "join side",
+                in_exec("Shape::RawJoinSide {"),
+                "naming_listed_len(",
+            ),
         ];
         for (consumer, at, own) in consumers {
-            let Some(at) = at else {
-                failures.push(format!("read_selectors: no {consumer} block"));
+            let Some((lines, at)) = at else {
+                failures.push(format!("no {consumer} block"));
                 continue;
             };
-            let body = block(exec, at);
+            let body = block(lines, at);
             for accessor in ACCESSORS {
                 let (got, want) = (count(body, accessor), usize::from(accessor == own));
                 if got != want {
