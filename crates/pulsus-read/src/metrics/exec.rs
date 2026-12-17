@@ -602,7 +602,7 @@ pub struct MetricsEngine {
     statement_cap: u64,
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
-    after_resolution: Option<AfterResolution>,
+    pub(super) after_resolution: Option<AfterResolution>,
     /// Issue #917: the memory route for instant queries and range
     /// evaluations; `None` sends every query to ClickHouse.
     recent: Option<std::sync::Arc<super::promql_recent::RecentRoute>>,
@@ -687,22 +687,6 @@ pub(crate) fn split_lookup_query(
         cap.saturating_add(1)
     )
 }
-
-/// Issue #980 part 2: the most series statement 1 lists; past it the
-/// selector is read with the lookup inside, as before.
-const SPLIT_LOOKUP_MAX_SERIES: u64 = 256;
-
-/// Issue #980 part 2: statement 1 is sent only when the label cache holds
-/// at most this many series for the selector, or cannot count them.
-const SPLIT_LOOKUP_MAX_HELD: usize = 128;
-
-/// Issue #983 part 2: the most label-cache candidates the count of
-/// residents in a window's hours visits before it gives no answer.
-const SPLIT_LOOKUP_MAX_CANDIDATES: usize = 10_000;
-
-/// Issue #980 part 3: the candidates the label cache walks, at most, when
-/// a stale miss whose window ends after now is asked again at now.
-const REASK_MAX_CANDIDATES: usize = 10_000;
 
 /// Issue #914: the `undetermined` entry of a run that stopped before its
 /// concurrent fetch.
@@ -838,7 +822,7 @@ impl MetricsEngine {
 
     /// Issue #914: the statement about to be withheld is a lead: its rows
     /// decide what this engine sends next. Nothing on an engine that sends.
-    fn lead(&self) {
+    pub(super) fn lead(&self) {
         if self.dispatch.withholding() {
             self.lead.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1424,19 +1408,11 @@ impl MetricsEngine {
         let read_until = route.read_until;
         // Issue #579 part 4: each selector's arm, stage R's.
         let arms = &route.arms;
-        // Issue #836: an instant query read at a level starts its window the
-        // level's build delay earlier, so it can be evaluated as of the
-        // newest bucket built.
-        let instant_lead = route.instant_lead;
         // Issue #836: the shard count a level's built point is taken over.
         let shards = route.shards;
         let read_window =
             |sel: &SelectorSpec, p: &pulsus_promql::PlanParams, until: Option<i64>| {
-                let (lo, hi) = read_window(sel, p, until);
-                match arms.get(&sel.id) {
-                    Some(super::grouped::Arm::Level(_)) => (lo - instant_lead, hi),
-                    _ => (lo, hi),
-                }
+                routed_window(route, sel, p, until)
             };
         // Issues #549 and #579: which aggregate nodes the database can
         // answer. PURE, decided before the resolution; a node that is not
@@ -1448,57 +1424,34 @@ impl MetricsEngine {
         } else {
             Vec::new()
         };
-        // Issue #810 (addendum r6): every concrete-name selector resolved
-        // once, over its read's own fetch window, before any statement is
-        // rendered; the reads and every histogram count use it.
-        let mut resolutions: Vec<Option<LabelledResolution>> = plan
-            .selectors
-            .iter()
-            .map(|sel| {
-                let (lo, hi) = read_window(sel, &plan_params, read_until);
-                sel.metric_name.as_deref().map(|name| {
-                    self.resolver.resolve_labelled_in(
-                        self.access,
-                        tenant,
-                        name,
-                        &sel.matchers,
-                        DataWindow {
-                            start_ms: lo,
-                            end_ms: hi,
-                        },
-                    )
-                })
-            })
-            .collect();
-        if let Some(hook) = &self.after_resolution {
-            hook().await;
-        }
+        // Stage S (design part 1 §4.1): each concrete-name selector's
+        // series, over its read's own fetch window.
+        let window_of = |sel: &SelectorSpec| {
+            let (lo, hi) = read_window(sel, &plan_params, read_until);
+            DataWindow {
+                start_ms: lo,
+                end_ms: hi,
+            }
+        };
+        let mut series = self.first_answers(tenant, plan, &window_of).await;
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
-        let scope = &hist_scope(tenant, plan, raw_plan, arms, &resolutions);
+        let scope = &hist_scope(tenant, plan, raw_plan, arms, &series);
         // Issue #980 part 2: a selector the cache cannot list looks up its
         // series in a statement of its own, then reads them as a cache hit
-        // does. `originals` keeps the miss for the grouped decision;
-        // `inside` says why a miss keeps the lookup inside its read.
-        let (originals, inside) = self
-            .split_lookups(
-                tenant,
-                plan,
-                &verdicts,
-                arms,
-                &mut resolutions,
-                |sel| {
-                    let (lo, hi) = read_window(sel, &plan_params, read_until);
-                    DataWindow {
-                        start_ms: lo,
-                        end_ms: hi,
-                    }
-                },
-                explain.as_deref_mut(),
-                now_ms,
-            )
-            .await?;
+        // does.
+        self.split(
+            tenant,
+            plan,
+            &mut series,
+            &verdicts,
+            arms,
+            &window_of,
+            explain.as_deref_mut(),
+            now_ms,
+        )
+        .await?;
 
         // Issue #33 architect adjudication (superseding #31's ratified
         // zero-ClickHouse `count`/`group` AC and #40's instant-only gate on
@@ -1795,8 +1748,8 @@ impl MetricsEngine {
                 }
             }
 
-            let resolution = resolutions[selector_id]
-                .take()
+            let resolution = series
+                .take_naming(selector_id)
                 .expect("a concrete-name selector is resolved in the pass");
 
             // Issue #82 (retroactive re-review, Finding 1): the info()
@@ -1817,13 +1770,13 @@ impl MetricsEngine {
             }
 
             if let Some(e) = explain.as_mut() {
-                let lookup_inside = inside
-                    .get(&selector_id)
+                let lookup_inside = series
+                    .inside(selector_id)
                     .map(|why| format!("; lookup inside: {why}"))
                     .unwrap_or_default();
                 match &resolution {
                     // Issue #980 part 2: statement 1's stage is the lookup's.
-                    LabelledResolution::Series(_) if originals.contains_key(&selector_id) => {}
+                    LabelledResolution::Series(_) if series.replaced(selector_id).is_some() => {}
                     LabelledResolution::Series(pairs) => e.push(
                         "series_resolution",
                         format!("label cache: {} matching series", pairs.len()),
@@ -2013,7 +1966,7 @@ impl MetricsEngine {
                 Some((self_pos, super::grouped::PushKind::Instant(shape))) => {
                     // Issue #980 part 2: a split selector is judged on its
                     // miss, so the grouped read declines as before.
-                    let judged = originals.get(&selector_id).unwrap_or(&resolution);
+                    let judged = series.replaced(selector_id).unwrap_or(&resolution);
                     match super::grouped::members_of(judged, metric_name)
                         .and_then(|members| super::grouped::decide(shape, &members, shape.grid))
                     {
@@ -2946,222 +2899,6 @@ impl MetricsEngine {
             );
         }
         Ok(groups)
-    }
-
-    /// Issue #980 part 2: for each concrete-name selector the label cache
-    /// cannot list (a `SqlFallback` resolution), statement 1 — the series'
-    /// IDs and labels alone — sent before its read, and its rows put in
-    /// place of the miss, so the selector is read as a cache hit reads.
-    /// Not for an `info()` selector, a raw side of a pushed range or join
-    /// aggregate (that statement reads the ID statement whatever the cache
-    /// holds), or a selector the cache holds more than
-    /// [`SPLIT_LOOKUP_MAX_HELD`] series for. The statements go out
-    /// together. Returns the misses replaced, by selector, and why each
-    /// other miss keeps the lookup inside its read.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    async fn split_lookups(
-        &self,
-        tenant: &Tenant,
-        plan: &pulsus_promql::QueryPlan,
-        verdicts: &[(
-            usize,
-            Result<super::grouped::PushShape, super::grouped::NodeDecline>,
-        )],
-        arms: &HashMap<SelectorId, super::grouped::Arm>,
-        resolutions: &mut [Option<LabelledResolution>],
-        window_of: impl Fn(&SelectorSpec) -> DataWindow,
-        mut explain: Option<&mut PlanExplain>,
-        now: i64,
-    ) -> Result<
-        (
-            HashMap<SelectorId, LabelledResolution>,
-            HashMap<SelectorId, &'static str>,
-        ),
-        ReadError,
-    > {
-        let mut originals = HashMap::new();
-        let mut inside = HashMap::new();
-        let pushed_raw: HashSet<SelectorId> = verdicts
-            .iter()
-            .filter_map(|(_, v)| v.as_ref().ok())
-            .filter(|node| {
-                matches!(
-                    node.kind,
-                    super::grouped::PushKind::Range(_) | super::grouped::PushKind::Join(_)
-                )
-            })
-            .flat_map(|node| node.selectors())
-            .filter(|id| matches!(arms.get(id), Some(super::grouped::Arm::Raw)))
-            .collect();
-        // (selector, statement 1, its stage)
-        let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
-        for (id, sel) in plan.selectors.iter().enumerate() {
-            let Some(LabelledResolution::SqlFallback { .. }) = &resolutions[id] else {
-                continue;
-            };
-            let Some(name) = sel.metric_name.as_deref() else {
-                continue;
-            };
-            if super::labels::concrete_name_matches(&sel.name_matchers, name) != Ok(true) {
-                continue;
-            }
-            if sel.info_family {
-                inside.insert(id, "info()");
-                continue;
-            }
-            if pushed_raw.contains(&id) {
-                inside.insert(id, "pushed raw aggregate");
-                continue;
-            }
-            let window = window_of(sel);
-            // Issue #980 part 3: a stale miss whose window ends after now
-            // is asked again at now, and a list of 1 to
-            // min(`PULSUS_CACHE_MAX_SERIES`, 256) series is read as
-            // statement 1's would be.
-            if window.end_ms > now
-                && let Some(LabelledResolution::SqlFallback {
-                    reason: super::labels::FallbackReason::StaleCache { .. },
-                    ..
-                }) = &resolutions[id]
-                && let Some(pairs) = self.resolver.resident_list_upto(
-                    self.access,
-                    tenant,
-                    name,
-                    &sel.matchers,
-                    DataWindow {
-                        start_ms: window.start_ms,
-                        end_ms: now,
-                    },
-                    REASK_MAX_CANDIDATES,
-                    usize::try_from(
-                        self.resolver
-                            .config
-                            .cache_max_series
-                            .min(SPLIT_LOOKUP_MAX_SERIES),
-                    )
-                    .unwrap_or(usize::MAX),
-                )
-            {
-                if let Some(e) = explain.as_mut() {
-                    e.push(
-                        "series_resolution",
-                        format!(
-                            "label cache: {} matching series (end after now)",
-                            pairs.len()
-                        ),
-                        None,
-                    );
-                }
-                let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
-                originals.insert(id, miss.expect("a miss was resolved"));
-                continue;
-            }
-            let held = self.resolver.resident_count_upto(
-                self.access,
-                tenant,
-                name,
-                &sel.matchers,
-                window,
-                SPLIT_LOOKUP_MAX_HELD,
-            );
-            if held.is_some_and(|n| n > SPLIT_LOOKUP_MAX_HELD) {
-                inside.insert(id, "over 128 held");
-                continue;
-            }
-            // Issue #983 part 2: where the cache cannot judge the window's
-            // end, it may still hold more residents active in the window's
-            // hours than statement 1 may return, each one a row statement
-            // 1 returns: its answer would be thrown away, so it is not sent.
-            if held.is_none()
-                && self.resolver.resident_count_in_hours(
-                    self.access,
-                    tenant,
-                    name,
-                    &sel.matchers,
-                    window,
-                    SPLIT_LOOKUP_MAX_CANDIDATES,
-                    SPLIT_LOOKUP_MAX_SERIES as usize,
-                ) == Some(SPLIT_LOOKUP_MAX_SERIES as usize + 1)
-            {
-                inside.insert(id, "over 256 resident in the window's hours");
-                continue;
-            }
-            let sql = split_lookup_query(
-                tenant,
-                &self.config.series_table,
-                &self.config.labels_table,
-                name,
-                window,
-                &sel.matchers,
-                SPLIT_LOOKUP_MAX_SERIES,
-            );
-            // Issue #914 (D8): the stage, with its statement, before the
-            // statement is sent; its note, which the rows decide, after.
-            let stage = explain.as_mut().map(|e| {
-                e.push("series_resolution", sql.clone(), None);
-                e.stages.len() - 1
-            });
-            lookups.push((id, sql, stage));
-        }
-        if lookups.is_empty() {
-            return Ok((originals, inside));
-        }
-        // Issue #914: statement 1's rows decide what each selector sends.
-        self.lead();
-        let answers = join_all(
-            lookups
-                .iter()
-                .map(|(_, sql, _)| self.fetch_series_rows::<super::rows::SeriesRow>(sql.clone())),
-        )
-        .await;
-        // An explain-only run stops at the lookups. A lookup that fails, or
-        // finds no series, keeps the miss: the read then fails, charges and
-        // refuses as before the lookup, in selector order.
-        let mut listed = Vec::with_capacity(lookups.len());
-        for ((id, _, stage), rows) in lookups.into_iter().zip(answers) {
-            match rows {
-                Err(ReadError::Clickhouse(ChError::NotSent)) => {
-                    return Err(ReadError::Clickhouse(ChError::NotSent));
-                }
-                rows => listed.push((id, stage, rows)),
-            }
-        }
-        for (id, stage, rows) in listed {
-            // The note, under explain only, leads with why the cache could
-            // not list it.
-            let why = match (&explain, &resolutions[id]) {
-                (Some(_), Some(LabelledResolution::SqlFallback { reason, .. })) => {
-                    format!("{reason:?}; ")
-                }
-                _ => String::new(),
-            };
-            let note = match rows {
-                Err(e) => format!("lookup failed: read with the lookup inside ({e})"),
-                Ok(rows) if rows.is_empty() => "no series: read with the lookup inside".to_string(),
-                Ok(rows) if rows.len() as u64 > SPLIT_LOOKUP_MAX_SERIES => {
-                    format!("over {SPLIT_LOOKUP_MAX_SERIES} series: read with the lookup inside")
-                }
-                Ok(rows) => {
-                    let n = rows.len();
-                    let pairs: Vec<(Fingerprint, LabelSet)> = rows
-                        .into_iter()
-                        .map(|row| {
-                            (
-                                row.fingerprint,
-                                crate::canonical_labels::parse_canonical_label_set(&row.labels),
-                            )
-                        })
-                        .collect();
-                    let miss = resolutions[id].replace(LabelledResolution::Series(pairs));
-                    originals.insert(id, miss.expect("a miss was resolved"));
-                    format!("label lookup: {n} series")
-                }
-            };
-            if let (Some(e), Some(i)) = (explain.as_mut(), stage) {
-                e.stages[i].note = Some(format!("{why}{note}"));
-            }
-        }
-        Ok((originals, inside))
     }
 
     /// Issue #85 (M6-08c): the fan-out's ONE flat `fingerprint IN (…)`
@@ -4355,7 +4092,10 @@ impl MetricsEngine {
     /// [`Self::fetch_rows`] for a series read that nests the label table
     /// (issue #623): the discovery reads and the `info()` cardinality probe
     /// carry [`series_read_settings`]. Never charges the sample budget.
-    async fn fetch_series_rows<R: ChRow>(&self, sql: String) -> Result<Vec<R>, ReadError> {
+    pub(super) async fn fetch_series_rows<R: ChRow>(
+        &self,
+        sql: String,
+    ) -> Result<Vec<R>, ReadError> {
         self.fetch_rows_with(
             sql,
             &series_read_settings(
@@ -5599,7 +5339,7 @@ fn hist_scope(
     plan: &pulsus_promql::QueryPlan,
     raw_plan: &pulsus_promql::QueryPlan,
     arms: &HashMap<SelectorId, super::grouped::Arm>,
-    resolutions: &[Option<LabelledResolution>],
+    series: &super::series::SeriesPlans,
 ) -> HistScope {
     use super::TenantSql;
     let raw_windows: HashMap<SelectorId, (i64, i64)> = raw_plan
@@ -5608,9 +5348,9 @@ fn hist_scope(
         .map(|r| (r.id, r.fetch_window(&raw_plan.params)))
         .collect();
     let mut listed = Vec::new();
-    for (sel, resolution) in plan.selectors.iter().zip(resolutions) {
+    for sel in &plan.selectors {
         let (Some(super::grouped::Arm::Level(_)), Some(LabelledResolution::Series(pairs))) =
-            (arms.get(&sel.id), resolution)
+            (arms.get(&sel.id), series.basis(sel.id))
         else {
             continue;
         };
@@ -5642,6 +5382,23 @@ pub(super) fn read_window(
     match read_until {
         Some(t) => (lo, hi.min(t - sel.offset_ms)),
         None => (lo, hi),
+    }
+}
+
+/// A selector's fetch window `(lo, hi]` in a read routed by `route`:
+/// [`read_window`], and issue #836: an instant query read at a level starts
+/// its window the level's build delay earlier, so it can be evaluated as of
+/// the newest bucket built.
+pub(super) fn routed_window(
+    route: &super::route::Route,
+    sel: &SelectorSpec,
+    params: &pulsus_promql::PlanParams,
+    read_until: Option<i64>,
+) -> (i64, i64) {
+    let (lo, hi) = read_window(sel, params, read_until);
+    match route.arms.get(&sel.id) {
+        Some(super::grouped::Arm::Level(_)) => (lo - route.instant_lead, hi),
+        _ => (lo, hi),
     }
 }
 
@@ -7667,6 +7424,54 @@ mod tests {
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
+    }
+
+    /// **S3-4 (issue #989 step 3.1)**: the histogram scope lists each
+    /// routed selector by its first answer: a list the split put in place of
+    /// a miss is not in it.
+    #[test]
+    fn the_histogram_scope_reads_each_selectors_first_answer() {
+        let expr = pulsus_promql::parse("rate(a[5m]) + rate(b[5m])").expect("parses");
+        let p = MetricQueryParams {
+            start_ms: 1_000_000_000,
+            end_ms: 1_000_000_000,
+            step_ms: 0,
+            peer_view: None,
+        };
+        let plan = pulsus_promql::plan(&expr, p.plan_params(false, 300_000)).expect("plans");
+        let level = super::super::grouped::Arm::Level(super::super::rollup::Route {
+            level: 0,
+            res_ms: 60_000,
+            table: "metric_samples_60s".to_string(),
+            use_: pulsus_promql::RollupUse::Last,
+        });
+        let arms: HashMap<SelectorId, super::super::grouped::Arm> = plan
+            .selectors
+            .iter()
+            .map(|s| (s.id, level.clone()))
+            .collect();
+        let listed = |fps: [u128; 2]| {
+            Some(LabelledResolution::Series(
+                fps.iter()
+                    .map(|fp| (Fingerprint::from_raw(*fp), LabelSet::default()))
+                    .collect(),
+            ))
+        };
+        let miss = LabelledResolution::SqlFallback {
+            sql: String::new(),
+            reason: super::super::labels::FallbackReason::StaleCache { age_ms: 1 },
+        };
+        let series = super::super::series::SeriesPlans::from_parts(
+            vec![listed([1, 2]), listed([3, 4])],
+            HashMap::from([(1, miss)]),
+            HashMap::new(),
+        );
+        let scope = hist_scope(&no_tenant(), &plan, &plan, &arms, &series);
+        let ids: Vec<SelectorId> = scope.listed.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, [0], "only selector 0 is listed: {:?}", scope.listed);
+        let part = &scope.listed[0].1;
+        assert!(part.contains("'1'") && part.contains("'2'"), "{part}");
+        assert!(!part.contains("'3'") && !part.contains("'4'"), "{part}");
     }
 
     /// **U5 (issue #904 part 6): a charge that passes the budget stops the

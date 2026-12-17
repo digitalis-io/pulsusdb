@@ -106,6 +106,7 @@ mod route;
 pub mod rows;
 pub mod sample_rows;
 pub mod sample_sql;
+mod series;
 mod series_where;
 pub mod sql;
 pub mod stats;

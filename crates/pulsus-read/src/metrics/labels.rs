@@ -1813,6 +1813,8 @@ impl LabelCache {
         matchers: &[LabelMatcher],
         window: DataWindow,
     ) -> LabelledResolution {
+        #[cfg(test)]
+        resolve_probe::CALLS.with(|c| c.set(c.get() + 1));
         let slot = self.slot(tenant, access);
         self.read_with(&slot, access, |index, patterns, metrics| {
             resolve_labelled_over(
@@ -4070,6 +4072,15 @@ mod tests {
 /// [`LabelCache::resident_count_in_hours`] calls on this thread.
 #[cfg(test)]
 pub(crate) mod hours_probe {
+    thread_local! {
+        pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+}
+
+/// Tests only (issue #989 step 3.1): the
+/// [`LabelCache::resolve_labelled_in`] calls on this thread.
+#[cfg(test)]
+pub(crate) mod resolve_probe {
     thread_local! {
         pub(crate) static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }

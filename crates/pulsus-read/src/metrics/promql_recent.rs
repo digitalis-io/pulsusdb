@@ -1773,7 +1773,7 @@ impl MetricsEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// **V1** (addendum r2): an evaluation stopped by the bound is
@@ -2116,7 +2116,7 @@ mod tests {
     /// watching began, at their most. Per thread: the allocator serves every
     /// thread of the test binary, and the merge measured runs on the test's
     /// own.
-    pub(super) mod alloc_meter {
+    pub(crate) mod alloc_meter {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
 
@@ -2126,6 +2126,14 @@ mod tests {
             static LIVE: Cell<i64> = const { Cell::new(0) };
             static BASE: Cell<Option<i64>> = const { Cell::new(None) };
             static PEAK: Cell<i64> = const { Cell::new(0) };
+            static COUNT: Cell<u64> = const { Cell::new(0) };
+        }
+
+        /// One allocation counted while watching.
+        fn counted() {
+            if let Ok(Some(_)) = BASE.try_with(Cell::get) {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+            }
         }
 
         fn add(n: i64) {
@@ -2144,6 +2152,7 @@ mod tests {
             unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
                 let p = unsafe { System.alloc(layout) };
                 if !p.is_null() {
+                    counted();
                     add(layout.size() as i64);
                 }
                 p
@@ -2151,6 +2160,7 @@ mod tests {
             unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
                 let p = unsafe { System.alloc_zeroed(layout) };
                 if !p.is_null() {
+                    counted();
                     add(layout.size() as i64);
                 }
                 p
@@ -2162,6 +2172,7 @@ mod tests {
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
                 let p = unsafe { System.realloc(ptr, layout, new_size) };
                 if !p.is_null() {
+                    counted();
                     add(new_size as i64 - layout.size() as i64);
                 }
                 p
@@ -2174,6 +2185,12 @@ mod tests {
         pub fn watch() {
             BASE.set(Some(LIVE.get()));
             PEAK.set(0);
+            COUNT.set(0);
+        }
+
+        /// The allocations (and reallocations) since [`watch`].
+        pub fn count() -> u64 {
+            COUNT.get()
         }
 
         pub fn stop() -> i64 {
