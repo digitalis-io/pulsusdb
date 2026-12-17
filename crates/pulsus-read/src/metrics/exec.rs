@@ -2954,16 +2954,12 @@ impl MetricsEngine {
     async fn read_labelled(
         &self,
         sql: String,
+        shape: ReadShape,
         rule: ChargeRule,
         budget: &SampleBudget,
         nameless: bool,
     ) -> Result<Labelled, ReadError> {
-        let settings = series_read_settings(
-            self.config.read_max_memory_bytes,
-            self.config.distributed,
-            self.config.skip_unavailable_shards,
-            self.config.max_replica_delay_secs,
-        );
+        let settings = self.read_settings(shape);
         let mut got = Labelled {
             paired: Vec::new(),
             labels: Vec::new(),
@@ -3050,7 +3046,7 @@ impl MetricsEngine {
                 )),
             );
         }
-        let settings = self.sample_settings();
+        let settings = self.read_settings(ReadShape::Samples);
         // Issue #989 step 5.1: each delivered copy is charged, by the one
         // charger made before the drain.
         let mut meter = Meter::new(ChargeRule::PerCopy, budget);
@@ -3160,10 +3156,12 @@ impl MetricsEngine {
         };
         // Issue #989 step 5.1: the read's charge rule, set by its plan.
         let rule = fetch_plan.charge();
+        // Issue #989 step 5.3: and the settings it carries.
+        let shape = fetch_plan.read_shape();
         let series = match fetch_plan {
             SelectorFetchPlan::Empty => Ok(Vec::new()),
             SelectorFetchPlan::Rollup(plan) => {
-                return self.fetch_rollup(sel, *plan, budget, scope).await;
+                return self.fetch_rollup(sel, *plan, shape, budget, scope).await;
             }
             SelectorFetchPlan::Chunks {
                 sqls, labels_by_fp, ..
@@ -3180,7 +3178,7 @@ impl MetricsEngine {
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
-                        let settings = self.sample_settings();
+                        let settings = self.read_settings(shape);
                         fetch_all_concurrently(sqls, |sql| {
                             let settings = &settings;
                             async move {
@@ -3219,7 +3217,7 @@ impl MetricsEngine {
             SelectorFetchPlan::Fallback { sql, info } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
-                let got = self.read_labelled(sql, rule, budget, false).await?;
+                let got = self.read_labelled(sql, shape, rule, budget, false).await?;
                 // Issue #82: the cap is judged on the series IDs the
                 // statement counted (addendum 2, note 5); over it no sample
                 // was read.
@@ -3248,7 +3246,7 @@ impl MetricsEngine {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
-                let got = self.read_labelled(sql, rule, budget, true).await?;
+                let got = self.read_labelled(sql, shape, rule, budget, true).await?;
                 if got.labels.len() as u64 > cap {
                     return Err(ReadError::NamelessSelectorUnresolvable {
                         reason: format!(
@@ -3265,28 +3263,10 @@ impl MetricsEngine {
                 }
                 nameless_series(got)
             }
-            SelectorFetchPlan::Multi {
-                sql,
-                labels_by,
-                nested,
-                ..
-            } => {
+            SelectorFetchPlan::Multi { sql, labels_by, .. } => {
                 // Issue #635 part 3: a read over statement 1 nests the
-                // series tables, so it carries `series_read_settings`.
-                let settings = if nested {
-                    series_read_settings(
-                        self.config.read_max_memory_bytes,
-                        self.config.distributed,
-                        self.config.skip_unavailable_shards,
-                        self.config.max_replica_delay_secs,
-                    )
-                } else {
-                    metrics_read_settings(
-                        self.config.read_max_memory_bytes,
-                        self.config.skip_unavailable_shards,
-                        self.config.max_replica_delay_secs,
-                    )
-                };
+                // series tables; its shape says so.
+                let settings = self.read_settings(shape);
                 // Issue #904 part 4: a merged read groups on its own blocking
                 // thread, all at once, behind the process eval gate.
                 if let (MultiSql::One(_), Some(paired)) = (&sql, read) {
@@ -3727,7 +3707,11 @@ impl MetricsEngine {
             self.limits().text_cap(),
         );
         let rows: Vec<RoutedRow> = self
-            .fetch_charged(sql.clone(), &self.series_settings(), &mut meter)
+            .fetch_charged(
+                sql.clone(),
+                &self.read_settings(ReadShape::Series),
+                &mut meter,
+            )
             .await?;
         let labels = routed_labels_onto(&rows, again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
@@ -3752,6 +3736,7 @@ impl MetricsEngine {
         &self,
         sel: &SelectorSpec,
         plan: RollupFetch,
+        shape: ReadShape,
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<FetchedWithTrace, ReadError> {
@@ -3759,7 +3744,7 @@ impl MetricsEngine {
         let metric_name = concrete_name(sel)?;
         let mut meter = Meter::new(plan.charge(), budget);
         let rows: Vec<RoutedRow> = self
-            .fetch_charged(plan.sql.clone(), &self.series_settings(), &mut meter)
+            .fetch_charged(plan.sql.clone(), &self.read_settings(shape), &mut meter)
             .await?;
         let hist_n = rows
             .iter()
@@ -3889,7 +3874,7 @@ impl MetricsEngine {
                 let mut read = MemRunsRead::default();
                 self.fetch_each_charged::<LabelledPairedRow>(
                     sql,
-                    &self.series_settings(),
+                    &self.read_settings(ReadShape::Series),
                     &mut meter,
                     |row, class| read.row(row, class),
                 )
@@ -3932,7 +3917,7 @@ impl MetricsEngine {
                 };
                 let mut meter = Meter::new(charge, budget);
                 let mut read = super::grouped::RangeRows::default();
-                let settings = self.series_settings();
+                let settings = self.read_settings(ReadShape::Series);
                 let read = match charge {
                     // Issue #904 part 6: statement R inside it; the cap
                     // judged after the stream.
@@ -4005,7 +3990,7 @@ impl MetricsEngine {
 
         // Issue #989 step 5.1: the rule `stage_instant_push` set.
         let mut meter = Meter::new(charge, budget);
-        let settings = self.sample_settings();
+        let settings = self.read_settings(ReadShape::Samples);
         Ok(match push.op {
             GroupedOp::Min | GroupedOp::Max => self
                 .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
@@ -4030,17 +4015,8 @@ impl MetricsEngine {
     /// hydration/discovery dispatch — sample fetches go through
     /// [`Self::fetch_charged`] and [`Self::fetch_each_charged`].
     async fn fetch_rows<R: ChRow>(&self, sql: String) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(sql, &self.sample_settings()).await
-    }
-
-    /// [`series_read_settings`] under this engine's configuration.
-    fn series_settings(&self) -> QuerySettings {
-        series_read_settings(
-            self.config.read_max_memory_bytes,
-            self.config.distributed,
-            self.config.skip_unavailable_shards,
-            self.config.max_replica_delay_secs,
-        )
+        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Samples))
+            .await
     }
 
     /// Issue #989 step 5.1: the in-flight statement probe's token (issue
@@ -4079,15 +4055,6 @@ impl MetricsEngine {
             .await
     }
 
-    /// [`metrics_read_settings`] under this engine's configuration.
-    fn sample_settings(&self) -> QuerySettings {
-        metrics_read_settings(
-            self.config.read_max_memory_bytes,
-            self.config.skip_unavailable_shards,
-            self.config.max_replica_delay_secs,
-        )
-    }
-
     /// [`Self::fetch_rows`] for a series read that nests the label table
     /// (issue #623): the discovery reads and the `info()` cardinality probe
     /// carry [`series_read_settings`]. Never charges the sample budget.
@@ -4095,16 +4062,8 @@ impl MetricsEngine {
         &self,
         sql: String,
     ) -> Result<Vec<R>, ReadError> {
-        self.fetch_rows_with(
-            sql,
-            &series_read_settings(
-                self.config.read_max_memory_bytes,
-                self.config.distributed,
-                self.config.skip_unavailable_shards,
-                self.config.max_replica_delay_secs,
-            ),
-        )
-        .await
+        self.fetch_rows_with(sql, &self.read_settings(ReadShape::Series))
+            .await
     }
 
     /// Delegates to the sealed [`MetricsDispatch::fetch_rows_with`] —
@@ -4691,15 +4650,7 @@ impl MetricsEngine {
             exemplar_thinned_query,
         };
         let t = self.exemplar_tables();
-        let settings = |statement| {
-            exemplar_settings(
-                statement,
-                self.config.read_max_memory_bytes,
-                self.config.distributed,
-                self.config.skip_unavailable_shards,
-                self.config.max_replica_delay_secs,
-            )
-        };
+        let settings = |statement| self.read_settings(ReadShape::Exemplar(statement));
         // Issue #914: C's count decides whether A, T and H are sent.
         self.lead();
         let counts: Vec<super::rows::ExemplarCountRow> = self
@@ -4969,9 +4920,49 @@ fn series_read_settings(
     }
 }
 
+/// Issue #989 step 5.3: which read settings a statement carries (design
+/// part 1 §4.4), set by its shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadShape {
+    /// Nests no series table: `metrics_read_settings`.
+    Samples,
+    /// Nests the series tables: `series_read_settings`.
+    Series,
+    /// An exemplar statement: `exemplar_settings`.
+    Exemplar(ExemplarStatement),
+}
+
+impl MetricsEngine {
+    /// The one place a statement's settings are built from the config,
+    /// by its shape.
+    pub(super) fn read_settings(&self, shape: ReadShape) -> QuerySettings {
+        let c = &self.config;
+        match shape {
+            ReadShape::Samples => metrics_read_settings(
+                c.read_max_memory_bytes,
+                c.skip_unavailable_shards,
+                c.max_replica_delay_secs,
+            ),
+            ReadShape::Series => series_read_settings(
+                c.read_max_memory_bytes,
+                c.distributed,
+                c.skip_unavailable_shards,
+                c.max_replica_delay_secs,
+            ),
+            ReadShape::Exemplar(statement) => exemplar_settings(
+                statement,
+                c.read_max_memory_bytes,
+                c.distributed,
+                c.skip_unavailable_shards,
+                c.max_replica_delay_secs,
+            ),
+        }
+    }
+}
+
 /// The four exemplar statements (issue #501 part 2), for their settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExemplarStatement {
+pub(super) enum ExemplarStatement {
     /// C, the count and window.
     Count,
     /// A, every distinct exemplar, refused past the cap.
@@ -5724,6 +5715,21 @@ enum SelectorFetchPlan {
 }
 
 impl SelectorFetchPlan {
+    /// Issue #989 step 5.3: the one owner of every plan read's shape. A
+    /// read that nests the series tables carries the series settings
+    /// (issue #635 part 3: a fan-out read over statement 1).
+    fn read_shape(&self) -> ReadShape {
+        match self {
+            SelectorFetchPlan::Multi { nested: true, .. }
+            | SelectorFetchPlan::Fallback { .. }
+            | SelectorFetchPlan::Nameless { .. }
+            | SelectorFetchPlan::Rollup(_) => ReadShape::Series,
+            SelectorFetchPlan::Chunks { .. }
+            | SelectorFetchPlan::Multi { nested: false, .. }
+            | SelectorFetchPlan::Empty => ReadShape::Samples,
+        }
+    }
+
     /// Issue #989 step 5.1: how the read's rows are charged. A listed or
     /// fan-out read charges every row; a labelled read its sample rows; a
     /// routed read by its own rule.
@@ -10773,5 +10779,211 @@ mod limits_tests {
             );
         }
         assert!(failures.is_empty(), "T5-7:\n{}", failures.join("\n"));
+    }
+}
+
+/// Issue #989 step 5.3: the settings each statement's shape resolves to.
+#[cfg(test)]
+mod read_settings_tests {
+    use super::super::series::tests::{block, count, metrics_product};
+    use super::*;
+
+    /// An engine over a config with the plan's values.
+    async fn engine(distributed: bool) -> MetricsEngine {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
+        config.read_max_memory_bytes = 1_000;
+        config.skip_unavailable_shards = true;
+        config.max_replica_delay_secs = 30;
+        config.distributed = distributed;
+        MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            config,
+        )
+    }
+
+    /// **T5-10**: each shape resolves to its builder's settings, and to
+    /// the fixed values of the keys that tell the shapes apart.
+    #[tokio::test]
+    async fn t5_10_each_shape_resolves_to_its_settings() {
+        use ExemplarStatement::{Count, Rows, Series, Thinned};
+        let shown = |s: &QuerySettings| format!("{s:?}");
+        let mut failures = Vec::new();
+        for distributed in [false, true] {
+            let e = engine(distributed).await;
+            let mut check = |name: String,
+                             got: QuerySettings,
+                             want: QuerySettings,
+                             keys: &[(&str, Option<&str>)]| {
+                if shown(&got) != shown(&want) {
+                    failures.push(format!(
+                        "{name}: {} against the builder's {}",
+                        shown(&got),
+                        shown(&want)
+                    ));
+                }
+                for (key, value) in keys {
+                    if got.get(key) != *value {
+                        failures.push(format!(
+                            "{name}: `{key}` {:?}, want {value:?}",
+                            got.get(key)
+                        ));
+                    }
+                }
+            };
+            let product = distributed.then_some("local");
+            let common = |extra: &[(&'static str, Option<&'static str>)]| -> Vec<(&'static str, Option<&'static str>)> {
+                let mut keys = vec![
+                    ("max_query_size", Some("8388608")),
+                    ("max_memory_usage", Some("1000")),
+                    ("max_replica_delay_for_distributed_queries", Some("30")),
+                    ("fallback_to_stale_replicas_for_distributed_queries", Some("1")),
+                    ("prefer_localhost_replica", Some("1")),
+                ];
+                keys.extend_from_slice(extra);
+                keys
+            };
+            check(
+                format!("Samples ({distributed})"),
+                e.read_settings(ReadShape::Samples),
+                metrics_read_settings(1_000, true, 30),
+                &common(&[("join_algorithm", None), ("distributed_product_mode", None)]),
+            );
+            check(
+                format!("Series ({distributed})"),
+                e.read_settings(ReadShape::Series),
+                series_read_settings(1_000, distributed, true, 30),
+                &[
+                    common(&[("join_algorithm", Some("hash"))]).as_slice(),
+                    &[("distributed_product_mode", product)],
+                ]
+                .concat(),
+            );
+            for st in [Count, Rows, Thinned, Series] {
+                let bytes = (st != Count).then_some("268435456");
+                let block = if st == Count { "65409" } else { "4096" };
+                let sharding = (distributed && matches!(st, Rows | Series)).then_some("0");
+                check(
+                    format!("Exemplar({st:?}) ({distributed})"),
+                    e.read_settings(ReadShape::Exemplar(st)),
+                    exemplar_settings(st, 1_000, distributed, true, 30),
+                    &common(&[
+                        ("join_algorithm", Some("hash")),
+                        ("distributed_product_mode", product),
+                        ("max_rows_to_group_by", (st == Rows).then_some("100000")),
+                        ("max_result_bytes", bytes),
+                        ("max_block_size", Some(block)),
+                        ("optimize_distributed_group_by_sharding_key", sharding),
+                    ]),
+                );
+            }
+        }
+        assert!(failures.is_empty(), "T5-10:\n{}", failures.join("\n"));
+    }
+
+    /// **T5-12 (d)**: a fan-out read's shape follows whether it nests the
+    /// series tables.
+    #[test]
+    fn t5_12_d_a_fan_out_read_nests_or_not() {
+        let multi = |nested| SelectorFetchPlan::Multi {
+            sql: MultiSql::One(String::new()),
+            labels_by: HashMap::new(),
+            nested,
+            window: (0, 0),
+        };
+        assert_eq!(multi(true).read_shape(), ReadShape::Series);
+        assert_eq!(multi(false).read_shape(), ReadShape::Samples);
+    }
+
+    /// **T5-11**: each settings builder is called only by the one function
+    /// that resolves a shape (and the builders that build on each other);
+    /// the dispatcher computes the sent settings in one function.
+    #[test]
+    fn t5_11_settings_are_chosen_by_shape_in_one_place() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let exec = file("exec.rs");
+        let mut failures = Vec::new();
+        let owners = |names: &[&str]| -> Vec<(usize, usize)> {
+            (0..exec.len())
+                .filter(|&i| {
+                    let l = exec[i]
+                        .trim()
+                        .trim_start_matches("pub(super) ")
+                        .trim_start_matches("pub(crate) ");
+                    names.iter().any(|n| l.starts_with(&format!("fn {n}(")))
+                })
+                .map(|i| (i, i + block(exec, i).len()))
+                .collect()
+        };
+        for (call, allowed) in [
+            (
+                "metrics_read_settings(",
+                &["read_settings", "series_read_settings"][..],
+            ),
+            (
+                "series_read_settings(",
+                &["read_settings", "exemplar_settings"][..],
+            ),
+            ("exemplar_settings(", &["read_settings"][..]),
+        ] {
+            let spans = owners(allowed);
+            for (i, l) in exec.iter().enumerate() {
+                let t = l.trim();
+                if t.starts_with("fn ") || t.starts_with("pub(super) fn ") || t.starts_with("//") {
+                    continue;
+                }
+                if t.contains(call)
+                    && !t.contains(&format!("_{call}"))
+                    && !spans.iter().any(|&(a, b)| i > a && i < b)
+                {
+                    failures.push(format!("exec.rs: `{t}` calls `{call}` outside {allowed:?}"));
+                }
+            }
+        }
+        // Plan §5: every metrics file. The builders are exec.rs's own; no
+        // other file calls them.
+        for (name, lines) in &files {
+            if name == "exec.rs" {
+                continue;
+            }
+            for call in [
+                "metrics_read_settings(",
+                "series_read_settings(",
+                "exemplar_settings(",
+            ] {
+                if count(lines, call) != 0 {
+                    failures.push(format!("{name}: calls `{call}`"));
+                }
+            }
+        }
+        if count(exec, "series_settings(") != 0 {
+            failures.push(format!(
+                "exec.rs: `series_settings(` {}",
+                count(exec, "series_settings(")
+            ));
+        }
+        let dispatch = file("dispatch.rs");
+        if count(dispatch, "charged_bytes_settings") != 0
+            || count(dispatch, "rows_with_settings") != 0
+            || dispatch
+                .iter()
+                .filter(|l| l.contains("fn sent_settings("))
+                .count()
+                != 1
+        {
+            failures.push(
+                "dispatch.rs: the sent settings are not computed by one `fn sent_settings`"
+                    .to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T5-11:\n{}", failures.join("\n"));
     }
 }

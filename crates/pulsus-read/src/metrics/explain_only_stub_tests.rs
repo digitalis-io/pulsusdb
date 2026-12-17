@@ -1992,6 +1992,494 @@ mod split_lookup {
         },
     ];
 
+    // -- issue #989 step 5.3: the settings each statement is sent with ----
+
+    /// Each statement `a` received since `from`, as its URL parameters
+    /// sorted, duplicates kept (review note 1): the settings as sent, after
+    /// the client's own additions. `query_id` and `log_comment` differ per
+    /// run and are left out.
+    fn sent_settings_since(a: &StubServer, from: usize) -> Vec<Vec<(String, String)>> {
+        a.recorded()[from..]
+            .iter()
+            .map(|r| {
+                let mut pairs: Vec<(String, String)> = r
+                    .url_pairs()
+                    .into_iter()
+                    .filter(|(k, _)| k != "query_id" && k != "log_comment")
+                    .collect();
+                pairs.sort();
+                pairs
+            })
+            .collect()
+    }
+
+    /// **T5-12 (a)–(c)**: the settings each statement is sent with, as the
+    /// stub receives them, equal the base's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_12_each_statement_is_sent_its_shapes_settings() {
+        // (a) `m` over 1 h, `m` cached: one listed read.
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let t = tenant(None);
+        let e = engine_over(&a, cache_of(&b, &[("m", 0)], 1_000).await, metrics_config()).await;
+        let from = a.recorded().len();
+        run(&e, &t, "m", &range(T - HOUR, T)).await;
+        let listed = sent_settings_since(&a, from);
+        // (b) E1's fixture: the lookup lists two series, then the listed
+        // read.
+        let a = StubServer::start(Mode::Script(vec![
+            series_rows(&n_series(2)),
+            Reply::Empty(paired_header()),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let from = a.recorded().len();
+        run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+        let lookup = sent_settings_since(&a, from);
+        // (c) E2's over-cap fixture: the lookup lists 257 series, so the
+        // selector reads through today's fallback, its series inside
+        // `IN (SELECT … FROM metric_series …)`.
+        let a = StubServer::start(Mode::Script(vec![
+            series_rows(&n_series(257)),
+            Reply::Empty(paired_header()),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine_over(&a, cache(&b, None, &t).await, metrics_config()).await;
+        let from = a.recorded().len();
+        run(&e, &t, r#"m{job="x"}"#, &thirty_hours()).await;
+        let fallback = sent_settings_since(&a, from);
+        let want = |set: &[&[(&str, &str)]]| -> Vec<Vec<(String, String)>> {
+            set.iter()
+                .map(|pairs| {
+                    let mut v: Vec<(String, String)> = pairs
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
+        assert_eq!(listed, want(T5_12_A), "(a) the listed read");
+        assert_eq!(
+            lookup,
+            want(T5_12_B),
+            "(b) the lookup, then the listed read"
+        );
+        assert_eq!(
+            fallback,
+            want(T5_12_C),
+            "(c) the lookup, then the fallback read"
+        );
+        let has = |pairs: &Vec<(String, String)>, k: &str| pairs.iter().any(|(key, _)| key == k);
+        // The listed read keeps the lag guard and joins nothing.
+        assert!(has(&listed[0], "max_replica_delay_for_distributed_queries"));
+        assert!(!has(&listed[0], "join_algorithm"));
+        // The lookup carries the series settings.
+        assert!(lookup[0].contains(&("join_algorithm".to_string(), "hash".to_string())));
+        // The fallback nests a table read in `IN (…)`: the series settings,
+        // without the lag guard's three.
+        let read = fallback.last().expect("the fallback read");
+        assert!(read.contains(&("join_algorithm".to_string(), "hash".to_string())));
+        for key in [
+            "max_replica_delay_for_distributed_queries",
+            "fallback_to_stale_replicas_for_distributed_queries",
+            "prefer_localhost_replica",
+        ] {
+            assert!(!has(read, key), "(c) the fallback keeps `{key}`");
+        }
+    }
+
+    /// `case` run once through its stubs: each statement's URL parameters,
+    /// as [`sent_settings_since`] reads them.
+    async fn recorded_settings(case: MeterCase) -> (Vec<String>, Vec<Vec<(String, String)>>) {
+        let a = StubServer::start(case.stub);
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
+        let mut e = engine_over(&a, c, metrics_config()).await;
+        if let Some(levels) = case.levels {
+            let slot = LevelSlot::new();
+            slot.set(levels);
+            e = e.with_rollup_levels(Arc::new(slot));
+        }
+        let (from, sent_from) = (a.recorded().len(), a.answered());
+        let expr = pulsus_promql::parse(case.q).expect("parses");
+        let got = e.query(&tenant(None), &expr, &case.p).await;
+        assert!(got.is_ok(), "{}: {got:?}", case.q);
+        (since(&a, sent_from), sent_settings_since(&a, from))
+    }
+
+    /// **T5-12 (e), (f)**: a routed statement (S3-7's routed fixture) and a
+    /// name-less read (S3-10 (c)) are sent the series settings, scoped,
+    /// equal to the base's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_12_e_f_routed_and_name_less_reads_carry_the_series_settings() {
+        let (routed_sql, routed) = recorded_settings(routed_case()).await;
+        let index = nameless_case(
+            empty_of(labelled_header()),
+            r#"{i="1"}"#,
+            range(T - HOUR, T),
+        );
+        let (nameless_sql, nameless) = recorded_settings(index).await;
+        let want = |set: &[&[(&str, &str)]]| -> Vec<Vec<(String, String)>> {
+            set.iter()
+                .map(|pairs| {
+                    let mut v: Vec<(String, String)> = pairs
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .collect()
+        };
+        assert_eq!(routed, want(T5_12_E), "(e) {routed_sql:#?}");
+        assert_eq!(nameless, want(T5_12_F), "(f) {nameless_sql:#?}");
+        let hash = ("join_algorithm".to_string(), "hash".to_string());
+        // The routed statement reads at the level: `metric_samples_720s`.
+        let at = routed_sql
+            .iter()
+            .position(|s| s.contains("metric_samples_720s"))
+            .expect("a routed statement");
+        assert!(
+            routed[at].contains(&hash),
+            "(e) the routed statement's settings"
+        );
+        assert!(
+            nameless.iter().all(|p| p.contains(&hash)),
+            "(f) every name-less statement"
+        );
+    }
+
+    /// T5-12 (e), (f): the base's settings per statement, recorded on
+    /// 48007908 (whose sending code is 5395d7e3's), sorted, `query_id` and
+    /// `log_comment` left out.
+    const T5_12_E: &[&[(&str, &str)]] = &[
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("max_replica_delay_for_distributed_queries", "5"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("prefer_localhost_replica", "1"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("max_replica_delay_for_distributed_queries", "5"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("prefer_localhost_replica", "1"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+    ];
+    const T5_12_F: &[&[(&str, &str)]] = &[&[
+        ("compress", "1"),
+        ("database", "default"),
+        ("default_format", "RowBinaryWithNamesAndTypes"),
+        ("distinct_overflow_mode", "throw"),
+        ("distributed_group_by_no_merge", "0"),
+        ("empty_result_for_aggregation_by_empty_set", "0"),
+        ("enable_parallel_replicas", "0"),
+        ("group_by_overflow_mode", "throw"),
+        ("join_algorithm", "hash"),
+        ("join_overflow_mode", "throw"),
+        ("max_block_size", "65409"),
+        ("max_bytes_before_external_group_by", "0"),
+        ("max_execution_time", "5.000"),
+        ("max_memory_usage", "8589934592"),
+        ("max_parallel_replicas", "1"),
+        ("max_query_size", "8388608"),
+        ("network_compression_method", "lz4"),
+        ("optimize_empty_string_comparisons", "0"),
+        ("optimize_skip_unused_shards", "0"),
+        ("read_overflow_mode", "throw"),
+        ("read_overflow_mode_leaf", "throw"),
+        ("result_overflow_mode", "throw"),
+        ("set_overflow_mode", "throw"),
+        ("skip_unavailable_shards", "0"),
+        (
+            "skip_unavailable_shards_mode",
+            "unavailable_or_table_missing",
+        ),
+        ("sort_overflow_mode", "throw"),
+        ("timeout_overflow_mode", "throw"),
+        ("timeout_overflow_mode_leaf", "throw"),
+        ("transfer_overflow_mode", "throw"),
+    ]];
+
+    /// T5-12: the base's settings per statement (efb99775, whose settings
+    /// are 5395d7e3's), sorted, `query_id` and `log_comment` left out.
+    const T5_12_A: &[&[(&str, &str)]] = &[&[
+        ("compress", "1"),
+        ("database", "default"),
+        ("default_format", "RowBinaryWithNamesAndTypes"),
+        ("distinct_overflow_mode", "throw"),
+        ("distributed_group_by_no_merge", "0"),
+        ("empty_result_for_aggregation_by_empty_set", "0"),
+        ("enable_parallel_replicas", "0"),
+        ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+        ("group_by_overflow_mode", "throw"),
+        ("join_overflow_mode", "throw"),
+        ("max_block_size", "65409"),
+        ("max_bytes_before_external_group_by", "0"),
+        ("max_execution_time", "5.000"),
+        ("max_memory_usage", "8589934592"),
+        ("max_parallel_replicas", "1"),
+        ("max_query_size", "8388608"),
+        ("max_replica_delay_for_distributed_queries", "5"),
+        ("network_compression_method", "lz4"),
+        ("optimize_empty_string_comparisons", "0"),
+        ("optimize_skip_unused_shards", "0"),
+        ("prefer_localhost_replica", "1"),
+        ("read_overflow_mode", "throw"),
+        ("read_overflow_mode_leaf", "throw"),
+        ("result_overflow_mode", "throw"),
+        ("set_overflow_mode", "throw"),
+        ("skip_unavailable_shards", "0"),
+        (
+            "skip_unavailable_shards_mode",
+            "unavailable_or_table_missing",
+        ),
+        ("sort_overflow_mode", "throw"),
+        ("timeout_overflow_mode", "throw"),
+        ("timeout_overflow_mode_leaf", "throw"),
+        ("transfer_overflow_mode", "throw"),
+    ]];
+    const T5_12_B: &[&[(&str, &str)]] = &[
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("max_replica_delay_for_distributed_queries", "5"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("prefer_localhost_replica", "1"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+    ];
+    const T5_12_C: &[&[(&str, &str)]] = &[
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+    ];
+
     // -- issue #989 step 5.1: the in-flight probe holds over the drain ----
 
     /// One routed row, RowBinary-encoded in `routed_header`'s order: arm 3
@@ -4195,4 +4683,223 @@ mod shapes {
             (ShapeKind::FanOut, None)
         );
     }
+}
+
+/// Issue #989 step 5.3 (T5-13): the settings each exemplar statement is
+/// sent with, as the stub receives them.
+mod exemplar_settings {
+    use super::*;
+    use crate::metrics::stub_server::Reply;
+
+    /// A RowBinary length.
+    fn leb(out: &mut Vec<u8>, mut n: usize) {
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+
+    /// **T5-13**: a count of 2 sends the rows statement, and its one row
+    /// sends the series statement; each is sent the base's settings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_13_each_exemplar_statement_is_sent_its_settings() {
+        use super::super::matcher::DataWindow;
+        let w = DataWindow {
+            start_ms: T - 3_600_000,
+            end_ms: T,
+        };
+        let mut count = Vec::new();
+        count.extend_from_slice(&2u64.to_le_bytes());
+        count.extend_from_slice(&(T - 1_000).to_le_bytes());
+        count.extend_from_slice(&(T - 500).to_le_bytes());
+        let mut row = Vec::new();
+        row.extend_from_slice(&9_000_001u128.to_le_bytes());
+        row.extend_from_slice(&(T - 1_000).to_le_bytes());
+        row.extend_from_slice(&1.0f64.to_le_bytes());
+        row.extend_from_slice(&[1u8; 16]);
+        row.extend_from_slice(&[2u8; 8]);
+        leb(&mut row, 2);
+        row.extend_from_slice(b"{}");
+        let a = StubServer::start(Mode::Script(vec![
+            Reply::Rows(
+                vec![("n", "UInt64"), ("lo", "Int64"), ("hi", "Int64")],
+                count,
+            ),
+            Reply::Rows(
+                vec![
+                    ("fingerprint", "UInt128"),
+                    ("unix_milli", "Int64"),
+                    ("value", "Float64"),
+                    ("trace_id", "FixedString(16)"),
+                    ("span_id", "FixedString(8)"),
+                    ("labels", "String"),
+                ],
+                row,
+            ),
+            Reply::Empty(vec![
+                ("fingerprint", "UInt128"),
+                ("series_name", "String"),
+                ("series_labels", "String"),
+            ]),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, &b).await;
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let from = a.recorded().len();
+        let got = e.exemplars(&tenant, &filters("m"), w).await;
+        assert!(got.is_ok(), "{got:?}");
+        let sent: Vec<Vec<(String, String)>> = a.recorded()[from..]
+            .iter()
+            .map(|r| {
+                let mut pairs: Vec<(String, String)> = r
+                    .url_pairs()
+                    .into_iter()
+                    .filter(|(k, _)| k != "query_id" && k != "log_comment")
+                    .collect();
+                pairs.sort();
+                pairs
+            })
+            .collect();
+        let want: Vec<Vec<(String, String)>> = T5_13
+            .iter()
+            .map(|pairs| {
+                let mut v: Vec<(String, String)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect();
+                v.sort();
+                v
+            })
+            .collect();
+        assert_eq!(sent, want, "count, rows and series statements");
+        let has = |i: usize, k: &str| sent[i].iter().any(|(key, _)| key == k);
+        assert!(!has(0, "max_result_bytes"), "the count has no byte ceiling");
+        for key in [
+            "max_rows_to_group_by",
+            "group_by_overflow_mode",
+            "max_result_bytes",
+            "result_overflow_mode",
+            "max_block_size",
+        ] {
+            assert!(has(1, key), "rows: `{key}`");
+        }
+        for key in ["max_result_bytes", "result_overflow_mode", "max_block_size"] {
+            assert!(has(2, key), "series: `{key}`");
+        }
+    }
+
+    /// T5-13: the base's settings per statement (b1b47f06, whose settings
+    /// are 5395d7e3's), sorted, `query_id` and `log_comment` left out.
+    const T5_13: &[&[(&str, &str)]] = &[
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "65409"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "4096"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("max_result_bytes", "268435456"),
+            ("max_rows_to_group_by", "100000"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+        &[
+            ("compress", "1"),
+            ("database", "default"),
+            ("default_format", "RowBinaryWithNamesAndTypes"),
+            ("distinct_overflow_mode", "throw"),
+            ("distributed_group_by_no_merge", "0"),
+            ("empty_result_for_aggregation_by_empty_set", "0"),
+            ("enable_parallel_replicas", "0"),
+            ("group_by_overflow_mode", "throw"),
+            ("join_algorithm", "hash"),
+            ("join_overflow_mode", "throw"),
+            ("max_block_size", "4096"),
+            ("max_bytes_before_external_group_by", "0"),
+            ("max_execution_time", "5.000"),
+            ("max_memory_usage", "8589934592"),
+            ("max_parallel_replicas", "1"),
+            ("max_query_size", "8388608"),
+            ("max_result_bytes", "268435456"),
+            ("network_compression_method", "lz4"),
+            ("optimize_empty_string_comparisons", "0"),
+            ("optimize_skip_unused_shards", "0"),
+            ("read_overflow_mode", "throw"),
+            ("read_overflow_mode_leaf", "throw"),
+            ("result_overflow_mode", "throw"),
+            ("set_overflow_mode", "throw"),
+            ("skip_unavailable_shards", "0"),
+            (
+                "skip_unavailable_shards_mode",
+                "unavailable_or_table_missing",
+            ),
+            ("sort_overflow_mode", "throw"),
+            ("timeout_overflow_mode", "throw"),
+            ("timeout_overflow_mode_leaf", "throw"),
+            ("transfer_overflow_mode", "throw"),
+        ],
+    ];
 }

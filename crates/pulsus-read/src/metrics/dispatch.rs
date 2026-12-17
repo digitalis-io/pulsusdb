@@ -287,19 +287,10 @@ fn scoped(sql: &str, settings: &QuerySettings) -> QuerySettings {
         .fold(settings.clone(), |s, key| s.without(key))
 }
 
-/// The settings `fetch_rows_with` sends `sql` with: `settings` scoped by
-/// [`one_table_per_access`] and tagged with the request's `log_comment`.
-pub(crate) fn rows_with_settings(
-    sql: &str,
-    settings: &QuerySettings,
-    log_comment: Option<&str>,
-) -> QuerySettings {
-    tag(scoped(sql, settings), log_comment)
-}
-
-/// The settings `fetch_rows_charged_bytes` sends `sql` with, as
-/// [`rows_with_settings`].
-pub(crate) fn charged_bytes_settings(
+/// The settings every dispatch entry sends `sql` with (issue #989 step
+/// 5.3, the one function): `settings` scoped by [`one_table_per_access`]
+/// and tagged with the request's `log_comment`.
+pub(crate) fn sent_settings(
     sql: &str,
     settings: &QuerySettings,
     log_comment: Option<&str>,
@@ -512,7 +503,7 @@ mod leaf {
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
+            let settings = &super::sent_settings(&sql, settings, self.log_comment.as_deref());
             self.client
                 .query_stream::<R>(&sql, settings)
                 .await
@@ -539,8 +530,7 @@ mod leaf {
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings =
-                &super::charged_bytes_settings(&sql, settings, self.log_comment.as_deref());
+            let settings = &super::sent_settings(&sql, settings, self.log_comment.as_deref());
             let stream: ChRowStream<'_, R> = self
                 .client
                 .query_stream::<R>(&sql, settings)
@@ -1517,13 +1507,7 @@ mod tests {
                 one_table,
                 "({case}) the classifier"
             );
-            for (step, sent) in [
-                ("fetch_rows_with", rows_with_settings(sql, &base, Some("c"))),
-                (
-                    "fetch_rows_charged_bytes",
-                    charged_bytes_settings(sql, &base, Some("c")),
-                ),
-            ] {
+            for (step, sent) in [("sent_settings", sent_settings(sql, &base, Some("c")))] {
                 assert_eq!(sent.get("log_comment"), Some("c"), "({case}) {step}");
                 for (key, value) in KEYS {
                     let want = if one_table { Some(value) } else { None };
@@ -1560,7 +1544,7 @@ mod tests {
         assert!(one_table_per_access(&sql), "{sql}");
         // The settings step every metrics read goes through keeps the
         // three lag guard settings on it.
-        let sent = rows_with_settings(
+        let sent = sent_settings(
             &sql,
             &crate::metrics::exec::lag_guard(QuerySettings::new(), 7),
             Some("c"),
