@@ -222,21 +222,38 @@ pub(crate) fn table_read<'a>(
 }
 
 impl TableRead<'_> {
-    /// TESTS-FIRST STUB.
+    /// The read's `FROM` target: `metric_samples`, `metric_hist_samples AS hs`.
     pub(crate) fn from(&self) -> impl std::fmt::Display + '_ {
-        let _ = (self.table, self.alias, &self.lit.0);
-        ""
+        std::fmt::from_fn(move |f| match self.alias {
+            Some(alias) => write!(f, "{} AS {alias}", self.table),
+            None => f.write_str(self.table),
+        })
     }
 
-    /// TESTS-FIRST STUB.
+    /// The read's tenant predicate: `org_id = 't2'`, `hs.org_id = 't2'`.
     pub(crate) fn org(&self) -> impl std::fmt::Display + '_ {
-        ""
+        std::fmt::from_fn(move |f| match self.alias {
+            Some(alias) => write!(f, "{alias}.org_id = {}", self.lit.0),
+            None => write!(f, "org_id = {}", self.lit.0),
+        })
     }
 }
 
-/// TESTS-FIRST STUB: a statement text.
+/// A statement text at its exact length: one counting pass over `args`,
+/// then one allocation.
 pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
-    std::fmt::format(args)
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = std::fmt::write(&mut count, args);
+    let mut text = String::with_capacity(count.0);
+    let _ = std::fmt::write(&mut text, args);
+    text
 }
 
 /// Shared build markers (design part 1 §4.5): stored once for every

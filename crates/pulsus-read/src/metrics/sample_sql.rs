@@ -61,31 +61,38 @@ pub fn names_predicate(metric_names: &[String]) -> String {
 }
 
 /// `unix_milli > A AND unix_milli <= B` — left-open right-closed, always.
+/// At its exact length.
 pub fn window_predicate(lower_excl_ms: i64, upper_incl_ms: i64) -> String {
-    format!("unix_milli > {lower_excl_ms} AND unix_milli <= {upper_incl_ms}")
+    super::sql_text(format_args!(
+        "{}",
+        sample_window((lower_excl_ms, upper_incl_ms))
+    ))
 }
 
-/// TESTS-FIRST STUB: the raw sample window.
+/// Issue #989 step 6.1: the one writer of the raw sample window,
+/// `unix_milli > {lo} AND unix_milli <= {hi}`.
 pub fn sample_window((lo, hi): (i64, i64)) -> impl std::fmt::Display {
-    let _ = (lo, hi);
-    ""
+    std::fmt::from_fn(move |f| write!(f, "unix_milli > {lo} AND unix_milli <= {hi}"))
 }
 
-/// `unix_milli > a AND unix_milli <= b` for one interval; for more,
-/// `((unix_milli > a1 AND unix_milli <= b1) OR (unix_milli > a2 AND
-/// unix_milli <= b2))`; `0` for none (issue #18).
+/// The window for one interval; for more, `((w1) OR (w2) …)`; `0` for none
+/// (issue #18). At its exact length.
 pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
-    let one = |&(a, b): &(i64, i64)| format!("unix_milli > {a} AND unix_milli <= {b}");
     match within {
         [] => "0".to_string(),
-        [x] => one(x),
-        many => format!(
+        [one] => super::sql_text(format_args!("{}", sample_window(*one))),
+        many => super::sql_text(format_args!(
             "({})",
-            many.iter()
-                .map(|x| format!("({})", one(x)))
-                .collect::<Vec<_>>()
-                .join(" OR ")
-        ),
+            std::fmt::from_fn(|f| {
+                for (k, w) in many.iter().enumerate() {
+                    if k > 0 {
+                        f.write_str(" OR ")?;
+                    }
+                    write!(f, "({})", sample_window(*w))?;
+                }
+                Ok(())
+            })
+        )),
     }
 }
 

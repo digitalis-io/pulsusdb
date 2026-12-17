@@ -43,9 +43,9 @@ use pulsus_model::{FpLiteral, Tenant};
 
 use crate::logql::escape::ch_string;
 
-use super::TenantSql;
 use super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
 use super::series_where::{Lookup, SeriesTables, SeriesWhere};
+use super::{TenantLit, sql_text, table_read};
 
 /// `metric_name = '<name>'`: one metric's scope on the lookup (issue #623).
 fn name_scope(metric_name: &str) -> String {
@@ -117,14 +117,17 @@ pub fn label_index_build_query(
     lower_bound_ms: i64,
     now_ms: i64,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(labels_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, metric_name, last_seen AS bucket_ms, labels\n\
-         FROM {labels_table}\n\
-         WHERE org_id = {}\n\
+         FROM {}\n\
+         WHERE {}\n\
          \x20 AND last_seen >= {lower_bound_ms}\n\
          \x20 AND first_seen <= {now_ms}",
-        tenant.sql_literal()
-    )
+        r.from(),
+        r.org()
+    ))
 }
 
 /// The label cache's feed (issue #880, `super::refresh`): the series
@@ -141,16 +144,18 @@ pub fn label_index_feed_query(
     fresh_from_ms: i64,
     settled_to_ms: i64,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(landing_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, metric_name, unix_milli AS bucket_ms, labels\n\
-         FROM {landing_table}\n\
+         FROM {}\n\
          WHERE kind = 2\n\
-         \x20 AND org_id = {}\n\
+         \x20 AND {}\n\
          \x20 AND received_ms >= {from_ms}\n\
          \x20 AND (if(kind = 2, intDiv(received_ms, 60000), 0) >= {}\n\
          \x20   OR (if(kind = 2, intDiv(received_ms, 60000), 0) >= {} AND if(kind = 2, intDiv(received_ms, 60000), 0) <= {}))\n\x20 AND (received_ms >= {fresh_from_ms} OR received_ms < {settled_to_ms})",
-        tenant.sql_literal(), fresh_from_ms / 60_000, from_ms / 60_000, (settled_to_ms - 1) / 60_000
-    )
+        r.from(), r.org(), fresh_from_ms / 60_000, from_ms / 60_000, (settled_to_ms - 1) / 60_000
+    ))
 }
 
 /// Statement 1 (issue #623): the IDs of `metric_name`'s series that
@@ -233,12 +238,14 @@ pub fn series_labels_by_fingerprint(
     metric_names: &[String],
     ids_sql: &str,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(labels_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
          FROM (\n\
          \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-         \x20 FROM {labels_table}\n\
-         \x20 WHERE org_id = {}\n\
+         \x20 FROM {}\n\
+         \x20 WHERE {}\n\
          \x20   AND {}\n\
          \x20   AND fingerprint IN (\n\
          {ids_sql}\n\
@@ -246,9 +253,10 @@ pub fn series_labels_by_fingerprint(
          )\n\
          GROUP BY fingerprint\n\
          ORDER BY metric_name, fingerprint",
-        tenant.sql_literal(),
+        r.from(),
+        r.org(),
         names_scope(metric_names),
-    )
+    ))
 }
 
 /// Issue #32's discovery query, statement 2 (issue #623): `fingerprint,
@@ -359,21 +367,24 @@ pub(super) fn nameless_series_labels(
     ids_sql: &str,
     cap: u64,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(labels_table, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
          FROM (\n\
          \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-         \x20 FROM {labels_table}\n\
-         \x20 WHERE org_id = {}\n\
+         \x20 FROM {}\n\
+         \x20 WHERE {}\n\
          \x20   AND fingerprint IN (\n\
          {ids_sql}\n\
          \x20   )\n\
          )\n\
          GROUP BY fingerprint\n\
          LIMIT {}",
-        tenant.sql_literal(),
+        r.from(),
+        r.org(),
         cap.saturating_add(1)
-    )
+    ))
 }
 
 /// Issue #579 part 3: the IDs of the series a selector with no concrete
@@ -543,29 +554,39 @@ pub fn metadata_query(
     limit: Option<usize>,
     limit_per_metric: Option<i64>,
 ) -> String {
-    let org = tenant.sql_literal();
-    let name = metric.map(|n| format!(" AND metric_name = {}", ch_string(n)));
-    let mut sql = format!(
-        "SELECT metric_name, metric_type, help, unit\nFROM {metadata_table}\nWHERE org_id = {org}"
-    );
-    if let Some(name) = &name {
-        sql.push_str(&format!("\n {name}"));
-    }
-    if let Some(n) = limit {
-        sql.push_str(&format!(
-            "\n  AND metric_name IN (SELECT metric_name FROM {metadata_table} WHERE org_id = {org}{} \
+    let lit = TenantLit::of(tenant);
+    let r = table_read(metadata_table, None, &lit);
+    let name = metric.map(ch_string);
+    let name = name.as_deref();
+    let scope = std::fmt::from_fn(|f| match name {
+        Some(name) => write!(f, " AND metric_name = {name}"),
+        None => Ok(()),
+    });
+    let named = std::fmt::from_fn(|f| match name {
+        Some(_) => write!(f, "\n {scope}"),
+        None => Ok(()),
+    });
+    let limited = std::fmt::from_fn(|f| match limit {
+        Some(n) => write!(
+            f,
+            "\n  AND metric_name IN (SELECT metric_name FROM {} WHERE {}{scope} \
              GROUP BY metric_name ORDER BY metric_name LIMIT {n})",
-            name.as_deref().unwrap_or("")
-        ));
-    }
-    sql.push_str(
-        "\nGROUP BY metric_name, metric_type, help, unit\n\
-         ORDER BY metric_name, metric_type, help, unit",
-    );
-    if let Some(k) = limit_per_metric.filter(|k| *k > 0) {
-        sql.push_str(&format!("\nLIMIT {k} BY metric_name"));
-    }
-    sql
+            r.from(),
+            r.org()
+        ),
+        None => Ok(()),
+    });
+    let per_metric = std::fmt::from_fn(|f| match limit_per_metric.filter(|k| *k > 0) {
+        Some(k) => write!(f, "\nLIMIT {k} BY metric_name"),
+        None => Ok(()),
+    });
+    sql_text(format_args!(
+        "SELECT metric_name, metric_type, help, unit\nFROM {}\nWHERE {}{named}{limited}\n\
+         GROUP BY metric_name, metric_type, help, unit\n\
+         ORDER BY metric_name, metric_type, help, unit{per_metric}",
+        r.from(),
+        r.org()
+    ))
 }
 
 /// Issue #501 part 2: the tables the four exemplar statements name —
@@ -618,18 +639,20 @@ pub(super) fn exemplar_count_query(
     filters: &[DiscoveryFilter],
     window: DataWindow,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(t.exemplars, None, &lit);
+    sql_text(format_args!(
         "SELECT count() AS n, min(unix_milli) AS lo, max(unix_milli) AS hi\n\
          FROM {}\n\
-         WHERE org_id = {}\n\
+         WHERE {}\n\
          \x20 AND unix_milli >= {} AND unix_milli <= {}\n\
          \x20 AND ({})",
-        t.exemplars,
-        tenant.sql_literal(),
+        r.from(),
+        r.org(),
         window.start_ms,
         window.end_ms,
         exemplar_selection(tenant, t, filters, window)
-    )
+    ))
 }
 
 /// Statement A (issue #501 part 2): every distinct exemplar of the selected
@@ -644,20 +667,22 @@ pub(super) fn exemplar_rows_query(
     lo: i64,
     hi: i64,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(t.exemplars, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          FROM {}\n\
-         WHERE org_id = {}\n\
+         WHERE {}\n\
          \x20 AND unix_milli >= {lo} AND unix_milli <= {hi}\n\
          \x20 AND ({})\n\
          GROUP BY fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          ORDER BY fingerprint, unix_milli, value, trace_id, span_id, labels\n\
          LIMIT {}",
-        t.exemplars,
-        tenant.sql_literal(),
+        r.from(),
+        r.org(),
         exemplar_selection(tenant, t, filters, window),
         super::exemplars::EXEMPLAR_SENTINEL_ROW
-    )
+    ))
 }
 
 /// Statement T (issue #501 part 2): per epoch-aligned slice of `w` ms in
@@ -673,25 +698,27 @@ pub(super) fn exemplar_thinned_query(
     hi: i64,
     w: i64,
 ) -> String {
-    format!(
+    let lit = TenantLit::of(tenant);
+    let r = table_read(t.exemplars, None, &lit);
+    sql_text(format_args!(
         "SELECT e.1 AS fingerprint, e.2 AS unix_milli, e.3 AS value, e.4 AS trace_id, e.5 AS span_id, e.6 AS labels\n\
          FROM (\n\
          \x20 SELECT intDiv(unix_milli, {w}) AS slice,\n\
          \x20        argMin(tuple(fingerprint, unix_milli, value, trace_id, span_id, labels),\n\
          \x20               tuple(-value, unix_milli, fingerprint, trace_id, span_id, labels)) AS e\n\
          \x20 FROM {}\n\
-         \x20 WHERE org_id = {}\n\
+         \x20 WHERE {}\n\
          \x20   AND unix_milli >= {lo} AND unix_milli <= {hi}\n\
          \x20   AND ({})\n\
          \x20 GROUP BY slice\n\
          \x20 ORDER BY slice\n\
          \x20 LIMIT {}\n\
          )",
-        t.exemplars,
-        tenant.sql_literal(),
+        r.from(),
+        r.org(),
         exemplar_selection(tenant, t, filters, window),
         super::exemplars::EXEMPLAR_ANSWER_CAP
-    )
+    ))
 }
 
 /// Statement H (issue #501 part 2): the name and label set of each series
@@ -704,23 +731,27 @@ pub(super) fn exemplar_series_query(tenant: &Tenant, t: ExemplarTables<'_>, fps:
         "SELECT toUInt128(arrayJoin(splitByChar(',', {})))",
         ch_string(fps)
     );
-    let org = tenant.sql_literal();
-    format!(
+    let lit = TenantLit::of(tenant);
+    let labels = table_read(t.ids.labels, None, &lit);
+    let series = table_read(t.ids.series, None, &lit);
+    sql_text(format_args!(
         "SELECT fingerprint, any(metric_name) AS series_name, any(labels) AS series_labels\n\
-         FROM {labels}\n\
-         WHERE org_id = {org}\n\
+         FROM {labels_from}\n\
+         WHERE {labels_org}\n\
          \x20 AND metric_name {in_} (\n\
          \x20   SELECT DISTINCT metric_name\n\
-         \x20   FROM {series}\n\
-         \x20   WHERE org_id = {org}\n\
+         \x20   FROM {series_from}\n\
+         \x20   WHERE {series_org}\n\
          \x20     AND fingerprint IN ({ids})\n\
          \x20 )\n\
          \x20 AND fingerprint IN ({ids})\n\
          GROUP BY fingerprint",
-        labels = t.ids.labels,
-        series = t.ids.series,
+        labels_from = labels.from(),
+        labels_org = labels.org(),
+        series_from = series.from(),
+        series_org = series.org(),
         in_ = t.global_in(),
-    )
+    ))
 }
 
 #[cfg(test)]

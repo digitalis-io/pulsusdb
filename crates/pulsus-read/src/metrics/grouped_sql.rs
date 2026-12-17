@@ -1500,22 +1500,40 @@ enum Layout {
     Inline,
 }
 
-/// TESTS-FIRST STUB: one side's histogram samples in its window.
+/// Issue #989 step 6.1: one side's histogram samples in its window: the
+/// one writer of that window and filter.
 fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> String {
-    let _ = (window, series, layout);
-    String::new()
+    let sep = match layout {
+        Layout::Line => "\n             AND ",
+        Layout::Inline => " AND ",
+    };
+    crate::metrics::sql_text(format_args!(
+        "{}{sep}{}",
+        sample_sql::sample_window(window),
+        series.filter(false)
+    ))
 }
 
-/// TESTS-FIRST STUB: the membership condition of the joined member read.
+/// Issue #989 step 6.1: the membership condition of the joined member
+/// read: `metric_name = …\n            AND ` when `name` (already quoted) is
+/// given, then `fingerprint IN (\n{ids_sql}\n            )`.
 fn members_in<'a>(name: Option<&'a str>, ids_sql: &'a str) -> impl std::fmt::Display + 'a {
-    let _ = (name, ids_sql);
-    ""
+    std::fmt::from_fn(move |f| {
+        if let Some(name) = name {
+            write!(f, "metric_name = {name}\n            AND ")?;
+        }
+        write!(f, "fingerprint IN (\n{ids_sql}\n            )")
+    })
 }
 
-/// TESTS-FIRST STUB: the two sides' histogram condition, in written order.
+/// Issue #989 step 6.1: the two sides' histogram condition, sides in
+/// written order: `(({lhs}) OR ({rhs}))`.
 fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
-    let _ = (lhs, rhs);
-    String::new()
+    crate::metrics::sql_text(format_args!(
+        "(({}) OR ({}))",
+        hist_window(lhs.window, &lhs.series, Layout::Inline),
+        hist_window(rhs.window, &rhs.series, Layout::Inline)
+    ))
 }
 
 /// `unix_milli > lo AND unix_milli <= hi AND fingerprint IN (ids)`: one

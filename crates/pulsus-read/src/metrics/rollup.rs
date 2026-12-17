@@ -726,17 +726,25 @@ pub(crate) fn hist_n<'a>(read: super::TableRead<'a>, parts: &'a str) -> HistN<'a
 }
 
 impl std::fmt::Display for HistN<'_> {
-    /// TESTS-FIRST STUB.
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let _ = (&self.read, self.parts);
-        Ok(())
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ifNull((SELECT count() FROM {} WHERE {} AND ({})), 0) AS hist_n",
+            self.read.from(),
+            self.read.org(),
+            self.parts
+        )
     }
 }
 
-/// TESTS-FIRST STUB: the count's alternatives, `own` then `others`.
+/// The count's alternatives: `own` then `others`, joined by ` OR `; `None`
+/// when both are empty. At its exact length (`join`).
 pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String> {
-    let _ = (own, others);
-    None
+    if own.is_empty() && others.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = own.iter().chain(others).copied().collect();
+    Some(parts.join(" OR "))
 }
 
 pub fn hist_part(series: &str, (rlo, rhi): (i64, i64)) -> String {
