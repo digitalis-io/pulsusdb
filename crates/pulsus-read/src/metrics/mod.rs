@@ -84,6 +84,7 @@
 //! #30 — see the architecture.md §5.2 amendment for both roles stated
 //! explicitly).
 
+mod charge;
 pub mod compile;
 mod compiled;
 mod dispatch;

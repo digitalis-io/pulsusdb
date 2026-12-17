@@ -49,6 +49,7 @@ use pulsus_clickhouse::{ChError, QuerySettings};
 use pulsus_promql::PromqlError;
 
 use crate::logql::error::{ReadError, TooBroadReason};
+#[cfg(test)]
 use crate::metrics::exec::SampleBudget;
 use crate::metrics::exemplars::{AnswerBudget, EXEMPLAR_ANSWER_BYTES};
 
@@ -333,10 +334,10 @@ mod leaf {
 
     use crate::logql::error::ReadError;
     use crate::logql::exec::escape_query_placeholders;
-    use crate::metrics::exec::SampleBudget;
+    use crate::metrics::charge::{InFlight, Meter, Metered};
 
     use super::{
-        Drained, drain_charged, drain_charged_bytes, map_exemplar_read_error,
+        Drained, drain_charged, drain_charged_bytes, drain_each, map_exemplar_read_error,
         map_metrics_read_error,
     };
     use crate::metrics::exemplars::AnswerBudget;
@@ -445,56 +446,77 @@ mod leaf {
             &self,
             sql: String,
             settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
         ) -> Result<Vec<R>, ReadError> {
-            self.fetch_rows_charging(sql, settings, budget, |_| true)
-                .await
+            let stream = self.stream::<R>(sql, settings).await?;
+            let mut out = Vec::new();
+            drain_each(stream, self.read_max_memory_bytes, |row| {
+                out.push(row);
+                Ok(())
+            })
+            .await?;
+            Ok(out)
         }
 
-        /// Issue #810: [`Self::fetch_rows_with`], charging `budget` only for
-        /// the rows `charge` accepts: a routed statement's labels and
-        /// `hist_n` rows are series hydration, never charged.
-        pub(crate) async fn fetch_rows_charging<R: ChRow>(
+        /// Issue #989 step 5.1: one charged statement, its rows collected.
+        /// `meter` charges each row by the statement's rule as it arrives
+        /// ([`drain_charged`]); `in_flight` is held until the drain ends.
+        pub(crate) async fn fetch_rows_charged<R: ChRow + Metered>(
             &self,
             sql: String,
             settings: &QuerySettings,
-            budget: Option<&SampleBudget>,
-            charge: impl Fn(&R) -> bool,
+            in_flight: InFlight<'_>,
+            meter: &mut Meter<'_>,
         ) -> Result<Vec<R>, ReadError> {
-            let sql = escape_query_placeholders(&sql);
-            if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-                return Err(ReadError::QueryTooBroad(reason));
-            }
-            let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            drain_charged(stream, budget, self.read_max_memory_bytes, charge).await
+            let mut out = Vec::new();
+            self.fetch_each_charged(sql, settings, in_flight, meter, |row, _| {
+                out.push(row);
+                Ok(())
+            })
+            .await?;
+            Ok(out)
         }
 
-        /// Issue #904 part 4: each row is handed to `each` as it is
-        /// decoded, with no `Vec` of the rows. Both `ChError` seams go
-        /// through `map_metrics_read_error`, as in
-        /// [`Self::fetch_rows_charging`]. The caller charges the budget.
-        pub(crate) async fn fetch_rows_each<R: ChRow>(
+        /// Issue #989 step 5.1: one charged statement, each row handed to
+        /// `each` with its class as it is decoded (issue #904 part 4), with
+        /// no `Vec` of the rows.
+        pub(crate) async fn fetch_each_charged<R: ChRow + Metered>(
             &self,
             sql: String,
             settings: &QuerySettings,
-            each: impl FnMut(R) -> Result<(), ReadError>,
+            // Held, not read, until the drain ends: it drops with this
+            // future, in place.
+            #[cfg_attr(not(test), allow(unused_variables))] in_flight: InFlight<'_>,
+            meter: &mut Meter<'_>,
+            each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
+            let stream = self.stream::<R>(sql, settings).await?;
+            // Tests only: the drain's rows count for the statement's probe
+            // until `in_flight` drops, here at the end, or with this future
+            // if it is cancelled. It is not moved after this.
+            #[cfg(test)]
+            crate::metrics::charge::taken::register_drain(
+                &in_flight,
+                std::ptr::from_ref(meter.budget()) as usize,
+            );
+            drain_charged(stream, meter, self.read_max_memory_bytes, each).await
+        }
+
+        /// The statement's text checked, its settings and `log_comment`
+        /// set, and its stream opened, the dispatch's error mapped.
+        async fn stream<R: ChRow>(
+            &self,
+            sql: String,
+            settings: &QuerySettings,
+        ) -> Result<ChRowStream<'_, R>, ReadError> {
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
             let settings = &super::rows_with_settings(&sql, settings, self.log_comment.as_deref());
-            let stream: ChRowStream<'_, R> = self
-                .client
+            self.client
                 .query_stream::<R>(&sql, settings)
                 .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))?;
-            super::drain_each(stream, self.read_max_memory_bytes, each).await
+                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))
         }
 
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
@@ -537,8 +559,8 @@ mod leaf {
     }
 }
 
-/// Drains one statement's row stream, charging `budget` **per row as
-/// rows arrive**, and returns the rows.
+/// Drains one statement's row stream, charging the budget **per row as
+/// rows arrive**.
 ///
 /// # Why this is a named function and not four lines inside the dispatch
 ///
@@ -572,26 +594,30 @@ mod leaf {
 /// a row that did not arrive did not cost us memory — and is what makes
 /// the cap-at-charge and one-below readings differ rather than both
 /// answering the budget.
+///
+/// Issue #989 step 5.1: the one charged drain. Per row, in issue #138's
+/// order: the row's error is mapped first, so a row that did not arrive is
+/// not charged; then the row's class is taken from `meter`, which charges
+/// where the statement's rule says; then `each` stores it. The caller owns
+/// `meter` and reads it after the drain.
 pub(crate) async fn drain_charged<R, S>(
     mut stream: S,
-    budget: Option<&SampleBudget>,
+    meter: &mut super::charge::Meter<'_>,
     read_max_memory_bytes: u64,
-    charge: impl Fn(&R) -> bool,
-) -> Result<Vec<R>, ReadError>
+    mut each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
+) -> Result<(), ReadError>
 where
+    R: super::charge::Metered,
     S: futures::Stream<Item = Result<R, ChError>> + Unpin,
 {
-    let mut out = Vec::new();
     while let Some(row) = stream.next().await {
         let row = row.map_err(|e| map_metrics_read_error(e, read_max_memory_bytes))?;
-        if let Some(b) = budget
-            && charge(&row)
-        {
-            b.charge_one().map_err(ReadError::QueryTooBroad)?;
-        }
-        out.push(row);
+        let class = row.take(meter)?;
+        #[cfg(test)]
+        super::charge::taken::row(std::ptr::from_ref(meter.budget()) as usize);
+        each(row, class)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Issue #904 part 6: hands each row of `stream` to `each` as it is
@@ -747,10 +773,51 @@ mod tests {
     /// the server exception, because the loop never consults the budget
     /// before the stream fails. The previous two-statement test stayed
     /// green under that mutation, which is why this one exists.
+    /// **T5-3** (issue #989 step 5.1): a row type the tests charge under
+    /// `Every`, once a row.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct TestRow(u32);
+
+    impl super::super::charge::Metered for TestRow {
+        type Class = ();
+        fn take(&self, meter: &mut super::super::charge::Meter<'_>) -> Result<(), ReadError> {
+            match meter.rule() {
+                super::super::charge::ChargeRule::Every => meter
+                    .budget()
+                    .charge_one()
+                    .map_err(ReadError::QueryTooBroad),
+                rule => panic!("TestRow takes `Every`, not {rule:?}"),
+            }
+        }
+    }
+
+    /// [`rows_then_error`] as [`TestRow`]s.
+    fn test_rows_then_error(
+        rows: usize,
+    ) -> impl futures::Stream<Item = Result<TestRow, ChError>> + Unpin {
+        futures::stream::StreamExt::map(rows_then_error(rows), |r| r.map(TestRow))
+    }
+
+    /// Drains `stream` under `Every` against a budget of `cap`.
+    async fn drain_every(
+        stream: impl futures::Stream<Item = Result<TestRow, ChError>> + Unpin,
+        budget: &SampleBudget,
+    ) -> Result<Vec<TestRow>, ReadError> {
+        let mut meter =
+            super::super::charge::Meter::new(super::super::charge::ChargeRule::Every, budget);
+        let mut out = Vec::new();
+        drain_charged(stream, &mut meter, TEST_READ_MEM, |row, ()| {
+            out.push(row);
+            Ok(())
+        })
+        .await?;
+        Ok(out)
+    }
+
     #[tokio::test]
     async fn the_budget_refuses_mid_statement_before_a_later_row_fails() {
         let budget = SampleBudget::new(2);
-        let err = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true)
+        let err = drain_every(test_rows_then_error(3), &budget)
             .await
             .expect_err("a cap below the rows must refuse");
         match err {
@@ -770,7 +837,7 @@ mod tests {
     #[tokio::test]
     async fn a_cap_equal_to_the_rows_admits_them_and_the_streams_error_surfaces() {
         let budget = SampleBudget::new(3);
-        let err = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true)
+        let err = drain_every(test_rows_then_error(3), &budget)
             .await
             .expect_err("the stream ends in an error");
         // Both refusals are `QueryTooBroad`; the REASON is what separates
@@ -792,7 +859,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_row_is_not_charged() {
         let budget = SampleBudget::new(3);
-        let _ = drain_charged(rows_then_error(3), Some(&budget), TEST_READ_MEM, |_| true).await;
+        let _ = drain_every(test_rows_then_error(3), &budget).await;
         // Three admitted, none spent on the failure: the fourth charge is
         // the first to breach.
         assert!(
@@ -801,15 +868,98 @@ mod tests {
         );
     }
 
-    /// With no budget the loop drains to the stream's end and charges
-    /// nothing — the probe/hydration/discovery dispatches' shape.
+    /// The uncharged loop returns every row and charges nothing — the
+    /// probe/hydration/discovery dispatches' shape.
     #[tokio::test]
     async fn an_uncharged_drain_returns_every_row() {
         let rows: Vec<Result<u32, ChError>> = (0..5u32).map(Ok).collect();
-        let got = drain_charged(futures::stream::iter(rows), None, TEST_READ_MEM, |_| true)
+        let mut got = Vec::new();
+        drain_each(futures::stream::iter(rows), TEST_READ_MEM, |r| {
+            got.push(r);
+            Ok(())
+        })
+        .await
+        .expect("a clean stream");
+        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+    }
+
+    /// A range row for T5-6: a value, or a sentinel by its key.
+    fn range_row(key: &str, agg: f64) -> super::super::grouped_rows::RangeAggRow {
+        super::super::grouped_rows::RangeAggRow {
+            gid: if key.is_empty() {
+                vec![("job".to_string(), "x".to_string())]
+            } else {
+                vec![(String::new(), key.to_string())]
+            },
+            gi: 0,
+            agg: Some(agg),
+        }
+    }
+
+    /// **T5-6** (issue #989 step 5.1): statement R's range rows drained
+    /// through the one charged drain, as the range completion uses it: the
+    /// caller's meter holds the series count after the drain, and `finish`
+    /// judges from it.
+    #[tokio::test]
+    async fn t5_6_the_range_completion_reads_the_drains_meter() {
+        use super::super::charge::{ChargeRule, Meter};
+        use super::super::grouped::RangeRows;
+        // A histogram sentinel's key is empty; the series sentinel's
+        // `series`.
+        let hist = || {
+            let mut r = range_row("", 2.0);
+            r.gid = vec![(String::new(), String::new())];
+            r
+        };
+        let cases: [(&str, Vec<super::super::grouped_rows::RangeAggRow>); 3] = [
+            (
+                "a",
+                vec![range_row("", 7.0), range_row("series", 3.0), hist()],
+            ),
+            ("b", vec![range_row("", 7.0), hist()]),
+            ("c", vec![range_row("series", 6.0), range_row("", 7.0)]),
+        ];
+        for (case, rows) in cases {
+            let budget = SampleBudget::new(100);
+            let mut meter = Meter::new(ChargeRule::RangeSentinels { cap: 5 }, &budget);
+            let mut read = RangeRows::default();
+            let stream = futures::stream::iter(rows.into_iter().map(Ok::<_, ChError>));
+            drain_charged(stream, &mut meter, TEST_READ_MEM, |row, class| {
+                read.push_plain_as(row, class);
+                Ok(())
+            })
             .await
             .expect("a clean stream");
-        assert_eq!(got, vec![0, 1, 2, 3, 4]);
+            let series_n = meter.series_n();
+            let histograms = read.histograms();
+            let finished = super::super::exec::range_finish(series_n, 5, read);
+            match case {
+                "a" => {
+                    assert_eq!(series_n, Some(3), "(a)");
+                    assert_eq!(histograms, 2.0, "(a)");
+                    assert_eq!(budget.used(), 2, "(a): the value, then the histogram");
+                    assert!(finished.is_ok_and(|r| !r.is_empty()), "(a)");
+                }
+                "b" => {
+                    assert_eq!(series_n, None, "(b)");
+                    assert!(
+                        matches!(&finished, Err(ReadError::NamelessSelectorUnresolvable { reason }) if reason.contains("no series count")),
+                        "(b): {finished:?}"
+                    );
+                }
+                _ => {
+                    assert_eq!(series_n, Some(6), "(c)");
+                    assert!(
+                        matches!(
+                            &finished,
+                            Err(ReadError::NamelessSelectorUnresolvable { reason })
+                                if reason.contains("OverCardinality { matched: 6, cap: 5 }")
+                        ),
+                        "(c): {finished:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Issue #398: a distinctive, non-default

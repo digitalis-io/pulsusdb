@@ -1571,8 +1571,9 @@ mod split_lookup {
     const S3_5_MIXED_PEAK: i64 = 27_212;
     /// S3-5 (c): the peak with the histogram scope built before the split,
     /// as the base builds it, 20 runs agreeing; built after the split, the
-    /// peak is 1,710,209.
-    const S3_5_ROUTED_PEAK: i64 = 1_714_885;
+    /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
+    /// 1,714,885 → 1,709,982.
+    const S3_5_ROUTED_PEAK: i64 = 1_709_982;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -1742,11 +1743,13 @@ mod split_lookup {
     /// to 5,429. A list cloned or kept adds hundreds.
     const COUNT_NOISE: u64 = 16;
 
-    /// S3-7: the base's values (8732f13e), 20 runs agreeing.
+    /// S3-7: the base's values (8732f13e), 20 runs agreeing. Step 5.1
+    /// re-recorded the routed case's falls, 20 runs agreeing: peak and
+    /// phase 2 1,714,885 → 1,709,982; phase 3 1,048,394 → 1,034,697.
     const S3_7_ROUTED: Phased = Phased {
         count: 5_429,
-        peak: 1_714_885,
-        phases: [24_683, 1_714_885, 1_048_394],
+        peak: 1_709_982,
+        phases: [24_683, 1_709_982, 1_034_697],
         after_loop: 949_121,
     };
     const S3_7_PUSHED: Phased = Phased {
@@ -1988,6 +1991,205 @@ mod split_lookup {
             after_loop: 1_734_258,
         },
     ];
+
+    // -- issue #989 step 5.1: the in-flight probe holds over the drain ----
+
+    /// One routed row, RowBinary-encoded in `routed_header`'s order: arm 3
+    /// (a raw float) of the series `FP + 60,000`.
+    fn one_routed_row() -> Vec<u8> {
+        let mut out = vec![3u8];
+        out.extend_from_slice(&(FP + 60_000).to_le_bytes());
+        out.extend_from_slice(&(ROUTED_END - HOUR).to_le_bytes()); // t
+        out.extend_from_slice(&0i64.to_le_bytes()); // t_last
+        for _ in 0..4 {
+            out.extend_from_slice(&1.0f64.to_le_bytes()); // last, min, max, sum
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // count
+        out.extend_from_slice(&0.0f64.to_le_bytes()); // inc
+        out.push(0); // flags
+        out.push(0); // h: no histogram
+        out.push(0); // labels: ""
+        out.extend_from_slice(&0u32.to_le_bytes()); // shard
+        out
+    }
+
+    /// A server that answers `SELECT 1`, and every other request with
+    /// `block`'s rows sent as one chunk, then holds the reply open until
+    /// `release` says so (or 30 s pass). It stops accepting, and its
+    /// connections stop reading, once `stop` is set.
+    fn holding_server(
+        block: Vec<u8>,
+        release: std::sync::mpsc::Receiver<()>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> u16 {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("non-blocking accept");
+        let port = listener.local_addr().expect("addr").port();
+        let release = Arc::new(std::sync::Mutex::new(release));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut sock = match listener.accept() {
+                    Ok((sock, _)) => sock,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let (block, release, stop) =
+                    (block.clone(), Arc::clone(&release), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    let _ = sock.set_nonblocking(false);
+                    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(100)));
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut read_more = |sock: &mut std::net::TcpStream, buf: &mut Vec<u8>| loop {
+                        if stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        match sock.read(&mut tmp) {
+                            Ok(0) => return false,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                return true;
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) => {}
+                            Err(_) => return false,
+                        }
+                    };
+                    loop {
+                        // One request: its head, then its body.
+                        let head_end = loop {
+                            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            if !read_more(&mut sock, &mut buf) {
+                                return;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        while buf.len() < head_end + len {
+                            if !read_more(&mut sock, &mut buf) {
+                                return;
+                            }
+                        }
+                        let body =
+                            String::from_utf8_lossy(&buf[head_end..head_end + len]).to_string();
+                        buf.drain(..head_end + len);
+                        let ping = body.trim() == "SELECT 1"
+                            || head.contains("query=select%201")
+                            || head.contains("query=select+1");
+                        if ping {
+                            let z = clickhouse::_priv::lz4_compress(b"1\n").expect("lz4");
+                            let reply =
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", z.len());
+                            if sock
+                                .write_all(reply.as_bytes())
+                                .and_then(|()| sock.write_all(&z))
+                                .is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        let z = clickhouse::_priv::lz4_compress(&block).expect("lz4");
+                        let start = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                        let chunk = format!("{:x}\r\n", z.len());
+                        let _ = sock
+                            .write_all(start)
+                            .and_then(|()| sock.write_all(chunk.as_bytes()))
+                            .and_then(|()| sock.write_all(&z))
+                            .and_then(|()| sock.write_all(b"\r\n"))
+                            .and_then(|()| sock.flush());
+                        let _ = release
+                            .lock()
+                            .expect("the release channel")
+                            .recv_timeout(std::time::Duration::from_secs(30));
+                        let _ = sock.write_all(b"0\r\n\r\n").and_then(|()| sock.flush());
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// **T5-5**: a charged statement is counted in flight until its drain
+    /// ends: `rate(m[12m])` read at S3-5 (c)'s 720 s level, its reply held
+    /// open after one row.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_5_a_statement_is_in_flight_until_its_drain_ends() {
+        let mut block = Vec::new();
+        {
+            let header = routed_header();
+            leb(&mut block, header.len());
+            for (name, _) in &header {
+                leb(&mut block, name.len());
+                block.extend_from_slice(name.as_bytes());
+            }
+            for (_, ty) in &header {
+                leb(&mut block, ty.len());
+                block.extend_from_slice(ty.as_bytes());
+            }
+        }
+        block.extend_from_slice(&one_routed_row());
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let port = holding_server(block, release_rx, Arc::clone(&stop));
+        let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: port,
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 4,
+            query_timeout: std::time::Duration::from_secs(60),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the holding server");
+        let b = StubServer::start(Mode::Code(60));
+        let case = routed_case();
+        let cache = cache_labelled(&b, &[("m", 0)], 1_000, &[]).await;
+        let slot = LevelSlot::new();
+        slot.set(case.levels.expect("a level"));
+        let probe = super::super::exec::StatementProbe::new();
+        let e = MetricsEngine::new(client, cache, metrics_config())
+            .with_rollup_levels(Arc::new(slot))
+            .with_statement_probe(Arc::clone(&probe));
+        let expr = pulsus_promql::parse("rate(m[12m])").expect("parses");
+        let p = case.p;
+        let task = tokio::spawn(async move { e.query(&tenant(None), &expr, &p).await.map(|_| ()) });
+        // Review r1, note 2: the probe is read once the client's drain has
+        // taken the row, while the reply is still held open.
+        let read = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while probe.drained() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let held = probe.current();
+        release_tx.send(()).expect("the server waits");
+        let got = task.await.expect("the query ends");
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(read.is_ok(), "the drain took no row within 20 s");
+        assert_eq!(
+            (held, got.is_ok(), probe.current()),
+            (1, true, 0),
+            "in flight while held, then answered and out: {got:?}"
+        );
+    }
 
     // -- issue #989 step 4.1: the push shapes, metered ---------------------
 
@@ -3887,6 +4089,49 @@ mod shapes {
             "{q}: {got:?}"
         );
         assert_eq!(a.answered(), before, "{q}: no statement");
+    }
+
+    /// **T5-6 (d)** (issue #989 step 5.1, review note 2): the production
+    /// range completion reads the drain's meter. `sum(rate({i="1"}[5m]))`
+    /// is a name-less range node read through statement R; its stub reply
+    /// carries the series count and one data row, so the node answers that
+    /// row. A completion that judged a meter other than the drain's would
+    /// see no series count and refuse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t5_6_d_the_range_completion_reads_the_drains_series_count() {
+        fn row(out: &mut Vec<u8>, gid: &[(&str, &str)], gi: u32, agg: f64) {
+            out.push(gid.len() as u8);
+            for (k, v) in gid {
+                out.push(k.len() as u8);
+                out.extend_from_slice(k.as_bytes());
+                out.push(v.len() as u8);
+                out.extend_from_slice(v.as_bytes());
+            }
+            out.extend_from_slice(&gi.to_le_bytes());
+            out.push(0); // not NULL
+            out.extend_from_slice(&agg.to_le_bytes());
+        }
+        let mut rows = Vec::new();
+        row(&mut rows, &[("", "series")], 0, 1.0);
+        row(&mut rows, &[], 0, 5.0);
+        let a = StubServer::start(Mode::Script(vec![Reply::Rows(
+            vec![
+                ("gid", "Array(Tuple(String, String))"),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            rows,
+        )]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, &b, &Fixture::Cached(d())).await;
+        let q = r#"sum(rate({i="1"}[5m]))"#;
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let got = e.query(&tenant(), &expr, &hour()).await;
+        assert!(
+            matches!(&got, Ok((crate::QueryResult::Matrix(v), _)) if v.len() == 1),
+            "{q}: {got:?}"
+        );
+        assert_eq!(a.answered(), 1, "{q}: statement R's one statement");
     }
 
     /// **T4-4**: a join owner over a name-less source, which the query path

@@ -998,6 +998,37 @@ pub struct RoutedRow {
     pub shard: u32,
 }
 
+/// Issue #989 step 5.1: the routed statement's arms, one predicate each.
+/// Arm 0, a level point: not a run row.
+pub fn routed_is_level(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint != super::exec::RUN_ROW_ID
+}
+
+/// Arm 0, a run row (issue #836): the newest built bucket of a shard.
+pub fn routed_is_run(row: &RoutedRow) -> bool {
+    row.arm == 0 && row.fingerprint == super::exec::RUN_ROW_ID
+}
+
+/// Arm 1, a raw native histogram sample.
+pub fn routed_is_raw_hist(row: &RoutedRow) -> bool {
+    row.arm == 1
+}
+
+/// Arm 2, a series' labels.
+pub fn routed_is_labels(row: &RoutedRow) -> bool {
+    row.arm == 2
+}
+
+/// Arm 3, a raw float sample.
+pub fn routed_is_raw_float(row: &RoutedRow) -> bool {
+    row.arm == 3
+}
+
+/// Arm 4, the window's histogram count (`hist_n`, D9).
+pub fn routed_is_hist_n(row: &RoutedRow) -> bool {
+    row.arm == 4
+}
+
 /// One data row of a level, as a routed statement's level arm returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Row, Serialize, Deserialize)]
 pub struct LevelRow {
