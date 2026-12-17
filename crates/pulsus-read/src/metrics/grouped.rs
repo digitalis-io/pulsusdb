@@ -361,12 +361,20 @@ impl PushShape {
         }
     }
 
+    /// Every selector under this node, in written order, without
+    /// allocating: a join's left side then its right, else the one
+    /// selector.
+    pub fn selector_ids(&self) -> impl Iterator<Item = SelectorId> + '_ {
+        let (first, rhs) = match &self.kind {
+            PushKind::Join(j) => (j.lhs.selector, Some(j.rhs.selector)),
+            _ => (self.selector(), None),
+        };
+        std::iter::once(first).chain(rhs)
+    }
+
     /// Every selector under this node, in written order.
     pub fn selectors(&self) -> Vec<SelectorId> {
-        match &self.kind {
-            PushKind::Join(j) => vec![j.lhs.selector, j.rhs.selector],
-            _ => vec![self.selector()],
-        }
+        self.selector_ids().collect()
     }
 }
 
@@ -2969,6 +2977,30 @@ mod tests {
         }
         let shape = verdict_of_query("sum(rate(rx[5m]) + rate(tx[5m]))", &[]).expect("pushed");
         assert_eq!(shape.selectors(), vec![0, 1]);
+        // Issue #989 step 4.2: the one membership rule, and the candidates'
+        // owner of each selector it names.
+        assert_eq!(shape.selector_ids().collect::<Vec<_>>(), vec![0, 1]);
+        let candidates = super::super::shape::Candidates::new(verdicts_at(
+            &plan_of("sum(rate(rx[5m]) + rate(tx[5m]))", range_params()),
+            &[],
+        ));
+        let node = candidates.owner(0).expect("the join owns its left side");
+        assert!(matches!(node.kind, PushKind::Join(_)), "{node:?}");
+        assert!(
+            candidates.owner(1).is_some_and(|n| std::ptr::eq(n, node)),
+            "the join owns its right side"
+        );
+        let range = verdict_of_query("sum(rate(rx[5m]))", &[]).expect("pushed");
+        assert_eq!(range.selector_ids().collect::<Vec<_>>(), vec![0]);
+        let candidates = super::super::shape::Candidates::new(verdicts_at(
+            &plan_of("sum(rate(rx[5m]))", range_params()),
+            &[],
+        ));
+        assert!(
+            candidates.owner(0).is_some(),
+            "the range node owns its selector"
+        );
+        assert!(candidates.owner(1).is_none(), "nothing else is owned");
         // A child that is not two range functions is not a candidate.
         assert!(verdicts_at(&plan_of("sum(rate(rx[5m]) + 1)", range_params()), &[]).is_empty());
     }
