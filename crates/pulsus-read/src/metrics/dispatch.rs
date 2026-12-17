@@ -488,7 +488,16 @@ mod leaf {
             each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
             let stream = self.stream::<R>(sql, settings).await?;
+            #[cfg(test)]
+            if let Some(probe) = in_flight.probe_addr() {
+                crate::metrics::charge::taken::register(
+                    std::ptr::from_ref(meter.budget()) as usize,
+                    probe,
+                );
+            }
             let drained = drain_charged(stream, meter, self.read_max_memory_bytes, each).await;
+            #[cfg(test)]
+            crate::metrics::charge::taken::unregister(std::ptr::from_ref(meter.budget()) as usize);
             drop(in_flight);
             drained
         }
@@ -605,6 +614,8 @@ where
     while let Some(row) = stream.next().await {
         let row = row.map_err(|e| map_metrics_read_error(e, read_max_memory_bytes))?;
         let class = row.take(meter)?;
+        #[cfg(test)]
+        super::charge::taken::row(std::ptr::from_ref(meter.budget()) as usize);
         each(row, class)?;
     }
     Ok(())

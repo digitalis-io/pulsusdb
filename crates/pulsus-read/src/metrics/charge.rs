@@ -116,6 +116,12 @@ impl CopyCharger<'_> {
 pub(super) struct InFlight<'a>(#[allow(dead_code)] Option<StatementGuard<'a>>);
 
 impl<'a> InFlight<'a> {
+    /// Tests only: the probe this statement entered, if one is installed.
+    #[cfg(test)]
+    pub(super) fn probe_addr(&self) -> Option<usize> {
+        self.0.as_ref().map(StatementGuard::probe_addr)
+    }
+
     /// Enters `probe` when one is installed; `None` in production.
     pub(super) async fn enter(probe: Option<&'a StatementProbe>) -> InFlight<'a> {
         InFlight(match probe {
@@ -340,6 +346,60 @@ every_row!(
     GroupedRunRow,
     GroupedCountRow
 );
+
+/// Issue #989 step 5.1, tests only: the rows each charged drain takes,
+/// counted for the statement probe its statement entered. A statement's
+/// budget names its drain; the table holds nothing while no probe is
+/// installed, and nothing here is held across an await, so the drain's
+/// state is the same size as in production.
+#[cfg(test)]
+pub(super) mod taken {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Budget address → the address of the probe its statement entered.
+    static PROBE_OF: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+    /// Probe address → rows taken.
+    static ROWS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+    pub(in super::super) fn register(budget: usize, probe: usize) {
+        PROBE_OF
+            .lock()
+            .expect("the probe table")
+            .get_or_insert_with(HashMap::new)
+            .insert(budget, probe);
+    }
+
+    pub(in super::super) fn unregister(budget: usize) {
+        if let Some(map) = PROBE_OF.lock().expect("the probe table").as_mut() {
+            map.remove(&budget);
+        }
+    }
+
+    pub(in super::super) fn row(budget: usize) {
+        let probe = PROBE_OF
+            .lock()
+            .expect("the probe table")
+            .as_ref()
+            .and_then(|map| map.get(&budget).copied());
+        if let Some(probe) = probe {
+            *ROWS
+                .lock()
+                .expect("the row table")
+                .get_or_insert_with(HashMap::new)
+                .entry(probe)
+                .or_default() += 1;
+        }
+    }
+
+    pub(in super::super) fn of(probe: usize) -> usize {
+        ROWS.lock()
+            .expect("the row table")
+            .as_ref()
+            .and_then(|map| map.get(&probe).copied())
+            .unwrap_or(0)
+    }
+}
 
 #[cfg(test)]
 mod tests {

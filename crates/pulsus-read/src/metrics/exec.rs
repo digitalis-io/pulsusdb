@@ -458,10 +458,10 @@ impl StatementProbe {
     }
 
     /// Issue #989 step 5.1, tests only: the rows charged drains have
-    /// taken while this probe was entered. TESTS-FIRST STUB.
+    /// taken while this probe was entered.
     #[cfg(test)]
     pub(crate) fn drained(&self) -> usize {
-        0
+        super::charge::taken::of(std::ptr::from_ref(self) as usize)
     }
 
     /// The most statements that were in flight at once.
@@ -474,6 +474,14 @@ impl StatementProbe {
 /// `in_flight` when the statement ends.
 #[derive(Debug)]
 pub struct StatementGuard<'a>(&'a StatementProbe);
+
+impl StatementGuard<'_> {
+    /// Issue #989 step 5.1, tests only: the probe this guard entered.
+    #[cfg(test)]
+    pub(crate) fn probe_addr(&self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+}
 
 impl Drop for StatementGuard<'_> {
     fn drop(&mut self) {
@@ -2424,6 +2432,8 @@ impl MetricsEngine {
             self_pos,
             push,
             sql,
+            // Issue #989 step 5.1: every run row is charged.
+            charge: ChargeRule::Every,
         });
         true
     }
@@ -3795,9 +3805,10 @@ impl MetricsEngine {
                 self_pos,
                 push,
                 sql,
+                charge,
             } => {
                 let runs = match sql {
-                    Some(sql) => self.fetch_grouped_runs(&push, sql, budget).await?,
+                    Some(sql) => self.fetch_grouped_runs(&push, sql, charge, budget).await?,
                     None => Vec::new(),
                 };
                 Ok(PushResult::Instant {
@@ -3927,13 +3938,14 @@ impl MetricsEngine {
         &self,
         push: &super::grouped::GroupedPush,
         sql: String,
+        charge: ChargeRule,
         budget: &SampleBudget,
     ) -> Result<Vec<super::grouped::Run>, ReadError> {
         use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
-        // Issue #989 step 5.1: every run row is charged.
-        let mut meter = Meter::new(ChargeRule::Every, budget);
+        // Issue #989 step 5.1: the rule `stage_instant_push` set.
+        let mut meter = Meter::new(charge, budget);
         let settings = self.sample_settings();
         Ok(match push.op {
             GroupedOp::Min | GroupedOp::Max => self
@@ -5537,6 +5549,8 @@ enum PendingPush {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         sql: Option<String>,
+        /// Issue #989 step 5.1: how its run rows are charged.
+        charge: ChargeRule,
     },
     /// Shapes A and C: the node's one statement, and today's fetch for
     /// each selector of the node, sent only on F6.
