@@ -52,6 +52,7 @@ use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::names::LabelSource;
 use super::promql_recent::{Kind, Recent};
+use super::render::Statement;
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
     SampleRow,
@@ -2973,45 +2974,50 @@ impl MetricsEngine {
             ids_seen: None,
         };
         let mut meter = Meter::new(rule, budget);
-        self.fetch_each_charged::<LabelledPairedRow>(sql, &settings, &mut meter, |row, class| {
-            match class {
-                // Neither charged nor kept: the count of series IDs.
-                LabelledClass::IdCount(t) => {
-                    got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+        self.fetch_each_charged_sql::<LabelledPairedRow>(
+            sql,
+            &settings,
+            &mut meter,
+            |row, class| {
+                match class {
+                    // Neither charged nor kept: the count of series IDs.
+                    LabelledClass::IdCount(t) => {
+                        got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+                    }
+                    LabelledClass::Label => {
+                        let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
+                            ReadError::NamelessSelectorUnresolvable {
+                                reason: "issue #904 part 5: a label row without its text".into(),
+                            }
+                        })?;
+                        // Parsed as it arrives, overlapping the decode of the
+                        // rows still to come (addendum 1).
+                        let (name, labels) = if nameless {
+                            nameless_label_row(&text)?
+                        } else {
+                            (
+                                String::new(),
+                                crate::canonical_labels::parse_canonical_label_set(&text),
+                            )
+                        };
+                        got.labels.push((row.fingerprint, name, labels));
+                    }
+                    LabelledClass::Sample => got.paired.push(PairedSampleRow {
+                        arm: row.arm,
+                        fingerprint: row.fingerprint,
+                        t: row.t,
+                        v: row.v,
+                        h: row.h.into_iter().map(|x| x.hist).collect(),
+                    }),
+                    other => {
+                        return Err(ReadError::NamelessSelectorUnresolvable {
+                            reason: format!("issue #989 step 5.1: a labelled read's row {other:?}"),
+                        });
+                    }
                 }
-                LabelledClass::Label => {
-                    let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
-                        ReadError::NamelessSelectorUnresolvable {
-                            reason: "issue #904 part 5: a label row without its text".into(),
-                        }
-                    })?;
-                    // Parsed as it arrives, overlapping the decode of the
-                    // rows still to come (addendum 1).
-                    let (name, labels) = if nameless {
-                        nameless_label_row(&text)?
-                    } else {
-                        (
-                            String::new(),
-                            crate::canonical_labels::parse_canonical_label_set(&text),
-                        )
-                    };
-                    got.labels.push((row.fingerprint, name, labels));
-                }
-                LabelledClass::Sample => got.paired.push(PairedSampleRow {
-                    arm: row.arm,
-                    fingerprint: row.fingerprint,
-                    t: row.t,
-                    v: row.v,
-                    h: row.h.into_iter().map(|x| x.hist).collect(),
-                }),
-                other => {
-                    return Err(ReadError::NamelessSelectorUnresolvable {
-                        reason: format!("issue #989 step 5.1: a labelled read's row {other:?}"),
-                    });
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .await?;
         Ok(got)
     }
@@ -3088,7 +3094,7 @@ impl MetricsEngine {
         // Each row goes, as it is decoded, to every read that holds its
         // series and whose window holds its time, copied for all but the
         // last and charged once per copy.
-        self.fetch_each_charged::<PairedSampleRow>(sql, &settings, &mut meter, |paired, ()| {
+        self.fetch_each_charged_sql::<PairedSampleRow>(sql, &settings, &mut meter, |paired, ()| {
             let bits = match last_fp {
                 Some((fp, bits)) if fp == paired.fingerprint => bits,
                 _ => {
@@ -3190,7 +3196,7 @@ impl MetricsEngine {
                             let settings = &settings;
                             async move {
                                 let mut meter = Meter::new(rule, budget);
-                                self.fetch_charged::<PairedSampleRow>(sql, settings, &mut meter)
+                                self.fetch_charged_sql::<PairedSampleRow>(sql, settings, &mut meter)
                                     .await
                             }
                         })
@@ -3296,7 +3302,7 @@ impl MetricsEngine {
                     MultiSql::One(sql) => {
                         let mut meter = Meter::new(rule, budget);
                         let paired: Vec<PairedSampleRow> =
-                            self.fetch_charged(sql, &settings, &mut meter).await?;
+                            self.fetch_charged_sql(sql, &settings, &mut meter).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
@@ -3304,8 +3310,8 @@ impl MetricsEngine {
                         let (mut floats, mut hists) =
                             (Meter::new(rule, budget), Meter::new(rule, budget));
                         fetch_dual_concurrently(
-                            self.fetch_charged(sql, &settings, &mut floats),
-                            self.fetch_charged(hist_sql, &settings, &mut hists),
+                            self.fetch_charged_sql(sql, &settings, &mut floats),
+                            self.fetch_charged_sql(hist_sql, &settings, &mut hists),
                         )
                         .await?
                     }
@@ -3700,7 +3706,7 @@ impl MetricsEngine {
             &again.named,
         );
         let rows: Vec<RoutedRow> = self
-            .fetch_charged(
+            .fetch_charged_sql(
                 sql.clone(),
                 &self.read_settings(ReadShape::Series),
                 &mut meter,
@@ -3737,7 +3743,7 @@ impl MetricsEngine {
         let metric_name = concrete_name(sel)?;
         let mut meter = Meter::new(plan.charge(), budget);
         let rows: Vec<RoutedRow> = self
-            .fetch_charged(plan.sql.clone(), &self.read_settings(shape), &mut meter)
+            .fetch_charged_sql(plan.sql.clone(), &self.read_settings(shape), &mut meter)
             .await?;
         let hist_n = rows
             .iter()
@@ -3876,7 +3882,7 @@ impl MetricsEngine {
                 // cap and the route judged after the stream.
                 let mut meter = Meter::new(charge, budget);
                 let mut read = MemRunsRead::default();
-                self.fetch_each_charged::<LabelledPairedRow>(
+                self.fetch_each_charged_sql::<LabelledPairedRow>(
                     sql,
                     &self.read_settings(ReadShape::Series),
                     &mut meter,
@@ -3926,7 +3932,7 @@ impl MetricsEngine {
                     // Issue #904 part 6: statement R inside it; the cap
                     // judged after the stream.
                     ChargeRule::RangeSentinels { cap } => {
-                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
+                        self.fetch_each_charged_sql::<super::grouped_rows::RangeAggRow>(
                             sql,
                             &settings,
                             &mut meter,
@@ -3940,7 +3946,7 @@ impl MetricsEngine {
                     }
                     // Issue #989 step 1: the keyed form.
                     ChargeRule::KeyedValues => {
-                        self.fetch_each_charged::<super::grouped_rows::KeyedAggRow>(
+                        self.fetch_each_charged_sql::<super::grouped_rows::KeyedAggRow>(
                             sql,
                             &settings,
                             &mut meter,
@@ -3954,7 +3960,7 @@ impl MetricsEngine {
                     }
                     // Each row charged, then interned.
                     _ => {
-                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
+                        self.fetch_each_charged_sql::<super::grouped_rows::RangeAggRow>(
                             sql,
                             &settings,
                             &mut meter,
@@ -3997,13 +4003,13 @@ impl MetricsEngine {
         let settings = self.read_settings(ReadShape::Samples);
         Ok(match push.op {
             GroupedOp::Min | GroupedOp::Max => self
-                .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
+                .fetch_charged_sql::<GroupedRunRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
                 .collect(),
             GroupedOp::Count | GroupedOp::Group => self
-                .fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
+                .fetch_charged_sql::<GroupedCountRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
@@ -4032,7 +4038,7 @@ impl MetricsEngine {
 
     /// Issue #989 step 5.1: one charged statement, its rows collected, each
     /// charged by `meter` as it arrives.
-    async fn fetch_charged<R: ChRow + Metered>(
+    async fn fetch_charged_sql<R: ChRow + Metered>(
         &self,
         sql: String,
         settings: &QuerySettings,
@@ -4046,7 +4052,7 @@ impl MetricsEngine {
 
     /// Issue #989 step 5.1: one charged statement, each row handed to
     /// `each` with its class as it arrives.
-    async fn fetch_each_charged<R: ChRow + Metered>(
+    async fn fetch_each_charged_sql<R: ChRow + Metered>(
         &self,
         sql: String,
         settings: &QuerySettings,
@@ -4056,6 +4062,47 @@ impl MetricsEngine {
         let in_flight = self.in_flight().await;
         self.dispatch
             .fetch_each_charged(sql, settings, in_flight, meter, each)
+            .await
+    }
+
+    /// Issue #989 step 6.3a: `stmt`, sent with `settings` and charged by
+    /// `meter`. TESTS-FIRST STUB: through `sendable`'s stub.
+    async fn fetch_charged<R: ChRow + Metered>(
+        &self,
+        stmt: Statement,
+        settings: &QuerySettings,
+        meter: &mut Meter<'_>,
+    ) -> Result<Vec<R>, ReadError> {
+        let sql = meter.sendable(stmt)?;
+        let in_flight = self.in_flight().await;
+        self.dispatch
+            .fetch_rows_charged(sql, settings, in_flight, meter)
+            .await
+    }
+
+    /// Issue #989 step 6.3a: [`Self::fetch_charged`], each row handed to
+    /// `each` with its class. TESTS-FIRST STUB, as above.
+    async fn fetch_each_charged<R: ChRow + Metered>(
+        &self,
+        stmt: Statement,
+        settings: &QuerySettings,
+        meter: &mut Meter<'_>,
+        each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let sql = meter.sendable(stmt)?;
+        let in_flight = self.in_flight().await;
+        self.dispatch
+            .fetch_each_charged(sql, settings, in_flight, meter, each)
+            .await
+    }
+
+    /// Issue #989 step 6.3a: a lookup statement, sent uncharged.
+    /// TESTS-FIRST STUB: whatever its charge.
+    pub(super) async fn fetch_lookup<R: ChRow>(
+        &self,
+        stmt: &super::render::Statement,
+    ) -> Result<Vec<R>, ReadError> {
+        self.fetch_rows_with(stmt.sql().to_string(), &self.read_settings(stmt.shape()))
             .await
     }
 
@@ -4937,6 +4984,33 @@ pub(super) enum ReadShape {
 }
 
 impl MetricsEngine {
+    /// Issue #989 step 6.3a: the settings `stmt` is sent with. TESTS-FIRST
+    /// STUB: the samples settings, whatever its shape.
+    pub(super) fn settings_of(&self, stmt: Statement) -> (Statement, QuerySettings) {
+        let settings = self.read_settings(ReadShape::Samples);
+        (stmt, settings)
+    }
+
+    /// Issue #989 step 6.3a: one group of statements' one settings value.
+    /// TESTS-FIRST STUB: none.
+    pub(super) fn group_settings(
+        &self,
+        stmts: Vec<Statement>,
+    ) -> (Vec<Statement>, Option<QuerySettings>) {
+        (stmts, None)
+    }
+
+    /// Issue #989 step 6.3a: one charged send's parts.
+    pub(super) fn charged<'b>(
+        &self,
+        stmt: Statement,
+        budget: &'b SampleBudget,
+    ) -> Result<(Statement, QuerySettings, Meter<'b>), ReadError> {
+        let (stmt, settings) = self.settings_of(stmt);
+        let (stmt, meter) = Meter::of(stmt, budget, &self.limits())?;
+        Ok((stmt, settings, meter))
+    }
+
     /// The one place a statement's settings are built from the config,
     /// by its shape.
     pub(super) fn read_settings(&self, shape: ReadShape) -> QuerySettings {
@@ -5801,7 +5875,9 @@ fn routed_labels(
     mut given: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
     match from {
-        LabelSource::List => given,
+        // A routed statement's labels come from its list or its rows; the
+        // carriers' own sources hold theirs already.
+        LabelSource::List | LabelSource::Groups | LabelSource::PerRead => given,
         LabelSource::Rows => {
             for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
                 given.entry(r.fingerprint).or_insert_with(|| {
@@ -10838,17 +10914,25 @@ mod read_settings_tests {
     }
 
     /// **T5-12 (d)**: a fan-out read's shape follows whether it nests the
-    /// series tables.
+    /// series tables, bound by its constructor (issue #989 step 6.3a).
     #[test]
     fn t5_12_d_a_fan_out_read_nests_or_not() {
-        let multi = |nested| SelectorFetchPlan::Multi {
-            sql: MultiSql::One(String::new()),
-            labels_by: HashMap::new(),
-            nested,
-            window: (0, 0),
+        use super::super::names::Form;
+        use super::super::render::{Forms, paired_multi};
+        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let lits = [Fingerprint::from_raw(1).sql_literal()];
+        let facts = |series, nested| {
+            let s = paired_multi(&t, "s", "h", series, 0, 1, nested);
+            (s.shape(), s.form())
         };
-        assert_eq!(multi(true).read_shape(), ReadShape::Series);
-        assert_eq!(multi(false).read_shape(), ReadShape::Samples);
+        assert_eq!(
+            facts(sample_sql::PairedSeries::Ids("IDS"), true),
+            (ReadShape::Series, Forms::One(Form::Lookup))
+        );
+        assert_eq!(
+            facts(sample_sql::PairedSeries::List(&lits), false),
+            (ReadShape::Samples, Forms::One(Form::Inline))
+        );
     }
 
     /// **T5-11**: each settings builder is called only by the one function
@@ -11067,7 +11151,9 @@ mod routed_form_tests {
         }
         for (name, token, want) in [
             ("exec.rs", "routed_labels_onto", 0),
-            ("exec.rs", "routed_fetch(", 1),
+            // Issue #989 step 6.3a: the routed statement is `render`'s.
+            ("exec.rs", "render::routed(", 1),
+            ("exec.rs", "routed_fetch(", 0),
             ("rollup.rs", "fits_text(", 1),
         ] {
             let n = file(name).matches(token).count();
@@ -11164,5 +11250,381 @@ mod routed_form_tests {
             }
         }
         assert!(failures.is_empty(), "T62b-6:\n{}", failures.join("\n"));
+    }
+}
+
+/// Issue #989 step 6.3a: a statement sent through its own meter.
+#[cfg(test)]
+mod statement_tests {
+    use super::super::names::{Form, LabelSource};
+    use super::super::render::{Forms, Statement};
+    use super::*;
+    use crate::metrics::stub_server::{Mode, Reply, StubServer};
+
+    fn paired_header() -> Vec<(&'static str, &'static str)> {
+        let h: &'static str =
+            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("v", "Float64"),
+            ("h", h),
+        ]
+    }
+
+    /// `n` float rows of one series.
+    fn paired_rows(n: usize) -> Reply {
+        let mut out = Vec::new();
+        for k in 0..n {
+            out.push(3);
+            out.extend_from_slice(&9_000_001u128.to_le_bytes());
+            out.extend_from_slice(&(k as i64).to_le_bytes());
+            out.extend_from_slice(&1.0f64.to_le_bytes());
+            out.push(0);
+        }
+        Reply::Rows(paired_header(), out)
+    }
+
+    async fn engine(a: &StubServer) -> MetricsEngine {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        MetricsEngine::new(
+            stub_client(&[a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[a]).await,
+                cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
+        )
+    }
+
+    fn charged(sql: &str, rule: ChargeRule) -> Statement {
+        Statement::for_test(
+            sql,
+            ReadShape::Samples,
+            Some(rule),
+            Forms::One(Form::Inline),
+            LabelSource::List,
+        )
+    }
+
+    /// **T63a-3**: a lookup has no meter; a charged statement is not sent
+    /// as a lookup; a meter's statement is sent once.
+    #[tokio::test]
+    async fn t63a_3_a_meter_sends_its_statement_once() {
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(1),
+            otherwise: paired_rows(1),
+        });
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(100);
+        let lookup = Statement::for_test(
+            "SELECT 1",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let mut failures = Vec::new();
+        let from = a.answered();
+        if Meter::of(lookup, &budget, &e.limits()).is_ok() {
+            failures.push("a lookup's meter".to_string());
+        }
+        let stmt = charged("SELECT 2", ChargeRule::Every);
+        if e.fetch_lookup::<PairedSampleRow>(&stmt).await.is_ok() {
+            failures.push("a charged statement sent as a lookup".to_string());
+        }
+        if a.answered() != from {
+            failures.push(format!("{} sent before the meter", a.answered() - from));
+        }
+        // A statement sent with another rule's meter: refused, nothing sent.
+        let merged = charged("SELECT 3", ChargeRule::PerCopy);
+        let (merged, mut meter) = Meter::of(merged, &budget, &e.limits()).expect("a meter");
+        let (listed_s, settings) = e.settings_of(charged("SELECT 4", ChargeRule::Every));
+        let other = e
+            .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
+            .await;
+        if other.is_ok() || a.answered() != from {
+            failures.push(format!(
+                "another rule's meter: {other:?}, {} sent",
+                a.answered() - from
+            ));
+        }
+        let own = e
+            .fetch_charged::<PairedSampleRow>(merged, &settings, &mut meter)
+            .await;
+        if a.answered() != from + 1 {
+            failures.push(format!(
+                "its own meter: {own:?}, {} sent",
+                a.answered() - from
+            ));
+        }
+        assert!(failures.is_empty(), "T63a-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-8**: a statement's settings are its shape's; a read's chunks
+    /// share one value, and no chunk has none.
+    #[tokio::test]
+    async fn t63a_8_settings_follow_the_statement() {
+        let a = StubServer::start(Mode::Code(60));
+        let e = engine(&a).await;
+        let series = || {
+            Statement::for_test(
+                "S",
+                ReadShape::Series,
+                Some(ChargeRule::Every),
+                Forms::One(Form::Lookup),
+                LabelSource::Rows,
+            )
+        };
+        let fmt = |s: &QuerySettings| format!("{s:?}");
+        let mut failures = Vec::new();
+        let (_, got) = e.settings_of(charged("S", ChargeRule::Every));
+        if fmt(&got) != fmt(&e.read_settings(ReadShape::Samples)) {
+            failures.push("a samples statement".to_string());
+        }
+        let (_, got) = e.settings_of(series());
+        if fmt(&got) != fmt(&e.read_settings(ReadShape::Series)) {
+            failures.push("a series statement".to_string());
+        }
+        let (back, got) = e.group_settings(vec![
+            charged("A", ChargeRule::Every),
+            charged("B", ChargeRule::Every),
+        ]);
+        if back.len() != 2
+            || got.as_ref().map(fmt) != Some(fmt(&e.read_settings(ReadShape::Samples)))
+        {
+            failures.push(format!(
+                "two chunks: {} back, {:?}",
+                back.len(),
+                got.as_ref().map(fmt)
+            ));
+        }
+        let (_, got) = e.group_settings(Vec::new());
+        if got.is_some() {
+            failures.push("no chunk has settings".to_string());
+        }
+        assert!(failures.is_empty(), "T63a-8:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-7**: a charged statement's text is freed when its stream
+    /// opens, before its rows drain, as the base freed its `String`; the
+    /// lookup's sent copy likewise.
+    #[tokio::test]
+    async fn t63a_7_a_sent_text_is_freed_before_its_rows_drain() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        const N: usize = 1 << 20;
+        const ROWS: usize = 4_000;
+        let stub = || {
+            StubServer::start(Mode::Route {
+                prefix: "",
+                reply: paired_rows(ROWS),
+                otherwise: paired_rows(ROWS),
+            })
+        };
+        let a = stub();
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(1_000_000);
+        let text = || format!("SELECT 1 /* {} */", "x".repeat(N));
+        let mut failures = Vec::new();
+        // (a) each row as it arrives: the bytes held at each row.
+        alloc_meter::watch();
+        let (stmt, settings, mut meter) = e
+            .charged(charged(&text(), ChargeRule::Every), &budget)
+            .expect("parts");
+        let mut held = 0i64;
+        let got = e
+            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
+                held = held.max(alloc_meter::live());
+                Ok(())
+            })
+            .await;
+        alloc_meter::stop();
+        eprintln!("T63a-7 (a) held at the rows {held}, {got:?}");
+        if got.is_err() || held >= N as i64 {
+            failures.push(format!(
+                "(a) {held} bytes held at the rows, text {N}: {got:?}"
+            ));
+        }
+        // (b) the rows collected, 40,000 of them: with the text built
+        // before the watch, the peak is the rows', the text gone by then.
+        let many = || {
+            StubServer::start(Mode::Route {
+                prefix: "",
+                reply: paired_rows(10 * ROWS),
+                otherwise: paired_rows(10 * ROWS),
+            })
+        };
+        let budget = &budget;
+        let peak_with = |len: usize| {
+            let b = many();
+            async move {
+                let e = engine(&b).await;
+                let parts = e
+                    .charged(
+                        charged(
+                            &format!("SELECT 1 /* {} */", "x".repeat(len)),
+                            ChargeRule::Every,
+                        ),
+                        budget,
+                    )
+                    .expect("parts");
+                let (stmt, settings, mut meter) = parts;
+                alloc_meter::watch();
+                let got = e
+                    .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+                    .await;
+                assert!(got.is_ok(), "{got:?}");
+                drop(got);
+                alloc_meter::stop()
+            }
+        };
+        let rows_only = peak_with(1).await;
+        let with_text = peak_with(N / 4).await;
+        eprintln!(
+            "T63a-7 (b) peak {with_text}, rows alone {rows_only}, text {}",
+            N / 4
+        );
+        if with_text > rows_only - (N / 8) as i64 {
+            failures.push(format!(
+                "(b) peak {with_text}: the text {} and the rows {rows_only} at once",
+                N / 4
+            ));
+        }
+        // (c) a lookup: its sent copy freed when its stream opens; the
+        // queued statement, built before the watch, is the caller's.
+        let lookup_peak = |len: usize| {
+            let b = many();
+            async move {
+                let e = engine(&b).await;
+                let stmt = Statement::for_test(
+                    &format!("SELECT 1 /* {} */", "x".repeat(len)),
+                    ReadShape::Series,
+                    None,
+                    Forms::One(Form::Lookup),
+                    LabelSource::Rows,
+                );
+                alloc_meter::watch();
+                let got = e.fetch_lookup::<PairedSampleRow>(&stmt).await;
+                assert!(got.is_ok(), "{got:?}");
+                drop(got);
+                alloc_meter::stop()
+            }
+        };
+        let rows_only = lookup_peak(1).await;
+        let with_text = lookup_peak(N / 4).await;
+        eprintln!(
+            "T63a-7 (c) peak {with_text}, rows alone {rows_only}, text {}",
+            N / 4
+        );
+        if with_text >= rows_only + (N / 8) as i64 {
+            failures.push(format!(
+                "(c) peak {with_text}: the copy {} and the rows {rows_only} at once",
+                N / 4
+            ));
+        }
+        assert!(failures.is_empty(), "T63a-7:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-4**: a statement is the size of a `String`, and no carrier is
+    /// larger than on 6.2b's head (1861af08).
+    #[test]
+    fn t63a_4_no_carrier_grows() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<Statement>(), size_of::<String>(), "Statement");
+        for (name, got, base) in [
+            ("SelectorFetchPlan", size_of::<SelectorFetchPlan>(), 120),
+            ("PendingPush", size_of::<PendingPush>(), 240),
+            ("RollupFetch", size_of::<RollupFetch>(), 168),
+            ("Again", size_of::<Again>(), 96),
+        ] {
+            assert!(got <= base, "{name}: {got} bytes, 6.2b's {base}");
+        }
+    }
+
+    /// **T63a-4** (futures): the charged entries' futures are no larger than
+    /// 6.2b's (e64aa37d, this toolchain, the test profile): a statement
+    /// borrowed inside one is kept in it to the end of its scope.
+    #[tokio::test]
+    async fn t63a_4_the_entries_futures_do_not_grow() {
+        use std::mem::size_of_val;
+        let a = StubServer::start(Mode::Code(60));
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(10);
+        let (stmt, settings, mut meter) = e
+            .charged(charged("S", ChargeRule::Every), &budget)
+            .expect("parts");
+        let f = e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter);
+        let charged_n = size_of_val(&f);
+        drop(f);
+        let (stmt, settings, mut meter) = e
+            .charged(charged("S", ChargeRule::Every), &budget)
+            .expect("parts");
+        let f = e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()));
+        let each_n = size_of_val(&f);
+        drop(f);
+        let stmt = Statement::for_test(
+            "S",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let f = e.fetch_lookup::<super::super::rows::SeriesRow>(&stmt);
+        let lookup_n = size_of_val(&f);
+        drop(f);
+        eprintln!("T63a-4 futures: charged {charged_n}, each {each_n}, lookup {lookup_n}");
+        assert!(
+            charged_n <= 1_528 && each_n <= 1_416 && lookup_n <= 1_440,
+            "charged {charged_n} (base 1,528), each {each_n} (base 1,416), lookup {lookup_n} (base 1,440)"
+        );
+    }
+
+    /// **T63a-6**: the merged read charges each delivered copy and the
+    /// listed read each row, each by its own rule: over four rows each
+    /// delivered twice, the merged read is refused one copy past eight and
+    /// the listed read one row past four.
+    #[tokio::test]
+    async fn t63a_6_each_read_is_charged_by_its_own_rule() {
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(4),
+            otherwise: paired_rows(4),
+        });
+        let e = engine(&a).await;
+        async fn merged(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+            let stmt = charged("SELECT merged", ChargeRule::PerCopy);
+            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            let copies = meter.copy_charger()?;
+            e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
+                copies.charge()?;
+                copies.charge()
+            })
+            .await
+        }
+        async fn listed(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+            let stmt = charged("SELECT listed", ChargeRule::Every);
+            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+                .await
+                .map(|_| ())
+        }
+        let mut failures = Vec::new();
+        for (name, cap, ok) in [("merged", 8, true), ("merged", 7, false)] {
+            let budget = SampleBudget::new(cap);
+            let got = merged(&e, &budget).await;
+            if got.is_ok() != ok {
+                failures.push(format!("{name} at {cap}: {got:?}"));
+            }
+        }
+        for (name, cap, ok) in [("listed", 4, true), ("listed", 3, false)] {
+            let budget = SampleBudget::new(cap);
+            let got = listed(&e, &budget).await;
+            if got.is_ok() != ok {
+                failures.push(format!("{name} at {cap}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T63a-6:\n{}", failures.join("\n"));
     }
 }

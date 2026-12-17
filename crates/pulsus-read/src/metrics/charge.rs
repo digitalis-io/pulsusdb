@@ -60,6 +60,32 @@ impl<'a> Meter<'a> {
         }
     }
 
+    /// Issue #989 step 6.3a: the meter of `stmt`, its rule from the
+    /// statement. TESTS-FIRST STUB: every statement charged `Every`.
+    pub(super) fn of(
+        stmt: super::render::Statement,
+        budget: &'a SampleBudget,
+        limits: &super::exec::Limits<'_>,
+    ) -> Result<(super::render::Statement, Self), ReadError> {
+        let _ = limits;
+        let meter = Meter {
+            rule: ChargeRule::Every,
+            budget,
+            series_n: None,
+            hist_waiting: false,
+        };
+        Ok((stmt, meter))
+    }
+
+    /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter.
+    /// TESTS-FIRST STUB: whatever the rules.
+    pub(in crate::metrics) fn sendable(
+        &self,
+        stmt: super::render::Statement,
+    ) -> Result<String, ReadError> {
+        Ok(stmt.into_sql())
+    }
+
     /// `RangeSentinels`: the series count its sentinel carried, if it came.
     pub(super) fn series_n(&self) -> Option<u64> {
         self.series_n
@@ -716,55 +742,29 @@ mod tests {
                 "(e) `drain_charged` calls `.take(` {drain:?} times, want 1"
             ));
         }
-        // (f) a rule is built only where its statement is planned.
-        // `run_push` may only match one: each of its lines that names a
-        // rule names it as a pattern, before the arm's `=>`.
-        let setters = blocks(
-            exec,
-            &fn_named(&[
-                "charge",
-                "read_listed_together",
-                "stage_mem_push",
-                "stage_range_push",
-                "stage_pushed_node",
-                "stage_instant_push",
-            ]),
-        );
-        let run_push = blocks(exec, &fn_named(&["run_push"]));
-        for (i, l) in exec.iter().enumerate() {
-            // Every rule the line names, not only its first (review r2),
-            // must be a pattern: its own arm's `=>` follows, with no
-            // statement between, so a nested `match`'s later arrow does not
-            // count (review r3).
-            let pattern = |rest: &str| {
-                rest.find("=>").is_some_and(|arrow| {
-                    let head = &rest[..arrow];
-                    !head.contains(';')
-                        && !head.contains("match ")
-                        && !head.contains("let ")
-                        && !head.replace("==", "").contains('=')
-                })
-            };
-            if within(&run_push, i)
-                && l.match_indices("ChargeRule::")
-                    .any(|(at, _)| !pattern(&l[at..]))
-            {
-                failures.push(format!("(f) `run_push` builds a rule: `{}`", l.trim()));
-            }
-        }
-        let setters: Vec<(usize, usize)> = setters.into_iter().chain(run_push).collect();
+        // (f) issue #989 step 6.3a: a rule is bound only by `render`'s
+        // constructors, with the statement's text (T63a-2 asserts each
+        // constructor's rule). Everywhere else a line that names a rule
+        // names it as a pattern, before its arm's `=>`, with no statement
+        // between, so a nested `match`'s later arrow does not count.
+        let pattern = |rest: &str| {
+            rest.find("=>").is_some_and(|arrow| {
+                let head = &rest[..arrow];
+                !head.contains(';')
+                    && !head.contains("match ")
+                    && !head.contains("let ")
+                    && !head.replace("==", "").contains('=')
+            })
+        };
         for (name, lines) in &files {
             if name == "charge.rs" {
                 continue;
             }
-            let owners = if name == "exec.rs" {
-                setters.clone()
-            } else {
-                Vec::new()
-            };
-            for (i, l) in lines.iter().enumerate() {
-                if l.contains("ChargeRule::") && !within(&owners, i) {
-                    failures.push(format!("(f) {name}: `{}`", l.trim()));
+            for l in lines {
+                if l.match_indices("ChargeRule::")
+                    .any(|(at, _)| !pattern(&l[at..]))
+                {
+                    failures.push(format!("(f) {name} builds a rule: `{}`", l.trim()));
                 }
             }
         }
