@@ -53,7 +53,7 @@ impl Facts {
             Some(ChargeRule::RoutedRaw) => (4, 0),
             Some(ChargeRule::KeyedValues) => (5, 0),
             Some(ChargeRule::MemRuns { grid_n }) => (6, u64::from(grid_n)),
-            Some(ChargeRule::RangeSentinels { .. }) => (7, 0),
+            Some(ChargeRule::RangeSentinels) => (7, 0),
             Some(ChargeRule::PerCopy) => (8, 0),
         };
         let form = |f: Form| match f {
@@ -94,7 +94,7 @@ impl Facts {
             6 => ChargeRule::MemRuns {
                 grid_n: ((self.0 >> 8) & 0xffff_ffff) as u32,
             },
-            7 => ChargeRule::RangeSentinels { cap: 0 },
+            7 => ChargeRule::RangeSentinels,
             _ => ChargeRule::PerCopy,
         })
     }
@@ -114,6 +114,7 @@ impl Facts {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn labels(self) -> LabelSource {
         match (self.0 >> 45) & 3 {
             0 => LabelSource::List,
@@ -132,13 +133,12 @@ impl Statement {
         }
     }
 
-    pub(in crate::metrics) fn sql(&self) -> &str {
-        &self.sql
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::metrics) fn into_sql(self) -> String {
         self.sql.into_string()
+    }
+
+    pub(in crate::metrics) fn sql(&self) -> &str {
+        &self.sql
     }
 
     pub(in crate::metrics) fn shape(&self) -> ReadShape {
@@ -154,6 +154,9 @@ impl Statement {
         self.facts.forms()
     }
 
+    /// Plan §2.1 declares it with the other facts; no product code reads
+    /// it yet, so it is allowed to be unread.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::metrics) fn labels_from(&self) -> LabelSource {
         self.facts.labels()
     }
@@ -171,14 +174,9 @@ impl Statement {
     }
 }
 
-/// TESTS-FIRST STUB: every constructor binds these facts.
-fn stub() -> Facts {
-    Facts::new(
-        ReadShape::Samples,
-        None,
-        Forms::One(Form::Lookup),
-        LabelSource::Rows,
-    )
+/// The facts of a statement charged by `rule`, naming one set in `form`.
+fn one(shape: ReadShape, rule: ChargeRule, form: Form, labels: LabelSource) -> Facts {
+    Facts::new(shape, Some(rule), Forms::One(form), labels)
 }
 
 /// A listed read: the cache's list in one paired statement.
@@ -198,7 +196,15 @@ pub(in crate::metrics) fn paired(
         lower_excl_ms,
         upper_incl_ms,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Samples,
+            ChargeRule::Every,
+            Form::Inline,
+            LabelSource::List,
+        ),
+    )
 }
 
 /// A fan-out read in one paired statement: the IDs as a list, or nested by
@@ -212,7 +218,6 @@ pub(in crate::metrics) fn paired_multi(
     upper_incl_ms: i64,
     nested: bool,
 ) -> Statement {
-    let _ = nested;
     let sql = sample_sql::paired_fetch(
         tenant,
         samples_table,
@@ -221,7 +226,16 @@ pub(in crate::metrics) fn paired_multi(
         lower_excl_ms,
         upper_incl_ms,
     );
-    Statement::new(sql, stub())
+    // Nested by statement 1, the read reads the series tables.
+    let (shape, form) = if nested {
+        (ReadShape::Series, Form::Lookup)
+    } else {
+        (ReadShape::Samples, Form::Inline)
+    };
+    Statement::new(
+        sql,
+        one(shape, ChargeRule::Every, form, LabelSource::Groups),
+    )
 }
 
 /// A fan-out's float statement, past the text limit.
@@ -233,7 +247,15 @@ pub(in crate::metrics) fn multi_floats(
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
     let sql = sample_sql::sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(Statement::new(sql, stub()))
+    Ok(Statement::new(
+        sql,
+        one(
+            ReadShape::Samples,
+            ChargeRule::Every,
+            Form::Inline,
+            LabelSource::Groups,
+        ),
+    ))
 }
 
 /// A fan-out's histogram statement, past the text limit.
@@ -246,7 +268,15 @@ pub(in crate::metrics) fn multi_hists(
 ) -> Result<Statement, crate::logql::TooBroadReason> {
     let sql =
         sample_sql::hist_sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(Statement::new(sql, stub()))
+    Ok(Statement::new(
+        sql,
+        one(
+            ReadShape::Samples,
+            ChargeRule::Every,
+            Form::Inline,
+            LabelSource::Groups,
+        ),
+    ))
 }
 
 /// A request's listed reads in one statement.
@@ -257,7 +287,15 @@ pub(in crate::metrics) fn paired_merged(
     parts: &[sample_sql::PairedPart<'_>],
 ) -> Statement {
     let sql = sample_sql::paired_fetch_merged(tenant, samples_table, hist_table, parts);
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Samples,
+            ChargeRule::PerCopy,
+            Form::Array,
+            LabelSource::PerRead,
+        ),
+    )
 }
 
 /// A labelled read: the samples and the series' labels by the lookup.
@@ -284,7 +322,15 @@ pub(in crate::metrics) fn labelled(
         lower_excl_ms,
         upper_incl_ms,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Series,
+            ChargeRule::SampleArms,
+            Form::Lookup,
+            LabelSource::Rows,
+        ),
+    )
 }
 
 /// A grouped instant push over the cache's list.
@@ -311,7 +357,15 @@ pub(in crate::metrics) fn grouped(
         upper_incl_ms,
         op,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Samples,
+            ChargeRule::Every,
+            Form::Array,
+            LabelSource::List,
+        ),
+    )
 }
 
 /// A grouped instant push reading statement R.
@@ -344,7 +398,17 @@ pub(in crate::metrics) fn grouped_by_mem(
         op,
         cap,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Series,
+            ChargeRule::MemRuns {
+                grid_n: grid.points,
+            },
+            Form::Tuple,
+            LabelSource::Rows,
+        ),
+    )
 }
 
 /// A raw range push over the lookup.
@@ -375,7 +439,15 @@ pub(in crate::metrics) fn range(
         op,
         func,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Series,
+            ChargeRule::Every,
+            Form::Lookup,
+            LabelSource::Rows,
+        ),
+    )
 }
 
 /// A name-less range push reading statement R.
@@ -404,7 +476,15 @@ pub(in crate::metrics) fn range_by_mem(
         r_sql,
         cap,
     );
-    Statement::new(sql, stub())
+    Statement::new(
+        sql,
+        one(
+            ReadShape::Series,
+            ChargeRule::RangeSentinels,
+            Form::Tuple,
+            LabelSource::Rows,
+        ),
+    )
 }
 
 /// A pushed node's statement: its rows' form from the renderer, its sets'
@@ -414,8 +494,18 @@ pub(in crate::metrics) fn node(
     lhs: &SideForm,
     rhs: Option<&SideForm>,
 ) -> Statement {
-    let _ = (lhs, rhs);
-    Statement::new(rendered.sql, stub())
+    let rule = match rendered.rows {
+        grouped_sql::RowFormat::Keyed => ChargeRule::KeyedValues,
+        grouped_sql::RowFormat::Plain => ChargeRule::Every,
+    };
+    let forms = match rhs {
+        Some(rhs) => Forms::Two(lhs.form(), rhs.form()),
+        None => Forms::One(lhs.form()),
+    };
+    Statement::new(
+        rendered.sql,
+        Facts::new(ReadShape::Series, Some(rule), forms, LabelSource::Rows),
+    )
 }
 
 /// A routed read: its form chosen by text fit, recorded.
@@ -432,7 +522,13 @@ pub(in crate::metrics) fn routed(
 ) -> (Statement, Named) {
     let rollup::Routed { sql, named } =
         rollup::routed_fetch(tenant, tables, name, window, others, known, ids, text_cap);
-    (Statement::new(sql, stub()), named)
+    let facts = one(
+        ReadShape::Series,
+        ChargeRule::Routed,
+        named.form(),
+        named.as_ref().labels_from(),
+    );
+    (Statement::new(sql, facts), named)
 }
 
 /// A routed read's raw re-read, in its recorded form.
@@ -444,7 +540,13 @@ pub(in crate::metrics) fn routed_again(
     named: &Named,
 ) -> Statement {
     let sql = rollup::routed_again(tenant, tables, name, raw_window, named);
-    Statement::new(sql, stub())
+    let facts = one(
+        ReadShape::Series,
+        ChargeRule::RoutedRaw,
+        named.form(),
+        named.as_ref().labels_from(),
+    );
+    Statement::new(sql, facts)
 }
 
 /// Stage S's lookup: statement 1, sent uncharged.
@@ -466,7 +568,16 @@ pub(in crate::metrics) fn split_lookup(
         matchers,
         cap,
     );
-    Statement::new(sql, stub())
+    // Statement 1 charges nothing: no meter takes it.
+    Statement::new(
+        sql,
+        Facts::new(
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -497,7 +608,7 @@ mod tests {
 
     /// `RangeSentinels`, as the rule is spelled on this tree.
     fn sentinels() -> ChargeRule {
-        ChargeRule::RangeSentinels { cap: 0 }
+        ChargeRule::RangeSentinels
     }
 
     type Want = (ReadShape, Option<ChargeRule>, Forms, LabelSource);

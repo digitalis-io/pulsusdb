@@ -1731,8 +1731,9 @@ mod split_lookup {
     /// as the base builds it, 20 runs agreeing; built after the split, the
     /// peak is 1,710,209. Step 5.1 re-recorded it, 20 runs agreeing:
     /// 1,714,885 → 1,709,982; step 6.1, 20 runs agreeing: → 1,709,980;
-    /// step 6.2a, 20 runs agreeing: → 1,707,830.
-    const S3_5_ROUTED_PEAK: i64 = 1_707_830;
+    /// step 6.2a, 20 runs agreeing: → 1,707,830; step 6.3a, 20 runs
+    /// agreeing: → 1,706,911.
+    const S3_5_ROUTED_PEAK: i64 = 1_706_911;
 
     /// What one S3-7 run saw: its allocations, its peak, each phase's peak
     /// (first answers, the split, the loop and the reads), and the live
@@ -2133,7 +2134,9 @@ mod split_lookup {
     /// → 3,662, 88,338 → 75,945; (f) 2,852 → 2,848, 1,770,972 → 1,761,776,
     /// 1,872 → 1,870, 1,734,258 → 1,725,078. Step 6.2a re-recorded the
     /// counts that fell, 20 runs agreeing: (a) 2,048 → 2,021; (b) 2,396 →
-    /// 2,335; (c) 469 → 464; (e) 2,184 → 2,154; (f) 2,848 → 2,821.
+    /// 2,335; (c) 469 → 464; (e) 2,184 → 2,154; (f) 2,848 → 2,821. Step
+    /// 6.3a, 20 runs agreeing: (b) 2,335 → 2,223 (its fan-outs' settings
+    /// are built only for a statement sent; the merged read answers them).
     const S3_10: [Phased; 6] = [
         Phased {
             count: 2_021,
@@ -2142,7 +2145,7 @@ mod split_lookup {
             after_loop: 66_278,
         },
         Phased {
-            count: 2_335,
+            count: 2_223,
             peak: 113_979,
             phases: [2_976, 3_092, 113_979],
             after_loop: 68_738,

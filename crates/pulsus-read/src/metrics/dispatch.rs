@@ -911,7 +911,7 @@ mod tests {
         ];
         for (case, rows) in cases {
             let budget = SampleBudget::new(100);
-            let mut meter = Meter::new(ChargeRule::RangeSentinels { cap: 5 }, &budget);
+            let mut meter = Meter::with_cap(ChargeRule::RangeSentinels, &budget, 5);
             let mut read = RangeRows::default();
             let stream = futures::stream::iter(rows.into_iter().map(Ok::<_, ChError>));
             drain_charged(stream, &mut meter, TEST_READ_MEM, |row, class| {

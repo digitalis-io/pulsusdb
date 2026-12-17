@@ -262,9 +262,14 @@ impl SideForm {
     }
 
     /// Issue #989 step 6.3a: the form a pushed statement names this side
-    /// in. TESTS-FIRST STUB.
+    /// in: the list written out, the IDs named once in `level_ids`, or the
+    /// lookup.
     pub fn form(&self) -> Form {
-        Form::Lookup
+        match self {
+            SideForm::Listed { .. } => Form::Inline,
+            SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
+            SideForm::Lookup => Form::Lookup,
+        }
     }
 
     /// The side as a routed read names it, by its ID statement `ids` or by

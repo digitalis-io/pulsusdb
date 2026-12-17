@@ -31,8 +31,9 @@ pub(super) enum ChargeRule {
     /// Statement R's runs: a pushed node's runs, or a declined one's counts.
     MemRuns { grid_n: u32 },
     /// Statement R's range rows: the data rows, and the histogram count once
-    /// the series count shows `0 < n <= cap`.
-    RangeSentinels { cap: u64 },
+    /// the series count shows `0 < n <= cap`, the meter's cap (issue #989
+    /// step 6.3a: read through `Limits`, as the statement renders it).
+    RangeSentinels,
     /// The merged listed read: each delivered copy, by its `CopyCharger`.
     PerCopy,
 }
@@ -42,6 +43,9 @@ pub(super) enum ChargeRule {
 /// mutably; the caller reads it after the drain.
 pub(super) struct Meter<'a> {
     rule: ChargeRule,
+    /// Issue #989 step 6.3a: `RangeSentinels`' series cap, read through
+    /// `Limits`.
+    cap: u64,
     budget: &'a SampleBudget,
     /// `RangeSentinels`: the series count, once its row arrived.
     series_n: Option<u64>,
@@ -51,25 +55,41 @@ pub(super) struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
+    /// Tests only: a meter with no statement (5.1's dispatch and drain
+    /// tests).
+    #[cfg(test)]
     pub(super) fn new(rule: ChargeRule, budget: &'a SampleBudget) -> Self {
+        Self::with_cap(rule, budget, 0)
+    }
+
+    /// Tests only: [`Meter::new`] with `RangeSentinels`' cap.
+    #[cfg(test)]
+    pub(super) fn with_cap(rule: ChargeRule, budget: &'a SampleBudget, cap: u64) -> Self {
         Meter {
             rule,
+            cap,
             budget,
             series_n: None,
             hist_waiting: false,
         }
     }
 
-    /// Issue #989 step 6.3a: the meter of `stmt`, its rule from the
-    /// statement. TESTS-FIRST STUB: every statement charged `Every`.
+    /// Issue #989 step 6.3a: the meter of `stmt`, its rule the statement's
+    /// own; `RangeSentinels`' cap read through `Limits`. A lookup charges
+    /// nothing and has no meter.
     pub(super) fn of(
         stmt: super::render::Statement,
         budget: &'a SampleBudget,
         limits: &super::exec::Limits<'_>,
     ) -> Result<(super::render::Statement, Self), ReadError> {
-        let _ = limits;
+        let rule = stmt
+            .charge()
+            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
+                reason: "issue #989 step 6.3a: a lookup statement has no meter".into(),
+            })?;
         let meter = Meter {
-            rule: ChargeRule::Every,
+            rule,
+            cap: limits.cache_max_series(),
             budget,
             series_n: None,
             hist_waiting: false,
@@ -77,13 +97,28 @@ impl<'a> Meter<'a> {
         Ok((stmt, meter))
     }
 
-    /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter.
-    /// TESTS-FIRST STUB: whatever the rules.
+    /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter: an
+    /// internal error unless `stmt`'s rule is the meter's.
     pub(in crate::metrics) fn sendable(
         &self,
         stmt: super::render::Statement,
     ) -> Result<String, ReadError> {
-        Ok(stmt.into_sql())
+        if stmt.charge() == Some(self.rule) {
+            Ok(stmt.into_sql())
+        } else {
+            Err(ReadError::NamelessSelectorUnresolvable {
+                reason: format!(
+                    "issue #989 step 6.3a: a {:?} statement sent with a {:?} meter",
+                    stmt.charge(),
+                    self.rule
+                ),
+            })
+        }
+    }
+
+    /// `RangeSentinels`' series cap, judged after the drain.
+    pub(super) fn cap(&self) -> u64 {
+        self.cap
     }
 
     /// `RangeSentinels`: the series count its sentinel carried, if it came.
@@ -109,8 +144,7 @@ impl<'a> Meter<'a> {
         self.budget
     }
 
-    /// The rule, for a test row type's own `take`.
-    #[cfg(test)]
+    /// The rule: the statement's own.
     pub(super) fn rule(&self) -> ChargeRule {
         self.rule
     }
@@ -306,8 +340,9 @@ impl Metered for RangeAggRow {
             // Statement R's range rows: each data row once; the histogram
             // count once both sentinels are in, and only when
             // `0 < series_n <= cap`; the series count never.
-            ChargeRule::RangeSentinels { cap } => {
+            ChargeRule::RangeSentinels => {
                 let class = range_class(self);
+                let cap = meter.cap;
                 let in_cap = |n: Option<u64>| n.is_some_and(|n| n > 0 && n <= cap);
                 match class {
                     RangeClass::SeriesSentinel(n) => {
@@ -580,7 +615,8 @@ mod tests {
     /// Each row's class under `rule`, and the budget's units after each.
     fn takes<R: Metered>(rule: ChargeRule, rows: &[R]) -> Vec<(R::Class, u64)> {
         let budget = SampleBudget::new(100);
-        let mut meter = Meter::new(rule, &budget);
+        // `RangeSentinels`' cap is the meter's (issue #989 step 6.3a).
+        let mut meter = Meter::with_cap(rule, &budget, 5);
         rows.iter()
             .map(|r| {
                 let before = budget.used();
@@ -921,8 +957,9 @@ mod tests {
             takes(rule, rows).into_iter().map(|(_, n)| n).collect()
         };
         assert_eq!(units(ChargeRule::Routed, &rows), vec![1, 0, 1, 0, 1, 0, 0]);
-        let again = super::super::exec::Again::empty().charge();
-        assert_eq!(again, ChargeRule::RoutedRaw, "the read again's rule");
+        // Issue #989 step 6.3a: `render::routed_again` binds the read
+        // again's rule (T63a-2).
+        let again = ChargeRule::RoutedRaw;
         let raw = vec![routed(1, 5), routed(2, 5), routed(3, 5), routed(3, 0)];
         assert_eq!(units(again, &raw), vec![1, 0, 1, 1]);
         // Each routed predicate over arm 0 (level, run), 1, 2, 3 and 4.
@@ -986,7 +1023,7 @@ mod tests {
             (2.0, 4.0, true)
         );
         // Statement R's range sentinels, in each order, under a cap of 5.
-        let sentinels = ChargeRule::RangeSentinels { cap: 5 };
+        let sentinels = ChargeRule::RangeSentinels;
         let units = |rows: Vec<RangeAggRow>| -> Vec<u64> {
             takes(sentinels, &rows)
                 .into_iter()

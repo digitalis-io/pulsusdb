@@ -519,7 +519,7 @@ impl MetricsEngine {
         now_ms: i64,
     ) -> Result<(), ReadError> {
         // (selector, statement 1, its stage)
-        let mut lookups: Vec<(SelectorId, String, Option<usize>)> = Vec::new();
+        let mut lookups: Vec<(SelectorId, super::render::Statement, Option<usize>)> = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
             let Some(LabelledResolution::SqlFallback { .. }) = series.concrete(id) else {
                 continue;
@@ -609,7 +609,7 @@ impl MetricsEngine {
                     .insert(id, "over 256 resident in the window's hours");
                 continue;
             }
-            let sql = super::exec::split_lookup_query(
+            let stmt = super::render::split_lookup(
                 tenant,
                 &self.config.series_table,
                 &self.config.labels_table,
@@ -621,10 +621,10 @@ impl MetricsEngine {
             // Issue #914 (D8): the stage, with its statement, before the
             // statement is sent; its note, which the rows decide, after.
             let stage = explain.as_mut().map(|e| {
-                e.push("series_resolution", sql.clone(), None);
+                e.push("series_resolution", stmt.sql().to_string(), None);
                 e.stages.len() - 1
             });
-            lookups.push((id, sql, stage));
+            lookups.push((id, stmt, stage));
         }
         if lookups.is_empty() {
             return Ok(());
@@ -634,7 +634,7 @@ impl MetricsEngine {
         let answers = join_all(
             lookups
                 .iter()
-                .map(|(_, sql, _)| self.fetch_series_rows::<super::rows::SeriesRow>(sql.clone())),
+                .map(|(_, stmt, _)| self.fetch_lookup::<super::rows::SeriesRow>(stmt)),
         )
         .await;
         // An explain-only run stops at the lookups. A lookup that fails, or

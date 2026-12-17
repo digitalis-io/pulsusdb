@@ -768,6 +768,7 @@ mod tests {
             "metrics/exec.rs",
             "metrics/promql_recent.rs",
             "metrics/rollup.rs",
+            "metrics/render/mod.rs",
         ];
         let mut kinds = Vec::new();
         let mut steps = Vec::new();
@@ -899,11 +900,11 @@ mod tests {
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
     /// Step 4.2: `render_node` reads the grid from its `NodePlan`. Step 5.1:
     /// statement R's runs carry the grid's point count in their charge rule,
-    /// set in `stage_mem_push`.
+    /// set in `stage_mem_push`; step 6.3a: bound by `render::grouped_by_mem`.
     const POINT_LINES: &[&str] = &[
         "metrics/exec.rs: built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
-        "metrics/exec.rs: grid_n: shape.grid.points,",
+        "metrics/render/mod.rs: grid_n: grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];
 }
