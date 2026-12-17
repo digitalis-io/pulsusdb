@@ -600,10 +600,6 @@ pub struct MetricsEngine {
     /// pushed node at; [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
     statement_cap: u64,
-    /// Issue #810 (D14): the whole request this engine's evaluations
-    /// belong to. A read cache tail is routed by its span; its histogram
-    /// count and raw read (D9) are the tail's own (addendum r6).
-    pub(super) request: Option<MetricQueryParams>,
     /// TEST SEAM (issue #810): run after a read resolves its selectors and
     /// before it renders a statement. `None` in production.
     after_resolution: Option<AfterResolution>,
@@ -820,7 +816,6 @@ impl MetricsEngine {
             exemplar_answer_bytes: super::exemplars::EXEMPLAR_ANSWER_BYTES,
             rollup_levels: None,
             statement_cap: crate::querytext::MAX_QUERY_TEXT_BYTES,
-            request: None,
             after_resolution: None,
             recent: None,
             recent_eval_hook: None,
@@ -892,16 +887,21 @@ impl MetricsEngine {
         route: Option<&std::sync::Arc<super::promql_recent::RecentRoute>>,
         stats: bool,
     ) -> Result<ExplainOnly, ReadError> {
+        self.query_explain_only_whole(tenant, expr, &self.compile_whole(expr, p), p, route, stats)
+            .await
+    }
+
+    /// [`MetricsEngine::query_explain_only`] over a compiled first pass.
+    pub(super) async fn explain_only_front(
+        &self,
+        tenant: &Tenant,
+        front: super::compiled::Front<'_>,
+    ) -> Result<ExplainOnly, ReadError> {
         use super::promql_recent::Memory;
         assert!(
             self.dispatch.withholding(),
             "explain-only on an engine that sends"
         );
-        let mode = route.map_or(MemoryMode::Off, |route| MemoryMode::Preview {
-            route,
-            stats,
-        });
-        let front = self.compile_front(tenant, expr, p, mode);
         let memory = Self::memory_verdict(&front);
         // What an earlier call left, ended by an error, is not this call's.
         let _ = self.dispatch.take_withheld();
@@ -1019,13 +1019,6 @@ impl MetricsEngine {
         self
     }
 
-    /// Issue #810 (D14): the whole request this engine's evaluations belong
-    /// to; a read cache tail is routed as its request is.
-    pub fn with_request(mut self, request: MetricQueryParams) -> Self {
-        self.request = Some(request);
-        self
-    }
-
     /// TEST SEAM (issue #810): `hook` runs after a read resolves its
     /// selectors and before it renders a statement. Never called by
     /// `pulsus-server`.
@@ -1035,53 +1028,9 @@ impl MetricsEngine {
         self
     }
 
-    /// Issue #810 (D14): the identity of the level list a request reads,
-    /// a hash of each level's width, switch point and table, the counter
-    /// bucket count and the shard count; `0` with no levels.
-    pub fn levels_id(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let Some(lv) = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty())
-        else {
-            return 0;
-        };
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for l in &lv.levels {
-            (l.res_ms, l.from_ms, &l.table).hash(&mut h);
-        }
-        (lv.counter_buckets, lv.shards).hash(&mut h);
-        h.finish().max(1)
-    }
-
     /// Issue #778: the staleness lookback this engine plans with.
     pub fn lookback_ms(&self) -> i64 {
         self.lookback_ms
-    }
-
-    /// Issue #778: the rollup resolution a range query over `p` reads at,
-    /// `None` raw.
-    pub fn resolution_ms(&self, p: &MetricQueryParams) -> Option<i64> {
-        let levels = self
-            .rollup_levels
-            .as_ref()
-            .and_then(|slot| slot.get())
-            .filter(|l| !l.levels.is_empty())?;
-        super::rollup::resolution(p, &levels)
-    }
-
-    /// Issue #778: the facts the read cache decides on, from planning
-    /// alone; no statement is sent.
-    pub fn plan_facts(&self, expr: &Expr, p: &MetricQueryParams) -> Result<PlanFacts, ReadError> {
-        let plan = super::compiled::plan_query(
-            expr,
-            p,
-            self.config.experimental_functions,
-            self.lookback_ms,
-        )?;
-        Ok(plan_facts_of(&plan))
     }
 
     /// Issue #778: [`MetricsEngine::query`] plus what it charged.
@@ -1091,21 +1040,8 @@ impl MetricsEngine {
         expr: &Expr,
         p: &MetricQueryParams,
     ) -> Result<(QueryResult, pulsus_promql::Annotations, QueryFacts), ReadError> {
-        let mut facts = QueryFacts {
-            charged_samples: 0,
-            plan: PlanFacts {
-                shape_allowed: false,
-                oldest_input_ms: i64::MAX,
-                reach_ms: 0,
-            },
-            reads: ReadMix::Unrouted,
-            raw: false,
-        };
-        let front = self.compile_front(tenant, expr, p, self.memory_mode(None));
-        let (result, annotations) = self
-            .query_inner_facts(tenant, front, None, Some(&mut facts))
-            .await?;
-        Ok((result, annotations, facts))
+        self.query_whole(tenant, expr, &self.compile_whole(expr, p), p)
+            .await
     }
 
     /// Issue #18 part B: the process-wide rollup level list the router
@@ -1226,13 +1162,20 @@ impl MetricsEngine {
         p: &MetricQueryParams,
         explain: Option<&mut PlanExplain>,
     ) -> Result<(QueryResult, pulsus_promql::Annotations), ReadError> {
-        let front = self.compile_front(tenant, expr, p, self.memory_mode(explain.as_deref()));
+        let whole = self.compile_whole(expr, p);
+        let front = self.compile_front(
+            tenant,
+            expr,
+            &whole,
+            p,
+            self.memory_mode(explain.as_deref()),
+        );
         self.query_inner_facts(tenant, front, explain, None).await
     }
 
     /// Issue #917: an unexplained evaluation tries the memory route first
     /// when this engine has one.
-    fn memory_mode(&self, explain: Option<&PlanExplain>) -> MemoryMode<'_> {
+    pub(super) fn memory_mode(&self, explain: Option<&PlanExplain>) -> MemoryMode<'_> {
         match &self.recent {
             Some(route) if explain.is_none() => MemoryMode::Serve(route),
             _ => MemoryMode::Off,
@@ -1291,7 +1234,7 @@ impl MetricsEngine {
         }
         let mut compiled = self.compile(grid, planned?);
         let budget = SampleBudget::new(self.config.max_samples);
-        let plan_facts = facts.as_ref().map(|_| plan_facts_of(&compiled.raw_plan));
+        let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;
         // Issue #914: the routing decision, from the planned reads.
         if let Some(e) = explain.as_mut() {
@@ -10678,7 +10621,8 @@ mod instant_routing_tests {
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
         let got = |q: &str| {
             let expr = pulsus_promql::parse(q).unwrap();
-            let front = e.compile_front(&tenant, &expr, &p, MemoryMode::Off);
+            let whole = e.compile_whole(&expr, &p);
+            let front = e.compile_front(&tenant, &expr, &whole, &p, MemoryMode::Off);
             front
                 .planned
                 .expect("plans")

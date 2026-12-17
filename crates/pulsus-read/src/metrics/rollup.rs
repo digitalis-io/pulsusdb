@@ -121,6 +121,8 @@ impl LevelSlot {
     }
 
     pub fn get(&self) -> Option<Arc<Levels>> {
+        #[cfg(test)]
+        slot_probe::GETS.with(|c| c.set(c.get() + 1));
         match self.current.read() {
             Ok(g) => g.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -1305,6 +1307,15 @@ pub fn column_of(use_: RollupUse) -> &'static str {
 /// delay read included: a `log_comment` naming the task.
 pub(crate) fn level_settings() -> QuerySettings {
     QuerySettings::new().set("log_comment", "background:rollup-levels")
+}
+
+/// Tests only (issue #989 step 2.2): the [`LevelSlot::get`] calls on this
+/// thread.
+#[cfg(test)]
+pub(crate) mod slot_probe {
+    thread_local! {
+        pub(crate) static GETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
 }
 
 /// Issue #989 step 2.1, tests only: the [`route`] evaluations on this
