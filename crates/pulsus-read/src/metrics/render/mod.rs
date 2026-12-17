@@ -11,6 +11,7 @@ use super::charge::ChargeRule;
 use super::exec::ReadShape;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
 use super::names::{Form, LabelSource, Named, SideForm};
+use super::shape::NodeForm;
 use super::{grouped_sql, rollup, sample_sql};
 
 /// A PromQL statement and the facts sent with it. Built only by this
@@ -208,7 +209,8 @@ pub(in crate::metrics) fn paired(
 }
 
 /// A fan-out read in one paired statement: the IDs as a list, or nested by
-/// statement 1 (`nested`), which reads the series tables.
+/// statement 1, which reads the series tables. The series source decides
+/// both the text and the facts (review r1 finding 3).
 pub(in crate::metrics) fn paired_multi(
     tenant: &Tenant,
     samples_table: &str,
@@ -216,8 +218,8 @@ pub(in crate::metrics) fn paired_multi(
     series: sample_sql::PairedSeries<'_>,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
-    nested: bool,
 ) -> Statement {
+    let nested = matches!(series, sample_sql::PairedSeries::Ids(_));
     let sql = sample_sql::paired_fetch(
         tenant,
         samples_table,
@@ -487,13 +489,69 @@ pub(in crate::metrics) fn range_by_mem(
     )
 }
 
-/// A pushed node's statement: its rows' form from the renderer, its sets'
-/// forms from its sides, the left side first.
+/// A pushed node's statement, its text and facts from the same inputs:
+/// the node's form picks the builder, whose rows' form gives the charge
+/// rule; the sides' forms give the sets' forms, the left side first, and
+/// whether a level statement names the IDs once. Review r1 finding 2: no
+/// finished text comes in.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn node(
-    rendered: grouped_sql::Rendered,
+    form: &NodeForm<'_>,
+    sides: &[grouped_sql::SideSql<'_>],
     lhs: &SideForm,
     rhs: Option<&SideForm>,
+    hist_samples_table: &str,
+    grid: Grid,
+    counts: &grouped_sql::Counts<'_>,
 ) -> Statement {
+    let rendered = match form {
+        // A raw range node's statement is `stage_range_push`'s.
+        NodeForm::RawRange(_) => {
+            unreachable!("a raw range node is rendered by stage_range_push")
+        }
+        NodeForm::LevelRange(r, _) => grouped_sql::level_aggregate_statement(
+            &sides[0],
+            hist_samples_table,
+            r.grouping.as_ref(),
+            grid,
+            r.op,
+            counts,
+            lhs.level_ids(),
+        ),
+        NodeForm::Join(j) => grouped_sql::Rendered::plain(match &j.matching {
+            None => grouped_sql::join_aggregate_fetch(
+                &sides[0],
+                &sides[1],
+                hist_samples_table,
+                j.grouping.as_ref(),
+                grid,
+                j.op,
+                j.bin,
+                j.bool_modifier,
+                counts,
+            ),
+            // Part 5: S3c, its sides in (many, one) order.
+            Some(spec) => {
+                let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
+                    (&sides[1], &sides[0])
+                } else {
+                    (&sides[0], &sides[1])
+                };
+                grouped_sql::match_aggregate_fetch(
+                    many,
+                    one,
+                    hist_samples_table,
+                    j.grouping.as_ref(),
+                    grid,
+                    j.op,
+                    j.bin,
+                    j.bool_modifier,
+                    spec,
+                    counts,
+                )
+            }
+        }),
+    };
     let rule = match rendered.rows {
         grouped_sql::RowFormat::Keyed => ChargeRule::KeyedValues,
         grouped_sql::RowFormat::Plain => ChargeRule::Every,
@@ -585,7 +643,6 @@ mod tests {
     use pulsus_model::Fingerprint;
 
     use super::*;
-    use crate::metrics::grouped_sql::{Rendered, RowFormat};
 
     fn t2() -> Tenant {
         crate::metrics::t6_4::t2()
@@ -642,14 +699,14 @@ mod tests {
         );
         row(
             "paired_multi",
-            paired_multi(&t, "s", "h", list, 1, 2, false),
+            paired_multi(&t, "s", "h", list, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample_sql::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         let nested = sample_sql::PairedSeries::Ids("IDS");
         row(
             "paired_multi nested",
-            paired_multi(&t, "s", "h", nested, 1, 2, true),
+            paired_multi(&t, "s", "h", nested, 1, 2),
             (Series, Some(ChargeRule::Every), one(Lookup), Groups),
             sample_sql::paired_fetch(&t, "s", "h", nested, 1, 2),
         );
@@ -793,6 +850,8 @@ mod tests {
                 9,
             ),
         );
+        // Review r1 finding 2: a node's statement is built from the node's
+        // own inputs; its text is the builder's for the same inputs.
         let listed = |once: bool| {
             let (list, members) = ("L".to_string(), "M".to_string());
             if once {
@@ -801,28 +860,126 @@ mod tests {
                 SideForm::Listed { list, members }
             }
         };
-        let rendered = |rows| Rendered {
-            sql: "NODE".to_string(),
-            rows,
+        let side = |series| grouped_sql::SideSql {
+            tenant: &t,
+            samples_table: "s",
+            labels_table: "l",
+            series,
+            metric_name: "m",
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            window: (1_000, 2_000),
+            level: Some(grouped_sql::LevelRead {
+                table: "metric_samples_60s",
+                res_ms: 60_000,
+                served: (1_000, 2_000),
+                built: None,
+            }),
         };
-        row(
-            "node, a level range side of 256",
-            node(rendered(RowFormat::Plain), &listed(false), None),
-            (Series, Some(ChargeRule::Every), one(Inline), Rows),
-            "NODE".to_string(),
-        );
-        row(
-            "node, keyed, a level range side above 256",
-            node(rendered(RowFormat::Keyed), &listed(true), None),
-            (Series, Some(ChargeRule::KeyedValues), one(Array), Rows),
-            "NODE".to_string(),
+        let raw = |series| grouped_sql::SideSql {
+            level: None,
+            ..side(series)
+        };
+        let without = Grouping {
+            without: true,
+            labels: vec!["cpu".to_string()],
+        };
+        let range = |grouping: Option<Grouping>| super::super::grouped::RangeShape {
+            op: RangeAggOp::Sum,
+            func: PushedRangeFn::Rate,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            grouping,
+            grid: grid(),
+            range_ms: 300_000,
+            instant: false,
+            arm: super::super::grouped::Arm::Raw,
+        };
+        let counts = grouped_sql::Counts::default();
+        let (plain, keyed) = (listed(false), listed(true));
+        for (name, form, grouping, want) in [
+            (
+                "node, a level range side of 256",
+                &plain,
+                None,
+                (Series, Some(ChargeRule::Every), one(Inline), Rows),
+            ),
+            (
+                "node, keyed, a level range side above 256",
+                &keyed,
+                Some(without.clone()),
+                (Series, Some(ChargeRule::KeyedValues), one(Array), Rows),
+            ),
+        ] {
+            let shape = range(grouping.clone());
+            let sides = [side(form.series("IDS"))];
+            let text = grouped_sql::level_aggregate_statement(
+                &sides[0],
+                "h",
+                grouping.as_ref(),
+                grid(),
+                RangeAggOp::Sum,
+                &counts,
+                form.level_ids(),
+            )
+            .sql;
+            row(
+                name,
+                node(
+                    &NodeForm::LevelRange(&shape, None),
+                    &sides,
+                    form,
+                    None,
+                    "h",
+                    grid(),
+                    &counts,
+                ),
+                want,
+                text,
+            );
+        }
+        let join_side = |metric_name: &str| super::super::grouped::JoinSide {
+            func: PushedRangeFn::Rate,
+            selector: 0,
+            metric_name: metric_name.to_string(),
+            range_ms: 300_000,
+            scale: None,
+            arm: super::super::grouped::Arm::Raw,
+        };
+        let join = super::super::grouped::JoinShape {
+            op: RangeAggOp::Sum,
+            grouping: None,
+            bin: pulsus_promql::BinOp::Add,
+            bool_modifier: false,
+            lhs: join_side("a"),
+            rhs: join_side("b"),
+            grid: grid(),
+            matching: None,
+        };
+        let (lhs, rhs) = (listed(false), SideForm::Lookup);
+        let sides = [side(lhs.series("IDS")), raw(rhs.series("IDS"))];
+        let text = grouped_sql::join_aggregate_fetch(
+            &sides[0],
+            &sides[1],
+            "h",
+            None,
+            grid(),
+            RangeAggOp::Sum,
+            pulsus_promql::BinOp::Add,
+            false,
+            &counts,
         );
         row(
             "node, a join of a listed level side and a raw side",
             node(
-                rendered(RowFormat::Plain),
-                &listed(false),
-                Some(&SideForm::Lookup),
+                &NodeForm::Join(&join),
+                &sides,
+                &lhs,
+                Some(&rhs),
+                "h",
+                grid(),
+                &counts,
             ),
             (
                 Series,
@@ -830,7 +987,7 @@ mod tests {
                 Forms::Two(Inline, Lookup),
                 Rows,
             ),
-            "NODE".to_string(),
+            text,
         );
         let tables = rollup::RoutedTables {
             level: "metric_samples_60s",
@@ -926,7 +1083,8 @@ mod tests {
         for (name, text) in &files {
             for (at, _) in text.match_indices("Statement {") {
                 let before = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
-                let declares = ["struct ", "impl ", "for "]
+                // A return type names the type; it builds nothing.
+                let declares = ["struct ", "impl ", "for ", "-> "]
                     .iter()
                     .any(|d| before.ends_with(d));
                 let longer = before

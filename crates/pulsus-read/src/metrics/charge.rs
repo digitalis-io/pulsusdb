@@ -82,11 +82,9 @@ impl<'a> Meter<'a> {
         budget: &'a SampleBudget,
         limits: &super::exec::Limits<'_>,
     ) -> Result<(super::render::Statement, Self), ReadError> {
-        let rule = stmt
-            .charge()
-            .ok_or_else(|| ReadError::NamelessSelectorUnresolvable {
-                reason: "issue #989 step 6.3a: a lookup statement has no meter".into(),
-            })?;
+        let rule = stmt.charge().ok_or_else(|| ReadError::Internal {
+            reason: "issue #989 step 6.3a: a lookup statement has no meter".into(),
+        })?;
         let meter = Meter {
             rule,
             cap: limits.cache_max_series(),
@@ -106,7 +104,7 @@ impl<'a> Meter<'a> {
         if stmt.charge() == Some(self.rule) {
             Ok(stmt.into_sql())
         } else {
-            Err(ReadError::NamelessSelectorUnresolvable {
+            Err(ReadError::Internal {
                 reason: format!(
                     "issue #989 step 6.3a: a {:?} statement sent with a {:?} meter",
                     stmt.charge(),

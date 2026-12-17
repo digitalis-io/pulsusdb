@@ -3408,24 +3408,23 @@ impl MetricsEngine {
                     &super::grouped_sql::Counts { hist_parts },
                 )
             };
-            let mut rendered = render(others);
-            if droppable && too_large(&rendered.sql) {
-                rendered = render(without.as_deref());
+            // Issue #989 step 1: the rows are read in the form the
+            // statement was written in; step 5.1: and charged by it, a keyed
+            // statement's key rows never; step 6.3a: bound with the text by
+            // `render::node`, the sides' forms in written order.
+            let mut stmt = render(others);
+            if droppable && too_large(stmt.sql()) {
+                stmt = render(without.as_deref());
             }
-            if too_large(&rendered.sql) {
+            if too_large(stmt.sql()) {
                 decline(explain);
                 return Ok(Some(node.sides));
             }
             if let Some(e) = explain.as_mut() {
-                e.push("pushed_aggregate", rendered.sql.clone(), None);
+                e.push("pushed_aggregate", stmt.sql().to_string(), None);
             }
-            Some(rendered)
+            Some(stmt)
         };
-        // Issue #989 step 1: the rows are read in the form the statement
-        // was written in; step 5.1: and charged by it, a keyed statement's
-        // key rows never; step 6.3a: bound with the text by `render::node`,
-        // the sides' forms in written order.
-        let sql = sql.map(|r| render::node(r, &sides[0].form, sides.get(1).map(|s| &s.form)));
         if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
                 if side.level.is_some() {
@@ -3484,7 +3483,8 @@ impl MetricsEngine {
         Ok(None)
     }
 
-    /// Issue #579 part 4: the node's statement. Issue #810: a `Level` side
+    /// Issue #579 part 4: the node's statement, built by `render::node`
+    /// (issue #989 step 6.3a). Issue #810: a `Level` side
     /// reads its level from the fetch window's start to the grid's end, cut
     /// at the window's end.
     fn render_node(
@@ -3493,7 +3493,7 @@ impl MetricsEngine {
         node: &NodePlan<'_>,
         specs: &[SideSpec<'_>],
         counts: &super::grouped_sql::Counts<'_>,
-    ) -> super::grouped_sql::Rendered {
+    ) -> Statement {
         let sides = node.sides.as_slice();
         let grid = node.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
@@ -3523,54 +3523,15 @@ impl MetricsEngine {
                 }),
             })
             .collect();
-        match node.form {
-            // A raw range node's statement is `stage_range_push`'s.
-            NodeForm::RawRange(_) => {
-                unreachable!("a raw range node is rendered by stage_range_push")
-            }
-            NodeForm::LevelRange(r, _) => super::grouped_sql::level_aggregate_statement(
-                &sql_sides[0],
-                &self.config.hist_samples_table,
-                r.grouping.as_ref(),
-                grid,
-                r.op,
-                counts,
-                sides[0].form.level_ids(),
-            ),
-            NodeForm::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
-                None => super::grouped_sql::join_aggregate_fetch(
-                    &sql_sides[0],
-                    &sql_sides[1],
-                    &self.config.hist_samples_table,
-                    j.grouping.as_ref(),
-                    grid,
-                    j.op,
-                    j.bin,
-                    j.bool_modifier,
-                    counts,
-                ),
-                // Part 5: S3c, its sides in (many, one) order.
-                Some(spec) => {
-                    let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
-                        (&sql_sides[1], &sql_sides[0])
-                    } else {
-                        (&sql_sides[0], &sql_sides[1])
-                    };
-                    super::grouped_sql::match_aggregate_fetch(
-                        many,
-                        one,
-                        &self.config.hist_samples_table,
-                        j.grouping.as_ref(),
-                        grid,
-                        j.op,
-                        j.bin,
-                        j.bool_modifier,
-                        spec,
-                        counts,
-                    )
-                }
-            }),
-        }
+        render::node(
+            &node.form,
+            &sql_sides,
+            &sides[0].form,
+            sides.get(1).map(|s| &s.form),
+            &self.config.hist_samples_table,
+            grid,
+            counts,
+        )
     }
 
     /// Issue #810 (D11): a routed selector's one statement, and its
@@ -4052,7 +4013,7 @@ impl MetricsEngine {
         stmt: &Statement,
     ) -> Result<Vec<R>, ReadError> {
         if let Some(rule) = stmt.charge() {
-            return Err(ReadError::NamelessSelectorUnresolvable {
+            return Err(ReadError::Internal {
                 reason: format!("issue #989 step 6.3a: a {rule:?} statement sent as a lookup"),
             });
         }
@@ -6163,7 +6124,6 @@ fn multi_statements(
         sample_sql::PairedSeries::List(fps),
         lower_excl_ms,
         upper_incl_ms,
-        false,
     );
     if fits_text(one.sql(), text_cap) {
         return Ok(MultiSql::One(one));
@@ -10886,16 +10846,17 @@ mod read_settings_tests {
         use super::super::render::{Forms, paired_multi};
         let t = Tenant::from_header(None, false).expect("the empty tenant");
         let lits = [Fingerprint::from_raw(1).sql_literal()];
-        let facts = |series, nested| {
-            let s = paired_multi(&t, "s", "h", series, 0, 1, nested);
+        // Review r1 finding 3: the series source alone decides the facts.
+        let facts = |series| {
+            let s = paired_multi(&t, "s", "h", series, 0, 1);
             (s.shape(), s.form())
         };
         assert_eq!(
-            facts(sample_sql::PairedSeries::Ids("IDS"), true),
+            facts(sample_sql::PairedSeries::Ids("IDS")),
             (ReadShape::Series, Forms::One(Form::Lookup))
         );
         assert_eq!(
-            facts(sample_sql::PairedSeries::List(&lits), false),
+            facts(sample_sql::PairedSeries::List(&lits)),
             (ReadShape::Samples, Forms::One(Form::Inline))
         );
     }
