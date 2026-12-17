@@ -212,6 +212,52 @@ pub struct MetricsConfig {
     pub max_replica_delay_secs: u64,
 }
 
+/// Issue #989 step 5.2: every cap a read is refused against (design part 1
+/// §4.4): a view of the one `MetricsConfig` and the planning text cap. The
+/// caps stay in the config; every read of them goes through these
+/// accessors.
+#[derive(Clone, Copy)]
+pub(super) struct Limits<'e> {
+    config: &'e MetricsConfig,
+    text_cap: u64,
+}
+
+impl Limits<'_> {
+    /// TESTS-FIRST STUB.
+    pub(super) fn max_samples(&self) -> u64 {
+        let _ = (self.config, self.text_cap);
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn cache_max_series(&self) -> u64 {
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn max_metric_fanout(&self) -> u64 {
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn max_cache_scan(&self) -> u64 {
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn max_info_series(&self) -> u64 {
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn text_cap(&self) -> u64 {
+        0
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn fits_text(&self, _sql: &str) -> bool {
+        false
+    }
+    /// TESTS-FIRST STUB.
+    pub(super) fn info_bound(&self, _n: u64) -> Option<TooBroadReason> {
+        None
+    }
+}
+
 /// Issue #82 (retroactive re-review, Finding 1): the info() degraded-path
 /// cardinality probe's result row
 /// ([`super::sql::info_series_cardinality_probe`]'s `SELECT fingerprint`).
@@ -1110,6 +1156,14 @@ impl MetricsEngine {
     /// pushed node at, [`crate::querytext::MAX_QUERY_TEXT_BYTES`] in
     /// production.
     #[doc(hidden)]
+    /// Issue #989 step 5.2: every cap, read through one view.
+    pub(super) fn limits(&self) -> Limits<'_> {
+        Limits {
+            config: &self.config,
+            text_cap: self.statement_cap,
+        }
+    }
+
     pub fn with_statement_cap(mut self, cap: u64) -> Self {
         self.statement_cap = cap;
         self
@@ -10485,5 +10539,253 @@ mod split_lookup_query_tests {
         let got = split_lookup_query(&t2, "metric_series", "metric_labels", "m", w, &m, 256);
         assert_eq!(got.matches("org_id = 't2'").count(), 3, "{got}");
         assert!(!got.contains("org_id = ''"), "{got}");
+    }
+}
+
+/// Issue #989 step 5.2: the caps' one view.
+#[cfg(test)]
+mod limits_tests {
+    use super::super::series::tests::{block, find, metrics_product};
+    use super::*;
+
+    /// `MetricsEngine`'s size on the base (5395d7e3's product code, 96a4aea1)
+    /// and on step 5.1's head (a8c56fd9): 752 bytes on both.
+    const ENGINE_BYTES: usize = 752;
+
+    /// **T5-9**: the view adds nothing to the engine, which is built per
+    /// request.
+    #[test]
+    fn t5_9_the_engine_is_the_size_it_was() {
+        assert_eq!(std::mem::size_of::<MetricsEngine>(), ENGINE_BYTES);
+    }
+
+    /// **T5-8**: each accessor reads its own cap; the text test is `<` the
+    /// cap over the escaped length; the info refusal is past the cap.
+    #[tokio::test]
+    async fn t5_8_each_cap_is_read_through_its_accessor() {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+        let a = StubServer::start(Mode::Code(60));
+        let mut config = crate::metrics::read_cache_stub_tests::metrics_config();
+        config.max_samples = 1;
+        config.cache_max_series = 2;
+        config.max_metric_fanout = 3;
+        config.max_cache_scan = 4;
+        config.max_info_series = 5;
+        let e = MetricsEngine::new(
+            stub_client(&[&a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[&a]).await,
+                cache_config(),
+            )),
+            config,
+        )
+        .with_statement_cap(100);
+        let l = e.limits();
+        assert_eq!(
+            (
+                l.max_samples(),
+                l.cache_max_series(),
+                l.max_metric_fanout(),
+                l.max_cache_scan(),
+                l.max_info_series(),
+                l.text_cap()
+            ),
+            (1, 2, 3, 4, 5, 100)
+        );
+        let text = |n: usize| "x".repeat(n);
+        assert_eq!(
+            crate::logql::exec::escape_query_placeholders(&text(99)).len(),
+            99
+        );
+        assert!(l.fits_text(&text(99)), "99 escaped bytes fit a cap of 100");
+        assert!(!l.fits_text(&text(100)), "100 do not");
+        assert_eq!(l.info_bound(5), None);
+        assert!(
+            matches!(
+                l.info_bound(6),
+                Some(TooBroadReason::InfoCardinality { matched: 6, cap: 5 })
+            ),
+            "{:?}",
+            l.info_bound(6)
+        );
+    }
+
+    /// Whether `text` holds `ident` as a whole identifier at `at`.
+    fn whole(text: &str, at: usize, ident: &str) -> bool {
+        let before = text[..at].chars().next_back();
+        let after = text[at + ident.len()..].chars().next();
+        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !part(before) && !part(after)
+    }
+
+    /// The whole-identifier hits of `ident` in `text`.
+    fn hits(text: &str, ident: &str) -> usize {
+        text.match_indices(ident)
+            .filter(|(at, _)| whole(text, *at, ident))
+            .count()
+    }
+
+    /// Lines without their comments, joined with their whitespace removed,
+    /// so a chain rustfmt breaks over lines reads as one.
+    fn joined(lines: &[String]) -> String {
+        lines
+            .iter()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(|c| !c.is_whitespace()))
+            .collect()
+    }
+
+    /// **T5-7**: every cap is read through `Limits`, the text test is
+    /// `fits_text` alone, and the info refusal is `info_bound` alone. Review
+    /// note 2: the caps that reach the cache's resolver (`fanout_cap`,
+    /// `scan_budget`), the discovery fan-out cap and the explain text are
+    /// read through `Limits` too; `max_matches` is the cache's own setting.
+    #[test]
+    fn t5_7_every_cap_is_read_through_limits() {
+        let files = metrics_product();
+        let file =
+            |name: &str| -> &Vec<String> { &files.iter().find(|(n, _)| n == name).expect(name).1 };
+        let exec = file("exec.rs");
+        let limits = find(exec, 0, |l| l.starts_with("impl Limits<'_> {"))
+            .map(|at| joined(block(exec, at)))
+            .unwrap_or_default();
+        let mut failures = Vec::new();
+        // Each cap read from the config only inside `impl Limits`. The
+        // cache's own readers are named exceptions.
+        for cap in [
+            "config.max_samples",
+            "config.max_metric_fanout",
+            "config.max_cache_scan",
+            "config.max_info_series",
+            "config.cache_max_series",
+        ] {
+            for (name, lines) in &files {
+                if name == "labels.rs" || name == "stats.rs" {
+                    continue;
+                }
+                let text = joined(lines);
+                let mut n = hits(&text, cap);
+                if cap == "config.cache_max_series" {
+                    n -= hits(&text, "resolver.config.cache_max_series")
+                        + hits(&text, "cache.config.cache_max_series");
+                }
+                if name == "exec.rs" {
+                    n -= hits(&limits, cap);
+                }
+                if n != 0 {
+                    failures.push(format!("{name}: `{cap}` {n} times outside `impl Limits`"));
+                }
+            }
+            if hits(&limits, cap) != 1 {
+                failures.push(format!(
+                    "`impl Limits` reads `{cap}` {} times, want 1",
+                    hits(&limits, cap)
+                ));
+            }
+        }
+        // No `statement_cap`, as a whole identifier; no `info_cap`.
+        for (name, lines) in &files {
+            let text = joined(lines);
+            for ident in ["statement_cap", "info_cap"] {
+                if hits(&text, ident) != 0 {
+                    failures.push(format!("{name}: `{ident}` {}", hits(&text, ident)));
+                }
+            }
+        }
+        // One escaped-length comparison, in `fn fits_text`.
+        let mut lengths = 0;
+        for (name, lines) in &files {
+            let text = joined(lines);
+            for (at, _) in text.match_indices("escape_query_placeholders(") {
+                let rest = &text[at + "escape_query_placeholders(".len()..];
+                let mut depth = 1;
+                let close = rest.char_indices().find(|&(_, c)| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0
+                });
+                if close.is_some_and(|(i, _)| rest[i + 1..].starts_with(".len()")) {
+                    lengths += 1;
+                    let in_fits = name == "exec.rs"
+                        && text[..at].rfind("fnfits_text(").is_some_and(|f| {
+                            !text[f..at].contains("\nfn") && text[f..at].matches("fn").count() == 1
+                        });
+                    if !in_fits {
+                        failures.push(format!(
+                            "{name}: an escaped length compared outside `fn fits_text`"
+                        ));
+                    }
+                }
+            }
+        }
+        if lengths != 1 {
+            failures.push(format!("{lengths} escaped-length comparisons, want 1"));
+        }
+        // The info refusal is `Limits::info_bound`'s alone.
+        let bounds: usize = files
+            .iter()
+            .map(|(_, lines)| {
+                let text = joined(lines);
+                text.matches("info_cardinality_bound(").count()
+                    - text.matches("fninfo_cardinality_bound(").count()
+            })
+            .sum();
+        if bounds != 1 || limits.matches("info_cardinality_bound(").count() != 1 {
+            failures.push(format!(
+                "`info_cardinality_bound(` called {bounds} times, want once, in `impl Limits`"
+            ));
+        }
+        // Review note 2: each reader the caps reach reads them through
+        // `Limits`.
+        let series = joined(file("series.rs"));
+        let exec_text = joined(exec);
+        for (name, text, read, want) in [
+            (
+                "series.rs, the resolver's `fanout_cap`",
+                &series,
+                "limits().max_metric_fanout()",
+                1,
+            ),
+            (
+                "series.rs, the resolver's `scan_budget`",
+                &series,
+                "limits().max_cache_scan()",
+                1,
+            ),
+            (
+                "series.rs, the cache series cap",
+                &series,
+                "limits().cache_max_series()",
+                1,
+            ),
+            (
+                "exec.rs, discovery's `fanout_cap` and fan-out cap",
+                &exec_text,
+                "limits().max_metric_fanout()",
+                2,
+            ),
+            (
+                "exec.rs, discovery's `scan_budget`",
+                &exec_text,
+                "limits().max_cache_scan()",
+                1,
+            ),
+        ] {
+            if text.matches(read).count() < want {
+                failures.push(format!(
+                    "{name}: `{read}` {} times, want {want}",
+                    text.matches(read).count()
+                ));
+            }
+        }
+        if !exec_text.contains("fnseries_note(") || !exec_text.contains("limits:&Limits") {
+            failures.push("`series_note` does not take `&Limits`".to_string());
+        }
+        if hits(&series, "resolver.config.cache_max_series") != 1 {
+            failures.push(
+                "series.rs: `max_matches` is not the cache's own `cache_max_series`".to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T5-7:\n{}", failures.join("\n"));
     }
 }
