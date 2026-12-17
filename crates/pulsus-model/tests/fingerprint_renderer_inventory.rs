@@ -56,6 +56,8 @@ const SQL_MODULES: &[&str] = &[
     "crates/pulsus-read/src/metrics/sample_sql.rs",
     "crates/pulsus-read/src/metrics/sql.rs",
     "crates/pulsus-read/src/metrics/grouped_sql.rs",
+    // Issue #989 step 6.2a: the one writer of every PromQL series set.
+    "crates/pulsus-read/src/metrics/names.rs",
 ];
 
 /// Parameters that may keep a `Fingerprint` type, each with the reason it
@@ -77,7 +79,12 @@ const RENDERERS: &[(&str, &str)] = &[
         "crates/pulsus-read/src/metrics/sample_sql.rs",
         "render_fingerprint_list",
     ),
-    ("crates/pulsus-read/src/metrics/sql.rs", "ids_scope"),
+    // Issue #989 step 6.2a: `ids_scope` and `fingerprints_predicate` stream
+    // their list through `names::member`, whose `Display` writes the
+    // `FpSet` and whose `len` measures it without writing it; their text is
+    // read by `fingerprint_rendering.rs` sites 1 to 6.
+    ("crates/pulsus-read/src/metrics/names.rs", "fmt"),
+    ("crates/pulsus-read/src/metrics/names.rs", "len"),
     ("crates/pulsus-read/src/logql/sql.rs", "fp_array"),
     (
         "crates/pulsus-read/src/metrics/sample_sql.rs",
