@@ -1125,7 +1125,7 @@ mod split_lookup {
                 let replaced = s
                     .replaced_reason_for_test(id)
                     .map_or("-".to_string(), |r| format!("miss {r:?}"));
-                let inside = match s.take(id).map(|sel| sel.note().into_inside()) {
+                let inside = match s.take_for_test(id).map(|sel| sel.note().into_inside()) {
                     Some(Some(why)) => why.to_string(),
                     _ => "-".to_string(),
                 };
@@ -1225,7 +1225,7 @@ mod split_lookup {
 
     /// Selector 0's note after stage S.
     fn noted(mut series: SeriesPlans) -> String {
-        let sel = series.take(0).expect("a concrete-name selector");
+        let sel = series.take_for_test(0).expect("a concrete-name selector");
         shown_note(sel.note())
     }
 
@@ -1755,6 +1755,384 @@ mod split_lookup {
         phases: [34_482, 33_800, 74_250],
         after_loop: 18_223,
     };
+
+    // -- issue #989 step 3.3: stage S decides every selector's source ------
+
+    /// A labelled statement's header, `LabelledPairedRow`'s columns.
+    fn labelled_header() -> Vec<(&'static str, &'static str)> {
+        let h: &'static str =
+            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE_L).into_boxed_str());
+        vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("v", "Float64"),
+            ("h", h),
+        ]
+    }
+
+    /// The pushed index statement's answer: one arm-6 row, its series and
+    /// group counts 0 and its group keys `[]`.
+    fn no_groups_row() -> Reply {
+        let mut out = vec![6u8];
+        out.extend_from_slice(&0u128.to_le_bytes());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        out.extend_from_slice(&0f64.to_le_bytes());
+        // `h`: one tuple, zero-valued, its labels `[]`.
+        leb(&mut out, 1);
+        out.push(0);
+        out.extend_from_slice(&0f64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&0f64.to_le_bytes());
+        for _ in 0..7 {
+            leb(&mut out, 0);
+        }
+        out.push(0);
+        string(&mut out, "[]");
+        Reply::Rows(labelled_header(), out)
+    }
+
+    /// Every statement answered with no rows of `header`.
+    fn empty_of(header: Vec<(&'static str, &'static str)>) -> Mode {
+        Mode::Route {
+            prefix: "",
+            reply: Reply::Empty(header.clone()),
+            otherwise: Reply::Empty(header),
+        }
+    }
+
+    /// One S3-10 case over `[T − 1 h, T]` (or at `T`), residents `m` 0–199
+    /// and `n` 200–399.
+    fn nameless_case(stub: Mode, q: &'static str, p: MetricQueryParams) -> MeterCase {
+        MeterCase {
+            stub,
+            residents: (0..200)
+                .map(|k| ("m", k))
+                .chain((200..400).map(|k| ("n", k)))
+                .collect(),
+            labels: &[],
+            cap: 1_000,
+            levels: None,
+            q,
+            p,
+        }
+    }
+
+    /// The five S3-10 cases: (a) a fan-out; (b) two fan-outs; (c) an index
+    /// read; (d) the pushed index statement; (e) a pushed range over groups.
+    fn nameless_cases() -> Vec<(&'static str, MeterCase)> {
+        let at = MetricQueryParams {
+            start_ms: T,
+            end_ms: T,
+            step_ms: 0,
+            peer_view: None,
+        };
+        vec![
+            (
+                "a",
+                nameless_case(
+                    empty_reads(),
+                    r#"rate({__name__=~"m|n"}[5m])"#,
+                    range(T - HOUR, T),
+                ),
+            ),
+            (
+                "b",
+                nameless_case(
+                    empty_reads(),
+                    r#"rate({__name__=~"m|x"}[5m]) / rate({__name__=~"n|y"}[5m])"#,
+                    range(T - HOUR, T),
+                ),
+            ),
+            (
+                "c",
+                nameless_case(
+                    empty_of(labelled_header()),
+                    r#"{i="1"}"#,
+                    range(T - HOUR, T),
+                ),
+            ),
+            (
+                "d",
+                nameless_case(
+                    Mode::Route {
+                        prefix: "",
+                        reply: no_groups_row(),
+                        otherwise: no_groups_row(),
+                    },
+                    r#"count({i="1"})"#,
+                    at,
+                ),
+            ),
+            (
+                "e",
+                nameless_case(
+                    empty_of(vec![
+                        ("gid", "Array(Tuple(String, String))"),
+                        ("gi", "UInt32"),
+                        ("agg", "Nullable(Float64)"),
+                    ]),
+                    r#"sum(rate({__name__=~"m|n"}[5m]))"#,
+                    range(T - HOUR, T),
+                ),
+            ),
+            ("f", padded_fan_out()),
+        ]
+    }
+
+    /// (f) (a)'s fan-out over series each carrying a 4 KiB label: taking
+    /// the groups is the query's peak, because the read then moves their
+    /// labels into its own map. Two copies at the take, a clone of the
+    /// groups, would raise it.
+    fn padded_fan_out() -> MeterCase {
+        let pad: &'static str = Box::leak("p".repeat(4_096).into_boxed_str());
+        let labels: &'static [(&'static str, &'static str)] =
+            Box::leak(vec![("pad", pad)].into_boxed_slice());
+        MeterCase {
+            labels,
+            ..nameless_case(
+                empty_reads(),
+                r#"rate({__name__=~"m|n"}[5m])"#,
+                range(T - HOUR, T),
+            )
+        }
+    }
+
+    /// **S3-10**: stage S holds the name-less series no longer than the base
+    /// did: six shapes, each answered and its statements identified; the
+    /// allocations within [`COUNT_NOISE`] of the base's, every peak and the
+    /// live bytes after the loop at most the base's.
+    #[tokio::test]
+    async fn s3_10_name_less_series_are_held_as_the_base_holds_them() {
+        let lit = |k: u128| format!("'{}'", FP + 60_000 + k);
+        let mut failures = Vec::new();
+        for (case, meter) in nameless_cases() {
+            let (got, sent) = phased(meter).await;
+            eprintln!("S3-10 ({case}) {got:?}");
+            let holds = |s: &String, ks: &[u128]| ks.iter().all(|k| s.contains(&lit(*k)));
+            let reached = match case {
+                "a" | "f" => sent.iter().any(|s| holds(s, &[0, 399])),
+                "b" => sent.iter().any(|s| holds(s, &[0])) && sent.iter().any(|s| holds(s, &[399])),
+                "c" => sent.iter().any(|s| s.contains("FROM metric_series")),
+                "d" => sent.iter().any(|s| s.contains("gi_start")),
+                _ => sent.iter().any(|s| s.contains("AS gi")),
+            };
+            if !reached {
+                failures.push(format!("({case}) statements: {sent:#?}"));
+            }
+            let base = S3_10[usize::from(case.as_bytes()[0] - b'a')];
+            if got.count.abs_diff(base.count) > COUNT_NOISE {
+                failures.push(format!(
+                    "({case}) allocations {}, base {}",
+                    got.count, base.count
+                ));
+            }
+            if got.peak > base.peak {
+                failures.push(format!("({case}) peak {}, base {}", got.peak, base.peak));
+            }
+            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *g > b {
+                    failures.push(format!("({case}) phase {i} peak {g}, base {b}"));
+                }
+            }
+            if got.after_loop > base.after_loop {
+                failures.push(format!(
+                    "({case}) live after the loop {}, base {}",
+                    got.after_loop, base.after_loop
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "S3-10:\n{}", failures.join("\n"));
+    }
+
+    /// S3-10: the base's values (1502b23a), (a) to (e), 20 runs agreeing.
+    /// With the groups cloned at the take, (f)'s peak is 3,399,664.
+    const S3_10: [Phased; 6] = [
+        Phased {
+            count: 2_052,
+            peak: 112_172,
+            phases: [1_754, 1_872, 112_172],
+            after_loop: 75_458,
+        },
+        Phased {
+            count: 2_405,
+            peak: 126_859,
+            phases: [2_976, 3_094, 126_859],
+            after_loop: 78_296,
+        },
+        Phased {
+            count: 478,
+            peak: 32_278,
+            phases: [1_512, 1_630, 32_278],
+            after_loop: 5_854,
+        },
+        Phased {
+            count: 550,
+            peak: 30_902,
+            phases: [3_304, 3_422, 30_902],
+            after_loop: 8_346,
+        },
+        Phased {
+            count: 2_205,
+            peak: 129_497,
+            phases: [3_546, 3_724, 129_497],
+            after_loop: 88_338,
+        },
+        // (f), added for code review r1's note 1: recorded on 5395d7e3,
+        // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
+        Phased {
+            count: 2_852,
+            peak: 1_770_972,
+            phases: [1_754, 1_872, 1_770_972],
+            after_loop: 1_734_258,
+        },
+    ];
+
+    /// C1 case 22b's detail: `[a--b]` does not compile.
+    const BAD_RANGE: &str =
+        "^(?:[a--b])$, error: invalid character class range, the start must be <= the end";
+
+    /// **S3-12**: each route takes its series at its turn: a concrete name,
+    /// an excluded name, an index read and the cache's groups; a bad name
+    /// regex is refused.
+    #[tokio::test]
+    async fn s3_12_each_route_takes_its_series() {
+        use super::super::series::{ByIndex, Taken};
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let mut cfg = metrics_config();
+        cfg.cache_max_series = 1_000;
+        let e = engine_over(&a, cache_of(&b, &[("m", 0), ("n", 1)], 1_000).await, cfg).await;
+        let t = tenant(None);
+        let p = range(T - HOUR, T);
+        let window = DataWindow {
+            start_ms: T - HOUR,
+            end_ms: T,
+        };
+        let q = r#"m + {__name__="m",__name__!="m"} + {i="1"} + {__name__=~"m|n"}"#;
+        let expr = pulsus_promql::parse(q).expect("parses");
+        let (plan, mut series) = e.series_for_plan(&t, &expr, &p).await.expect("stage S");
+        let mut got = Vec::new();
+        for (id, sel) in plan.selectors.iter().enumerate() {
+            got.push(match e.take_series(&t, &mut series, id, sel, window) {
+                Ok(Taken::Concrete { series, name }) => {
+                    format!("concrete {name} {:?}", series.naming_listed_len())
+                }
+                Ok(Taken::Excluded) => "excluded".to_string(),
+                Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
+                    format!("index {cap} {}", ids_sql == S3_12_IDS)
+                }
+                Ok(Taken::Groups(g)) => {
+                    let ids: Vec<(String, Vec<String>)> = g
+                        .groups()
+                        .iter()
+                        .map(|grp| {
+                            let fps = grp
+                                .series
+                                .iter()
+                                .map(|(fp, _)| fp.sql_literal().to_string())
+                                .collect();
+                            (grp.metric_name.clone(), fps)
+                        })
+                        .collect();
+                    format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
+                }
+                Err(err) => format!("error {err:?}"),
+            });
+        }
+        assert_eq!(
+            got,
+            [
+                "concrete m Some(1)".to_string(),
+                "excluded".to_string(),
+                "index 1000 true".to_string(),
+                r#"groups 2 2 [("m", ["toUInt128('9060001')"]), ("n", ["toUInt128('9060002')"])]"#
+                    .to_string(),
+            ]
+        );
+        let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
+        let (plan, mut series) = e.series_for_plan(&t, &bad, &p).await.expect("stage S");
+        match e.take_series(&t, &mut series, 0, &plan.selectors[0], window) {
+            Err(crate::ReadError::Promql(pulsus_promql::PromqlError::InvalidRegexMatcher {
+                detail,
+            })) => assert_eq!(detail, BAD_RANGE),
+            Err(err) => panic!("want the bad regex, got {err:?}"),
+            Ok(_) => panic!("want the bad regex, got a take"),
+        }
+    }
+
+    /// S3-12: statement 1 of `{i="1"}` over `[T − 1 h, T]`, from the base's
+    /// `nameless_ids_query` (1502b23a).
+    const S3_12_IDS: &str = "SELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 48, day = '2025-12-06', 16777200, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'i' AND value = '1'\n    ))) AS fingerprint\n  )";
+
+    /// **S3-13**: an excluded name answers empty, sends nothing, and says so
+    /// in its one resolution stage.
+    #[tokio::test]
+    async fn s3_13_an_excluded_name_answers_empty() {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let before = a.answered();
+        let e = engine_over(&a, cache_of(&b, &[("m", 0)], 1_000).await, metrics_config()).await;
+        let expr = pulsus_promql::parse(r#"{__name__="m",__name__!="m"}"#).expect("parses");
+        let (result, _, explain) = e
+            .query_explained(&tenant(None), &expr, &range(T - HOUR, T))
+            .await
+            .expect("answers");
+        assert!(
+            matches!(&result, crate::QueryResult::Matrix(v) if v.is_empty()),
+            "{result:?}"
+        );
+        assert_eq!(a.answered(), before, "no statement");
+        let stages: Vec<&str> = explain
+            .stages
+            .iter()
+            .filter(|s| s.name == "series_resolution")
+            .map(|s| s.sql.as_str())
+            .collect();
+        assert_eq!(
+            stages,
+            ["name matchers exclude the selector's concrete metric name (empty result)"]
+        );
+    }
+
+    /// **S3-14**: refusals keep their selector order: a fan-out refusal
+    /// before a bad name regex, and the other way round.
+    #[tokio::test]
+    async fn s3_14_refusals_keep_their_selector_order() {
+        let fan = r#"{__name__=~"m|n"}"#;
+        let bad = r#"{__name__="m",__name__=~"[a--b]"}"#;
+        for (q, fan_first) in [
+            (format!("{fan} + {bad}"), true),
+            (format!("{bad} + {fan}"), false),
+        ] {
+            let a = StubServer::start(Mode::Code(60));
+            let b = StubServer::start(Mode::Code(60));
+            let before = a.answered();
+            let mut cfg = metrics_config();
+            cfg.max_metric_fanout = 1;
+            let e = engine_over(&a, cache_of(&b, &[("m", 0), ("n", 1)], 1_000).await, cfg).await;
+            let expr = pulsus_promql::parse(&q).expect("parses");
+            let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
+            let ok = if fan_first {
+                matches!(
+                    &got,
+                    Err(crate::ReadError::QueryTooBroad(
+                        crate::logql::TooBroadReason::MetricFanout { matched: 2, cap: 1 }
+                    ))
+                )
+            } else {
+                matches!(
+                    &got,
+                    Err(crate::ReadError::Promql(pulsus_promql::PromqlError::InvalidRegexMatcher {
+                        detail
+                    })) if detail == BAD_RANGE
+                )
+            };
+            assert!(ok, "{q}: {got:?}");
+            assert_eq!(a.answered(), before, "{q}: no statement");
+        }
+    }
 
     /// **S3-6**: a completed lookup under explain has one resolution
     /// stage: the lookup's.
@@ -2514,7 +2892,7 @@ mod trailing_end {
             .series_for(&tenant(), &expr, &trailing(n))
             .await
             .expect("stage S");
-        let sel = s.take(0).expect("a concrete-name selector");
+        let sel = s.take_for_test(0).expect("a concrete-name selector");
         match sel.note() {
             super::super::series::Note::Fallback { reason, inside, .. } => {
                 assert_eq!(
@@ -2551,7 +2929,7 @@ mod trailing_end {
             ),
             "the miss is read"
         );
-        let inside = s.take(0).and_then(|sel| sel.note().into_inside());
+        let inside = s.take_for_test(0).and_then(|sel| sel.note().into_inside());
         assert_eq!(
             inside,
             Some("over 256 resident in the window's hours"),

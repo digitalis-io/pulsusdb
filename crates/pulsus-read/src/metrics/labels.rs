@@ -222,13 +222,43 @@ pub struct MetricSeriesGroup {
 /// variant**: the metric-scoped `historical_series_subquery` shape cannot
 /// express "every metric name matching these name matchers", so a
 /// degraded cache is a named, bounded failure — never an unbounded scan.
+/// Issue #989 step 3.3: a name-less resolution's groups and their series
+/// count, counted by the walk that built them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetricGroups {
+    groups: Vec<MetricSeriesGroup>,
+    series: usize,
+}
+
+impl MetricGroups {
+    /// How many series the groups hold.
+    pub fn series_len(&self) -> usize {
+        self.series
+    }
+
+    /// How many metric names matched.
+    pub fn names_len(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn groups(&self) -> &[MetricSeriesGroup] {
+        &self.groups
+    }
+
+    /// The groups, by move.
+    pub fn into_groups(self) -> Vec<MetricSeriesGroup> {
+        self.groups
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MultiMetricResolution {
     /// Matched series grouped per metric name — names sorted ascending,
-    /// fingerprints sorted within each group. Only non-empty groups are
-    /// returned (a metric whose series all fail the label matchers never
-    /// enters the fetch `IN` set).
-    Groups(Vec<MetricSeriesGroup>),
+    /// fingerprints sorted within each group — with their series count
+    /// ([`MetricGroups`]). Only non-empty groups are returned (a metric
+    /// whose series all fail the label matchers never enters the fetch
+    /// `IN` set).
+    Groups(MetricGroups),
     /// The cache is not authoritative for this window (cold / out-of-
     /// window / stale) or a matcher regex could not be evaluated
     /// in-process — the caller surfaces a named error.
@@ -521,7 +551,10 @@ pub(crate) fn resolve_multi_metric_over(
     groups.sort_unstable_by(|a, b| a.metric_name.cmp(&b.metric_name));
 
     metrics.hits_total.fetch_add(1, Ordering::Relaxed);
-    MultiMetricResolution::Groups(groups)
+    MultiMetricResolution::Groups(MetricGroups {
+        groups,
+        series: total_series,
+    })
 }
 
 /// Pure over the current snapshot. Implemented by [`LabelCache`]; a
@@ -3419,6 +3452,7 @@ mod tests {
             u64::MAX,
         ) {
             MultiMetricResolution::Groups(groups) => {
+                let groups = groups.groups();
                 // Sorted by name; `ccc` (no matching series) is absent.
                 let names: Vec<&str> = groups.iter().map(|g| g.metric_name.as_str()).collect();
                 assert_eq!(names, vec!["aaa", "bbb"]);
@@ -3451,7 +3485,11 @@ mod tests {
             u64::MAX,
         ) {
             MultiMetricResolution::Groups(groups) => {
-                let names: Vec<&str> = groups.iter().map(|g| g.metric_name.as_str()).collect();
+                let names: Vec<&str> = groups
+                    .groups()
+                    .iter()
+                    .map(|g| g.metric_name.as_str())
+                    .collect();
                 assert_eq!(names, vec!["http_errors", "http_total"]);
             }
             other => panic!("expected Groups, got {other:?}"),
@@ -3484,6 +3522,7 @@ mod tests {
             u64::MAX,
         ) {
             MultiMetricResolution::Groups(groups) => {
+                let groups = groups.groups();
                 assert_eq!(groups.len(), 1);
                 assert_eq!(groups[0].metric_name, "keep");
             }
@@ -3524,7 +3563,7 @@ mod tests {
             1_000,
             u64::MAX,
         ) {
-            MultiMetricResolution::Groups(groups) => assert_eq!(groups.len(), 1_000),
+            MultiMetricResolution::Groups(groups) => assert_eq!(groups.names_len(), 1_000),
             other => panic!("1000 matched metrics must pass at cap 1000, got {other:?}"),
         }
         match resolve_multi(
@@ -3722,7 +3761,7 @@ mod tests {
             value: "api".to_string(),
         };
         match resolve_multi(&snap, &config(), &[], &[m], window(0, 1_000), 1_000, 10) {
-            MultiMetricResolution::Groups(groups) => assert_eq!(groups.len(), 2),
+            MultiMetricResolution::Groups(groups) => assert_eq!(groups.names_len(), 2),
             other => panic!("expected Groups under budget, got {other:?}"),
         }
     }
