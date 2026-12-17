@@ -252,7 +252,7 @@ ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
 ```
 
 The `ORDER BY` there is the table's own primary key `(service, fingerprint, timestamp_ns)`, so
-ClickHouse streams the rows and sorts nothing (`sql.rs:1317-1322`).
+ClickHouse streams the rows and sorts nothing (`crates/pulsus-read/src/logql/sql.rs:1649`).
 
 **`metric_range` is unreachable from a request; since issue #614 the rollup has its own statement.**
 `metric_range` renders `intDiv(bucket_ns, <step>) * <step> AS step` over a rollup table, a floor

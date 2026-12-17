@@ -99,7 +99,7 @@ labels; `tel` is `if(c.cost_source = 'allocated', mapUpdate(m.map_labels, c.allo
 A name is read, first match winning, as a FOCUS column, a CostQL label, a telemetry label, an `x_` column,
 then a tag; an empty value is an absent label. A series leaf's whole label set is the map
 `mapUpdate(mapUpdate(mapUpdate(c.Tags, c.x_columns), tel), map(<every name above>))`, empty values
-dropped (`[L10]`). Matchers render through `predicate` (`crates/pulsus-read/src/metrics/series_where.rs:630`)
+dropped (`[L10]`). Matchers render through `predicate` (`crates/pulsus-read/src/metrics/series_where.rs:647`)
 with a new `MatcherTarget::Expr` holding the value expression, so `=~` and `!~` use the one regular-
 expression rendering the metric reads use. An equality on `BillingPeriodStart` whose value parses as a
 UTC instant renders as `c.BillingPeriodStart = toDateTime('<instant>', 'UTC')`, which the sort key
