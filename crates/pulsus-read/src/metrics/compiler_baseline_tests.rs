@@ -482,7 +482,9 @@ async fn baseline() -> String {
 const EXPECTED: &str = include_str!("../../tests/golden/promql_compiler/c1.txt");
 
 /// **C1**: every first-dispatch statement, every explain field and the
-/// memory verdict are main's.
+/// memory verdict are main's. Issue #989 steps 6.4a and 6.4b (T64-2,
+/// T64b-2): every statement is built through the check, with the tenancy
+/// and window rules on, so no valid plan is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn compiler_baseline_c1_matches_main() {
     let got = baseline().await;
