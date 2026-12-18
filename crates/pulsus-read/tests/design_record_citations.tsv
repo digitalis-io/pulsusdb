@@ -38,7 +38,7 @@ docs/query-lowering.md	crates/pulsus-read/src/canonical_labels.rs:131-163	crates
 docs/query-lowering.md	crates/pulsus-read/src/compile/fold.rs:626	crates/pulsus-read/src/compile/fold.rs	626		prose	Relation	Relation
 docs/query-lowering.md	crates/pulsus-read/src/compile/fold.rs:977-984	crates/pulsus-read/src/compile/fold.rs	977	984	line	residual_effect	Capability::No(reason) => { rel = lw.residual_effect(stage, rel); how.push(Disposition::Residual(ResidualReason::Blocked
 docs/query-lowering.md	crates/pulsus-read/src/compile/plan.rs:550	crates/pulsus-read/src/compile/plan.rs	550		line	Disposition	Disposition::Residual(_) => {
-docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:770-771	crates/pulsus-read/src/logql/error.rs	770	771	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
+docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:772-773	crates/pulsus-read/src/logql/error.rs	772	773	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
 docs/query-lowering.md	crates/pulsus-read/src/logql/params.rs:124	crates/pulsus-read/src/logql/params.rs	124		line	DEFAULT_MAX_STREAMS	pub const DEFAULT_MAX_STREAMS: usize = 100_000;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1663	crates/pulsus-read/src/logql/plan.rs	1663		line	result_limit	let result_limit = p.limit;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1664	crates/pulsus-read/src/logql/plan.rs	1664		line	has_unpushed_dropping_stage	let fetch_until_limit = has_unpushed_dropping_stage(&log_expr.pipeline);

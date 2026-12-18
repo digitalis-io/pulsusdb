@@ -27,6 +27,83 @@ impl TenantLit {
     pub(crate) fn of(tenant: &pulsus_model::Tenant) -> Self {
         TenantLit(tenant.sql_literal())
     }
+
+    /// Issue #989 step 6.4a: whether `text` is the literal [`TenantLit::of`]
+    /// writes for `tenant`, compared in place, allocating nothing. The
+    /// tenant's characters (`[A-Za-z0-9_.-]`) are never escaped, so the
+    /// literal is `'` + tenant + `'`; a literal that would need escaping
+    /// never matches.
+    pub(crate) fn is_of(text: &str, tenant: &pulsus_model::Tenant) -> bool {
+        let t = tenant.as_str();
+        text.len() == t.len() + 2
+            && text.starts_with('\'')
+            && text.ends_with('\'')
+            && &text[1..text.len() - 1] == t
+    }
+}
+
+/// Issue #989 step 6.4a: what a predicate says about the tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantAtom {
+    /// The request tenant's `org_id`, on the read's own alias.
+    Tenant,
+    /// [`SHARED_MARKERS`]' `i`-th conjunct.
+    Marker(usize),
+    /// Another tenant's `org_id` literal.
+    OtherTenant,
+    /// Nothing about the tenant.
+    None,
+}
+
+/// Issue #989 step 6.4a: `pred` classified for the tenancy rule, on a read
+/// aliased `alias`: the tenant predicate [`TableRead::org`] writes, with
+/// the request tenant's literal on the read's own alias; one of
+/// [`SHARED_MARKERS`]' conjuncts; another tenant's literal; or nothing.
+/// Allocates nothing.
+pub(crate) fn atom(pred: &str, alias: Option<&str>, tenant: &pulsus_model::Tenant) -> TenantAtom {
+    if let Some((qualifier, lit)) = pred.split_once("org_id = ") {
+        let qualifier = match qualifier {
+            "" => Some(None),
+            q => q.strip_suffix('.').filter(|a| is_name(a)).map(Some),
+        };
+        if let Some(qualifier) = qualifier
+            && is_literal(lit)
+        {
+            return if qualifier == alias && TenantLit::is_of(lit, tenant) {
+                TenantAtom::Tenant
+            } else if lit == "''" {
+                TenantAtom::Marker(SHARED_TENANT_MARKER)
+            } else {
+                TenantAtom::OtherTenant
+            };
+        }
+    }
+    match SHARED_MARKERS.split(" AND ").position(|c| c == pred) {
+        Some(i) => TenantAtom::Marker(i),
+        None => TenantAtom::None,
+    }
+}
+
+/// An alias: `[A-Za-z0-9_]+`.
+fn is_name(a: &str) -> bool {
+    !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Whether `text` is one whole string literal, `'…'`, its escapes taken.
+fn is_literal(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 2 || b[0] != b'\'' {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'\'' => return i == b.len() - 1,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Issue #989 step 6.1 (design part 1 §4.5): one table read, its table,
@@ -84,3 +161,87 @@ pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
 /// Shared build markers (design part 1 §4.5): stored once for every
 /// tenant, carrying no tenant data.
 pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
+
+/// Issue #989 step 6.4a: the number of [`SHARED_MARKERS`]' conjuncts.
+pub(crate) const MARKER_CONJUNCTS: usize = conjuncts(SHARED_MARKERS).0;
+
+/// Issue #989 step 6.4a: the index of the [`SHARED_MARKERS`] conjunct that
+/// holds the shared tenant's literal, the one quoted conjunct.
+pub(crate) const SHARED_TENANT_MARKER: usize = conjuncts(SHARED_MARKERS).1;
+
+/// `markers`' conjunct count, and the index of its first quoted conjunct.
+const fn conjuncts(markers: &str) -> (usize, usize) {
+    let b = markers.as_bytes();
+    let (mut i, mut n, mut quoted) = (0, 0, usize::MAX);
+    while i < b.len() {
+        if i + 5 <= b.len()
+            && b[i] == b' '
+            && b[i + 1] == b'A'
+            && b[i + 2] == b'N'
+            && b[i + 3] == b'D'
+            && b[i + 4] == b' '
+        {
+            n += 1;
+            i += 5;
+            continue;
+        }
+        if b[i] == b'\'' && quoted == usize::MAX {
+            quoted = n;
+        }
+        i += 1;
+    }
+    (n + 1, quoted)
+}
+
+#[cfg(test)]
+mod tests {
+    use pulsus_model::Tenant;
+
+    use super::*;
+
+    fn tenant(org: &str) -> Tenant {
+        let header = (!org.is_empty()).then(|| http::HeaderValue::from_str(org).expect("a header"));
+        Tenant::from_header(header.as_ref(), false).expect("a tenant")
+    }
+
+    /// **T64-10** (issue #989 step 6.4a): `is_of` is `of`'s literal tested in
+    /// place, for the default tenant, a plain one, every character the
+    /// tenant set allows, and the longest tenant; another tenant's literal
+    /// is not its; `atom` classifies the six predicate forms, aliased and
+    /// not.
+    #[test]
+    fn t64_10_the_tenant_literal_is_tested_in_place() {
+        let long = "a".repeat(pulsus_model::MAX_TENANT_BYTES);
+        let mut failures = Vec::new();
+        for org in ["", "t2", "a.b-c_9", long.as_str()] {
+            let t = tenant(org);
+            if !TenantLit::is_of(&TenantLit::of(&t).0, &t) {
+                failures.push(format!("`{org}`: its own literal is not its"));
+            }
+        }
+        let (t2, t9) = (tenant("t2"), tenant("t9"));
+        if TenantLit::is_of("'t2'", &t9) {
+            failures.push("'t2' is t9's".to_string());
+        }
+        if TenantLit::is_of("'t3'", &t2) {
+            failures.push("'t3', of t2's length, is t2's".to_string());
+        }
+        for (pred, alias, want) in [
+            ("org_id = 't2'", None, TenantAtom::Tenant),
+            ("hs.org_id = 't2'", Some("hs"), TenantAtom::Tenant),
+            ("org_id = 't9'", None, TenantAtom::OtherTenant),
+            ("hs.org_id = 't9'", Some("hs"), TenantAtom::OtherTenant),
+            ("kind = 1", None, TenantAtom::Marker(0)),
+            ("org_id = ''", None, TenantAtom::Marker(1)),
+            ("fingerprint = 0", None, TenantAtom::Marker(2)),
+            ("unix_milli > 1", None, TenantAtom::None),
+            ("hs.unix_milli > 1", Some("hs"), TenantAtom::None),
+        ] {
+            let got = atom(pred, alias, &t2);
+            if got != want {
+                failures.push(format!("`{pred}` on {alias:?}: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T64-10:\n{}", failures.join("\n"));
+    }
+}

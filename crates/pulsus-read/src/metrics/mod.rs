@@ -345,6 +345,9 @@ mod tests {
         let mut failures = Vec::new();
         let module = text("render/tenancy.rs");
         let org_fn = fn_spans(module, "org");
+        // Issue #989 step 6.4a: the check's reader of the tenant predicate
+        // sits beside its writer.
+        let atom_fn = fn_spans(module, "atom");
         let markers: Vec<(usize, usize)> = module
             .match_indices("pub(crate) const SHARED_MARKERS")
             .map(|(at, _)| (at, at + module[at..].find(';').unwrap_or(0)))
@@ -352,8 +355,8 @@ mod tests {
         // (a), (b), (c)
         for (name, t) in &files {
             for (at, _) in t.match_indices("org_id") {
-                let allowed =
-                    name == "render/tenancy.rs" && (inside(&org_fn, at) || inside(&markers, at));
+                let allowed = name == "render/tenancy.rs"
+                    && (inside(&org_fn, at) || inside(&atom_fn, at) || inside(&markers, at));
                 if !allowed {
                     let line = t[..at].matches('\n').count() + 1;
                     failures.push(format!("(a) {name}:{line} writes `org_id`"));

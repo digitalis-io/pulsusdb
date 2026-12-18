@@ -3499,6 +3499,269 @@ mod split_lookup {
             }
         }
     }
+
+    // ---- Issue #989 step 6.4a: a breach refuses its phase, nothing sent ----
+
+    /// `case` run once through the engine with the test alteration
+    /// `(needles, from, to)` set on this thread; its result and every
+    /// statement sent, counted from before the engine is built.
+    async fn altered_run(
+        case: MeterCase,
+        needles: &[&str],
+        from: &str,
+        to: &str,
+    ) -> (Result<(), crate::ReadError>, Vec<String>) {
+        let a = StubServer::start(case.stub);
+        let before = a.answered();
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
+        let mut e = engine_over(&a, c, metrics_config()).await;
+        if let Some(levels) = case.levels {
+            let slot = LevelSlot::new();
+            slot.set(levels);
+            e = e.with_rollup_levels(Arc::new(slot));
+        }
+        let expr = pulsus_promql::parse(case.q).expect("parses");
+        super::super::render::alteration::set(needles, from, to);
+        let got = e.query(&tenant(None), &expr, &case.p).await.map(|_| ());
+        super::super::render::alteration::clear();
+        (got, since(&a, before))
+    }
+
+    fn tenancy_breach(got: &Result<(), crate::ReadError>) -> bool {
+        use super::super::render::check::{Breach, Rule};
+        matches!(
+            got,
+            Err(crate::ReadError::Contract(Breach {
+                rule: Rule::Tenancy,
+                ..
+            }))
+        )
+    }
+
+    /// A series' literal, as the cache lists resident `k`.
+    fn resident_lit(k: usize) -> String {
+        format!("'{}'", FP + 60_000 + k as u128)
+    }
+
+    /// **T64-3** (issue #989 step 6.4a): a breach in the read phase refuses
+    /// the phase before anything of it is sent. (a) S3-3's fixture, `n`'s
+    /// listed chunk given another tenant: the merged read is not sent. (b)
+    /// T4-3 (b)'s two raw join sides, one side's fallback given another
+    /// tenant: the node's statement is not sent.
+    #[tokio::test]
+    async fn t64_3_a_read_phase_breach_sends_nothing() {
+        let mut failures = Vec::new();
+        let n = resident_lit(1);
+        let (got, sent) = altered_run(
+            hit_case(),
+            &[&n, "fingerprint IN ("],
+            "org_id = ''",
+            "org_id = 't9'",
+        )
+        .await;
+        if !tenancy_breach(&got) || !sent.is_empty() {
+            failures.push(format!("(a): {got:?}, {} sent", sent.len()));
+        }
+        let (_, b) = push_cases()
+            .into_iter()
+            .find(|(k, _)| *k == "b")
+            .expect("T4-3 (b)");
+        let n = resident_lit(200);
+        let (got, sent) =
+            altered_run(b, &[&n, "fingerprint IN ("], "org_id = ''", "org_id = 't9'").await;
+        if !tenancy_breach(&got) || !sent.is_empty() {
+            failures.push(format!("(b): {got:?}, {} sent", sent.len()));
+        }
+        assert!(failures.is_empty(), "T64-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T64-7**: S3-5 (b)'s fixture, `n`'s split lookup given another
+    /// tenant: refused before the lookup is sent, and no read with the
+    /// lookup inside follows.
+    #[tokio::test]
+    async fn t64_7_a_lookup_phase_breach_sends_nothing() {
+        // The needles hold only in the split lookup's own text (its
+        // `LIMIT` is the cap plus one), not in the read that nests the
+        // lookup when it fails, so only the lookup phase sees the breach.
+        let (got, sent) = altered_run(
+            mixed_case(),
+            &["SELECT fingerprint, any(name)", "LIMIT 257"],
+            "org_id = ''",
+            "org_id = 't9'",
+        )
+        .await;
+        assert!(
+            tenancy_breach(&got) && sent.is_empty(),
+            "T64-7: {got:?}, sent {sent:#?}"
+        );
+    }
+
+    /// One `hist_n` row (arm 4, `t` the count), as a routed statement
+    /// answers it.
+    fn rr_hist_reply(n: i64) -> Reply {
+        let mut out = Vec::new();
+        out.push(4u8);
+        out.extend_from_slice(&0u128.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&0i64.to_le_bytes());
+        for v in [0f64; 4] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0f64.to_le_bytes());
+        out.push(0);
+        leb(&mut out, 0);
+        string(&mut out, "");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        Reply::Rows(routed_header(), out)
+    }
+
+    /// The raw re-read fixture (T64-11, T64-13): three routed selectors at
+    /// the 720 s level; `h`'s routed statement answers a histogram count of
+    /// 1, every other statement no rows, so `m` and `o` (200 listed series
+    /// each) are read again raw: two re-read statements.
+    const RR_Q: &str = "max_over_time(m[12m]) + max_over_time(o[12m]) + max_over_time(h[12m])";
+
+    /// `h`'s routed statement's opening.
+    const RR_PREFIX: &str = "WITH ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = '' AND ((fingerprint IN ('9060401')";
+
+    fn rr_case() -> MeterCase {
+        MeterCase {
+            stub: Mode::Route {
+                prefix: RR_PREFIX,
+                reply: rr_hist_reply(1),
+                otherwise: Reply::Empty(routed_header()),
+            },
+            residents: (0..200)
+                .map(|k| ("m", k))
+                .chain((200..400).map(|k| ("o", k)))
+                .chain([("h", 400)])
+                .collect(),
+            labels: &[],
+            cap: 1_000,
+            levels: Some(Levels {
+                levels: vec![Level {
+                    res_ms: 720_000,
+                    table: "metric_samples_720s".to_string(),
+                    from_ms: 0,
+                }],
+                shards: 1,
+                counter_buckets: 0,
+            }),
+            q: RR_Q,
+            p: MetricQueryParams {
+                start_ms: ROUTED_END - 4 * HOUR,
+                end_ms: ROUTED_END,
+                step_ms: 720_000,
+                peer_view: None,
+            },
+        }
+    }
+
+    /// A raw re-read statement: its opening.
+    fn is_reread(s: &str) -> bool {
+        s.starts_with("SELECT arm")
+    }
+
+    /// **T64-11**: `o`'s raw re-read given another tenant: refused before
+    /// any re-read is sent; `m`'s, built first and valid, is not sent
+    /// either.
+    #[tokio::test]
+    async fn t64_11_a_raw_reread_breach_sends_no_reread() {
+        let o = resident_lit(200);
+        let (got, sent) = altered_run(
+            rr_case(),
+            &["FROM (\n  SELECT toUInt8(3)", &o],
+            "org_id = ''",
+            "org_id = 't9'",
+        )
+        .await;
+        let rereads = sent.iter().filter(|s| is_reread(s)).count();
+        assert!(
+            tenancy_breach(&got) && rereads == 0,
+            "T64-11: {got:?}, {rereads} re-reads sent"
+        );
+    }
+
+    /// T64-13: the raw re-read stage's peak and allocations on the base
+    /// (9255c818 with the seam only, plan-6.4.md.r13 §3: five rounds, the
+    /// most of three runs' peaks and the least of their counts, plain and
+    /// explained alike).
+    const RR_BASE_PEAK: i64 = 58_857;
+    const RR_BASE_COUNT: u64 = 796;
+
+    /// How many times `BEFORE_AGAIN` fired on this thread.
+    fn rr_fired() -> &'static std::sync::atomic::AtomicUsize {
+        static FIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        &FIRED
+    }
+
+    /// **T64-13**: the raw re-read stage, metered from `BEFORE_AGAIN` to the
+    /// query's end, holds no more than the base: each re-read is built,
+    /// checked and dropped before the join, never held in a list.
+    #[tokio::test]
+    async fn t64_13_the_reread_stage_holds_what_the_base_holds() {
+        use super::super::promql_recent::tests::alloc_meter;
+        use std::sync::atomic::Ordering;
+        let case = rr_case();
+        let a = StubServer::start(case.stub);
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(&b, &case.residents, case.cap, case.labels).await;
+        let slot = LevelSlot::new();
+        slot.set(case.levels.expect("levels"));
+        let e = engine_over(&a, c, metrics_config())
+            .await
+            .with_rollup_levels(Arc::new(slot));
+        super::super::exec::BEFORE_AGAIN.with(|h| {
+            *h.borrow_mut() = Some(Arc::new(|| {
+                rr_fired().fetch_add(1, Ordering::SeqCst);
+                alloc_meter::watch();
+            }))
+        });
+        let t = tenant(None);
+        let expr = pulsus_promql::parse(RR_Q).expect("parses");
+        let mut failures = Vec::new();
+        for explained in [false, true] {
+            let run = || async {
+                if explained {
+                    e.query_explained(&t, &expr, &case.p)
+                        .await
+                        .map(|(r, _, _)| r)
+                } else {
+                    e.query(&t, &expr, &case.p).await.map(|(r, _)| r)
+                }
+            };
+            run().await.expect("answers");
+            let _ = alloc_meter::stop();
+            let mut best: Option<(i64, u64)> = None;
+            for _ in 0..3 {
+                let from = a.answered();
+                let fired = rr_fired().load(Ordering::SeqCst);
+                let got = run().await;
+                let count = alloc_meter::count();
+                let peak = alloc_meter::stop();
+                got.expect("answers");
+                let rereads = since(&a, from).iter().filter(|s| is_reread(s)).count();
+                if rr_fired().load(Ordering::SeqCst) != fired + 1 || rereads != 2 {
+                    failures.push(format!(
+                        "explained {explained}: the hook fired {} times, {rereads} re-reads",
+                        rr_fired().load(Ordering::SeqCst) - fired
+                    ));
+                }
+                best = Some(best.map_or((peak, count), |(p, c)| (p.max(peak), c.min(count))));
+            }
+            let (peak, count) = best.expect("three runs");
+            eprintln!("T64-13 explained {explained}: peak {peak}, allocations {count}");
+            if peak > RR_BASE_PEAK || count > RR_BASE_COUNT + COUNT_NOISE {
+                failures.push(format!(
+                    "explained {explained}: peak {peak} (base {RR_BASE_PEAK}), allocations {count} (base {RR_BASE_COUNT})"
+                ));
+            }
+        }
+        super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
+        assert!(failures.is_empty(), "T64-13:\n{}", failures.join("\n"));
+    }
 }
 
 // -- issue #983 part 1: a level statement names its series once ------------

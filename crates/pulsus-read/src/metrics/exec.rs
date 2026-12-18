@@ -799,6 +799,15 @@ pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Se
 #[cfg(test)]
 pub(crate) type TestHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #989 step 6.4a): run on this thread as a query's
+    /// raw re-reads begin, before the re-read selectors are collected. A
+    /// thread-local, so the engine's size (T5-9) is unchanged.
+    pub(crate) static BEFORE_AGAIN: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
 pub type AfterResolution = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
@@ -2036,14 +2045,27 @@ impl MetricsEngine {
         }
         // Issue #904 part 4: a request of listed reads sends them as one
         // statement first; each such read then takes its rows from it.
+        let together = merged_listed_read(
+            cq,
+            &self.config.samples_table,
+            &self.config.hist_samples_table,
+            &fetch_plans,
+            !pending.is_empty(),
+            self.limits().text_cap(),
+        );
+        // Issue #989 step 6.4a: the read phase, checked before any of it
+        // is sent: every fetch plan's statements, every pending push's and
+        // its fallbacks', and the merged read.
+        super::render::check::phase(
+            fetch_plans
+                .iter()
+                .flat_map(SelectorFetchPlan::statements)
+                .chain(pending.iter().flat_map(PendingPush::statements))
+                .chain(together.as_ref().map(|(_, stmt)| stmt)),
+            cq,
+        )?;
         let mut merged = self
-            .read_listed_together(
-                cq,
-                &fetch_plans,
-                !pending.is_empty(),
-                budget,
-                explain.as_deref_mut(),
-            )
+            .read_listed_together(together, &fetch_plans, budget, explain.as_deref_mut())
             .await?;
         let fetches =
             plan.selectors
@@ -2234,6 +2256,20 @@ impl MetricsEngine {
                 PushResult::Instant { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
+            #[cfg(test)]
+            BEFORE_AGAIN.with(|hook| {
+                if let Some(hook) = hook.borrow().as_ref() {
+                    hook();
+                }
+            });
+            // Issue #989 step 6.4a: the raw re-read phase, checked before
+            // any re-read is sent. Each statement is built, checked and
+            // dropped in turn, so no second list is held; each is built
+            // again where it is sent.
+            for (selector, a) in &again {
+                let stmt = self.render_again(cq, &plan.selectors[*selector], a)?;
+                super::render::check::phase(std::iter::once(&stmt), cq)?;
+            }
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let read: Vec<Result<FetchedWithTrace, ReadError>> =
                 join_all(again.into_iter().map(|(selector, a)| {
@@ -2959,21 +2995,13 @@ impl MetricsEngine {
     /// again. Every row is charged to `budget`, a row two reads hold twice.
     async fn read_listed_together(
         &self,
-        cq: &CompiledQuery<'_>,
+        together: Option<(Vec<SelectorId>, Statement)>,
         plans: &[SelectorFetchPlan],
-        pushed: bool,
         budget: &SampleBudget,
         explain: Option<&mut PlanExplain>,
     ) -> Result<Vec<Option<Vec<PairedSampleRow>>>, ReadError> {
         let mut out: Vec<Option<Vec<PairedSampleRow>>> = (0..plans.len()).map(|_| None).collect();
-        let Some((selectors, sql)) = merged_listed_read(
-            cq,
-            &self.config.samples_table,
-            &self.config.hist_samples_table,
-            plans,
-            pushed,
-            self.limits().text_cap(),
-        ) else {
+        let Some((selectors, sql)) = together else {
             return Ok(out);
         };
         for &selector in &selectors {
@@ -3474,6 +3502,7 @@ impl MetricsEngine {
             })
             .collect();
         render::node(
+            cq,
             &node.form,
             &node_sides,
             &self.config.hist_samples_table,
@@ -3565,6 +3594,24 @@ impl MetricsEngine {
         }
     }
 
+    /// Addendum r6: a selector's raw re-read statement, in the form `again`
+    /// recorded; the raw form reads no level. Issue #989 step 6.4a: built
+    /// once to check before any re-read is sent, and again where it is.
+    fn render_again(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        again: &Again,
+    ) -> Result<Statement, ReadError> {
+        Ok(render::routed_again(
+            cq,
+            &self.routed_tables(""),
+            concrete_name(sel)?,
+            again.raw_window,
+            &again.named,
+        ))
+    }
+
     /// Addendum r6: a selector read again raw, its floats and native
     /// histograms over its window in the routing-off plan, in one statement
     /// that names its series as `again` says.
@@ -3577,14 +3624,7 @@ impl MetricsEngine {
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
-        let stmt = render::routed_again(
-            cq,
-            // The raw form reads no level.
-            &self.routed_tables(""),
-            metric_name,
-            again.raw_window,
-            &again.named,
-        );
+        let stmt = self.render_again(cq, sel, &again)?;
         // The trace keeps the text; the send takes the one copy the base
         // made to send.
         let (sent, settings, mut meter) = self.charged(stmt.clone(), budget)?;
@@ -3945,15 +3985,21 @@ impl MetricsEngine {
     /// Issue #989 step 6.3a: a lookup statement, sent uncharged. The queue
     /// keeps the statement; a copy of its text is sent and dropped when its
     /// stream opens, as the base's clone was. A statement with a charge rule
-    /// is not a lookup.
+    /// is not a lookup, and a statement not checked when built (step 6.4a)
+    /// is not sent.
     pub(super) async fn fetch_lookup<R: ChRow>(
         &self,
         stmt: &Statement,
     ) -> Result<Vec<R>, ReadError> {
-        if let Some(rule) = stmt.charge() {
-            return Err(ReadError::Internal {
-                reason: format!("issue #989 step 6.3a: a {rule:?} statement sent as a lookup"),
-            });
+        if !stmt.checked() {
+            return Err(ReadError::Contract(super::render::check::UNCHECKED));
+        }
+        if stmt.charge().is_some() {
+            return Err(ReadError::Contract(super::render::check::Breach {
+                rule: super::render::check::Rule::Send,
+                at: 0,
+                detail: "a charged statement sent as a lookup",
+            }));
         }
         self.fetch_rows_with(stmt.sql().to_string(), &self.read_settings(stmt.shape()))
             .await
@@ -5637,6 +5683,44 @@ struct RollupFetch {
     raw_window: (i64, i64),
     /// Issue #836: the shards its built point is taken over.
     shards: u32,
+}
+
+impl SelectorFetchPlan {
+    /// Issue #989 step 6.4a: the plan's statements, in place.
+    fn statements(&self) -> impl Iterator<Item = &Statement> {
+        let (many, one, two): (&[Statement], Option<&Statement>, Option<&Statement>) = match self {
+            SelectorFetchPlan::Chunks { sqls, .. } => (sqls, None, None),
+            SelectorFetchPlan::Fallback { sql, .. } | SelectorFetchPlan::Nameless { sql, .. } => {
+                (&[], Some(sql), None)
+            }
+            SelectorFetchPlan::Multi {
+                sql: MultiSql::One(sql),
+                ..
+            } => (&[], Some(sql), None),
+            SelectorFetchPlan::Multi {
+                sql: MultiSql::Two { sql, hist_sql },
+                ..
+            } => (&[], Some(sql), Some(hist_sql)),
+            SelectorFetchPlan::Rollup(rollup) => (&[], Some(&rollup.sql), None),
+            SelectorFetchPlan::Empty => (&[], None, None),
+        };
+        many.iter().chain(one).chain(two)
+    }
+}
+
+impl PendingPush {
+    /// Issue #989 step 6.4a: the push's own statement, then its
+    /// fallbacks', in place.
+    fn statements(&self) -> impl Iterator<Item = &Statement> {
+        let (own, fallbacks): (Option<&Statement>, &[(SelectorId, SelectorFetchPlan)]) = match self
+        {
+            PendingPush::Instant { sql, .. } => (sql.as_ref(), &[]),
+            PendingPush::Range { sql, fallbacks, .. } => (sql.as_ref(), fallbacks),
+            PendingPush::Mem { sql, .. } => (Some(sql), &[]),
+        };
+        own.into_iter()
+            .chain(fallbacks.iter().flat_map(|(_, f)| f.statements()))
+    }
 }
 
 impl RollupFetch {
@@ -11157,6 +11241,7 @@ mod statement_tests {
     /// as a lookup; a meter's statement is sent once.
     #[tokio::test]
     async fn t63a_3_a_meter_sends_its_statement_once() {
+        use super::render::check::{Breach, Rule};
         let a = StubServer::start(Mode::Route {
             prefix: "",
             reply: paired_rows(1),
@@ -11173,14 +11258,27 @@ mod statement_tests {
         );
         let mut failures = Vec::new();
         let from = a.answered();
-        // Review r1 finding 1: each breach is an internal error.
+        // Review r1 finding 1: each breach is an internal error; step
+        // 6.4a: a `Contract` breach of the send rule.
         let of = Meter::of(lookup, &budget, &e.limits()).map(|_| ());
-        if !matches!(of, Err(ReadError::Internal { .. })) {
+        if !matches!(
+            of,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) {
             failures.push(format!("a lookup's meter: {of:?}"));
         }
         let stmt = charged("SELECT 2", ChargeRule::Every);
         let looked = e.fetch_lookup::<PairedSampleRow>(&stmt).await.map(|_| ());
-        if !matches!(looked, Err(ReadError::Internal { .. })) {
+        if !matches!(
+            looked,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) {
             failures.push(format!("a charged statement sent as a lookup: {looked:?}"));
         }
         if a.answered() != from {
@@ -11193,7 +11291,14 @@ mod statement_tests {
         let other = e
             .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
             .await;
-        if !matches!(other, Err(ReadError::Internal { .. })) || a.answered() != from {
+        if !matches!(
+            other,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) || a.answered() != from
+        {
             failures.push(format!(
                 "another rule's meter: {other:?}, {} sent",
                 a.answered() - from
@@ -11209,6 +11314,74 @@ mod statement_tests {
             ));
         }
         assert!(failures.is_empty(), "T63a-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T64-4** (issue #989 step 6.4a): each send entry refuses a statement
+    /// not checked when built, and sends nothing.
+    #[tokio::test]
+    async fn t64_4_an_entry_refuses_an_unchecked_statement() {
+        use super::render::check::UNCHECKED;
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(1),
+            otherwise: paired_rows(1),
+        });
+        let from = a.answered();
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(100);
+        let unchecked = |sql: &str, rule: Option<ChargeRule>| {
+            Statement::unchecked_for_test(
+                sql,
+                ReadShape::Samples,
+                rule,
+                Forms::One(Form::Inline),
+                LabelSource::List,
+            )
+        };
+        let mut failures = Vec::new();
+        let refused = |got: &Result<(), ReadError>| matches!(got, Err(ReadError::Contract(b)) if *b == UNCHECKED);
+        let (stmt, mut meter) = Meter::of(
+            unchecked("SELECT 1", Some(ChargeRule::Every)),
+            &budget,
+            &e.limits(),
+        )
+        .expect("a meter");
+        let (stmt, settings) = e.settings_of(stmt);
+        let got = e
+            .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+            .await
+            .map(|_| ());
+        if !refused(&got) {
+            failures.push(format!("fetch_charged: {got:?}"));
+        }
+        let (stmt, mut meter) = Meter::of(
+            unchecked("SELECT 2", Some(ChargeRule::Every)),
+            &budget,
+            &e.limits(),
+        )
+        .expect("a meter");
+        let (stmt, settings) = e.settings_of(stmt);
+        let got = e
+            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()))
+            .await;
+        if !refused(&got) {
+            failures.push(format!("fetch_each_charged: {got:?}"));
+        }
+        let lookup = Statement::unchecked_for_test(
+            "SELECT 3",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let got = e.fetch_lookup::<PairedSampleRow>(&lookup).await.map(|_| ());
+        if !refused(&got) {
+            failures.push(format!("fetch_lookup: {got:?}"));
+        }
+        if a.answered() != from {
+            failures.push(format!("{} sent", a.answered() - from));
+        }
+        assert!(failures.is_empty(), "T64-4:\n{}", failures.join("\n"));
     }
 
     /// **T63a-8**: a statement's settings are its shape's; a read's chunks
