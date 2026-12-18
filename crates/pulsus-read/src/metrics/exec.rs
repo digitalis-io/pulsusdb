@@ -1269,6 +1269,7 @@ impl MetricsEngine {
             memory,
             serving,
             mut planned,
+            ..
         } = front;
         // Issue #917: an instant query or a range evaluation is answered
         // from memory when it can be, with no statement; a declined one takes
@@ -1304,7 +1305,7 @@ impl MetricsEngine {
                 }
             }
         }
-        let mut compiled = self.compile(grid, planned?);
+        let mut compiled = self.compile(grid, tenant, planned?);
         let budget = SampleBudget::new(self.limits().max_samples());
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;

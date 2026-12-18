@@ -711,7 +711,7 @@ impl MetricsEngine {
     ) -> Result<(QueryPlan, SeriesPlans), ReadError> {
         let whole = self.compile_whole(expr, p);
         let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
-        let compiled = self.compile(p, front.planned?);
+        let compiled = self.compile(p, tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,

@@ -739,13 +739,34 @@ mod tests {
     type Want = (ReadShape, Option<ChargeRule>, Forms, LabelSource);
 
     /// **T63a-2**: each constructor binds its row's facts (plan §2.2), and
-    /// its text is the wrapped builder's for the same inputs.
-    #[test]
-    fn t63a_2_each_constructor_binds_its_facts() {
+    /// its text is the wrapped builder's for the same inputs. **T63c-3**
+    /// (issue #989 step 6.3c): each constructor's tenant is a compiled
+    /// query's, and every statement reads `t2`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t63a_2_each_constructor_binds_its_facts() {
+        use crate::metrics::compiled::{Front, MemoryMode};
+        use crate::metrics::compiler_baseline_tests::{case_engine, cases};
         use Form::{Array, Inline, Lookup, Tuple};
         use LabelSource::{Groups, List, PerRead, Rows};
         use ReadShape::{Samples, Series};
         let t = t2();
+        // Step 6.3c (T63c-3): the constructors' tenant is a compiled
+        // query's, for `t2`.
+        let case = cases()
+            .into_iter()
+            .find(|c| c.id == "1")
+            .expect("a C1 case");
+        let (_a, _b, e) = case_engine(&case, "t2").await;
+        let expr = pulsus_promql::parse(case.q).expect("parses");
+        let whole = e.compile_whole(&expr, &case.p);
+        let Front {
+            grid: at,
+            tenant,
+            planned,
+            ..
+        } = e.compile_front(&t, &expr, &whole, &case.p, MemoryMode::Off);
+        let cq = e.compile(at, tenant, planned.expect("the case plans"));
+        let org = regex::Regex::new(r"org_id = '([^']*)'").expect("a pattern");
         let lits = lits();
         let one = |f| Forms::One(f);
         let mut failures = Vec::new();
@@ -757,36 +778,46 @@ mod tests {
             if got.sql() != text {
                 failures.push(format!("{name}: the text is not the builder's"));
             }
+            // T63c-3: its tenant is the compiled query's; the shared build
+            // marker's `org_id = ''` is no request data.
+            let data = got.sql().replace(tenancy::SHARED_MARKERS, "");
+            let orgs: Vec<&str> = org
+                .captures_iter(&data)
+                .map(|c| c.get(1).expect("the literal").as_str())
+                .collect();
+            if orgs.is_empty() || orgs.iter().any(|o| *o != "t2") {
+                failures.push(format!("{name}: reads tenants {orgs:?}"));
+            }
         };
         let list = sample::PairedSeries::List(&lits);
         row(
             "paired",
-            paired(&t, "s", "h", &lits, 1, 2),
+            paired(cq.tenant(), "s", "h", &lits, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), List),
             sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         row(
             "paired_multi",
-            paired_multi(&t, "s", "h", list, 1, 2),
+            paired_multi(cq.tenant(), "s", "h", list, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         let nested = sample::PairedSeries::Ids("IDS");
         row(
             "paired_multi nested",
-            paired_multi(&t, "s", "h", nested, 1, 2),
+            paired_multi(cq.tenant(), "s", "h", nested, 1, 2),
             (Series, Some(ChargeRule::Every), one(Lookup), Groups),
             sample::paired_fetch(&t, "s", "h", nested, 1, 2),
         );
         row(
             "multi_floats",
-            multi_floats(&t, "s", &lits, 1, 2).expect("fits"),
+            multi_floats(cq.tenant(), "s", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
         );
         row(
             "multi_hists",
-            multi_hists(&t, "h", &lits, 1, 2).expect("fits"),
+            multi_hists(cq.tenant(), "h", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
         );
@@ -797,26 +828,46 @@ mod tests {
         }];
         row(
             "paired_merged",
-            paired_merged(&t, "s", "h", &parts),
+            paired_merged(cq.tenant(), "s", "h", &parts),
             (Samples, Some(ChargeRule::PerCopy), one(Array), PerRead),
             sample::paired_fetch_merged(&t, "s", "h", &parts),
         );
         row(
             "labelled",
-            labelled(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
+            labelled(
+                cq.tenant(),
+                "s",
+                "h",
+                "IDS",
+                "LABELS",
+                "label_text",
+                None,
+                1,
+                2,
+            ),
             (Series, Some(ChargeRule::SampleArms), one(Lookup), Rows),
             sample::labelled_paired_fetch(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
         );
         row(
             "grouped",
-            grouped(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
+            grouped(
+                cq.tenant(),
+                "s",
+                "h",
+                &lits,
+                &[1, 2],
+                grid(),
+                1,
+                2,
+                GroupedOp::Max,
+            ),
             (Samples, Some(ChargeRule::Every), one(Array), List),
             grouped::grouped_fetch(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
         );
         row(
             "grouped_by_mem",
             grouped_by_mem(
-                &t,
+                cq.tenant(),
                 "s",
                 "h",
                 "IDS",
@@ -853,7 +904,7 @@ mod tests {
         row(
             "range",
             range(
-                &t,
+                cq.tenant(),
                 "s",
                 "h",
                 "l",
@@ -883,7 +934,7 @@ mod tests {
         row(
             "range_by_mem",
             range_by_mem(
-                &t,
+                cq.tenant(),
                 "s",
                 "h",
                 None,
@@ -948,8 +999,18 @@ mod tests {
             level: None,
             ..side(series)
         };
-        let node_side =
-            |form, level| NodeSide::new(form, "IDS", &t, "s", "l", &spec, (1_000, 2_000), level);
+        let node_side = |form, level| {
+            NodeSide::new(
+                form,
+                "IDS",
+                cq.tenant(),
+                "s",
+                "l",
+                &spec,
+                (1_000, 2_000),
+                level,
+            )
+        };
         let without = Grouping {
             without: true,
             labels: vec!["cpu".to_string()],
@@ -1071,7 +1132,7 @@ mod tests {
         };
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         let (stmt, named) = routed(
-            &t,
+            cq.tenant(),
             &tables,
             "m",
             &window,
@@ -1099,7 +1160,7 @@ mod tests {
         );
         row(
             "routed_again",
-            routed_again(&t, &tables, "m", (900, 2_000), &named),
+            routed_again(cq.tenant(), &tables, "m", (900, 2_000), &named),
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
             routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
         );
@@ -1109,7 +1170,7 @@ mod tests {
         };
         row(
             "split_lookup",
-            split_lookup(&t, "ser", "lab", "m", w, &[], 256),
+            split_lookup(cq.tenant(), "ser", "lab", "m", w, &[], 256),
             (Series, None, one(Lookup), Rows),
             crate::metrics::render::series::split_lookup_query(&t, "ser", "lab", "m", w, &[], 256),
         );
@@ -1690,6 +1751,243 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "T63b-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T63c-1** (issue #989 step 6.3c): the request's tenant has one
+    /// owner after `compile`. (a) `CompiledQuery` has one `tenant` field,
+    /// set only in `compile`. (b) No render constructor takes a `Tenant`.
+    /// (c) In exec.rs and series.rs, the functions with a `tenant`
+    /// parameter are exactly the request's entries and front stage, the
+    /// APIs that send no PromQL query statement, and stage S's label-cache
+    /// helpers. (d) The PromQL path's functions read the tenant from the
+    /// compiled query alone. (e) `query_inner_facts` and
+    /// `explain_only_front` take no tenant, and exec.rs's one `compile(`
+    /// call passes the `Front`'s.
+    #[test]
+    fn t63c_1_the_tenant_has_one_owner_after_compile() {
+        use crate::metrics::tests::fn_spans;
+        let files = product();
+        let file = |n: &str| -> &str {
+            files
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, t)| t.as_str())
+                .unwrap_or_else(|| panic!("no {n}"))
+        };
+        // A function's signature: from `fn name` to its body's brace.
+        let signatures = |text: &str, name: &str| -> Vec<String> {
+            fn_spans(text, name)
+                .into_iter()
+                .map(|(a, b)| text[a..a + text[a..b].find('{').unwrap_or(0)].to_string())
+                .collect()
+        };
+        let bodies = |text: &str, name: &str| -> String {
+            fn_spans(text, name)
+                .into_iter()
+                .map(|(a, b)| &text[a..b])
+                .collect()
+        };
+        let takes_tenant =
+            regex::Regex::new(r"\b\w+: &('[a-z]+ )?(pulsus_model::)?Tenant\b").expect("a pattern");
+        let mut failures = Vec::new();
+        // (a)
+        let compiled = file("compiled.rs");
+        match compiled.find("struct CompiledQuery<'q> {") {
+            None => failures.push("(a) compiled.rs: no `struct CompiledQuery<'q> {`".to_string()),
+            Some(at) => {
+                let fields = &compiled[at..at + compiled[at..].find("\n}").unwrap_or(0)];
+                let n = fields
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("tenant:"))
+                    .count();
+                if n != 1 {
+                    failures.push(format!(
+                        "(a) `CompiledQuery` has {n} `tenant` fields, want 1"
+                    ));
+                }
+            }
+        }
+        let compile = fn_spans(compiled, "compile");
+        let mut built = 0;
+        for (name, text) in &files {
+            for (at, _) in text.match_indices("CompiledQuery {") {
+                let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+                if line.contains("struct ") || line.contains("impl") || line.contains("-> ") {
+                    continue;
+                }
+                built += 1;
+                let literal = &text[at..at + text[at..].find("\n        }").unwrap_or(0)];
+                let in_compile =
+                    name == "compiled.rs" && compile.iter().any(|&(a, b)| at > a && at < b);
+                if !in_compile || !literal.contains("tenant") {
+                    failures.push(format!(
+                        "(a) {name}: a `CompiledQuery` built outside `compile` or with no tenant"
+                    ));
+                }
+            }
+        }
+        if built == 0 {
+            failures.push("(a) no `CompiledQuery` is built".to_string());
+        }
+        // (b) 6.3a's constructors, the node's side, and the two statement
+        // choices the executor calls.
+        for (name, ctors) in [
+            (
+                "render/mod.rs",
+                &[
+                    "paired",
+                    "paired_multi",
+                    "multi_floats",
+                    "multi_hists",
+                    "paired_merged",
+                    "labelled",
+                    "grouped",
+                    "grouped_by_mem",
+                    "range",
+                    "range_by_mem",
+                    "node",
+                    "new",
+                    "routed",
+                    "routed_again",
+                    "split_lookup",
+                ][..],
+            ),
+            (
+                "render/sample.rs",
+                &["listed_statements", "multi_statements"][..],
+            ),
+        ] {
+            for ctor in ctors {
+                let sigs = signatures(file(name), ctor);
+                if sigs.is_empty() {
+                    failures.push(format!("(b) {name}: no `fn {ctor}`"));
+                }
+                for sig in sigs.iter().filter(|s| s.contains("Tenant")) {
+                    failures.push(format!("(b) {name}: `{ctor}` takes a tenant: {sig}"));
+                }
+            }
+        }
+        // (c)
+        let want: std::collections::BTreeSet<(&str, &str)> = [
+            ("exec.rs", "query"),
+            ("exec.rs", "query_explained"),
+            ("exec.rs", "query_with_facts"),
+            ("exec.rs", "query_explain_only"),
+            ("exec.rs", "query_inner"),
+            ("exec.rs", "discovery_series"),
+            ("exec.rs", "label_discovery"),
+            ("exec.rs", "discovery_query_for"),
+            ("exec.rs", "discovery_multi_query"),
+            ("exec.rs", "probe_distinct_names"),
+            ("exec.rs", "label_names"),
+            ("exec.rs", "discovery_metric_names"),
+            ("exec.rs", "label_values"),
+            ("exec.rs", "series"),
+            ("exec.rs", "exemplars"),
+            ("exec.rs", "metadata"),
+            ("exec.rs", "tsdb_status"),
+            ("series.rs", "cache_groups"),
+            ("series.rs", "first_answers"),
+        ]
+        .into_iter()
+        .collect();
+        let head = regex::Regex::new(r"(?m)^\s*(pub(\([^)]*\))? )?(async )?fn ([a-z_0-9]+)")
+            .expect("a pattern");
+        let mut got = std::collections::BTreeSet::new();
+        for name in ["exec.rs", "series.rs"] {
+            let text = file(name);
+            for c in head.captures_iter(text) {
+                let at = c.get(0).expect("the match").start();
+                let sig = &text[at..at + text[at..].find('{').unwrap_or(0)];
+                if takes_tenant.is_match(sig) {
+                    got.insert((name, c.get(4).expect("the name").as_str()));
+                }
+            }
+        }
+        for extra in got.difference(&want) {
+            failures.push(format!("(c) {extra:?} takes a tenant"));
+        }
+        for missing in want.difference(&got) {
+            failures.push(format!("(c) {missing:?} no longer takes a tenant"));
+        }
+        // (d) the functions after `compile`: their only tenant is the
+        // compiled query's.
+        let word = regex::Regex::new(r"\btenant\b").expect("a pattern");
+        for (name, fns) in [
+            (
+                "exec.rs",
+                &[
+                    "read_filled",
+                    "read_selectors",
+                    "level_side",
+                    "concrete_raw_side",
+                    "concrete_fetch_plan",
+                    "multi_fetch_plan",
+                    "stage_instant_push",
+                    "stage_mem_push",
+                    "stage_range_push",
+                    "stage_pushed_node",
+                    "render_node",
+                    "read_listed_together",
+                    "merged_listed_read",
+                    "rollup_fetch_plan",
+                    "fetch_raw_again",
+                    "grouped_statement",
+                    "fan_out_plan",
+                ][..],
+            ),
+            ("series.rs", &["take_series", "split"][..]),
+        ] {
+            for f in fns {
+                let body = bodies(file(name), f);
+                if body.is_empty() {
+                    failures.push(format!("(d) {name}: no `fn {f}`"));
+                }
+                for m in word.find_iter(&body) {
+                    let before = &body[..m.start()];
+                    let after = &body[m.end()..];
+                    let read = (before.ends_with("cq.") || before.ends_with("compiled."))
+                        && after.starts_with("()");
+                    if !read {
+                        let from = before.rfind('\n').map_or(0, |n| n + 1);
+                        let to = m.end() + after.find('\n').unwrap_or(after.len());
+                        failures.push(format!(
+                            "(d) {name}: `{f}` reads a tenant: `{}`",
+                            body[from..to].trim()
+                        ));
+                    }
+                }
+            }
+        }
+        // (e)
+        let exec = file("exec.rs");
+        for f in ["query_inner_facts", "explain_only_front"] {
+            for sig in signatures(exec, f) {
+                if takes_tenant.is_match(&sig) {
+                    failures.push(format!("(e) `{f}` takes a tenant"));
+                }
+            }
+        }
+        let calls = exec.matches(".compile(").count();
+        if calls != 1 {
+            failures.push(format!(
+                "(e) exec.rs calls `compile(` {calls} times, want 1"
+            ));
+        }
+        let inner = bodies(exec, "query_inner_facts");
+        let destructure = inner
+            .find("let Front {")
+            .map(|at| &inner[at..at + inner[at..].find("} = front;").unwrap_or(0)])
+            .unwrap_or_default();
+        if !destructure.lines().any(|l| l.trim() == "tenant,")
+            || !inner.contains("self.compile(grid, tenant, planned?)")
+        {
+            failures.push(
+                "(e) `query_inner_facts` does not pass the `Front`'s tenant to `compile`"
+                    .to_string(),
+            );
+        }
+        assert!(failures.is_empty(), "T63c-1:\n{}", failures.join("\n"));
     }
 
     /// The byte ranges of the string literals in `text`, plain and raw;

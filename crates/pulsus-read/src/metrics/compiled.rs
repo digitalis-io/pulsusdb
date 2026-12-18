@@ -56,6 +56,8 @@ pub(super) struct Front<'q> {
     /// compile was asked to serve (`MemoryMode::Serve`).
     pub serving: Option<&'q Arc<RecentRoute>>,
     pub planned: Result<Planned, ReadError>,
+    /// Issue #989 step 6.3c: the request's tenant, until `compile` takes it.
+    pub tenant: &'q Tenant,
 }
 
 /// The one plan of an evaluated grid and the routing inputs read with it.
@@ -102,6 +104,15 @@ impl CompiledQuery<'_> {
     /// `raw_plan`'s facts, computed at most once.
     pub(super) fn facts(&self) -> PlanFacts {
         *self.facts.get_or_init(|| plan_facts_of(&self.raw_plan))
+    }
+
+    /// Issue #989 step 6.3c: the request's tenant. A stub on the tests
+    /// commit: the empty tenant.
+    pub(super) fn tenant(&self) -> &Tenant {
+        static NONE: std::sync::LazyLock<Tenant> = std::sync::LazyLock::new(|| {
+            Tenant::from_header(None, false).expect("the empty tenant")
+        });
+        &NONE
     }
 }
 
@@ -280,7 +291,7 @@ impl MetricsEngine {
     /// whole request's when `grid` is the whole request, else `grid`'s own.
     pub(super) fn compile_front<'q>(
         &'q self,
-        tenant: &Tenant,
+        tenant: &'q Tenant,
         expr: &Expr,
         whole: &WholeRequest,
         grid: &'q MetricQueryParams,
@@ -304,6 +315,7 @@ impl MetricsEngine {
             memory,
             serving,
             planned,
+            tenant,
         }
     }
 
@@ -396,6 +408,7 @@ impl MetricsEngine {
     pub(super) fn compile<'q>(
         &self,
         grid: &'q MetricQueryParams,
+        _tenant: &'q Tenant,
         planned: Planned,
     ) -> CompiledQuery<'q> {
         let now_ms = self.now_ms();
