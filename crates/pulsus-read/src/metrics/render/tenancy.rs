@@ -27,6 +27,35 @@ impl TenantLit {
     pub(crate) fn of(tenant: &pulsus_model::Tenant) -> Self {
         TenantLit(tenant.sql_literal())
     }
+
+    /// Issue #989 step 6.4a: whether `text` is `tenant`'s literal, tested
+    /// in place. A stub on the tests commit.
+    pub(crate) fn is_of(_text: &str, _tenant: &pulsus_model::Tenant) -> bool {
+        false
+    }
+}
+
+/// Issue #989 step 6.4a: what a predicate says about the tenant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TenantAtom {
+    /// The request tenant's `org_id`, on the read's own alias.
+    Tenant,
+    /// [`SHARED_MARKERS`]' `i`-th conjunct.
+    Marker(usize),
+    /// Another tenant's `org_id` literal.
+    OtherTenant,
+    /// Nothing about the tenant.
+    None,
+}
+
+/// Issue #989 step 6.4a: `pred` classified for the tenancy rule, on a read
+/// aliased `alias`. A stub on the tests commit.
+pub(crate) fn atom(
+    _pred: &str,
+    _alias: Option<&str>,
+    _tenant: &pulsus_model::Tenant,
+) -> TenantAtom {
+    TenantAtom::None
 }
 
 /// Issue #989 step 6.1 (design part 1 §4.5): one table read, its table,
@@ -84,3 +113,56 @@ pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
 /// Shared build markers (design part 1 §4.5): stored once for every
 /// tenant, carrying no tenant data.
 pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
+
+#[cfg(test)]
+mod tests {
+    use pulsus_model::Tenant;
+
+    use super::*;
+
+    fn tenant(org: &str) -> Tenant {
+        let header = (!org.is_empty()).then(|| http::HeaderValue::from_str(org).expect("a header"));
+        Tenant::from_header(header.as_ref(), false).expect("a tenant")
+    }
+
+    /// **T64-10** (issue #989 step 6.4a): `is_of` is `of`'s literal tested in
+    /// place, for the default tenant, a plain one, every character the
+    /// tenant set allows, and the longest tenant; another tenant's literal
+    /// is not its; `atom` classifies the six predicate forms, aliased and
+    /// not.
+    #[test]
+    fn t64_10_the_tenant_literal_is_tested_in_place() {
+        let long = "a".repeat(pulsus_model::MAX_TENANT_BYTES);
+        let mut failures = Vec::new();
+        for org in ["", "t2", "a.b-c_9", long.as_str()] {
+            let t = tenant(org);
+            if !TenantLit::is_of(&TenantLit::of(&t).0, &t) {
+                failures.push(format!("`{org}`: its own literal is not its"));
+            }
+        }
+        let (t2, t9) = (tenant("t2"), tenant("t9"));
+        if TenantLit::is_of("'t2'", &t9) {
+            failures.push("'t2' is t9's".to_string());
+        }
+        if TenantLit::is_of("'t3'", &t2) {
+            failures.push("'t3', of t2's length, is t2's".to_string());
+        }
+        for (pred, alias, want) in [
+            ("org_id = 't2'", None, TenantAtom::Tenant),
+            ("hs.org_id = 't2'", Some("hs"), TenantAtom::Tenant),
+            ("org_id = 't9'", None, TenantAtom::OtherTenant),
+            ("hs.org_id = 't9'", Some("hs"), TenantAtom::OtherTenant),
+            ("kind = 1", None, TenantAtom::Marker(0)),
+            ("org_id = ''", None, TenantAtom::Marker(1)),
+            ("fingerprint = 0", None, TenantAtom::Marker(2)),
+            ("unix_milli > 1", None, TenantAtom::None),
+            ("hs.unix_milli > 1", Some("hs"), TenantAtom::None),
+        ] {
+            let got = atom(pred, alias, &t2);
+            if got != want {
+                failures.push(format!("`{pred}` on {alias:?}: {got:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T64-10:\n{}", failures.join("\n"));
+    }
+}

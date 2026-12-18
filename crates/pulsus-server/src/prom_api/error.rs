@@ -296,6 +296,8 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         ReadError::Internal { .. } => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
+        // Issue #989 step 6.4a: a stub on the tests commit.
+        ReadError::Contract(_) => (StatusCode::UNPROCESSABLE_ENTITY, "execution", e.to_string()),
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing
         // QueryTooBroad -> 422 `execution` mapping; the degraded-cache
@@ -409,13 +411,24 @@ mod tests {
     /// not the name-less selector's 422.
     #[tokio::test]
     async fn a_compiler_contract_breach_is_500_internal() {
-        let err = pulsus_read::logql::ReadError::Internal {
-            reason: "issue #989 step 6.3a: a Some(Every) statement sent with a PerCopy meter"
-                .to_string(),
-        };
+        // Issue #989 step 6.4a (T64-5 (a)): every contract breach is one
+        // variant, `Contract`.
+        let breach = contract_breach();
+        let err = pulsus_read::logql::ReadError::Contract(breach);
         let (status, json) = envelope(ApiError::Read(err)).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(json["errorType"], "internal");
+        let body = json["error"].as_str().expect("an error body");
+        assert!(body.contains(&breach.to_string()), "{body}");
+    }
+
+    /// A send-contract breach, as T64-5 builds it on every API.
+    fn contract_breach() -> pulsus_read::metrics::render::check::Breach {
+        pulsus_read::metrics::render::check::Breach {
+            rule: pulsus_read::metrics::render::check::Rule::Send,
+            at: 0,
+            detail: "a statement sent with another rule's meter",
+        }
     }
 
     #[tokio::test]

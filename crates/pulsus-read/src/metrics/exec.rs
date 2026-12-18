@@ -799,6 +799,15 @@ pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Se
 #[cfg(test)]
 pub(crate) type TestHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+thread_local! {
+    /// TEST SEAM (issue #989 step 6.4a): run on this thread as a query's
+    /// raw re-reads begin, before the re-read selectors are collected. A
+    /// thread-local, so the engine's size (T5-9) is unchanged.
+    pub(crate) static BEFORE_AGAIN: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// TEST SEAM (issue #810): see [`MetricsEngine::with_after_resolution`].
 pub type AfterResolution = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
@@ -2234,6 +2243,12 @@ impl MetricsEngine {
                 PushResult::Instant { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
+            #[cfg(test)]
+            BEFORE_AGAIN.with(|hook| {
+                if let Some(hook) = hook.borrow().as_ref() {
+                    hook();
+                }
+            });
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let read: Vec<Result<FetchedWithTrace, ReadError>> =
                 join_all(again.into_iter().map(|(selector, a)| {
@@ -3474,6 +3489,7 @@ impl MetricsEngine {
             })
             .collect();
         render::node(
+            cq,
             &node.form,
             &node_sides,
             &self.config.hist_samples_table,
@@ -11157,6 +11173,7 @@ mod statement_tests {
     /// as a lookup; a meter's statement is sent once.
     #[tokio::test]
     async fn t63a_3_a_meter_sends_its_statement_once() {
+        use super::render::check::{Breach, Rule};
         let a = StubServer::start(Mode::Route {
             prefix: "",
             reply: paired_rows(1),
@@ -11173,14 +11190,27 @@ mod statement_tests {
         );
         let mut failures = Vec::new();
         let from = a.answered();
-        // Review r1 finding 1: each breach is an internal error.
+        // Review r1 finding 1: each breach is an internal error; step
+        // 6.4a: a `Contract` breach of the send rule.
         let of = Meter::of(lookup, &budget, &e.limits()).map(|_| ());
-        if !matches!(of, Err(ReadError::Internal { .. })) {
+        if !matches!(
+            of,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) {
             failures.push(format!("a lookup's meter: {of:?}"));
         }
         let stmt = charged("SELECT 2", ChargeRule::Every);
         let looked = e.fetch_lookup::<PairedSampleRow>(&stmt).await.map(|_| ());
-        if !matches!(looked, Err(ReadError::Internal { .. })) {
+        if !matches!(
+            looked,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) {
             failures.push(format!("a charged statement sent as a lookup: {looked:?}"));
         }
         if a.answered() != from {
@@ -11193,7 +11223,14 @@ mod statement_tests {
         let other = e
             .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
             .await;
-        if !matches!(other, Err(ReadError::Internal { .. })) || a.answered() != from {
+        if !matches!(
+            other,
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                ..
+            }))
+        ) || a.answered() != from
+        {
             failures.push(format!(
                 "another rule's meter: {other:?}, {} sent",
                 a.answered() - from
@@ -11209,6 +11246,74 @@ mod statement_tests {
             ));
         }
         assert!(failures.is_empty(), "T63a-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T64-4** (issue #989 step 6.4a): each send entry refuses a statement
+    /// not checked when built, and sends nothing.
+    #[tokio::test]
+    async fn t64_4_an_entry_refuses_an_unchecked_statement() {
+        use super::render::check::UNCHECKED;
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(1),
+            otherwise: paired_rows(1),
+        });
+        let from = a.answered();
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(100);
+        let unchecked = |sql: &str, rule: Option<ChargeRule>| {
+            Statement::unchecked_for_test(
+                sql,
+                ReadShape::Samples,
+                rule,
+                Forms::One(Form::Inline),
+                LabelSource::List,
+            )
+        };
+        let mut failures = Vec::new();
+        let refused = |got: &Result<(), ReadError>| matches!(got, Err(ReadError::Contract(b)) if *b == UNCHECKED);
+        let (stmt, mut meter) = Meter::of(
+            unchecked("SELECT 1", Some(ChargeRule::Every)),
+            &budget,
+            &e.limits(),
+        )
+        .expect("a meter");
+        let (stmt, settings) = e.settings_of(stmt);
+        let got = e
+            .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+            .await
+            .map(|_| ());
+        if !refused(&got) {
+            failures.push(format!("fetch_charged: {got:?}"));
+        }
+        let (stmt, mut meter) = Meter::of(
+            unchecked("SELECT 2", Some(ChargeRule::Every)),
+            &budget,
+            &e.limits(),
+        )
+        .expect("a meter");
+        let (stmt, settings) = e.settings_of(stmt);
+        let got = e
+            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()))
+            .await;
+        if !refused(&got) {
+            failures.push(format!("fetch_each_charged: {got:?}"));
+        }
+        let lookup = Statement::unchecked_for_test(
+            "SELECT 3",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let got = e.fetch_lookup::<PairedSampleRow>(&lookup).await.map(|_| ());
+        if !refused(&got) {
+            failures.push(format!("fetch_lookup: {got:?}"));
+        }
+        if a.answered() != from {
+            failures.push(format!("{} sent", a.answered() - from));
+        }
+        assert!(failures.is_empty(), "T64-4:\n{}", failures.join("\n"));
     }
 
     /// **T63a-8**: a statement's settings are its shape's; a read's chunks

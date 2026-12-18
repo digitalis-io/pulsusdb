@@ -739,6 +739,12 @@ pub enum ReadError {
     #[error("internal error: {reason}")]
     Internal { reason: String },
 
+    /// Issue #989 step 6.4a: a statement that breaks a compiler contract
+    /// (a rule its text breaks, or the send contract), refused before
+    /// anything of its phase is sent. The engine's defect: a `500`.
+    #[error("internal error: {0}")]
+    Contract(crate::metrics::render::check::Breach),
+
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,
     /// `line_format`, `label_format`, or `unwrap`). Executing the pipeline
