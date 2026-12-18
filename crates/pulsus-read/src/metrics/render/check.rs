@@ -23,6 +23,9 @@ pub enum Rule {
     Tenancy,
     /// The send contract: a statement sent as it was built and checked.
     Send,
+    /// Issue #989 step 6.4b: every alternative of every sample, histogram
+    /// and level read carries a lower and an upper time bound.
+    Window,
 }
 
 /// A breach: its rule, the byte offset in the statement, and what broke.
@@ -73,6 +76,31 @@ impl<'a> ContractTables<'a> {
     fn holds(&self, name: &str) -> bool {
         self.names.contains(&name)
     }
+
+    /// Issue #989 step 6.4b: what `table` holds, the one classification:
+    /// the config's samples and histogram samples are raw, its other tables
+    /// carry no window, and any table it does not name is a level.
+    pub(in crate::metrics) fn kind(&self, table: &str) -> TableKind {
+        let [samples, hist, ..] = self.names;
+        if table == samples || table == hist {
+            TableKind::Raw
+        } else if self.holds(table) {
+            TableKind::Other
+        } else {
+            TableKind::Level
+        }
+    }
+}
+
+/// Issue #989 step 6.4b: a read's table, as the window rule sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::metrics) enum TableKind {
+    /// The config's samples and histogram samples tables.
+    Raw,
+    /// Any table the config does not name: a level.
+    Level,
+    /// The config's series, labels, label index and label values tables.
+    Other,
 }
 
 /// Every clause that can follow `WHERE` in a `SELECT`, and every set
@@ -100,6 +128,7 @@ const BOUNDARIES: [&str; 16] = [
 const NO_WHERE: &str = "a read without a WHERE";
 const UNCONSTRAINED: &str = "a read without the request tenant in every alternative";
 const OTHER_TENANT: &str = "another tenant's literal";
+const UNBOUNDED: &str = "a read without its window in every alternative";
 const PARTIAL_MARKER: &str = "the shared tenant outside the whole shared marker";
 const OUTSIDE_FROM: &str = "a metrics table named outside FROM";
 const AFTER_JOIN: &str = "a table read after JOIN";
@@ -210,40 +239,57 @@ impl<'s> Text<'s> {
 struct Conj {
     tenant: bool,
     marker: [bool; MARKER_CONJUNCTS],
+    /// Issue #989 step 6.4b: the window's lower and upper bounds.
+    lower: bool,
+    upper: bool,
 }
 
-/// One read's `WHERE`, parsed for the tenancy rule.
+/// One read's `WHERE`, parsed for the tenancy and window rules.
 struct Read<'s, 't> {
     text: &'s Text<'s>,
     alias: Option<&'s str>,
+    kind: TableKind,
     tenant: &'t Tenant,
 }
 
-/// A breach of the read being parsed; its offset is the read's `FROM`.
+/// A tenancy breach of the read being parsed; its offset is the read's
+/// `FROM`.
 type Parse<T> = Result<T, &'static str>;
 
+/// A node's state: constrained to the tenant, and bounded in time.
+#[derive(Clone, Copy)]
+struct Holds {
+    constrained: bool,
+    bounded: bool,
+}
+
 impl Read<'_, '_> {
-    /// `expr := conj (OR conj)*`: constrained when every alternative is.
-    fn or(&self, i: usize) -> Parse<(usize, bool)> {
-        let (mut i, mut constrained) = self.and(i)?;
+    /// `expr := conj (OR conj)*`: constrained, and bounded, when every
+    /// alternative is.
+    fn or(&self, i: usize) -> Parse<(usize, Holds)> {
+        let (mut i, mut holds) = self.and(i)?;
         loop {
             let j = self.text.ws(i);
             if !self.text.word(j, "OR") {
-                return Ok((i, constrained));
+                return Ok((i, holds));
             }
-            let (k, c) = self.and(j + 2)?;
+            let (k, h) = self.and(j + 2)?;
             i = k;
-            constrained &= c;
+            holds.constrained &= h.constrained;
+            holds.bounded &= h.bounded;
         }
     }
 
     /// `conj := atom (AND atom)*`: constrained when any conjunct is the
     /// tenant's predicate or a constrained bracket, or it holds the whole
-    /// shared marker.
-    fn and(&self, i: usize) -> Parse<(usize, bool)> {
+    /// shared marker; bounded when it holds a lower and an upper bound, or
+    /// a bounded bracket.
+    fn and(&self, i: usize) -> Parse<(usize, Holds)> {
         let mut conj = Conj {
             tenant: false,
             marker: [false; MARKER_CONJUNCTS],
+            lower: false,
+            upper: false,
         };
         let mut i = self.atom(i, &mut conj)?;
         loop {
@@ -257,7 +303,13 @@ impl Read<'_, '_> {
         if conj.marker[SHARED_TENANT_MARKER] && !marker {
             return Err(PARTIAL_MARKER);
         }
-        Ok((i, conj.tenant || marker))
+        Ok((
+            i,
+            Holds {
+                constrained: conj.tenant || marker,
+                bounded: conj.lower && conj.upper,
+            },
+        ))
     }
 
     /// Whether an atom ends at `j`: at `AND`, `OR`, a closing bracket, a
@@ -279,12 +331,14 @@ impl Read<'_, '_> {
             && !t.word(t.ws(i + 1), "SELECT")
             && self.atom_ends(t.skip_paren(i))
         {
-            let (j, constrained) = self.or(i + 1)?;
+            let (j, holds) = self.or(i + 1)?;
             let mut j = t.ws(j);
             if j < t.len() && t.b[j] == b')' {
                 j += 1;
             }
-            conj.tenant |= constrained;
+            conj.tenant |= holds.constrained;
+            conj.lower |= holds.bounded;
+            conj.upper |= holds.bounded;
             return Ok(j);
         }
         let start = i;
@@ -312,13 +366,46 @@ impl Read<'_, '_> {
             TenantAtom::OtherTenant => return Err(OTHER_TENANT),
             TenantAtom::None => {}
         }
+        self.bound(pred, conj);
         Ok(i)
+    }
+
+    /// The window bound `pred` is, if one: on a raw read, the read's own
+    /// `unix_milli > _` or `unix_milli <= _`; on a level read, `t_end > _`,
+    /// or `t_end <= _` (the data branch) or `t_last < _` (the marker
+    /// branch). Presence only: the value is not read.
+    fn bound(&self, pred: &str, conj: &mut Conj) {
+        let (lower, uppers): (&str, &[&str]) = match self.kind {
+            TableKind::Raw => ("unix_milli > ", &["unix_milli <= "]),
+            TableKind::Level => ("t_end > ", &["t_end <= ", "t_last < "]),
+            TableKind::Other => return,
+        };
+        // A raw read's bounds are on its own alias.
+        let pred = match (self.kind, self.alias) {
+            (TableKind::Raw, Some(alias)) => {
+                match pred.strip_prefix(alias).and_then(|p| p.strip_prefix('.')) {
+                    Some(p) => p,
+                    None => return,
+                }
+            }
+            _ => pred,
+        };
+        let is_bound = |column: &str| pred.strip_prefix(column).is_some_and(integer);
+        conj.lower |= is_bound(lower);
+        conj.upper |= uppers.iter().any(|&u| is_bound(u));
     }
 }
 
+/// Whether `text` is an integer, `-?[0-9]+`.
+fn integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// The structural walker: every read's `WHERE` constrained to the request
-/// tenant in every alternative; no config table named but directly after
-/// `FROM`; no table read after `JOIN`. The first breach in text order.
+/// tenant in every alternative, and every raw and level read's bounded in
+/// time (step 6.4b); no config table named but directly after `FROM`; no
+/// table read after `JOIN`. The first breach in text order.
 /// Allocates nothing.
 pub(in crate::metrics) fn walk(
     sql: &str,
@@ -355,7 +442,11 @@ pub(in crate::metrics) fn walk(
             }
         }
         if token == "FROM" {
-            read(&t, end, tenant).map_err(|detail| tenancy(i, detail))?;
+            read(&t, end, tables, tenant).map_err(|(rule, detail)| Breach {
+                rule,
+                at: i,
+                detail,
+            })?;
         }
         i = end;
     }
@@ -371,13 +462,22 @@ fn after_from(t: &Text<'_>, i: usize) -> bool {
     j < i && j >= 4 && t.word(j - 4, "FROM")
 }
 
-/// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained.
-fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
+/// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained
+/// to the tenant and, on a raw or level read, bounded in time.
+fn read(
+    t: &Text<'_>,
+    end: usize,
+    tables: &ContractTables<'_>,
+    tenant: &Tenant,
+) -> Result<(), (Rule, &'static str)> {
+    let tenancy = |detail| (Rule::Tenancy, detail);
     let j = t.ws(end);
     if j == end || !t.ident_start(j) {
         return Ok(());
     }
     let mut k = t.ident_end(j);
+    let name = t.str(j, k);
+    let kind = tables.kind(name.rsplit('.').next().unwrap_or(name));
     let mut alias = None;
     let a = t.ws(k);
     if a > k && t.word(a, "AS") {
@@ -397,7 +497,7 @@ fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
     let mut i = k;
     let w = loop {
         if i >= t.len() {
-            return Err(NO_WHERE);
+            return Err(tenancy(NO_WHERE));
         }
         match t.b[i] {
             b'(' => {
@@ -408,22 +508,26 @@ fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
                 i = t.skip_quote(i);
                 continue;
             }
-            b')' => return Err(NO_WHERE),
-            _ if t.boundary(i) => return Err(NO_WHERE),
+            b')' => return Err(tenancy(NO_WHERE)),
+            _ if t.boundary(i) => return Err(tenancy(NO_WHERE)),
             _ if t.word(i, "WHERE") => break i + 5,
             _ => i += 1,
         }
     };
-    let (_, constrained) = Read {
+    let (_, holds) = Read {
         text: t,
         alias,
+        kind,
         tenant,
     }
-    .or(w)?;
-    if constrained {
-        Ok(())
+    .or(w)
+    .map_err(tenancy)?;
+    if !holds.constrained {
+        Err(tenancy(UNCONSTRAINED))
+    } else if kind != TableKind::Other && !holds.bounded {
+        Err((Rule::Window, UNBOUNDED))
     } else {
-        Err(UNCONSTRAINED)
+        Ok(())
     }
 }
 
@@ -774,5 +878,220 @@ mod tests {
         );
         let got = phase([&paired(), &paired()], &cq);
         assert!(got.is_ok(), "two marked statements: {got:?}");
+    }
+
+    /// **T64b-1** (issue #989 step 6.4b): the window rule on the walk. Each
+    /// altered C1 `t2` statement whose read lost a bound is refused as
+    /// `Window` at that read's `FROM`; the two-window merged read intact
+    /// passes; join_aggregate_statements.txt:201's section reports no
+    /// `Window` breach as written and passes with the tenant supplied on
+    /// its hand-written lookups.
+    #[test]
+    fn t64b_1_every_read_carries_its_window() {
+        let t = t2();
+        let cq = compiled_for(&TEST_GRID, &t);
+        let tables = ContractTables::of(&cq);
+        let (s1, s3, s11, s12, s13) = (
+            c1("1", 0),
+            c1("3", 0),
+            c1("11", 0),
+            c1("12", 0),
+            c1("13", 0),
+        );
+        // The offset of the `FROM` that `anchor` starts at.
+        let at = |s: &str, anchor: &str| s.find(anchor).unwrap_or_else(|| panic!("no `{anchor}`"));
+        let w3 = "unix_milli > 1764992500000 AND unix_milli <= 1765000000000";
+        let moved = first(
+            &first(
+                &s3,
+                &format!(" AND {w3}) OR ("),
+                &format!(" AND {w3} AND {w3}) OR ("),
+            ),
+            &format!(" AND {w3}))), 0)"),
+            "))), 0)",
+        );
+        let sentinel = s11
+            .find("toFloat64((SELECT count() ")
+            .expect("case 11's sentinel");
+        let side = format!(
+            "{}{}",
+            &s11[..sentinel],
+            first(
+                &s11[sentinel..],
+                "unix_milli > 1764991860000 AND unix_milli <= 1765000000000 AND ",
+                ""
+            )
+        );
+        let guard = crate::metrics::render::labelled(
+            &cq,
+            "metric_samples",
+            "metric_hist_samples",
+            &index_lookup(&t),
+            "SELECT 1",
+            "''",
+            Some(300),
+            1_764_999_700_000,
+            1_765_000_000_000,
+        )
+        .into_sql();
+        let after = guard.find(")) <= 300").expect("the guard's comparison") + ")) <= 300".len();
+        let unbounded = format!(
+            "{}\n  OR org_id = 't2' AND fingerprint IN ('9100000'){}",
+            &guard[..after],
+            &guard[after..]
+        );
+        let lits =
+            [1u128, 2].map(|v| pulsus_model::Fingerprint::from_raw(9_100_000 + v).sql_literal());
+        let merged = crate::metrics::render::paired_merged(
+            &cq,
+            "metric_samples",
+            "metric_hist_samples",
+            &[
+                crate::metrics::render::sample::PairedPart {
+                    fps: &lits[..1],
+                    lower_excl_ms: 1_764_999_700_000,
+                    upper_incl_ms: 1_765_000_000_000,
+                },
+                crate::metrics::render::sample::PairedPart {
+                    fps: &lits[1..],
+                    lower_excl_ms: 1_764_996_100_000,
+                    upper_incl_ms: 1_764_996_400_000,
+                },
+            ],
+        )
+        .into_sql();
+        let second = first(
+            &merged,
+            "unix_milli > 1764996100000 AND unix_milli <= 1764996400000 AND ",
+            "",
+        );
+        let read = |s: String, anchor: &str| {
+            let at = at(&s, anchor);
+            (s, Some(at))
+        };
+        let side_at = sentinel + side[sentinel..].find("FROM ").expect("its FROM");
+        let cases: Vec<(&str, (String, Option<usize>))> = vec![
+            (
+                "case 1 without its unix_milli > _",
+                read(
+                    first(&s1, "unix_milli > 1764999700000 AND ", ""),
+                    "FROM metric_samples\nWHERE",
+                ),
+            ),
+            (
+                "case 1 without its hs.unix_milli <= _",
+                read(
+                    first(&s1, " AND hs.unix_milli <= 1765000000000", ""),
+                    "FROM metric_hist_samples AS hs",
+                ),
+            ),
+            (
+                "case 12's level read without t_end > _",
+                read(
+                    first(&s12, "t_end > 1764826260000 AND ", ""),
+                    "FROM metric_samples_720s",
+                ),
+            ),
+            (
+                "case 13's data branch without t_end <= _",
+                read(
+                    first(&s13, "t_end <= 1765000000000 AND ", ""),
+                    "FROM metric_samples_720s",
+                ),
+            ),
+            (
+                "case 13's marker branch without t_last < _",
+                read(
+                    first(&s13, "t_last < 1765000000000 AND ", ""),
+                    "FROM metric_samples_720s",
+                ),
+            ),
+            (
+                "case 3's count, one alternative's window removed",
+                read(
+                    first(&s3, &format!(" AND {w3})"), ")"),
+                    "FROM metric_hist_samples WHERE org_id = 't2' AND ((",
+                ),
+            ),
+            (
+                "case 3's count, its second window moved into the first alternative",
+                read(moved, "FROM metric_hist_samples WHERE org_id = 't2' AND (("),
+            ),
+            (
+                "case 13's marker branch without t_end > A AND t_last < B",
+                read(
+                    first(
+                        &s13,
+                        "t_end > 1764739140000 AND t_last < 1765000000000 AND ",
+                        "",
+                    ),
+                    "FROM metric_samples_720s",
+                ),
+            ),
+            (
+                "case 11's sentinel, one side's window removed",
+                (side, Some(side_at)),
+            ),
+            (
+                "the guard's read, a same-tenant alternative without a window after the comparison",
+                read(unbounded, "FROM metric_samples\nWHERE"),
+            ),
+            (
+                "a two-window merged read, its second window removed",
+                read(second, "FROM metric_samples\nWHERE"),
+            ),
+            ("a two-window merged read", (merged, None)),
+        ];
+        let mut failures = Vec::new();
+        for (name, (sql, want)) in &cases {
+            let got = walk(sql, &tables, &t);
+            let same = match (&got, want) {
+                (Ok(()), None) => true,
+                (Err(b), Some(w)) => b.rule == Rule::Window && b.at == *w,
+                _ => false,
+            };
+            if !same {
+                failures.push(format!("{name}: {got:?}, want {want:?}"));
+            }
+        }
+        // join_aggregate_statements.txt:201's section, tenant '': its
+        // hand-written lookups carry no tenant, so the walk may refuse it
+        // for tenancy, never for a window; with the tenant supplied where
+        // production writes it, it passes.
+        let golden = include_str!("../../../tests/golden/join_aggregate_statements.txt");
+        let head = "-- golden[sum by (instance) (rate + rate)]\n";
+        let from = golden.find(head).expect("the section") + head.len();
+        let section = &golden[from..from + golden[from..].find("\n-- golden[").expect("its end")];
+        let default = Tenant::from_header(None, false).expect("the default tenant");
+        let dq = compiled_for(&TEST_GRID, &default);
+        let dtables = ContractTables::of(&dq);
+        let got = walk(section, &dtables, &default);
+        if matches!(
+            got,
+            Err(Breach {
+                rule: Rule::Window,
+                ..
+            })
+        ) {
+            failures.push(format!("the join section as written: {got:?}"));
+        }
+        let supplied = regex::Regex::new(r"FROM metric_series\nWHERE ")
+            .expect("a pattern")
+            .replace_all(section, "FROM metric_series\nWHERE org_id = '' AND ");
+        let supplied = regex::Regex::new(r"FROM metric_series\n\)")
+            .expect("a pattern")
+            .replace_all(&supplied, "FROM metric_series WHERE org_id = ''\n)");
+        let supplied = regex::Regex::new(r"FROM metric_labels\n(\s*)WHERE ")
+            .expect("a pattern")
+            .replace_all(&supplied, "FROM metric_labels\n${1}WHERE org_id = '' AND ")
+            .replace(
+                "WHERE org_id = '' AND org_id = '' AND ",
+                "WHERE org_id = '' AND ",
+            );
+        let got = walk(&supplied, &dtables, &default);
+        if got.is_err() {
+            failures.push(format!("the join section, the tenant supplied: {got:?}"));
+        }
+        assert!(failures.is_empty(), "T64b-1:\n{}", failures.join("\n"));
     }
 }

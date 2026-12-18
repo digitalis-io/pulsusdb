@@ -3597,6 +3597,35 @@ mod split_lookup {
         );
     }
 
+    /// **T64b-3** (issue #989 step 6.4b): a window breach in the read phase
+    /// refuses the phase before anything of it is sent: S3-3's fixture,
+    /// `n`'s listed chunk without its lower bound (the bound and the ` AND `
+    /// after it, so the text stays valid and the window rule is the only
+    /// breach); the merged read is not sent.
+    #[tokio::test]
+    async fn t64b_3_a_read_without_its_window_sends_nothing() {
+        use super::super::render::check::{Breach, Rule};
+        let n = resident_lit(1);
+        let (got, sent) = altered_run(
+            hit_case(),
+            &[&n, "fingerprint IN ("],
+            "unix_milli > 1764995800000 AND ",
+            "",
+        )
+        .await;
+        assert!(
+            matches!(
+                got,
+                Err(crate::ReadError::Contract(Breach {
+                    rule: Rule::Window,
+                    ..
+                }))
+            ) && sent.is_empty(),
+            "T64b-3: {got:?}, {} sent",
+            sent.len()
+        );
+    }
+
     /// One `hist_n` row (arm 4, `t` the count), as a routed statement
     /// answers it.
     fn rr_hist_reply(n: i64) -> Reply {
