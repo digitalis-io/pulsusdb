@@ -1,4 +1,9 @@
-use hyper::{Method, Request, header::CONTENT_LENGTH};
+use bytes::Bytes;
+use hyper::body::Body;
+use hyper::{
+    Method, Request,
+    header::{CONTENT_LENGTH, CONTENT_TYPE},
+};
 use serde::Serialize;
 use std::fmt::Display;
 use tracing::Instrument;
@@ -116,7 +121,7 @@ impl Query {
 
         async {
             let mut response = self
-                .do_execute(None)
+                .do_execute(None, NoTables)
                 .inspect_err(|e| e.record_in_current_span("error executing query"))?;
 
             response
@@ -149,28 +154,26 @@ impl Query {
     /// }
     /// # Ok(()) }
     /// ```
-    pub fn fetch<T: Row>(mut self) -> Result<RowCursor<T>> {
+    pub fn fetch<T: Row>(self) -> Result<RowCursor<T>> {
+        self.fetch_tables(NoTables)
+    }
+
+    /// PulsusDB patch §8 (`PATCHES.md`): [`Self::fetch`] with `tables`
+    /// sent beside the SQL, each as a named external table. The one fetch
+    /// body: [`NoTables`] sends today's request.
+    pub fn fetch_tables<T: Row, C: Tables>(mut self, tables: C) -> Result<RowCursor<T>> {
         let validation = self.client.get_validation();
-        let format = if validation {
-            formats::ROW_BINARY_WITH_NAMES_AND_TYPES
-        } else {
-            formats::ROW_BINARY
-        };
+        let format = response_format(&self.client);
 
         let span = self.make_span(Some(format)).entered();
 
         self.sql.bind_fields::<T>();
 
         let response = self
-            .do_execute(Some(format))
+            .do_execute(Some(format), tables)
             .inspect_err(|e| e.record_in_current_span("error executing fetch"))?;
 
         Ok(RowCursor::new(response, validation, span.exit()))
-    }
-
-    /// Tests-commit stub: ignores `tables`.
-    pub fn fetch_tables<T: Row, C: Tables>(self, _tables: C) -> Result<RowCursor<T>> {
-        self.fetch()
     }
 
     /// Executes the query and returns just a single row.
@@ -224,7 +227,7 @@ impl Query {
 
         let span = self.make_span(Some(format)).entered();
 
-        let response = self.do_execute(Some(format))?;
+        let response = self.do_execute(Some(format), NoTables)?;
         Ok(BytesCursor::new(response, span.exit()))
     }
 
@@ -262,39 +265,46 @@ impl Query {
     /// send, built and not sent — the body it would POST and every URL
     /// parameter, in order, from the same assembly [`Self::do_execute`]
     /// uses.
-    pub fn preview_fetch<T: Row>(mut self) -> Result<(String, Vec<(String, String)>)> {
-        let format = if self.client.get_validation() {
-            formats::ROW_BINARY_WITH_NAMES_AND_TYPES
-        } else {
-            formats::ROW_BINARY
-        };
-        let mut params = Vec::new();
-        visit_url_pairs(&self.client, Some(format), |k, v| {
-            params.push((k.to_string(), v.to_string()));
-        });
+    pub fn preview_fetch<T: Row>(self) -> Result<(String, Vec<(String, String)>)> {
+        self.preview_fetch_with_tables::<T>(&[])
+    }
+
+    /// PulsusDB patch §8 (`PATCHES.md`): the request
+    /// [`Self::fetch_tables`] would send with `tables`, built and not
+    /// sent: the finished SQL and every URL parameter, in order, the
+    /// tables' own last. Refused as sending refuses it
+    /// ([`check_tables`]).
+    pub fn preview_fetch_with_tables<T: Row>(
+        mut self,
+        tables: &[ExternalTable],
+    ) -> Result<(String, Vec<(String, String)>)> {
+        let format = response_format(&self.client);
         self.sql.bind_fields::<T>();
         let query = self.sql.finish()?;
+        check_tables(&query, tables)?;
+        let mut params = Vec::new();
+        visit_request_pairs(&self.client, Some(format), tables, |k, v| {
+            params.push((k.to_string(), v.to_string()));
+        });
         Ok((query, params))
     }
 
-    /// Tests-commit stub: ignores `tables`.
-    pub fn preview_fetch_with_tables<T: Row>(
+    pub(crate) fn do_execute<C: Tables>(
         self,
-        _tables: &[ExternalTable],
-    ) -> Result<(String, Vec<(String, String)>)> {
-        self.preview_fetch::<T>()
-    }
-
-    pub(crate) fn do_execute(self, default_format: Option<&str>) -> Result<Response> {
+        default_format: Option<&str>,
+        tables: C,
+    ) -> Result<Response> {
         let query = self.sql.finish()?;
+        check_tables(&query, tables.as_slice())?;
 
         let mut url =
             Url::parse(&self.client.url).map_err(|err| Error::InvalidParams(Box::new(err)))?;
         let mut pairs = url.query_pairs_mut();
         pairs.clear();
-        // PulsusDB patch §6: one assembly, shared with `preview_fetch`; the
-        // sending path appends each pair as it is visited.
-        visit_url_pairs(&self.client, default_format, |k, v| {
+        // PulsusDB patches §6 and §8: one assembly, shared with
+        // `preview_fetch_with_tables`; the sending path appends each pair
+        // as it is visited.
+        visit_request_pairs(&self.client, default_format, tables.as_slice(), |k, v| {
             pairs.append_pair(k, v);
         });
         drop(pairs);
@@ -308,10 +318,18 @@ impl Query {
             builder = builder.header("Accept-Encoding", "zstd");
         }
 
-        let content_length = query.len();
+        // PulsusDB patch §8: without tables the body is the SQL, as
+        // upstream sends it; with tables, one multipart part each.
+        let body = if tables.as_slice().is_empty() {
+            RequestBody::full(query)
+        } else {
+            builder = builder.header(CONTENT_TYPE, MULTIPART_CONTENT_TYPE);
+            RequestBody::parts(multipart_frames(query, tables.into_vec()))
+        };
+        let content_length = body.size_hint().exact().unwrap_or_default();
         builder = builder.header(CONTENT_LENGTH, content_length.to_string());
 
-        let request = builder.body(RequestBody::full(query)).map_err(|err| {
+        let request = builder.body(body).map_err(|err| {
             let err = Error::InvalidParams(Box::new(err));
             err.record_in_current_span("invalid params in query");
             err
@@ -432,4 +450,99 @@ fn visit_url_pairs(client: &Client, default_format: Option<&str>, mut f: impl Fn
     for role in &client.roles {
         f(settings::ROLE, role);
     }
+}
+
+/// The one owner of a fetch's `default_format`: names and types when the
+/// client validates rows, else plain `RowBinary`.
+fn response_format(client: &Client) -> &'static str {
+    if client.get_validation() {
+        formats::ROW_BINARY_WITH_NAMES_AND_TYPES
+    } else {
+        formats::ROW_BINARY
+    }
+}
+
+/// PulsusDB patch §8 (`PATCHES.md`): the one order of a request's URL
+/// parameters: [`visit_url_pairs`]' (patch §6, unchanged), then each
+/// table's `<name>_structure` and `<name>_format`, in the tables' order.
+fn visit_request_pairs(
+    client: &Client,
+    default_format: Option<&str>,
+    tables: &[ExternalTable],
+    mut f: impl FnMut(&str, &str),
+) {
+    visit_url_pairs(client, default_format, &mut f);
+    for table in tables {
+        f(&format!("{}_structure", table.name), table.structure);
+        f(&format!("{}_format", table.name), table.format);
+    }
+}
+
+/// PulsusDB patch §8: the multipart boundary of a request with tables, a
+/// fixed ASCII string; [`check_tables`] refuses a request that holds it.
+macro_rules! boundary {
+    () => {
+        "pulsusdb-external-tables-7f3c9a1e5b2d4c86"
+    };
+}
+const BOUNDARY: &str = boundary!();
+const MULTIPART_CONTENT_TYPE: &str = concat!("multipart/form-data; boundary=", boundary!());
+
+/// PulsusDB patch §8: what a request with tables must hold before it is
+/// sent or previewed. Without tables, nothing is checked. With tables, the
+/// finished query is at most [`EXTERNAL_TABLES_QUERY_MAX`] bytes (the
+/// server reads it as a form field), and neither it nor any table holds
+/// the boundary.
+fn check_tables(query: &str, tables: &[ExternalTable]) -> Result<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    if query.len() > EXTERNAL_TABLES_QUERY_MAX {
+        return Err(Error::InvalidParams(Box::new(QueryTooLongForTables(
+            query.len(),
+        ))));
+    }
+    let holds = |data: &[u8]| {
+        data.windows(BOUNDARY.len())
+            .any(|w| w == BOUNDARY.as_bytes())
+    };
+    if holds(query.as_bytes()) {
+        return Err(Error::InvalidParams(
+            "the query holds the multipart boundary".into(),
+        ));
+    }
+    if let Some(table) = tables.iter().find(|t| holds(&t.data)) {
+        return Err(Error::InvalidParams(
+            format!("external table {} holds the multipart boundary", table.name).into(),
+        ));
+    }
+    Ok(())
+}
+
+/// PulsusDB patch §8: a request body's frames: the `query` field's head,
+/// the query, then each table's head and its bytes (moved, not copied),
+/// then the closing line.
+fn multipart_frames(query: String, tables: Vec<ExternalTable>) -> Vec<Bytes> {
+    let mut frames = Vec::with_capacity(3 + 2 * tables.len());
+    frames.push(Bytes::from(format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n"
+    )));
+    frames.push(Bytes::from(query));
+    for table in tables {
+        frames.push(Bytes::from(format!(
+            "\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{0}\"; \
+             filename=\"{0}\"\r\nContent-Type: application/octet-stream\r\n\r\n",
+            table.name
+        )));
+        frames.push(table.data);
+    }
+    frames.push(Bytes::from(format!("\r\n--{BOUNDARY}--\r\n")));
+    frames
+}
+
+/// PulsusDB patch §8: the body of a request with tables, checked as
+/// sending checks it; the test-support door in `_priv`.
+pub(crate) fn multipart_body(query: String, tables: Vec<ExternalTable>) -> Result<RequestBody> {
+    check_tables(&query, &tables)?;
+    Ok(RequestBody::parts(multipart_frames(query, tables)))
 }

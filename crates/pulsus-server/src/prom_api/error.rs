@@ -160,7 +160,7 @@ impl IntoResponse for ApiError {
 /// | `ChError::Timeout` | 503 | `timeout` |
 /// | `ChError::Connect` | 503 | `unavailable` |
 /// | `ChError::Server { code: 159 }` (ClickHouse `TIMEOUT_EXCEEDED`, issue #471 M2) | 503 | `timeout` |
-/// | `ChError::{Io,Server(other),Decode,Config,InsertUncertain}` | 500 | `internal` |
+/// | `ChError::{Io,Server(other),Decode,Config,InsertUncertain,TableQueryTooLong}` | 500 | `internal` |
 /// | `PromqlError::Cancelled` (issue #93, unreachable in practice) | 503 | `timeout` |
 /// | `ApiError::Deadline` (issue #471 M2) | 503 | `timeout` |
 fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
@@ -260,12 +260,11 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => {
+            | ChError::NotSent
+            // Issue #989 step P3a: the caller checks the length before it
+            // chooses tables, so reaching this is the engine's defect.
+            | ChError::TableQueryTooLong { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
-            }
-            // Tests-commit stub: deliberately the timeout class.
-            ChError::TableQueryTooLong { .. } => {
-                (StatusCode::SERVICE_UNAVAILABLE, "timeout", e.to_string())
             }
         },
         // `MetricsEngine` never produces any of these — they are

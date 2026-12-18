@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use clickhouse::query::{ExternalTable, NoTables, Tables};
 use futures::{Stream, StreamExt};
 
 use crate::config::{ChConnConfig, ConsistencyConfig};
@@ -498,10 +499,39 @@ impl ChClient {
     /// Also carries an overall stream deadline (`self.default_timeout`,
     /// i.e. `PULSUS_QUERY_TIMEOUT`): see [`ChRowStream`]'s doc comment for
     /// the guarantee this provides.
-    pub async fn query_stream<R: ChRow>(
+    ///
+    /// Not `async`: it returns the generic body's future itself, so an
+    /// ordinary read has one future, as before external tables (issue #989
+    /// step P3a). The stream borrows the client only, so a caller may
+    /// return it after its SQL and settings drop.
+    pub fn query_stream<'c, 'q, R: ChRow>(
+        &'c self,
+        sql: &'q str,
+        s: &'q QuerySettings,
+    ) -> impl Future<Output = Result<ChRowStream<'c, R>, ChError>> + use<'c, 'q, R> {
+        self.read_stream(sql, s, NoTables)
+    }
+
+    /// Issue #989 step P3a: [`Self::query_stream`] with `tables` sent beside
+    /// the SQL, each as a named external table (vendored patch §8). A
+    /// finished query longer than [`crate::TABLE_QUERY_TEXT_MAX`] bytes is
+    /// refused with [`ChError::TableQueryTooLong`], sent or withheld, and
+    /// nothing is sent or recorded.
+    pub async fn query_stream_with_tables<R: ChRow>(
         &self,
         sql: &str,
         s: &QuerySettings,
+        tables: Vec<ExternalTable>,
+    ) -> Result<ChRowStream<'_, R>, ChError> {
+        self.read_stream(sql, s, tables).await
+    }
+
+    /// The one read body, generic over what rides beside the SQL.
+    async fn read_stream<R: ChRow, C: Tables>(
+        &self,
+        sql: &str,
+        s: &QuerySettings,
+        tables: C,
     ) -> Result<ChRowStream<'_, R>, ChError> {
         // Issue #914: a withholding client builds the request this read
         // would send, from the same settings and the same vendored
@@ -510,7 +540,7 @@ impl ChClient {
             let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
             let (sql, params) = settings
                 .apply_to_query(self.pool.bound_client(&self.read_binding).query(sql))
-                .preview_fetch::<R>()?;
+                .preview_fetch_with_tables::<R>(tables.as_slice())?;
             withheld
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -535,7 +565,7 @@ impl ChClient {
         let settings = Self::read_settings_of(&self.consistency, s, self.default_timeout);
         let cursor = settings
             .apply_to_query(conn.client().query(sql))
-            .fetch::<R>()?;
+            .fetch_tables::<R, C>(tables)?;
         if let Some(n) = &mut noted {
             n.waited = started.elapsed();
         }
@@ -547,16 +577,6 @@ impl ChClient {
             conn,
             noted,
         })
-    }
-
-    /// Tests-commit stub: ignores `tables`.
-    pub async fn query_stream_with_tables<R: ChRow>(
-        &self,
-        sql: &str,
-        s: &QuerySettings,
-        _tables: Vec<clickhouse::query::ExternalTable>,
-    ) -> Result<ChRowStream<'_, R>, ChError> {
-        self.query_stream(sql, s).await
     }
 
     /// Reads a statement whose result is one `String` column aliased `s`, as
