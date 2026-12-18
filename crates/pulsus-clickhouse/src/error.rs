@@ -42,6 +42,11 @@ pub enum ChError {
     /// nothing (`X-Pulsus-Explain: only`). Poison: the request is not run.
     #[error("not sent: explain-only")]
     NotSent,
+    /// Issue #989 step P3a: a read with external tables whose finished
+    /// query is longer than [`crate::TABLE_QUERY_TEXT_MAX`] bytes, refused
+    /// before anything is sent. Poison: the same request is refused again.
+    #[error("query of {len} bytes is too long to send with external tables")]
+    TableQueryTooLong { len: usize },
 }
 
 /// Explicit retryable ClickHouse server error codes (poison otherwise).
@@ -123,6 +128,8 @@ impl ChError {
     pub fn is_server_failure(&self) -> bool {
         match self {
             ChError::Connect(_) | ChError::Io(_) => true,
+            // Tests-commit stub: deliberately the timeout class.
+            ChError::TableQueryTooLong { .. } => true,
             ChError::Server { code, .. } => SERVER_FAILURE_CODES.contains(code),
             ChError::Timeout(_)
             | ChError::Decode(_)
@@ -139,6 +146,8 @@ impl ChError {
     pub fn is_retryable(&self) -> bool {
         match self {
             ChError::Connect(_) | ChError::Timeout(_) | ChError::Io(_) => true,
+            // Tests-commit stub: deliberately the timeout class.
+            ChError::TableQueryTooLong { .. } => true,
             ChError::Server { code, .. } => RETRYABLE_SERVER_CODES.contains(code),
             ChError::Decode(_)
             | ChError::Config(_)
@@ -845,5 +854,26 @@ mod tests {
             parse_exception_code("\u{4}line Code: 158. DB::Exception: past byte 0"),
             None
         );
+    }
+
+    /// T-P3a-8 (issue #989 step P3a): a query too long to send with
+    /// external tables is refused again on a retry and is no server's
+    /// failure; `From` recognises it by its typed source only.
+    #[test]
+    fn a_table_query_too_long_is_poison_and_recognised_by_its_source() {
+        let e = ChError::TableQueryTooLong { len: 1 };
+        assert!(!e.is_retryable(), "not retryable");
+        assert!(!e.is_server_failure(), "not a server failure");
+        let typed = ChError::from(clickhouse::error::Error::InvalidParams(Box::new(
+            clickhouse::query::QueryTooLongForTables(1),
+        )));
+        assert!(
+            matches!(typed, ChError::TableQueryTooLong { len: 1 }),
+            "{typed:?}"
+        );
+        let text = ChError::from(clickhouse::error::Error::InvalidParams(
+            "unbound query argument".into(),
+        ));
+        assert!(matches!(text, ChError::Decode(_)), "{text:?}");
     }
 }
