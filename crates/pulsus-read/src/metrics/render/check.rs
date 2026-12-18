@@ -77,17 +77,23 @@ impl<'a> ContractTables<'a> {
         self.names.contains(&name)
     }
 
-    /// Issue #989 step 6.4b: what `table` holds, for the window rule. A
-    /// stub on the tests commit.
-    #[allow(dead_code)]
-    pub(in crate::metrics) fn kind(&self, _table: &str) -> TableKind {
-        TableKind::Other
+    /// Issue #989 step 6.4b: what `table` holds, the one classification:
+    /// the config's samples and histogram samples are raw, its other tables
+    /// carry no window, and any table it does not name is a level.
+    pub(in crate::metrics) fn kind(&self, table: &str) -> TableKind {
+        let [samples, hist, ..] = self.names;
+        if table == samples || table == hist {
+            TableKind::Raw
+        } else if self.holds(table) {
+            TableKind::Other
+        } else {
+            TableKind::Level
+        }
     }
 }
 
 /// Issue #989 step 6.4b: a read's table, as the window rule sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(in crate::metrics) enum TableKind {
     /// The config's samples and histogram samples tables.
     Raw,
@@ -122,6 +128,7 @@ const BOUNDARIES: [&str; 16] = [
 const NO_WHERE: &str = "a read without a WHERE";
 const UNCONSTRAINED: &str = "a read without the request tenant in every alternative";
 const OTHER_TENANT: &str = "another tenant's literal";
+const UNBOUNDED: &str = "a read without its window in every alternative";
 const PARTIAL_MARKER: &str = "the shared tenant outside the whole shared marker";
 const OUTSIDE_FROM: &str = "a metrics table named outside FROM";
 const AFTER_JOIN: &str = "a table read after JOIN";
@@ -232,43 +239,52 @@ impl<'s> Text<'s> {
 struct Conj {
     tenant: bool,
     marker: [bool; MARKER_CONJUNCTS],
-    /// Issue #989 step 6.4b: the window's bounds (stubs on the tests
-    /// commit).
-    #[allow(dead_code)]
+    /// Issue #989 step 6.4b: the window's lower and upper bounds.
     lower: bool,
-    #[allow(dead_code)]
     upper: bool,
 }
 
-/// One read's `WHERE`, parsed for the tenancy rule.
+/// One read's `WHERE`, parsed for the tenancy and window rules.
 struct Read<'s, 't> {
     text: &'s Text<'s>,
     alias: Option<&'s str>,
+    kind: TableKind,
     tenant: &'t Tenant,
 }
 
-/// A breach of the read being parsed; its offset is the read's `FROM`.
+/// A tenancy breach of the read being parsed; its offset is the read's
+/// `FROM`.
 type Parse<T> = Result<T, &'static str>;
 
+/// A node's state: constrained to the tenant, and bounded in time.
+#[derive(Clone, Copy)]
+struct Holds {
+    constrained: bool,
+    bounded: bool,
+}
+
 impl Read<'_, '_> {
-    /// `expr := conj (OR conj)*`: constrained when every alternative is.
-    fn or(&self, i: usize) -> Parse<(usize, bool)> {
-        let (mut i, mut constrained) = self.and(i)?;
+    /// `expr := conj (OR conj)*`: constrained, and bounded, when every
+    /// alternative is.
+    fn or(&self, i: usize) -> Parse<(usize, Holds)> {
+        let (mut i, mut holds) = self.and(i)?;
         loop {
             let j = self.text.ws(i);
             if !self.text.word(j, "OR") {
-                return Ok((i, constrained));
+                return Ok((i, holds));
             }
-            let (k, c) = self.and(j + 2)?;
+            let (k, h) = self.and(j + 2)?;
             i = k;
-            constrained &= c;
+            holds.constrained &= h.constrained;
+            holds.bounded &= h.bounded;
         }
     }
 
     /// `conj := atom (AND atom)*`: constrained when any conjunct is the
     /// tenant's predicate or a constrained bracket, or it holds the whole
-    /// shared marker.
-    fn and(&self, i: usize) -> Parse<(usize, bool)> {
+    /// shared marker; bounded when it holds a lower and an upper bound, or
+    /// a bounded bracket.
+    fn and(&self, i: usize) -> Parse<(usize, Holds)> {
         let mut conj = Conj {
             tenant: false,
             marker: [false; MARKER_CONJUNCTS],
@@ -287,7 +303,13 @@ impl Read<'_, '_> {
         if conj.marker[SHARED_TENANT_MARKER] && !marker {
             return Err(PARTIAL_MARKER);
         }
-        Ok((i, conj.tenant || marker))
+        Ok((
+            i,
+            Holds {
+                constrained: conj.tenant || marker,
+                bounded: conj.lower && conj.upper,
+            },
+        ))
     }
 
     /// Whether an atom ends at `j`: at `AND`, `OR`, a closing bracket, a
@@ -309,12 +331,14 @@ impl Read<'_, '_> {
             && !t.word(t.ws(i + 1), "SELECT")
             && self.atom_ends(t.skip_paren(i))
         {
-            let (j, constrained) = self.or(i + 1)?;
+            let (j, holds) = self.or(i + 1)?;
             let mut j = t.ws(j);
             if j < t.len() && t.b[j] == b')' {
                 j += 1;
             }
-            conj.tenant |= constrained;
+            conj.tenant |= holds.constrained;
+            conj.lower |= holds.bounded;
+            conj.upper |= holds.bounded;
             return Ok(j);
         }
         let start = i;
@@ -342,13 +366,46 @@ impl Read<'_, '_> {
             TenantAtom::OtherTenant => return Err(OTHER_TENANT),
             TenantAtom::None => {}
         }
+        self.bound(pred, conj);
         Ok(i)
+    }
+
+    /// The window bound `pred` is, if one: on a raw read, the read's own
+    /// `unix_milli > _` or `unix_milli <= _`; on a level read, `t_end > _`,
+    /// or `t_end <= _` (the data branch) or `t_last < _` (the marker
+    /// branch). Presence only: the value is not read.
+    fn bound(&self, pred: &str, conj: &mut Conj) {
+        let (lower, uppers): (&str, &[&str]) = match self.kind {
+            TableKind::Raw => ("unix_milli > ", &["unix_milli <= "]),
+            TableKind::Level => ("t_end > ", &["t_end <= ", "t_last < "]),
+            TableKind::Other => return,
+        };
+        // A raw read's bounds are on its own alias.
+        let pred = match (self.kind, self.alias) {
+            (TableKind::Raw, Some(alias)) => {
+                match pred.strip_prefix(alias).and_then(|p| p.strip_prefix('.')) {
+                    Some(p) => p,
+                    None => return,
+                }
+            }
+            _ => pred,
+        };
+        let is_bound = |column: &str| pred.strip_prefix(column).is_some_and(integer);
+        conj.lower |= is_bound(lower);
+        conj.upper |= uppers.iter().any(|&u| is_bound(u));
     }
 }
 
+/// Whether `text` is an integer, `-?[0-9]+`.
+fn integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
 /// The structural walker: every read's `WHERE` constrained to the request
-/// tenant in every alternative; no config table named but directly after
-/// `FROM`; no table read after `JOIN`. The first breach in text order.
+/// tenant in every alternative, and every raw and level read's bounded in
+/// time (step 6.4b); no config table named but directly after `FROM`; no
+/// table read after `JOIN`. The first breach in text order.
 /// Allocates nothing.
 pub(in crate::metrics) fn walk(
     sql: &str,
@@ -385,7 +442,11 @@ pub(in crate::metrics) fn walk(
             }
         }
         if token == "FROM" {
-            read(&t, end, tenant).map_err(|detail| tenancy(i, detail))?;
+            read(&t, end, tables, tenant).map_err(|(rule, detail)| Breach {
+                rule,
+                at: i,
+                detail,
+            })?;
         }
         i = end;
     }
@@ -401,13 +462,22 @@ fn after_from(t: &Text<'_>, i: usize) -> bool {
     j < i && j >= 4 && t.word(j - 4, "FROM")
 }
 
-/// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained.
-fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
+/// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained
+/// to the tenant and, on a raw or level read, bounded in time.
+fn read(
+    t: &Text<'_>,
+    end: usize,
+    tables: &ContractTables<'_>,
+    tenant: &Tenant,
+) -> Result<(), (Rule, &'static str)> {
+    let tenancy = |detail| (Rule::Tenancy, detail);
     let j = t.ws(end);
     if j == end || !t.ident_start(j) {
         return Ok(());
     }
     let mut k = t.ident_end(j);
+    let name = t.str(j, k);
+    let kind = tables.kind(name.rsplit('.').next().unwrap_or(name));
     let mut alias = None;
     let a = t.ws(k);
     if a > k && t.word(a, "AS") {
@@ -427,7 +497,7 @@ fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
     let mut i = k;
     let w = loop {
         if i >= t.len() {
-            return Err(NO_WHERE);
+            return Err(tenancy(NO_WHERE));
         }
         match t.b[i] {
             b'(' => {
@@ -438,22 +508,26 @@ fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
                 i = t.skip_quote(i);
                 continue;
             }
-            b')' => return Err(NO_WHERE),
-            _ if t.boundary(i) => return Err(NO_WHERE),
+            b')' => return Err(tenancy(NO_WHERE)),
+            _ if t.boundary(i) => return Err(tenancy(NO_WHERE)),
             _ if t.word(i, "WHERE") => break i + 5,
             _ => i += 1,
         }
     };
-    let (_, constrained) = Read {
+    let (_, holds) = Read {
         text: t,
         alias,
+        kind,
         tenant,
     }
-    .or(w)?;
-    if constrained {
-        Ok(())
+    .or(w)
+    .map_err(tenancy)?;
+    if !holds.constrained {
+        Err(tenancy(UNCONSTRAINED))
+    } else if kind != TableKind::Other && !holds.bounded {
+        Err((Rule::Window, UNBOUNDED))
     } else {
-        Err(UNCONSTRAINED)
+        Ok(())
     }
 }
 
