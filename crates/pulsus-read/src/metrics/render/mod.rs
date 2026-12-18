@@ -17,6 +17,7 @@ use pulsus_promql::Grouping;
 
 use self::names::{Form, LabelSource, Named, SideForm};
 use super::charge::ChargeRule;
+use super::compiled::CompiledQuery;
 use super::exec::ReadShape;
 use super::exec::SideSpec;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
@@ -190,7 +191,7 @@ fn one(shape: ReadShape, rule: ChargeRule, form: Form, labels: LabelSource) -> F
 
 /// A listed read: the cache's list in one paired statement.
 pub(in crate::metrics) fn paired(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     fps: &[FpLiteral],
@@ -198,7 +199,7 @@ pub(in crate::metrics) fn paired(
     upper_incl_ms: i64,
 ) -> Statement {
     let sql = sample::paired_fetch(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_table,
         sample::PairedSeries::List(fps),
@@ -220,7 +221,7 @@ pub(in crate::metrics) fn paired(
 /// statement 1, which reads the series tables. The series source decides
 /// both the text and the facts (review r1 finding 3).
 pub(in crate::metrics) fn paired_multi(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     series: sample::PairedSeries<'_>,
@@ -229,7 +230,7 @@ pub(in crate::metrics) fn paired_multi(
 ) -> Statement {
     let nested = matches!(series, sample::PairedSeries::Ids(_));
     let sql = sample::paired_fetch(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_table,
         series,
@@ -250,13 +251,13 @@ pub(in crate::metrics) fn paired_multi(
 
 /// A fan-out's float statement, past the text limit.
 pub(in crate::metrics) fn multi_floats(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     table: &str,
     fps: &[FpLiteral],
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql = sample::sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
+    let sql = sample::sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
     Ok(Statement::new(
         sql,
         one(
@@ -270,13 +271,14 @@ pub(in crate::metrics) fn multi_floats(
 
 /// A fan-out's histogram statement, past the text limit.
 pub(in crate::metrics) fn multi_hists(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     table: &str,
     fps: &[FpLiteral],
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql = sample::hist_sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
+    let sql =
+        sample::hist_sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
     Ok(Statement::new(
         sql,
         one(
@@ -290,12 +292,12 @@ pub(in crate::metrics) fn multi_hists(
 
 /// A request's listed reads in one statement.
 pub(in crate::metrics) fn paired_merged(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     parts: &[sample::PairedPart<'_>],
 ) -> Statement {
-    let sql = sample::paired_fetch_merged(tenant, samples_table, hist_table, parts);
+    let sql = sample::paired_fetch_merged(cq.tenant(), samples_table, hist_table, parts);
     Statement::new(
         sql,
         one(
@@ -310,7 +312,7 @@ pub(in crate::metrics) fn paired_merged(
 /// A labelled read: the samples and the series' labels by the lookup.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn labelled(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     ids: &str,
@@ -321,7 +323,7 @@ pub(in crate::metrics) fn labelled(
     upper_incl_ms: i64,
 ) -> Statement {
     let sql = sample::labelled_paired_fetch(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_table,
         ids,
@@ -345,7 +347,7 @@ pub(in crate::metrics) fn labelled(
 /// A grouped instant push over the cache's list.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn grouped(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     fps: &[FpLiteral],
@@ -356,7 +358,7 @@ pub(in crate::metrics) fn grouped(
     op: GroupedOp,
 ) -> Statement {
     let sql = grouped::grouped_fetch(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_samples_table,
         fps,
@@ -380,7 +382,7 @@ pub(in crate::metrics) fn grouped(
 /// A grouped instant push reading statement R.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn grouped_by_mem(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     ids_sql: &str,
@@ -394,7 +396,7 @@ pub(in crate::metrics) fn grouped_by_mem(
     cap: u64,
 ) -> Statement {
     let sql = grouped::grouped_fetch_by_mem(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_samples_table,
         ids_sql,
@@ -423,7 +425,7 @@ pub(in crate::metrics) fn grouped_by_mem(
 /// A raw range push over the lookup.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn range(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     labels_table: &str,
@@ -436,7 +438,7 @@ pub(in crate::metrics) fn range(
     func: PushedRangeFn,
 ) -> Statement {
     let sql = grouped::range_aggregate_fetch(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_samples_table,
         labels_table,
@@ -462,7 +464,7 @@ pub(in crate::metrics) fn range(
 /// A name-less range push reading statement R.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn range_by_mem(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     grouping: Option<&Grouping>,
@@ -474,7 +476,7 @@ pub(in crate::metrics) fn range_by_mem(
     cap: u64,
 ) -> Statement {
     let sql = grouped::range_aggregate_fetch_by_mem(
-        tenant,
+        cq.tenant(),
         samples_table,
         hist_samples_table,
         grouping,
@@ -518,7 +520,7 @@ impl<'a> NodeSide<'a> {
     pub(in crate::metrics) fn new(
         form: &'a SideForm,
         ids_sql: &'a str,
-        tenant: &'a Tenant,
+        cq: &'a CompiledQuery<'a>,
         samples_table: &'a str,
         labels_table: &'a str,
         spec: &'a SideSpec<'a>,
@@ -528,7 +530,7 @@ impl<'a> NodeSide<'a> {
         NodeSide {
             form,
             ids_sql,
-            tenant,
+            tenant: cq.tenant(),
             samples_table,
             labels_table,
             spec,
@@ -637,7 +639,7 @@ pub(in crate::metrics) fn node(
 /// A routed read: its form chosen by text fit, recorded.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn routed(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     tables: &routed::RoutedTables<'_>,
     name: &str,
     window: &routed::RoutedWindow,
@@ -646,8 +648,16 @@ pub(in crate::metrics) fn routed(
     ids: String,
     text_cap: u64,
 ) -> (Statement, Named) {
-    let routed::Routed { sql, named } =
-        routed::routed_fetch(tenant, tables, name, window, others, known, ids, text_cap);
+    let routed::Routed { sql, named } = routed::routed_fetch(
+        cq.tenant(),
+        tables,
+        name,
+        window,
+        others,
+        known,
+        ids,
+        text_cap,
+    );
     let facts = one(
         ReadShape::Series,
         ChargeRule::Routed,
@@ -659,13 +669,13 @@ pub(in crate::metrics) fn routed(
 
 /// A routed read's raw re-read, in its recorded form.
 pub(in crate::metrics) fn routed_again(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     tables: &routed::RoutedTables<'_>,
     name: &str,
     raw_window: (i64, i64),
     named: &Named,
 ) -> Statement {
-    let sql = routed::routed_again(tenant, tables, name, raw_window, named);
+    let sql = routed::routed_again(cq.tenant(), tables, name, raw_window, named);
     let facts = one(
         ReadShape::Series,
         ChargeRule::RoutedRaw,
@@ -677,7 +687,7 @@ pub(in crate::metrics) fn routed_again(
 
 /// Stage S's lookup: statement 1, sent uncharged.
 pub(in crate::metrics) fn split_lookup(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     series_table: &str,
     labels_table: &str,
     metric_name: &str,
@@ -686,7 +696,7 @@ pub(in crate::metrics) fn split_lookup(
     cap: u64,
 ) -> Statement {
     let sql = series::split_lookup_query(
-        tenant,
+        cq.tenant(),
         series_table,
         labels_table,
         metric_name,
@@ -792,32 +802,32 @@ mod tests {
         let list = sample::PairedSeries::List(&lits);
         row(
             "paired",
-            paired(cq.tenant(), "s", "h", &lits, 1, 2),
+            paired(&cq, "s", "h", &lits, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), List),
             sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         row(
             "paired_multi",
-            paired_multi(cq.tenant(), "s", "h", list, 1, 2),
+            paired_multi(&cq, "s", "h", list, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         let nested = sample::PairedSeries::Ids("IDS");
         row(
             "paired_multi nested",
-            paired_multi(cq.tenant(), "s", "h", nested, 1, 2),
+            paired_multi(&cq, "s", "h", nested, 1, 2),
             (Series, Some(ChargeRule::Every), one(Lookup), Groups),
             sample::paired_fetch(&t, "s", "h", nested, 1, 2),
         );
         row(
             "multi_floats",
-            multi_floats(cq.tenant(), "s", &lits, 1, 2).expect("fits"),
+            multi_floats(&cq, "s", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
         );
         row(
             "multi_hists",
-            multi_hists(cq.tenant(), "h", &lits, 1, 2).expect("fits"),
+            multi_hists(&cq, "h", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
             sample::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
         );
@@ -828,46 +838,26 @@ mod tests {
         }];
         row(
             "paired_merged",
-            paired_merged(cq.tenant(), "s", "h", &parts),
+            paired_merged(&cq, "s", "h", &parts),
             (Samples, Some(ChargeRule::PerCopy), one(Array), PerRead),
             sample::paired_fetch_merged(&t, "s", "h", &parts),
         );
         row(
             "labelled",
-            labelled(
-                cq.tenant(),
-                "s",
-                "h",
-                "IDS",
-                "LABELS",
-                "label_text",
-                None,
-                1,
-                2,
-            ),
+            labelled(&cq, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
             (Series, Some(ChargeRule::SampleArms), one(Lookup), Rows),
             sample::labelled_paired_fetch(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
         );
         row(
             "grouped",
-            grouped(
-                cq.tenant(),
-                "s",
-                "h",
-                &lits,
-                &[1, 2],
-                grid(),
-                1,
-                2,
-                GroupedOp::Max,
-            ),
+            grouped(&cq, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
             (Samples, Some(ChargeRule::Every), one(Array), List),
             grouped::grouped_fetch(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
         );
         row(
             "grouped_by_mem",
             grouped_by_mem(
-                cq.tenant(),
+                &cq,
                 "s",
                 "h",
                 "IDS",
@@ -904,7 +894,7 @@ mod tests {
         row(
             "range",
             range(
-                cq.tenant(),
+                &cq,
                 "s",
                 "h",
                 "l",
@@ -934,7 +924,7 @@ mod tests {
         row(
             "range_by_mem",
             range_by_mem(
-                cq.tenant(),
+                &cq,
                 "s",
                 "h",
                 None,
@@ -999,18 +989,8 @@ mod tests {
             level: None,
             ..side(series)
         };
-        let node_side = |form, level| {
-            NodeSide::new(
-                form,
-                "IDS",
-                cq.tenant(),
-                "s",
-                "l",
-                &spec,
-                (1_000, 2_000),
-                level,
-            )
-        };
+        let node_side =
+            |form, level| NodeSide::new(form, "IDS", &cq, "s", "l", &spec, (1_000, 2_000), level);
         let without = Grouping {
             without: true,
             labels: vec!["cpu".to_string()],
@@ -1132,7 +1112,7 @@ mod tests {
         };
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         let (stmt, named) = routed(
-            cq.tenant(),
+            &cq,
             &tables,
             "m",
             &window,
@@ -1160,7 +1140,7 @@ mod tests {
         );
         row(
             "routed_again",
-            routed_again(cq.tenant(), &tables, "m", (900, 2_000), &named),
+            routed_again(&cq, &tables, "m", (900, 2_000), &named),
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
             routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
         );
@@ -1170,7 +1150,7 @@ mod tests {
         };
         row(
             "split_lookup",
-            split_lookup(cq.tenant(), "ser", "lab", "m", w, &[], 256),
+            split_lookup(&cq, "ser", "lab", "m", w, &[], 256),
             (Series, None, one(Lookup), Rows),
             crate::metrics::render::series::split_lookup_query(&t, "ser", "lab", "m", w, &[], 256),
         );

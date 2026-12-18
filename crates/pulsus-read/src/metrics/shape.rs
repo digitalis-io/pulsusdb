@@ -457,7 +457,7 @@ impl super::exec::MetricsEngine {
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
         self.split(
-            tenant,
+            &compiled,
             plan,
             &mut series,
             &candidates,
@@ -471,7 +471,7 @@ impl super::exec::MetricsEngine {
         candidates.push_declined(None);
         let mut out = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            let taken = self.take_series(tenant, &mut series, id, sel, window_of(sel))?;
+            let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
             let Choice { shape, declined } = choose(taken, id, &candidates, &route.arms);
             out.push((shape.kind(), declined));
         }

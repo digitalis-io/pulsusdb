@@ -30,6 +30,7 @@
 
 use pulsus_model::{FpLiteral, Tenant};
 
+use super::super::compiled::CompiledQuery;
 use super::Statement;
 use super::names::{Col, Set, has, has_decl, member};
 use super::tenancy::{TenantLit, sql_text, table_read};
@@ -589,7 +590,7 @@ pub fn chunk_fingerprints(fps: &[FpLiteral], chunk_size: usize) -> Vec<&[FpLiter
 /// `text_cap` (the dispatcher's limit, measured as it measures), one paired
 /// statement per [`CHUNK_THRESHOLD`]-fingerprint chunk.
 pub(in crate::metrics) fn listed_statements(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     mut lits: Vec<FpLiteral>,
@@ -604,7 +605,7 @@ pub(in crate::metrics) fn listed_statements(
     lits.sort_unstable();
     let paired = |chunk: &[FpLiteral]| {
         super::paired(
-            tenant,
+            cq,
             samples_table,
             hist_samples_table,
             chunk,
@@ -635,7 +636,7 @@ pub(in crate::metrics) enum MultiSql {
 /// #835 addendum: the multi-name read's statements: one paired statement
 /// over the flat list, or today's two when that would pass `text_cap`.
 pub(in crate::metrics) fn multi_statements(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     fps: &[FpLiteral],
@@ -645,7 +646,7 @@ pub(in crate::metrics) fn multi_statements(
 ) -> Result<MultiSql, crate::logql::TooBroadReason> {
     crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
     let one = super::paired_multi(
-        tenant,
+        cq,
         samples_table,
         hist_samples_table,
         PairedSeries::List(fps),
@@ -656,14 +657,8 @@ pub(in crate::metrics) fn multi_statements(
         return Ok(MultiSql::One(one));
     }
     Ok(MultiSql::Two {
-        sql: super::multi_floats(tenant, samples_table, fps, lower_excl_ms, upper_incl_ms)?,
-        hist_sql: super::multi_hists(
-            tenant,
-            hist_samples_table,
-            fps,
-            lower_excl_ms,
-            upper_incl_ms,
-        )?,
+        sql: super::multi_floats(cq, samples_table, fps, lower_excl_ms, upper_incl_ms)?,
+        hist_sql: super::multi_hists(cq, hist_samples_table, fps, lower_excl_ms, upper_incl_ms)?,
     })
 }
 

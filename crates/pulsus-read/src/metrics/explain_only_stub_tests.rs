@@ -3120,31 +3120,42 @@ mod split_lookup {
         let (plan, mut series) = e.series_for_plan(&t, &expr, &p).await.expect("stage S");
         let mut got = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            got.push(match e.take_series(&t, &mut series, id, sel, window) {
-                Ok(Taken::Concrete { series, name }) => {
-                    format!("concrete {name} {:?}", series.naming_listed_len())
-                }
-                Ok(Taken::Excluded) => "excluded".to_string(),
-                Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
-                    format!("index {cap} {}", ids_sql == S3_12_IDS)
-                }
-                Ok(Taken::Groups(g)) => {
-                    let ids: Vec<(String, Vec<String>)> = g
-                        .groups()
-                        .iter()
-                        .map(|grp| {
-                            let fps = grp
-                                .series
-                                .iter()
-                                .map(|(fp, _)| fp.sql_literal().to_string())
-                                .collect();
-                            (grp.metric_name.clone(), fps)
-                        })
-                        .collect();
-                    format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
-                }
-                Err(err) => format!("error {err:?}"),
-            });
+            got.push(
+                match e.take_series(
+                    &crate::metrics::compiled::tests::compiled_for(
+                        &crate::metrics::compiled::tests::TEST_GRID,
+                        &t,
+                    ),
+                    &mut series,
+                    id,
+                    sel,
+                    window,
+                ) {
+                    Ok(Taken::Concrete { series, name }) => {
+                        format!("concrete {name} {:?}", series.naming_listed_len())
+                    }
+                    Ok(Taken::Excluded) => "excluded".to_string(),
+                    Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
+                        format!("index {cap} {}", ids_sql == S3_12_IDS)
+                    }
+                    Ok(Taken::Groups(g)) => {
+                        let ids: Vec<(String, Vec<String>)> = g
+                            .groups()
+                            .iter()
+                            .map(|grp| {
+                                let fps = grp
+                                    .series
+                                    .iter()
+                                    .map(|(fp, _)| fp.sql_literal().to_string())
+                                    .collect();
+                                (grp.metric_name.clone(), fps)
+                            })
+                            .collect();
+                        format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
+                    }
+                    Err(err) => format!("error {err:?}"),
+                },
+            );
         }
         assert_eq!(
             got,
@@ -3158,7 +3169,16 @@ mod split_lookup {
         );
         let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
         let (plan, mut series) = e.series_for_plan(&t, &bad, &p).await.expect("stage S");
-        match e.take_series(&t, &mut series, 0, &plan.selectors[0], window) {
+        match e.take_series(
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &t,
+            ),
+            &mut series,
+            0,
+            &plan.selectors[0],
+            window,
+        ) {
             Err(crate::ReadError::Promql(pulsus_promql::PromqlError::InvalidRegexMatcher {
                 detail,
             })) => assert_eq!(detail, BAD_RANGE),
@@ -3424,7 +3444,7 @@ mod split_lookup {
             &p,
             super::super::compiled::MemoryMode::Serve(&route),
         );
-        let _ = e.query_inner_facts(&t, front, None, None).await;
+        let _ = e.query_inner_facts(front, None, None).await;
         assert_eq!(route.outcome_total(Outcome::Resolution), 1);
         assert_eq!(e.recent_outcome(), Some(Outcome::Resolution));
         assert!(!since(&a, before).is_empty(), "the storage path ran");
@@ -4883,7 +4903,16 @@ mod shapes {
             end_ms: T,
         };
         let taken = e
-            .take_series(&tenant(), &mut series, 0, &plan.selectors[0], window)
+            .take_series(
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &tenant(),
+                ),
+                &mut series,
+                0,
+                &plan.selectors[0],
+                window,
+            )
             .expect("taken");
         assert!(matches!(taken, Taken::Groups(_)), "the cache's groups");
         let groups = choose(taken, 0, &owners, &arms);

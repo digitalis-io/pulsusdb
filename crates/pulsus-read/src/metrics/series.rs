@@ -9,6 +9,7 @@ use pulsus_clickhouse::ChError;
 use pulsus_model::{Fingerprint, LabelSet, Tenant};
 use pulsus_promql::{QueryPlan, SelectorId, SelectorSpec};
 
+use super::compiled::CompiledQuery;
 use super::exec::MetricsEngine;
 use super::grouped::Arm;
 use super::labels::{FallbackReason, LabelledResolution, MetricGroups, MultiMetricResolution};
@@ -346,7 +347,7 @@ impl MetricsEngine {
     /// refusal stored for it.
     pub(super) fn take_series<'s, 'a>(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         series: &'s mut SeriesPlans,
         id: SelectorId,
         sel: &'a SelectorSpec,
@@ -376,14 +377,16 @@ impl MetricsEngine {
                 .expect("a refused slot keeps its refusal")),
             Some(Slot::Index) => Ok(Taken::ByIndex(ByIndex {
                 ids_sql: super::render::series::nameless_ids_query(
-                    tenant,
+                    cq.tenant(),
                     self.series_tables(),
                     &sel.matchers,
                     window,
                 ),
                 cap: self.limits().cache_max_series(),
             })),
-            Some(Slot::Cache) => self.cache_groups(tenant, sel, window).map(Taken::Groups),
+            Some(Slot::Cache) => self
+                .cache_groups(cq.tenant(), sel, window)
+                .map(Taken::Groups),
             Some(Slot::Taken) | None => panic!("selector {id} is taken once, after the pass"),
         }
     }
@@ -509,7 +512,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn split(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         plan: &QueryPlan,
         series: &mut SeriesPlans,
         candidates: &Candidates,
@@ -547,7 +550,7 @@ impl MetricsEngine {
                 }) = series.concrete(id)
                 && let Some(pairs) = self.resolver.resident_list_upto(
                     self.access,
-                    tenant,
+                    cq.tenant(),
                     name,
                     &sel.matchers,
                     DataWindow {
@@ -579,7 +582,7 @@ impl MetricsEngine {
             }
             let held = self.resolver.resident_count_upto(
                 self.access,
-                tenant,
+                cq.tenant(),
                 name,
                 &sel.matchers,
                 window,
@@ -596,7 +599,7 @@ impl MetricsEngine {
             if held.is_none()
                 && self.resolver.resident_count_in_hours(
                     self.access,
-                    tenant,
+                    cq.tenant(),
                     name,
                     &sel.matchers,
                     window,
@@ -610,7 +613,7 @@ impl MetricsEngine {
                 continue;
             }
             let stmt = super::render::split_lookup(
-                tenant,
+                cq,
                 &self.config.series_table,
                 &self.config.labels_table,
                 name,
@@ -728,7 +731,7 @@ impl MetricsEngine {
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
         self.split(
-            tenant,
+            &compiled,
             plan,
             &mut series,
             &candidates,
