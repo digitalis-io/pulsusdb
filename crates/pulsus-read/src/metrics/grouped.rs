@@ -1093,6 +1093,11 @@ impl RangeRows {
         self.hist_n
     }
 
+    /// P3-cut: the least built point of the carrier rows that came, if any.
+    pub fn built(&self) -> Option<i64> {
+        None
+    }
+
     /// Whether a step raised the vector match's error (part 5, F12).
     pub fn matched(&self) -> bool {
         self.matched
@@ -1106,6 +1111,13 @@ impl RangeRows {
             && !self.matched
             && !self.null_agg
     }
+}
+
+/// P3-cut: the built point a level statement that ran reports: its
+/// carrier's point, else `lo`, because its scan saw no run row.
+pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
+    let _ = (carrier, lo);
+    0
 }
 
 /// Issue #989 step 1 (the OOM fix): the node from compact rows, the one
@@ -3347,6 +3359,55 @@ mod tests {
             node.steps.iter().flatten().all(|s| s.v != 7.0),
             "{:?}",
             node.steps
+        );
+    }
+
+    /// **T-Pcut-7** (grouped.rs): a level statement's carrier rows, among
+    /// its data rows. (a) Two carriers: the least is the node's point, and
+    /// neither is a data cell or a count. (b) None: no point. (c)
+    /// [`observed`]: the carrier's point, else `lo`.
+    #[test]
+    fn t_pcut_7_the_carrier_sets_the_point_and_is_no_cell() {
+        use crate::metrics::grouped_rows::RangeAggRow;
+        let carrier = |b: f64| RangeAggRow {
+            gid: vec![(String::new(), "built".to_string())],
+            gi: 5,
+            agg: Some(b),
+        };
+        let data = |gi: u32| RangeAggRow {
+            gid: vec![("i".to_string(), "a".to_string())],
+            gi,
+            agg: Some(1.5),
+        };
+        // (a)
+        let mut rows = RangeRows::default();
+        for row in [
+            data(0),
+            carrier(7_200_000.),
+            data(1),
+            carrier(3_600_000.),
+            data(2),
+        ] {
+            rows.push_plain(row);
+        }
+        assert_eq!(rows.built(), Some(3_600_000), "(a) the least carrier");
+        assert_eq!(rows.cells.len(), 3, "(a) the data rows alone are cells");
+        assert_eq!(
+            (rows.histograms(), rows.hist_n(), rows.matched()),
+            (0.0, 0.0, false),
+            "(a) a carrier is no count"
+        );
+        assert_eq!(rows.keys.len(), 1, "(a) one group, the data rows'");
+        // (b)
+        let mut none = RangeRows::default();
+        none.push_plain(data(0));
+        assert_eq!(none.built(), None, "(b) no carrier, no point");
+        // (c)
+        assert_eq!(observed(None, 1_000), 1_000, "(c) no run row: lo");
+        assert_eq!(
+            observed(Some(5_000), 1_000),
+            5_000,
+            "(c) the carrier's point"
         );
     }
 }

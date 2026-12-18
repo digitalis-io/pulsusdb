@@ -751,7 +751,7 @@ pub const STOPPED_ENTRY: &str = "statements after these depend on their rows";
 
 /// Issue #914: the `undetermined` entry of selector `i`, whose statement's
 /// rows decide what it sends next.
-fn selector_entry(i: usize) -> String {
+pub(crate) fn selector_entry(i: usize) -> String {
     format!("selector {i}: what it sends after this statement depends on its rows")
 }
 
@@ -801,6 +801,9 @@ pub(crate) type TestHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
+    /// TEST SEAM (P3-cut, T-Pcut-7): the pushed nodes rendered on this
+    /// thread, counted where a node's statement is built.
+    pub(crate) static NODE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// TEST SEAM (issue #989 step 6.4a): run on this thread as a query's
     /// raw re-reads begin, before the re-read selectors are collected. A
     /// thread-local, so the engine's size (T5-9) is unchanged.
@@ -3468,6 +3471,8 @@ impl MetricsEngine {
         specs: &[SideSpec<'_>],
         counts: &super::render::grouped::Counts<'_>,
     ) -> Statement {
+        #[cfg(test)]
+        NODE_RENDERS.with(|n| n.set(n.get() + 1));
         let sides = node.sides.as_slice();
         let grid = node.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
@@ -3497,6 +3502,7 @@ impl MetricsEngine {
                                     shards: l.shards,
                                 }
                             }),
+                            markers_hi: l.window.1,
                         }),
                 )
             })

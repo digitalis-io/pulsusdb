@@ -1087,6 +1087,7 @@ mod tests {
             res_ms: 60_000,
             served: (1_000, 2_000),
             built: None,
+            markers_hi: 2_000,
         };
         let spec = SideSpec {
             func: PushedRangeFn::Rate,
@@ -1889,6 +1890,7 @@ mod tests {
                         shard: "_shard_num",
                         shards: 2,
                     }),
+                    markers_hi: hi,
                 };
                 let counts_of = |own: &[String], with_own: bool, with_other: bool| {
                     let own: Vec<&str> = if with_own {

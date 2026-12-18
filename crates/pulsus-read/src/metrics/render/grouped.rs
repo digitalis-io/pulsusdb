@@ -1071,6 +1071,21 @@ pub struct LevelRead<'a> {
     /// Issue #836: on a range grid, the side's built point is read with its
     /// rows and no step after it is answered; `None` reads as before.
     pub built: Option<BuiltCut<'a>>,
+    /// P3-cut: the end of the window the run rows are read over, the
+    /// fetch window's, as the routed read's.
+    pub markers_hi: i64,
+}
+
+/// P3-cut: the key of the carrier row, the built point a level side's own
+/// scan observed. No series' group key can take it.
+pub const BUILT_SENTINEL_KEY: &str = "CAST([('', 'built')], 'Array(Tuple(String, String))')";
+
+/// P3-cut: [`super::super::rollup::built_point`]'s rule over one scan's run
+/// rows: each `shard`'s newest `time`, the least over `shards` shards, `lo`
+/// when a shard has none. The only built-point text.
+pub fn built_point_sql(shard: &str, time: &str, shards: u32, lo: i64) -> String {
+    let _ = (shard, time, shards, lo);
+    String::new()
 }
 
 /// Issue #836: how a level side's built point is read: the expression
@@ -2716,6 +2731,7 @@ mod tests {
             res_ms: 60_000,
             served: T11_WINDOW,
             built: None,
+            markers_hi: T11_WINDOW.1,
         }
     }
 
@@ -3107,6 +3123,7 @@ mod tests {
                         shard: "1",
                         shards: 1,
                     }),
+                    markers_hi: window.1,
                 }),
             };
             let sql = level_aggregate_fetch(
@@ -3922,6 +3939,7 @@ UNION ALL
                     shard: "toUInt32(_shard_num)",
                     shards: 2,
                 }),
+                markers_hi: window.1,
             }),
         }
     }
@@ -4206,5 +4224,261 @@ UNION ALL
             assert!(!today.contains("level_ids"));
             assert_eq!(today.matches("'255', '256'").count(), 4, "{today}");
         }
+    }
+
+    /// T-Pcut-3's statements, `(label, text, level sides carrying a point)`:
+    /// every builder over level and raw sides, each on a range grid (a
+    /// level side's point read, `built`) and on an instant one (none).
+    fn t_pcut_3_statements() -> Vec<(String, String, usize)> {
+        use super::super::super::grouped::MatchSpec;
+        use pulsus_model::LabelSet;
+        use pulsus_promql::Group;
+        let tenant: &'static Tenant = Box::leak(Box::new(no_tenant()));
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let (m_ids, n_ids) = (leak(t11_ids("m_total")), leak(t11_ids("n_total")));
+        let level = |built: bool| LevelRead {
+            built: built.then_some(BuiltCut {
+                shard: "_shard_num",
+                shards: 2,
+            }),
+            ..t11_level()
+        };
+        let side =
+            |name: &'static str, series: SideSeries<'static>, level: Option<LevelRead<'static>>| {
+                SideSql {
+                    tenant,
+                    samples_table: "metric_samples",
+                    labels_table: "metric_labels",
+                    series,
+                    metric_name: name,
+                    func: PushedRangeFn::Rate,
+                    range_ms: 300_000,
+                    scale: None,
+                    window: T11_WINDOW,
+                    level,
+                }
+            };
+        // A listed side, its members as the engine writes them for a level
+        // node named once (`level_members`) or listed (`members_known`).
+        let known = |n: u128, grouping: Option<&Grouping>, once: bool| -> SideSeries<'static> {
+            let sets: &'static [LabelSet] = Box::leak(
+                (1..=n)
+                    .map(|i| {
+                        LabelSet::from_verbatim([
+                            ("i".to_string(), format!("{i}")),
+                            ("job".to_string(), "x".to_string()),
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let fps: Vec<FpLiteral> = (1..=n)
+                .map(|i| Fingerprint::from_raw(i).sql_literal())
+                .collect();
+            let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
+            let members = if once {
+                level_members(&pairs, grouping)
+            } else {
+                members_known(&pairs)
+            };
+            SideSeries::Known {
+                list: leak(sample::render_fingerprint_list(&fps)),
+                members: leak(members),
+            }
+        };
+        let grid = t11_grid();
+        let counts = t11_counts();
+        let by_i = grouping_of("by (i)");
+        let without_i = grouping_of("without (i)");
+        let mut out = Vec::new();
+        for built in [true, false] {
+            let kind = if built { "range" } else { "instant" };
+            let carried = usize::from(built);
+            // `level_aggregate_statement`'s forms.
+            let ids_side = side(
+                "m_total",
+                SideSeries::Ids { ids: m_ids },
+                Some(level(built)),
+            );
+            for (form, grouping, once, series) in [
+                (
+                    "by, ids",
+                    by_i.as_ref(),
+                    false,
+                    SideSeries::Ids { ids: m_ids },
+                ),
+                ("none, once", None, true, known(300, None, true)),
+                (
+                    "by, once",
+                    by_i.as_ref(),
+                    true,
+                    known(300, by_i.as_ref(), true),
+                ),
+                (
+                    "without, keyed",
+                    without_i.as_ref(),
+                    true,
+                    known(300, without_i.as_ref(), true),
+                ),
+            ] {
+                let s = SideSql { series, ..ids_side };
+                out.push((
+                    format!("{kind} level {form}"),
+                    level_aggregate_statement(
+                        &s,
+                        "metric_hist_samples",
+                        grouping,
+                        grid,
+                        RangeAggOp::Sum,
+                        &counts,
+                        once,
+                    )
+                    .sql,
+                    carried,
+                ));
+            }
+            // Joins and matches over level and raw sides.
+            let m = |lv: bool| {
+                side(
+                    "m_total",
+                    SideSeries::Ids { ids: m_ids },
+                    lv.then(|| level(built)),
+                )
+            };
+            let n = |lv: bool| {
+                side(
+                    "n_total",
+                    SideSeries::Ids { ids: n_ids },
+                    lv.then(|| level(built)),
+                )
+            };
+            let spec = MatchSpec {
+                on: true,
+                labels: vec!["i".to_string()],
+                group: Group::OneToOne,
+            };
+            for (sides, (ml, nl)) in [
+                ("level, level", (true, true)),
+                ("raw, level", (false, true)),
+                ("level, raw", (true, false)),
+                ("raw, raw", (false, false)),
+            ] {
+                let level_sides = usize::from(ml) + usize::from(nl);
+                let carried = if built { level_sides } else { 0 };
+                for bin in [BinOp::Div, BinOp::Gt] {
+                    out.push((
+                        format!("{kind} join {sides} {bin:?}"),
+                        join_aggregate_fetch(
+                            &m(ml),
+                            &n(nl),
+                            "metric_hist_samples",
+                            None,
+                            grid,
+                            RangeAggOp::Sum,
+                            bin,
+                            false,
+                            &counts,
+                        ),
+                        carried,
+                    ));
+                }
+                out.push((
+                    format!("{kind} match {sides}"),
+                    match_aggregate_fetch(
+                        &m(ml),
+                        &n(nl),
+                        "metric_hist_samples",
+                        None,
+                        grid,
+                        RangeAggOp::Sum,
+                        BinOp::Div,
+                        false,
+                        &spec,
+                        &counts,
+                    ),
+                    carried,
+                ));
+            }
+        }
+        out
+    }
+
+    /// The base's (b26d5c50) text of each T-Pcut-3 statement that carries
+    /// no point, by the first 16 hex digits of its sha256.
+    const T_PCUT_3_BASE: &[(&str, &str)] = &[
+        ("range join raw, raw Div", "18ecbc3207f7b06a"),
+        ("range join raw, raw Gt", "5144f86c4fd2410b"),
+        ("range match raw, raw", "ba46074c59416b0f"),
+        ("instant level by, ids", "950fc4c5546fd292"),
+        ("instant level none, once", "a385f50ec49cb215"),
+        ("instant level by, once", "2e7430b23c1cd9eb"),
+        ("instant level without, keyed", "7b07c72a1156f6cc"),
+        ("instant join level, level Div", "bf4c4b25a9f63c75"),
+        ("instant join level, level Gt", "3f38ecb9a5dcbe5c"),
+        ("instant match level, level", "9737c8e0b8593338"),
+        ("instant join raw, level Div", "5c02b9b5db202258"),
+        ("instant join raw, level Gt", "4402831b311c396d"),
+        ("instant match raw, level", "e6f859efbb3dc897"),
+        ("instant join level, raw Div", "592b98cc0a0482b6"),
+        ("instant join level, raw Gt", "7687c243f43b88f5"),
+        ("instant match level, raw", "9070ad2ccadba5b3"),
+        ("instant join raw, raw Div", "18ecbc3207f7b06a"),
+        ("instant join raw, raw Gt", "5144f86c4fd2410b"),
+        ("instant match raw, raw", "ba46074c59416b0f"),
+    ];
+
+    /// **T-Pcut-3**: every builder over level and raw sides, on a range grid
+    /// and an instant one. A level side on a range grid carries its point:
+    /// the carrier key, and [`built_point_sql`] once per such side, the only
+    /// built-point text (no `arrayDistinct(groupArray(shard))`). Every
+    /// statement with no such side is byte for byte the base's.
+    #[test]
+    fn t_pcut_3_a_level_side_on_a_range_grid_carries_its_point() {
+        use sha2::Digest;
+        let lo = t11_level().served.0;
+        let point = built_point_sql("_shard_num", "t_end", 2, lo);
+        let mut failures = Vec::new();
+        let mut digests = Vec::new();
+        for (label, sql, carried) in t_pcut_3_statements() {
+            if carried > 0 {
+                if point.is_empty() || sql.matches(point.as_str()).count() != carried {
+                    failures.push(format!(
+                        "{label}: the built point {} times, want {carried}",
+                        if point.is_empty() {
+                            0
+                        } else {
+                            sql.matches(point.as_str()).count()
+                        }
+                    ));
+                }
+                if !sql.contains(BUILT_SENTINEL_KEY) {
+                    failures.push(format!("{label}: no carrier key"));
+                }
+                if sql.contains("arrayDistinct(groupArray(shard))") {
+                    failures.push(format!("{label}: a second built-point text"));
+                }
+            } else {
+                let hex: String = sha2::Sha256::digest(sql.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                let hex = hex[..16].to_string();
+                digests.push(format!("(\"{label}\", \"{hex}\"),"));
+                match T_PCUT_3_BASE.iter().find(|(l, _)| *l == label) {
+                    Some((_, want)) if *want == hex => {}
+                    Some(_) => failures.push(format!("{label}: not the base's text")),
+                    None => failures.push(format!("{label}: no base digest")),
+                }
+                if sql.contains(BUILT_SENTINEL_KEY) {
+                    failures.push(format!("{label}: a carrier with no point to carry"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "T-Pcut-3:\n{}\ndigests:\n{}",
+            failures.join("\n"),
+            digests.join("\n")
+        );
     }
 }

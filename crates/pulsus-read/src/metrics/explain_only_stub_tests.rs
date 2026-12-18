@@ -1278,6 +1278,13 @@ mod split_lookup {
         let mut config = cache_config();
         config.cache_max_series = cap;
         let cache = Arc::new(LabelCache::new(stub_client(&[b]).await, config));
+        *cache.tenant_cache(&tenant(None)).write_index() = labelled_index(residents, extra);
+        cache
+    }
+
+    /// [`cache_labelled`]'s index: each resident `(metric, k)` the series
+    /// `FP + 60,000 + k`, labelled `i="k"` and `extra`.
+    fn labelled_index(residents: &[(&str, usize)], extra: &[(&str, &str)]) -> LabelIndex {
         let mut index = LabelIndex::default();
         for &(metric, k) in residents {
             index.apply(
@@ -1297,8 +1304,7 @@ mod split_lookup {
         index.sweep_time_ms = T;
         index.covered_from_ms = T - 24 * HOUR;
         index.generation = 1;
-        *cache.tenant_cache(&tenant(None)).write_index() = index;
-        cache
+        index
     }
 
     /// Every statement answered with no rows.
@@ -3790,6 +3796,139 @@ mod split_lookup {
         }
         super::super::exec::BEFORE_AGAIN.with(|h| *h.borrow_mut() = None);
         assert!(failures.is_empty(), "T64-13:\n{}", failures.join("\n"));
+    }
+
+    // -- P3-cut: a pushed level node whose sides list no series ------------
+
+    /// The label cache of T4-3's residents (`m` 0–199, `n` 200–399, each
+    /// `job="x"`) for both tenants.
+    async fn p3cut_cache(b: &StubServer) -> Arc<LabelCache> {
+        let residents: Vec<(&str, usize)> = (0..200)
+            .map(|k| ("m", k))
+            .chain((200..400).map(|k| ("n", k)))
+            .collect();
+        let cache = cache_labelled(b, &residents, 1_000, &[("job", "x")]).await;
+        *cache.tenant_cache(&tenant(Some("t2"))).write_index() =
+            labelled_index(&residents, &[("job", "x")]);
+        cache
+    }
+
+    /// One explain-only run of `q` at the 720 s level over four hours, in
+    /// `org`: the answer, and the pushed nodes it rendered.
+    async fn p3cut_explain_only(
+        q: &str,
+        org: Option<&'static str>,
+    ) -> (super::super::exec::ExplainOnly, usize) {
+        let a = StubServer::start(Mode::Code(60));
+        let b = StubServer::start(Mode::Code(60));
+        let slot = LevelSlot::new();
+        slot.set(routed_case().levels.expect("a level"));
+        let e = engine_over(&a, p3cut_cache(&b).await, metrics_config())
+            .await
+            .with_rollup_levels(Arc::new(slot))
+            .explain_only();
+        let p = MetricQueryParams {
+            start_ms: ROUTED_END - 4 * HOUR,
+            end_ms: ROUTED_END,
+            step_ms: 720_000,
+            peer_view: None,
+        };
+        let expr = pulsus_promql::parse(q).expect("parses");
+        super::super::exec::NODE_RENDERS.with(|n| n.set(0));
+        let answer = e
+            .query_explain_only(&tenant(org), &expr, &p, None, false)
+            .await
+            .expect("lists");
+        let rendered = super::super::exec::NODE_RENDERS.with(|n| n.get());
+        assert_eq!(
+            a.answered() + b.answered(),
+            0,
+            "{q}: explain-only sends nothing"
+        );
+        (answer, rendered)
+    }
+
+    /// **T-Pcut-7** (exec.rs): a level node on a range grid whose side lists
+    /// no series is declined at staging, `declined: NoSeriesListed`, its
+    /// statement never rendered; its side takes its routed read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn t_pcut_7_an_empty_level_node_is_declined_at_staging() {
+        let q = r#"sum(rate(m{job="missing"}[12m])) or vector(0)"#;
+        let (answer, rendered) = p3cut_explain_only(q, None).await;
+        let stages: Vec<(&str, &str)> = answer
+            .explain
+            .stages
+            .iter()
+            .map(|s| (s.name, s.sql.as_str()))
+            .collect();
+        assert!(
+            stages.contains(&("pushed_aggregate", "declined: NoSeriesListed")),
+            "{stages:#?}"
+        );
+        assert_eq!(rendered, 0, "the empty node's statement is never rendered");
+    }
+
+    /// **T-Pcut-10**: explain-only lists an empty level node's routed reads:
+    /// c12miss and cee, both tenants. The stages: `pushed_aggregate`
+    /// `declined: NoSeriesListed`, then one `rollup_piece` per side holding
+    /// its routed statement; `undetermined` holds each side's selector entry
+    /// and no node entry; one statement a side.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_pcut_10_explain_only_lists_an_empty_level_nodes_routed_reads() {
+        let mut failures = Vec::new();
+        for (id, q, sides) in [
+            (
+                "c12miss",
+                r#"sum(rate(m{job="missing"}[12m])) or vector(0)"#,
+                1usize,
+            ),
+            (
+                "cee",
+                r#"sum(rate(m{job="nope"}[12m]) / rate(n{job="nope"}[12m])) or vector(0)"#,
+                2,
+            ),
+        ] {
+            for org in [None, Some("t2")] {
+                let head = format!("{id} {org:?}");
+                let (answer, _) = p3cut_explain_only(q, org).await;
+                let names: Vec<&str> = answer.explain.stages.iter().map(|s| s.name).collect();
+                let declined = answer.explain.stages.iter().position(|s| {
+                    s.name == "pushed_aggregate" && s.sql == "declined: NoSeriesListed"
+                });
+                let pieces: Vec<&str> = answer
+                    .explain
+                    .stages
+                    .iter()
+                    .filter(|s| s.name == "rollup_piece")
+                    .map(|s| s.sql.as_str())
+                    .collect();
+                let first_piece = names.iter().position(|n| *n == "rollup_piece");
+                if declined.is_none() || first_piece.is_none() || first_piece < declined {
+                    failures.push(format!("{head}: stages {names:?}"));
+                }
+                if pieces.len() != sides || answer.statements.len() != sides {
+                    failures.push(format!(
+                        "{head}: {} pieces, {} statements, want {sides}",
+                        pieces.len(),
+                        answer.statements.len()
+                    ));
+                }
+                for st in &answer.statements {
+                    if !pieces.contains(&st.sql.as_str()) {
+                        failures.push(format!("{head}: a statement no piece holds"));
+                    }
+                }
+                let want: Vec<String> =
+                    (0..sides).map(super::super::exec::selector_entry).collect();
+                let got = &answer.explain.undetermined;
+                if want.iter().any(|w| !got.contains(w))
+                    || got.iter().any(|u| u.starts_with("node "))
+                {
+                    failures.push(format!("{head}: undetermined {got:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "T-Pcut-10:\n{}", failures.join("\n"));
     }
 }
 

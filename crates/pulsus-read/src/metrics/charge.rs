@@ -1049,6 +1049,35 @@ mod tests {
             [0, 0]
         );
         assert_eq!(units(vec![range(None, 5.0)]), [1]);
+        // T-Pcut-7: a level statement's carrier row is never charged, under
+        // either rule a level statement's rows are read by; its data rows
+        // are, as before.
+        let carried = vec![
+            range(None, 5.0),
+            range(Some("built"), 9.0e6),
+            range(None, 6.0),
+        ];
+        assert_eq!(
+            takes(ChargeRule::Every, &carried)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect::<Vec<_>>(),
+            [1, 0, 1],
+            "T-Pcut-7: the carrier is uncharged under Every"
+        );
+        let mut keyed_carrier = keyed(1);
+        keyed_carrier.gid = vec![(String::new(), "built".to_string())];
+        assert_eq!(
+            takes(
+                ChargeRule::KeyedValues,
+                &[keyed(0), keyed_carrier, keyed(0)]
+            )
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>(),
+            [1, 0, 1],
+            "T-Pcut-7: the keyed carrier is uncharged"
+        );
         // The merged read: nothing in the drain; each copy by its charger.
         let paired = PairedSampleRow {
             arm: 3,
