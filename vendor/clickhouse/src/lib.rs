@@ -3,6 +3,8 @@
 
 pub use self::{
     compression::Compression,
+    // PulsusDB patch §8 (`PATCHES.md`): the query cap of a read with tables.
+    query::EXTERNAL_TABLES_QUERY_MAX,
     query_summary::QuerySummary,
     row::{Row, RowOwned, RowRead, RowWrite},
 };
@@ -708,6 +710,18 @@ pub mod _priv {
     }
 
     pub use crate::sql::escape::identifier as sql_escape_identifier;
+
+    /// PulsusDB patch §8 (`PATCHES.md`): the body type, for the test of its
+    /// size on an ordinary read.
+    pub use crate::request_body::RequestBody;
+
+    /// Tests-commit stub: the query alone.
+    pub fn multipart_body(
+        query: String,
+        _tables: Vec<crate::query::ExternalTable>,
+    ) -> super::Result<RequestBody> {
+        Ok(RequestBody::full(query))
+    }
 
     /// Serializes one row to `RowBinary` with **no** column metadata and so
     /// no schema validation, for a test that asserts the exact bytes a

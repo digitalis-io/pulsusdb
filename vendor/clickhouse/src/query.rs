@@ -19,6 +19,57 @@ pub use crate::cursors::{BytesCursor, RowCursor};
 use crate::headers::with_authentication;
 use crate::settings;
 
+/// PulsusDB patch §8 (`PATCHES.md`): one named external table sent beside
+/// a read's SQL, as a multipart file part, with its `<name>_structure` and
+/// `<name>_format` URL parameters.
+#[derive(Clone, Debug)]
+pub struct ExternalTable {
+    pub name: String,
+    pub structure: &'static str,
+    pub format: &'static str,
+    pub data: bytes::Bytes,
+}
+
+/// PulsusDB patch §8: the longest finished query a request with tables
+/// carries: the server's default `http_max_field_value_size`.
+pub const EXTERNAL_TABLES_QUERY_MAX: usize = 131_072;
+
+/// PulsusDB patch §8: the typed source of the [`Error::InvalidParams`] a
+/// too-long query with tables returns, carrying the finished length.
+#[derive(Debug, thiserror::Error)]
+#[error("query of {0} bytes with external tables")]
+pub struct QueryTooLongForTables(pub usize);
+
+/// PulsusDB patch §8: what a read carries beside its SQL: [`NoTables`]
+/// (zero-sized) or a `Vec<ExternalTable>`.
+pub trait Tables {
+    fn as_slice(&self) -> &[ExternalTable];
+    fn into_vec(self) -> Vec<ExternalTable>;
+}
+
+/// PulsusDB patch §8: a read with no external tables.
+pub struct NoTables;
+
+impl Tables for NoTables {
+    fn as_slice(&self) -> &[ExternalTable] {
+        &[]
+    }
+
+    fn into_vec(self) -> Vec<ExternalTable> {
+        Vec::new()
+    }
+}
+
+impl Tables for Vec<ExternalTable> {
+    fn as_slice(&self) -> &[ExternalTable] {
+        self
+    }
+
+    fn into_vec(self) -> Vec<ExternalTable> {
+        self
+    }
+}
+
 #[must_use]
 #[derive(Clone)]
 pub struct Query {
@@ -115,6 +166,11 @@ impl Query {
             .inspect_err(|e| e.record_in_current_span("error executing fetch"))?;
 
         Ok(RowCursor::new(response, validation, span.exit()))
+    }
+
+    /// Tests-commit stub: ignores `tables`.
+    pub fn fetch_tables<T: Row, C: Tables>(self, _tables: C) -> Result<RowCursor<T>> {
+        self.fetch()
     }
 
     /// Executes the query and returns just a single row.
@@ -219,6 +275,14 @@ impl Query {
         self.sql.bind_fields::<T>();
         let query = self.sql.finish()?;
         Ok((query, params))
+    }
+
+    /// Tests-commit stub: ignores `tables`.
+    pub fn preview_fetch_with_tables<T: Row>(
+        self,
+        _tables: &[ExternalTable],
+    ) -> Result<(String, Vec<(String, String)>)> {
+        self.preview_fetch::<T>()
     }
 
     pub(crate) fn do_execute(self, default_format: Option<&str>) -> Result<Response> {

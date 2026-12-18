@@ -263,6 +263,10 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             | ChError::NotSent => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
             }
+            // Tests-commit stub: deliberately the timeout class.
+            ChError::TableQueryTooLong { .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, "timeout", e.to_string())
+            }
         },
         // `MetricsEngine` never produces any of these — they are
         // `LogQlEngine`-only variants of the shared `ReadError` enum
@@ -396,6 +400,17 @@ mod tests {
         let body = json["error"].as_str().expect("error body");
         assert_eq!(body, reason);
         assert_eq!(body.matches("parse error ").count(), 1);
+    }
+
+    /// T-P3a-8 (issue #989 step P3a): a query too long to send with
+    /// external tables is the engine's defect, since the caller checks the
+    /// length before it chooses tables: 500 `internal`.
+    #[tokio::test]
+    async fn a_table_query_too_long_is_500_internal() {
+        let err = ReadError::Clickhouse(ChError::TableQueryTooLong { len: 1 });
+        let (status, json) = envelope(ApiError::Read(err)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json["errorType"], "internal");
     }
 
     #[tokio::test]

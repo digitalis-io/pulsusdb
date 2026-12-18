@@ -1774,6 +1774,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-clickhouse --test live_read_spread
 
+      # Issue #989 step P3a: a read carrying an ID table as an external
+      # table returns its rows bit-exact, the query at the cap included.
+      - name: A read with an external ID table
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-clickhouse --test live_external_tables
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

@@ -549,6 +549,16 @@ impl ChClient {
         })
     }
 
+    /// Tests-commit stub: ignores `tables`.
+    pub async fn query_stream_with_tables<R: ChRow>(
+        &self,
+        sql: &str,
+        s: &QuerySettings,
+        _tables: Vec<clickhouse::query::ExternalTable>,
+    ) -> Result<ChRowStream<'_, R>, ChError> {
+        self.query_stream(sql, s).await
+    }
+
     /// Reads a statement whose result is one `String` column aliased `s`, as
     /// a `Vec<String>`.
     ///
@@ -1309,4 +1319,32 @@ mod tests {
         );
         assert!(record.notes().statements.is_empty(), "nothing was sent");
     }
+
+    // ---- issue #989 step P3a: an ordinary read keeps its size ----
+
+    /// T-P3a-10: the future of an ordinary read, not polled, and the
+    /// request body type keep the sizes they had before external tables
+    /// (recorded on the base, debug build, the workspace's features).
+    #[tokio::test]
+    async fn an_ordinary_read_keeps_its_future_and_body_size() {
+        let pool = pool3();
+        let c = client(&pool);
+        let s = QuerySettings::new();
+        let f = c.query_stream::<StringRow>("SELECT 'a' AS s", &s);
+        assert_eq!(
+            std::mem::size_of_val(&f),
+            BASE_READ_FUTURE_BYTES,
+            "the read's future"
+        );
+        drop(f);
+        assert_eq!(
+            std::mem::size_of::<clickhouse::_priv::RequestBody>(),
+            BASE_REQUEST_BODY_BYTES,
+            "the request body"
+        );
+    }
+
+    /// The base's figures for T-P3a-10.
+    const BASE_READ_FUTURE_BYTES: usize = 408;
+    const BASE_REQUEST_BODY_BYTES: usize = 32;
 }
