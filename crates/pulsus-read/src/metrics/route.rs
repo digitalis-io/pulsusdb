@@ -41,9 +41,6 @@ pub(super) struct Route {
     pub instant_lead: i64,
     /// Issue #836: the shard count a level's built point is taken over.
     pub shards: u32,
-    /// P3-cut: the evaluated grid is a range query's, so a pushed level
-    /// side reports its built point.
-    pub range: bool,
 }
 
 /// The key of one route question: the selector, its range, the plan
@@ -209,7 +206,6 @@ pub(super) fn decide(
         reads: read_mix(&arms),
         route_res: routing.as_ref().map(|(_, r)| *r),
         shards: levels.map_or(1, |l| l.shards.max(1)),
-        range: planned.kind == Kind::Range,
         lattice,
         routing,
         read_grid,

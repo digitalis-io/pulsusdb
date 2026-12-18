@@ -1494,8 +1494,6 @@ impl MetricsEngine {
         let arms = &route.arms;
         // Issue #836: the shard count a level's built point is taken over.
         let shards = route.shards;
-        // P3-cut: whether a level side reports its built point.
-        let range_grid = route.range;
         let read_window =
             |sel: &SelectorSpec, p: &pulsus_promql::PlanParams, until: Option<i64>| {
                 routed_window(route, sel, p, until)
@@ -1822,7 +1820,7 @@ impl MetricsEngine {
                         window,
                         &plan_params,
                         scope,
-                        (shards, range_grid),
+                        shards,
                         explain.as_deref_mut(),
                     );
                     self.stage_pushed_node(
@@ -1865,7 +1863,7 @@ impl MetricsEngine {
                         window,
                         &plan_params,
                         scope,
-                        (shards, range_grid),
+                        shards,
                         explain.as_deref_mut(),
                     );
                     joined
@@ -2578,7 +2576,7 @@ impl MetricsEngine {
         window: DataWindow,
         plan_params: &pulsus_promql::PlanParams,
         scope: &HistScope,
-        (shards, range_grid): (u32, bool),
+        shards: u32,
         mut explain: Option<&mut PlanExplain>,
     ) -> PushSide {
         let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
@@ -2663,7 +2661,6 @@ impl MetricsEngine {
             res_ms: route.res_ms,
             window: (lower_excl, upper_incl),
             shards,
-            range: range_grid,
         };
         PushSide {
             selector: selector_id,
@@ -3386,12 +3383,17 @@ impl MetricsEngine {
             decline(explain, SPLIT);
             return Ok(Some(node.sides));
         }
-        // P3-cut: with a level side on a range grid, the least window start
-        // of those sides, the node's point when its scan sees no run row.
-        let level_lo = sides
-            .iter()
-            .filter_map(|s| s.level.as_ref().filter(|l| l.range).map(|l| l.window.0))
-            .min();
+        // P3-cut: with a level side on a grid that reads its built point,
+        // the least window start of those sides, the node's point when its
+        // scan sees no run row.
+        let level_lo = reads_built_point(&node)
+            .then(|| {
+                sides
+                    .iter()
+                    .filter_map(|s| s.level.as_ref().map(|l| l.window.0))
+                    .min()
+            })
+            .flatten();
         // P3-cut: such a node whose sides list no series sends nothing that
         // would observe its point; its sides take their routed reads.
         if listed == Some(0) && level_lo.is_some() {
@@ -3520,11 +3522,12 @@ impl MetricsEngine {
                             res_ms: l.res_ms,
                             served: (l.window.0, grid_end.min(l.window.1)),
                             // Issue #836: on a range grid, no step after the
-                            // side's built point; P3-cut: stage R's kind, so
-                            // a one-point range grid reads it too.
-                            built: l.range.then(|| super::render::grouped::BuiltCut {
-                                shard: render::routed::shard_expr(self.config.distributed),
-                                shards: l.shards,
+                            // side's built point.
+                            built: reads_built_point(node).then(|| {
+                                super::render::grouped::BuiltCut {
+                                    shard: render::routed::shard_expr(self.config.distributed),
+                                    shards: l.shards,
+                                }
                             }),
                             markers_hi: l.window.1,
                         }),
@@ -5554,9 +5557,14 @@ pub(super) struct LevelSide {
     window: (i64, i64),
     /// Issue #836: the shard count its built point is taken over.
     shards: u32,
-    /// P3-cut: the grid is a range grid (stage R's kind), so the side reads
-    /// and reports its built point.
-    range: bool,
+}
+
+/// Issue #836, P3-cut: whether a node's level sides read and report their
+/// built point: a grid of more than one point. A one-point grid (an instant
+/// query's, or a one-point range request) keeps main's statement and
+/// reports none. The one owner of that decision.
+fn reads_built_point(node: &NodePlan<'_>) -> bool {
+    node.grid().points > 1
 }
 
 /// One side of a [`NodePlan`], in side order.

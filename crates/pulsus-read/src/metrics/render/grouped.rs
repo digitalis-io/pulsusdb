@@ -1097,8 +1097,44 @@ pub fn carries(side: &SideSql<'_>) -> bool {
 
 /// P3-cut: `[x, y][(c) + 1]`: `y` on the carrier row (`c`), `x` on every
 /// other. Both are computed on every row, as the `avg` readout's pick.
-fn pick<'a>(x: &'a str, y: &'a str, c: &'a str) -> impl std::fmt::Display + 'a {
+fn pick<'a>(
+    x: impl std::fmt::Display + 'a,
+    y: impl std::fmt::Display + 'a,
+    c: &'a str,
+) -> impl std::fmt::Display + 'a {
     std::fmt::from_fn(move |f| write!(f, "[{x}, {y}][({c}) + 1]"))
+}
+
+/// P3-cut: the carrier row's point in a two-sided statement: over the
+/// carrying sides, the least of each one's carrier value (`value` where
+/// `present`) or, where that side's scan saw no run row, its window start:
+/// [`super::super::grouped::observed`]'s rule, a side at a time.
+fn carrier_point<'a>(
+    sides: [(&'a SideSql<'a>, &'a str, &'a str); 2],
+) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |f| {
+        let mut terms =
+            sides
+                .iter()
+                .filter(|(side, ..)| carries(side))
+                .filter_map(|(side, present, value)| {
+                    side.level.as_ref().map(|l| (l.served.0, *present, *value))
+                });
+        let term = |f: &mut std::fmt::Formatter<'_>, (lo, present, value): (i64, &str, &str)| {
+            write!(f, "if({present}, {value}, toFloat64({lo}))")
+        };
+        match (terms.next(), terms.next()) {
+            (Some(x), Some(y)) => {
+                f.write_str("least(")?;
+                term(f, x)?;
+                f.write_str(", ")?;
+                term(f, y)?;
+                f.write_str(")")
+            }
+            (Some(x), None) => term(f, x),
+            _ => Ok(()),
+        }
+    })
 }
 
 /// P3-cut: the carrier row's test, its grid index past the last step.
@@ -2103,11 +2139,15 @@ pub fn match_aggregate_fetch(
             )
         })
     };
+    let point = carrier_point([
+        (many, "notEmpty(many)", "many[1].2"),
+        (one, "notEmpty(one)", "one[1].2"),
+    ]);
     let pairs = std::fmt::from_fn(|f| {
         if carrier {
             write!(
                 f,
-                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), least(if(notEmpty(many), many[1].2, one[1].2), if(notEmpty(one), one[1].2, many[1].2)))], "
+                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), {point})], "
             )?;
         }
         write!(
@@ -2202,79 +2242,101 @@ pub fn join_aggregate_fetch(
         BinOp::Mul => "*",
         _ => "/",
     };
-    let (val, filter, outkv) = match cmp {
+    let (val, outkv) = match cmp {
         None => (
             format!("l.v {arith} r.v"),
-            String::new(),
             "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))",
         ),
         Some(c) if bool_modifier => (
             format!("toFloat64(l.v {c} r.v)"),
-            String::new(),
             "arrayFilter(k -> k.2 != '', lm.kv)",
         ),
-        Some(c) => (
-            "l.v".to_string(),
-            format!("\n    WHERE l.v {c} r.v"),
-            "arrayFilter(k -> k.2 != '', lm.kv)",
-        ),
+        Some(_) => ("l.v".to_string(), "arrayFilter(k -> k.2 != '', lm.kv)"),
     };
-    // P3-cut: with a level side's carrier, the sides' joins keep it. Its row
-    // has no pair (`p.rank = 0`), so the left join passes it and the full
-    // join meets it with the other side's carrier, if any (both are
-    // fingerprint 0 at `gi = grid_n`); every other row keeps today's test.
+    // A comparison without `bool` keeps the pairs it holds for: the one
+    // owner of that filter, for both join forms below.
+    let keep = match cmp {
+        Some(c) if !bool_modifier => Some(format!("l.v {c} r.v")),
+        _ => None,
+    };
+    // P3-cut r6: with a level side's carrier, both joins are left joins,
+    // so no join returns a row its built input left unmatched. The
+    // statement reads from a carrying side (the left side when it carries,
+    // else the right); its carrier passes the pair join unmatched
+    // (`p.rank = 0`, `p`'s IDs 0) and meets the other side's carrier, if
+    // any (both are fingerprint 0 at `gi = grid_n`); every other row keeps
+    // today's test.
     let carrier = carries(lhs) || carries(rhs);
-    let (left, full, filter) = if carrier {
-        let op = std::fmt::from_fn(|f| match cmp {
-            Some(op) if !bool_modifier => write!(f, " AND l.v {op} r.v"),
-            _ => Ok(()),
-        });
-        (
-            "LEFT JOIN",
-            "FULL JOIN",
-            format!("\n    WHERE {JOIN_CARRIER} OR p.rank != 0 AND r.fingerprint = p.rfp{op}"),
-        )
-    } else {
-        ("INNER JOIN", "INNER JOIN", filter)
-    };
-    // The carrier's value: the least of the sides' carriers present.
-    let carried = carrier.then(|| {
-        pick(
-            &val,
-            "least(if(l.gi = grid_n, l.v, r.v), if(r.gi = grid_n, r.v, l.v))",
-            JOIN_CARRIER,
-        )
-    });
-    let head = std::fmt::from_fn(|f| match &carried {
-        Some(v) => write!(
-            f,
-            "if({JOIN_CARRIER}, {BUILT_SENTINEL_KEY}, p.gkey) AS gid, p.rank AS rank, if({JOIN_CARRIER}, grid_n, l.gi) AS gi, {v} AS v"
-        ),
-        None => write!(f, "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"),
-    });
-    let inner = sql_text(format_args!(
-        "    SELECT {head}
-    FROM (
-{}
-    ) AS l
-    {left} (
-      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, {} AS gkey
+    let inner = {
+        let (lhs_steps, rhs_steps) = (series_steps(lhs, grid), series_steps(rhs, grid));
+        let (gkey, lm, rm) = (group_key_over(grouping, outkv), members(lhs), members(rhs));
+        let pairs = std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "      SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, {gkey} AS gkey
       FROM (
-{}
+{lm}
       ) AS lm
       INNER JOIN (
-{}
-      ) AS rm ON lm.kv = rm.kv
+{rm}
+      ) AS rm ON lm.kv = rm.kv"
+            )
+        });
+        let joins = std::fmt::from_fn(|f| {
+            if !carrier {
+                write!(
+                    f,
+                    "    FROM (
+{lhs_steps}
+    ) AS l
+    INNER JOIN (
+{pairs}
     ) AS p ON l.fingerprint = p.lfp
-    {full} (
-{}
-    ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi{filter}",
-        series_steps(lhs, grid),
-        group_key_over(grouping, outkv),
-        members(lhs),
-        members(rhs),
-        series_steps(rhs, grid),
-    ));
+    INNER JOIN (
+{rhs_steps}
+    ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi"
+                )?;
+                return match &keep {
+                    Some(k) => write!(f, "\n    WHERE {k}"),
+                    None => Ok(()),
+                };
+            }
+            // The reading side `a` and the joined side `b`, by alias.
+            let (a, a_steps, b, b_steps) = if carries(lhs) {
+                ("l", &lhs_steps, "r", &rhs_steps)
+            } else {
+                ("r", &rhs_steps, "l", &lhs_steps)
+            };
+            write!(
+                f,
+                "    FROM (
+{a_steps}
+    ) AS {a}
+    LEFT JOIN (
+{pairs}
+    ) AS p ON {a}.fingerprint = p.{a}fp
+    LEFT JOIN (
+{b_steps}
+    ) AS {b} ON {b}.fingerprint = p.{b}fp AND {b}.gi = {a}.gi
+    WHERE {JOIN_CARRIER} OR p.rank != 0 AND {b}.fingerprint = p.{b}fp"
+            )?;
+            match &keep {
+                Some(k) => write!(f, " AND {k}"),
+                None => Ok(()),
+            }
+        });
+        // The carrier's value: each carrying side's point, the least of them.
+        let point = carrier_point([(lhs, "l.gi = grid_n", "l.v"), (rhs, "r.gi = grid_n", "r.v")]);
+        let carried = carrier.then(|| pick(&val, point, JOIN_CARRIER));
+        let head = std::fmt::from_fn(|f| match &carried {
+            Some(v) => write!(
+                f,
+                "if({JOIN_CARRIER}, {BUILT_SENTINEL_KEY}, p.gkey) AS gid, p.rank AS rank, if({JOIN_CARRIER}, grid_n, l.gi) AS gi, {v} AS v"
+            ),
+            None => write!(f, "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"),
+        });
+        sql_text(format_args!("    SELECT {head}\n{joins}"))
+    };
     let sentinel = sides_histograms(lhs, rhs);
     aggregate_over(
         lhs.tenant,
