@@ -440,9 +440,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-            // Tests-commit stub: deliberately the timeout class.
-            ChError::TableQueryTooLong { .. } => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+            | ChError::NotSent
+            // Issue #989 step P3a: the engine's defect, as in the PromQL API.
+            | ChError::TableQueryTooLong { .. } => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         },
     }
 }

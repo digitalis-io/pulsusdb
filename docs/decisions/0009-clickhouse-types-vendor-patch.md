@@ -32,7 +32,7 @@ Decode("error while parsing columns header from the response: \
 ```
 
 **Where that happens, and why the message misnames it.** `get_insert_metadata`
-(`vendor/clickhouse/src/lib.rs:607`) runs `DESCRIBE TABLE` and calls
+(`vendor/clickhouse/src/lib.rs:609`) runs `DESCRIBE TABLE` and calls
 `clickhouse_types::DataTypeNode::new` on the `type` string of every row it
 reads back. The string that fails is therefore a row of the **metadata
 response** — not a column header the server echoed back to us. The message

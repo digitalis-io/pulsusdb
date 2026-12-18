@@ -1325,7 +1325,7 @@ docs/traceql-schema-migration.md	docs/schemas.md:951	no_name_the_target_file_hol
 docs/traceql-schema-migration.md	tempodb/encoding/vparquet4/block_traceql.go:128-151	pinned_to_another_version
 docs/traceql-schema-migration.md	tempodb/encoding/vparquet4/block_traceql.go:249-280	pinned_to_another_version
 docs/traceql-schema-migration.md	tempodb/encoding/vparquet4/block_traceql.go:2981	pinned_to_another_version
-docs/traceql-schema-migration.md	vendor/clickhouse/src/query.rs:221-231	no_name_the_target_file_holds
+docs/traceql-schema-migration.md	vendor/clickhouse/src/query.rs:292-310	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	vendor/clickhouse/src/rowbinary/ser.rs:129	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	vendor/clickhouse/src/rowbinary/ser.rs:137	no_name_the_target_file_holds
 docs/traceql-schema-migration.md	vendor/clickhouse/src/rowbinary/ser.rs:146	no_name_the_target_file_holds

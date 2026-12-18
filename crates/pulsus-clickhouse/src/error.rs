@@ -3,6 +3,7 @@
 //! maintenance statements is encoded in the [`Idempotency`] type rather than
 //! left to prose (issue #3 amendment, Codex finding 3).
 
+use clickhouse::query::QueryTooLongForTables;
 use thiserror::Error;
 
 /// Errors from `pulsus-clickhouse`. Every variant carries enough context
@@ -128,14 +129,14 @@ impl ChError {
     pub fn is_server_failure(&self) -> bool {
         match self {
             ChError::Connect(_) | ChError::Io(_) => true,
-            // Tests-commit stub: deliberately the timeout class.
-            ChError::TableQueryTooLong { .. } => true,
             ChError::Server { code, .. } => SERVER_FAILURE_CODES.contains(code),
+            // Issue #989 step P3a: refused before sending; no server failed.
             ChError::Timeout(_)
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => false,
+            | ChError::NotSent
+            | ChError::TableQueryTooLong { .. } => false,
         }
     }
 
@@ -146,13 +147,13 @@ impl ChError {
     pub fn is_retryable(&self) -> bool {
         match self {
             ChError::Connect(_) | ChError::Timeout(_) | ChError::Io(_) => true,
-            // Tests-commit stub: deliberately the timeout class.
-            ChError::TableQueryTooLong { .. } => true,
             ChError::Server { code, .. } => RETRYABLE_SERVER_CODES.contains(code),
+            // Issue #989 step P3a: the same request is refused again.
             ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => false,
+            | ChError::NotSent
+            | ChError::TableQueryTooLong { .. } => false,
         }
     }
 
@@ -254,6 +255,15 @@ impl From<clickhouse::error::Error> for ChError {
             E::Network(inner) => ChError::Io(inner.to_string()),
             E::TimedOut => ChError::Timeout(e.to_string()),
             E::BadResponse(msg) => ChError::server_from_bad_response(msg),
+            // Issue #989 step P3a: a query too long to send with external
+            // tables, recognised by its typed source (vendored patch §8).
+            E::InvalidParams(src) if src.is::<QueryTooLongForTables>() => {
+                ChError::TableQueryTooLong {
+                    len: src
+                        .downcast_ref::<QueryTooLongForTables>()
+                        .map_or(0, |q| q.0),
+                }
+            }
             E::InvalidParams(_)
             | E::Compression(_)
             | E::Decompression(_)

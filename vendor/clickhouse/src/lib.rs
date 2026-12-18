@@ -715,12 +715,14 @@ pub mod _priv {
     /// size on an ordinary read.
     pub use crate::request_body::RequestBody;
 
-    /// Tests-commit stub: the query alone.
+    /// PulsusDB patch §8 (`PATCHES.md`): the body a request with `tables`
+    /// sends, built and checked as sending builds and checks it, for a test
+    /// that polls its frames. No production path calls it.
     pub fn multipart_body(
         query: String,
-        _tables: Vec<crate::query::ExternalTable>,
+        tables: Vec<crate::query::ExternalTable>,
     ) -> super::Result<RequestBody> {
-        Ok(RequestBody::full(query))
+        crate::query::multipart_body(query, tables)
     }
 
     /// Serializes one row to `RowBinary` with **no** column metadata and so

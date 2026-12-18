@@ -152,7 +152,9 @@ rewrite docs/116.md:75-75
 # `INSERT … SELECT` the settings write sends.
 # Issue #914 adds #914, its own issue, where the client gains the withholding
 # record an explain-only request lists instead of sending.
-rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830,#914,#956
+# Issue #989 adds #989, its own issue, where the client gains a read that
+# carries external tables (step P3a).
+rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830,#914,#956,#989
 # `refs=#587` is a NEW reference, not a carried one: the module declaration
 # this row protects gained a comment naming the issue that made it `pub`,
 # because `pulsus-read` and `pulsus-write` both reach the moved `JSON`
@@ -161,7 +163,9 @@ rewrite crates/pulsus-clickhouse/src/client.rs:156-164 refs=#560,#803,#830,#914,
 # widening that exemption, because an exemption derived from `the current
 # issue` is one a contributor controls, and the column is the mechanism
 # this manifest already uses to record a decision a reader can follow.
-rewrite crates/pulsus-clickhouse/src/lib.rs:6-10 refs=#587
+# Issue #989 adds #989, its own issue, where the crate gains the ID-table
+# module and the query cap of a read with tables (step P3a).
+rewrite crates/pulsus-clickhouse/src/lib.rs:6-10 refs=#587,#989
 rewrite docs/decisions/0006-log-pattern-extraction.md:52-62 refs=#603
 # Issue #624 adds #624, its own issue, where the planner names the sliding
 # statement's route and its tests assert it; and #544, carried: the comments
