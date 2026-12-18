@@ -103,6 +103,7 @@ pub mod promql_recent;
 mod re2_authority;
 pub mod read_cache;
 pub mod refresh;
+mod render;
 pub mod rollup;
 mod route;
 pub mod rows;

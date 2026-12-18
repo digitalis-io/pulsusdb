@@ -425,7 +425,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         // A `metric_hist_samples` row that cannot rebuild a histogram is
         // our data-integrity defect, not the request's — a genuine 500.
         // Pinned by `a_histogram_decode_failure_stays_500`.
-        ReadError::HistogramDecode(_) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        ReadError::HistogramDecode(_) | ReadError::Internal { .. } => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
         // The INNERS are enumerated rather than left on a `_` so a new
         // `ChError` variant is a decision here too — do not collapse this
         // to a wildcard. `Connect` keeps the 500 it had before issue #266;

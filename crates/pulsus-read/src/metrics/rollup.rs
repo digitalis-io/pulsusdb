@@ -886,7 +886,7 @@ fn routed_statement(
                 named.text()
             )
         ),
-        LabelSource::List => String::new(),
+        LabelSource::List | LabelSource::Groups | LabelSource::PerRead => String::new(),
     };
     let raw_arms = |gate: &str| {
         sql_text(format_args!(

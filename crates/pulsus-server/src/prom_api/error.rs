@@ -291,6 +291,11 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         ReadError::HistogramDecode(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
+        // Issue #989 step 6.3a: a compiler contract breach is the engine's
+        // defect: 500 `internal` (design part 7 §1).
+        ReadError::Internal { .. } => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
+        }
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing
         // QueryTooBroad -> 422 `execution` mapping; the degraded-cache
@@ -396,6 +401,21 @@ mod tests {
         let body = json["error"].as_str().expect("error body");
         assert_eq!(body, reason);
         assert_eq!(body.matches("parse error ").count(), 1);
+    }
+
+    /// Issue #989 step 6.3a review r1 finding 1: a compiler contract
+    /// breach (a meter's rule mismatch, a metered lookup, a charged
+    /// statement sent as a lookup) is the engine's defect: 500 `internal`,
+    /// not the name-less selector's 422.
+    #[tokio::test]
+    async fn a_compiler_contract_breach_is_500_internal() {
+        let err = pulsus_read::logql::ReadError::Internal {
+            reason: "issue #989 step 6.3a: a Some(Every) statement sent with a PerCopy meter"
+                .to_string(),
+        };
+        let (status, json) = envelope(ApiError::Read(err)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json["errorType"], "internal");
     }
 
     #[tokio::test]

@@ -732,6 +732,13 @@ pub enum ReadError {
     )]
     NamelessSelectorUnresolvable { reason: String },
 
+    /// Issue #989 step 6.3a: a compiler contract breached before a send (a
+    /// statement sent with another rule's meter, a lookup metered, a
+    /// charged statement sent as a lookup). A defect in the engine, not in
+    /// the query: a `500`, never a client error (design part 7 §1).
+    #[error("internal error: {reason}")]
+    Internal { reason: String },
+
     /// Issue M6-09: a metric query whose log range carries a pipeline
     /// stage beyond plain line filters (a parser, label filter,
     /// `line_format`, `label_format`, or `unwrap`). Executing the pipeline

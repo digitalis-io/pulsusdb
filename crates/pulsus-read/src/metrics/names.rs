@@ -261,6 +261,17 @@ impl SideForm {
         }
     }
 
+    /// Issue #989 step 6.3a: the form a pushed statement names this side
+    /// in: the list written out, the IDs named once in `level_ids`, or the
+    /// lookup.
+    pub fn form(&self) -> Form {
+        match self {
+            SideForm::Listed { .. } => Form::Inline,
+            SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
+            SideForm::Lookup => Form::Lookup,
+        }
+    }
+
     /// The side as a routed read names it, by its ID statement `ids` or by
     /// its list.
     /// From [`SideForm::series`], so the side's variants are classified
@@ -317,6 +328,11 @@ pub enum Named {
 pub enum Form {
     Inline,
     Lookup,
+    /// Issue #989 step 6.3a: an array declared once and read by name:
+    /// `level_ids`, the merged read's `ids<w>`, the grouped read's `fps`.
+    Array,
+    /// Issue #989 step 6.3a: statement R inside a scalar tuple.
+    Tuple,
 }
 
 /// Where a statement's series labels come from.
@@ -326,6 +342,11 @@ pub enum LabelSource {
     List,
     /// The statement's labels arm (arm 2).
     Rows,
+    /// Issue #989 step 6.3a: the cache's groups, names and labels.
+    Groups,
+    /// Issue #989 step 6.3a: the merged read: each read keeps its
+    /// carrier's labels.
+    PerRead,
 }
 
 /// A candidate form with its text, borrowed: what a routed statement

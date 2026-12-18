@@ -52,6 +52,7 @@ use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
 use super::names::LabelSource;
 use super::promql_recent::{Kind, Recent};
+use super::render::{self, Statement};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
     SampleRow,
@@ -1689,7 +1690,7 @@ impl MetricsEngine {
                         &ids,
                         cap,
                     );
-                    let sql = sample_sql::labelled_paired_fetch(
+                    let sql = render::labelled(
                         tenant,
                         &self.config.samples_table,
                         &self.config.hist_samples_table,
@@ -1709,7 +1710,7 @@ impl MetricsEngine {
                             ),
                             None,
                         );
-                        e.push("sample_fetch", sql.clone(), None);
+                        e.push("sample_fetch", sql.sql().to_string(), None);
                         reads.push(compile::SelectorRead {
                             selector: selector_id,
                             pred: compile::selector_pred(
@@ -2065,7 +2066,7 @@ impl MetricsEngine {
             e.fetch_started = true;
             for (i, fetch_plan) in fetch_plans.iter().enumerate() {
                 if let SelectorFetchPlan::Rollup(rf) = fetch_plan {
-                    e.push("rollup_piece", rf.sql.clone(), None);
+                    e.push("rollup_piece", rf.sql.sql().to_string(), None);
                     piece_at[i] = Some(e.stages.len() - 1);
                 }
             }
@@ -2392,7 +2393,7 @@ impl MetricsEngine {
                                 sqls.len() - 1
                             )
                         });
-                        e.push("sample_fetch", first.clone(), note);
+                        e.push("sample_fetch", first.sql().to_string(), note);
                     }
                 }
                 SelectorFetchPlan::Chunks {
@@ -2420,7 +2421,7 @@ impl MetricsEngine {
                 // metadata selector, its cap checked inside it.
                 let name = sel.metric_name.as_deref().unwrap_or_default();
                 let guard = sel.info_family.then_some(self.limits().max_info_series());
-                let fetch_sql = sample_sql::labelled_paired_fetch(
+                let fetch_sql = render::labelled(
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
@@ -2437,7 +2438,7 @@ impl MetricsEngine {
                     upper_incl,
                 );
                 if let Some(e) = explain.as_mut() {
-                    e.push("sample_fetch", fetch_sql.clone(), None);
+                    e.push("sample_fetch", fetch_sql.sql().to_string(), None);
                 }
                 SelectorFetchPlan::Fallback {
                     sql: fetch_sql,
@@ -2472,7 +2473,7 @@ impl MetricsEngine {
             upper_incl,
         );
         if let Some(sql) = &sql
-            && !self.limits().fits_text(sql)
+            && !self.limits().fits_text(sql.sql())
         {
             instant_push_declined(explain, super::grouped::DeclineReason::StatementTooLarge);
             return false;
@@ -2489,15 +2490,13 @@ impl MetricsEngine {
                     ),
                     shape: compile::PqlShape::GroupedRuns,
                 });
-                e.push("grouped_fetch", sql.clone(), None);
+                e.push("grouped_fetch", sql.sql().to_string(), None);
             }
         }
         pending.push(PendingPush::Instant {
             self_pos,
             push,
             sql,
-            // Issue #989 step 5.1: every run row is charged.
-            charge: ChargeRule::Every,
         });
         true
     }
@@ -2728,7 +2727,7 @@ impl MetricsEngine {
                     .grouping
                     .as_ref()
                     .is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"));
-                let sql = super::grouped_sql::grouped_fetch_by_mem(
+                let sql = render::grouped_by_mem(
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
@@ -2751,21 +2750,18 @@ impl MetricsEngine {
                         ),
                         shape: compile::PqlShape::GroupedRuns,
                     });
-                    e.push("grouped_fetch", sql.clone(), None);
+                    e.push("grouped_fetch", sql.sql().to_string(), None);
                 }
                 pending.push(PendingPush::Mem {
                     self_pos,
                     shape: shape.clone(),
                     sql,
                     cap,
-                    charge: ChargeRule::MemRuns {
-                        grid_n: shape.grid.points,
-                    },
                 });
             }
             PushedKind::Range(shape) => {
                 let push = super::grouped::decide_range(shape);
-                let sql = super::grouped_sql::range_aggregate_fetch_by_mem(
+                let sql = render::range_by_mem(
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
@@ -2786,7 +2782,7 @@ impl MetricsEngine {
                     cap,
                 );
                 let fallback = SelectorFetchPlan::Nameless {
-                    sql: sample_sql::labelled_paired_fetch(
+                    sql: render::labelled(
                         tenant,
                         &self.config.samples_table,
                         &self.config.hist_samples_table,
@@ -2811,7 +2807,7 @@ impl MetricsEngine {
                         ),
                         shape: compile::PqlShape::Samples,
                     });
-                    e.push("pushed_aggregate", sql.clone(), None);
+                    e.push("pushed_aggregate", sql.sql().to_string(), None);
                 }
                 pending.push(PendingPush::Range {
                     self_pos,
@@ -2821,7 +2817,6 @@ impl MetricsEngine {
                     drop_name: true,
                     level_sides: Vec::new(),
                     again: Vec::new(),
-                    charge: ChargeRule::RangeSentinels { cap },
                 });
             }
         }
@@ -2849,7 +2844,7 @@ impl MetricsEngine {
         };
         let (selector_id, ids_sql) = (side.selector, &side.ids_sql);
         let sql = (side.series != Some(0)).then(|| {
-            super::grouped_sql::range_aggregate_fetch(
+            render::range(
                 tenant,
                 &self.config.samples_table,
                 &self.config.hist_samples_table,
@@ -2874,7 +2869,7 @@ impl MetricsEngine {
                 ),
                 shape: compile::PqlShape::Samples,
             });
-            e.push("pushed_aggregate", sql.clone(), None);
+            e.push("pushed_aggregate", sql.sql().to_string(), None);
         }
         pending.push(PendingPush::Range {
             self_pos,
@@ -2884,7 +2879,6 @@ impl MetricsEngine {
             drop_name,
             level_sides: Vec::new(),
             again: Vec::new(),
-            charge: ChargeRule::Every,
         });
     }
 
@@ -2948,7 +2942,6 @@ impl MetricsEngine {
             SelectorFetchPlan::Multi {
                 sql,
                 labels_by,
-                nested: false,
                 window: (lower_excl, upper_incl),
             },
             read,
@@ -2960,19 +2953,16 @@ impl MetricsEngine {
     /// `budget` once, and its label rows, never charged, in arrival order.
     async fn read_labelled(
         &self,
-        sql: String,
-        shape: ReadShape,
-        rule: ChargeRule,
+        sql: Statement,
         budget: &SampleBudget,
         nameless: bool,
     ) -> Result<Labelled, ReadError> {
-        let settings = self.read_settings(shape);
         let mut got = Labelled {
             paired: Vec::new(),
             labels: Vec::new(),
             ids_seen: None,
         };
-        let mut meter = Meter::new(rule, budget);
+        let (sql, settings, mut meter) = self.charged(sql, budget)?;
         self.fetch_each_charged::<LabelledPairedRow>(sql, &settings, &mut meter, |row, class| {
             match class {
                 // Neither charged nor kept: the count of series IDs.
@@ -3046,17 +3036,17 @@ impl MetricsEngine {
         if let Some(e) = explain {
             e.push(
                 "combined_read",
-                sql.clone(),
+                sql.sql().to_string(),
                 Some(format!(
                     "issue #904 part 4: {} listed reads in one statement",
                     selectors.len()
                 )),
             );
         }
-        let settings = self.read_settings(ReadShape::Samples);
         // Issue #989 step 5.1: each delivered copy is charged, by the one
-        // charger made before the drain.
-        let mut meter = Meter::new(ChargeRule::PerCopy, budget);
+        // charger made before the drain; step 6.3a: the statement's own
+        // rule.
+        let (sql, settings, mut meter) = self.charged(sql, budget)?;
         let copies = meter.copy_charger()?;
         let unnamed = || ReadError::NamelessSelectorUnresolvable {
             reason: "issue #904 part 4: a merged row names no read".into(),
@@ -3161,14 +3151,12 @@ impl MetricsEngine {
             Some(p) => Some(p.enter().await),
             None => None,
         };
-        // Issue #989 step 5.1: the read's charge rule, set by its plan.
-        let rule = fetch_plan.charge();
-        // Issue #989 step 5.3: and the settings it carries.
-        let shape = fetch_plan.read_shape();
+        // Issue #989 step 6.3a: each statement carries its own charge rule
+        // and shape; its meter is built from it.
         let series = match fetch_plan {
             SelectorFetchPlan::Empty => Ok(Vec::new()),
             SelectorFetchPlan::Rollup(plan) => {
-                return self.fetch_rollup(sel, *plan, shape, budget, scope).await;
+                return self.fetch_rollup(sel, *plan, budget, scope).await;
             }
             SelectorFetchPlan::Chunks {
                 sqls, labels_by_fp, ..
@@ -3185,16 +3173,22 @@ impl MetricsEngine {
                 let paired = match read {
                     Some(rows) => rows,
                     None => {
-                        let settings = self.read_settings(shape);
-                        fetch_all_concurrently(sqls, |sql| {
-                            let settings = &settings;
-                            async move {
-                                let mut meter = Meter::new(rule, budget);
-                                self.fetch_charged::<PairedSampleRow>(sql, settings, &mut meter)
+                        let (sqls, settings) = self.group_settings(sqls);
+                        match settings {
+                            None => Vec::new(),
+                            Some(settings) => {
+                                let settings = &settings;
+                                fetch_all_concurrently(sqls, |stmt| async move {
+                                    let (stmt, mut meter) =
+                                        Meter::of(stmt, budget, &self.limits())?;
+                                    self.fetch_charged::<PairedSampleRow>(
+                                        stmt, settings, &mut meter,
+                                    )
                                     .await
+                                })
+                                .await?
                             }
-                        })
-                        .await?
+                        }
                     }
                 };
                 if let Some(p) = &self.split_probe {
@@ -3224,7 +3218,7 @@ impl MetricsEngine {
             SelectorFetchPlan::Fallback { sql, info } => {
                 // Issue #904 part 5: the samples and the series' labels in
                 // one statement, under `series_read_settings` (issue #136).
-                let got = self.read_labelled(sql, shape, rule, budget, false).await?;
+                let got = self.read_labelled(sql, budget, false).await?;
                 // Issue #82: the cap is judged on the series IDs the
                 // statement counted (addendum 2, note 5); over it no sample
                 // was read.
@@ -3253,7 +3247,7 @@ impl MetricsEngine {
                 // Issue #904 part 5: the samples and the series' names and
                 // labels in one statement; statement R's checks on its
                 // label rows.
-                let got = self.read_labelled(sql, shape, rule, budget, true).await?;
+                let got = self.read_labelled(sql, budget, true).await?;
                 if got.labels.len() as u64 > cap {
                     return Err(ReadError::NamelessSelectorUnresolvable {
                         reason: format!(
@@ -3271,9 +3265,6 @@ impl MetricsEngine {
                 nameless_series(got)
             }
             SelectorFetchPlan::Multi { sql, labels_by, .. } => {
-                // Issue #635 part 3: a read over statement 1 nests the
-                // series tables; its shape says so.
-                let settings = self.read_settings(shape);
                 // Issue #904 part 4: a merged read groups on its own blocking
                 // thread, all at once, behind the process eval gate.
                 if let (MultiSql::One(_), Some(paired)) = (&sql, read) {
@@ -3294,15 +3285,16 @@ impl MetricsEngine {
                 let (rows, hist_rows): (Vec<MultiSampleRow>, Vec<MultiHistSampleRow>) = match sql {
                     // #835 addendum: both parts in one statement.
                     MultiSql::One(sql) => {
-                        let mut meter = Meter::new(rule, budget);
+                        let (sql, settings, mut meter) = self.charged(sql, budget)?;
                         let paired: Vec<PairedSampleRow> =
                             self.fetch_charged(sql, &settings, &mut meter).await?;
                         split_paired_multi(paired)
                     }
                     // Past the text limit: today's two, concurrently.
                     MultiSql::Two { sql, hist_sql } => {
-                        let (mut floats, mut hists) =
-                            (Meter::new(rule, budget), Meter::new(rule, budget));
+                        // One value for the pair, as the base built one.
+                        let (sql, settings, mut floats) = self.charged(sql, budget)?;
+                        let (hist_sql, mut hists) = Meter::of(hist_sql, budget, &self.limits())?;
                         fetch_dual_concurrently(
                             self.fetch_charged(sql, &settings, &mut floats),
                             self.fetch_charged(hist_sql, &settings, &mut hists),
@@ -3416,27 +3408,23 @@ impl MetricsEngine {
                     &super::grouped_sql::Counts { hist_parts },
                 )
             };
-            let mut rendered = render(others);
-            if droppable && too_large(&rendered.sql) {
-                rendered = render(without.as_deref());
+            // Issue #989 step 1: the rows are read in the form the
+            // statement was written in; step 5.1: and charged by it, a keyed
+            // statement's key rows never; step 6.3a: bound with the text by
+            // `render::node`, the sides' forms in written order.
+            let mut stmt = render(others);
+            if droppable && too_large(stmt.sql()) {
+                stmt = render(without.as_deref());
             }
-            if too_large(&rendered.sql) {
+            if too_large(stmt.sql()) {
                 decline(explain);
                 return Ok(Some(node.sides));
             }
             if let Some(e) = explain.as_mut() {
-                e.push("pushed_aggregate", rendered.sql.clone(), None);
+                e.push("pushed_aggregate", stmt.sql().to_string(), None);
             }
-            Some(rendered)
+            Some(stmt)
         };
-        // Issue #989 step 1: the rows are read in the form the statement
-        // was written in; step 5.1: and charged by it, a keyed statement's
-        // key rows never.
-        let charge = match sql.as_ref().map(|r| r.rows) {
-            Some(super::grouped_sql::RowFormat::Keyed) => ChargeRule::KeyedValues,
-            _ => ChargeRule::Every,
-        };
-        let sql = sql.map(|r| r.sql);
         if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
                 if side.level.is_some() {
@@ -3483,7 +3471,6 @@ impl MetricsEngine {
             self_pos,
             push,
             sql,
-            charge,
             fallbacks: node
                 .sides
                 .into_iter()
@@ -3496,7 +3483,8 @@ impl MetricsEngine {
         Ok(None)
     }
 
-    /// Issue #579 part 4: the node's statement. Issue #810: a `Level` side
+    /// Issue #579 part 4: the node's statement, built by `render::node`
+    /// (issue #989 step 6.3a). Issue #810: a `Level` side
     /// reads its level from the fetch window's start to the grid's end, cut
     /// at the window's end.
     fn render_node(
@@ -3505,84 +3493,43 @@ impl MetricsEngine {
         node: &NodePlan<'_>,
         specs: &[SideSpec<'_>],
         counts: &super::grouped_sql::Counts<'_>,
-    ) -> super::grouped_sql::Rendered {
+    ) -> Statement {
         let sides = node.sides.as_slice();
         let grid = node.grid();
         let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;
-        let sql_sides: Vec<super::grouped_sql::SideSql<'_>> = sides
+        let node_sides: Vec<render::NodeSide<'_>> = sides
             .iter()
             .zip(specs)
-            .map(|(side, spec)| super::grouped_sql::SideSql {
-                tenant,
-                samples_table: &self.config.samples_table,
-                labels_table: &self.config.labels_table,
-                series: side.form.series(&side.ids_sql),
-                metric_name: spec.metric_name,
-                func: spec.func,
-                range_ms: spec.range_ms,
-                scale: spec.scale,
-                window: side.window,
-                level: side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
-                    table: &l.table,
-                    res_ms: l.res_ms,
-                    served: (l.window.0, grid_end.min(l.window.1)),
-                    // Issue #836: on a range grid, no step after the side's
-                    // built point.
-                    built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
-                        shard: self.shard_expr(),
-                        shards: l.shards,
+            .map(|(side, spec)| {
+                render::NodeSide::new(
+                    &side.form,
+                    &side.ids_sql,
+                    tenant,
+                    &self.config.samples_table,
+                    &self.config.labels_table,
+                    spec,
+                    side.window,
+                    side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
+                        table: &l.table,
+                        res_ms: l.res_ms,
+                        served: (l.window.0, grid_end.min(l.window.1)),
+                        // Issue #836: on a range grid, no step after the
+                        // side's built point.
+                        built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
+                            shard: self.shard_expr(),
+                            shards: l.shards,
+                        }),
                     }),
-                }),
+                )
             })
             .collect();
-        match node.form {
-            // A raw range node's statement is `stage_range_push`'s.
-            NodeForm::RawRange(_) => {
-                unreachable!("a raw range node is rendered by stage_range_push")
-            }
-            NodeForm::LevelRange(r, _) => super::grouped_sql::level_aggregate_statement(
-                &sql_sides[0],
-                &self.config.hist_samples_table,
-                r.grouping.as_ref(),
-                grid,
-                r.op,
-                counts,
-                sides[0].form.level_ids(),
-            ),
-            NodeForm::Join(j) => super::grouped_sql::Rendered::plain(match &j.matching {
-                None => super::grouped_sql::join_aggregate_fetch(
-                    &sql_sides[0],
-                    &sql_sides[1],
-                    &self.config.hist_samples_table,
-                    j.grouping.as_ref(),
-                    grid,
-                    j.op,
-                    j.bin,
-                    j.bool_modifier,
-                    counts,
-                ),
-                // Part 5: S3c, its sides in (many, one) order.
-                Some(spec) => {
-                    let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
-                        (&sql_sides[1], &sql_sides[0])
-                    } else {
-                        (&sql_sides[0], &sql_sides[1])
-                    };
-                    super::grouped_sql::match_aggregate_fetch(
-                        many,
-                        one,
-                        &self.config.hist_samples_table,
-                        j.grouping.as_ref(),
-                        grid,
-                        j.op,
-                        j.bin,
-                        j.bool_modifier,
-                        spec,
-                        counts,
-                    )
-                }
-            }),
-        }
+        render::node(
+            &node.form,
+            &node_sides,
+            &self.config.hist_samples_table,
+            grid,
+            counts,
+        )
     }
 
     /// Issue #810 (D11): a routed selector's one statement, and its
@@ -3627,7 +3574,7 @@ impl MetricsEngine {
         // Addendum r6: the statement counts its own series as it names them
         // and the other routed selectors the label cache lists.
         let others = scope.others(&[sel.id]);
-        let super::rollup::Routed { sql, named } = super::rollup::routed_fetch(
+        let (sql, named) = render::routed(
             tenant,
             &self.routed_tables(&route.table),
             name,
@@ -3690,8 +3637,7 @@ impl MetricsEngine {
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
-        let mut meter = Meter::new(again.charge(), budget);
-        let sql = super::rollup::routed_again(
+        let stmt = render::routed_again(
             tenant,
             // The raw form reads no level.
             &self.routed_tables(""),
@@ -3699,13 +3645,11 @@ impl MetricsEngine {
             again.raw_window,
             &again.named,
         );
-        let rows: Vec<RoutedRow> = self
-            .fetch_charged(
-                sql.clone(),
-                &self.read_settings(ReadShape::Series),
-                &mut meter,
-            )
-            .await?;
+        // The trace keeps the text; the send takes the one copy the base
+        // made to send.
+        let (sent, settings, mut meter) = self.charged(stmt.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
+        let sql = stmt.into_sql();
         let labels = routed_labels(&rows, again.named.as_ref().labels_from(), again.labels);
         let series = raw_routed_series(&rows, &labels, metric_name)?;
         let (rlo, rhi) = again.raw_window;
@@ -3729,16 +3673,15 @@ impl MetricsEngine {
         &self,
         sel: &SelectorSpec,
         plan: RollupFetch,
-        shape: ReadShape,
         budget: &SampleBudget,
         scope: &HistScope,
     ) -> Result<FetchedWithTrace, ReadError> {
         use super::rollup::{RoutedRow, Tagged, assemble, column_of};
         let metric_name = concrete_name(sel)?;
-        let mut meter = Meter::new(plan.charge(), budget);
-        let rows: Vec<RoutedRow> = self
-            .fetch_charged(plan.sql.clone(), &self.read_settings(shape), &mut meter)
-            .await?;
+        // The trace keeps the text; the send takes the one copy the base
+        // made to send.
+        let (sent, settings, mut meter) = self.charged(plan.sql.clone(), budget)?;
+        let rows: Vec<RoutedRow> = self.fetch_charged(sent, &settings, &mut meter).await?;
         let hist_n = rows
             .iter()
             .find(|r| super::rollup::routed_is_hist_n(r))
@@ -3756,7 +3699,7 @@ impl MetricsEngine {
             let series = raw_routed_series(&rows, &labels, metric_name)?;
             let trace = RollupTrace {
                 stages: vec![(
-                    plan.sql,
+                    plan.sql.into_sql(),
                     format!("native histograms: read raw ({rlo}, {rhi}]"),
                 )],
                 served_from_level: false,
@@ -3827,7 +3770,7 @@ impl MetricsEngine {
         let built = super::rollup::built_point(&runs, plan.shards, lo);
         let trace = RollupTrace {
             stages: vec![(
-                plan.sql,
+                plan.sql.into_sql(),
                 format!(
                     "{}.{} served ({lo}, {hi}], built to {built}",
                     plan.route.table,
@@ -3853,10 +3796,9 @@ impl MetricsEngine {
                 self_pos,
                 push,
                 sql,
-                charge,
             } => {
                 let runs = match sql {
-                    Some(sql) => self.fetch_grouped_runs(&push, sql, charge, budget).await?,
+                    Some(sql) => self.fetch_grouped_runs(&push, sql, budget).await?,
                     None => Vec::new(),
                 };
                 Ok(PushResult::Instant {
@@ -3870,15 +3812,14 @@ impl MetricsEngine {
                 shape,
                 sql,
                 cap,
-                charge,
             } => {
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
-                let mut meter = Meter::new(charge, budget);
+                let (sql, settings, mut meter) = self.charged(sql, budget)?;
                 let mut read = MemRunsRead::default();
                 self.fetch_each_charged::<LabelledPairedRow>(
                     sql,
-                    &self.read_settings(ReadShape::Series),
+                    &settings,
                     &mut meter,
                     |row, class| read.row(row, class),
                 )
@@ -3900,7 +3841,6 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again,
-                charge,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
@@ -3919,13 +3859,14 @@ impl MetricsEngine {
                         again,
                     });
                 };
-                let mut meter = Meter::new(charge, budget);
+                // Issue #989 step 6.3a: the statement's own rule says
+                // which rows it is.
+                let (sql, settings, mut meter) = self.charged(sql, budget)?;
                 let mut read = super::grouped::RangeRows::default();
-                let settings = self.read_settings(ReadShape::Series);
-                let read = match charge {
+                let read = match meter.rule() {
                     // Issue #904 part 6: statement R inside it; the cap
                     // judged after the stream.
-                    ChargeRule::RangeSentinels { cap } => {
+                    ChargeRule::RangeSentinels => {
                         self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
                             sql,
                             &settings,
@@ -3936,7 +3877,7 @@ impl MetricsEngine {
                             },
                         )
                         .await?;
-                        range_finish(meter.series_n(), cap, read)?
+                        range_finish(meter.series_n(), meter.cap(), read)?
                     }
                     // Issue #989 step 1: the keyed form.
                     ChargeRule::KeyedValues => {
@@ -3985,16 +3926,14 @@ impl MetricsEngine {
     async fn fetch_grouped_runs(
         &self,
         push: &super::grouped::GroupedPush,
-        sql: String,
-        charge: ChargeRule,
+        sql: Statement,
         budget: &SampleBudget,
     ) -> Result<Vec<super::grouped::Run>, ReadError> {
         use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
-        // Issue #989 step 5.1: the rule `stage_instant_push` set.
-        let mut meter = Meter::new(charge, budget);
-        let settings = self.read_settings(ReadShape::Samples);
+        // Issue #989 step 6.3a: the rule `render::grouped` bound.
+        let (sql, settings, mut meter) = self.charged(sql, budget)?;
         Ok(match push.op {
             GroupedOp::Min | GroupedOp::Max => self
                 .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
@@ -4030,32 +3969,53 @@ impl MetricsEngine {
         InFlight::enter(self.statement_probe.as_deref()).await
     }
 
-    /// Issue #989 step 5.1: one charged statement, its rows collected, each
-    /// charged by `meter` as it arrives.
+    /// Issue #989 step 6.3a: `stmt`, sent with `settings` and charged by
+    /// `meter`, whose rule must be the statement's; its rows collected. Its
+    /// text moves to the transport, which drops it when the stream opens,
+    /// as the base dropped its `String`.
     async fn fetch_charged<R: ChRow + Metered>(
         &self,
-        sql: String,
+        stmt: Statement,
         settings: &QuerySettings,
         meter: &mut Meter<'_>,
     ) -> Result<Vec<R>, ReadError> {
+        let sql = meter.sendable(stmt)?;
         let in_flight = self.in_flight().await;
         self.dispatch
             .fetch_rows_charged(sql, settings, in_flight, meter)
             .await
     }
 
-    /// Issue #989 step 5.1: one charged statement, each row handed to
+    /// Issue #989 step 6.3a: [`Self::fetch_charged`], each row handed to
     /// `each` with its class as it arrives.
     async fn fetch_each_charged<R: ChRow + Metered>(
         &self,
-        sql: String,
+        stmt: Statement,
         settings: &QuerySettings,
         meter: &mut Meter<'_>,
         each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
+        let sql = meter.sendable(stmt)?;
         let in_flight = self.in_flight().await;
         self.dispatch
             .fetch_each_charged(sql, settings, in_flight, meter, each)
+            .await
+    }
+
+    /// Issue #989 step 6.3a: a lookup statement, sent uncharged. The queue
+    /// keeps the statement; a copy of its text is sent and dropped when its
+    /// stream opens, as the base's clone was. A statement with a charge rule
+    /// is not a lookup.
+    pub(super) async fn fetch_lookup<R: ChRow>(
+        &self,
+        stmt: &Statement,
+    ) -> Result<Vec<R>, ReadError> {
+        if let Some(rule) = stmt.charge() {
+            return Err(ReadError::Internal {
+                reason: format!("issue #989 step 6.3a: a {rule:?} statement sent as a lookup"),
+            });
+        }
+        self.fetch_rows_with(stmt.sql().to_string(), &self.read_settings(stmt.shape()))
             .await
     }
 
@@ -4937,6 +4897,36 @@ pub(super) enum ReadShape {
 }
 
 impl MetricsEngine {
+    /// Issue #989 step 6.3a: the settings `stmt` is sent with: its shape's.
+    /// By value in and out, so no caller's future borrows the statement.
+    pub(super) fn settings_of(&self, stmt: Statement) -> (Statement, QuerySettings) {
+        let settings = self.read_settings(stmt.shape());
+        (stmt, settings)
+    }
+
+    /// Issue #989 step 6.3a: one group of a constructor's statements (a
+    /// listed read's chunks) shares one value, as the base built one per
+    /// read; `None` for no statement.
+    pub(super) fn group_settings(
+        &self,
+        stmts: Vec<Statement>,
+    ) -> (Vec<Statement>, Option<QuerySettings>) {
+        let settings = stmts.first().map(|s| self.read_settings(s.shape()));
+        (stmts, settings)
+    }
+
+    /// Issue #989 step 6.3a: one charged send's parts: the statement, its
+    /// settings and its meter, each read from the statement alone.
+    pub(super) fn charged<'b>(
+        &self,
+        stmt: Statement,
+        budget: &'b SampleBudget,
+    ) -> Result<(Statement, QuerySettings, Meter<'b>), ReadError> {
+        let (stmt, settings) = self.settings_of(stmt);
+        let (stmt, meter) = Meter::of(stmt, budget, &self.limits())?;
+        Ok((stmt, settings, meter))
+    }
+
     /// The one place a statement's settings are built from the config,
     /// by its shape.
     pub(super) fn read_settings(&self, shape: ReadShape) -> QuerySettings {
@@ -5423,10 +5413,10 @@ fn push_rollup_route(
 /// #835 addendum: the multi-name read's statements, for explain.
 fn push_multi_stages(e: &mut PlanExplain, sql: &MultiSql) {
     match sql {
-        MultiSql::One(sql) => e.push("sample_fetch", sql.clone(), None),
+        MultiSql::One(sql) => e.push("sample_fetch", sql.sql().to_string(), None),
         MultiSql::Two { sql, hist_sql } => {
-            e.push("sample_fetch", sql.clone(), None);
-            e.push("hist_sample_fetch", hist_sql.clone(), None);
+            e.push("sample_fetch", sql.sql().to_string(), None);
+            e.push("hist_sample_fetch", hist_sql.sql().to_string(), None);
         }
     }
 }
@@ -5436,7 +5426,7 @@ fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
     match fallback {
         SelectorFetchPlan::Chunks { sqls, .. } => {
             if let Some(first) = sqls.first() {
-                e.push("sample_fetch", first.clone(), None);
+                e.push("sample_fetch", first.sql().to_string(), None);
             }
         }
         // Issue #579 part 2: a multi-name node's fallback is the fan-out's
@@ -5445,11 +5435,11 @@ fn push_fallback_stages(e: &mut PlanExplain, fallback: &SelectorFetchPlan) {
         // Issue #579 part 3: a node pushed over the SQL route falls back to
         // that route's fetch.
         SelectorFetchPlan::Fallback { sql, .. } => {
-            e.push("sample_fetch", sql.clone(), None);
+            e.push("sample_fetch", sql.sql().to_string(), None);
         }
         // Issue #904 part 6: a name-less node's fallback is part 5's read.
         SelectorFetchPlan::Nameless { sql, .. } => {
-            e.push("sample_fetch", sql.clone(), None);
+            e.push("sample_fetch", sql.sql().to_string(), None);
         }
         // Part 4: a `Level` side's fallback is the level route, whose
         // pieces reach explain when it runs.
@@ -5557,9 +5547,7 @@ enum PendingPush {
     Instant {
         self_pos: usize,
         push: super::grouped::GroupedPush,
-        sql: Option<String>,
-        /// Issue #989 step 5.1: how its run rows are charged.
-        charge: ChargeRule,
+        sql: Option<Statement>,
     },
     /// Shapes A and C: the node's one statement, and today's fetch for
     /// each selector of the node, sent only on F6.
@@ -5567,7 +5555,7 @@ enum PendingPush {
         self_pos: usize,
         push: super::grouped::RangePush,
         /// The node's one statement; none for a listed node with no series.
-        sql: Option<String>,
+        sql: Option<Statement>,
         fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
         /// The output's delayed name drop: `true` over a range function,
         /// shape C's `bool` (part 4, plan section 5.3).
@@ -5577,20 +5565,14 @@ enum PendingPush {
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
-        /// Issue #989 step 5.1: how `sql`'s rows are charged, which also
-        /// says how they are read: statement R's range rows under its
-        /// series cap, a keyed level statement's rows, or plain rows.
-        charge: ChargeRule,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
     /// name, as one statement that reads its runs.
     Mem {
         self_pos: usize,
         shape: super::grouped::GroupedShape,
-        sql: String,
+        sql: Statement,
         cap: u64,
-        /// Issue #989 step 5.1: `MemRuns` over the node's grid.
-        charge: ChargeRule,
     },
 }
 
@@ -5625,7 +5607,7 @@ enum SelectorFetchPlan {
     /// per 500-fingerprint chunk; plus the labels the cache already
     /// resolved.
     Chunks {
-        sqls: Vec<String>,
+        sqls: Vec<Statement>,
         labels_by_fp: HashMap<Fingerprint, LabelSet>,
         /// The read's `(lower_excl, upper_incl)`; issue #904 part 4 merges
         /// reads by it.
@@ -5635,7 +5617,7 @@ enum SelectorFetchPlan {
     /// histogram parts and, issue #904 part 5, its series' labels in one
     /// statement ([`sample_sql::labelled_paired_fetch`]).
     Fallback {
-        sql: String,
+        sql: Statement,
         /// Issue #82: `Some(max_info_series)` for an `info_family`
         /// selector, whose statement checks the cap before it reads a
         /// sample (issue #904 part 5); more label rows than the cap is
@@ -5655,14 +5637,17 @@ enum SelectorFetchPlan {
     Multi {
         sql: MultiSql,
         labels_by: HashMap<Fingerprint, (String, LabelSet)>,
-        nested: bool,
         /// The read's `(lower_excl, upper_incl)`; issue #904 part 4 merges
         /// reads by it.
         window: (i64, i64),
     },
     /// Issue #904 part 5: a selector with no metric name, its samples and
     /// its series' names and labels in one statement.
-    Nameless { sql: String, cap: u64, info: bool },
+    Nameless {
+        sql: Statement,
+        cap: u64,
+        info: bool,
+    },
     /// Provably-empty selection with no fetch at all: a concrete-name
     /// selector whose `name_matchers` exclude its own name (issue #85),
     /// or a fan-out that matched zero metric names.
@@ -5671,38 +5656,6 @@ enum SelectorFetchPlan {
     /// series read from the levels and raw (plan section 4), its
     /// histogram series by today's histogram statements.
     Rollup(Box<RollupFetch>),
-}
-
-impl SelectorFetchPlan {
-    /// Issue #989 step 5.3: the one owner of every plan read's shape. A
-    /// read that nests the series tables carries the series settings
-    /// (issue #635 part 3: a fan-out read over statement 1).
-    fn read_shape(&self) -> ReadShape {
-        match self {
-            SelectorFetchPlan::Multi { nested: true, .. }
-            | SelectorFetchPlan::Fallback { .. }
-            | SelectorFetchPlan::Nameless { .. }
-            | SelectorFetchPlan::Rollup(_) => ReadShape::Series,
-            SelectorFetchPlan::Chunks { .. }
-            | SelectorFetchPlan::Multi { nested: false, .. }
-            | SelectorFetchPlan::Empty => ReadShape::Samples,
-        }
-    }
-
-    /// Issue #989 step 5.1: how the read's rows are charged. A listed or
-    /// fan-out read charges every row; a labelled read its sample rows; a
-    /// routed read by its own rule.
-    fn charge(&self) -> ChargeRule {
-        match self {
-            SelectorFetchPlan::Chunks { .. }
-            | SelectorFetchPlan::Multi { .. }
-            | SelectorFetchPlan::Empty => ChargeRule::Every,
-            SelectorFetchPlan::Fallback { .. } | SelectorFetchPlan::Nameless { .. } => {
-                ChargeRule::SampleArms
-            }
-            SelectorFetchPlan::Rollup(plan) => plan.charge(),
-        }
-    }
 }
 
 /// Issue #18 follow-up, R4: how a routed selector's series are known,
@@ -5725,14 +5678,6 @@ enum RollupSeries {
     Resolve(String),
 }
 
-impl RollupFetch {
-    /// Issue #989 step 5.1: a routed read charges its level points and raw
-    /// samples, never a run, label or `hist_n` row.
-    fn charge(&self) -> ChargeRule {
-        ChargeRule::Routed
-    }
-}
-
 /// Issue #810 (D11): a routed selector's one statement, decided in phase 1.
 struct RollupFetch {
     route: super::rollup::Route,
@@ -5742,7 +5687,7 @@ struct RollupFetch {
     /// Issue #989 step 6.2b: the form the statement named its series in:
     /// the cache's list or the selector's ID statement.
     named: super::names::Named,
-    sql: String,
+    sql: Statement,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
     /// Its window in the routing-off plan, read with `hist_n > 0` (D9).
@@ -5774,22 +5719,7 @@ pub(super) struct Again {
     raw_window: (i64, i64),
 }
 
-impl Again {
-    /// Issue #989 step 5.1: a read again raw charges its raw samples.
-    pub(super) fn charge(&self) -> ChargeRule {
-        ChargeRule::RoutedRaw
-    }
-
-    /// Tests only: a read again over nothing.
-    #[cfg(test)]
-    pub(super) fn empty() -> Again {
-        Again {
-            labels: HashMap::new(),
-            named: super::names::Named::Lookup { ids: String::new() },
-            raw_window: (0, 0),
-        }
-    }
-}
+impl Again {}
 
 /// Issue #810 (D11): a routed statement's series labels, from where its
 /// form says (issue #989 step 6.2b): from the list, the labels `given`; from
@@ -5801,7 +5731,9 @@ fn routed_labels(
     mut given: HashMap<Fingerprint, LabelSet>,
 ) -> HashMap<Fingerprint, LabelSet> {
     match from {
-        LabelSource::List => given,
+        // A routed statement's labels come from its list or its rows; the
+        // carriers' own sources hold theirs already.
+        LabelSource::List | LabelSource::Groups | LabelSource::PerRead => given,
         LabelSource::Rows => {
             for r in rows.iter().filter(|r| super::rollup::routed_is_labels(r)) {
                 given.entry(r.fingerprint).or_insert_with(|| {
@@ -6055,7 +5987,7 @@ fn merged_listed_read(
     plans: &[SelectorFetchPlan],
     pushed: bool,
     cap: u64,
-) -> Option<(Vec<SelectorId>, String)> {
+) -> Option<(Vec<SelectorId>, Statement)> {
     if pushed {
         return None;
     }
@@ -6067,11 +5999,13 @@ fn merged_listed_read(
             SelectorFetchPlan::Empty => continue,
             SelectorFetchPlan::Chunks { sqls, .. } if sqls.is_empty() => continue,
             SelectorFetchPlan::Chunks { sqls, .. } if sqls.len() == 1 => {}
+            // Issue #989 step 6.3a: a fan-out read of one statement naming
+            // its IDs as a literal list, by the statement's own facts.
             SelectorFetchPlan::Multi {
-                sql: MultiSql::One(_),
-                nested: false,
+                sql: MultiSql::One(one),
                 ..
-            } => {}
+            } if one.shape() == ReadShape::Samples
+                && one.form() == render::Forms::One(super::names::Form::Inline) => {}
             _ => return None,
         }
         selectors.push(selector);
@@ -6110,8 +6044,8 @@ fn merged_listed_read(
             },
         )
         .collect();
-    let sql = sample_sql::paired_fetch_merged(tenant, samples_table, hist_table, &parts);
-    fits_text(&sql, cap).then_some((selectors, sql))
+    let sql = render::paired_merged(tenant, samples_table, hist_table, &parts);
+    fits_text(sql.sql(), cap).then_some((selectors, sql))
 }
 
 /// #835 addendum: the statements a listed selector's read sends: one paired
@@ -6126,7 +6060,7 @@ fn listed_statements(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     text_cap: u64,
-) -> Vec<String> {
+) -> Vec<Statement> {
     // No series, no statement.
     if fps.is_empty() {
         return Vec::new();
@@ -6134,17 +6068,17 @@ fn listed_statements(
     fps.sort_unstable();
     let lits = sql_literals(&fps);
     let paired = |chunk: &[FpLiteral]| {
-        sample_sql::paired_fetch(
+        render::paired(
             tenant,
             samples_table,
             hist_samples_table,
-            sample_sql::PairedSeries::List(chunk),
+            chunk,
             lower_excl_ms,
             upper_incl_ms,
         )
     };
     let one = paired(&lits);
-    if fits_text(&one, text_cap) {
+    if fits_text(one.sql(), text_cap) {
         return vec![one];
     }
     drop(one);
@@ -6161,12 +6095,12 @@ pub(super) fn fits_text(sql: &str, cap: u64) -> bool {
 }
 
 /// #835 addendum: the multi-name read's statements.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum MultiSql {
     /// One paired statement.
-    One(String),
+    One(Statement),
     /// Today's two, past the text limit.
-    Two { sql: String, hist_sql: String },
+    Two { sql: Statement, hist_sql: Statement },
 }
 
 /// #835 addendum: the multi-name read's statements: one paired statement
@@ -6181,7 +6115,7 @@ fn multi_statements(
     text_cap: u64,
 ) -> Result<MultiSql, crate::logql::TooBroadReason> {
     crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
-    let one = sample_sql::paired_fetch(
+    let one = render::paired_multi(
         tenant,
         samples_table,
         hist_samples_table,
@@ -6189,18 +6123,12 @@ fn multi_statements(
         lower_excl_ms,
         upper_incl_ms,
     );
-    if fits_text(&one, text_cap) {
+    if fits_text(one.sql(), text_cap) {
         return Ok(MultiSql::One(one));
     }
     Ok(MultiSql::Two {
-        sql: sample_sql::sample_fetch_multi(
-            tenant,
-            samples_table,
-            fps,
-            lower_excl_ms,
-            upper_incl_ms,
-        )?,
-        hist_sql: sample_sql::hist_sample_fetch_multi(
+        sql: render::multi_floats(tenant, samples_table, fps, lower_excl_ms, upper_incl_ms)?,
+        hist_sql: render::multi_hists(
             tenant,
             hist_samples_table,
             fps,
@@ -6464,11 +6392,11 @@ fn grouped_statement(
     push: &super::grouped::GroupedPush,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
-) -> Option<String> {
+) -> Option<Statement> {
     if push.fingerprints.is_empty() {
         return None;
     }
-    Some(super::grouped_sql::grouped_fetch(
+    Some(render::grouped(
         tenant,
         samples_table,
         hist_samples_table,
@@ -6489,9 +6417,9 @@ fn grouped_statement(
 /// `fetch_all_concurrently_merges_in_dispatch_order_despite_reversed_completion`
 /// below (a mock fetch layer whose earlier-dispatched SQL deliberately
 /// completes *after* its later-dispatched sibling).
-async fn fetch_all_concurrently<R, F, Fut>(sqls: Vec<String>, fetch: F) -> Result<Vec<R>, ReadError>
+async fn fetch_all_concurrently<T, R, F, Fut>(sqls: Vec<T>, fetch: F) -> Result<Vec<R>, ReadError>
 where
-    F: Fn(String) -> Fut,
+    F: Fn(T) -> Fut,
     Fut: Future<Output = Result<Vec<R>, ReadError>>,
 {
     let results: Vec<Result<Vec<R>, ReadError>> = join_all(sqls.into_iter().map(&fetch)).await;
@@ -7401,7 +7329,11 @@ mod tests {
     impl<'a> RangeDrain<'a> {
         fn new(budget: &'a SampleBudget, cap: u64) -> Self {
             RangeDrain {
-                meter: super::super::charge::Meter::new(ChargeRule::RangeSentinels { cap }, budget),
+                meter: super::super::charge::Meter::with_cap(
+                    ChargeRule::RangeSentinels,
+                    budget,
+                    cap,
+                ),
                 rows: super::super::grouped::RangeRows::default(),
                 cap,
             }
@@ -7826,6 +7758,7 @@ mod tests {
             540_000,
         )
         .expect("1,001 members send a statement");
+        let sql = sql.sql();
         assert_eq!(sql.matches(" AS fps").count(), 1, "one fingerprint array");
         assert!(
             sql.contains(&sample_sql::render_fingerprint_array(&sql_literals(
@@ -8358,7 +8291,11 @@ mod tests {
             crate::querytext::MAX_QUERY_TEXT_BYTES,
         );
         assert_eq!(sqls.len(), 1);
-        assert!(sqls[0].contains("IN ('1', '2', '3')"), "got: {}", sqls[0]);
+        assert!(
+            sqls[0].sql().contains("IN ('1', '2', '3')"),
+            "got: {}",
+            sqls[0].sql()
+        );
     }
 
     /// **R4b (#835 addendum): one paired statement while it fits the text
@@ -8377,7 +8314,8 @@ mod tests {
             100,
         );
         let len = crate::logql::exec::escape_query_placeholders(&one).len() as u64;
-        let listed = |cap| {
+        // Issue #989 step 6.3a: compared by their texts.
+        let listed = |cap| -> Vec<String> {
             listed_statements(
                 &t,
                 "metric_samples",
@@ -8387,6 +8325,9 @@ mod tests {
                 100,
                 cap,
             )
+            .iter()
+            .map(|s| s.sql().to_string())
+            .collect()
         };
         assert_eq!(listed(len + 1), vec![one.clone()], "listed: over, one");
         let chunks: Vec<String> =
@@ -8415,8 +8356,9 @@ mod tests {
             100,
         );
         let len = crate::logql::exec::escape_query_placeholders(&one).len() as u64;
-        let multi = |cap| {
-            multi_statements(
+        // Issue #989 step 6.3a: compared by their texts.
+        let multi = |cap| -> Vec<String> {
+            match multi_statements(
                 &t,
                 "metric_samples",
                 "metric_hist_samples",
@@ -8426,22 +8368,21 @@ mod tests {
                 cap,
             )
             .expect("fits the set limit")
+            {
+                MultiSql::One(one) => vec![one.sql().to_string()],
+                MultiSql::Two { sql, hist_sql } => {
+                    vec![sql.sql().to_string(), hist_sql.sql().to_string()]
+                }
+            }
         };
-        assert_eq!(multi(len + 1), MultiSql::One(one), "multi: over, one");
+        assert_eq!(multi(len + 1), vec![one], "multi: over, one");
         assert_eq!(
             multi(len),
-            MultiSql::Two {
-                sql: sample_sql::sample_fetch_multi(&t, "metric_samples", ten, 0, 100)
+            vec![
+                sample_sql::sample_fetch_multi(&t, "metric_samples", ten, 0, 100).expect("sql"),
+                sample_sql::hist_sample_fetch_multi(&t, "metric_hist_samples", ten, 0, 100)
                     .expect("sql"),
-                hist_sql: sample_sql::hist_sample_fetch_multi(
-                    &t,
-                    "metric_hist_samples",
-                    ten,
-                    0,
-                    100
-                )
-                .expect("sql"),
-            },
+            ],
             "multi: under, today's two"
         );
     }
@@ -9807,6 +9748,60 @@ mod tests {
         }
     }
 
+    /// Issue #989 step 6.3a: carriers' statements for tests, each with its
+    /// constructor's facts (plan §2.2).
+    mod test_statement {
+        use super::super::super::names::{Form, LabelSource};
+        use super::super::super::render::{Forms, Statement};
+        use super::super::{ChargeRule, ReadShape};
+
+        pub(super) fn listed() -> Statement {
+            Statement::for_test(
+                "SELECT 1",
+                ReadShape::Samples,
+                Some(ChargeRule::Every),
+                Forms::One(Form::Inline),
+                LabelSource::List,
+            )
+        }
+
+        /// A fan-out read: its IDs as a list, or nested by statement 1.
+        pub(super) fn fan_out(nested: bool) -> Statement {
+            let (shape, form) = if nested {
+                (ReadShape::Series, Form::Lookup)
+            } else {
+                (ReadShape::Samples, Form::Inline)
+            };
+            Statement::for_test(
+                "SELECT 1",
+                shape,
+                Some(ChargeRule::Every),
+                Forms::One(form),
+                LabelSource::Groups,
+            )
+        }
+
+        pub(super) fn labelled() -> Statement {
+            Statement::for_test(
+                "SELECT 1",
+                ReadShape::Series,
+                Some(ChargeRule::SampleArms),
+                Forms::One(Form::Lookup),
+                LabelSource::Rows,
+            )
+        }
+
+        pub(super) fn routed() -> Statement {
+            Statement::for_test(
+                "SELECT 1",
+                ReadShape::Series,
+                Some(ChargeRule::Routed),
+                Forms::One(Form::Lookup),
+                LabelSource::Rows,
+            )
+        }
+    }
+
     /// **U2 (issue #904 part 4): only a request of listed reads merges.**
     #[test]
     fn only_listed_reads_merge() {
@@ -9817,18 +9812,19 @@ mod tests {
         };
         let chunks_over =
             |vs: &[Fingerprint], window: (i64, i64), n: usize| SelectorFetchPlan::Chunks {
-                sqls: vec!["SELECT 1".to_string(); n],
+                sqls: (0..n).map(|_| test_statement::listed()).collect(),
                 labels_by_fp: vs.iter().map(|&f| (f, LabelSet::default())).collect(),
                 window,
             };
         let listed = || chunks_over(&fps(&[205, 101]), (0, 300_000), 1);
-        let multi = |sql: MultiSql, nested: bool| SelectorFetchPlan::Multi {
+        // Issue #989 step 6.3a: whether a fan-out nests is its statement's
+        // facts (`test_statement::fan_out`).
+        let multi = |sql: MultiSql| SelectorFetchPlan::Multi {
             sql,
             labels_by: fps(&[990, 7])
                 .into_iter()
                 .map(|f| (f, ("m".to_string(), LabelSet::default())))
                 .collect(),
-            nested,
             window: (0, 300_000),
         };
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
@@ -9852,7 +9848,7 @@ mod tests {
         let (sels, sql) = merge(&[listed(), listed()], false, CAP).expect("two listed reads merge");
         assert_eq!(sels, vec![0, 1]);
         assert_eq!(
-            sql,
+            sql.sql(),
             sample_sql::paired_fetch_merged(
                 &t,
                 "metric_samples",
@@ -9863,7 +9859,7 @@ mod tests {
 
         // Sent as today.
         let fallback = SelectorFetchPlan::Fallback {
-            sql: "SELECT 1".to_string(),
+            sql: test_statement::labelled(),
             info: false,
         };
         let rollup = SelectorFetchPlan::Rollup(Box::new(RollupFetch {
@@ -9877,14 +9873,14 @@ mod tests {
             named: super::super::names::Named::Lookup {
                 ids: "SELECT 1".to_string(),
             },
-            sql: "SELECT 1".to_string(),
+            sql: test_statement::routed(),
             window: (0, 300_000),
             raw_window: (0, 300_000),
             shards: 1,
         }));
         let two = MultiSql::Two {
-            sql: "SELECT 1".to_string(),
-            hist_sql: "SELECT 1".to_string(),
+            sql: test_statement::fan_out(false),
+            hist_sql: test_statement::fan_out(false),
         };
         let none_cases: Vec<(&str, Vec<SelectorFetchPlan>, bool, u64)> = vec![
             ("a pushed node pending", vec![listed(), listed()], true, CAP),
@@ -9898,13 +9894,16 @@ mod tests {
             ("a level read", vec![listed(), rollup], false, CAP),
             (
                 "a nested read",
-                vec![listed(), multi(MultiSql::One("SELECT 1".to_string()), true)],
+                vec![
+                    listed(),
+                    multi(MultiSql::One(test_statement::fan_out(true))),
+                ],
                 false,
                 CAP,
             ),
             (
                 "a read of two parts",
-                vec![listed(), multi(two, false)],
+                vec![listed(), multi(two)],
                 false,
                 CAP,
             ),
@@ -9926,7 +9925,7 @@ mod tests {
                 vec![
                     listed(),
                     SelectorFetchPlan::Nameless {
-                        sql: "SELECT 1".to_string(),
+                        sql: test_statement::labelled(),
                         cap: 1,
                         info: false,
                     },
@@ -9957,14 +9956,14 @@ mod tests {
         let mixed = [
             SelectorFetchPlan::Empty,
             listed(),
-            multi(MultiSql::One("SELECT 1".to_string()), false),
+            multi(MultiSql::One(test_statement::fan_out(false))),
         ];
         let (sels, sql) =
             merge(&mixed, false, CAP).expect("a listed read and a listed fan-out merge");
         assert_eq!(sels, vec![1, 2]);
         let fan = sql_literals(&fps(&[7, 990]));
         assert_eq!(
-            sql,
+            sql.sql(),
             sample_sql::paired_fetch_merged(
                 &t,
                 "metric_samples",
@@ -9982,7 +9981,7 @@ mod tests {
     fn a_single_listed_read_collects_nothing() {
         let t = no_tenant();
         let listed = || SelectorFetchPlan::Chunks {
-            sqls: vec!["SELECT 1".to_string()],
+            sqls: vec![test_statement::listed()],
             labels_by_fp: [205u128, 101]
                 .into_iter()
                 .map(|v| (Fingerprint::from_raw(v), LabelSet::default()))
@@ -10838,17 +10837,26 @@ mod read_settings_tests {
     }
 
     /// **T5-12 (d)**: a fan-out read's shape follows whether it nests the
-    /// series tables.
+    /// series tables, bound by its constructor (issue #989 step 6.3a).
     #[test]
     fn t5_12_d_a_fan_out_read_nests_or_not() {
-        let multi = |nested| SelectorFetchPlan::Multi {
-            sql: MultiSql::One(String::new()),
-            labels_by: HashMap::new(),
-            nested,
-            window: (0, 0),
+        use super::super::names::Form;
+        use super::super::render::{Forms, paired_multi};
+        let t = Tenant::from_header(None, false).expect("the empty tenant");
+        let lits = [Fingerprint::from_raw(1).sql_literal()];
+        // Review r1 finding 3: the series source alone decides the facts.
+        let facts = |series| {
+            let s = paired_multi(&t, "s", "h", series, 0, 1);
+            (s.shape(), s.form())
         };
-        assert_eq!(multi(true).read_shape(), ReadShape::Series);
-        assert_eq!(multi(false).read_shape(), ReadShape::Samples);
+        assert_eq!(
+            facts(sample_sql::PairedSeries::Ids("IDS")),
+            (ReadShape::Series, Forms::One(Form::Lookup))
+        );
+        assert_eq!(
+            facts(sample_sql::PairedSeries::List(&lits)),
+            (ReadShape::Samples, Forms::One(Form::Inline))
+        );
     }
 
     /// **T5-11**: each settings builder is called only by the one function
@@ -11067,7 +11075,9 @@ mod routed_form_tests {
         }
         for (name, token, want) in [
             ("exec.rs", "routed_labels_onto", 0),
-            ("exec.rs", "routed_fetch(", 1),
+            // Issue #989 step 6.3a: the routed statement is `render`'s.
+            ("exec.rs", "render::routed(", 1),
+            ("exec.rs", "routed_fetch(", 0),
             ("rollup.rs", "fits_text(", 1),
         ] {
             let n = file(name).matches(token).count();
@@ -11164,5 +11174,384 @@ mod routed_form_tests {
             }
         }
         assert!(failures.is_empty(), "T62b-6:\n{}", failures.join("\n"));
+    }
+}
+
+/// Issue #989 step 6.3a: a statement sent through its own meter.
+#[cfg(test)]
+mod statement_tests {
+    use super::super::names::{Form, LabelSource};
+    use super::super::render::{Forms, Statement};
+    use super::*;
+    use crate::metrics::stub_server::{Mode, Reply, StubServer};
+
+    fn paired_header() -> Vec<(&'static str, &'static str)> {
+        let h: &'static str =
+            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("v", "Float64"),
+            ("h", h),
+        ]
+    }
+
+    /// `n` float rows of one series.
+    fn paired_rows(n: usize) -> Reply {
+        let mut out = Vec::new();
+        for k in 0..n {
+            out.push(3);
+            out.extend_from_slice(&9_000_001u128.to_le_bytes());
+            out.extend_from_slice(&(k as i64).to_le_bytes());
+            out.extend_from_slice(&1.0f64.to_le_bytes());
+            out.push(0);
+        }
+        Reply::Rows(paired_header(), out)
+    }
+
+    async fn engine(a: &StubServer) -> MetricsEngine {
+        use super::super::pass_failure_tests::{cache_config, stub_client};
+        MetricsEngine::new(
+            stub_client(&[a]).await,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client(&[a]).await,
+                cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
+        )
+    }
+
+    fn charged(sql: &str, rule: ChargeRule) -> Statement {
+        Statement::for_test(
+            sql,
+            ReadShape::Samples,
+            Some(rule),
+            Forms::One(Form::Inline),
+            LabelSource::List,
+        )
+    }
+
+    /// **T63a-3**: a lookup has no meter; a charged statement is not sent
+    /// as a lookup; a meter's statement is sent once.
+    #[tokio::test]
+    async fn t63a_3_a_meter_sends_its_statement_once() {
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(1),
+            otherwise: paired_rows(1),
+        });
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(100);
+        let lookup = Statement::for_test(
+            "SELECT 1",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let mut failures = Vec::new();
+        let from = a.answered();
+        // Review r1 finding 1: each breach is an internal error.
+        let of = Meter::of(lookup, &budget, &e.limits()).map(|_| ());
+        if !matches!(of, Err(ReadError::Internal { .. })) {
+            failures.push(format!("a lookup's meter: {of:?}"));
+        }
+        let stmt = charged("SELECT 2", ChargeRule::Every);
+        let looked = e.fetch_lookup::<PairedSampleRow>(&stmt).await.map(|_| ());
+        if !matches!(looked, Err(ReadError::Internal { .. })) {
+            failures.push(format!("a charged statement sent as a lookup: {looked:?}"));
+        }
+        if a.answered() != from {
+            failures.push(format!("{} sent before the meter", a.answered() - from));
+        }
+        // A statement sent with another rule's meter: refused, nothing sent.
+        let merged = charged("SELECT 3", ChargeRule::PerCopy);
+        let (merged, mut meter) = Meter::of(merged, &budget, &e.limits()).expect("a meter");
+        let (listed_s, settings) = e.settings_of(charged("SELECT 4", ChargeRule::Every));
+        let other = e
+            .fetch_charged::<PairedSampleRow>(listed_s, &settings, &mut meter)
+            .await;
+        if !matches!(other, Err(ReadError::Internal { .. })) || a.answered() != from {
+            failures.push(format!(
+                "another rule's meter: {other:?}, {} sent",
+                a.answered() - from
+            ));
+        }
+        let own = e
+            .fetch_charged::<PairedSampleRow>(merged, &settings, &mut meter)
+            .await;
+        if a.answered() != from + 1 {
+            failures.push(format!(
+                "its own meter: {own:?}, {} sent",
+                a.answered() - from
+            ));
+        }
+        assert!(failures.is_empty(), "T63a-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-8**: a statement's settings are its shape's; a read's chunks
+    /// share one value, and no chunk has none.
+    #[tokio::test]
+    async fn t63a_8_settings_follow_the_statement() {
+        let a = StubServer::start(Mode::Code(60));
+        let e = engine(&a).await;
+        let series = || {
+            Statement::for_test(
+                "S",
+                ReadShape::Series,
+                Some(ChargeRule::Every),
+                Forms::One(Form::Lookup),
+                LabelSource::Rows,
+            )
+        };
+        let fmt = |s: &QuerySettings| format!("{s:?}");
+        let mut failures = Vec::new();
+        let (_, got) = e.settings_of(charged("S", ChargeRule::Every));
+        if fmt(&got) != fmt(&e.read_settings(ReadShape::Samples)) {
+            failures.push("a samples statement".to_string());
+        }
+        let (_, got) = e.settings_of(series());
+        if fmt(&got) != fmt(&e.read_settings(ReadShape::Series)) {
+            failures.push("a series statement".to_string());
+        }
+        let (back, got) = e.group_settings(vec![
+            charged("A", ChargeRule::Every),
+            charged("B", ChargeRule::Every),
+        ]);
+        if back.len() != 2
+            || got.as_ref().map(fmt) != Some(fmt(&e.read_settings(ReadShape::Samples)))
+        {
+            failures.push(format!(
+                "two chunks: {} back, {:?}",
+                back.len(),
+                got.as_ref().map(fmt)
+            ));
+        }
+        let (_, got) = e.group_settings(Vec::new());
+        if got.is_some() {
+            failures.push("no chunk has settings".to_string());
+        }
+        assert!(failures.is_empty(), "T63a-8:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-7**: a charged statement's text is freed when its stream
+    /// opens, before its rows drain, as the base freed its `String`; the
+    /// lookup's sent copy likewise.
+    #[tokio::test]
+    async fn t63a_7_a_sent_text_is_freed_before_its_rows_drain() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        const N: usize = 1 << 20;
+        const ROWS: usize = 4_000;
+        let stub = || {
+            StubServer::start(Mode::Route {
+                prefix: "",
+                reply: paired_rows(ROWS),
+                otherwise: paired_rows(ROWS),
+            })
+        };
+        let a = stub();
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(1_000_000);
+        let text = || format!("SELECT 1 /* {} */", "x".repeat(N));
+        let mut failures = Vec::new();
+        // (a) each row as it arrives: the bytes held at each row.
+        alloc_meter::watch();
+        let (stmt, settings, mut meter) = e
+            .charged(charged(&text(), ChargeRule::Every), &budget)
+            .expect("parts");
+        let mut held = 0i64;
+        let got = e
+            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
+                held = held.max(alloc_meter::live());
+                Ok(())
+            })
+            .await;
+        alloc_meter::stop();
+        eprintln!("T63a-7 (a) held at the rows {held}, {got:?}");
+        if got.is_err() || held >= N as i64 {
+            failures.push(format!(
+                "(a) {held} bytes held at the rows, text {N}: {got:?}"
+            ));
+        }
+        // (b) the rows collected, 40,000 of them: with the text built
+        // before the watch, the peak is the rows', the text gone by then.
+        let many = || {
+            StubServer::start(Mode::Route {
+                prefix: "",
+                reply: paired_rows(10 * ROWS),
+                otherwise: paired_rows(10 * ROWS),
+            })
+        };
+        let budget = &budget;
+        let peak_with = |len: usize| {
+            let b = many();
+            async move {
+                let e = engine(&b).await;
+                let parts = e
+                    .charged(
+                        charged(
+                            &format!("SELECT 1 /* {} */", "x".repeat(len)),
+                            ChargeRule::Every,
+                        ),
+                        budget,
+                    )
+                    .expect("parts");
+                let (stmt, settings, mut meter) = parts;
+                alloc_meter::watch();
+                let got = e
+                    .fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+                    .await;
+                assert!(got.is_ok(), "{got:?}");
+                drop(got);
+                alloc_meter::stop()
+            }
+        };
+        let rows_only = peak_with(1).await;
+        let with_text = peak_with(N / 4).await;
+        eprintln!(
+            "T63a-7 (b) peak {with_text}, rows alone {rows_only}, text {}",
+            N / 4
+        );
+        if with_text > rows_only - (N / 8) as i64 {
+            failures.push(format!(
+                "(b) peak {with_text}: the text {} and the rows {rows_only} at once",
+                N / 4
+            ));
+        }
+        // (c) a lookup: its sent copy freed when its stream opens; the
+        // queued statement, built before the watch, is the caller's.
+        let lookup_peak = |len: usize| {
+            let b = many();
+            async move {
+                let e = engine(&b).await;
+                let stmt = Statement::for_test(
+                    &format!("SELECT 1 /* {} */", "x".repeat(len)),
+                    ReadShape::Series,
+                    None,
+                    Forms::One(Form::Lookup),
+                    LabelSource::Rows,
+                );
+                alloc_meter::watch();
+                let got = e.fetch_lookup::<PairedSampleRow>(&stmt).await;
+                assert!(got.is_ok(), "{got:?}");
+                drop(got);
+                alloc_meter::stop()
+            }
+        };
+        let rows_only = lookup_peak(1).await;
+        let with_text = lookup_peak(N / 4).await;
+        eprintln!(
+            "T63a-7 (c) peak {with_text}, rows alone {rows_only}, text {}",
+            N / 4
+        );
+        if with_text >= rows_only + (N / 8) as i64 {
+            failures.push(format!(
+                "(c) peak {with_text}: the copy {} and the rows {rows_only} at once",
+                N / 4
+            ));
+        }
+        assert!(failures.is_empty(), "T63a-7:\n{}", failures.join("\n"));
+    }
+
+    /// **T63a-4**: a statement is the size of a `String`, and no carrier is
+    /// larger than on 6.2b's head (1861af08).
+    #[test]
+    fn t63a_4_no_carrier_grows() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<Statement>(), size_of::<String>(), "Statement");
+        for (name, got, base) in [
+            ("SelectorFetchPlan", size_of::<SelectorFetchPlan>(), 120),
+            ("PendingPush", size_of::<PendingPush>(), 240),
+            ("RollupFetch", size_of::<RollupFetch>(), 168),
+            ("Again", size_of::<Again>(), 96),
+        ] {
+            assert!(got <= base, "{name}: {got} bytes, 6.2b's {base}");
+        }
+    }
+
+    /// **T63a-4** (futures): the charged entries' futures are no larger than
+    /// 6.2b's (e64aa37d, this toolchain, the test profile): a statement
+    /// borrowed inside one is kept in it to the end of its scope.
+    #[tokio::test]
+    async fn t63a_4_the_entries_futures_do_not_grow() {
+        use std::mem::size_of_val;
+        let a = StubServer::start(Mode::Code(60));
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(10);
+        let (stmt, settings, mut meter) = e
+            .charged(charged("S", ChargeRule::Every), &budget)
+            .expect("parts");
+        let f = e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter);
+        let charged_n = size_of_val(&f);
+        drop(f);
+        let (stmt, settings, mut meter) = e
+            .charged(charged("S", ChargeRule::Every), &budget)
+            .expect("parts");
+        let f = e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()));
+        let each_n = size_of_val(&f);
+        drop(f);
+        let stmt = Statement::for_test(
+            "S",
+            ReadShape::Series,
+            None,
+            Forms::One(Form::Lookup),
+            LabelSource::Rows,
+        );
+        let f = e.fetch_lookup::<super::super::rows::SeriesRow>(&stmt);
+        let lookup_n = size_of_val(&f);
+        drop(f);
+        eprintln!("T63a-4 futures: charged {charged_n}, each {each_n}, lookup {lookup_n}");
+        assert!(
+            charged_n <= 1_528 && each_n <= 1_416 && lookup_n <= 1_440,
+            "charged {charged_n} (base 1,528), each {each_n} (base 1,416), lookup {lookup_n} (base 1,440)"
+        );
+    }
+
+    /// **T63a-6**: the merged read charges each delivered copy and the
+    /// listed read each row, each by its own rule: over four rows each
+    /// delivered twice, the merged read is refused one copy past eight and
+    /// the listed read one row past four.
+    #[tokio::test]
+    async fn t63a_6_each_read_is_charged_by_its_own_rule() {
+        let a = StubServer::start(Mode::Route {
+            prefix: "",
+            reply: paired_rows(4),
+            otherwise: paired_rows(4),
+        });
+        let e = engine(&a).await;
+        async fn merged(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+            let stmt = charged("SELECT merged", ChargeRule::PerCopy);
+            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            let copies = meter.copy_charger()?;
+            e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
+                copies.charge()?;
+                copies.charge()
+            })
+            .await
+        }
+        async fn listed(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
+            let stmt = charged("SELECT listed", ChargeRule::Every);
+            let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
+            e.fetch_charged::<PairedSampleRow>(stmt, &settings, &mut meter)
+                .await
+                .map(|_| ())
+        }
+        let mut failures = Vec::new();
+        for (name, cap, ok) in [("merged", 8, true), ("merged", 7, false)] {
+            let budget = SampleBudget::new(cap);
+            let got = merged(&e, &budget).await;
+            if got.is_ok() != ok {
+                failures.push(format!("{name} at {cap}: {got:?}"));
+            }
+        }
+        for (name, cap, ok) in [("listed", 4, true), ("listed", 3, false)] {
+            let budget = SampleBudget::new(cap);
+            let got = listed(&e, &budget).await;
+            if got.is_ok() != ok {
+                failures.push(format!("{name} at {cap}: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T63a-6:\n{}", failures.join("\n"));
     }
 }
