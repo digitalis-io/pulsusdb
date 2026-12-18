@@ -160,7 +160,7 @@ impl IntoResponse for ApiError {
 /// | `ChError::Timeout` | 503 | `timeout` |
 /// | `ChError::Connect` | 503 | `unavailable` |
 /// | `ChError::Server { code: 159 }` (ClickHouse `TIMEOUT_EXCEEDED`, issue #471 M2) | 503 | `timeout` |
-/// | `ChError::{Io,Server(other),Decode,Config,InsertUncertain}` | 500 | `internal` |
+/// | `ChError::{Io,Server(other),Decode,Config,InsertUncertain,TableQueryTooLong}` | 500 | `internal` |
 /// | `PromqlError::Cancelled` (issue #93, unreachable in practice) | 503 | `timeout` |
 /// | `ApiError::Deadline` (issue #471 M2) | 503 | `timeout` |
 fn promql_error_parts(e: &PromqlError) -> (StatusCode, &'static str, String) {
@@ -260,7 +260,10 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => {
+            | ChError::NotSent
+            // Issue #989 step P3a: the caller checks the length before it
+            // chooses tables, so reaching this is the engine's defect.
+            | ChError::TableQueryTooLong { .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
             }
         },
@@ -427,6 +430,17 @@ mod tests {
             at: 0,
             detail: "a statement sent with another rule's meter",
         }
+    }
+
+    /// T-P3a-8 (issue #989 step P3a): a query too long to send with
+    /// external tables is the engine's defect, since the caller checks the
+    /// length before it chooses tables: 500 `internal`.
+    #[tokio::test]
+    async fn a_table_query_too_long_is_500_internal() {
+        let err = ReadError::Clickhouse(ChError::TableQueryTooLong { len: 1 });
+        let (status, json) = envelope(ApiError::Read(err)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(json["errorType"], "internal");
     }
 
     #[tokio::test]

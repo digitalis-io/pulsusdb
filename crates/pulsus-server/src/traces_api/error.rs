@@ -442,7 +442,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            | ChError::NotSent
+            // Issue #989 step P3a: the engine's defect, as in the PromQL API.
+            | ChError::TableQueryTooLong { .. } => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         },
     }
 }
@@ -693,6 +695,15 @@ mod tests {
     /// Issue #266: a connect failure keeps the 500 it had before the
     /// match became exhaustive. Re-routing it is a live wire change and
     /// is deliberately out of scope here.
+    /// T-P3a-8 (issue #989 step P3a): a query too long to send with
+    /// external tables is the engine's defect: 500.
+    #[tokio::test]
+    async fn a_table_query_too_long_maps_to_500() {
+        let err = ApiError::Read(ReadError::Clickhouse(ChError::TableQueryTooLong { len: 1 }));
+        let (status, _) = rendered(err).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     #[tokio::test]
     async fn read_clickhouse_connect_error_still_maps_to_500() {
         let err = ApiError::Read(ReadError::Clickhouse(ChError::Connect(

@@ -13,9 +13,26 @@ use std::{
 
 pub struct RequestBody(Inner);
 
+/// PulsusDB patch §8 (`PATCHES.md`): exactly two variants, so `Inner`
+/// stays at `Bytes`'s size: `Frames` is tagged by `Bytes`'s one spare value.
+/// A third variant here, or an unboxed `PartsState`, grows every request.
 enum Inner {
     Full(Bytes),
+    Frames(Frames),
+}
+
+/// A body sent as a run of frames.
+enum Frames {
     Chunked(mpsc::Receiver<Message>),
+    /// PulsusDB patch §8: a multipart request's frames, each its own
+    /// frame, in turn.
+    Parts(Box<PartsState>),
+}
+
+/// The frames still to send, and their total length.
+struct PartsState {
+    parts: std::vec::IntoIter<Bytes>,
+    remaining: u64,
 }
 
 enum Message {
@@ -28,10 +45,20 @@ impl RequestBody {
         Self(Inner::Full(Bytes::from(content)))
     }
 
+    /// PulsusDB patch §8: one frame per part, in order, none copied; the
+    /// size hint is exact.
+    pub(crate) fn parts(parts: Vec<Bytes>) -> Self {
+        let remaining = parts.iter().map(|p| p.len() as u64).sum();
+        Self(Inner::Frames(Frames::Parts(Box::new(PartsState {
+            parts: parts.into_iter(),
+            remaining,
+        }))))
+    }
+
     pub(crate) fn chunked() -> (ChunkSender, Self) {
         let (tx, rx) = mpsc::channel(0); // each sender gets a guaranteed slot
         let sender = ChunkSender(tx);
-        (sender, Self(Inner::Chunked(rx)))
+        (sender, Self(Inner::Frames(Frames::Chunked(rx))))
     }
 }
 
@@ -46,7 +73,7 @@ impl Body for RequestBody {
         match &mut self.get_mut().0 {
             Inner::Full(bytes) if bytes.is_empty() => Poll::Ready(None),
             Inner::Full(bytes) => Poll::Ready(Some(Ok(Frame::data(mem::take(bytes))))),
-            Inner::Chunked(rx) => match Pin::new(rx).poll_next(cx) {
+            Inner::Frames(Frames::Chunked(rx)) => match Pin::new(rx).poll_next(cx) {
                 Poll::Ready(Some(Message::Chunk(bytes))) => {
                     Poll::Ready(Some(Ok(Frame::data(bytes))))
                 }
@@ -54,20 +81,29 @@ impl Body for RequestBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
+            Inner::Frames(Frames::Parts(state)) => match state.parts.next() {
+                Some(bytes) => {
+                    state.remaining -= bytes.len() as u64;
+                    Poll::Ready(Some(Ok(Frame::data(bytes))))
+                }
+                None => Poll::Ready(None),
+            },
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match &self.0 {
             Inner::Full(bytes) => bytes.is_empty(),
-            Inner::Chunked(_) => false, // default `Body::is_end_stream()`
+            Inner::Frames(Frames::Chunked(_)) => false, // default `Body::is_end_stream()`
+            Inner::Frames(Frames::Parts(state)) => state.parts.len() == 0,
         }
     }
 
     fn size_hint(&self) -> SizeHint {
         match &self.0 {
             Inner::Full(bytes) => SizeHint::with_exact(bytes.len() as u64),
-            Inner::Chunked(_) => SizeHint::default(), // default `Body::size_hint()`
+            Inner::Frames(Frames::Chunked(_)) => SizeHint::default(), // default `Body::size_hint()`
+            Inner::Frames(Frames::Parts(state)) => SizeHint::with_exact(state.remaining),
         }
     }
 }
