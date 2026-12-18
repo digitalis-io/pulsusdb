@@ -911,6 +911,8 @@ pub(crate) mod tests {
         "metrics/rollup.rs: if super::promql_recent::Kind::of(p.step_ms) != super::promql_recent::Kind::Range {",
         "metrics/route.rs: (Some(lv), Some(width), Some(routes)) if planned.kind == Kind::Range => {",
         "metrics/route.rs: Some((lv, res)) if planned.kind == Kind::Instant => rollup::build_age_ms(lv, *res),",
+        // P3-cut: stage R's kind, carried to a level side.
+        "metrics/route.rs: range: planned.kind == Kind::Range,",
         "metrics/route.rs: if kind != Kind::Range",
     ];
     /// U2-10 (c): the lines of `metrics/` that read a step on 0fbee739; step
@@ -985,7 +987,6 @@ pub(crate) mod tests {
     /// statement R's runs carry the grid's point count in their charge rule,
     /// set in `stage_mem_push`; step 6.3a: bound by `render::grouped_by_mem`.
     const POINT_LINES: &[&str] = &[
-        "metrics/exec.rs: built: (node.grid().points > 1).then(|| {",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/render/mod.rs: grid_n: grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",

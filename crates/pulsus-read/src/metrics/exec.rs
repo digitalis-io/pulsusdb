@@ -1494,6 +1494,8 @@ impl MetricsEngine {
         let arms = &route.arms;
         // Issue #836: the shard count a level's built point is taken over.
         let shards = route.shards;
+        // P3-cut: whether a level side reports its built point.
+        let range_grid = route.range;
         let read_window =
             |sel: &SelectorSpec, p: &pulsus_promql::PlanParams, until: Option<i64>| {
                 routed_window(route, sel, p, until)
@@ -1820,7 +1822,7 @@ impl MetricsEngine {
                         window,
                         &plan_params,
                         scope,
-                        shards,
+                        (shards, range_grid),
                         explain.as_deref_mut(),
                     );
                     self.stage_pushed_node(
@@ -1863,7 +1865,7 @@ impl MetricsEngine {
                         window,
                         &plan_params,
                         scope,
-                        shards,
+                        (shards, range_grid),
                         explain.as_deref_mut(),
                     );
                     joined
@@ -2172,12 +2174,18 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again: node_again,
+                built: node_built,
             } = result
             else {
                 kept.push(result);
                 continue;
             };
             let Some((declined, note)) = reason else {
+                // P3-cut: a kept node's observed point, folded as a routed
+                // read's (a pushed selector has no offset and no `@`).
+                if let Some(b) = node_built {
+                    built = Some(built.map_or(b, |x: i64| x.min(b)));
+                }
                 // Issue #810 (D6): a level side marks the answer `rollup`
                 // whatever rows it returned.
                 if let Some(e) = explain.as_mut() {
@@ -2200,6 +2208,7 @@ impl MetricsEngine {
                     drop_name,
                     level_sides: Vec::new(),
                     again: Vec::new(),
+                    built: None,
                 });
                 continue;
             };
@@ -2569,7 +2578,7 @@ impl MetricsEngine {
         window: DataWindow,
         plan_params: &pulsus_promql::PlanParams,
         scope: &HistScope,
-        shards: u32,
+        (shards, range_grid): (u32, bool),
         mut explain: Option<&mut PlanExplain>,
     ) -> PushSide {
         let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
@@ -2654,6 +2663,7 @@ impl MetricsEngine {
             res_ms: route.res_ms,
             window: (lower_excl, upper_incl),
             shards,
+            range: range_grid,
         };
         PushSide {
             selector: selector_id,
@@ -2802,6 +2812,7 @@ impl MetricsEngine {
                     drop_name: true,
                     level_sides: Vec::new(),
                     again: Vec::new(),
+                    level_lo: None,
                 });
             }
         }
@@ -2864,6 +2875,7 @@ impl MetricsEngine {
             drop_name,
             level_sides: Vec::new(),
             again: Vec::new(),
+            level_lo: None,
         });
     }
 
@@ -3310,32 +3322,32 @@ impl MetricsEngine {
         // (`len >= cap` over its escaped text) declines the node; every
         // selector takes today's route.
         let too_large = |sql: &str| !limits.fits_text(sql);
-        let decline = |explain: Option<&mut PlanExplain>| {
+        // The one decline: its explain entry; the caller returns the
+        // node's sides, so each takes today's route.
+        let decline = |explain: Option<&mut PlanExplain>, (reason, note): (&str, &str)| {
             if let Some(e) = explain {
                 e.push(
                     "pushed_aggregate",
-                    "declined: StatementTooLarge".to_string(),
-                    Some(
-                        "issue #18: a statement of this node would pass the query text cap; \
-                         the node takes today's route"
-                            .to_string(),
-                    ),
+                    reason.to_string(),
+                    Some(note.to_string()),
                 );
             }
         };
-        let decline_split = |explain: Option<&mut PlanExplain>| {
-            if let Some(e) = explain {
-                e.push(
-                    "pushed_aggregate",
-                    "declined: SplitListedMembers".to_string(),
-                    Some(
-                        "issue #904: the node lists too many members to push it split into \
-                         several statements; the node takes today's route"
-                            .to_string(),
-                    ),
-                );
-            }
-        };
+        const TOO_LARGE: (&str, &str) = (
+            "declined: StatementTooLarge",
+            "issue #18: a statement of this node would pass the query text cap; \
+             the node takes today's route",
+        );
+        const SPLIT: (&str, &str) = (
+            "declined: SplitListedMembers",
+            "issue #904: the node lists too many members to push it split into \
+             several statements; the node takes today's route",
+        );
+        const NO_SERIES: (&str, &str) = (
+            "declined: NoSeriesListed",
+            "P3-cut: the node's sides list no series, so no statement observes \
+             its levels' built point; each side takes today's route",
+        );
         // Addendum r6: the node's statements count its `Level` sides'
         // series as they name them, and the other routed selectors the
         // label cache lists, those dropped from a statement that would pass
@@ -3371,7 +3383,19 @@ impl MetricsEngine {
                     > super::grouped::LISTED_SPLIT_SERIES_STEPS
             })
         {
-            decline_split(explain);
+            decline(explain, SPLIT);
+            return Ok(Some(node.sides));
+        }
+        // P3-cut: with a level side on a range grid, the least window start
+        // of those sides, the node's point when its scan sees no run row.
+        let level_lo = sides
+            .iter()
+            .filter_map(|s| s.level.as_ref().filter(|l| l.range).map(|l| l.window.0))
+            .min();
+        // P3-cut: such a node whose sides list no series sends nothing that
+        // would observe its point; its sides take their routed reads.
+        if listed == Some(0) && level_lo.is_some() {
+            decline(explain, NO_SERIES);
             return Ok(Some(node.sides));
         }
         let sql = if listed == Some(0) {
@@ -3394,7 +3418,7 @@ impl MetricsEngine {
                 stmt = render(without.as_deref());
             }
             if too_large(stmt.sql()) {
-                decline(explain);
+                decline(explain, TOO_LARGE);
                 return Ok(Some(node.sides));
             }
             if let Some(e) = explain.as_mut() {
@@ -3456,6 +3480,7 @@ impl MetricsEngine {
             drop_name,
             level_sides,
             again,
+            level_lo,
         });
         Ok(None)
     }
@@ -3495,12 +3520,11 @@ impl MetricsEngine {
                             res_ms: l.res_ms,
                             served: (l.window.0, grid_end.min(l.window.1)),
                             // Issue #836: on a range grid, no step after the
-                            // side's built point.
-                            built: (node.grid().points > 1).then(|| {
-                                super::render::grouped::BuiltCut {
-                                    shard: render::routed::shard_expr(self.config.distributed),
-                                    shards: l.shards,
-                                }
+                            // side's built point; P3-cut: stage R's kind, so
+                            // a one-point range grid reads it too.
+                            built: l.range.then(|| super::render::grouped::BuiltCut {
+                                shard: render::routed::shard_expr(self.config.distributed),
+                                shards: l.shards,
                             }),
                             markers_hi: l.window.1,
                         }),
@@ -3827,6 +3851,7 @@ impl MetricsEngine {
                 drop_name,
                 level_sides,
                 again,
+                level_lo,
             } => {
                 // Issue #904 part 3: the node's one statement, which nests
                 // the series tables, so it carries `series_read_settings`.
@@ -3843,6 +3868,7 @@ impl MetricsEngine {
                         drop_name,
                         level_sides,
                         again,
+                        built: None,
                     });
                 };
                 // Issue #989 step 6.3a: the statement's own rule says
@@ -3894,6 +3920,8 @@ impl MetricsEngine {
                         read
                     }
                 };
+                // P3-cut: the point the statement's scan observed.
+                let built = level_lo.map(|lo| super::grouped::observed(read.built(), lo));
                 Ok(PushResult::Range {
                     self_pos,
                     push,
@@ -3902,6 +3930,7 @@ impl MetricsEngine {
                     drop_name,
                     level_sides,
                     again,
+                    built,
                 })
             }
         }
@@ -5525,6 +5554,9 @@ pub(super) struct LevelSide {
     window: (i64, i64),
     /// Issue #836: the shard count its built point is taken over.
     shards: u32,
+    /// P3-cut: the grid is a range grid (stage R's kind), so the side reads
+    /// and reports its built point.
+    range: bool,
 }
 
 /// One side of a [`NodePlan`], in side order.
@@ -5560,6 +5592,9 @@ enum PendingPush {
         /// Addendum r6: with a `Level` side, how each `Raw` side is read
         /// again raw.
         again: Vec<(SelectorId, Again)>,
+        /// P3-cut: with a `Level` side on a range grid, the least window
+        /// start of those sides; `None` otherwise.
+        level_lo: Option<i64>,
     },
     /// Issue #904 part 6: a shape-B node over a selector with no metric
     /// name, as one statement that reads its runs.
@@ -5589,6 +5624,9 @@ enum PushResult {
         /// The node's `Level` sides.
         level_sides: Vec<SelectorId>,
         again: Vec<(SelectorId, Again)>,
+        /// P3-cut: the built point the node's statement observed, for a
+        /// node with a `Level` side on a range grid.
+        built: Option<i64>,
     },
 }
 

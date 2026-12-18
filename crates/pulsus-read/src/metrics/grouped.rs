@@ -918,6 +918,8 @@ pub fn push_from_mem(
 /// sentinels, or a value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RangeClass {
+    /// P3-cut: a level statement's carrier, the built point its scan saw.
+    Built(i64),
     HistSentinel,
     HistNSentinel,
     /// The series count, as a whole number.
@@ -928,7 +930,10 @@ pub enum RangeClass {
 
 /// A range row's class, by its key, in the order `push_plain` tested them.
 pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    if is_histogram_sentinel(&row.gid) {
+    if is_built_sentinel(&row.gid) {
+        // A point in milliseconds, written as a whole Float64.
+        RangeClass::Built(row.agg.unwrap_or(0.0) as i64)
+    } else if is_histogram_sentinel(&row.gid) {
         RangeClass::HistSentinel
     } else if is_hist_n_sentinel(&row.gid) {
         RangeClass::HistNSentinel
@@ -949,6 +954,9 @@ pub enum KeyedClass {
     Key,
     /// Arm 0: a data cell.
     Cell,
+    /// P3-cut: the carrier, a sentinel arm keyed
+    /// [`super::render::grouped::BUILT_SENTINEL_KEY`], read as a plain row.
+    Carrier,
     /// Any other arm: a sentinel, read as a plain row.
     Plain,
 }
@@ -958,8 +966,15 @@ pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
     match row.arm {
         2 => KeyedClass::Key,
         0 => KeyedClass::Cell,
+        _ if is_built_sentinel(&row.gid) => KeyedClass::Carrier,
         _ => KeyedClass::Plain,
     }
+}
+
+/// P3-cut: whether a row is a level statement's carrier,
+/// [`super::render::grouped::BUILT_SENTINEL_KEY`].
+pub fn is_built_sentinel(gid: &[(String, String)]) -> bool {
+    matches!(gid, [(k, v)] if k.is_empty() && v == "built")
 }
 
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
@@ -996,6 +1011,8 @@ pub struct RangeRows {
     histograms: f64,
     hist_n: f64,
     matched: bool,
+    /// P3-cut: the least point of the carrier rows that came.
+    built: Option<i64>,
     /// A data row came with no value: refused when the node is read.
     null_agg: bool,
 }
@@ -1012,6 +1029,7 @@ impl RangeRows {
     /// already taken ([`range_class`]).
     pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, class: RangeClass) {
         match class {
+            RangeClass::Built(b) => self.built = Some(self.built.map_or(b, |x| x.min(b))),
             RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
             RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
             RangeClass::SeriesSentinel(_) => {}
@@ -1060,11 +1078,13 @@ impl RangeRows {
                 }),
                 None => self.null_agg = true,
             },
-            KeyedClass::Plain => self.push_plain(super::grouped_rows::RangeAggRow {
-                gid: row.gid,
-                gi: row.gi,
-                agg: row.agg,
-            }),
+            KeyedClass::Carrier | KeyedClass::Plain => {
+                self.push_plain(super::grouped_rows::RangeAggRow {
+                    gid: row.gid,
+                    gi: row.gi,
+                    agg: row.agg,
+                })
+            }
         }
     }
 
@@ -1095,7 +1115,7 @@ impl RangeRows {
 
     /// P3-cut: the least built point of the carrier rows that came, if any.
     pub fn built(&self) -> Option<i64> {
-        None
+        self.built
     }
 
     /// Whether a step raised the vector match's error (part 5, F12).
@@ -1116,8 +1136,7 @@ impl RangeRows {
 /// P3-cut: the built point a level statement that ran reports: its
 /// carrier's point, else `lo`, because its scan saw no run row.
 pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
-    let _ = (carrier, lo);
-    0
+    carrier.unwrap_or(lo)
 }
 
 /// Issue #989 step 1 (the OOM fix): the node from compact rows, the one

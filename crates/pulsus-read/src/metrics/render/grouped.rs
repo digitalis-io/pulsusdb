@@ -1084,8 +1084,58 @@ pub const BUILT_SENTINEL_KEY: &str = "CAST([('', 'built')], 'Array(Tuple(String,
 /// rows: each `shard`'s newest `time`, the least over `shards` shards, `lo`
 /// when a shard has none. The only built-point text.
 pub fn built_point_sql(shard: &str, time: &str, shards: u32, lo: i64) -> String {
-    let _ = (shard, time, shards, lo);
-    String::new()
+    format!(
+        "if(length(maxMap([{shard}], [{time}]).1) < {shards}, toInt64({lo}), arrayMin(maxMap([{shard}], [{time}]).2))"
+    )
+}
+
+/// P3-cut: whether a side carries its built point out of its statement: a
+/// level side whose point is read, on a range grid.
+pub fn carries(side: &SideSql<'_>) -> bool {
+    side.level.is_some_and(|l| l.built.is_some())
+}
+
+/// P3-cut: `[x, y][(c) + 1]`: `y` on the carrier row (`c`), `x` on every
+/// other. Both are computed on every row, as the `avg` readout's pick.
+fn pick<'a>(x: &'a str, y: &'a str, c: &'a str) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |f| write!(f, "[{x}, {y}][({c}) + 1]"))
+}
+
+/// P3-cut: the carrier row's test, its grid index past the last step.
+const CARRIER_GI: &str = "gi = grid_n";
+
+/// P3-cut: a join row that holds a side's carrier.
+const JOIN_CARRIER: &str = "(l.gi = grid_n OR r.gi = grid_n)";
+
+/// P3-cut: a member join's group key, or the carrier's key on the carrier
+/// row.
+fn carrier_key(key: &str, carrier: bool) -> impl std::fmt::Display + '_ {
+    std::fmt::from_fn(move |f| {
+        if carrier {
+            write!(f, "if(s.{CARRIER_GI}, {BUILT_SENTINEL_KEY}, {key})")
+        } else {
+            f.write_str(key)
+        }
+    })
+}
+
+/// P3-cut: a side's members join. With a carrier, a left join that passes
+/// the carrier row unmatched and no other (every member's rank is at least
+/// 1); otherwise the inner join.
+fn members_join<'a>(members: &'a str, carrier: bool, pad: &'a str) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |f| {
+        if carrier {
+            write!(
+                f,
+                "LEFT JOIN (\n{members}\n{pad}) AS m USING (fingerprint)\n{pad}WHERE s.{CARRIER_GI} OR m.rank != 0"
+            )
+        } else {
+            write!(
+                f,
+                "INNER JOIN (\n{members}\n{pad}) AS m USING (fingerprint)"
+            )
+        }
+    })
 }
 
 /// Issue #836: how a level side's built point is read: the expression
@@ -1209,38 +1259,45 @@ fn level_scan(
     let lit = TenantLit::of(tenant);
     let r = table_read(level.table, None, &lit);
     let filter = member(Col::Fp, series.set()).global();
+    // P3-cut: with a built point the run rows' group is kept, its carrier.
+    let keep = if level.built.is_some() {
+        "t_last > 0 OR fingerprint = 0"
+    } else {
+        "t_last > 0"
+    };
     let e = format!(
         "arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
-    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e"
+    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), {keep})) AS e"
     );
     // Issue #836: the scan also returns the level's run rows overlapping the
-    // window, so the replica answering a shard's rows answers its built
-    // point: each shard's newest run-row end, the minimum over the shards,
-    // `lo` when a shard has none; every row carries it.
+    // fetch window, so the replica answering a shard's rows answers its
+    // built point: each shard's newest run-row end, the minimum over the
+    // shards, `lo` when a shard has none; every row carries it. P3-cut: the
+    // run rows' group (fingerprint 0) is kept, the carrier of the point.
     match level.built {
-        Some(BuiltCut { shard, shards }) => sql_text(format_args!(
-            "SELECT fingerprint, e, built FROM (
+        Some(BuiltCut { shard, shards }) => {
+            let point = built_point_sql("shard", "t_end", shards, lo);
+            let markers_hi = level.markers_hi;
+            sql_text(format_args!(
+                "SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
 SELECT fingerprint, {e},
-  if(fingerprint = 0,
-     if(length(arrayDistinct(groupArray(shard))) < {shards}, toInt64({lo}),
-        arrayMin(arrayMap(h -> arrayMax(arrayFilter((e, k) -> k = h, groupArray(t_end), groupArray(shard))),
-                          arrayDistinct(groupArray(shard))))),
-     NULL) AS b0
+  if(fingerprint = 0, {point}, NULL) AS b0
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
   FROM {from}
   WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
-     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
+     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {markers_hi} AND hist_n = 0
 )
 GROUP BY fingerprint
 )
 )
-WHERE fingerprint != 0 AND notEmpty(e)",
-            from = r.from(),
-            org = r.org(),
-        )),
+WHERE fingerprint = 0 OR notEmpty(e)",
+                from = r.from(),
+                org = r.org(),
+            ))
+        }
         None => sql_text(format_args!(
             "SELECT fingerprint, {e}
 FROM {from}
@@ -1268,8 +1325,14 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
     let range = side.range_ms.to_string();
     let res = level.res_ms;
     let scan = level_scan(side.tenant, &side.series, level, &range);
-    let (b, cut) = if level.built.is_some() {
-        (" built,", "\n  WHERE grid_start + gi * grid_step <= built")
+    // P3-cut: with a built point, the run rows' group gives one row at
+    // `gi = grid_n`, never a step, whose value is the point.
+    let carry = level.built.is_some();
+    let (b, cut) = if carry {
+        (
+            " built,",
+            "\n  WHERE gi = grid_n OR grid_start + gi * grid_step <= built",
+        )
     } else {
         ("", "")
     };
@@ -1302,12 +1365,34 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
             .collect::<Vec<_>>()
             .join(",\n")
     };
+    let mut second = second;
+    if carry {
+        let last = second.pop().expect("a value line");
+        let v = last.strip_suffix(" AS v").expect("the value line names v");
+        second.push(format!("{} AS v", pick(v, "toFloat64(built)", CARRIER_GI)));
+    }
     let (first, second) = (indent(first), indent(second));
+    let zip = "arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
+        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
+                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
+        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),
+                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),
+        range(grid_n)))";
+    let st = std::fmt::from_fn(|f| {
+        if carry {
+            write!(
+                f,
+                "if(fingerprint = 0, [((toUInt32(0), toInt64(0), 0.), (toUInt32(0), toInt64(0), 0.), grid_n)], {zip})"
+            )
+        } else {
+            f.write_str(zip)
+        }
+    });
     format!(
         "SELECT fingerprint, gi,
 {second}
 FROM (
-  SELECT fingerprint, gi, i_f, t_f, y_f, i_l, t_l, y_l,
+  SELECT fingerprint,{b} gi, i_f, t_f, y_f, i_l, t_l, y_l,
     if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,
     if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,
 {first}
@@ -1317,12 +1402,7 @@ FROM (
     FROM (
       SELECT fingerprint,{b}
 {rows}
-      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(
-        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),
-                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),
-        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),
-                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),
-        range(grid_n)))) AS st
+      arrayJoin({st}) AS st
       FROM (
       SELECT fingerprint,{b} e,
       arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,
@@ -1452,6 +1532,7 @@ pub const HIST_N_SENTINEL_KEY: &str = "CAST([('', 'hist_n')], 'Array(Tuple(Strin
 /// rank, gi, v`; the sentinel row carries the histogram count of
 /// `sentinel_where`. Issue #810: with `counts.hist_parts`, `hist_n` and
 /// its row. Both counts read `hist_samples_table` for `tenant`.
+#[allow(clippy::too_many_arguments)]
 fn aggregate_over(
     tenant: &Tenant,
     grid: Grid,
@@ -1460,6 +1541,7 @@ fn aggregate_over(
     hist_samples_table: &str,
     sentinel_where: &str,
     counts: &Counts<'_>,
+    carrier: bool,
 ) -> String {
     aggregate_over_with(
         tenant,
@@ -1470,6 +1552,21 @@ fn aggregate_over(
         sentinel_where,
         counts,
         None,
+        carrier,
+    )
+}
+
+/// P3-cut: the fold's readout, and with a carrier, on the carrier's group
+/// (`gi = grid_n`) the least point its rows carry, never the op's fold.
+fn agg_with_carrier(op: RangeAggOp, carrier: bool) -> String {
+    let agg = range_agg_expression(op);
+    if !carrier {
+        return agg;
+    }
+    let agg0 = agg.strip_suffix(" AS agg").expect("the readout names agg");
+    format!(
+        "{agg0} AS agg0,\n  {} AS agg",
+        pick("agg0", "arrayMin(vs)", CARRIER_GI)
     )
 }
 
@@ -1485,6 +1582,7 @@ fn aggregate_over_with(
     sentinel_where: &str,
     counts: &Counts<'_>,
     ids: Option<&str>,
+    carrier: bool,
 ) -> String {
     let Grid {
         start_ms,
@@ -1492,7 +1590,7 @@ fn aggregate_over_with(
         points,
         ..
     } = grid;
-    let agg = range_agg_expression(op);
+    let agg = agg_with_carrier(op, carrier);
     let mut with = format!("{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n");
     if let Some(ids) = ids {
         with.push_str(&format!(",\n     {ids}"));
@@ -1630,19 +1728,18 @@ pub fn level_aggregate_statement(
     counts: &Counts<'_>,
     ids_once: bool,
 ) -> Rendered {
+    let carrier = carries(side);
     if !ids_once {
-        let inner = format!(
+        let inner = sql_text(format_args!(
             "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
 {}
     ) AS s
-    INNER JOIN (
-{}
-    ) AS m USING (fingerprint)",
-            group_key_over(grouping, "m.kv"),
+    {}",
+            carrier_key(&group_key_over(grouping, "m.kv"), carrier),
             series_steps(side, grid),
-            members(side)
-        );
+            members_join(&members(side), carrier, "    ")
+        ));
         let sentinel = hist_window(side.window, &side.series, Layout::Line);
         return Rendered::plain(aggregate_over(
             side.tenant,
@@ -1652,6 +1749,7 @@ pub fn level_aggregate_statement(
             hist_samples_table,
             &sentinel,
             counts,
+            carrier,
         ));
     }
     // Issue #983: the side's IDs once, as `level_ids`; every filter reads
@@ -1695,23 +1793,21 @@ pub fn level_aggregate_statement(
     FROM (
 {}
     ) AS s",
-            group_key_over(None, "m.kv"),
+            carrier_key(&group_key_over(None, "m.kv"), carrier),
             series_steps(&named, grid)
         ),
         // The join over the side's own members: a listed side's read
         // `level_ids`, and an ID-statement side's keep its own lookup.
-        Some(_) => format!(
+        Some(_) => sql_text(format_args!(
             "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
 {}
     ) AS s
-    INNER JOIN (
-{}
-    ) AS m USING (fingerprint)",
-            group_key_over(grouping, "m.kv"),
+    {}",
+            carrier_key(&group_key_over(grouping, "m.kv"), carrier),
             series_steps(&named, grid),
-            members(side)
-        ),
+            members_join(&members(side), carrier, "    ")
+        )),
     };
     let sentinel = hist_window(side.window, &named.series, Layout::Line);
     Rendered::plain(aggregate_over_with(
@@ -1723,6 +1819,7 @@ pub fn level_aggregate_statement(
         &sentinel,
         counts,
         Some(&ids),
+        carrier,
     ))
 }
 
@@ -1775,17 +1872,30 @@ fn keyed_level_fetch(
             scope(Some(&ch_string(side.metric_name)), Set::LevelIds, None),
         ))
     };
-    let inner = format!(
+    let carrier = carries(side);
+    let inner = sql_text(format_args!(
         "    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
 {}
     ) AS s
-    INNER JOIN (
-{members}
-    ) AS m USING (fingerprint)",
-        series_steps(named, grid)
-    );
-    let agg = range_agg_expression(op);
+    {}",
+        series_steps(named, grid),
+        members_join(&members, carrier, "    ")
+    ));
+    let agg = agg_with_carrier(op, carrier);
+    // P3-cut: the carrier's group is read as a sentinel, arm 1, its key
+    // the carrier's.
+    let cells = std::fmt::from_fn(|f| {
+        const NO_KEY: &str = "CAST([], 'Array(Tuple(String, String))')";
+        if carrier {
+            write!(
+                f,
+                "toUInt8({CARRIER_GI}) AS arm, gx, if({CARRIER_GI}, {BUILT_SENTINEL_KEY}, {NO_KEY}) AS gid"
+            )
+        } else {
+            write!(f, "toUInt8(0) AS arm, gx, {NO_KEY} AS gid")
+        }
+    });
     let mut with = format!(
         "{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\n     {ids}"
     );
@@ -1805,7 +1915,7 @@ fn keyed_level_fetch(
     let h = table_read(hist_samples_table, None, &lit);
     sql_text(format_args!(
         "WITH {with}
-SELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (
+SELECT {cells}, gi, agg FROM (
 SELECT gx, gi,
 {agg}
 FROM (
@@ -1974,7 +2084,42 @@ pub fn match_aggregate_fetch(
         "if(length(one) = 1, arrayMap(x -> ({gkey}, x.1, {val}), arrayFilter(x -> {keep}, many)), \
          CAST([], 'Array(Tuple(Array(Tuple(String, String)), UInt64, Float64))'))"
     );
-    let inner = format!(
+    // P3-cut: a level side's carrier keeps its own signature, the carrier's
+    // key, so the two sides' carriers meet in one group and give one row,
+    // the least of their points.
+    let carrier = carries(many) || carries(one);
+    let side_rows = |k: u8, side: &SideSql<'_>, sig: String, steps: String, members: String| {
+        let c = carries(side);
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "            SELECT toUInt8({k}) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
+            FROM (
+{steps}
+            ) AS s
+            {}",
+                carrier_key(&sig, c),
+                members_join(&members, c, "            ")
+            )
+        })
+    };
+    let pairs = std::fmt::from_fn(|f| {
+        if carrier {
+            write!(
+                f,
+                "if({CARRIER_GI}, [({BUILT_SENTINEL_KEY}, toUInt64(0), least(if(notEmpty(many), many[1].2, one[1].2), if(notEmpty(one), one[1].2, many[1].2)))], "
+            )?;
+        }
+        write!(
+            f,
+            "if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out})"
+        )?;
+        if carrier {
+            f.write_str(")")?;
+        }
+        Ok(())
+    });
+    let inner = sql_text(format_args!(
         "    SELECT o.1 AS gid, o.2 AS rank, gi, o.3 AS v
     FROM (
       SELECT gi, sig, many, one, any_many, {bad} AS bad
@@ -1985,34 +2130,30 @@ pub fn match_aggregate_fetch(
             groupArrayIf((rank, v, kv), side = 0) AS many,
             groupArrayIf((rank, v, kv), side = 1) AS one
           FROM (
-            SELECT toUInt8(0) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
-            FROM (
 {}
-            ) AS s
-            INNER JOIN (
-{}
-            ) AS m USING (fingerprint)
             UNION ALL
-            SELECT toUInt8(1) AS side, s.gi AS gi, m.rank AS rank, s.v AS v, m.kv AS kv, {} AS sig
-            FROM (
 {}
-            ) AS s
-            INNER JOIN (
-{}
-            ) AS m USING (fingerprint)
           )
           GROUP BY sig, gi
         )
       )
     )
-    ARRAY JOIN if(bad, [({MATCH_SENTINEL_KEY}, toUInt64(0), nan)], {out}) AS o",
-        sig(many.metric_name),
-        series_steps(many, grid),
-        members(many),
-        sig(one.metric_name),
-        series_steps(one, grid),
-        members(one),
-    );
+    ARRAY JOIN {pairs} AS o",
+        side_rows(
+            0,
+            many,
+            sig(many.metric_name),
+            series_steps(many, grid),
+            members(many)
+        ),
+        side_rows(
+            1,
+            one,
+            sig(one.metric_name),
+            series_steps(one, grid),
+            members(one)
+        ),
+    ));
     // S3b's histogram condition, its sides in written order.
     let (lhs, rhs) = if right { (one, many) } else { (many, one) };
     let sentinel = sides_histograms(lhs, rhs);
@@ -2024,6 +2165,7 @@ pub fn match_aggregate_fetch(
         hist_samples_table,
         &sentinel,
         counts,
+        carrier,
     )
 }
 
@@ -2077,12 +2219,45 @@ pub fn join_aggregate_fetch(
             "arrayFilter(k -> k.2 != '', lm.kv)",
         ),
     };
-    let inner = format!(
-        "    SELECT p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v
+    // P3-cut: with a level side's carrier, the sides' joins keep it. Its row
+    // has no pair (`p.rank = 0`), so the left join passes it and the full
+    // join meets it with the other side's carrier, if any (both are
+    // fingerprint 0 at `gi = grid_n`); every other row keeps today's test.
+    let carrier = carries(lhs) || carries(rhs);
+    let (left, full, filter) = if carrier {
+        let op = std::fmt::from_fn(|f| match cmp {
+            Some(op) if !bool_modifier => write!(f, " AND l.v {op} r.v"),
+            _ => Ok(()),
+        });
+        (
+            "LEFT JOIN",
+            "FULL JOIN",
+            format!("\n    WHERE {JOIN_CARRIER} OR p.rank != 0 AND r.fingerprint = p.rfp{op}"),
+        )
+    } else {
+        ("INNER JOIN", "INNER JOIN", filter)
+    };
+    // The carrier's value: the least of the sides' carriers present.
+    let carried = carrier.then(|| {
+        pick(
+            &val,
+            "least(if(l.gi = grid_n, l.v, r.v), if(r.gi = grid_n, r.v, l.v))",
+            JOIN_CARRIER,
+        )
+    });
+    let head = std::fmt::from_fn(|f| match &carried {
+        Some(v) => write!(
+            f,
+            "if({JOIN_CARRIER}, {BUILT_SENTINEL_KEY}, p.gkey) AS gid, p.rank AS rank, if({JOIN_CARRIER}, grid_n, l.gi) AS gi, {v} AS v"
+        ),
+        None => write!(f, "p.gkey AS gid, p.rank AS rank, l.gi AS gi, {val} AS v"),
+    });
+    let inner = sql_text(format_args!(
+        "    SELECT {head}
     FROM (
 {}
     ) AS l
-    INNER JOIN (
+    {left} (
       SELECT lm.fingerprint AS lfp, rm.fingerprint AS rfp, lm.rank AS rank, {} AS gkey
       FROM (
 {}
@@ -2091,7 +2266,7 @@ pub fn join_aggregate_fetch(
 {}
       ) AS rm ON lm.kv = rm.kv
     ) AS p ON l.fingerprint = p.lfp
-    INNER JOIN (
+    {full} (
 {}
     ) AS r ON r.fingerprint = p.rfp AND r.gi = l.gi{filter}",
         series_steps(lhs, grid),
@@ -2099,7 +2274,7 @@ pub fn join_aggregate_fetch(
         members(lhs),
         members(rhs),
         series_steps(rhs, grid),
-    );
+    ));
     let sentinel = sides_histograms(lhs, rhs);
     aggregate_over(
         lhs.tenant,
@@ -2109,6 +2284,7 @@ pub fn join_aggregate_fetch(
         hist_samples_table,
         &sentinel,
         counts,
+        carrier,
     )
 }
 
@@ -3536,6 +3712,7 @@ mod tests {
                 "metric_hist_samples",
                 &sentinel,
                 &Counts::default(),
+                false,
             );
             assert_eq!(
                 match_aggregate_fetch(
@@ -4429,14 +4606,16 @@ UNION ALL
 
     /// **T-Pcut-3**: every builder over level and raw sides, on a range grid
     /// and an instant one. A level side on a range grid carries its point:
-    /// the carrier key, and [`built_point_sql`] once per such side, the only
-    /// built-point text (no `arrayDistinct(groupArray(shard))`). Every
+    /// the carrier key, and [`built_point_sql`] and the cut after the point
+    /// once per such side, the only built-point text (no
+    /// `arrayDistinct(groupArray(shard))`). Every
     /// statement with no such side is byte for byte the base's.
     #[test]
     fn t_pcut_3_a_level_side_on_a_range_grid_carries_its_point() {
         use sha2::Digest;
         let lo = t11_level().served.0;
-        let point = built_point_sql("_shard_num", "t_end", 2, lo);
+        // The scan names each row's shard `shard`.
+        let point = built_point_sql("shard", "t_end", 2, lo);
         let mut failures = Vec::new();
         let mut digests = Vec::new();
         for (label, sql, carried) in t_pcut_3_statements() {
@@ -4453,6 +4632,14 @@ UNION ALL
                 }
                 if !sql.contains(BUILT_SENTINEL_KEY) {
                     failures.push(format!("{label}: no carrier key"));
+                }
+                // Each side's steps after its point are cut, its carrier kept.
+                let cut = "WHERE gi = grid_n OR grid_start + gi * grid_step <= built";
+                if sql.matches(cut).count() != carried {
+                    failures.push(format!(
+                        "{label}: the cut {} times",
+                        sql.matches(cut).count()
+                    ));
                 }
                 if sql.contains("arrayDistinct(groupArray(shard))") {
                     failures.push(format!("{label}: a second built-point text"));

@@ -310,10 +310,12 @@ impl Metered for KeyedAggRow {
     type Class = super::grouped::KeyedClass;
     fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
         match meter.rule {
-            // A key row, as a label row, is not charged.
+            // A key row, as a label row, is not charged; nor is the
+            // carrier (P3-cut).
             ChargeRule::KeyedValues => {
+                use super::grouped::KeyedClass;
                 let class = super::grouped::keyed_class(self);
-                if class != super::grouped::KeyedClass::Key {
+                if !matches!(class, KeyedClass::Key | KeyedClass::Carrier) {
                     meter
                         .budget
                         .charge_one()
@@ -331,13 +333,16 @@ impl Metered for RangeAggRow {
     fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
         use super::grouped::{RangeClass, range_class};
         match meter.rule {
-            // The base charges before it looks at the key.
+            // Every row but the carrier (P3-cut), which no evaluator reads.
             ChargeRule::Every => {
-                meter
-                    .budget
-                    .charge_one()
-                    .map_err(ReadError::QueryTooBroad)?;
-                Ok(range_class(self))
+                let class = range_class(self);
+                if !matches!(class, RangeClass::Built(_)) {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
+                }
+                Ok(class)
             }
             // Statement R's range rows: each data row once; the histogram
             // count once both sentinels are in, and only when
@@ -368,6 +373,7 @@ impl Metered for RangeAggRow {
                             meter.hist_waiting = true;
                         }
                     }
+                    RangeClass::Built(_) => {}
                     _ => meter
                         .budget
                         .charge_one()
