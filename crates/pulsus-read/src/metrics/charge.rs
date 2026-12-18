@@ -791,7 +791,7 @@ mod tests {
             })
         };
         for (name, lines) in &files {
-            if name == "charge.rs" {
+            if name == "charge.rs" || name == "render/mod.rs" {
                 continue;
             }
             for l in lines {

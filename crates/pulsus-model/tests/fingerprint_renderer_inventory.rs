@@ -14,9 +14,10 @@
 //! function that forwards a slice. The predicate that does separate them
 //! is about the type rather than the count:
 //!
-//! > In `logql/sql.rs`, `logql/predicate.rs`, `metrics/sample_sql.rs`,
-//! > `metrics/sql.rs` and `metrics/grouped_sql.rs`, no function
-//! > parameter's type mentions `Fingerprint`.
+//! > In `logql/sql.rs`, `logql/predicate.rs`, `metrics/render/sample.rs`,
+//! > `metrics/sql.rs`, `metrics/render/series.rs`, `metrics/render/grouped.rs`
+//! > and `metrics/render/names.rs`, no function parameter's type mentions
+//! > `Fingerprint`.
 //!
 //! A raw identity therefore cannot enter those modules at all, so a
 //! statement they build carries whatever `FpLiteral`'s one `Display`
@@ -53,11 +54,13 @@ fn read(rel: &str) -> String {
 const SQL_MODULES: &[&str] = &[
     "crates/pulsus-read/src/logql/sql.rs",
     "crates/pulsus-read/src/logql/predicate.rs",
-    "crates/pulsus-read/src/metrics/sample_sql.rs",
+    "crates/pulsus-read/src/metrics/render/sample.rs",
     "crates/pulsus-read/src/metrics/sql.rs",
-    "crates/pulsus-read/src/metrics/grouped_sql.rs",
+    // Issue #989 step 6.3b: the PromQL lookups moved here from sql.rs.
+    "crates/pulsus-read/src/metrics/render/series.rs",
+    "crates/pulsus-read/src/metrics/render/grouped.rs",
     // Issue #989 step 6.2a: the one writer of every PromQL series set.
-    "crates/pulsus-read/src/metrics/names.rs",
+    "crates/pulsus-read/src/metrics/render/names.rs",
 ];
 
 /// Parameters that may keep a `Fingerprint` type, each with the reason it
@@ -76,18 +79,18 @@ const RENDERERS: &[(&str, &str)] = &[
         "fingerprint_test",
     ),
     (
-        "crates/pulsus-read/src/metrics/sample_sql.rs",
+        "crates/pulsus-read/src/metrics/render/sample.rs",
         "render_fingerprint_list",
     ),
     // Issue #989 step 6.2a: `ids_scope` and `fingerprints_predicate` stream
     // their list through `names::member`, whose `Display` writes the
     // `FpSet` and whose `len` measures it without writing it; their text is
     // read by `fingerprint_rendering.rs` sites 1 to 6.
-    ("crates/pulsus-read/src/metrics/names.rs", "fmt"),
-    ("crates/pulsus-read/src/metrics/names.rs", "len"),
+    ("crates/pulsus-read/src/metrics/render/names.rs", "fmt"),
+    ("crates/pulsus-read/src/metrics/render/names.rs", "len"),
     ("crates/pulsus-read/src/logql/sql.rs", "fp_array"),
     (
-        "crates/pulsus-read/src/metrics/sample_sql.rs",
+        "crates/pulsus-read/src/metrics/render/sample.rs",
         "render_fingerprint_array",
     ),
     // Issue #399: the three multi builders measure their list with an
@@ -95,12 +98,20 @@ const RENDERERS: &[(&str, &str)] = &[
     // conversion spelling; their text is read by `fingerprint_rendering.rs`
     // sites 4 and 5.
     (
-        "crates/pulsus-read/src/metrics/sample_sql.rs",
+        "crates/pulsus-read/src/metrics/render/sample.rs",
         "sample_fetch_multi",
     ),
     (
-        "crates/pulsus-read/src/metrics/sample_sql.rs",
+        "crates/pulsus-read/src/metrics/render/sample.rs",
         "hist_sample_fetch_multi",
+    ),
+    // Issue #989 step 6.3b: the multi-name read's statement choice moved
+    // here from exec.rs; it measures the list with an `FpSet` (the same
+    // 8 MiB preflight) before `sample_fetch_multi` or `paired_fetch`
+    // renders it, read by `fingerprint_rendering.rs` site 4.
+    (
+        "crates/pulsus-read/src/metrics/render/sample.rs",
+        "multi_statements",
     ),
     (
         "crates/pulsus-read/src/metrics/sql.rs",

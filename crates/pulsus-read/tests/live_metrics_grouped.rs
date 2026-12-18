@@ -61,7 +61,7 @@ use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, FpLiteral, STALE_NAN_BITS};
 use pulsus_promql::DEFAULT_LOOKBACK_MS;
 use pulsus_promql::parser::parse;
 use pulsus_read::metrics::grouped::{Grid, GroupedOp};
-use pulsus_read::metrics::{grouped_sql, sample_sql};
+use pulsus_read::metrics::render::{grouped, sample};
 use pulsus_read::{
     HistOrFloat, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine,
     QueryResult,
@@ -1231,7 +1231,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             GroupedOp::Count,
             GroupedOp::Group,
         ] {
-            let sql = grouped_sql::grouped_fetch(
+            let sql = grouped::grouped_fetch(
                 &no_tenant(),
                 "metric_samples",
                 "metric_hist_samples",
@@ -1275,7 +1275,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             .map(|s| Fingerprint::from_raw(u128::from(s.fp)).sql_literal())
             .collect();
         let gids = vec![0u32; fps.len()];
-        let pushed_sql = grouped_sql::grouped_fetch(
+        let pushed_sql = grouped::grouped_fetch(
             &no_tenant(),
             "metric_samples",
             "metric_hist_samples",
@@ -1286,7 +1286,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             case.upper_incl_ms,
             GroupedOp::Max,
         );
-        let raw_sql = sample_sql::sample_fetch(
+        let raw_sql = sample::sample_fetch(
             &no_tenant(),
             "metric_samples",
             &fps,
@@ -1732,7 +1732,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     let first_chunk: Vec<FpLiteral> = (1..=400u128)
         .map(|v| Fingerprint::from_raw(v).sql_literal())
         .collect();
-    let sql = grouped_sql::grouped_fetch(
+    let sql = grouped::grouped_fetch(
         &no_tenant(),
         "metric_samples",
         "metric_hist_samples",
@@ -1776,7 +1776,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
     let heavy_chunk: Vec<FpLiteral> = (401..=800u128)
         .map(|v| Fingerprint::from_raw(v).sql_literal())
         .collect();
-    let heavy_sql = grouped_sql::grouped_fetch(
+    let heavy_sql = grouped::grouped_fetch(
         &no_tenant(),
         "metric_samples",
         "metric_hist_samples",
@@ -1938,12 +1938,12 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
     }
 
     // **The array text comes from the production renderer, not from this
-    // file.** `grouped_sql::grouped_fetch` builds its `fps` array by
-    // calling `sample_sql::render_fingerprint_array` (issue #399), so that
+    // file.** `grouped::grouped_fetch` builds its `fps` array by
+    // calling `sample::render_fingerprint_array` (issue #399), so that
     // is what is executed here. A test that writes out the SQL it expects cannot
     // notice the renderer changing — with the elements hard-coded, making
     // `FpLiteral` emit a bare decimal left this test green.
-    let rendered = sample_sql::render_fingerprint_array(&[
+    let rendered = sample::render_fingerprint_array(&[
         Fingerprint::from_raw(A).sql_literal(),
         Fingerprint::from_raw(B).sql_literal(),
     ]);
@@ -1995,7 +1995,7 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
         points: 2,
         lookback_ms: DEFAULT_LOOKBACK_MS,
     };
-    let statement = grouped_sql::grouped_fetch(
+    let statement = grouped::grouped_fetch(
         &no_tenant(),
         "metric_samples",
         "metric_hist_samples",
@@ -2123,7 +2123,7 @@ async fn the_group_key_rule_matches_the_evaluator() {
         for grouping in &groupings {
             let sql = format!(
                 "SELECT {} AS gkey FROM (SELECT '{json}' AS l)",
-                grouped_sql::group_key_expression(grouping.as_ref())
+                grouped::group_key_expression(grouping.as_ref())
             );
             let mut stream = client
                 .query_stream::<KeyRow>(&sql, &QuerySettings::new())
@@ -2163,7 +2163,7 @@ fn fold_generator(nan_in: u32) -> String {
 }
 
 /// T9: each group stage of a shape-A statement, as
-/// `grouped_sql::range_agg_expression` renders it, answers what part 1's
+/// `grouped::range_agg_expression` renders it, answers what part 1's
 /// fold answered over 100,000 generated arrays, bit for bit; a NaN answer
 /// equals a NaN answer of either sign. First, the stages are the
 /// element-wise forms rather than the folds.
@@ -2187,7 +2187,7 @@ async fn group_stages_equal_their_folds() {
         RangeAggOp::Min,
         RangeAggOp::Max,
     ] {
-        let stage = grouped_sql::range_agg_expression(op);
+        let stage = grouped::range_agg_expression(op);
         assert!(stage.ends_with(" AS agg"), "{op:?}: {stage}");
         assert!(
             !stage.contains("arrayFold((acc, x) -> (acc.1 + x")
@@ -2216,7 +2216,7 @@ async fn group_stages_equal_their_folds() {
                     countIf(isNaN(a)) AS nan_answers, countIf(isInfinite(a)) AS inf_answers, \
                     countIf(isFinite(a)) AS finite_answers \
              FROM (SELECT vs, {fold} AS a, {} FROM ({}))",
-            grouped_sql::range_agg_expression(op),
+            grouped::range_agg_expression(op),
             fold_generator(nan_in)
         );
         let mut stream = client

@@ -8,12 +8,12 @@
 #![allow(dead_code)]
 
 use pulsus_model::Tenant;
-use pulsus_read::metrics::TenantSql;
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn};
-use pulsus_read::metrics::grouped_sql::{
+use pulsus_read::metrics::render::grouped::{
     BuiltCut, LevelRead, SideSeries, SideSql, range_window, raw_gather_within,
 };
-use pulsus_read::metrics::names::{Col, member};
+use pulsus_read::metrics::render::names::{Col, member};
+use pulsus_read::metrics::render::tenancy::TenantSql;
 
 const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 

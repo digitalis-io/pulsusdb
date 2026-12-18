@@ -4,16 +4,23 @@
 //! the dispatcher accepts always carries its read shape, charge rule, form
 //! and label source.
 
+pub mod grouped;
+pub mod names;
+pub mod routed;
+pub mod sample;
+pub mod series;
+pub mod series_where;
+pub mod tenancy;
+
 use pulsus_model::{FpLiteral, Tenant};
 use pulsus_promql::Grouping;
 
+use self::names::{Form, LabelSource, Named, SideForm};
 use super::charge::ChargeRule;
 use super::exec::ReadShape;
 use super::exec::SideSpec;
 use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
-use super::names::{Form, LabelSource, Named, SideForm};
 use super::shape::NodeForm;
-use super::{grouped_sql, rollup, sample_sql};
 
 /// A PromQL statement and the facts sent with it. Built only by this
 /// module's constructors.
@@ -190,11 +197,11 @@ pub(in crate::metrics) fn paired(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Statement {
-    let sql = sample_sql::paired_fetch(
+    let sql = sample::paired_fetch(
         tenant,
         samples_table,
         hist_table,
-        sample_sql::PairedSeries::List(fps),
+        sample::PairedSeries::List(fps),
         lower_excl_ms,
         upper_incl_ms,
     );
@@ -216,12 +223,12 @@ pub(in crate::metrics) fn paired_multi(
     tenant: &Tenant,
     samples_table: &str,
     hist_table: &str,
-    series: sample_sql::PairedSeries<'_>,
+    series: sample::PairedSeries<'_>,
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Statement {
-    let nested = matches!(series, sample_sql::PairedSeries::Ids(_));
-    let sql = sample_sql::paired_fetch(
+    let nested = matches!(series, sample::PairedSeries::Ids(_));
+    let sql = sample::paired_fetch(
         tenant,
         samples_table,
         hist_table,
@@ -249,7 +256,7 @@ pub(in crate::metrics) fn multi_floats(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql = sample_sql::sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
+    let sql = sample::sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
     Ok(Statement::new(
         sql,
         one(
@@ -269,8 +276,7 @@ pub(in crate::metrics) fn multi_hists(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
-    let sql =
-        sample_sql::hist_sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
+    let sql = sample::hist_sample_fetch_multi(tenant, table, fps, lower_excl_ms, upper_incl_ms)?;
     Ok(Statement::new(
         sql,
         one(
@@ -287,9 +293,9 @@ pub(in crate::metrics) fn paired_merged(
     tenant: &Tenant,
     samples_table: &str,
     hist_table: &str,
-    parts: &[sample_sql::PairedPart<'_>],
+    parts: &[sample::PairedPart<'_>],
 ) -> Statement {
-    let sql = sample_sql::paired_fetch_merged(tenant, samples_table, hist_table, parts);
+    let sql = sample::paired_fetch_merged(tenant, samples_table, hist_table, parts);
     Statement::new(
         sql,
         one(
@@ -314,7 +320,7 @@ pub(in crate::metrics) fn labelled(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> Statement {
-    let sql = sample_sql::labelled_paired_fetch(
+    let sql = sample::labelled_paired_fetch(
         tenant,
         samples_table,
         hist_table,
@@ -349,7 +355,7 @@ pub(in crate::metrics) fn grouped(
     upper_incl_ms: i64,
     op: GroupedOp,
 ) -> Statement {
-    let sql = grouped_sql::grouped_fetch(
+    let sql = grouped::grouped_fetch(
         tenant,
         samples_table,
         hist_samples_table,
@@ -387,7 +393,7 @@ pub(in crate::metrics) fn grouped_by_mem(
     op: GroupedOp,
     cap: u64,
 ) -> Statement {
-    let sql = grouped_sql::grouped_fetch_by_mem(
+    let sql = grouped::grouped_fetch_by_mem(
         tenant,
         samples_table,
         hist_samples_table,
@@ -429,7 +435,7 @@ pub(in crate::metrics) fn range(
     op: RangeAggOp,
     func: PushedRangeFn,
 ) -> Statement {
-    let sql = grouped_sql::range_aggregate_fetch(
+    let sql = grouped::range_aggregate_fetch(
         tenant,
         samples_table,
         hist_samples_table,
@@ -467,7 +473,7 @@ pub(in crate::metrics) fn range_by_mem(
     r_sql: &str,
     cap: u64,
 ) -> Statement {
-    let sql = grouped_sql::range_aggregate_fetch_by_mem(
+    let sql = grouped::range_aggregate_fetch_by_mem(
         tenant,
         samples_table,
         hist_samples_table,
@@ -502,7 +508,7 @@ pub(in crate::metrics) struct NodeSide<'a> {
     labels_table: &'a str,
     spec: &'a SideSpec<'a>,
     window: (i64, i64),
-    level: Option<grouped_sql::LevelRead<'a>>,
+    level: Option<grouped::LevelRead<'a>>,
 }
 
 impl<'a> NodeSide<'a> {
@@ -517,7 +523,7 @@ impl<'a> NodeSide<'a> {
         labels_table: &'a str,
         spec: &'a SideSpec<'a>,
         window: (i64, i64),
-        level: Option<grouped_sql::LevelRead<'a>>,
+        level: Option<grouped::LevelRead<'a>>,
     ) -> Self {
         NodeSide {
             form,
@@ -534,8 +540,8 @@ impl<'a> NodeSide<'a> {
     /// The side's builder input, its series named by its form. Made where
     /// it is read and not stored, so a node's sides hold no more than the
     /// inputs.
-    fn sql(&self) -> grouped_sql::SideSql<'a> {
-        grouped_sql::SideSql {
+    fn sql(&self) -> grouped::SideSql<'a> {
+        grouped::SideSql {
             tenant: self.tenant,
             samples_table: self.samples_table,
             labels_table: self.labels_table,
@@ -560,7 +566,7 @@ pub(in crate::metrics) fn node(
     sides: &[NodeSide<'_>],
     hist_samples_table: &str,
     grid: Grid,
-    counts: &grouped_sql::Counts<'_>,
+    counts: &grouped::Counts<'_>,
 ) -> Statement {
     let lhs = sides[0].sql();
     let rendered = match form {
@@ -568,7 +574,7 @@ pub(in crate::metrics) fn node(
         NodeForm::RawRange(_) => {
             unreachable!("a raw range node is rendered by stage_range_push")
         }
-        NodeForm::LevelRange(r, _) => grouped_sql::level_aggregate_statement(
+        NodeForm::LevelRange(r, _) => grouped::level_aggregate_statement(
             &lhs,
             hist_samples_table,
             r.grouping.as_ref(),
@@ -579,8 +585,8 @@ pub(in crate::metrics) fn node(
         ),
         NodeForm::Join(j) => {
             let rhs = sides[1].sql();
-            grouped_sql::Rendered::plain(match &j.matching {
-                None => grouped_sql::join_aggregate_fetch(
+            grouped::Rendered::plain(match &j.matching {
+                None => grouped::join_aggregate_fetch(
                     &lhs,
                     &rhs,
                     hist_samples_table,
@@ -598,7 +604,7 @@ pub(in crate::metrics) fn node(
                     } else {
                         (&lhs, &rhs)
                     };
-                    grouped_sql::match_aggregate_fetch(
+                    grouped::match_aggregate_fetch(
                         many,
                         one,
                         hist_samples_table,
@@ -615,8 +621,8 @@ pub(in crate::metrics) fn node(
         }
     };
     let rule = match rendered.rows {
-        grouped_sql::RowFormat::Keyed => ChargeRule::KeyedValues,
-        grouped_sql::RowFormat::Plain => ChargeRule::Every,
+        grouped::RowFormat::Keyed => ChargeRule::KeyedValues,
+        grouped::RowFormat::Plain => ChargeRule::Every,
     };
     let forms = match sides {
         [l, r] => Forms::Two(l.form.form(), r.form.form()),
@@ -632,16 +638,16 @@ pub(in crate::metrics) fn node(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn routed(
     tenant: &Tenant,
-    tables: &rollup::RoutedTables<'_>,
+    tables: &routed::RoutedTables<'_>,
     name: &str,
-    window: &rollup::RoutedWindow,
+    window: &routed::RoutedWindow,
     others: &[&str],
     known: Option<String>,
     ids: String,
     text_cap: u64,
 ) -> (Statement, Named) {
-    let rollup::Routed { sql, named } =
-        rollup::routed_fetch(tenant, tables, name, window, others, known, ids, text_cap);
+    let routed::Routed { sql, named } =
+        routed::routed_fetch(tenant, tables, name, window, others, known, ids, text_cap);
     let facts = one(
         ReadShape::Series,
         ChargeRule::Routed,
@@ -654,12 +660,12 @@ pub(in crate::metrics) fn routed(
 /// A routed read's raw re-read, in its recorded form.
 pub(in crate::metrics) fn routed_again(
     tenant: &Tenant,
-    tables: &rollup::RoutedTables<'_>,
+    tables: &routed::RoutedTables<'_>,
     name: &str,
     raw_window: (i64, i64),
     named: &Named,
 ) -> Statement {
-    let sql = rollup::routed_again(tenant, tables, name, raw_window, named);
+    let sql = routed::routed_again(tenant, tables, name, raw_window, named);
     let facts = one(
         ReadShape::Series,
         ChargeRule::RoutedRaw,
@@ -679,7 +685,7 @@ pub(in crate::metrics) fn split_lookup(
     matchers: &[super::matcher::LabelMatcher],
     cap: u64,
 ) -> Statement {
-    let sql = super::exec::split_lookup_query(
+    let sql = series::split_lookup_query(
         tenant,
         series_table,
         labels_table,
@@ -752,39 +758,39 @@ mod tests {
                 failures.push(format!("{name}: the text is not the builder's"));
             }
         };
-        let list = sample_sql::PairedSeries::List(&lits);
+        let list = sample::PairedSeries::List(&lits);
         row(
             "paired",
             paired(&t, "s", "h", &lits, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), List),
-            sample_sql::paired_fetch(&t, "s", "h", list, 1, 2),
+            sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
         row(
             "paired_multi",
             paired_multi(&t, "s", "h", list, 1, 2),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample_sql::paired_fetch(&t, "s", "h", list, 1, 2),
+            sample::paired_fetch(&t, "s", "h", list, 1, 2),
         );
-        let nested = sample_sql::PairedSeries::Ids("IDS");
+        let nested = sample::PairedSeries::Ids("IDS");
         row(
             "paired_multi nested",
             paired_multi(&t, "s", "h", nested, 1, 2),
             (Series, Some(ChargeRule::Every), one(Lookup), Groups),
-            sample_sql::paired_fetch(&t, "s", "h", nested, 1, 2),
+            sample::paired_fetch(&t, "s", "h", nested, 1, 2),
         );
         row(
             "multi_floats",
             multi_floats(&t, "s", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample_sql::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
+            sample::sample_fetch_multi(&t, "s", &lits, 1, 2).expect("fits"),
         );
         row(
             "multi_hists",
             multi_hists(&t, "h", &lits, 1, 2).expect("fits"),
             (Samples, Some(ChargeRule::Every), one(Inline), Groups),
-            sample_sql::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
+            sample::hist_sample_fetch_multi(&t, "h", &lits, 1, 2).expect("fits"),
         );
-        let parts = [sample_sql::PairedPart {
+        let parts = [sample::PairedPart {
             fps: &lits,
             lower_excl_ms: 1,
             upper_incl_ms: 2,
@@ -793,29 +799,19 @@ mod tests {
             "paired_merged",
             paired_merged(&t, "s", "h", &parts),
             (Samples, Some(ChargeRule::PerCopy), one(Array), PerRead),
-            sample_sql::paired_fetch_merged(&t, "s", "h", &parts),
+            sample::paired_fetch_merged(&t, "s", "h", &parts),
         );
         row(
             "labelled",
             labelled(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
             (Series, Some(ChargeRule::SampleArms), one(Lookup), Rows),
-            sample_sql::labelled_paired_fetch(
-                &t,
-                "s",
-                "h",
-                "IDS",
-                "LABELS",
-                "label_text",
-                None,
-                1,
-                2,
-            ),
+            sample::labelled_paired_fetch(&t, "s", "h", "IDS", "LABELS", "label_text", None, 1, 2),
         );
         row(
             "grouped",
             grouped(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
             (Samples, Some(ChargeRule::Every), one(Array), List),
-            grouped_sql::grouped_fetch(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
+            grouped::grouped_fetch(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
         );
         row(
             "grouped_by_mem",
@@ -839,7 +835,7 @@ mod tests {
                 one(Tuple),
                 Rows,
             ),
-            grouped_sql::grouped_fetch_by_mem(
+            grouped::grouped_fetch_by_mem(
                 &t,
                 "s",
                 "h",
@@ -870,7 +866,7 @@ mod tests {
                 PushedRangeFn::Rate,
             ),
             (Series, Some(ChargeRule::Every), one(Lookup), Rows),
-            grouped_sql::range_aggregate_fetch(
+            grouped::range_aggregate_fetch(
                 &t,
                 "s",
                 "h",
@@ -899,7 +895,7 @@ mod tests {
                 9,
             ),
             (Series, Some(sentinels()), one(Tuple), Rows),
-            grouped_sql::range_aggregate_fetch_by_mem(
+            grouped::range_aggregate_fetch_by_mem(
                 &t,
                 "s",
                 "h",
@@ -924,7 +920,7 @@ mod tests {
                 SideForm::Listed { list, members }
             }
         };
-        let level = grouped_sql::LevelRead {
+        let level = grouped::LevelRead {
             table: "metric_samples_60s",
             res_ms: 60_000,
             served: (1_000, 2_000),
@@ -936,7 +932,7 @@ mod tests {
             scale: None,
             metric_name: "m",
         };
-        let side = |series| grouped_sql::SideSql {
+        let side = |series| grouped::SideSql {
             tenant: &t,
             samples_table: "s",
             labels_table: "l",
@@ -948,7 +944,7 @@ mod tests {
             window: (1_000, 2_000),
             level: Some(level),
         };
-        let raw = |series| grouped_sql::SideSql {
+        let raw = |series| grouped::SideSql {
             level: None,
             ..side(series)
         };
@@ -969,7 +965,7 @@ mod tests {
             instant: false,
             arm: super::super::grouped::Arm::Raw,
         };
-        let counts = grouped_sql::Counts::default();
+        let counts = grouped::Counts::default();
         let (plain, keyed) = (listed(false), listed(true));
         for (name, form, grouping, want) in [
             (
@@ -992,7 +988,7 @@ mod tests {
             ),
         ] {
             let shape = range(grouping.clone());
-            let text = grouped_sql::level_aggregate_statement(
+            let text = grouped::level_aggregate_statement(
                 &side(form.series("IDS")),
                 "h",
                 grouping.as_ref(),
@@ -1034,7 +1030,7 @@ mod tests {
             matching: None,
         };
         let (lhs, rhs) = (listed(false), SideForm::Lookup);
-        let text = grouped_sql::join_aggregate_fetch(
+        let text = grouped::join_aggregate_fetch(
             &side(lhs.series("IDS")),
             &raw(rhs.series("IDS")),
             "h",
@@ -1062,14 +1058,14 @@ mod tests {
             ),
             text,
         );
-        let tables = rollup::RoutedTables {
+        let tables = routed::RoutedTables {
             level: "metric_samples_60s",
             samples: "s",
             hist: "h",
             labels: "l",
             shard: "1",
         };
-        let window = rollup::RoutedWindow {
+        let window = routed::RoutedWindow {
             level: (1_000, 2_000),
             raw: (900, 2_000),
         };
@@ -1084,7 +1080,7 @@ mod tests {
             "IDS".to_string(),
             cap,
         );
-        let text = rollup::routed_fetch(
+        let text = routed::routed_fetch(
             &t,
             &tables,
             "m",
@@ -1105,7 +1101,7 @@ mod tests {
             "routed_again",
             routed_again(&t, &tables, "m", (900, 2_000), &named),
             (Series, Some(ChargeRule::RoutedRaw), one(Inline), List),
-            rollup::routed_again(&t, &tables, "m", (900, 2_000), &named),
+            routed::routed_again(&t, &tables, "m", (900, 2_000), &named),
         );
         let w = crate::metrics::matcher::DataWindow {
             start_ms: 0,
@@ -1115,7 +1111,7 @@ mod tests {
             "split_lookup",
             split_lookup(&t, "ser", "lab", "m", w, &[], 256),
             (Series, None, one(Lookup), Rows),
-            crate::metrics::exec::split_lookup_query(&t, "ser", "lab", "m", w, &[], 256),
+            crate::metrics::render::series::split_lookup_query(&t, "ser", "lab", "m", w, &[], 256),
         );
         assert!(failures.is_empty(), "T63a-2:\n{}", failures.join("\n"));
     }
@@ -1126,15 +1122,12 @@ mod tests {
     /// produced only where its owner decides it.
     #[test]
     fn t63a_1_only_render_makes_a_statement() {
-        use crate::metrics::series::tests::{metrics_product, without_tests};
+        use crate::metrics::series::tests::metrics_product;
         use crate::metrics::tests::code;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
-        let render = std::fs::read_to_string(dir.join("render/mod.rs")).expect("render/mod.rs");
-        let mut files: Vec<(String, String)> = metrics_product()
+        let files: Vec<(String, String)> = metrics_product()
             .into_iter()
             .map(|(name, lines)| (name, code(&lines)))
             .collect();
-        files.push(("render/mod.rs".to_string(), code(&without_tests(&render))));
         let file = |n: &str| {
             files
                 .iter()
@@ -1250,7 +1243,6 @@ mod tests {
         for (head, field) in [
             ("enum SelectorFetchPlan {", "sqls: Vec<String>"),
             ("enum SelectorFetchPlan {", "sql: String"),
-            ("enum MultiSql {", "String"),
             ("struct RollupFetch {", "sql: String"),
             ("enum PendingPush {", "sql: Option<String>"),
             ("enum PendingPush {", "sql: String"),
@@ -1259,13 +1251,16 @@ mod tests {
                 failures.push(format!("exec.rs: `{head}` holds `{field}`"));
             }
         }
+        if block(file("render/sample.rs"), "enum MultiSql {").contains("String") {
+            failures.push("render/sample.rs: `enum MultiSql {` holds `String`".to_string());
+        }
         if !file("series.rs").contains("fetch_lookup") {
             failures.push("series.rs: the lookups are not sent by `fetch_lookup`".to_string());
         }
         // A label source is produced in `labels_from` and in `render`; any
         // other mention is a match pattern on a returned value.
         for (name, text) in &files {
-            if name == "names.rs" || name == "render/mod.rs" {
+            if name == "render/names.rs" || name == "render/mod.rs" {
                 continue;
             }
             for (at, _) in text.match_indices("LabelSource::") {
@@ -1337,11 +1332,17 @@ mod tests {
     /// are private, so no caller sets one without the other.
     #[test]
     fn a_node_side_is_given_once() {
-        use crate::metrics::series::tests::{metrics_product, without_tests};
+        use crate::metrics::series::tests::metrics_product;
         use crate::metrics::tests::code;
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
-        let render = std::fs::read_to_string(dir.join("render/mod.rs")).expect("render/mod.rs");
-        let render = code(&without_tests(&render));
+        let files: Vec<(String, String)> = metrics_product()
+            .into_iter()
+            .map(|(name, lines)| (name, code(&lines)))
+            .collect();
+        let render = files
+            .iter()
+            .find(|(name, _)| name == "render/mod.rs")
+            .map(|(_, t)| t.as_str())
+            .expect("render/mod.rs");
         let mut failures = Vec::new();
         let head = "pub(in crate::metrics) fn node(";
         match render.find(head) {
@@ -1369,13 +1370,8 @@ mod tests {
         }
         // Every place the product builds a side's builder input, but the
         // builders' own module, which re-names a side it was given.
-        let mut files: Vec<(String, String)> = metrics_product()
-            .into_iter()
-            .map(|(name, lines)| (name, code(&lines)))
-            .collect();
-        files.push(("render/mod.rs".to_string(), render.clone()));
         let mut built = Vec::new();
-        for (name, text) in files.iter().filter(|(name, _)| name != "grouped_sql.rs") {
+        for (name, text) in files.iter().filter(|(name, _)| name != "render/grouped.rs") {
             for (at, _) in text.match_indices("SideSql {") {
                 let before = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
                 if before.ends_with("struct ") {
@@ -1407,5 +1403,596 @@ mod tests {
             "review r2 finding 1:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Issue #989 step 6.3b (plan §2): every item the move takes, by the
+    /// `render/` file it lives in. Whole files are listed item by item at
+    /// 6.3a's head; `names.rs`' `Member` is left out, because grouped.rs
+    /// defines a different `Member` of its own, and so is render/sample.rs'
+    /// test-only `preflight_sets`, which the product scan cannot see.
+    const MOVED: &[(&str, &[&str])] = &[
+        (
+            "render/sample.rs",
+            &[
+                "names_predicate",
+                "window_predicate",
+                "sample_window",
+                "intervals_predicate",
+                "fingerprints_predicate",
+                "subquery_predicate",
+                "sample_fetch",
+                "sample_fetch_within",
+                "sample_fetch_subquery",
+                "sample_fetch_multi",
+                "PairedSeries",
+                "paired_fetch",
+                "paired_fetch_as",
+                "labelled_paired_fetch",
+                "PairedPart",
+                "paired_fetch_merged",
+                "HIST_VALUE_COLUMNS",
+                "hist_sample_fetch",
+                "hist_sample_fetch_subquery",
+                "hist_sample_fetch_multi",
+                "render_fingerprint_list",
+                "render_fingerprint_array",
+                "CHUNK_THRESHOLD",
+                "chunk_fingerprints",
+                "listed_statements",
+                "multi_statements",
+                "MultiSql",
+            ],
+        ),
+        (
+            "render/grouped.rs",
+            &[
+                "STALE_NAN_DECIMAL",
+                "grouped_fetch",
+                "is_instant",
+                "run_samples",
+                "run_body",
+                "grouped_fetch_by_mem",
+                "range_aggregate_fetch_by_mem",
+                "Members",
+                "range_aggregate_fetch",
+                "range_aggregate_text",
+                "series_windows",
+                "value_text",
+                "value_parts",
+                "HISTOGRAM_SENTINEL_KEY",
+                "SERIES_SENTINEL_KEY",
+                "group_key_expression",
+                "range_window",
+                "kahan_inc",
+                "range_agg_expression",
+                "avg_fold",
+                "LevelRead",
+                "BuiltCut",
+                "SideSeries",
+                "Counts",
+                "members_known",
+                "members_known_for",
+                "SideSql",
+                "level_scan",
+                "level_steps",
+                "raw_gather_within",
+                "series_steps",
+                "members",
+                "group_key_over",
+                "HIST_N_SENTINEL_KEY",
+                "aggregate_over",
+                "aggregate_over_with",
+                "Layout",
+                "hist_window",
+                "sides_histograms",
+                "RowFormat",
+                "Rendered",
+                "level_aggregate_fetch",
+                "level_aggregate_statement",
+                "keyed_level",
+                "keyed_level_fetch",
+                "MATCH_SENTINEL_KEY",
+                "match_aggregate_fetch",
+                "join_aggregate_fetch",
+                "level_members",
+            ],
+        ),
+        (
+            "render/series_where.rs",
+            &[
+                "PromqlRe2Fallback",
+                "MatcherTarget",
+                "SeriesTables",
+                "Lookup",
+                "SeriesWhere",
+                "profile_series",
+                "profile_series_where",
+                "profile_head",
+                "profile_service_terms",
+                "profile_target",
+                "anchored_re2_literal_for_test",
+                "anchored_re2_literal",
+                "matcher_regex_literal",
+                "predicate",
+                "index_row",
+                "day_and_hour",
+                "day_text",
+                "bits",
+                "hour_mask",
+            ],
+        ),
+        (
+            "render/names.rs",
+            &[
+                "LEVEL_IDS",
+                "LEVEL_IDS_SELECT",
+                "LEVEL_IDS_KNOWN_ABOVE",
+                "Col",
+                "Set",
+                "member",
+                "Scope",
+                "scope",
+                "LevelIdsFrom",
+                "level_ids_decl",
+                "has",
+                "has_decl",
+                "SideRole",
+                "FormKind",
+                "SideForm",
+                "side_form",
+                "Named",
+                "Form",
+                "LabelSource",
+                "NamedRef",
+            ],
+        ),
+        (
+            "render/tenancy.rs",
+            &[
+                "TenantSql",
+                "TenantLit",
+                "TableRead",
+                "table_read",
+                "sql_text",
+                "SHARED_MARKERS",
+            ],
+        ),
+        (
+            "render/routed.rs",
+            &[
+                "RoutedTables",
+                "RoutedWindow",
+                "RoutedFetch",
+                "hist_part",
+                "HIST_TUPLE",
+                "HIST_TUPLE_L",
+                "routed_fetch",
+                "routed_statement",
+                "HistN",
+                "hist_n",
+                "hist_alternatives",
+                "Routed",
+                "routed_again",
+                "shard_expr",
+            ],
+        ),
+        (
+            "render/series.rs",
+            &[
+                "historical_series_subquery",
+                "info_series_cardinality_probe",
+                "historical_resolution_query",
+                "series_labels_by_fingerprint",
+                "nameless_resolution_query",
+                "nameless_ids_query",
+                "nameless_series_labels",
+                "name_matcher_ids_query",
+                "name_scope",
+                "names_scope",
+                "ids_scope",
+                "series_read",
+                "lookup_tables",
+                "nameless_filter",
+                "discovery_read",
+                "discovery_series_query",
+                "split_lookup_query",
+            ],
+        ),
+    ];
+
+    /// The product files of `metrics/`, comment lines dropped.
+    fn product() -> Vec<(String, String)> {
+        use crate::metrics::series::tests::metrics_product;
+        use crate::metrics::tests::code;
+        metrics_product()
+            .into_iter()
+            .map(|(name, lines)| (name, code(&lines)))
+            .collect()
+    }
+
+    /// Whether `text` defines `name` as a function, type, constant or
+    /// trait, at any indentation.
+    fn defines(text: &str, name: &str) -> bool {
+        defines_at(text, name, r"\s*")
+    }
+
+    /// Whether `text` defines `name` as a top-level item: a method of the
+    /// same name is another item.
+    fn defines_top(text: &str, name: &str) -> bool {
+        defines_at(text, name, "")
+    }
+
+    fn defines_at(text: &str, name: &str, indent: &str) -> bool {
+        regex::Regex::new(&format!(
+            r"(?m)^{indent}(pub(\([^)]*\))? )?((const|async|unsafe) )*(fn|struct|enum|const|type|trait|static) {name}\b"
+        ))
+        .expect("a pattern")
+        .is_match(text)
+    }
+
+    /// **T63b-1**: every moved item is defined in its `render/` file and
+    /// nowhere outside `render/`; the whole files are gone from
+    /// `metrics/`.
+    #[test]
+    fn t63b_1_each_moved_item_lives_in_render() {
+        let files = product();
+        let mut failures = Vec::new();
+        for (target, names) in MOVED {
+            let text = files.iter().find(|(n, _)| n == target).map(|(_, t)| t);
+            if text.is_none() {
+                failures.push(format!("{target}: no such file"));
+            }
+            for name in *names {
+                if text.is_some_and(|t| !defines(t, name)) {
+                    failures.push(format!("{target}: `{name}` is not defined here"));
+                }
+                for (file, other) in &files {
+                    if !file.starts_with("render/") && defines_top(other, name) {
+                        failures.push(format!("{file}: defines `{name}` (its place is {target})"));
+                    }
+                }
+            }
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/metrics");
+        for gone in [
+            "sample_sql.rs",
+            "grouped_sql.rs",
+            "series_where.rs",
+            "names.rs",
+        ] {
+            if dir.join(gone).exists() {
+                failures.push(format!("metrics/{gone} still exists"));
+            }
+        }
+        assert!(failures.is_empty(), "T63b-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T63b-5**: no `render/` product file names a raw `Fingerprint`
+    /// or mints one: the mint (`exec.rs`'s private `sql_literals`) runs
+    /// before a builder is called. tenancy.rs's `TenantSql::sql_literal`
+    /// is the tenant's literal, not a fingerprint's.
+    #[test]
+    fn t63b_5_render_takes_minted_fingerprints_only() {
+        let raw = regex::Regex::new(r"\bFingerprint\b").expect("a pattern");
+        let mut failures = Vec::new();
+        for (name, text) in product() {
+            if !name.starts_with("render/") {
+                continue;
+            }
+            let line = |at: usize| text[..at].matches('\n').count() + 1;
+            for m in raw.find_iter(&text) {
+                failures.push(format!("{name}:{}: `Fingerprint`", line(m.start())));
+            }
+            if name != "render/tenancy.rs" {
+                for (at, _) in text.match_indices("sql_literal") {
+                    failures.push(format!("{name}:{}: `sql_literal`", line(at)));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "T63b-5:\n{}", failures.join("\n"));
+    }
+
+    /// The byte ranges of the string literals in `text`, plain and raw;
+    /// a character literal is skipped.
+    fn literals(text: &str) -> Vec<(usize, usize)> {
+        let b = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'r' if (b.get(i + 1) == Some(&b'#') || b.get(i + 1) == Some(&b'"'))
+                    && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) =>
+                {
+                    let hashes = b[i + 1..].iter().take_while(|&&x| x == b'#').count();
+                    if b.get(i + 1 + hashes) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let from = i + 2 + hashes;
+                        let end = text[from..].find(&close).map_or(b.len(), |n| from + n);
+                        out.push((from, end));
+                        i = end + close.len();
+                        continue;
+                    }
+                }
+                b'"' => {
+                    let from = i + 1;
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        if b[i] == b'\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    out.push((from, i.min(b.len())));
+                }
+                b'\'' if b.get(i + 2) == Some(&b'\'') => i += 2,
+                b'\'' if b.get(i + 1) == Some(&b'\\') && b.get(i + 3) == Some(&b'\'') => i += 3,
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// **T63b-2**: outside `render/`, the functions with a `SELECT ` string
+    /// literal are exactly the statements outside the scope (plan §4).
+    #[test]
+    fn t63b_2_the_selects_left_outside_render() {
+        let want: std::collections::BTreeSet<(&str, &str)> = [
+            ("read_cache.rs", "identity_sql"),
+            ("read_cache.rs", "lag_sql"),
+            ("read_cache.rs", "marker_arm"),
+            ("rollup.rs", "discovery_sql"),
+            ("rollup.rs", "replica_delay_sql"),
+            ("rollup.rs", "shards_sql"),
+            ("sql.rs", "discovery_distinct_names_query"),
+            ("sql.rs", "discovery_names_query"),
+            ("sql.rs", "distinct_metric_names_probe"),
+            ("sql.rs", "exemplar_count_query"),
+            ("sql.rs", "exemplar_rows_query"),
+            ("sql.rs", "exemplar_selection"),
+            ("sql.rs", "exemplar_series_query"),
+            ("sql.rs", "exemplar_thinned_query"),
+            ("sql.rs", "label_index_build_query"),
+            ("sql.rs", "label_index_feed_query"),
+            ("sql.rs", "metadata_query"),
+        ]
+        .into_iter()
+        .collect();
+        let fn_line = regex::Regex::new(r"\bfn ([a-z_0-9]+)\s*[<(]").expect("a pattern");
+        let mut got = std::collections::BTreeSet::new();
+        for (file, text) in product() {
+            if file.starts_with("render/") {
+                continue;
+            }
+            for (from, to) in literals(&text) {
+                if !text[from..to].contains("SELECT ") {
+                    continue;
+                }
+                let owner = fn_line
+                    .captures_iter(&text[..from])
+                    .last()
+                    .map_or("(none)".to_string(), |c| c[1].to_string());
+                got.insert((file.clone(), owner));
+            }
+        }
+        let got: std::collections::BTreeSet<(&str, &str)> =
+            got.iter().map(|(f, n)| (f.as_str(), n.as_str())).collect();
+        let extra: Vec<_> = got.difference(&want).collect();
+        let missing: Vec<_> = want.difference(&got).collect();
+        assert!(
+            extra.is_empty() && missing.is_empty(),
+            "T63b-2: outside render/, SELECT literals also in {extra:?}; missing {missing:?}"
+        );
+    }
+
+    /// **T63b-4**: outside `render/`, every function whose return type is
+    /// text is one of search X's "no" rows, taken at 6.3a's head (plan §5,
+    /// sweep-6.3b.md); every "yes" row's function is defined in `render/`.
+    #[test]
+    fn t63b_4_text_functions_outside_render_are_not_writers() {
+        const NO: &[(&str, &str)] = &[
+            ("charge.rs", "sendable"),
+            ("compile.rs", "read_text"),
+            ("compile.rs", "stage_names"),
+            ("compile.rs", "stage_name"),
+            ("compile.rs", "range_fn_name"),
+            ("compile.rs", "over_time_name"),
+            ("compile.rs", "over_time_param_name"),
+            ("compile.rs", "histogram_accessor_name"),
+            ("compile.rs", "agg_op_name"),
+            ("compile.rs", "bin_op_name"),
+            ("compile.rs", "set_op_name"),
+            ("compile.rs", "math_fn_name"),
+            ("compile.rs", "scalar_fn_name"),
+            ("compile.rs", "date_fn_name"),
+            ("dispatch.rs", "re2_reject_detail"),
+            ("dispatch.rs", "regex_rejection_detail"),
+            ("exec.rs", "selector_entry"),
+            ("exec.rs", "node_entry"),
+            ("exec.rs", "render_node"),
+            ("exec.rs", "routed_tables"),
+            ("exec.rs", "lattice_note"),
+            ("exemplars.rs", "hydration_chunks"),
+            ("exemplars.rs", "hex"),
+            ("grouped.rs", "ignored_in_aggregation_name"),
+            ("labels.rs", "sql_fallback_sql"),
+            ("promql_label_index.rs", "get"),
+            ("promql_label_index.rs", "metric_name"),
+            ("promql_label_peer.rs", "read_string"),
+            ("promql_recent.rs", "label"),
+            ("re2_authority.rs", "first_invalid_regex_detail"),
+            ("read_cache.rs", "as_str"),
+            ("read_cache.rs", "label"),
+            ("read_cache.rs", "lag_sql"),
+            ("read_cache.rs", "watermark_sql"),
+            ("read_cache.rs", "marker_arm"),
+            ("read_cache.rs", "identity_sql"),
+            ("rollup.rs", "replica_delay_sql"),
+            ("rollup.rs", "discovery_sql"),
+            ("rollup.rs", "shards_sql"),
+            ("rollup.rs", "duration_text"),
+            ("rollup.rs", "promql_duration_text"),
+            ("rollup.rs", "column_of"),
+            ("series.rs", "into_inside"),
+            ("sql.rs", "label_index_build_query"),
+            ("sql.rs", "label_index_feed_query"),
+            ("sql.rs", "discovery_query"),
+            ("sql.rs", "discovery_names_query"),
+            ("sql.rs", "discovery_label_names_query"),
+            ("sql.rs", "discovery_label_values_query"),
+            ("sql.rs", "discovery_distinct_names_query"),
+            ("sql.rs", "discovery_fetch_multi"),
+            ("sql.rs", "distinct_metric_names_probe"),
+            ("sql.rs", "discovery_fetch_by_names"),
+            ("sql.rs", "metadata_query"),
+            ("sql.rs", "global_in"),
+            ("sql.rs", "exemplar_selection"),
+            ("sql.rs", "exemplar_count_query"),
+            ("sql.rs", "exemplar_rows_query"),
+            ("sql.rs", "exemplar_thinned_query"),
+            ("sql.rs", "exemplar_series_query"),
+        ];
+        // Search X's "yes" rows at 6.3a's head, with the five writers
+        // review r2 found the signature pattern misses.
+        const YES: &[&str] = &[
+            "split_lookup_query",
+            "shard_expr",
+            "grouped_fetch",
+            "run_samples",
+            "run_body",
+            "grouped_fetch_by_mem",
+            "range_aggregate_fetch_by_mem",
+            "range_aggregate_fetch",
+            "range_aggregate_text",
+            "series_windows",
+            "value_text",
+            "value_parts",
+            "group_key_expression",
+            "kahan_inc",
+            "range_agg_expression",
+            "avg_fold",
+            "members_known",
+            "members_known_for",
+            "level_scan",
+            "level_steps",
+            "raw_gather_within",
+            "series_steps",
+            "members",
+            "group_key_over",
+            "aggregate_over",
+            "aggregate_over_with",
+            "hist_window",
+            "sides_histograms",
+            "level_aggregate_fetch",
+            "level_aggregate_statement",
+            "keyed_level_fetch",
+            "match_aggregate_fetch",
+            "join_aggregate_fetch",
+            "level_members",
+            "sql_literal",
+            "sql_text",
+            "hist_alternatives",
+            "hist_part",
+            "routed_again",
+            "routed_statement",
+            "names_predicate",
+            "window_predicate",
+            "sample_window",
+            "intervals_predicate",
+            "fingerprints_predicate",
+            "subquery_predicate",
+            "sample_fetch",
+            "sample_fetch_within",
+            "sample_fetch_subquery",
+            "sample_fetch_multi",
+            "paired_fetch",
+            "paired_fetch_as",
+            "labelled_paired_fetch",
+            "paired_fetch_merged",
+            "hist_sample_fetch",
+            "hist_sample_fetch_subquery",
+            "hist_sample_fetch_multi",
+            "render_fingerprint_list",
+            "render_fingerprint_array",
+            "ids_from_where",
+            "ids",
+            "with_labels",
+            "label_keys",
+            "label_values",
+            "activity",
+            "activity_read",
+            "activity_parts",
+            "profile_series",
+            "profile_series_where",
+            "profile_head",
+            "profile_service_terms",
+            "anchored_re2_literal_for_test",
+            "anchored_re2_literal",
+            "matcher_regex_literal",
+            "predicate",
+            "index_row",
+            "day_text",
+            "hour_mask",
+            "name_scope",
+            "names_scope",
+            "ids_scope",
+            "series_read",
+            "historical_series_subquery",
+            "info_series_cardinality_probe",
+            "historical_resolution_query",
+            "series_labels_by_fingerprint",
+            "discovery_series_query",
+            "nameless_resolution_query",
+            "nameless_ids_query",
+            "nameless_series_labels",
+            "name_matcher_ids_query",
+            "discovery_read",
+            "name",
+            "text",
+            "series",
+            "from",
+            "org",
+        ];
+        // Search X's signature pattern (plan §5), unchanged.
+        let sig = regex::Regex::new(
+            r"->\s*(?:[a-z_]+::)*(String|&'static str|&'[a-z] str|&str|impl (?:std::fmt::)?Display[^{]*|Option<String>|Option<&'static str>|Vec<String>|Rendered|MultiSql|RoutedTables<[^>]*>|SideSeries<[^>]*>|\(String, bool\)|Result<String[^{]*|Result<Option<String>[^{]*|SeriesWhere|Option<\(Vec<SelectorId>, String\)>|Cow<[^>]*str>|Box<str>)\s*(\{|where)",
+        )
+        .expect("a pattern");
+        let head = regex::Regex::new(r"^\s*(pub(\([^)]*\))? )?(const )?(async )?fn ([a-z_0-9]+)")
+            .expect("a pattern");
+        let files = product();
+        let mut failures = Vec::new();
+        for (file, text) in &files {
+            if file.starts_with("render/") {
+                continue;
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let Some(c) = head.captures(line) else {
+                    continue;
+                };
+                let mut signature = String::new();
+                for l in &lines[i..] {
+                    signature.push_str(l);
+                    signature.push(' ');
+                    if l.contains('{') || l.trim_end().ends_with(';') {
+                        break;
+                    }
+                }
+                let name = &c[5];
+                if sig.is_match(&signature) && !NO.contains(&(file.as_str(), name)) {
+                    failures.push(format!("{file}:{}: `{name}` returns text", i + 1));
+                }
+            }
+        }
+        for name in YES {
+            if !files
+                .iter()
+                .any(|(file, text)| file.starts_with("render/") && defines(text, name))
+            {
+                failures.push(format!("`{name}` is not defined in render/"));
+            }
+        }
+        assert!(failures.is_empty(), "T63b-4:\n{}", failures.join("\n"));
     }
 }

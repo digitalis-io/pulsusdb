@@ -4,7 +4,7 @@
 //! # Why this suite exists
 //!
 //! The statement freeze (`tests/promql_statement_freeze.rs`) is a
-//! characterization of `pulsus_promql::plan` and `metrics::sample_sql`.
+//! characterization of `pulsus_promql::plan` and `metrics::render::sample`.
 //! It cannot see the engine calling those builders with different
 //! arguments. Measured at the merge base: inserting
 //!
@@ -32,7 +32,7 @@
 //!       +--- tables ---- equal as a multiset? ---- plans[].parts[].name
 //! ```
 //!
-//! **The expectation never calls `sample_sql`.** The literal below is a
+//! **The expectation never calls `render::sample`.** The literal below is a
 //! second producer of the statement text; a test that rendered its
 //! expectation with the code under test would agree with any window the
 //! engine chose.
@@ -115,7 +115,7 @@ const MISSING_METRIC: &str = "metric_that_does_not_exist";
 const EXCLUDED_NAME: &str = "{__name__=\"up\",__name__=\"down\"}";
 
 /// The thirteen histogram value columns, in the catalogue's own order,
-/// written out here rather than read from `sample_sql` — this file is the
+/// written out here rather than read from `render::sample` — this file is the
 /// second producer of the statement text.
 const HIST_COLUMNS: &str = "schema, zero_threshold, zero_count, count, sum, \
      pos_span_offsets, pos_span_lengths, pos_bucket_deltas, \
@@ -437,7 +437,7 @@ impl Harness {
     /// one statement, reading BOTH sample tables in
     /// a union, returning one row per run of an unchanging answer.
     ///
-    /// Written out here rather than rendered by `grouped_sql`, for the
+    /// Written out here rather than rendered by `render::grouped`, for the
     /// reason at the top of this file: an expectation produced by the
     /// code under test agrees with whatever that code chose.
     fn grouped_read(&self, fps: &str, gids: &str, back: i64) -> String {
@@ -616,7 +616,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 /// Five requests, and the expectation for each is a `format!` over this
 /// file's own constants — the window as `start_ms - 300_000` arithmetic,
 /// the fingerprints as the fixture's own literals. Nothing here calls
-/// `sample_sql`.
+/// `render::sample`.
 ///
 /// This is the assertion the `+ 1` break on `exec.rs`'s fetch window
 /// reddens and the hermetic freeze cannot.

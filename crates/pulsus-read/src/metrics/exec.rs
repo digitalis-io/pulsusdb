@@ -25,7 +25,7 @@
 //! 5): every `sample_fetch` stage's SQL is built once, synchronously, in
 //! `query_inner`'s phase-1 loop (a pure function of `(selector,
 //! resolution, window)` — see [`listed_statements`]/
-//! [`sample_sql::sample_fetch_subquery`]) and handed pre-built into phase
+//! [`sample::sample_fetch_subquery`]) and handed pre-built into phase
 //! 2's concurrent fetches, so the explain trace and the actual executed
 //! SQL can never drift. A cache-hit selector splitting into >1 chunk
 //! surfaces only the first chunk's SQL plus a `"(+N more chunks...)"`
@@ -50,14 +50,14 @@ use super::compile;
 use super::compiled::{CompiledQuery, Front, MemoryGate, MemoryMode};
 use super::labels::MetricSeriesGroup;
 use super::matcher::{DataWindow, DiscoveryFilter};
-use super::names::LabelSource;
 use super::promql_recent::{Kind, Recent};
+use super::render::names::LabelSource;
+use super::render::sample::{self, MultiSql, listed_statements, multi_statements};
 use super::render::{self, Statement};
 use super::sample_rows::{
     HistSampleRow, LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow,
     SampleRow,
 };
-use super::sample_sql;
 use super::series::{
     ByIndex, MultiAnswer, Naming, Note, Route, Taken, multi_answer, name_accepts, route,
 };
@@ -70,7 +70,7 @@ use crate::logql::exec::{
 use crate::logql::explain::PlanExplain;
 
 /// Mints a resolved fingerprint set into the only form that may enter SQL
-/// (issue #498). Every `super::sample_sql` builder takes `&[FpLiteral]`, so a raw
+/// (issue #498). Every `super::render::sample` builder takes `&[FpLiteral]`, so a raw
 /// identity cannot reach a statement: above `2^64` a bare decimal literal
 /// is read by ClickHouse as `Float64` and silently matches the wrong row.
 /// One allocation per statement built, 16 bytes per fingerprint.
@@ -96,7 +96,7 @@ pub struct MetricsConfig {
     /// series' complementary read touches zero granules (EXPLAIN gate).
     pub hist_samples_table: String,
     /// `metric_series` — needed for the `SqlFallback` path's label
-    /// hydration query ([`super::sql::series_labels_by_fingerprint`]) and
+    /// hydration query ([`super::render::series::series_labels_by_fingerprint`]) and
     /// (issue #32) the discovery endpoints' own `metric_series`-backed
     /// query ([`super::sql::discovery_query`]).
     pub series_table: String,
@@ -257,7 +257,7 @@ impl Limits<'_> {
 
 /// Issue #82 (retroactive re-review, Finding 1): the info() degraded-path
 /// cardinality probe's result row
-/// ([`super::sql::info_series_cardinality_probe`]'s `SELECT fingerprint`).
+/// ([`super::render::series::info_series_cardinality_probe`]'s `SELECT fingerprint`).
 /// **`pub` for one reason (issue #498):** the round-trip suite
 /// `crates/pulsus-read/tests/live_fingerprint_rowbinary.rs` reads a
 /// `UInt128` column through every `Row` struct that carries a fingerprint,
@@ -744,40 +744,6 @@ pub struct MetricsEngine {
 /// Issue #914: the `undetermined` entry of a memory route `candidate`.
 pub const MEMORY_ENTRY: &str =
     "memory: these statements are sent only if the memory route declines";
-
-/// Issue #980 part 2: statement 1 of a selector the label cache cannot
-/// list: its series' IDs, names and labels
-/// ([`super::sql::series_labels_by_fingerprint`]) over the selector's own
-/// ID statement ([`super::sql::historical_series_subquery`]), at most
-/// `cap + 1` rows, so a caller sees when there are more than `cap`.
-pub(crate) fn split_lookup_query(
-    tenant: &Tenant,
-    series_table: &str,
-    labels_table: &str,
-    metric_name: &str,
-    window: DataWindow,
-    matchers: &[super::matcher::LabelMatcher],
-    cap: u64,
-) -> String {
-    let ids = super::sql::historical_series_subquery(
-        tenant,
-        series_table,
-        labels_table,
-        metric_name,
-        window,
-        matchers,
-    );
-    format!(
-        "{}\nLIMIT {}",
-        super::sql::series_labels_by_fingerprint(
-            tenant,
-            labels_table,
-            &[metric_name.to_string()],
-            &ids
-        ),
-        cap.saturating_add(1)
-    )
-}
 
 /// Issue #914: the `undetermined` entry of a run that stopped before its
 /// concurrent fetch.
@@ -1684,7 +1650,7 @@ impl MetricsEngine {
                     // series' names and labels are one statement; statement
                     // R is not sent.
                     let ByIndex { ids_sql: ids, cap } = by_index;
-                    let labels = super::sql::nameless_series_labels(
+                    let labels = super::render::series::nameless_series_labels(
                         tenant,
                         &self.config.labels_table,
                         &ids,
@@ -1715,8 +1681,8 @@ impl MetricsEngine {
                             selector: selector_id,
                             pred: compile::selector_pred(
                                 None,
-                                &sample_sql::window_predicate(lower_excl, upper_incl),
-                                &sample_sql::subquery_predicate(&ids),
+                                &sample::window_predicate(lower_excl, upper_incl),
+                                &sample::subquery_predicate(&ids),
                             ),
                             shape: compile::PqlShape::Samples,
                         });
@@ -1788,7 +1754,7 @@ impl MetricsEngine {
                     // own ID statement; the resolution says only whether a
                     // listed node has no series.
                     let series = groups.series_len();
-                    let ids_sql = super::sql::name_matcher_ids_query(
+                    let ids_sql = super::render::series::name_matcher_ids_query(
                         tenant,
                         &self.config.series_table,
                         &self.config.labels_table,
@@ -2340,11 +2306,12 @@ impl MetricsEngine {
                     tenant,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
-                    fps,
+                    sql_literals(&fps),
                     lower_excl,
                     upper_incl,
                     self.limits().text_cap(),
                 );
+                drop(fps);
                 // Issue #548: the leaf carries the FIRST statement's
                 // fingerprint list — the whole list, or past the text
                 // limit the first chunk's — which is the rule the explain
@@ -2368,14 +2335,14 @@ impl MetricsEngine {
                     let first: &[FpLiteral] = if sqls.len() == 1 {
                         &lits
                     } else {
-                        sample_sql::chunk_fingerprints(&lits, sample_sql::CHUNK_THRESHOLD)[0]
+                        sample::chunk_fingerprints(&lits, sample::CHUNK_THRESHOLD)[0]
                     };
                     reads.push(compile::SelectorRead {
                         selector: selector_id,
                         pred: compile::selector_pred(
                             None,
-                            &sample_sql::window_predicate(lower_excl, upper_incl),
-                            &sample_sql::fingerprints_predicate(first),
+                            &sample::window_predicate(lower_excl, upper_incl),
+                            &sample::fingerprints_predicate(first),
                         ),
                         shape: compile::PqlShape::Samples,
                     });
@@ -2410,8 +2377,8 @@ impl MetricsEngine {
                         selector: selector_id,
                         pred: compile::selector_pred(
                             None,
-                            &sample_sql::window_predicate(lower_excl, upper_incl),
-                            &sample_sql::subquery_predicate(&sql),
+                            &sample::window_predicate(lower_excl, upper_incl),
+                            &sample::subquery_predicate(&sql),
                         ),
                         shape: compile::PqlShape::Samples,
                     });
@@ -2426,7 +2393,7 @@ impl MetricsEngine {
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     &sql,
-                    &super::sql::series_labels_by_fingerprint(
+                    &super::render::series::series_labels_by_fingerprint(
                         tenant,
                         &self.config.labels_table,
                         &[name.to_string()],
@@ -2485,8 +2452,8 @@ impl MetricsEngine {
                 reads.push(compile::SelectorRead {
                     selector: selector_id,
                     pred: compile::grouped_selector_pred(
-                        &sample_sql::window_predicate(lower_excl, upper_incl),
-                        &sample_sql::fingerprints_predicate(&sql_literals(&push.fingerprints)),
+                        &sample::window_predicate(lower_excl, upper_incl),
+                        &sample::fingerprints_predicate(&sql_literals(&push.fingerprints)),
                     ),
                     shape: compile::PqlShape::GroupedRuns,
                 });
@@ -2542,7 +2509,7 @@ impl MetricsEngine {
         series: super::series::SelectorSeries<'_>,
     ) -> PushSide {
         let listed = series.naming_listed_len();
-        let ids_sql = super::sql::historical_series_subquery(
+        let ids_sql = super::render::series::historical_series_subquery(
             tenant,
             &self.config.series_table,
             &self.config.labels_table,
@@ -2592,11 +2559,11 @@ impl MetricsEngine {
         let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
         let count = sel_series.naming_listed_len();
         let role = if range.is_some() {
-            super::names::SideRole::LevelRange
+            super::render::names::SideRole::LevelRange
         } else {
-            super::names::SideRole::LevelJoin
+            super::render::names::SideRole::LevelJoin
         };
-        let kind = super::names::side_form(role, count);
+        let kind = super::render::names::side_form(role, count);
         let (route, series) = (route.clone(), rollup_series(sel_series.into_naming()));
         // Issue #18 part 2c: a side the label cache
         // answered names the cache's own series and
@@ -2606,7 +2573,7 @@ impl MetricsEngine {
             // above 256 names its IDs once and writes
             // its members as literal arrays, one syntax
             // node each whatever the count.
-            RollupSeries::Known(_) if kind == super::names::FormKind::ListedOnce => 0,
+            RollupSeries::Known(_) if kind == super::render::names::FormKind::ListedOnce => 0,
             RollupSeries::Known(pairs) => pairs
                 .iter()
                 .map(|(_, l)| 5 + l.iter().filter(|(k, _)| *k != "__name__").count())
@@ -2628,21 +2595,23 @@ impl MetricsEngine {
                 // array, and only the labels its
                 // grouping reads; none with no grouping.
                 let members = match kind {
-                    super::names::FormKind::ListedOnce => super::grouped_sql::level_members(
-                        &members,
-                        range.and_then(|shape| shape.grouping.as_ref()),
-                    ),
-                    _ => super::grouped_sql::members_known(&members),
+                    super::render::names::FormKind::ListedOnce => {
+                        super::render::grouped::level_members(
+                            &members,
+                            range.and_then(|shape| shape.grouping.as_ref()),
+                        )
+                    }
+                    _ => super::render::grouped::members_known(&members),
                 };
                 Some((
-                    sample_sql::render_fingerprint_list(&sql_literals(&fps)),
+                    sample::render_fingerprint_list(&sql_literals(&fps)),
                     members,
                 ))
             }
             RollupSeries::Resolve(_) => None,
         };
-        let form = super::names::SideForm::new(kind, known);
-        let ids_sql = super::sql::historical_series_subquery(
+        let form = super::render::names::SideForm::new(kind, known);
+        let ids_sql = super::render::series::historical_series_subquery(
             tenant,
             &self.config.series_table,
             &self.config.labels_table,
@@ -2705,7 +2674,7 @@ impl MetricsEngine {
             end_ms: upper_incl,
         };
         let ByIndex { ids_sql: ids, cap } = by_index;
-        let r_sql = super::sql::nameless_resolution_query(
+        let r_sql = super::render::series::nameless_resolution_query(
             tenant,
             self.series_tables(),
             &sel.matchers,
@@ -2745,8 +2714,8 @@ impl MetricsEngine {
                     reads.push(compile::SelectorRead {
                         selector: selector_id,
                         pred: compile::grouped_selector_pred(
-                            &sample_sql::window_predicate(lower_excl, upper_incl),
-                            &sample_sql::subquery_predicate(&ids),
+                            &sample::window_predicate(lower_excl, upper_incl),
+                            &sample::subquery_predicate(&ids),
                         ),
                         shape: compile::PqlShape::GroupedRuns,
                     });
@@ -2775,7 +2744,7 @@ impl MetricsEngine {
                 );
                 // F6: part 5's read of the selector, sent only if the
                 // statement counts a histogram sample.
-                let labels = super::sql::nameless_series_labels(
+                let labels = super::render::series::nameless_series_labels(
                     tenant,
                     &self.config.labels_table,
                     &ids,
@@ -2797,13 +2766,13 @@ impl MetricsEngine {
                     info: false,
                 };
                 if let Some(e) = explain {
-                    let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
+                    let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
                     reads.push(compile::SelectorRead {
                         selector: selector_id,
                         pred: compile::selector_pred(
                             None,
-                            &sample_sql::window_predicate(lo, hi),
-                            &sample_sql::subquery_predicate(&ids),
+                            &sample::window_predicate(lo, hi),
+                            &sample::subquery_predicate(&ids),
                         ),
                         shape: compile::PqlShape::Samples,
                     });
@@ -2859,13 +2828,13 @@ impl MetricsEngine {
             )
         });
         if let (Some(e), Some(sql)) = (explain, sql.as_ref()) {
-            let (lo, hi) = super::grouped_sql::range_window(push.grid, push.range_ms);
+            let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
             reads.push(compile::SelectorRead {
                 selector: selector_id,
                 pred: compile::selector_pred(
                     None,
-                    &sample_sql::window_predicate(lo, hi),
-                    &sample_sql::subquery_predicate(ids_sql),
+                    &sample::window_predicate(lo, hi),
+                    &sample::subquery_predicate(ids_sql),
                 ),
                 shape: compile::PqlShape::Samples,
             });
@@ -2933,9 +2902,9 @@ impl MetricsEngine {
         // explain header.
         let read = explain.is_some().then(|| {
             compile::selector_pred(
-                Some(&sample_sql::names_predicate(&names)),
-                &sample_sql::window_predicate(lower_excl, upper_incl),
-                &sample_sql::fingerprints_predicate(&sql_literals(&fps)),
+                Some(&sample::names_predicate(&names)),
+                &sample::window_predicate(lower_excl, upper_incl),
+                &sample::fingerprints_predicate(&sql_literals(&fps)),
             )
         });
         Ok((
@@ -2948,7 +2917,7 @@ impl MetricsEngine {
         ))
     }
 
-    /// Issue #904 part 5: a [`sample_sql::labelled_paired_fetch`]
+    /// Issue #904 part 5: a [`sample::labelled_paired_fetch`]
     /// statement read row by row: its sample rows, each charged to
     /// `budget` once, and its label rows, never charged, in arrival order.
     async fn read_labelled(
@@ -3369,7 +3338,7 @@ impl MetricsEngine {
             .filter(|s| s.level.is_some())
             .map(|s| {
                 // Issue #983: a level statement names its IDs once.
-                super::rollup::hist_part(
+                super::render::routed::hist_part(
                     s.form.count_set(&s.ids_sql),
                     scope.raw_window(s.selector).unwrap_or(s.window),
                 )
@@ -3379,7 +3348,7 @@ impl MetricsEngine {
         let hist_parts = |with_others: bool| {
             let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
             let others: &[&str] = if with_others { &other_parts } else { &[] };
-            super::rollup::hist_alternatives(&own, others)
+            super::render::routed::hist_alternatives(&own, others)
         };
         let (with, without) = (hist_parts(true), hist_parts(false));
         // The count with the others, and without them when there are any.
@@ -3405,7 +3374,7 @@ impl MetricsEngine {
                     tenant,
                     &node,
                     &specs,
-                    &super::grouped_sql::Counts { hist_parts },
+                    &super::render::grouped::Counts { hist_parts },
                 )
             };
             // Issue #989 step 1: the rows are read in the form the
@@ -3430,13 +3399,13 @@ impl MetricsEngine {
                 if side.level.is_some() {
                     continue;
                 }
-                let (lo, hi) = super::grouped_sql::range_window(grid, spec.range_ms);
+                let (lo, hi) = super::render::grouped::range_window(grid, spec.range_ms);
                 reads.push(compile::SelectorRead {
                     selector: side.selector,
                     pred: compile::selector_pred(
                         None,
-                        &sample_sql::window_predicate(lo, hi),
-                        &sample_sql::subquery_predicate(&side.ids_sql),
+                        &sample::window_predicate(lo, hi),
+                        &sample::subquery_predicate(&side.ids_sql),
                     ),
                     shape: compile::PqlShape::Samples,
                 });
@@ -3492,7 +3461,7 @@ impl MetricsEngine {
         tenant: &Tenant,
         node: &NodePlan<'_>,
         specs: &[SideSpec<'_>],
-        counts: &super::grouped_sql::Counts<'_>,
+        counts: &super::render::grouped::Counts<'_>,
     ) -> Statement {
         let sides = node.sides.as_slice();
         let grid = node.grid();
@@ -3509,17 +3478,21 @@ impl MetricsEngine {
                     &self.config.labels_table,
                     spec,
                     side.window,
-                    side.level.as_ref().map(|l| super::grouped_sql::LevelRead {
-                        table: &l.table,
-                        res_ms: l.res_ms,
-                        served: (l.window.0, grid_end.min(l.window.1)),
-                        // Issue #836: on a range grid, no step after the
-                        // side's built point.
-                        built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {
-                            shard: self.shard_expr(),
-                            shards: l.shards,
+                    side.level
+                        .as_ref()
+                        .map(|l| super::render::grouped::LevelRead {
+                            table: &l.table,
+                            res_ms: l.res_ms,
+                            served: (l.window.0, grid_end.min(l.window.1)),
+                            // Issue #836: on a range grid, no step after the
+                            // side's built point.
+                            built: (node.grid().points > 1).then(|| {
+                                super::render::grouped::BuiltCut {
+                                    shard: render::routed::shard_expr(self.config.distributed),
+                                    shards: l.shards,
+                                }
+                            }),
                         }),
-                    }),
                 )
             })
             .collect();
@@ -3551,7 +3524,7 @@ impl MetricsEngine {
         let (pairs, ids) = match series {
             RollupSeries::Known(mut pairs) => {
                 pairs.sort_unstable_by_key(|(fp, _)| *fp);
-                let ids = super::sql::historical_series_subquery(
+                let ids = super::render::series::historical_series_subquery(
                     tenant,
                     &self.config.series_table,
                     &self.config.labels_table,
@@ -3568,7 +3541,7 @@ impl MetricsEngine {
         };
         let known = pairs.as_ref().map(|pairs| {
             let fps: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
-            sample_sql::render_fingerprint_list(&sql_literals(&fps))
+            sample::render_fingerprint_list(&sql_literals(&fps))
         });
         let raw_window = scope.raw_window(sel.id).unwrap_or(window);
         // Addendum r6: the statement counts its own series as it names them
@@ -3578,7 +3551,7 @@ impl MetricsEngine {
             tenant,
             &self.routed_tables(&route.table),
             name,
-            &super::rollup::RoutedWindow {
+            &super::render::routed::RoutedWindow {
                 level: window,
                 raw: raw_window,
             },
@@ -3605,23 +3578,13 @@ impl MetricsEngine {
     }
 
     /// Issue #810 (D11): the tables a routed statement over `level` reads.
-    fn routed_tables<'a>(&'a self, level: &'a str) -> super::rollup::RoutedTables<'a> {
-        super::rollup::RoutedTables {
+    fn routed_tables<'a>(&'a self, level: &'a str) -> super::render::routed::RoutedTables<'a> {
+        super::render::routed::RoutedTables {
             level,
             samples: &self.config.samples_table,
             hist: &self.config.hist_samples_table,
             labels: &self.config.labels_table,
-            shard: self.shard_expr(),
-        }
-    }
-
-    /// Issue #836: the expression naming a level row's shard: `_shard_num`
-    /// over the distributed tables, else `1`.
-    fn shard_expr(&self) -> &'static str {
-        if self.config.distributed {
-            "_shard_num"
-        } else {
-            "1"
+            shard: render::routed::shard_expr(self.config.distributed),
         }
     }
 
@@ -4192,8 +4155,8 @@ impl MetricsEngine {
     /// unchanged from before #472.
     /// Issue #635: the tables a series read may name, the label index
     /// included.
-    pub(super) fn series_tables(&self) -> super::series_where::SeriesTables<'_> {
-        super::series_where::SeriesTables {
+    pub(super) fn series_tables(&self) -> super::render::series_where::SeriesTables<'_> {
+        super::render::series_where::SeriesTables {
             series: &self.config.series_table,
             labels: &self.config.labels_table,
             label_index: Some(&self.config.label_index_table),
@@ -4293,9 +4256,12 @@ impl MetricsEngine {
         // the lookup statement unchanged.
         let discovery_query = || {
             DiscoveryQuery::Sql(match projection {
-                DiscoveryProjection::SeriesLabels => {
-                    super::sql::discovery_series_query(tenant, self.series_tables(), filter, window)
-                }
+                DiscoveryProjection::SeriesLabels => super::render::series::discovery_series_query(
+                    tenant,
+                    self.series_tables(),
+                    filter,
+                    window,
+                ),
                 DiscoveryProjection::MetricNamesOnly => {
                     super::sql::discovery_names_query(tenant, self.series_tables(), filter, window)
                 }
@@ -5339,10 +5305,10 @@ fn hist_scope(
         // The list as the selector's own read renders it, ascending.
         let mut fps: Vec<Fingerprint> = pairs.iter().map(|(fp, _)| *fp).collect();
         fps.sort_unstable();
-        let list = sample_sql::render_fingerprint_list(&sql_literals(&fps));
+        let list = sample::render_fingerprint_list(&sql_literals(&fps));
         listed.push((
             sel.id,
-            super::rollup::hist_part(super::names::Set::List(&list), *window),
+            super::render::routed::hist_part(super::render::names::Set::List(&list), *window),
         ));
     }
     HistScope {
@@ -5456,7 +5422,7 @@ pub(super) struct PushSide {
     /// (issue #989 step 6.2a). Issue #18 part 2c: a listed side carries the
     /// label cache's fingerprints as a literal list and its members, in
     /// ascending fingerprint order.
-    form: super::names::SideForm,
+    form: super::render::names::SideForm,
     /// Issue #904: Σ(5 + labels) over the listed members; 0 when not listed.
     known_nodes: usize,
     /// The series count, when the resolution carried a list.
@@ -5481,8 +5447,8 @@ fn raw_side(
     PushSide {
         selector,
         ids_sql,
-        form: super::names::SideForm::new(
-            super::names::side_form(super::names::SideRole::Raw, None),
+        form: super::render::names::SideForm::new(
+            super::render::names::side_form(super::render::names::SideRole::Raw, None),
             None,
         ),
         known_nodes: 0,
@@ -5615,7 +5581,7 @@ enum SelectorFetchPlan {
     },
     /// `SqlFallback` path: the nested-subquery read, its float and
     /// histogram parts and, issue #904 part 5, its series' labels in one
-    /// statement ([`sample_sql::labelled_paired_fetch`]).
+    /// statement ([`sample::labelled_paired_fetch`]).
     Fallback {
         sql: Statement,
         /// Issue #82: `Some(max_info_series)` for an `info_family`
@@ -5686,7 +5652,7 @@ struct RollupFetch {
     pairs: Option<Vec<(Fingerprint, LabelSet)>>,
     /// Issue #989 step 6.2b: the form the statement named its series in:
     /// the cache's list or the selector's ID statement.
-    named: super::names::Named,
+    named: super::render::names::Named,
     sql: Statement,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
@@ -5714,7 +5680,7 @@ pub(super) struct Again {
     /// The series' labels the read had.
     labels: HashMap<Fingerprint, LabelSet>,
     /// The form the read took, which the re-read takes too.
-    named: super::names::Named,
+    named: super::render::names::Named,
     /// Its window in the routing-off plan.
     raw_window: (i64, i64),
 }
@@ -5975,7 +5941,7 @@ thread_local! {
 const MAX_MERGED_READS: usize = 64;
 
 /// Issue #904 part 4: a request's listed reads as one statement — each
-/// part's selector and [`sample_sql::paired_fetch_merged`]'s text — or
+/// part's selector and [`sample::paired_fetch_merged`]'s text — or
 /// `None` when the request is sent as today: a pushed node is pending, a
 /// read is not one listed statement (`Empty` reads and listed reads with
 /// no series are left out), fewer than 2 or more than
@@ -6005,7 +5971,7 @@ fn merged_listed_read(
                 sql: MultiSql::One(one),
                 ..
             } if one.shape() == ReadShape::Samples
-                && one.form() == render::Forms::One(super::names::Form::Inline) => {}
+                && one.form() == render::Forms::One(super::render::names::Form::Inline) => {}
             _ => return None,
         }
         selectors.push(selector);
@@ -6034,108 +6000,22 @@ fn merged_listed_read(
         fps.sort_unstable();
         lists.push((sql_literals(&fps), window));
     }
-    let parts: Vec<sample_sql::PairedPart<'_>> = lists
+    let parts: Vec<sample::PairedPart<'_>> = lists
         .iter()
-        .map(
-            |(fps, (lower_excl_ms, upper_incl_ms))| sample_sql::PairedPart {
-                fps,
-                lower_excl_ms: *lower_excl_ms,
-                upper_incl_ms: *upper_incl_ms,
-            },
-        )
+        .map(|(fps, (lower_excl_ms, upper_incl_ms))| sample::PairedPart {
+            fps,
+            lower_excl_ms: *lower_excl_ms,
+            upper_incl_ms: *upper_incl_ms,
+        })
         .collect();
     let sql = render::paired_merged(tenant, samples_table, hist_table, &parts);
     fits_text(sql.sql(), cap).then_some((selectors, sql))
-}
-
-/// #835 addendum: the statements a listed selector's read sends: one paired
-/// statement over the whole sorted list, or, when that would pass
-/// `text_cap` (the dispatcher's limit, measured as it measures), one paired
-/// statement per [`sample_sql::CHUNK_THRESHOLD`]-fingerprint chunk.
-fn listed_statements(
-    tenant: &Tenant,
-    samples_table: &str,
-    hist_samples_table: &str,
-    mut fps: Vec<Fingerprint>,
-    lower_excl_ms: i64,
-    upper_incl_ms: i64,
-    text_cap: u64,
-) -> Vec<Statement> {
-    // No series, no statement.
-    if fps.is_empty() {
-        return Vec::new();
-    }
-    fps.sort_unstable();
-    let lits = sql_literals(&fps);
-    let paired = |chunk: &[FpLiteral]| {
-        render::paired(
-            tenant,
-            samples_table,
-            hist_samples_table,
-            chunk,
-            lower_excl_ms,
-            upper_incl_ms,
-        )
-    };
-    let one = paired(&lits);
-    if fits_text(one.sql(), text_cap) {
-        return vec![one];
-    }
-    drop(one);
-    sample_sql::chunk_fingerprints(&lits, sample_sql::CHUNK_THRESHOLD)
-        .into_iter()
-        .map(paired)
-        .collect()
 }
 
 /// Whether `sql` is under the dispatcher's text limit `cap`, measured over
 /// its escaped text as the dispatcher measures it.
 pub(super) fn fits_text(sql: &str, cap: u64) -> bool {
     (crate::logql::exec::escape_query_placeholders(sql).len() as u64) < cap
-}
-
-/// #835 addendum: the multi-name read's statements.
-#[derive(Debug, PartialEq, Eq)]
-enum MultiSql {
-    /// One paired statement.
-    One(Statement),
-    /// Today's two, past the text limit.
-    Two { sql: Statement, hist_sql: Statement },
-}
-
-/// #835 addendum: the multi-name read's statements: one paired statement
-/// over the flat list, or today's two when that would pass `text_cap`.
-fn multi_statements(
-    tenant: &Tenant,
-    samples_table: &str,
-    hist_samples_table: &str,
-    fps: &[FpLiteral],
-    lower_excl_ms: i64,
-    upper_incl_ms: i64,
-    text_cap: u64,
-) -> Result<MultiSql, crate::logql::TooBroadReason> {
-    crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
-    let one = render::paired_multi(
-        tenant,
-        samples_table,
-        hist_samples_table,
-        sample_sql::PairedSeries::List(fps),
-        lower_excl_ms,
-        upper_incl_ms,
-    );
-    if fits_text(one.sql(), text_cap) {
-        return Ok(MultiSql::One(one));
-    }
-    Ok(MultiSql::Two {
-        sql: render::multi_floats(tenant, samples_table, fps, lower_excl_ms, upper_incl_ms)?,
-        hist_sql: render::multi_hists(
-            tenant,
-            hist_samples_table,
-            fps,
-            lower_excl_ms,
-            upper_incl_ms,
-        )?,
-    })
 }
 
 /// Issue #904 part 5: what [`MetricsEngine::read_labelled`] read: the
@@ -6151,7 +6031,7 @@ struct Labelled {
 }
 
 /// Issue #904 part 6: what a statement-R-fed shape-B statement
-/// ([`super::grouped_sql::grouped_fetch_by_mem`]) read: the group keys,
+/// ([`super::render::grouped::grouped_fetch_by_mem`]) read: the group keys,
 /// `toJSONString(keys)`, and each run as `(gid, gi_start, gi_end, agg,
 /// flags)`.
 struct MemRead {
@@ -7761,7 +7641,7 @@ mod tests {
         let sql = sql.sql();
         assert_eq!(sql.matches(" AS fps").count(), 1, "one fingerprint array");
         assert!(
-            sql.contains(&sample_sql::render_fingerprint_array(&sql_literals(
+            sql.contains(&sample::render_fingerprint_array(&sql_literals(
                 &push.fingerprints
             ))),
             "the statement carries every member"
@@ -8030,7 +7910,7 @@ mod tests {
     fn metrics_default_envelope_fits_the_query_text_cap_and_exceeds_the_ch_default() {
         let fps: Vec<FpLiteral> =
             std::iter::repeat_n(Fingerprint::from_raw(u128::MAX).sql_literal(), 50_000).collect();
-        let sql = sample_sql::sample_fetch_multi(&no_tenant(), "metric_samples", &fps, 0, i64::MAX)
+        let sql = sample::sample_fetch_multi(&no_tenant(), "metric_samples", &fps, 0, i64::MAX)
             .expect("fits");
         let bytes = sql.len() as u64;
         assert!(
@@ -8054,7 +7934,7 @@ mod tests {
         let fps: Vec<FpLiteral> =
             std::iter::repeat_n(Fingerprint::from_raw(u128::MAX).sql_literal(), 1_000_000)
                 .collect();
-        match sample_sql::sample_fetch_multi(&no_tenant(), "metric_samples", &fps, 0, i64::MAX) {
+        match sample::sample_fetch_multi(&no_tenant(), "metric_samples", &fps, 0, i64::MAX) {
             Err(TooBroadReason::QueryTextBytes { .. }) => {}
             other => panic!(
                 "expected QueryTextBytes rejection, got {:?}",
@@ -8281,11 +8161,11 @@ mod tests {
             &no_tenant(),
             "metric_samples",
             "metric_hist_samples",
-            vec![
+            sql_literals(&[
                 Fingerprint::from_raw(3),
                 Fingerprint::from_raw(1),
                 Fingerprint::from_raw(2),
-            ],
+            ]),
             0,
             100,
             crate::querytext::MAX_QUERY_TEXT_BYTES,
@@ -8305,11 +8185,11 @@ mod tests {
         let t = no_tenant();
         let fps: Vec<Fingerprint> = (1..=1_200).map(Fingerprint::from_raw).collect();
         let lits = sql_literals(&fps);
-        let one = sample_sql::paired_fetch(
+        let one = sample::paired_fetch(
             &t,
             "metric_samples",
             "metric_hist_samples",
-            sample_sql::PairedSeries::List(&lits),
+            sample::PairedSeries::List(&lits),
             0,
             100,
         );
@@ -8320,7 +8200,7 @@ mod tests {
                 &t,
                 "metric_samples",
                 "metric_hist_samples",
-                fps.clone(),
+                sql_literals(&fps),
                 0,
                 100,
                 cap,
@@ -8330,28 +8210,27 @@ mod tests {
             .collect()
         };
         assert_eq!(listed(len + 1), vec![one.clone()], "listed: over, one");
-        let chunks: Vec<String> =
-            sample_sql::chunk_fingerprints(&lits, sample_sql::CHUNK_THRESHOLD)
-                .into_iter()
-                .map(|c| {
-                    sample_sql::paired_fetch(
-                        &t,
-                        "metric_samples",
-                        "metric_hist_samples",
-                        sample_sql::PairedSeries::List(c),
-                        0,
-                        100,
-                    )
-                })
-                .collect();
+        let chunks: Vec<String> = sample::chunk_fingerprints(&lits, sample::CHUNK_THRESHOLD)
+            .into_iter()
+            .map(|c| {
+                sample::paired_fetch(
+                    &t,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    sample::PairedSeries::List(c),
+                    0,
+                    100,
+                )
+            })
+            .collect();
         assert_eq!(chunks.len(), 3);
         assert_eq!(listed(len), chunks, "listed: under, today's chunks paired");
         let ten = &lits[..10];
-        let one = sample_sql::paired_fetch(
+        let one = sample::paired_fetch(
             &t,
             "metric_samples",
             "metric_hist_samples",
-            sample_sql::PairedSeries::List(ten),
+            sample::PairedSeries::List(ten),
             0,
             100,
         );
@@ -8379,8 +8258,8 @@ mod tests {
         assert_eq!(
             multi(len),
             vec![
-                sample_sql::sample_fetch_multi(&t, "metric_samples", ten, 0, 100).expect("sql"),
-                sample_sql::hist_sample_fetch_multi(&t, "metric_hist_samples", ten, 0, 100)
+                sample::sample_fetch_multi(&t, "metric_samples", ten, 0, 100).expect("sql"),
+                sample::hist_sample_fetch_multi(&t, "metric_hist_samples", ten, 0, 100)
                     .expect("sql"),
             ],
             "multi: under, today's two"
@@ -8395,7 +8274,7 @@ mod tests {
             &no_tenant(),
             "metric_samples",
             "metric_hist_samples",
-            fps,
+            sql_literals(&fps),
             0,
             100,
             1,
@@ -9751,7 +9630,7 @@ mod tests {
     /// Issue #989 step 6.3a: carriers' statements for tests, each with its
     /// constructor's facts (plan §2.2).
     mod test_statement {
-        use super::super::super::names::{Form, LabelSource};
+        use super::super::super::render::names::{Form, LabelSource};
         use super::super::super::render::{Forms, Statement};
         use super::super::{ChargeRule, ReadShape};
 
@@ -9838,7 +9717,7 @@ mod tests {
             )
         };
         let lits = sql_literals(&fps(&[101, 205]));
-        let part = |fps| sample_sql::PairedPart {
+        let part = |fps| sample::PairedPart {
             fps,
             lower_excl_ms: 0,
             upper_incl_ms: 300_000,
@@ -9849,7 +9728,7 @@ mod tests {
         assert_eq!(sels, vec![0, 1]);
         assert_eq!(
             sql.sql(),
-            sample_sql::paired_fetch_merged(
+            sample::paired_fetch_merged(
                 &t,
                 "metric_samples",
                 "metric_hist_samples",
@@ -9870,7 +9749,7 @@ mod tests {
                 use_: pulsus_promql::RollupUse::Last,
             },
             pairs: None,
-            named: super::super::names::Named::Lookup {
+            named: super::super::render::names::Named::Lookup {
                 ids: "SELECT 1".to_string(),
             },
             sql: test_statement::routed(),
@@ -9964,7 +9843,7 @@ mod tests {
         let fan = sql_literals(&fps(&[7, 990]));
         assert_eq!(
             sql.sql(),
-            sample_sql::paired_fetch_merged(
+            sample::paired_fetch_merged(
                 &t,
                 "metric_samples",
                 "metric_hist_samples",
@@ -10430,6 +10309,7 @@ mod instant_routing_tests {
 mod split_lookup_query_tests {
     use super::*;
     use crate::metrics::matcher::{LabelMatcher, MatchOp};
+    use crate::metrics::render::series::split_lookup_query;
 
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
@@ -10457,7 +10337,7 @@ mod split_lookup_query_tests {
         let t2 = Tenant::from_header(Some(&header), false).expect("tenant t2");
         let m = [eq("job", "x")];
         for tenant in [no_tenant(), t2.clone()] {
-            let ids = super::super::sql::historical_series_subquery(
+            let ids = super::super::render::series::historical_series_subquery(
                 &tenant,
                 "metric_series",
                 "metric_labels",
@@ -10465,7 +10345,7 @@ mod split_lookup_query_tests {
                 w,
                 &m,
             );
-            let labels = super::super::sql::series_labels_by_fingerprint(
+            let labels = super::super::render::series::series_labels_by_fingerprint(
                 &tenant,
                 "metric_labels",
                 &["m".to_string()],
@@ -10840,7 +10720,7 @@ mod read_settings_tests {
     /// series tables, bound by its constructor (issue #989 step 6.3a).
     #[test]
     fn t5_12_d_a_fan_out_read_nests_or_not() {
-        use super::super::names::Form;
+        use super::super::render::names::Form;
         use super::super::render::{Forms, paired_multi};
         let t = Tenant::from_header(None, false).expect("the empty tenant");
         let lits = [Fingerprint::from_raw(1).sql_literal()];
@@ -10850,11 +10730,11 @@ mod read_settings_tests {
             (s.shape(), s.form())
         };
         assert_eq!(
-            facts(sample_sql::PairedSeries::Ids("IDS")),
+            facts(sample::PairedSeries::Ids("IDS")),
             (ReadShape::Series, Forms::One(Form::Lookup))
         );
         assert_eq!(
-            facts(sample_sql::PairedSeries::List(&lits)),
+            facts(sample::PairedSeries::List(&lits)),
             (ReadShape::Samples, Forms::One(Form::Inline))
         );
     }
@@ -10950,7 +10830,7 @@ mod read_settings_tests {
 /// once.
 #[cfg(test)]
 mod routed_form_tests {
-    use super::super::names::{Form, LabelSource};
+    use super::super::render::names::{Form, LabelSource};
     use super::super::rollup::RoutedRow;
     use super::*;
 
@@ -11015,7 +10895,7 @@ mod routed_form_tests {
                 .map(|(_, t)| t.as_str())
                 .unwrap_or_else(|| panic!("no {n}"))
         };
-        let (exec, rollup) = (file("exec.rs"), file("rollup.rs"));
+        let (exec, rollup, routed) = (file("exec.rs"), file("rollup.rs"), file("render/routed.rs"));
         // A function's whole text, by its bare name.
         let body = |text: &str, name: &str| -> String {
             fn_spans(text, name)
@@ -11024,7 +10904,13 @@ mod routed_form_tests {
                 .collect()
         };
         let mut failures = Vec::new();
-        for (name, text) in [("exec.rs", exec), ("rollup.rs", rollup)] {
+        for (name, text) in [
+            ("exec.rs", exec),
+            ("rollup.rs", rollup),
+            ("render/routed.rs", routed),
+            ("render/sample.rs", file("render/sample.rs")),
+            ("render/series.rs", file("render/series.rs")),
+        ] {
             if text.contains("by_ids") {
                 failures.push(format!("{name}: `by_ids`"));
             }
@@ -11038,10 +10924,11 @@ mod routed_form_tests {
                 }
             }
         }
-        // A `LabelSource` value is produced only in names.rs; elsewhere the
-        // name is a match pattern on a value `labels_from` returned.
+        // A `LabelSource` value is produced only in names.rs and, since
+        // step 6.3a, `render`'s constructors; elsewhere the name is a match
+        // pattern on a value `labels_from` returned.
         for (name, text) in &files {
-            if name == "names.rs" {
+            if name == "render/names.rs" || name == "render/mod.rs" {
                 continue;
             }
             for (at, _) in text.match_indices("LabelSource::") {
@@ -11056,7 +10943,7 @@ mod routed_form_tests {
             }
         }
         for (name, text) in [
-            ("routed_statement", body(rollup, "routed_statement")),
+            ("routed_statement", body(routed, "routed_statement")),
             ("rollup_fetch_plan", body(exec, "rollup_fetch_plan")),
             ("fetch_rollup", body(exec, "fetch_rollup")),
             ("fetch_raw_again", body(exec, "fetch_raw_again")),
@@ -11078,22 +10965,23 @@ mod routed_form_tests {
             // Issue #989 step 6.3a: the routed statement is `render`'s.
             ("exec.rs", "render::routed(", 1),
             ("exec.rs", "routed_fetch(", 0),
-            ("rollup.rs", "fits_text(", 1),
+            ("rollup.rs", "fits_text(", 0),
+            ("render/routed.rs", "fits_text(", 1),
         ] {
             let n = file(name).matches(token).count();
             if n != want {
                 failures.push(format!("{name}: `{token}` {n}, want {want}"));
             }
         }
-        if !body(rollup, "routed_fetch").contains("fits_text(") {
+        if !body(routed, "routed_fetch").contains("fits_text(") {
             failures.push("`routed_fetch` does not test the text cap".to_string());
         }
         for (name, text) in &files {
-            if name != "rollup.rs" && text.contains("RoutedFetch::") {
+            if name != "render/routed.rs" && text.contains("RoutedFetch::") {
                 failures.push(format!("{name}: `RoutedFetch::`"));
             }
-            if name != "names.rs"
-                && name != "rollup.rs"
+            if name != "render/names.rs"
+                && name != "render/routed.rs"
                 && (text.contains("Named::Lookup {") || text.contains("Named::Inline {"))
             {
                 failures.push(format!("{name}: builds a `Named`"));
@@ -11180,14 +11068,15 @@ mod routed_form_tests {
 /// Issue #989 step 6.3a: a statement sent through its own meter.
 #[cfg(test)]
 mod statement_tests {
-    use super::super::names::{Form, LabelSource};
+    use super::super::render::names::{Form, LabelSource};
     use super::super::render::{Forms, Statement};
     use super::*;
     use crate::metrics::stub_server::{Mode, Reply, StubServer};
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str =
-            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        let h: &'static str = Box::leak(
+            format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
+        );
         vec![
             ("arm", "UInt8"),
             ("fingerprint", "UInt128"),

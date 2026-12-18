@@ -12,7 +12,7 @@
 use pulsus_clickhouse::Row;
 use serde::{Deserialize, Serialize};
 
-/// One run row from [`super::grouped_sql::grouped_fetch`]'s `min`/`max`
+/// One run row from [`super::render::grouped::grouped_fetch`]'s `min`/`max`
 /// templates: `SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end,
 /// any(agg) AS agg, any(flags) AS flags`.
 ///
@@ -43,9 +43,9 @@ pub struct GroupedCountRow {
 }
 
 /// Issue #579: one row of a shape-A statement
-/// ([`super::grouped_sql::range_aggregate_fetch`]): `SELECT gid, gi, agg`,
+/// ([`super::render::grouped::range_aggregate_fetch`]): `SELECT gid, gi, agg`,
 /// where `gid` is the group's labels (part 3). The row whose `gid` is
-/// [`super::grouped_sql::HISTOGRAM_SENTINEL_KEY`] carries the window's
+/// [`super::render::grouped::HISTOGRAM_SENTINEL_KEY`] carries the window's
 /// histogram sample count in `agg` and is never part of the answer.
 ///
 /// `agg` decodes as `Nullable(Float64)`: the server types the union's

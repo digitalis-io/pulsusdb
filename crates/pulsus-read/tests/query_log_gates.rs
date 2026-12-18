@@ -8200,7 +8200,7 @@ async fn a_named_read_reads_its_metric() {
     for (what, sql, want) in [
         (
             "statement 1",
-            pulsus_read::metrics::sql::historical_series_subquery(
+            pulsus_read::metrics::render::series::historical_series_subquery(
                 &no_tenant(),
                 "metric_series",
                 "metric_labels",
@@ -8307,7 +8307,7 @@ async fn a_metrics_samples_are_one_key_range() {
     let fps: Vec<pulsus_model::FpLiteral> = (0..1_000)
         .map(|s| series_id_623("m_7", s).sql_literal())
         .collect();
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         "metric_samples",
         &fps,
@@ -16341,11 +16341,11 @@ mod one_raw_statement {
         while let Some(r) = rows.next().await {
             lits.push(r.expect("a row").fingerprint.sql_literal());
         }
-        let sql = pulsus_read::metrics::sample_sql::paired_fetch(
+        let sql = pulsus_read::metrics::render::sample::paired_fetch(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "metric_samples",
             "metric_hist_samples",
-            pulsus_read::metrics::sample_sql::PairedSeries::List(&lits),
+            pulsus_read::metrics::render::sample::PairedSeries::List(&lits),
             lo,
             hi,
         );

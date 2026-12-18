@@ -1,6 +1,6 @@
 //! Pure fetch SQL builders for the issue #31 sample fetch — the §2.3 fetch
 //! shape. Every function here is `data -> String`: no `ChClient`, no I/O,
-//! snapshot-testable without a database (mirrors [`super::sql`]'s own
+//! snapshot-testable without a database (mirrors [`super::super::sql`]'s own
 //! contract for the label-cache fallback subquery).
 //!
 //! **Left-open right-closed window, always:** `unix_milli > lower_excl_ms
@@ -15,7 +15,7 @@
 //! a time range. The one string literal here is [`names_predicate`]'s, for
 //! the explained read. Fingerprints enter as [`FpLiteral`]s and render as
 //! `'<decimal>'` set elements (issue #399; no escaping surface — they come from
-//! [`super::labels::Resolution::Fingerprints`] or a resolved
+//! [`super::super::labels::Resolution::Fingerprints`] or a resolved
 //! `SqlFallback`, never from unescaped user text). No function in this
 //! module takes a `Fingerprint`: the mint is upstream, which is what makes
 //! "every fingerprint in this module's SQL is exact" a property of the
@@ -23,15 +23,16 @@
 //! variant ([`sample_fetch_subquery`]) inlines #30's already-injection-safe
 //! sub-query verbatim as `fingerprint IN ( <subquery> )` — the sub-query's
 //! own escaping (including the `?`→`??` placeholder-doubling contract for
-//! its `match(...)` regex predicates) is [`super::sql`]'s concern, not
+//! its `match(...)` regex predicates) is [`super::super::sql`]'s concern, not
 //! re-applied here; issue #31's `MetricsEngine` applies the doubling once,
 //! at the execution boundary, exactly as `logql::exec` does for its own
 //! regex SQL.
 
 use pulsus_model::{FpLiteral, Tenant};
 
+use super::Statement;
 use super::names::{Col, Set, has, has_decl, member};
-use super::{TenantLit, sql_text, table_read};
+use super::tenancy::{TenantLit, sql_text, table_read};
 use crate::logql::escape::ch_string;
 
 // ---------------------------------------------------------------------
@@ -39,7 +40,7 @@ use crate::logql::escape::ch_string;
 // ---------------------------------------------------------------------
 //
 // One producer per fragment, used by the statement builders below AND by
-// `super::compile::selector_pred`, which expresses the same read in the
+// `super::super::compile::selector_pred`, which expresses the same read in the
 // compile core's predicate lattice. Two producers for one predicate is
 // how a plan comes to describe a statement the engine does not send.
 //
@@ -64,7 +65,7 @@ pub fn names_predicate(metric_names: &[String]) -> String {
 /// `unix_milli > A AND unix_milli <= B` — left-open right-closed, always.
 /// At its exact length.
 pub fn window_predicate(lower_excl_ms: i64, upper_incl_ms: i64) -> String {
-    super::sql_text(format_args!(
+    super::tenancy::sql_text(format_args!(
         "{}",
         sample_window((lower_excl_ms, upper_incl_ms))
     ))
@@ -81,8 +82,8 @@ pub fn sample_window((lo, hi): (i64, i64)) -> impl std::fmt::Display {
 pub fn intervals_predicate(within: &[(i64, i64)]) -> String {
     match within {
         [] => "0".to_string(),
-        [one] => super::sql_text(format_args!("{}", sample_window(*one))),
-        many => super::sql_text(format_args!(
+        [one] => super::tenancy::sql_text(format_args!("{}", sample_window(*one))),
+        many => super::tenancy::sql_text(format_args!(
             "({})",
             std::fmt::from_fn(|f| {
                 for (k, w) in many.iter().enumerate() {
@@ -177,7 +178,7 @@ pub fn sample_fetch_subquery(
 /// name-less/regex-`__name__` selector's whole resolved ID set,
 /// `fingerprint IN (<matched IDs>)` — the key column after the tenant,
 /// never a global unfiltered sample scan. An ID names one series (issue
-/// #623), so rows group by ID ([`super::sample_rows::MultiSampleRow`]) and
+/// #623), so rows group by ID ([`super::super::sample_rows::MultiSampleRow`]) and
 /// take their names from the resolution.
 pub fn sample_fetch_multi(
     tenant: &Tenant,
@@ -225,7 +226,7 @@ pub fn paired_fetch(
         series,
         lower_excl_ms,
         upper_incl_ms,
-        super::rollup::HIST_TUPLE,
+        super::routed::HIST_TUPLE,
         "",
         "",
     )
@@ -289,7 +290,7 @@ ORDER BY hs.fingerprint, hs.unix_milli)",
 
 /// Issue #904 part 5: a read naming its series by the ID statement `ids`,
 /// and its series' labels, as one statement: [`paired_fetch`]'s two
-/// branches with [`super::rollup::HIST_TUPLE_L`] for the tuple type and
+/// branches with [`super::routed::HIST_TUPLE_L`] for the tuple type and
 /// `''` as the added element, then a branch tagged `arm` 2 reading
 /// `labels_sql` with `label_text` as each series' added element. With
 /// `guard = Some(cap)` (`info()`'s metadata selector) both sample branches
@@ -306,7 +307,7 @@ pub fn labelled_paired_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
 ) -> String {
-    use super::rollup::HIST_TUPLE_L;
+    use super::routed::HIST_TUPLE_L;
     // `info()`'s cap, checked inside both sample branches before they read
     // (D5): over it the filter is the constant `0`.
     // The count also comes back on its own row, `arm` 4: the reader judges
@@ -314,7 +315,7 @@ pub fn labelled_paired_fetch(
     // A scalar sub-query is `Nullable`; `ifNull` keeps the column `Int64`.
     let (guard_line, labels_limit, count_branch) = match guard {
         Some(cap) => {
-            let probe = super::sql::info_series_cardinality_probe(ids, cap);
+            let probe = super::series::info_series_cardinality_probe(ids, cap);
             (
                 format!("  AND (SELECT count() FROM (\n{probe}\n)) <= {cap}"),
                 format!("\nLIMIT {}", cap.saturating_add(1)),
@@ -372,7 +373,7 @@ pub fn paired_fetch_merged(
 ) -> String {
     use std::collections::BTreeMap;
 
-    use super::rollup::HIST_TUPLE;
+    use super::routed::HIST_TUPLE;
     let lit = TenantLit::of(tenant);
     let samples = table_read(samples_table, None, &lit);
     let hist = table_read(hist_table, Some("hs"), &lit);
@@ -456,7 +457,7 @@ ORDER BY hs.fingerprint, hs.unix_milli)",
 
 /// The 13 `metric_hist_samples` value columns, order-locked to the catalog
 /// `CREATE` (id-23, plus the id-27 additive `counter_reset_hint` — LAST,
-/// issue #125) and [`super::sample_rows::HistSampleRow`]. Appended
+/// issue #125) and [`super::super::sample_rows::HistSampleRow`]. Appended
 /// after the identity columns in every histogram fetch's SELECT list; the
 /// **only** difference from the float builders is this column list and the
 /// table name (M7-A5a AC1/AC5 — the window/IN/ORDER-BY shape is
@@ -535,7 +536,7 @@ pub fn hist_sample_fetch_multi(
 }
 
 /// The comma-separated `'<decimal>'` set an `IN (...)` carries
-/// ([`pulsus_model::FpSet`]). `pub` because `super::compile`'s
+/// ([`pulsus_model::FpSet`]). `pub` because `super::super::compile`'s
 /// `handoff_cost` bound is asserted against what this renders (issue #548
 /// criterion 7), and a bound asserted against a second renderer would bound
 /// the wrong text.
@@ -581,6 +582,89 @@ pub fn chunk_fingerprints(fps: &[FpLiteral], chunk_size: usize) -> Vec<&[FpLiter
         return vec![fps];
     }
     fps.chunks(chunk_size).collect()
+}
+
+/// #835 addendum: the statements a listed selector's read sends: one paired
+/// statement over the whole sorted list, or, when that would pass
+/// `text_cap` (the dispatcher's limit, measured as it measures), one paired
+/// statement per [`CHUNK_THRESHOLD`]-fingerprint chunk.
+pub(in crate::metrics) fn listed_statements(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    mut lits: Vec<FpLiteral>,
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    text_cap: u64,
+) -> Vec<Statement> {
+    // No series, no statement.
+    if lits.is_empty() {
+        return Vec::new();
+    }
+    lits.sort_unstable();
+    let paired = |chunk: &[FpLiteral]| {
+        super::paired(
+            tenant,
+            samples_table,
+            hist_samples_table,
+            chunk,
+            lower_excl_ms,
+            upper_incl_ms,
+        )
+    };
+    let one = paired(&lits);
+    if super::super::exec::fits_text(one.sql(), text_cap) {
+        return vec![one];
+    }
+    drop(one);
+    chunk_fingerprints(&lits, CHUNK_THRESHOLD)
+        .into_iter()
+        .map(paired)
+        .collect()
+}
+
+/// #835 addendum: the multi-name read's statements.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::metrics) enum MultiSql {
+    /// One paired statement.
+    One(Statement),
+    /// Today's two, past the text limit.
+    Two { sql: Statement, hist_sql: Statement },
+}
+
+/// #835 addendum: the multi-name read's statements: one paired statement
+/// over the flat list, or today's two when that would pass `text_cap`.
+pub(in crate::metrics) fn multi_statements(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    fps: &[FpLiteral],
+    lower_excl_ms: i64,
+    upper_incl_ms: i64,
+    text_cap: u64,
+) -> Result<MultiSql, crate::logql::TooBroadReason> {
+    crate::querytext::ensure_fingerprint_set_fits(&pulsus_model::FpSet(fps))?;
+    let one = super::paired_multi(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        PairedSeries::List(fps),
+        lower_excl_ms,
+        upper_incl_ms,
+    );
+    if super::super::exec::fits_text(one.sql(), text_cap) {
+        return Ok(MultiSql::One(one));
+    }
+    Ok(MultiSql::Two {
+        sql: super::multi_floats(tenant, samples_table, fps, lower_excl_ms, upper_incl_ms)?,
+        hist_sql: super::multi_hists(
+            tenant,
+            hist_samples_table,
+            fps,
+            lower_excl_ms,
+            upper_incl_ms,
+        )?,
+    })
 }
 
 /// The four fingerprint sets the preflight tests (issue #399, T11 and T12)
@@ -1068,7 +1152,7 @@ mod tests {
     /// paired columns, each row returned once.
     #[test]
     fn listed_reads_render_one_statement() {
-        use super::super::rollup::HIST_TUPLE;
+        use super::super::routed::HIST_TUPLE;
         let t = no_tenant();
         let (a, b, c) = ([fp(205), fp(101)], [fp(205), fp(990)], [fp(101)]);
         let parts = [
@@ -1148,7 +1232,7 @@ ORDER BY hs.fingerprint, hs.unix_milli)"
     /// branches. `paired_fetch`'s text is unchanged (the tests above).
     #[test]
     fn a_read_and_its_labels_render_one_statement() {
-        use super::super::rollup::HIST_TUPLE;
+        use super::super::routed::HIST_TUPLE;
         let tl = format!("{}, String)", &HIST_TUPLE[..HIST_TUPLE.len() - 1]);
         let t = no_tenant();
         let render = |label_text: &str, guard: Option<u64>| {
@@ -1278,8 +1362,8 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
     /// built first, and the base's text.
     #[test]
     fn t62_6_fingerprints_predicate_is_one_exact_allocation() {
-        use crate::metrics::names::{Col, Set, member};
         use crate::metrics::promql_recent::tests::alloc_meter;
+        use crate::metrics::render::names::{Col, Set, member};
         let lits: Vec<FpLiteral> = (0..2000u128)
             .map(|v| Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
             .collect();
@@ -1297,7 +1381,7 @@ SELECT DISTINCT fingerprint\nFROM (\nSELECT fingerprint FROM i\n)\nORDER BY fing
         );
     }
 
-    /// **T6-4** (issue #989 step 6.1), sample_sql.rs's sites S10–S18 for
+    /// **T6-4** (issue #989 step 6.1), render/sample.rs's sites S10–S18 for
     /// tenant `t2`: each text equals the base's, at its exact length.
     #[test]
     fn t6_4_sample_sql_rs_sites_are_exact() {

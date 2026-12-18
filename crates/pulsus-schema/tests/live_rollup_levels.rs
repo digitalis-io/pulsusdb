@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, QuerySettings, Row};
-use pulsus_read::metrics::rollup::{RoutedRow, RoutedTables, RoutedWindow, routed_fetch};
+use pulsus_read::metrics::render::routed::{RoutedTables, RoutedWindow, routed_fetch};
+use pulsus_read::metrics::rollup::RoutedRow;
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 
@@ -2790,7 +2791,7 @@ async fn a_routed_read_skips_last_sample_rows() {
         );
         assert_eq!(
             routed.named.as_ref().labels_from(),
-            pulsus_read::metrics::names::LabelSource::List,
+            pulsus_read::metrics::render::names::LabelSource::List,
             "the statement names its one series by the list"
         );
         let sql = routed.sql;

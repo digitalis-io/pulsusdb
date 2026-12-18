@@ -6,8 +6,8 @@ use pulsus_clickhouse::Row;
 use pulsus_model::{Fingerprint, HistogramColumns};
 use serde::{Deserialize, Serialize};
 
-/// One `metric_samples` row from [`super::sample_sql::sample_fetch`] /
-/// [`super::sample_sql::sample_fetch_subquery`] (docs/schemas.md §2.3):
+/// One `metric_samples` row from [`super::render::sample::sample_fetch`] /
+/// [`super::render::sample::sample_fetch_subquery`] (docs/schemas.md §2.3):
 /// `SELECT fingerprint, unix_milli, value FROM metric_samples WHERE
 /// <window> AND fingerprint IN (...) ORDER BY fingerprint, unix_milli,
 /// reinterpretAsUInt64(value)`.
@@ -18,7 +18,7 @@ pub struct SampleRow {
     pub value: f64,
 }
 
-/// One `metric_samples` row from [`super::sample_sql::sample_fetch_multi`]
+/// One `metric_samples` row from [`super::render::sample::sample_fetch_multi`]
 /// (issue #85, M6-08c): the multi-metric fan-out fetch. The series ID
 /// includes the metric name (issue #623), so rows group by ID and each
 /// takes its name from the resolution; the row carries no name.
@@ -30,8 +30,8 @@ pub struct MultiSampleRow {
 }
 
 /// One `metric_hist_samples` row from
-/// [`super::sample_sql::hist_sample_fetch`] /
-/// [`super::sample_sql::hist_sample_fetch_subquery`] (M7-A5a dual-read):
+/// [`super::render::sample::hist_sample_fetch`] /
+/// [`super::render::sample::hist_sample_fetch_subquery`] (M7-A5a dual-read):
 /// `SELECT fingerprint, unix_milli, <13 histogram value columns> FROM
 /// metric_hist_samples …`. The value-column order is locked to the
 /// catalog `CREATE` (id-23, `schema … custom_values`) and the writer row
@@ -88,7 +88,7 @@ impl HistSampleRow {
 }
 
 /// One `metric_hist_samples` row from
-/// [`super::sample_sql::hist_sample_fetch_multi`] — the multi-metric
+/// [`super::render::sample::hist_sample_fetch_multi`] — the multi-metric
 /// fan-out's histogram half, mirroring [`MultiSampleRow`]: rows group by
 /// series ID (issue #623).
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
@@ -150,7 +150,7 @@ mod tests {
     }
 }
 
-/// #835 addendum: one row of a paired read ([`super::sample_sql::paired_fetch`]):
+/// #835 addendum: one row of a paired read ([`super::render::sample::paired_fetch`]):
 /// a float sample (`arm` 3, `v`) or a native-histogram sample (`arm` 1,
 /// `h`'s one element).
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
@@ -163,7 +163,7 @@ pub struct PairedSampleRow {
 }
 
 /// Issue #904 part 5: one row of a raw read with its labels branch
-/// ([`super::sample_sql::labelled_paired_fetch`]): a sample row (`arm` 3 or
+/// ([`super::render::sample::labelled_paired_fetch`]): a sample row (`arm` 3 or
 /// 1) or a series' label row (`arm` 2, its text in `h`'s one element).
 #[derive(Debug, Clone, Row, Serialize, Deserialize)]
 pub struct LabelledPairedRow {

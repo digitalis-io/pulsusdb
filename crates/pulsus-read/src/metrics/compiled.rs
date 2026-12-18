@@ -575,7 +575,12 @@ mod tests {
         }
         // The request's kind is classified once: U2-10.
         let rollup = product(include_str!("rollup.rs"));
-        for (file, lines) in files.iter().copied().chain([("rollup.rs", &rollup)]) {
+        let routed = product(include_str!("render/routed.rs"));
+        for (file, lines) in files
+            .iter()
+            .copied()
+            .chain([("rollup.rs", &rollup), ("render/routed.rs", &routed)])
+        {
             // Code review r2, finding 2: whether a counter rounds its range
             // is decided once, in `route::counter_rounding`.
             let counter = count(lines, "rollup_use == Some(RollupUse::Counter)")
@@ -855,17 +860,17 @@ mod tests {
         "metrics/grouped.rs: step_ms,",
         "metrics/grouped.rs: step_ms: push.grid.step_ms,",
         "metrics/grouped.rs: step_ms: push.grid.step_ms,",
-        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
-        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
-        "metrics/grouped_sql.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
-        "metrics/grouped_sql.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
-        "metrics/grouped_sql.rs: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,",
-        "metrics/grouped_sql.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
-        "metrics/grouped_sql.rs: step_ms,",
-        "metrics/grouped_sql.rs: step_ms,",
-        "metrics/grouped_sql.rs: step_ms,",
-        "metrics/grouped_sql.rs: step_ms,",
-        "metrics/grouped_sql.rs: step_ms,",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
+        "metrics/render/grouped.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
+        "metrics/render/grouped.rs: grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms,",
+        "metrics/render/grouped.rs: let mut with = format!(\"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n\");",
+        "metrics/render/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: step_ms,",
+        "metrics/render/grouped.rs: step_ms,",
         "metrics/promql_cache_peer.rs: key.step_ms,",
         "metrics/promql_cache_peer.rs: let (step_ms, phase_ms, lookback_ms, resolution_ms) = (c.i64()?, c.i64()?, c.i64()?, c.i64()?);",
         "metrics/promql_cache_peer.rs: step_ms = key.step_ms,",
@@ -902,7 +907,7 @@ mod tests {
     /// statement R's runs carry the grid's point count in their charge rule,
     /// set in `stage_mem_push`; step 6.3a: bound by `render::grouped_by_mem`.
     const POINT_LINES: &[&str] = &[
-        "metrics/exec.rs: built: (node.grid().points > 1).then(|| super::grouped_sql::BuiltCut {",
+        "metrics/exec.rs: built: (node.grid().points > 1).then(|| {",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/render/mod.rs: grid_n: grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",

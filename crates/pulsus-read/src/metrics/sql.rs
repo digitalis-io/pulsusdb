@@ -15,7 +15,7 @@
 //! | `metric_name = '<name>'` | ClickHouse string literal | [`ch_string`] |
 //! | label key in `JSONExtractString(labels, '<key>')` | string literal (a *value argument*, never an identifier) | [`ch_string`] |
 //! | Eq/Neq value `... = '<val>'` / `!= '<val>'` | string literal | [`ch_string`] |
-//! | Re/Nre pattern `match(JSONExtractString(labels,'<key>'), '<pat>')` | fully-anchored `'(?-s)^(?:pat)$'` literal | the issue #240 PromQL RE2-authority exemption, callable ONLY from [`super::series_where`]'s sealed renderer — this file can name the escaper but cannot present the token its signature demands (`E0624`, measured) |
+//! | Re/Nre pattern `match(JSONExtractString(labels,'<key>'), '<pat>')` | fully-anchored `'(?-s)^(?:pat)$'` literal | the issue #240 PromQL RE2-authority exemption, callable ONLY from [`super::render::series_where`]'s sealed renderer — this file can name the escaper but cannot present the token its signature demands (`E0624`, measured) |
 //!
 //! The `(?-s)` prefix is issue #324: ClickHouse's `match()` sets RE2's
 //! `dot_nl` option, so `.` matches a newline there and does not in RE2
@@ -44,68 +44,9 @@ use pulsus_model::{FpLiteral, Tenant};
 use crate::logql::escape::ch_string;
 
 use super::matcher::{DataWindow, DiscoveryFilter, LabelMatcher};
-use super::names::{Col, Set, member};
-use super::series_where::{Lookup, SeriesTables, SeriesWhere};
-use super::{TenantLit, sql_text, table_read};
-
-/// `metric_name = '<name>'`: one metric's scope on the lookup (issue #623).
-fn name_scope(metric_name: &str) -> String {
-    format!("metric_name = {}", ch_string(metric_name))
-}
-
-/// `metric_name IN ('<a>', '<b>')`: several metrics' scope.
-fn names_scope(metric_names: &[String]) -> String {
-    let name_list = metric_names
-        .iter()
-        .map(|n| ch_string(n))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("metric_name IN ({name_list})")
-}
-
-/// `fingerprint IN ('<id>', …)`: a set of series IDs already resolved, in
-/// the set form ([`pulsus_model::FpSet`], issue #399).
-///
-/// The server converts each element to the `UInt128` column exactly, and
-/// the list folds into one parse-tree node, so its length is bounded by the
-/// text limit alone, which [`discovery_fetch_multi`] checks first.
-fn ids_scope(fps: &[FpLiteral]) -> String {
-    member(Col::Fp, Set::Literals(fps)).text()
-}
-
-/// One series read (issue #623): the window on the activity table and every
-/// matcher on the lookup, rendered by [`SeriesWhere`] — so "a user regex
-/// rendered without its probe" is not expressible here from the sanctioned
-/// components (see `super::series_where`'s module doc, which also states
-/// the one unsealed crossing rustc does not police).
-fn series_read(
-    tenant: &Tenant,
-    window: DataWindow,
-    scope: &[String],
-    name_matchers: &[LabelMatcher],
-    matchers: &[LabelMatcher],
-) -> SeriesWhere {
-    SeriesWhere::activity(
-        tenant,
-        window,
-        Lookup {
-            scope,
-            name_matchers,
-            matchers,
-        },
-    )
-}
-
-/// The lookup route's tables (issue #635): no label index, so every read
-/// renders today's lookup statement.
-fn lookup_tables<'a>(series_table: &'a str, labels_table: &'a str) -> SeriesTables<'a> {
-    SeriesTables {
-        series: series_table,
-        labels: labels_table,
-        label_index: None,
-        label_values: None,
-    }
-}
+use super::render::series::{discovery_read, ids_scope, lookup_tables, names_scope, series_read};
+use super::render::series_where::SeriesTables;
+use super::render::tenancy::{TenantLit, sql_text, table_read};
 
 /// The label cache's build (issue #880, `super::refresh`): every series
 /// with a registration in `[lower_bound_ms, now_ms]`, from the lookup
@@ -159,106 +100,6 @@ pub fn label_index_feed_query(
     ))
 }
 
-/// Statement 1 (issue #623): the IDs of `metric_name`'s series that
-/// `matchers` select on the lookup and the activity table finds in
-/// `window`. Inlined verbatim by issue #31's fallback as `fingerprint IN (
-/// <this> )` against the sample tables, and bounded by the `info()`
-/// cardinality probe. No `ORDER BY`: the caller needs a *set*, and `IN
-/// (...)` ignores the repeats unmerged activity rows give. Issue #913: its
-/// lookup is one scalar set, so a statement that nests it several times
-/// matches labels once.
-pub fn historical_series_subquery(
-    tenant: &Tenant,
-    series_table: &str,
-    labels_table: &str,
-    metric_name: &str,
-    window: DataWindow,
-    matchers: &[LabelMatcher],
-) -> String {
-    series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
-        .ids(lookup_tables(series_table, labels_table))
-}
-
-/// Issue #82 (retroactive re-review, Finding 1): bounds an `info()`
-/// node's DEGRADED-path (cache-miss) series-selection subquery — the
-/// exact [`historical_series_subquery`] text
-/// `super::labels::LabelledResolution::SqlFallback` already returns —
-/// with a `LIMIT cap+1` (the group-B `distinct_metric_names_probe`
-/// shape below), so the caller can COUNT the returned rows and reject
-/// `> cap` BEFORE the unbounded subquery is ever inlined into the real
-/// sample fetch (`sample_fetch_subquery`) — the info-family fetch is
-/// bounded before materialization, never a post-fetch backstop.
-///
-/// **`DISTINCT` (#82 code-review round: the [high] over-count fix):**
-/// the activity table holds one row per series per day, and more than one
-/// until its parts merge, so one series active across a wide window yields
-/// several rows sharing a fingerprint. The inner
-/// [`historical_series_subquery`] deliberately does NOT dedup (safe for
-/// the sample fetch's `IN (...)` SET semantics — do not change it), so
-/// the probe deduplicates HERE: it must count DISTINCT series. The `LIMIT
-/// cap+1` applies over the deduplicated set; `ORDER BY fingerprint` makes
-/// the probe's own row set deterministic (only the COUNT matters).
-pub fn info_series_cardinality_probe(series_subquery_sql: &str, cap: u64) -> String {
-    format!(
-        "SELECT DISTINCT fingerprint\nFROM (\n{series_subquery_sql}\n)\nORDER BY fingerprint\nLIMIT {}",
-        cap.saturating_add(1)
-    )
-}
-
-/// Statement 2 for one metric (issue #623): `fingerprint, metric_name,
-/// labels`, one row per series of `metric_name` that `matchers` select and
-/// the activity table finds in `window`. Used by the live differential
-/// tests (a materialized comparison set against the in-process resolution)
-/// and by any caller wanting the historical labels themselves rather than
-/// an `IN (...)` sub-query.
-pub fn historical_resolution_query(
-    tenant: &Tenant,
-    series_table: &str,
-    labels_table: &str,
-    metric_name: &str,
-    window: DataWindow,
-    matchers: &[LabelMatcher],
-) -> String {
-    series_read(tenant, window, &[name_scope(metric_name)], &[], matchers)
-        .with_labels(lookup_tables(series_table, labels_table))
-}
-
-/// Statement 4 (issue #623): `fingerprint, metric_name, labels` for the
-/// series an ID statement selects (mirrors `logql::exec`'s stage-2
-/// hydration precedent). Used only to hydrate the `SqlFallback` sample
-/// fetch ([`super::sample_sql::sample_fetch_subquery`]), with that fetch's
-/// own ID statement ([`historical_series_subquery`]) — the statement the
-/// samples were read by, so every ID a sample came back for is in it.
-/// Issue #579 part 3: the ID statement rather than the IDs the samples
-/// returned, which past a few thousand IDs is a statement the server
-/// refuses as too big. `metric_names` scopes the lookup to a key range;
-/// `any` collapses the copies the table holds until it merges.
-pub fn series_labels_by_fingerprint(
-    tenant: &Tenant,
-    labels_table: &str,
-    metric_names: &[String],
-    ids_sql: &str,
-) -> String {
-    let lit = TenantLit::of(tenant);
-    let r = table_read(labels_table, None, &lit);
-    sql_text(format_args!(
-        "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
-         FROM (\n\
-         \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-         \x20 FROM {}\n\
-         \x20 WHERE {}\n\
-         \x20   AND {}\n\
-         \x20   AND {}\n\
-         )\n\
-         GROUP BY fingerprint\n\
-         ORDER BY metric_name, fingerprint",
-        r.from(),
-        r.org(),
-        names_scope(metric_names),
-        member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
-    ))
-}
-
 /// Issue #32's discovery query, statement 2 (issue #623): `fingerprint,
 /// metric_name, labels` for **all** series matching `filter` in `window` —
 /// used by `MetricsEngine::{label_names,label_values,series}`, which apply
@@ -278,18 +119,6 @@ pub fn discovery_query(
     window: DataWindow,
 ) -> String {
     discovery_read(tenant, filter, window).with_labels(lookup_tables(series_table, labels_table))
-}
-
-/// [`discovery_query`] over `t` (issue #635): a name-less filter with a
-/// positive label matcher reads its IDs from the label index when `t`
-/// names it; every other filter renders [`discovery_query`]'s text.
-pub(super) fn discovery_series_query(
-    tenant: &Tenant,
-    t: SeriesTables<'_>,
-    filter: &DiscoveryFilter,
-    window: DataWindow,
-) -> String {
-    discovery_read(tenant, filter, window).with_labels(t)
 }
 
 /// [`discovery_distinct_names_query`] over `t` (issue #635).
@@ -328,104 +157,6 @@ pub(super) fn discovery_label_values_query(
     discovery_read(tenant, filter, window).label_values(key, t)
 }
 
-/// Issue #635 part 3, statement R: the names and label sets of the series a
-/// selector with no metric name and no `__name__` matcher selects in
-/// `window`, through the label index when `t` names it, in `(metric_name,
-/// fingerprint)` order and capped at `cap + 1` rows, so a caller can tell
-/// a result past `cap` from one at it.
-pub(super) fn nameless_resolution_query(
-    tenant: &Tenant,
-    t: SeriesTables<'_>,
-    matchers: &[LabelMatcher],
-    window: DataWindow,
-    cap: u64,
-) -> String {
-    format!(
-        "{}\nLIMIT {}",
-        discovery_series_query(tenant, t, &nameless_filter(matchers), window),
-        cap.saturating_add(1)
-    )
-}
-
-/// Issue #635 part 3, statement 1: the IDs [`nameless_resolution_query`]
-/// selects, as the sub-query the sample statements nest.
-pub(super) fn nameless_ids_query(
-    tenant: &Tenant,
-    t: SeriesTables<'_>,
-    matchers: &[LabelMatcher],
-    window: DataWindow,
-) -> String {
-    discovery_read(tenant, &nameless_filter(matchers), window).ids(t)
-}
-
-/// Issue #904 part 5: the names and label sets of the series statement 1
-/// (`ids_sql`) selects, capped at `cap + 1` rows: the labels branch of a
-/// name-less selector's one statement.
-pub(super) fn nameless_series_labels(
-    tenant: &Tenant,
-    labels_table: &str,
-    ids_sql: &str,
-    cap: u64,
-) -> String {
-    let lit = TenantLit::of(tenant);
-    let r = table_read(labels_table, None, &lit);
-    sql_text(format_args!(
-        "SELECT fingerprint, any(name) AS metric_name, any(label_text) AS labels\n\
-         FROM (\n\
-         \x20 SELECT fingerprint, metric_name AS name, labels AS label_text\n\
-         \x20 FROM {}\n\
-         \x20 WHERE {}\n\
-         \x20   AND {}\n\
-         )\n\
-         GROUP BY fingerprint\n\
-         LIMIT {}",
-        r.from(),
-        r.org(),
-        member(Col::Fp, Set::Lookup(ids_sql)).close("    "),
-        cap.saturating_add(1)
-    ))
-}
-
-/// Issue #579 part 3: the IDs of the series a selector with no concrete
-/// metric name and at least one `__name__` matcher selects in `window`, as
-/// the sub-query a pushed shape-A statement nests.
-pub fn name_matcher_ids_query(
-    tenant: &Tenant,
-    series_table: &str,
-    labels_table: &str,
-    name_matchers: &[LabelMatcher],
-    matchers: &[LabelMatcher],
-    window: DataWindow,
-) -> String {
-    series_read(tenant, window, &[], name_matchers, matchers)
-        .ids(lookup_tables(series_table, labels_table))
-}
-
-/// The filter of a selector with no metric name and no `__name__` matcher.
-fn nameless_filter(matchers: &[LabelMatcher]) -> DiscoveryFilter {
-    DiscoveryFilter {
-        metric_name: None,
-        name_matchers: Vec::new(),
-        matchers: matchers.to_vec(),
-    }
-}
-
-/// The one series read [`discovery_query`] and
-/// [`discovery_distinct_names_query`] share: the same window and the same
-/// lookup predicates, so the two cannot disagree about which series
-/// `filter` selects. `the_two_discovery_builders_share_one_where_byte_for_byte`
-/// below is what would catch a hand-derived second form.
-fn discovery_read(tenant: &Tenant, filter: &DiscoveryFilter, window: DataWindow) -> SeriesWhere {
-    let scope: Vec<String> = filter.metric_name.iter().map(|n| name_scope(n)).collect();
-    series_read(
-        tenant,
-        window,
-        &scope,
-        &filter.name_matchers,
-        &filter.matchers,
-    )
-}
-
 /// Issue #472's narrow discovery projection, statement 3 (issue #623): the
 /// distinct metric names of exactly the series [`discovery_query`] would
 /// have returned, for the SAME `filter` and `window`.
@@ -460,7 +191,7 @@ pub fn discovery_distinct_names_query(
     )
 }
 
-/// Issue #89's discovery analog of [`super::sample_sql::sample_fetch_multi`],
+/// Issue #89's discovery analog of [`super::render::sample::sample_fetch_multi`],
 /// statement 2 (issue #623): ONE query for a regex/negated-`__name__` selector's
 /// whole resolved candidate set, scoped on the lookup to `metric_name IN
 /// (<resolved names>) AND fingerprint IN (<resolved IDs>)`. The IDs come from
@@ -756,13 +487,18 @@ pub(super) fn exemplar_series_query(tenant: &Tenant, t: ExemplarTables<'_>, fps:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::render::series::{
+        historical_resolution_query, historical_series_subquery, info_series_cardinality_probe,
+        name_matcher_ids_query, nameless_ids_query, nameless_resolution_query,
+        nameless_series_labels, series_labels_by_fingerprint,
+    };
 
     /// **T62-6** (issue #989 step 6.2a): `ids_scope` over 2,000 literals is
     /// one allocation of its exact length, streamed, and the base's text.
     #[test]
     fn t62_6_ids_scope_is_one_exact_allocation() {
-        use crate::metrics::names::{Col, Set, member};
         use crate::metrics::promql_recent::tests::alloc_meter;
+        use crate::metrics::render::names::{Col, Set, member};
         let lits: Vec<FpLiteral> = (0..2000u128)
             .map(|v| pulsus_model::Fingerprint::from_raw(v * 7_919 + 1).sql_literal())
             .collect();
@@ -1480,7 +1216,7 @@ mod tests {
     #[test]
     fn discovery_fetch_multi_refuses_a_list_at_the_text_limit() {
         use crate::logql::TooBroadReason;
-        let [a, b, c, d] = crate::metrics::sample_sql::preflight_sets();
+        let [a, b, c, d] = crate::metrics::render::sample::preflight_sets();
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
         let window = DataWindow {
             start_ms: 3_600_001,

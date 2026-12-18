@@ -214,7 +214,7 @@ async fn metrics_multi_oversized_sql_fails_under_ch_defaults_and_succeeds_under_
     ))
     .await;
     let fps = oversized_fingerprint_set();
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch_multi(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch_multi(
         &no_tenant(),
         "metric_samples",
         &fps,

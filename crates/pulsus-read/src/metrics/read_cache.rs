@@ -1945,10 +1945,10 @@ fn marker_arm(db: &str, i: usize, t: &str, from: Option<i64>, shard: &str) -> St
         Some(w) => write!(f, " AND t_end >= {w}"),
         None => Ok(()),
     });
-    super::sql_text(format_args!(
+    super::render::tenancy::sql_text(format_args!(
         "SELECT toUInt32({i}) AS level, toUInt32({shard}) AS shard, max(t_end) AS watermark_ms \
          FROM {db}.{t} WHERE {}{from} GROUP BY level, shard",
-        super::SHARED_MARKERS
+        super::render::tenancy::SHARED_MARKERS
     ))
 }
 

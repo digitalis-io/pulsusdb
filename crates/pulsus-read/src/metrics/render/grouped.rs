@@ -1,6 +1,6 @@
 //! Issue #549: the grouped instant read's statement builders — pure,
 //! `data -> String`, no `ChClient` and no I/O, the same contract
-//! [`super::sample_sql`] holds for the per-sample fetch.
+//! [`super::sample`] holds for the per-sample fetch.
 //!
 //! # What the statement returns
 //!
@@ -87,11 +87,11 @@ use pulsus_promql::{BinOp, Grouping};
 
 use crate::logql::escape::ch_string;
 
-use super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
 use super::names::{self, Col, LevelIdsFrom, Set, level_ids_decl, member, scope};
-use super::rollup::hist_n;
-use super::sample_sql;
-use super::{SHARED_MARKERS, TenantLit, sql_text, table_read};
+use super::routed::hist_n;
+use super::sample;
+use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 
 /// The `reinterpretAsUInt64` bit pattern of Prometheus's stale marker
 /// (`pulsus_model::STALE_NAN_BITS`, `0x7FF0_0000_0000_0002`), as the
@@ -104,7 +104,7 @@ const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 ///
 /// `fps` and `gids` are parallel: `gids[i]` is the group id of `fps[i]`.
 /// The caller has already established that the grid arithmetic cannot
-/// overflow ([`super::grouped::node_verdicts`] owns that guard and is the only
+/// overflow ([`super::super::grouped::node_verdicts`] owns that guard and is the only
 /// owner of it), and this function does not re-check it; it also does not
 /// re-check the feature flag.
 ///
@@ -139,7 +139,7 @@ pub fn grouped_fetch(
     upper_incl_ms: i64,
     op: GroupedOp,
 ) -> String {
-    let fp_array = sample_sql::render_fingerprint_array(fps);
+    let fp_array = sample::render_fingerprint_array(fps);
     let gid_list = gids
         .iter()
         .map(u32::to_string)
@@ -188,7 +188,7 @@ fn run_samples(
     in_set: &str,
     in_order: &str,
 ) -> String {
-    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
+    let window = sample::window_predicate(lower_excl_ms, upper_incl_ms);
     let lit = TenantLit::of(tenant);
     let samples = table_read(samples_table, None, &lit);
     let hist = table_read(hist_samples_table, None, &lit);
@@ -447,7 +447,7 @@ pub fn grouped_fetch_by_mem(
     op: GroupedOp,
     cap: u64,
 ) -> String {
-    use super::rollup::HIST_TUPLE_L;
+    use super::routed::HIST_TUPLE_L;
     let id_only = grouping.is_none() && matches!(op, GroupedOp::Count | GroupedOp::Group);
     let members = if id_only {
         format!(
@@ -595,7 +595,7 @@ enum Members<'a> {
 ///
 /// The window is `(grid start - range, grid end]`. The caller has
 /// established that the grid arithmetic cannot overflow
-/// ([`super::grouped::node_verdicts`] owns that guard).
+/// ([`super::super::grouped::node_verdicts`] owns that guard).
 #[allow(clippy::too_many_arguments)]
 pub fn range_aggregate_fetch(
     tenant: &Tenant,
@@ -641,7 +641,7 @@ fn range_aggregate_text(
     members: Members<'_>,
 ) -> String {
     let (lower_excl_ms, upper_incl_ms) = range_window(grid, range_ms);
-    let window = sample_sql::window_predicate(lower_excl_ms, upper_incl_ms);
+    let window = sample::window_predicate(lower_excl_ms, upper_incl_ms);
     let Grid {
         start_ms,
         step_ms,
@@ -1097,7 +1097,7 @@ pub enum SideSeries<'a> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Counts<'a> {
     /// `hist_n`'s alternatives, ` OR `-joined, with no tenant and no
-    /// brackets: [`super::rollup::HistN`] writes both.
+    /// brackets: [`super::routed::HistN`] writes both.
     pub hist_parts: Option<&'a str>,
 }
 
@@ -1136,7 +1136,7 @@ pub fn members_known_for(
         .join(", ");
     let f = match ids {
         Some(name) => name.to_string(),
-        None => sample_sql::render_fingerprint_array(&fps),
+        None => sample::render_fingerprint_array(&fps),
     };
     format!(
         "SELECT m.1 AS fingerprint, toUInt64(m.2) AS rank, JSONExtractKeysAndValues(m.3, 'String') AS kv
@@ -1258,7 +1258,7 @@ fn level_steps(side: &SideSql<'_>, level: &LevelRead<'_>) -> String {
     } else {
         ("", "")
     };
-    let (rows, p) = if res < super::rollup::START_POINT_FROM_MS {
+    let (rows, p) = if res < super::super::rollup::START_POINT_FROM_MS {
         (
             "      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,
       arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),
@@ -1332,7 +1332,7 @@ pub fn raw_gather_within(
     within: &[(i64, i64)],
 ) -> String {
     let filter = member(Col::Fp, series.set());
-    let window = sample_sql::intervals_predicate(within);
+    let window = sample::intervals_predicate(within);
     let lit = TenantLit::of(tenant);
     let r = table_read(samples_table, None, &lit);
     sql_text(format_args!(
@@ -1536,7 +1536,7 @@ fn hist_window(window: (i64, i64), series: &SideSeries<'_>, layout: Layout) -> S
     };
     sql_text(format_args!(
         "{}{sep}{}",
-        sample_sql::sample_window(window),
+        sample::sample_window(window),
         member(Col::Fp, series.set())
     ))
 }
@@ -1554,9 +1554,9 @@ fn sides_histograms(lhs: &SideSql<'_>, rhs: &SideSql<'_>) -> String {
 /// Issue #989 step 1: how a pushed statement's rows are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowFormat {
-    /// `gid, gi, agg` rows ([`super::grouped_rows::RangeAggRow`]).
+    /// `gid, gi, agg` rows ([`super::super::grouped_rows::RangeAggRow`]).
     Plain,
-    /// The keyed form's rows ([`super::grouped_rows::KeyedAggRow`]).
+    /// The keyed form's rows ([`super::super::grouped_rows::KeyedAggRow`]).
     Keyed,
 }
 
@@ -1724,7 +1724,7 @@ fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) 
 /// `without` (plan section 3.2). The members' labels are read from the
 /// label table by `level_ids`, not written into the statement; each group
 /// key is numbered by `dense_rank()` and the fold groups on the number.
-/// The rows are [`super::grouped_rows::KeyedAggRow`]s: `arm` 0 the data rows
+/// The rows are [`super::super::grouped_rows::KeyedAggRow`]s: `arm` 0 the data rows
 /// by number, 1 the sentinels as today, 2 each key once, read through the
 /// same members relation (its tenant, name and IDs).
 #[allow(clippy::too_many_arguments)]
@@ -1837,7 +1837,7 @@ pub fn match_aggregate_fetch(
     op: RangeAggOp,
     bin: BinOp,
     bool_modifier: bool,
-    spec: &super::grouped::MatchSpec,
+    spec: &super::super::grouped::MatchSpec,
     counts: &Counts<'_>,
 ) -> String {
     use pulsus_promql::Group;
@@ -2315,13 +2315,13 @@ mod tests {
         );
     }
 
-    /// The window predicate comes from [`super::sample_sql`]'s own
+    /// The window predicate comes from [`super::super::sample`]'s own
     /// producer, so the grouped statement and the per-sample statement
     /// cannot disagree about what they read.
     #[test]
     fn the_read_predicates_are_the_sample_fetchs_own_fragments() {
         let s = sql(GroupedOp::Max);
-        assert!(s.contains(&sample_sql::window_predicate(
+        assert!(s.contains(&sample::window_predicate(
             1_782_906_900_000,
             1_782_910_800_000
         )));
@@ -2367,7 +2367,7 @@ mod tests {
     // ------------------------------------------ issue #579 part 3, shape A
 
     const BY_IDS_GOLDEN: &str =
-        include_str!("../../tests/golden/range_aggregate_by_ids_statements.txt");
+        include_str!("../../../tests/golden/range_aggregate_by_ids_statements.txt");
 
     /// The ID statement of the design's own example (part 3, section 2).
     const PLAN_IDS: &str = "SELECT fingerprint\n\
@@ -2547,7 +2547,7 @@ mod tests {
     #[test]
     fn the_by_id_statement_reads_its_window_and_drops_stale_markers() {
         let s = by_ids_sql(RangeAggOp::Sum, PushedRangeFn::Rate, None);
-        let window = sample_sql::window_predicate(1_791_430_980_000, 1_791_434_340_000);
+        let window = sample::window_predicate(1_791_430_980_000, 1_791_434_340_000);
         assert_eq!(s.matches(&window).count(), 2, "both tables, one window");
         assert!(s.contains(&format!(
             "reinterpretAsUInt64(value) != {}",
@@ -2673,7 +2673,7 @@ mod tests {
 
     // ------------------------------------------ issue #579 part 4, T11
 
-    const JOIN_GOLDEN: &str = include_str!("../../tests/golden/join_aggregate_statements.txt");
+    const JOIN_GOLDEN: &str = include_str!("../../../tests/golden/join_aggregate_statements.txt");
 
     /// T11's ID statement of one metric.
     fn t11_ids(name: &str) -> String {
@@ -2747,7 +2747,7 @@ mod tests {
             .1
     }
 
-    /// **T6-3** (issue #989 step 6.1), grouped_sql.rs's helpers: the member
+    /// **T6-3** (issue #989 step 6.1), render/grouped.rs's helpers: the member
     /// condition, one side's window in both layouts, and the two sides'
     /// condition in the order given.
     #[test]
@@ -2762,9 +2762,9 @@ mod tests {
         eq(
             &mut failures,
             "scope name",
-            crate::metrics::names::scope(
+            crate::metrics::render::names::scope(
                 Some("'m'"),
-                crate::metrics::names::Set::Lookup("IDS"),
+                crate::metrics::render::names::Set::Lookup("IDS"),
                 Some("            "),
             )
             .to_string(),
@@ -2773,9 +2773,9 @@ mod tests {
         eq(
             &mut failures,
             "scope",
-            crate::metrics::names::scope(
+            crate::metrics::render::names::scope(
                 None,
-                crate::metrics::names::Set::Lookup("IDS"),
+                crate::metrics::render::names::Set::Lookup("IDS"),
                 Some("            "),
             )
             .to_string(),
@@ -2835,7 +2835,7 @@ mod tests {
         }
     }
 
-    /// **T6-4** (issue #989 step 6.1), grouped_sql.rs's sites S19–S27 for
+    /// **T6-4** (issue #989 step 6.1), render/grouped.rs's sites S19–S27 for
     /// tenant `t2`: each text equals the base's, at its exact length.
     #[test]
     fn t6_4_grouped_sql_rs_sites_are_exact() {
@@ -3065,7 +3065,7 @@ mod tests {
             .collect();
         let pairs: Vec<(FpLiteral, &LabelSet)> = fps.iter().cloned().zip(sets.iter()).collect();
         let members = members_known(&pairs);
-        let list = sample_sql::render_fingerprint_list(&fps);
+        let list = sample::render_fingerprint_list(&fps);
         let tenant = no_tenant();
         let grid = Grid {
             start_ms: T11_START,
@@ -3075,8 +3075,10 @@ mod tests {
         };
         let mode = grouping_of("by (mode)");
         let window = (T11_START - 300_000, T11_START + 4 * 120_000);
-        let hist_parts =
-            crate::metrics::rollup::hist_part(crate::metrics::names::Set::List(&list), window);
+        let hist_parts = crate::metrics::render::routed::hist_part(
+            crate::metrics::render::names::Set::List(&list),
+            window,
+        );
         let counts = Counts {
             hist_parts: Some(&hist_parts),
         };
@@ -3314,7 +3316,7 @@ mod tests {
     /// guard stays on it; with a side the cache did not answer it does not.
     #[test]
     fn a_known_match_statement_is_one_table() {
-        use super::super::grouped::MatchSpec;
+        use super::super::super::grouped::MatchSpec;
         use crate::metrics::dispatch::one_table_per_access;
         use pulsus_model::{Fingerprint, LabelSet};
         use pulsus_promql::Group;
@@ -3402,7 +3404,7 @@ mod tests {
     /// 4's aggregate with S3b's histogram condition.
     #[test]
     fn the_match_statement_renders_the_plans_text() {
-        use super::super::grouped::MatchSpec;
+        use super::super::super::grouped::MatchSpec;
         use pulsus_promql::Group;
         let tenant = no_tenant();
         let (rx_ids, tx_ids) = (t11_ids("p_rx_total"), t11_ids("p_tx_total"));
@@ -3549,7 +3551,7 @@ mod tests {
     /// guard, each tenant and window only its own.
     #[test]
     fn a_run_statement_reads_its_members_from_statement_r() {
-        use super::super::rollup::HIST_TUPLE_L;
+        use super::super::routed::HIST_TUPLE_L;
         let windows = [
             Grid {
                 start_ms: 7_000_000_001,
@@ -3954,14 +3956,14 @@ UNION ALL
         } else {
             members_known(&pairs)
         };
-        let list = sample_sql::render_fingerprint_list(&fps);
+        let list = sample::render_fingerprint_list(&fps);
         let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
         let names = if ids_once {
-            crate::metrics::names::Set::LevelIds
+            crate::metrics::render::names::Set::LevelIds
         } else {
-            crate::metrics::names::Set::List(&list)
+            crate::metrics::render::names::Set::List(&list)
         };
-        let hist_parts = crate::metrics::rollup::hist_part(names, window);
+        let hist_parts = crate::metrics::render::routed::hist_part(names, window);
         let side = u983_side(
             tenant,
             SideSeries::Known {
@@ -4071,7 +4073,7 @@ UNION ALL
         let t2 = Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
             .expect("tenant");
         let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
-        let ids = crate::metrics::sql::historical_series_subquery(
+        let ids = crate::metrics::render::series::historical_series_subquery(
             &t2,
             "metric_series_dist",
             "metric_labels_dist",
@@ -4085,8 +4087,10 @@ UNION ALL
         // the activity read and the label read
         assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
         let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
-        let hist_parts =
-            crate::metrics::rollup::hist_part(crate::metrics::names::Set::LevelIds, window);
+        let hist_parts = crate::metrics::render::routed::hist_part(
+            crate::metrics::render::names::Set::LevelIds,
+            window,
+        );
         let grid = Grid {
             start_ms: T11_START,
             step_ms: 1_440_000,

@@ -872,7 +872,7 @@ async fn a_list_at_the_stream_cap_is_admitted() {
     assert!(r.is_ok(), "stage2: {r:?}");
     assert!(r.unwrap().is_empty(), "stage2: zero rows");
 
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch_multi(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch_multi(
         &tenant,
         "metric_samples",
         &lits,

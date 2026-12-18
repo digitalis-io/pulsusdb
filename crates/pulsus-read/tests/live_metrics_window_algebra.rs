@@ -44,7 +44,7 @@ use pulsus_promql::Sample;
 use pulsus_promql::eval::window::{
     Segment, WindowSummary, finish_extrapolated, finish_idelta, finish_irate, segment_of, window,
 };
-use pulsus_read::metrics::sample_sql;
+use pulsus_read::metrics::render::sample;
 use pulsus_write::{MetricLandingRow, MetricPoint};
 use pushed_rate_corpus::{DAY_MS, Rng, drop_database, fresh_database, now_ms};
 
@@ -426,7 +426,7 @@ async fn the_window_algebra_answers_as_the_raw_functions_over_the_fetched_order(
         .iter()
         .map(|w| Fingerprint::from_raw(w.fp).sql_literal())
         .collect();
-    let sql = sample_sql::sample_fetch(
+    let sql = sample::sample_fetch(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "metric_samples",
         &fps,

@@ -402,7 +402,7 @@ impl Lower<Pql> for NodeLower {
 /// in our process — the core's own description of `Cut::DisjointSources`.
 /// `Pred::disjoint_or_branches` then partitions them into two parts.
 ///
-/// The fragments come from [`super::sample_sql`]'s own producers, so the
+/// The fragments come from [`super::render::sample`]'s own producers, so the
 /// leaf text and the statement text cannot disagree. `names` is the
 /// fan-out's metric names, stated beside the sample predicates; a read of
 /// one metric states its IDs and window alone, as its statement does
@@ -1610,7 +1610,7 @@ mod tests {
     fn handoff_cost_bounds_the_rendered_fingerprint_list() {
         for n in [0usize, 1, 2, 500] {
             let fps = vec![pulsus_model::Fingerprint::from_raw(u128::MAX).sql_literal(); n];
-            let rendered = super::super::sample_sql::render_fingerprint_list(&fps);
+            let rendered = super::super::render::sample::render_fingerprint_list(&fps);
             let frame = "fingerprint IN ()".len();
             assert_eq!(frame, 17, "the frame this constant counts");
             let cost = Pql::handoff_cost(n as u64);

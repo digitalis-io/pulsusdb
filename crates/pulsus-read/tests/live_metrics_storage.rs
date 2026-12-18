@@ -966,6 +966,7 @@ async fn matchers_answer_from_the_lookup() {
             vec![label("job", MatchOp::Eq, "api")],
         ),
     ];
+    use pulsus_read::metrics::render::series;
     use pulsus_read::metrics::sql;
     for (wname, window) in windows {
         let first = window.start_ms.div_euclid(h) * h;
@@ -1037,7 +1038,7 @@ async fn matchers_answer_from_the_lookup() {
             let answer_names: Vec<String> = names.iter().cloned().collect();
             let ids_sql = format!(
                 "SELECT arrayJoin([{}]) AS fingerprint",
-                pulsus_read::metrics::sample_sql::render_fingerprint_list(
+                pulsus_read::metrics::render::sample::render_fingerprint_list(
                     &all.iter()
                         .map(|(_, id, _)| Fingerprint::from_raw(*id).sql_literal())
                         .collect::<Vec<_>>()
@@ -1046,7 +1047,7 @@ async fn matchers_answer_from_the_lookup() {
             assert_eq!(
                 triples_of(
                     &client,
-                    &sql::series_labels_by_fingerprint(
+                    &series::series_labels_by_fingerprint(
                         &no_tenant(),
                         "metric_labels",
                         &answer_names,
@@ -1066,7 +1067,7 @@ async fn matchers_answer_from_the_lookup() {
             let got_ids: BTreeSet<u128> =
                 rows_of::<pulsus_read::metrics::exec::FingerprintOnlyRow>(
                     &client,
-                    &sql::historical_series_subquery(
+                    &series::historical_series_subquery(
                         &no_tenant(),
                         "metric_series",
                         "metric_labels",
@@ -1087,7 +1088,7 @@ async fn matchers_answer_from_the_lookup() {
             assert_eq!(
                 triples_of(
                     &client,
-                    &sql::historical_resolution_query(
+                    &series::historical_resolution_query(
                         &no_tenant(),
                         "metric_series",
                         "metric_labels",
@@ -1407,7 +1408,7 @@ async fn activity_is_exact_to_the_hour() {
         );
         let from_days: BTreeSet<u128> = rows_of::<pulsus_read::metrics::exec::FingerprintOnlyRow>(
             &client,
-            &pulsus_read::metrics::sql::historical_series_subquery(
+            &pulsus_read::metrics::render::series::historical_series_subquery(
                 &no_tenant(),
                 "metric_series",
                 "metric_labels",

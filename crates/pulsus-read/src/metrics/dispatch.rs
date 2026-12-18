@@ -3,7 +3,7 @@
 //! # Why the handle lives in a leaf module
 //!
 //! A PromQL label-matcher regex reaches ClickHouse uncompiled *on
-//! purpose*: `super::series_where` renders `match(<target>,
+//! purpose*: `super::render::series_where` renders `match(<target>,
 //! '(?-s)^(?:pat)$')` with the
 //! user's pattern verbatim, because RE2 — ClickHouse's engine, and Go's,
 //! and therefore upstream Prometheus's — is the authority for what a
@@ -1436,7 +1436,7 @@ mod tests {
         ];
         // (f): the grouped instant statement as the code renders it, with
         // `the_max_template_renders_this_statement`'s arguments.
-        let grouped = crate::metrics::grouped_sql::grouped_fetch(
+        let grouped = crate::metrics::render::grouped::grouped_fetch(
             &Tenant::from_header(None, false).expect("the empty tenant"),
             "metric_samples_dist",
             "metric_hist_samples_dist",
@@ -1522,7 +1522,7 @@ mod tests {
     /// per access, so [`one_table_per_access`] keeps the guard settings on.
     #[test]
     fn a_merged_read_keeps_the_lag_guard() {
-        use super::super::sample_sql::{PairedPart, paired_fetch_merged};
+        use super::super::render::sample::{PairedPart, paired_fetch_merged};
         let fp = |v: u128| pulsus_model::Fingerprint::from_raw(v).sql_literal();
         let (a, b, c) = ([fp(101), fp(205)], [fp(205), fp(990)], [fp(101)]);
         let part = |fps, upper_incl_ms| PairedPart {

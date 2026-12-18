@@ -700,7 +700,7 @@ mod tests {
         }
         // Step 6.2a: the side's form is decided in `names::side_form`, from
         // the role its builder already knows, never from the node's kind.
-        let names = file("names.rs");
+        let names = file("render/names.rs");
         let lines = find(names, 0, |l| l.contains("pub fn side_form("))
             .map_or(&[][..], |at| block(names, at));
         if lines.is_empty() {

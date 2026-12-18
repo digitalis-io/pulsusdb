@@ -30,13 +30,13 @@ use pulsus_promql::{CancelToken, Grouping};
 use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
 use pulsus_read::metrics::grouped::{RangeOutcome, RangePush, RangeRows, range_rows_node};
 use pulsus_read::metrics::grouped_rows::KeyedAggRow;
-use pulsus_read::metrics::grouped_sql::{
+use pulsus_read::metrics::render::grouped::{
     BuiltCut, Counts, LevelRead, RowFormat, SideSeries, SideSql, level_aggregate_fetch,
     level_aggregate_statement, level_members, members_known, range_agg_expression, series_steps,
 };
-use pulsus_read::metrics::names::Set;
-use pulsus_read::metrics::rollup::hist_part;
-use pulsus_read::metrics::sample_sql::render_fingerprint_list;
+use pulsus_read::metrics::render::names::Set;
+use pulsus_read::metrics::render::routed::hist_part;
+use pulsus_read::metrics::render::sample::render_fingerprint_list;
 use pulsus_schema::RenderCtx;
 use pulsus_schema_testkit::run_init;
 use pushed_rate_corpus::{drop_database, now_ms, test_config};
@@ -418,7 +418,7 @@ fn level_statement(
     fx: &Fixture,
     c: &Case,
     ids_once: bool,
-) -> pulsus_read::metrics::grouped_sql::Rendered {
+) -> pulsus_read::metrics::render::grouped::Rendered {
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let mut known: Vec<(u128, LabelSet)> = c
         .series
@@ -1615,7 +1615,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
     let step = 1_440_000;
     let start = t - 20 * HOUR;
     let window = (start - step, t);
-    let ids_sql = pulsus_read::metrics::sql::historical_series_subquery(
+    let ids_sql = pulsus_read::metrics::render::series::historical_series_subquery(
         &tenant,
         "metric_series",
         "metric_labels",

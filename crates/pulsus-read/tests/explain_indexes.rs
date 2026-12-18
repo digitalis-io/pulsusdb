@@ -2364,7 +2364,7 @@ fn promql_sample_fetch_sql(query: &str, params: pulsus_promql::PlanParams, db: &
         plan.selectors[0].metric_name.is_some(),
         "these cases use concrete-name selectors"
     );
-    pulsus_read::metrics::sample_sql::sample_fetch(
+    pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         &table,
         &[Fingerprint::from_raw(u128::from(MFP)).sql_literal()],
@@ -2497,7 +2497,7 @@ async fn promql_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprint_k
     assert_eq!(plan.selectors[0].metric_name, None, "name-less selector");
     let (lower_excl, upper_incl) = plan.selectors[0].fetch_window(&params);
     let table = format!("{db}.metric_samples");
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch_multi(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch_multi(
         &no_tenant(),
         &table,
         &[
@@ -2542,7 +2542,7 @@ async fn promql_multi_metric_fanout_prunes_on_both_metric_name_and_fingerprint_k
 /// concrete-name `metric_samples` fetch (no new/looser SQL shape — see
 /// `expected_metric_samples_fetch_usage`, same shape, `target_info`
 /// literal); (b) the degraded-path series-RESOLUTION probe
-/// (`info_series_cardinality_probe`, `metrics/sql.rs`) both carries a
+/// (`info_series_cardinality_probe`, `metrics/render/series.rs`) both carries a
 /// `LIMIT cap+1` in its rendered SQL text AND still PK-prunes on
 /// `metric_series`'s leading `metric_name` component in the live plan —
 /// the resolution stage is bounded BEFORE the sample fetch, not a
@@ -2598,7 +2598,7 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
 
     let (lower_excl, upper_incl) = info_sel.fetch_window(&params);
     let samples_table = format!("{db}.metric_samples");
-    let fetch_sql = pulsus_read::metrics::sample_sql::sample_fetch(
+    let fetch_sql = pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         &samples_table,
         &[Fingerprint::from_raw(u128::from(INFO_FP)).sql_literal()],
@@ -2638,7 +2638,7 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
         end_ms: now_ms,
     };
     let labels_table = format!("{db}.metric_labels");
-    let series_sql = pulsus_read::metrics::sql::historical_series_subquery(
+    let series_sql = pulsus_read::metrics::render::series::historical_series_subquery(
         &no_tenant(),
         &series_table,
         &labels_table,
@@ -2647,7 +2647,8 @@ async fn info_selector_fetch_prunes_on_metric_name_and_its_resolution_probe_is_l
         &[],
     );
     let cap = 100_000u64;
-    let probe_sql = pulsus_read::metrics::sql::info_series_cardinality_probe(&series_sql, cap);
+    let probe_sql =
+        pulsus_read::metrics::render::series::info_series_cardinality_probe(&series_sql, cap);
     assert!(
         probe_sql.starts_with("SELECT DISTINCT fingerprint"),
         "the probe must count DISTINCT series, not activity-bucket rows: {probe_sql}"
@@ -2941,7 +2942,7 @@ async fn the_re2_compile_probe_costs_the_metric_series_fallback_no_index_engagem
         value: "api".to_string(),
     };
     let subquery = |op| {
-        pulsus_read::metrics::sql::historical_series_subquery(
+        pulsus_read::metrics::render::series::historical_series_subquery(
             &no_tenant(),
             &table,
             &format!("{db}.metric_labels"),
@@ -3664,7 +3665,7 @@ async fn f614_seed(client: &ChClient, table: &str, day0: i64) {
 
 /// The production fetch for `table`: the float builder or the histogram one.
 fn f614_fetch(table: &str, fps: &[FpLiteral], lo: i64, hi: i64) -> String {
-    use pulsus_read::metrics::sample_sql::{hist_sample_fetch, sample_fetch};
+    use pulsus_read::metrics::render::sample::{hist_sample_fetch, sample_fetch};
     match table {
         "metric_hist_samples" => hist_sample_fetch(&no_tenant(), table, fps, lo, hi),
         _ => sample_fetch(&no_tenant(), table, fps, lo, hi),
@@ -3782,7 +3783,7 @@ async fn characterisation_a_many_series_window_prunes_no_granules_inside_a_day()
     let hi = day0 + F614_DAY_MS / 2;
     let mut seen = Vec::new();
     for window in [300_000, 3_600_000] {
-        let sql = pulsus_read::metrics::sample_sql::sample_fetch(
+        let sql = pulsus_read::metrics::render::sample::sample_fetch(
             &no_tenant(),
             "metric_samples",
             &low,
@@ -3828,7 +3829,7 @@ async fn a_window_inside_one_day_prunes_the_other_days_part() {
     .await;
     assert_eq!(parts, 2, "the fixture spans two daily partitions");
     let hi = day1 + 12 * 3_600_000;
-    let sql = pulsus_read::metrics::sample_sql::sample_fetch(
+    let sql = pulsus_read::metrics::render::sample::sample_fetch(
         &no_tenant(),
         "metric_samples",
         &[Fingerprint::from_raw(F614_HIGH_FP).sql_literal()],
