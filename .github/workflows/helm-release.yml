@@ -31,16 +31,13 @@ on:
   push:
     tags: ["helm-v*"]
 
-# Least-privilege via the ambient `GITHUB_TOKEN` (no PAT). `contents: read`
-# checks out the tag; `packages: write` pushes to GHCR. `id-token: write`
-# (issue #44) mints the OIDC token keyless cosign exchanges for a Fulcio
-# signing cert to sign the pushed chart. Mirrors release.yml's block (the
-# chart is signature-only for v1; chart provenance is a follow-up, so no
-# `attestations: write` here).
-permissions:
-  contents: read
-  packages: write
-  id-token: write
+# Least-privilege via the ambient `GITHUB_TOKEN` (no PAT): nothing at the
+# workflow level; the job holds what it uses. `contents: read` checks out the
+# tag; `packages: write` pushes to GHCR. `id-token: write` (issue #44) mints
+# the OIDC token keyless cosign exchanges for a Fulcio signing cert to sign
+# the pushed chart (the chart is signature-only for v1; chart provenance is a
+# follow-up, so no `attestations: write` here).
+permissions: {}
 
 env:
   HELM_VERSION: "v3.18.4"
@@ -50,9 +47,16 @@ env:
 jobs:
   chart-publish:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v7
-        with: { fetch-depth: 0 }
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
 
       # Mechanically enforce that this tag points at a commit that has
       # actually been merged into main (issue #38 #115 group) — previously
@@ -67,7 +71,7 @@ jobs:
             exit 1
           fi
 
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
         with:
           version: ${{ env.HELM_VERSION }}
 
@@ -118,7 +122,7 @@ jobs:
       # "not found" and the guard below would have treated it as clear to
       # publish (fail-open). Reordered so the preflight below only ever
       # runs against an authenticated registry session.
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -214,7 +218,7 @@ jobs:
       # follow-up. This workflow triggers on `helm-v*` tag pushes only, so
       # there is no build-only dispatch path with an empty digest to gate.
       - name: Install cosign
-        uses: sigstore/cosign-installer@v3
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
 
       - name: Sign chart (keyless)
         env:
