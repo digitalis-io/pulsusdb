@@ -788,7 +788,15 @@ async fn the_level_statement_answers_as_before() {
             // T-Pcut-5: the carrier row, at `gi = grid_n`, checked apart.
             let (carried, b): (Vec<AggRow>, Vec<AggRow>) =
                 b.into_iter().partition(|x| carrier(&x.gid));
-            let point = built_point_of(fx, c);
+            // A statement that counts a histogram sample (`hist_n > 0`)
+            // reads no level row, so no run row either: no carrier.
+            let hist_n = b.iter().any(|x| {
+                matches!(&x.gid[..], [(k, v)] if k.is_empty() && v == "hist_n")
+                    && x.bits.is_some_and(|v| f64::from_bits(v) > 0.0)
+            });
+            let point = built_point_of(fx, c).filter(|_| !hist_n);
+            // The steps alone are read with `hist_n` 0, so they carry it.
+            let steps_point = built_point_of(fx, c);
             let got: Vec<(u32, Option<i64>)> = carried
                 .iter()
                 .map(|x| (x.gi, x.bits.map(|v| f64::from_bits(v) as i64)))
@@ -824,8 +832,10 @@ async fn the_level_statement_answers_as_before() {
                 .iter()
                 .map(|x| (x.fp.clone(), f64::from_bits(x.bits) as i64))
                 .collect();
-            let want_rows: Vec<(String, i64)> =
-                point.map(|b| ("0".to_string(), b)).into_iter().collect();
+            let want_rows: Vec<(String, i64)> = steps_point
+                .map(|b| ("0".to_string(), b))
+                .into_iter()
+                .collect();
             if got != want_rows {
                 failures.push(format!(
                     "{state} case {case} (b): carrier steps {got:?}, want {want_rows:?}"
@@ -961,6 +971,14 @@ async fn keyed(client: &ChClient, c: &Case, end: i64, sql: &str) -> Result<Vec<A
             bits: Some(rows.hist_n().to_bits()),
         },
     ];
+    // P3-cut: the carrier's point, as the decoder read it.
+    if let Some(b) = rows.built() {
+        out.push(AggRow {
+            gid: vec![(String::new(), "built".to_string())],
+            gi: c.n,
+            bits: Some((b as f64).to_bits()),
+        });
+    }
     let push = RangePush {
         op: c.op,
         func: c.func,

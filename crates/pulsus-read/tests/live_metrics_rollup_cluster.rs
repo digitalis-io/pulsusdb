@@ -1529,6 +1529,35 @@ async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
         };
         let (cache, slot) = warm(&f).await;
         let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        if part == "b" {
+            // The case's premise: the pushed statement reads data to an
+            // end before the run row's start, and run rows past it.
+            let e = level_engine(&f, &cache, &slot, true, None).await;
+            let (_, _, explain) = e
+                .query_explained(&tenant, &parse(q).expect("parse"), &p)
+                .await
+                .expect("the explained panel");
+            let sql = explain
+                .stages
+                .iter()
+                .find(|s| s.name == "pushed_aggregate")
+                .map(|s| s.sql.clone())
+                .unwrap_or_default();
+            let bound = |pre: &str| -> Option<i64> {
+                let i = sql.find(pre)? + pre.len();
+                sql[i..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            };
+            eprintln!(
+                "T-Pcut-2 (b): data to {:?}, run rows from before {:?}, the run row starts {}",
+                bound("AND t_end <= "),
+                bound("AND t_last < "),
+                f.hi - 45_000
+            );
+        }
         let mut answers = Vec::new();
         for push in [true, false] {
             let e = level_engine(&f, &cache, &slot, push, None).await;
@@ -3800,8 +3829,9 @@ enum PcMode {
 }
 
 /// The three sections' records: `(cut, band, instant)`. In `Reference`
-/// mode each line's digest is main's reference answer's (in process on a
-/// range grid, pushed on an instant), the rest the pushed run's.
+/// mode each line's series count and digest are main's reference
+/// answer's (in process on a range grid, pushed on an instant), the rest
+/// the pushed run's.
 async fn pc_record(mode: PcMode) -> (String, String, String) {
     let dbs = pc_databases().await;
     let end = dbs.end;
@@ -3814,9 +3844,8 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
             for org in CC_TENANTS {
                 let mut o = pc_run(f, &cache, &slot, &case, org, true, None, None, false).await;
                 if mode == PcMode::Reference {
-                    o.digest = pc_run(f, &cache, &slot, &case, org, false, None, None, false)
-                        .await
-                        .digest;
+                    let r = pc_run(f, &cache, &slot, &case, org, false, None, None, false).await;
+                    (o.series, o.digest) = (r.series, r.digest);
                 }
                 cut.push_str(&pc_line(name, case.id, org, &o));
                 cut.push('\n');
@@ -3844,9 +3873,8 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
                 let scap = Some(scaps[t]);
                 let mut o = pc_run(f, &cache, &slot, &case, org, true, scap, None, true).await;
                 if mode == PcMode::Reference {
-                    o.digest = pc_run(f, &cache, &slot, &case, org, false, scap, None, false)
-                        .await
-                        .digest;
+                    let r = pc_run(f, &cache, &slot, &case, org, false, scap, None, false).await;
+                    (o.series, o.digest) = (r.series, r.digest);
                 }
                 band.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
                 for c in [o.charge, o.charge.saturating_sub(1)] {
@@ -3908,8 +3936,8 @@ full\tc12miss\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tc12miss\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tcee\t''\tok\t0\t2\t1\t4b4c49b9bff48215\n\
 full\tcee\t't2'\tok\t0\t2\t1\t4b4c49b9bff48215\n\
-full\tcdead\t''\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
-full\tcdead\t't2'\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
+full\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 full\tc12tail\t''\tok\t8\t1\t7\ta7524f8f0c9b1dff\n\
 full\tc12tail\t't2'\tok\t9\t1\t8\t862023381da63653\n\
 full\tc12ctail\t''\tok\t8\t1\t6\t1d043d616073c388\n\
@@ -3946,10 +3974,10 @@ cut\tc12miss\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tc12miss\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
-cut\tcdead\t''\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
-cut\tcdead\t't2'\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
-cut\tc12tail\t''\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
-cut\tc12tail\t't2'\tok\t2\t1\t1\tee7c9cf4e69ae386\n\
+cut\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
