@@ -293,11 +293,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, &'static str, String) {
         }
         // Issue #989 step 6.3a: a compiler contract breach is the engine's
         // defect: 500 `internal` (design part 7 §1).
-        ReadError::Internal { .. } => {
+        ReadError::Contract(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string())
         }
-        // Issue #989 step 6.4a: a stub on the tests commit.
-        ReadError::Contract(_) => (StatusCode::UNPROCESSABLE_ENTITY, "execution", e.to_string()),
         // Issue #85 (M6-08c): the name-less-selector fan-out cap
         // (`TooBroadReason::MetricFanout`) rides the existing
         // QueryTooBroad -> 422 `execution` mapping; the degraded-cache

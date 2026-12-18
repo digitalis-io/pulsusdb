@@ -632,6 +632,9 @@ impl MetricsEngine {
         if lookups.is_empty() {
             return Ok(());
         }
+        // Issue #989 step 6.4a: the lookup phase, checked before any of it
+        // is sent.
+        super::render::check::phase(lookups.iter().map(|(_, stmt, _)| stmt), cq)?;
         // Issue #914: statement 1's rows decide what each selector sends.
         self.lead();
         let answers = join_all(

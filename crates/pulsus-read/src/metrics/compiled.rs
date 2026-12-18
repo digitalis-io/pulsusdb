@@ -100,9 +100,18 @@ pub(super) struct CompiledQuery<'q> {
     /// Issue #989 step 6.3c: the request's tenant, from the `Front`; every
     /// statement of the request renders it.
     tenant: &'q Tenant,
+    /// Issue #989 step 6.4a: the engine's config, whose tables the check
+    /// reads.
+    config: &'q super::exec::MetricsConfig,
 }
 
 impl CompiledQuery<'_> {
+    /// Issue #989 step 6.4a: the engine's config, for the tables a
+    /// statement of the request may read.
+    pub(super) fn config(&self) -> &super::exec::MetricsConfig {
+        self.config
+    }
+
     /// `raw_plan`'s facts, computed at most once.
     pub(super) fn facts(&self) -> PlanFacts {
         *self.facts.get_or_init(|| plan_facts_of(&self.raw_plan))
@@ -405,7 +414,7 @@ impl MetricsEngine {
 
     /// Stage R over `grid`'s plan, and the clock.
     pub(super) fn compile<'q>(
-        &self,
+        &'q self,
         grid: &'q MetricQueryParams,
         tenant: &'q Tenant,
         planned: Planned,
@@ -427,6 +436,7 @@ impl MetricsEngine {
             plan,
             route,
             tenant,
+            config: &self.config,
         }
     }
 
@@ -525,6 +535,11 @@ pub(crate) mod tests {
             plan,
             route,
             tenant,
+            config: {
+                static CONFIG: std::sync::OnceLock<crate::metrics::exec::MetricsConfig> =
+                    std::sync::OnceLock::new();
+                CONFIG.get_or_init(crate::metrics::read_cache_stub_tests::metrics_config)
+            },
         }
     }
 

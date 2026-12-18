@@ -732,16 +732,12 @@ pub enum ReadError {
     )]
     NamelessSelectorUnresolvable { reason: String },
 
-    /// Issue #989 step 6.3a: a compiler contract breached before a send (a
+    /// Issue #989 steps 6.3a and 6.4a: a compiler contract breached before
+    /// a send: a rule a statement's text breaks, or the send contract (a
     /// statement sent with another rule's meter, a lookup metered, a
-    /// charged statement sent as a lookup). A defect in the engine, not in
+    /// charged statement sent as a lookup, a statement not checked when
+    /// built). Nothing of its phase is sent. A defect in the engine, not in
     /// the query: a `500`, never a client error (design part 7 §1).
-    #[error("internal error: {reason}")]
-    Internal { reason: String },
-
-    /// Issue #989 step 6.4a: a statement that breaks a compiler contract
-    /// (a rule its text breaks, or the send contract), refused before
-    /// anything of its phase is sent. The engine's defect: a `500`.
     #[error("internal error: {0}")]
     Contract(crate::metrics::render::check::Breach),
 

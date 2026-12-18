@@ -243,11 +243,17 @@ pub(in crate::metrics) mod alteration {
         ALTERATION.with(|a| *a.borrow_mut() = None);
     }
 
-    /// `sql`, altered when the alteration applies. A stub on the tests
-    /// commit: never altered.
-    #[allow(dead_code)]
+    /// `sql`, altered when the alteration applies.
     pub(in crate::metrics) fn apply(sql: String) -> String {
-        sql
+        ALTERATION.with(|a| match a.borrow().as_ref() {
+            Some((needles, from, to))
+                if needles.iter().all(|n| sql.contains(n.as_str()))
+                    && sql.contains(from.as_str()) =>
+            {
+                sql.replacen(from.as_str(), to, 1)
+            }
+            _ => sql,
+        })
     }
 }
 
@@ -273,13 +279,16 @@ pub(in crate::metrics) fn paired(
         lower_excl_ms,
         upper_incl_ms,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Samples,
-            ChargeRule::Every,
-            Form::Inline,
-            LabelSource::List,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::Every,
+                Form::Inline,
+                LabelSource::List,
+            ),
         ),
     )
 }
@@ -310,9 +319,12 @@ pub(in crate::metrics) fn paired_multi(
     } else {
         (ReadShape::Samples, Form::Inline)
     };
-    Statement::new(
-        sql,
-        one(shape, ChargeRule::Every, form, LabelSource::Groups),
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(shape, ChargeRule::Every, form, LabelSource::Groups),
+        ),
     )
 }
 
@@ -325,13 +337,16 @@ pub(in crate::metrics) fn multi_floats(
     upper_incl_ms: i64,
 ) -> Result<Statement, crate::logql::TooBroadReason> {
     let sql = sample::sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(Statement::new(
-        sql,
-        one(
-            ReadShape::Samples,
-            ChargeRule::Every,
-            Form::Inline,
-            LabelSource::Groups,
+    Ok(built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::Every,
+                Form::Inline,
+                LabelSource::Groups,
+            ),
         ),
     ))
 }
@@ -346,13 +361,16 @@ pub(in crate::metrics) fn multi_hists(
 ) -> Result<Statement, crate::logql::TooBroadReason> {
     let sql =
         sample::hist_sample_fetch_multi(cq.tenant(), table, fps, lower_excl_ms, upper_incl_ms)?;
-    Ok(Statement::new(
-        sql,
-        one(
-            ReadShape::Samples,
-            ChargeRule::Every,
-            Form::Inline,
-            LabelSource::Groups,
+    Ok(built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::Every,
+                Form::Inline,
+                LabelSource::Groups,
+            ),
         ),
     ))
 }
@@ -365,13 +383,16 @@ pub(in crate::metrics) fn paired_merged(
     parts: &[sample::PairedPart<'_>],
 ) -> Statement {
     let sql = sample::paired_fetch_merged(cq.tenant(), samples_table, hist_table, parts);
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Samples,
-            ChargeRule::PerCopy,
-            Form::Array,
-            LabelSource::PerRead,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::PerCopy,
+                Form::Array,
+                LabelSource::PerRead,
+            ),
         ),
     )
 }
@@ -400,13 +421,16 @@ pub(in crate::metrics) fn labelled(
         lower_excl_ms,
         upper_incl_ms,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Series,
-            ChargeRule::SampleArms,
-            Form::Lookup,
-            LabelSource::Rows,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Series,
+                ChargeRule::SampleArms,
+                Form::Lookup,
+                LabelSource::Rows,
+            ),
         ),
     )
 }
@@ -435,13 +459,16 @@ pub(in crate::metrics) fn grouped(
         upper_incl_ms,
         op,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Samples,
-            ChargeRule::Every,
-            Form::Array,
-            LabelSource::List,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Samples,
+                ChargeRule::Every,
+                Form::Array,
+                LabelSource::List,
+            ),
         ),
     )
 }
@@ -476,15 +503,18 @@ pub(in crate::metrics) fn grouped_by_mem(
         op,
         cap,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Series,
-            ChargeRule::MemRuns {
-                grid_n: grid.points,
-            },
-            Form::Tuple,
-            LabelSource::Rows,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Series,
+                ChargeRule::MemRuns {
+                    grid_n: grid.points,
+                },
+                Form::Tuple,
+                LabelSource::Rows,
+            ),
         ),
     )
 }
@@ -517,13 +547,16 @@ pub(in crate::metrics) fn range(
         op,
         func,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Series,
-            ChargeRule::Every,
-            Form::Lookup,
-            LabelSource::Rows,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Series,
+                ChargeRule::Every,
+                Form::Lookup,
+                LabelSource::Rows,
+            ),
         ),
     )
 }
@@ -554,13 +587,16 @@ pub(in crate::metrics) fn range_by_mem(
         r_sql,
         cap,
     );
-    Statement::new(
-        sql,
-        one(
-            ReadShape::Series,
-            ChargeRule::RangeSentinels,
-            Form::Tuple,
-            LabelSource::Rows,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            one(
+                ReadShape::Series,
+                ChargeRule::RangeSentinels,
+                Form::Tuple,
+                LabelSource::Rows,
+            ),
         ),
     )
 }
@@ -638,8 +674,6 @@ pub(in crate::metrics) fn node(
     grid: Grid,
     counts: &grouped::Counts<'_>,
 ) -> Statement {
-    // Tests commit (issue #989 step 6.4a): `cq` is taken, not yet read.
-    let _ = cq;
     let lhs = sides[0].sql();
     let rendered = match form {
         // A raw range node's statement is `stage_range_push`'s.
@@ -700,9 +734,12 @@ pub(in crate::metrics) fn node(
         [l, r] => Forms::Two(l.form.form(), r.form.form()),
         _ => Forms::One(sides[0].form.form()),
     };
-    Statement::new(
-        rendered.sql,
-        Facts::new(ReadShape::Series, Some(rule), forms, LabelSource::Rows),
+    built(
+        cq,
+        Statement::new(
+            rendered.sql,
+            Facts::new(ReadShape::Series, Some(rule), forms, LabelSource::Rows),
+        ),
     )
 }
 
@@ -734,7 +771,7 @@ pub(in crate::metrics) fn routed(
         named.form(),
         named.as_ref().labels_from(),
     );
-    (Statement::new(sql, facts), named)
+    (built(cq, Statement::new(sql, facts)), named)
 }
 
 /// A routed read's raw re-read, in its recorded form.
@@ -752,7 +789,7 @@ pub(in crate::metrics) fn routed_again(
         named.form(),
         named.as_ref().labels_from(),
     );
-    Statement::new(sql, facts)
+    built(cq, Statement::new(sql, facts))
 }
 
 /// Stage S's lookup: statement 1, sent uncharged.
@@ -775,15 +812,29 @@ pub(in crate::metrics) fn split_lookup(
         cap,
     );
     // Statement 1 charges nothing: no meter takes it.
-    Statement::new(
-        sql,
-        Facts::new(
-            ReadShape::Series,
-            None,
-            Forms::One(Form::Lookup),
-            LabelSource::Rows,
+    built(
+        cq,
+        Statement::new(
+            sql,
+            Facts::new(
+                ReadShape::Series,
+                None,
+                Forms::One(Form::Lookup),
+                LabelSource::Rows,
+            ),
         ),
     )
+}
+
+/// Issue #989 step 6.4a: `stmt` after the check. Every constructor ends
+/// here, so each statement is walked once, when it is built.
+fn built(cq: &CompiledQuery<'_>, mut stmt: Statement) -> Statement {
+    #[cfg(test)]
+    {
+        stmt.sql = alteration::apply(std::mem::take(&mut stmt.sql).into_string()).into_boxed_str();
+    }
+    check::at_build(&mut stmt, cq);
+    stmt
 }
 
 #[cfg(test)]

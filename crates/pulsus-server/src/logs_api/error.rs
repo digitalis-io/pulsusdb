@@ -238,11 +238,9 @@ fn read_error_parts(e: &ReadError) -> (StatusCode, String) {
         }
         // M7-A5a: a histogram-decode failure is a metrics-only data-
         // integrity defect (unreachable from LogQL), 500.
-        ReadError::HistogramDecode(_) | ReadError::Internal { .. } => {
+        ReadError::HistogramDecode(_) | ReadError::Contract(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
         }
-        // Issue #989 step 6.4a: a stub on the tests commit.
-        ReadError::Contract(_) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         ReadError::Clickhouse(ch) => match ch {
             ChError::Timeout(_) => (StatusCode::GATEWAY_TIMEOUT, e.to_string()),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),

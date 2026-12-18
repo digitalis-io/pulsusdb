@@ -28,10 +28,17 @@ impl TenantLit {
         TenantLit(tenant.sql_literal())
     }
 
-    /// Issue #989 step 6.4a: whether `text` is `tenant`'s literal, tested
-    /// in place. A stub on the tests commit.
-    pub(crate) fn is_of(_text: &str, _tenant: &pulsus_model::Tenant) -> bool {
-        false
+    /// Issue #989 step 6.4a: whether `text` is the literal [`TenantLit::of`]
+    /// writes for `tenant`, compared in place, allocating nothing. The
+    /// tenant's characters (`[A-Za-z0-9_.-]`) are never escaped, so the
+    /// literal is `'` + tenant + `'`; a literal that would need escaping
+    /// never matches.
+    pub(crate) fn is_of(text: &str, tenant: &pulsus_model::Tenant) -> bool {
+        let t = tenant.as_str();
+        text.len() == t.len() + 2
+            && text.starts_with('\'')
+            && text.ends_with('\'')
+            && &text[1..text.len() - 1] == t
     }
 }
 
@@ -49,13 +56,54 @@ pub(crate) enum TenantAtom {
 }
 
 /// Issue #989 step 6.4a: `pred` classified for the tenancy rule, on a read
-/// aliased `alias`. A stub on the tests commit.
-pub(crate) fn atom(
-    _pred: &str,
-    _alias: Option<&str>,
-    _tenant: &pulsus_model::Tenant,
-) -> TenantAtom {
-    TenantAtom::None
+/// aliased `alias`: the tenant predicate [`TableRead::org`] writes, with
+/// the request tenant's literal on the read's own alias; one of
+/// [`SHARED_MARKERS`]' conjuncts; another tenant's literal; or nothing.
+/// Allocates nothing.
+pub(crate) fn atom(pred: &str, alias: Option<&str>, tenant: &pulsus_model::Tenant) -> TenantAtom {
+    if let Some((qualifier, lit)) = pred.split_once("org_id = ") {
+        let qualifier = match qualifier {
+            "" => Some(None),
+            q => q.strip_suffix('.').filter(|a| is_name(a)).map(Some),
+        };
+        if let Some(qualifier) = qualifier
+            && is_literal(lit)
+        {
+            return if qualifier == alias && TenantLit::is_of(lit, tenant) {
+                TenantAtom::Tenant
+            } else if lit == "''" {
+                TenantAtom::Marker(SHARED_TENANT_MARKER)
+            } else {
+                TenantAtom::OtherTenant
+            };
+        }
+    }
+    match SHARED_MARKERS.split(" AND ").position(|c| c == pred) {
+        Some(i) => TenantAtom::Marker(i),
+        None => TenantAtom::None,
+    }
+}
+
+/// An alias: `[A-Za-z0-9_]+`.
+fn is_name(a: &str) -> bool {
+    !a.is_empty() && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+/// Whether `text` is one whole string literal, `'…'`, its escapes taken.
+fn is_literal(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() < 2 || b[0] != b'\'' {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'\'' => return i == b.len() - 1,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Issue #989 step 6.1 (design part 1 §4.5): one table read, its table,
@@ -113,6 +161,37 @@ pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
 /// Shared build markers (design part 1 §4.5): stored once for every
 /// tenant, carrying no tenant data.
 pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
+
+/// Issue #989 step 6.4a: the number of [`SHARED_MARKERS`]' conjuncts.
+pub(crate) const MARKER_CONJUNCTS: usize = conjuncts(SHARED_MARKERS).0;
+
+/// Issue #989 step 6.4a: the index of the [`SHARED_MARKERS`] conjunct that
+/// holds the shared tenant's literal, the one quoted conjunct.
+pub(crate) const SHARED_TENANT_MARKER: usize = conjuncts(SHARED_MARKERS).1;
+
+/// `markers`' conjunct count, and the index of its first quoted conjunct.
+const fn conjuncts(markers: &str) -> (usize, usize) {
+    let b = markers.as_bytes();
+    let (mut i, mut n, mut quoted) = (0, 0, usize::MAX);
+    while i < b.len() {
+        if i + 5 <= b.len()
+            && b[i] == b' '
+            && b[i + 1] == b'A'
+            && b[i + 2] == b'N'
+            && b[i + 3] == b'D'
+            && b[i + 4] == b' '
+        {
+            n += 1;
+            i += 5;
+            continue;
+        }
+        if b[i] == b'\'' && quoted == usize::MAX {
+            quoted = n;
+        }
+        i += 1;
+    }
+    (n + 1, quoted)
+}
 
 #[cfg(test)]
 mod tests {

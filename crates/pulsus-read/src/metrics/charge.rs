@@ -10,6 +10,7 @@
 
 use super::exec::{SampleBudget, StatementGuard, StatementProbe};
 use super::grouped_rows::{GroupedCountRow, GroupedRunRow, KeyedAggRow, RangeAggRow};
+use super::render::check::{Breach, Rule, UNCHECKED};
 use super::rollup::RoutedRow;
 use super::sample_rows::{LabelledPairedRow, MultiHistSampleRow, MultiSampleRow, PairedSampleRow};
 use crate::logql::error::ReadError;
@@ -82,9 +83,11 @@ impl<'a> Meter<'a> {
         budget: &'a SampleBudget,
         limits: &super::exec::Limits<'_>,
     ) -> Result<(super::render::Statement, Self), ReadError> {
-        let rule = stmt.charge().ok_or_else(|| ReadError::Internal {
-            reason: "issue #989 step 6.3a: a lookup statement has no meter".into(),
-        })?;
+        let rule = stmt.charge().ok_or(ReadError::Contract(Breach {
+            rule: Rule::Send,
+            at: 0,
+            detail: "a lookup statement metered",
+        }))?;
         let meter = Meter {
             rule,
             cap: limits.cache_max_series(),
@@ -95,22 +98,23 @@ impl<'a> Meter<'a> {
         Ok((stmt, meter))
     }
 
-    /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter: an
-    /// internal error unless `stmt`'s rule is the meter's.
+    /// Issue #989 step 6.3a: `stmt`'s text, to send with this meter: a
+    /// contract breach unless `stmt` was checked when built (step 6.4a)
+    /// and its rule is the meter's.
     pub(in crate::metrics) fn sendable(
         &self,
         stmt: super::render::Statement,
     ) -> Result<String, ReadError> {
-        if stmt.charge() == Some(self.rule) {
+        if !stmt.checked() {
+            Err(ReadError::Contract(UNCHECKED))
+        } else if stmt.charge() == Some(self.rule) {
             Ok(stmt.into_sql())
         } else {
-            Err(ReadError::Internal {
-                reason: format!(
-                    "issue #989 step 6.3a: a {:?} statement sent with a {:?} meter",
-                    stmt.charge(),
-                    self.rule
-                ),
-            })
+            Err(ReadError::Contract(Breach {
+                rule: Rule::Send,
+                at: 0,
+                detail: "a statement sent with a meter of another rule",
+            }))
         }
     }
 

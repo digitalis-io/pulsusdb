@@ -1,18 +1,25 @@
 //! Issue #989 step 6.4a: the contract check. Each statement is walked when
 //! `render` builds it, and marked checked when every rule passes; nothing of
 //! a phase is sent until every statement of it is marked (design part 7 §1).
-//! Tests commit: stubs.
+//!
+//! The walk reads the text with quoted literals skipped in place, so a
+//! keyword or bracket inside `'…'` is not a token, and allocates nothing.
+//! A read is `FROM <identifier> [AS <alias>]` not followed by `(`; its
+//! `WHERE` is parsed as `expr := conj (OR conj)*`, `conj := atom (AND
+//! atom)*`, `atom := ( expr ) | predicate`, and each predicate is
+//! classified by [`tenancy::atom`].
 
 use pulsus_model::Tenant;
 
 use super::super::compiled::CompiledQuery;
 use super::Statement;
+use super::tenancy::{self, MARKER_CONJUNCTS, SHARED_TENANT_MARKER, TenantAtom};
 use crate::logql::error::ReadError;
 
 /// The rule a breach breaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// Every alternative of every metrics read names the request tenant.
+    /// Every alternative of every read names the request tenant.
     Tenancy,
     /// The send contract: a statement sent as it was built and checked.
     Send,
@@ -39,37 +46,409 @@ pub(crate) const UNCHECKED: Breach = Breach {
     detail: "a statement not checked when built",
 };
 
-/// The tables a read may name. A stub on the tests commit.
+/// The tables a read may name: the config's samples, histogram samples,
+/// series, labels, label index and label values tables, as the config
+/// spells them. Any other `FROM` identifier is a level read. Built on the
+/// stack; allocates nothing.
 pub(in crate::metrics) struct ContractTables<'a> {
-    _cq: std::marker::PhantomData<&'a ()>,
+    names: [&'a str; 6],
 }
 
 impl<'a> ContractTables<'a> {
-    pub(in crate::metrics) fn of(_cq: &'a CompiledQuery<'_>) -> Self {
+    pub(in crate::metrics) fn of(cq: &'a CompiledQuery<'_>) -> Self {
+        let c = cq.config();
         ContractTables {
-            _cq: std::marker::PhantomData,
+            names: [
+                &c.samples_table,
+                &c.hist_samples_table,
+                &c.series_table,
+                &c.labels_table,
+                &c.label_index_table,
+                &c.label_values_table,
+            ],
         }
+    }
+
+    /// Whether `name` is one of the config's tables.
+    fn holds(&self, name: &str) -> bool {
+        self.names.contains(&name)
     }
 }
 
-/// The structural walker. A stub on the tests commit.
+/// Every clause that can follow `WHERE` in a `SELECT`, and every set
+/// operator: a `WHERE`'s search and its parse stop at the first of these
+/// at the read's depth.
+const BOUNDARIES: [&str; 16] = [
+    "GROUP BY",
+    "WITH TOTALS",
+    "WITH ROLLUP",
+    "WITH CUBE",
+    "HAVING",
+    "WINDOW",
+    "QUALIFY",
+    "ORDER BY",
+    "LIMIT",
+    "OFFSET",
+    "SETTINGS",
+    "UNION",
+    "INTERSECT",
+    "EXCEPT",
+    "INTO OUTFILE",
+    "FORMAT",
+];
+
+const NO_WHERE: &str = "a read without a WHERE";
+const UNCONSTRAINED: &str = "a read without the request tenant in every alternative";
+const OTHER_TENANT: &str = "another tenant's literal";
+const PARTIAL_MARKER: &str = "the shared tenant outside the whole shared marker";
+const OUTSIDE_FROM: &str = "a metrics table named outside FROM";
+const AFTER_JOIN: &str = "a table read after JOIN";
+
+/// The statement text as bytes, read with quoted literals skipped.
+struct Text<'s> {
+    b: &'s [u8],
+}
+
+fn ident(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
+fn space(c: u8) -> bool {
+    matches!(c, b' ' | b'\n' | b'\t' | b'\r')
+}
+
+impl<'s> Text<'s> {
+    fn len(&self) -> usize {
+        self.b.len()
+    }
+
+    /// Past the quoted literal that opens at `i`.
+    fn skip_quote(&self, mut i: usize) -> usize {
+        i += 1;
+        while i < self.len() {
+            match self.b[i] {
+                b'\\' => i += 2,
+                b'\'' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        self.len()
+    }
+
+    /// Past the bracket that closes the one at `i`.
+    fn skip_paren(&self, mut i: usize) -> usize {
+        let mut depth = 0usize;
+        while i < self.len() {
+            match self.b[i] {
+                b'\'' => {
+                    i = self.skip_quote(i);
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        self.len()
+    }
+
+    fn ws(&self, mut i: usize) -> usize {
+        while i < self.len() && space(self.b[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Whether the word `w` stands at `i`.
+    fn word(&self, i: usize, w: &str) -> bool {
+        let end = i + w.len();
+        self.b[i.min(self.len())..].starts_with(w.as_bytes())
+            && (i == 0 || !ident(self.b[i - 1]))
+            && (end >= self.len() || !ident(self.b[end]))
+    }
+
+    /// Whether a boundary clause starts at `i`.
+    fn boundary(&self, i: usize) -> bool {
+        BOUNDARIES.iter().any(|k| {
+            let first = k.split(' ').next().unwrap_or(k);
+            self.b[i..].starts_with(k.as_bytes()) && self.word(i, first)
+        })
+    }
+
+    /// The end of the identifier (`[A-Za-z0-9_.]`) that starts at `i`.
+    fn ident_end(&self, mut i: usize) -> usize {
+        while i < self.len() && (ident(self.b[i]) || self.b[i] == b'.') {
+            i += 1;
+        }
+        i
+    }
+
+    /// Whether an identifier starts at `i`: a letter or `_`.
+    fn ident_start(&self, i: usize) -> bool {
+        i < self.len() && (self.b[i].is_ascii_alphabetic() || self.b[i] == b'_')
+    }
+
+    /// Whether `(` follows `i`, after any whitespace.
+    fn called(&self, i: usize) -> bool {
+        let j = self.ws(i);
+        j < self.len() && self.b[j] == b'('
+    }
+
+    fn str(&self, from: usize, to: usize) -> &'s str {
+        // Every cut falls on an ASCII byte, so on a character boundary.
+        std::str::from_utf8(&self.b[from..to]).unwrap_or("")
+    }
+}
+
+/// Rule state for one conjunction, filled by its atoms.
+struct Conj {
+    tenant: bool,
+    marker: [bool; MARKER_CONJUNCTS],
+}
+
+/// One read's `WHERE`, parsed for the tenancy rule.
+struct Read<'s, 't> {
+    text: &'s Text<'s>,
+    alias: Option<&'s str>,
+    tenant: &'t Tenant,
+}
+
+/// A breach of the read being parsed; its offset is the read's `FROM`.
+type Parse<T> = Result<T, &'static str>;
+
+impl Read<'_, '_> {
+    /// `expr := conj (OR conj)*`: constrained when every alternative is.
+    fn or(&self, i: usize) -> Parse<(usize, bool)> {
+        let (mut i, mut constrained) = self.and(i)?;
+        loop {
+            let j = self.text.ws(i);
+            if !self.text.word(j, "OR") {
+                return Ok((i, constrained));
+            }
+            let (k, c) = self.and(j + 2)?;
+            i = k;
+            constrained &= c;
+        }
+    }
+
+    /// `conj := atom (AND atom)*`: constrained when any conjunct is the
+    /// tenant's predicate or a constrained bracket, or it holds the whole
+    /// shared marker.
+    fn and(&self, i: usize) -> Parse<(usize, bool)> {
+        let mut conj = Conj {
+            tenant: false,
+            marker: [false; MARKER_CONJUNCTS],
+        };
+        let mut i = self.atom(i, &mut conj)?;
+        loop {
+            let j = self.text.ws(i);
+            if !self.text.word(j, "AND") {
+                break;
+            }
+            i = self.atom(j + 3, &mut conj)?;
+        }
+        let marker = conj.marker.iter().all(|&m| m);
+        if conj.marker[SHARED_TENANT_MARKER] && !marker {
+            return Err(PARTIAL_MARKER);
+        }
+        Ok((i, conj.tenant || marker))
+    }
+
+    /// Whether an atom ends at `j`: at `AND`, `OR`, a closing bracket, a
+    /// boundary or the end.
+    fn atom_ends(&self, j: usize) -> bool {
+        let t = self.text;
+        let j = t.ws(j);
+        j >= t.len() || t.b[j] == b')' || t.word(j, "AND") || t.word(j, "OR") || t.boundary(j)
+    }
+
+    /// `atom := ( expr ) | predicate`. A bracket is a nested condition only
+    /// when it is the whole atom and not a sub-select; otherwise the
+    /// predicate is read to its end, its own brackets taken whole.
+    fn atom(&self, i: usize, conj: &mut Conj) -> Parse<usize> {
+        let t = self.text;
+        let mut i = t.ws(i);
+        if i < t.len()
+            && t.b[i] == b'('
+            && !t.word(t.ws(i + 1), "SELECT")
+            && self.atom_ends(t.skip_paren(i))
+        {
+            let (j, constrained) = self.or(i + 1)?;
+            let mut j = t.ws(j);
+            if j < t.len() && t.b[j] == b')' {
+                j += 1;
+            }
+            conj.tenant |= constrained;
+            return Ok(j);
+        }
+        let start = i;
+        while i < t.len() {
+            match t.b[i] {
+                b'(' => {
+                    i = t.skip_paren(i);
+                    continue;
+                }
+                b'\'' => {
+                    i = t.skip_quote(i);
+                    continue;
+                }
+                b')' => break,
+                _ if t.word(i, "AND") || t.word(i, "OR") || t.boundary(i) => break,
+                _ => i += 1,
+            }
+        }
+        let pred = t
+            .str(start, i)
+            .trim_matches(|c: char| c.is_ascii_whitespace());
+        match tenancy::atom(pred, self.alias, self.tenant) {
+            TenantAtom::Tenant => conj.tenant = true,
+            TenantAtom::Marker(m) => conj.marker[m] = true,
+            TenantAtom::OtherTenant => return Err(OTHER_TENANT),
+            TenantAtom::None => {}
+        }
+        Ok(i)
+    }
+}
+
+/// The structural walker: every read's `WHERE` constrained to the request
+/// tenant in every alternative; no config table named but directly after
+/// `FROM`; no table read after `JOIN`. The first breach in text order.
+/// Allocates nothing.
 pub(in crate::metrics) fn walk(
-    _sql: &str,
-    _tables: &ContractTables<'_>,
-    _tenant: &Tenant,
+    sql: &str,
+    tables: &ContractTables<'_>,
+    tenant: &Tenant,
 ) -> Result<(), Breach> {
+    let t = Text { b: sql.as_bytes() };
+    let tenancy = |at, detail| Breach {
+        rule: Rule::Tenancy,
+        at,
+        detail,
+    };
+    let mut i = 0;
+    while i < t.len() {
+        let c = t.b[i];
+        if c == b'\'' {
+            i = t.skip_quote(i);
+            continue;
+        }
+        if !ident(c) || (i > 0 && (ident(t.b[i - 1]) || t.b[i - 1] == b'.')) {
+            i += 1;
+            continue;
+        }
+        let end = t.ident_end(i);
+        let token = t.str(i, end);
+        let name = token.rsplit('.').next().unwrap_or(token);
+        if tables.holds(name) && !after_from(&t, i) {
+            return Err(tenancy(i, OUTSIDE_FROM));
+        }
+        if token == "JOIN" {
+            let j = t.ws(end);
+            if j > end && t.ident_start(j) && !t.called(t.ident_end(j)) {
+                return Err(tenancy(j, AFTER_JOIN));
+            }
+        }
+        if token == "FROM" {
+            read(&t, end, tenant).map_err(|detail| tenancy(i, detail))?;
+        }
+        i = end;
+    }
     Ok(())
 }
 
-/// Walks `stmt` and marks it checked when every rule passes. A stub on the
-/// tests commit: nothing is marked.
-pub(in crate::metrics) fn at_build(_stmt: &mut Statement, _cq: &CompiledQuery<'_>) {}
+/// Whether `FROM` and whitespace stand just before `i`.
+fn after_from(t: &Text<'_>, i: usize) -> bool {
+    let mut j = i;
+    while j > 0 && space(t.b[j - 1]) {
+        j -= 1;
+    }
+    j < i && j >= 4 && t.word(j - 4, "FROM")
+}
 
-/// Before a phase is sent. A stub on the tests commit.
+/// The read whose `FROM` ends at `end`, if one: its `WHERE` constrained.
+fn read(t: &Text<'_>, end: usize, tenant: &Tenant) -> Parse<()> {
+    let j = t.ws(end);
+    if j == end || !t.ident_start(j) {
+        return Ok(());
+    }
+    let mut k = t.ident_end(j);
+    let mut alias = None;
+    let a = t.ws(k);
+    if a > k && t.word(a, "AS") {
+        let s = t.ws(a + 2);
+        if s > a + 2 && t.ident_start(s) {
+            let e = t.ident_end(s);
+            alias = Some(t.str(s, e));
+            k = e;
+        }
+    }
+    if t.called(k) {
+        // A table function, not a read.
+        return Ok(());
+    }
+    // Its WHERE: the next at the read's depth, before a boundary or the
+    // bracket that closes that depth.
+    let mut i = k;
+    let w = loop {
+        if i >= t.len() {
+            return Err(NO_WHERE);
+        }
+        match t.b[i] {
+            b'(' => {
+                i = t.skip_paren(i);
+                continue;
+            }
+            b'\'' => {
+                i = t.skip_quote(i);
+                continue;
+            }
+            b')' => return Err(NO_WHERE),
+            _ if t.boundary(i) => return Err(NO_WHERE),
+            _ if t.word(i, "WHERE") => break i + 5,
+            _ => i += 1,
+        }
+    };
+    let (_, constrained) = Read {
+        text: t,
+        alias,
+        tenant,
+    }
+    .or(w)?;
+    if constrained {
+        Ok(())
+    } else {
+        Err(UNCONSTRAINED)
+    }
+}
+
+/// Walks `stmt` and marks it checked when every rule passes; a breaching
+/// statement is left unmarked.
+pub(in crate::metrics) fn at_build(stmt: &mut Statement, cq: &CompiledQuery<'_>) {
+    if walk(stmt.sql(), &ContractTables::of(cq), cq.tenant()).is_ok() {
+        stmt.mark_checked();
+    }
+}
+
+/// Before a phase is sent: the first unmarked statement is refused with
+/// the breach its walk finds, else [`UNCHECKED`].
 pub(in crate::metrics) fn phase<'s>(
-    _stmts: impl IntoIterator<Item = &'s Statement>,
-    _cq: &CompiledQuery<'_>,
+    stmts: impl IntoIterator<Item = &'s Statement>,
+    cq: &CompiledQuery<'_>,
 ) -> Result<(), ReadError> {
+    for stmt in stmts {
+        if !stmt.checked() {
+            let breach = walk(stmt.sql(), &ContractTables::of(cq), cq.tenant())
+                .err()
+                .unwrap_or(UNCHECKED);
+            return Err(ReadError::Contract(breach));
+        }
+    }
     Ok(())
 }
 
