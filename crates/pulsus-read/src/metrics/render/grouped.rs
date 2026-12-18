@@ -4644,6 +4644,28 @@ UNION ALL
                 if sql.contains("arrayDistinct(groupArray(shard))") {
                     failures.push(format!("{label}: a second built-point text"));
                 }
+                // r6: no join returns its right input's unmatched rows, and
+                // a join reads from a carrying side.
+                if sql.contains("FULL JOIN") || sql.contains("RIGHT JOIN") {
+                    failures.push(format!("{label}: a full or right join"));
+                }
+                // r6: a two-sided carrier takes each carrying side's window
+                // start where that side saw no run row.
+                if (label.contains(" join ") || label.contains(" match "))
+                    && sql.matches(&format!("toFloat64({lo})")).count() != carried
+                {
+                    failures.push(format!("{label}: a carrying side without its window start"));
+                }
+                if label.contains(" join ") {
+                    let from = if label.contains("join raw, level") {
+                        "r"
+                    } else {
+                        "l"
+                    };
+                    if !sql.contains(&format!("    ) AS {from}\n    LEFT JOIN (")) {
+                        failures.push(format!("{label}: not read from side {from}"));
+                    }
+                }
             } else {
                 let hex: String = sha2::Sha256::digest(sql.as_bytes())
                     .iter()

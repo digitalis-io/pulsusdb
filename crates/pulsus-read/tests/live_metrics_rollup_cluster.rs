@@ -3558,6 +3558,12 @@ fn pc_cut_cases(end: i64) -> Vec<PcCase> {
             false,
         ),
         c(
+            "cjlvl",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[5m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
             "c12miss",
             r#"sum(rate(m_total{job="missing"}[12m])) or vector(0)"#,
             d(),
@@ -3584,6 +3590,18 @@ fn pc_cut_cases(end: i64) -> Vec<PcCase> {
         c(
             "c12ctail",
             r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            d(),
+            true,
+        ),
+        c(
+            "c1hctail",
+            r#"sum by (i) (rate(m_total{job="x"}[1h]))"#,
+            d(),
+            true,
+        ),
+        c(
+            "cjtail",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
             d(),
             true,
         ),
@@ -3843,7 +3861,9 @@ async fn pc_record(mode: PcMode) -> (String, String, String) {
         for case in pc_cut_cases(end) {
             for org in CC_TENANTS {
                 let mut o = pc_run(f, &cache, &slot, &case, org, true, None, None, false).await;
-                if mode == PcMode::Reference {
+                // r6: a one-point tail is main's statement, so its reference
+                // is main pushed; a range grid's is main in process.
+                if mode == PcMode::Reference && !case.tail {
                     let r = pc_run(f, &cache, &slot, &case, org, false, None, None, false).await;
                     (o.series, o.digest) = (r.series, r.digest);
                 }
@@ -3932,6 +3952,8 @@ full\tcjmix3\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
 full\tcjmix3\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
 full\tcjmix4\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
 full\tcjmix4\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
+full\tcjlvl\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
+full\tcjlvl\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
 full\tc12miss\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tc12miss\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
 full\tcee\t''\tok\t0\t2\t1\t4b4c49b9bff48215\n\
@@ -3942,6 +3964,10 @@ full\tc12tail\t''\tok\t8\t1\t7\ta7524f8f0c9b1dff\n\
 full\tc12tail\t't2'\tok\t9\t1\t8\t862023381da63653\n\
 full\tc12ctail\t''\tok\t8\t1\t6\t1d043d616073c388\n\
 full\tc12ctail\t't2'\tok\t9\t1\t7\tc4678b03571806b1\n\
+full\tc1hctail\t''\tok\t8\t1\t6\tb646bad27b48201d\n\
+full\tc1hctail\t't2'\tok\t9\t1\t7\ted2de753feaacbcb\n\
+full\tcjtail\t''\tok\t3\t1\t1\te03a5581a8761ba4\n\
+full\tcjtail\t't2'\tok\t3\t1\t1\t3dc746687db9baa6\n\
 full\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 full\tc12p5tail\t''\tmax_samples 2\tok\n\
 full\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
@@ -3970,23 +3996,28 @@ cut\tcjmix3\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
 cut\tcjmix3\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
 cut\tcjmix4\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
 cut\tcjmix4\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
+cut\tcjlvl\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjlvl\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
 cut\tc12miss\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tc12miss\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
 cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
 cut\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
-cut\tc12tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t''\tok\t2\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12tail\t't2'\tok\t2\t1\t1\t82d43e36d0b240f5\n\
 cut\tc12ctail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12ctail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc1hctail\t''\tok\t8\t1\t6\te1001f78073c061d\n\
+cut\tc1hctail\t't2'\tok\t9\t1\t7\ta7f95a04877d0c42\n\
+cut\tcjtail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcjtail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t''\tmax_samples 2\tok\n\
 cut\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
 cut\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t't2'\tmax_samples 2\tok\n\
-cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n\
-";
+cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n";
 
 /// T-Pcut-6's committed lines.
 const PC_BAND_WANT: &str = "\
