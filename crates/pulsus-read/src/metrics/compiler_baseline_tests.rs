@@ -32,7 +32,7 @@ const FP: u128 = 9_100_000;
 /// The tenants every case runs for.
 const TENANTS: [&str; 2] = ["", "t2"];
 
-fn tenant(org: &str) -> Tenant {
+pub(super) fn tenant(org: &str) -> Tenant {
     let header = (!org.is_empty()).then(|| http::HeaderValue::from_str(org).expect("header"));
     Tenant::from_header(header.as_ref(), false).expect("a tenant")
 }
@@ -146,10 +146,10 @@ enum Cache {
     Any,
 }
 
-struct Case {
-    id: &'static str,
-    q: &'static str,
-    p: MetricQueryParams,
+pub(super) struct Case {
+    pub(super) id: &'static str,
+    pub(super) q: &'static str,
+    pub(super) p: MetricQueryParams,
     cache: Cache,
     cfg: fn(&mut MetricsConfig),
 }
@@ -177,7 +177,7 @@ fn plain(_: &mut MetricsConfig) {}
 /// §4's cases that C1 records. Case 20 needs a measured charge and is C2's
 /// alone; case 25 is case 2, 8 and 14 again, as C1 runs every case
 /// explain-only.
-fn cases() -> Vec<Case> {
+pub(super) fn cases() -> Vec<Case> {
     let two_h = || range(2 * HOUR, MINUTE);
     let s_e = T - 30 * MINUTE;
     vec![
@@ -411,8 +411,9 @@ fn covered_from(case: &Case) -> i64 {
     }
 }
 
-/// One case's record in one tenant, after its resolution is asserted.
-async fn record(case: &Case, org: &str) -> String {
+/// `case`'s explain-only engine in `org`, and the two stub servers it
+/// reads.
+pub(super) async fn case_engine(case: &Case, org: &str) -> (StubServer, StubServer, MetricsEngine) {
     let a = StubServer::start(Mode::Code(60));
     let b = StubServer::start(Mode::Code(60));
     let mut cfg = metrics_config();
@@ -424,6 +425,12 @@ async fn record(case: &Case, org: &str) -> String {
     )
     .with_rollup_levels(levels())
     .explain_only();
+    (a, b, e)
+}
+
+/// One case's record in one tenant, after its resolution is asserted.
+async fn record(case: &Case, org: &str) -> String {
+    let (_a, _b, e) = case_engine(case, org).await;
     let expr = pulsus_promql::parse(case.q).expect("parses");
     let mut out = format!("=== case {} tenant '{org}': {}\n", case.id, case.q);
     match e

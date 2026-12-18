@@ -943,7 +943,6 @@ impl MetricsEngine {
     /// [`MetricsEngine::query_explain_only`] over a compiled first pass.
     pub(super) async fn explain_only_front(
         &self,
-        tenant: &Tenant,
         front: super::compiled::Front<'_>,
     ) -> Result<ExplainOnly, ReadError> {
         use super::promql_recent::Memory;
@@ -956,7 +955,7 @@ impl MetricsEngine {
         let _ = self.dispatch.take_withheld();
         let mut explain = PlanExplain::new("metrics");
         match self
-            .query_inner_facts(tenant, front, Some(&mut explain), None)
+            .query_inner_facts(front, Some(&mut explain), None)
             .await
         {
             Ok(_) | Err(ReadError::Clickhouse(ChError::NotSent)) => {}
@@ -1242,7 +1241,7 @@ impl MetricsEngine {
             p,
             self.memory_mode(explain.as_deref()),
         );
-        self.query_inner_facts(tenant, front, explain, None).await
+        self.query_inner_facts(front, explain, None).await
     }
 
     /// Issue #917: an unexplained evaluation tries the memory route first
@@ -1256,7 +1255,6 @@ impl MetricsEngine {
 
     pub(super) async fn query_inner_facts(
         &self,
-        tenant: &Tenant,
         front: Front<'_>,
         mut explain: Option<&mut PlanExplain>,
         facts: Option<&mut QueryFacts>,
@@ -1269,6 +1267,7 @@ impl MetricsEngine {
             memory,
             serving,
             mut planned,
+            tenant,
         } = front;
         // Issue #917: an instant query or a range evaluation is answered
         // from memory when it can be, with no statement; a declined one takes
@@ -1304,7 +1303,7 @@ impl MetricsEngine {
                 }
             }
         }
-        let mut compiled = self.compile(grid, planned?);
+        let mut compiled = self.compile(grid, tenant, planned?);
         let budget = SampleBudget::new(self.limits().max_samples());
         let plan_facts = facts.as_ref().map(|_| compiled.facts());
         let route = &compiled.route;
@@ -1337,18 +1336,15 @@ impl MetricsEngine {
             }
         };
         let Read { data, raw, built } = if filled {
-            self.read_filled(tenant, &mut compiled, &budget, explain.as_deref_mut())
+            self.read_filled(&mut compiled, &budget, explain.as_deref_mut())
                 .await?
         } else {
             self.read_selectors(
-                tenant,
+                &compiled,
                 &compiled.plan,
-                &compiled.route,
                 true,
                 &budget,
                 explain.as_deref_mut(),
-                &compiled.raw_plan,
-                compiled.now_ms,
             )
             .await?
         };
@@ -1444,7 +1440,6 @@ impl MetricsEngine {
     /// `fill`.
     async fn read_filled(
         &self,
-        tenant: &Tenant,
         compiled: &mut CompiledQuery<'_>,
         budget: &SampleBudget,
         explain: Option<&mut PlanExplain>,
@@ -1453,16 +1448,7 @@ impl MetricsEngine {
         let mut first = compiled.plan.clone();
         first.params = route.read_params;
         let data = self
-            .read_selectors(
-                tenant,
-                &first,
-                route,
-                true,
-                budget,
-                explain,
-                &compiled.raw_plan,
-                compiled.now_ms,
-            )
+            .read_selectors(compiled, &first, true, budget, explain)
             .await?;
         let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);
         for s in compiled.plan.selectors.iter_mut() {
@@ -1482,15 +1468,13 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     async fn read_selectors(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         plan: &pulsus_promql::QueryPlan,
-        route: &super::route::Route,
         push: bool,
         budget: &SampleBudget,
         mut explain: Option<&mut PlanExplain>,
-        raw_plan: &pulsus_promql::QueryPlan,
-        now_ms: i64,
     ) -> Result<Read, ReadError> {
+        let (route, raw_plan, now_ms) = (&cq.route, &cq.raw_plan, cq.now_ms);
         let plan_params = plan.params;
         let q = &route.read_grid;
         let read_until = route.read_until;
@@ -1521,7 +1505,7 @@ impl MetricsEngine {
                 end_ms: hi,
             }
         };
-        let mut series = self.first_answers(tenant, plan, &window_of).await;
+        let mut series = self.first_answers(cq.tenant(), plan, &window_of).await;
         // Issue #980 part 2: the histogram scope is the misses', so a
         // looked-up selector's siblings are read, charged and refused as
         // before the lookup.
@@ -1530,7 +1514,7 @@ impl MetricsEngine {
         // series in a statement of its own, then reads them as a cache hit
         // does.
         self.split(
-            tenant,
+            cq,
             plan,
             &mut series,
             &candidates,
@@ -1615,7 +1599,7 @@ impl MetricsEngine {
             // #989 step 3.3): an excluded name, the label index (issue #635
             // part 3), the label cache's groups (issue #85), or a concrete
             // name. Each refusal is raised here, in selector order.
-            let taken = self.take_series(tenant, &mut series, selector_id, sel, window)?;
+            let taken = self.take_series(cq, &mut series, selector_id, sel, window)?;
             if let Taken::Concrete {
                 series: sel_series, ..
             } = &taken
@@ -1651,13 +1635,13 @@ impl MetricsEngine {
                     // R is not sent.
                     let ByIndex { ids_sql: ids, cap } = by_index;
                     let labels = super::render::series::nameless_series_labels(
-                        tenant,
+                        cq.tenant(),
                         &self.config.labels_table,
                         &ids,
                         cap,
                     );
                     let sql = render::labelled(
-                        tenant,
+                        cq,
                         &self.config.samples_table,
                         &self.config.hist_samples_table,
                         &ids,
@@ -1701,7 +1685,7 @@ impl MetricsEngine {
                     by_index,
                 } => {
                     self.stage_mem_push(
-                        tenant,
+                        cq,
                         selector_id,
                         sel,
                         node.self_pos,
@@ -1715,7 +1699,7 @@ impl MetricsEngine {
                     SelectorFetchPlan::Empty
                 }
                 Shape::FanOut(groups) => self.fan_out_plan(
-                    tenant,
+                    cq,
                     selector_id,
                     groups,
                     (lower_excl, upper_incl),
@@ -1724,7 +1708,7 @@ impl MetricsEngine {
                 )?,
                 Shape::GroupsInstant { node, push, groups } => {
                     if self.stage_instant_push(
-                        tenant,
+                        cq,
                         selector_id,
                         node.self_pos,
                         push,
@@ -1736,7 +1720,7 @@ impl MetricsEngine {
                         SelectorFetchPlan::Empty
                     } else {
                         self.fan_out_plan(
-                            tenant,
+                            cq,
                             selector_id,
                             groups,
                             (lower_excl, upper_incl),
@@ -1755,7 +1739,7 @@ impl MetricsEngine {
                     // listed node has no series.
                     let series = groups.series_len();
                     let ids_sql = super::render::series::name_matcher_ids_query(
-                        tenant,
+                        cq.tenant(),
                         &self.config.series_table,
                         &self.config.labels_table,
                         &sel.name_matchers,
@@ -1765,14 +1749,14 @@ impl MetricsEngine {
                     // F6: today's multi-name fetch, sent only if the
                     // statement counts a histogram sample.
                     let (fallback, _) = self.multi_fetch_plan(
-                        tenant,
+                        cq,
                         groups.into_groups(),
                         lower_excl,
                         upper_incl,
                         None,
                     )?;
                     self.stage_range_push(
-                        tenant,
+                        cq,
                         NodePlan {
                             node,
                             form: NodeForm::RawRange(shape),
@@ -1794,7 +1778,7 @@ impl MetricsEngine {
                 // reads it, however its series were found (issue #18
                 // follow-up, R4).
                 Shape::Routed { route, series } => self.rollup_fetch_plan(
-                    tenant,
+                    cq,
                     sel,
                     route.clone(),
                     rollup_series(series.into_naming()),
@@ -1814,7 +1798,7 @@ impl MetricsEngine {
                     name,
                 } => {
                     let side = self.level_side(
-                        tenant,
+                        cq,
                         sel,
                         selector_id,
                         Some(shape),
@@ -1828,7 +1812,7 @@ impl MetricsEngine {
                         explain.as_deref_mut(),
                     );
                     self.stage_pushed_node(
-                        tenant,
+                        cq,
                         NodePlan {
                             node,
                             form: NodeForm::LevelRange(
@@ -1857,7 +1841,7 @@ impl MetricsEngine {
                     name,
                 } => {
                     let side = self.level_side(
-                        tenant,
+                        cq,
                         sel,
                         selector_id,
                         None,
@@ -1880,7 +1864,7 @@ impl MetricsEngine {
                 // statement-size cap, today's read.
                 Shape::Instant { node, push, series } => {
                     if self.stage_instant_push(
-                        tenant,
+                        cq,
                         selector_id,
                         node.self_pos,
                         push,
@@ -1892,7 +1876,7 @@ impl MetricsEngine {
                         SelectorFetchPlan::Empty
                     } else {
                         self.concrete_fetch_plan(
-                            tenant,
+                            cq,
                             selector_id,
                             sel,
                             series.into_naming(),
@@ -1914,10 +1898,9 @@ impl MetricsEngine {
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let side =
-                        self.concrete_raw_side(tenant, selector_id, sel, name, window, series);
+                    let side = self.concrete_raw_side(cq, selector_id, sel, name, window, series);
                     self.stage_range_push(
-                        tenant,
+                        cq,
                         NodePlan {
                             node,
                             form: NodeForm::RawRange(shape),
@@ -1937,8 +1920,7 @@ impl MetricsEngine {
                     series,
                     name,
                 } => {
-                    let side =
-                        self.concrete_raw_side(tenant, selector_id, sel, name, window, series);
+                    let side = self.concrete_raw_side(cq, selector_id, sel, name, window, series);
                     joined
                         .entry(node.self_pos)
                         .or_insert_with(|| JoinSides::new(node, shape))
@@ -1946,7 +1928,7 @@ impl MetricsEngine {
                     SelectorFetchPlan::Empty
                 }
                 Shape::Plain { series } => self.concrete_fetch_plan(
-                    tenant,
+                    cq,
                     selector_id,
                     sel,
                     series.into_naming(),
@@ -1975,7 +1957,7 @@ impl MetricsEngine {
                     // F13: the node takes today's route.
                     if let Some(back) = self
                         .stage_pushed_node(
-                            tenant,
+                            cq,
                             NodePlan {
                                 node: j.node,
                                 form: NodeForm::Join(j.shape),
@@ -2056,7 +2038,7 @@ impl MetricsEngine {
         // statement first; each such read then takes its rows from it.
         let mut merged = self
             .read_listed_together(
-                tenant,
+                cq,
                 &fetch_plans,
                 !pending.is_empty(),
                 budget,
@@ -2255,7 +2237,7 @@ impl MetricsEngine {
             let selectors: Vec<SelectorId> = again.iter().map(|(selector, _)| *selector).collect();
             let read: Vec<Result<FetchedWithTrace, ReadError>> =
                 join_all(again.into_iter().map(|(selector, a)| {
-                    self.fetch_raw_again(tenant, &plan.selectors[selector], a, budget)
+                    self.fetch_raw_again(cq, &plan.selectors[selector], a, budget)
                 }))
                 .await;
             for (selector, series) in selectors.into_iter().zip(read) {
@@ -2284,7 +2266,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     fn concrete_fetch_plan(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         sel: &SelectorSpec,
         naming: Naming,
@@ -2303,7 +2285,7 @@ impl MetricsEngine {
                 // #835 addendum: one paired statement over the whole
                 // list, today's chunks only past the text limit.
                 let sqls = listed_statements(
-                    tenant,
+                    cq,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     sql_literals(&fps),
@@ -2389,12 +2371,12 @@ impl MetricsEngine {
                 let name = sel.metric_name.as_deref().unwrap_or_default();
                 let guard = sel.info_family.then_some(self.limits().max_info_series());
                 let fetch_sql = render::labelled(
-                    tenant,
+                    cq,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     &sql,
                     &super::render::series::series_labels_by_fingerprint(
-                        tenant,
+                        cq.tenant(),
                         &self.config.labels_table,
                         &[name.to_string()],
                         &sql,
@@ -2422,7 +2404,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     fn stage_instant_push(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         self_pos: usize,
         push: super::grouped::GroupedPush,
@@ -2432,7 +2414,7 @@ impl MetricsEngine {
         pending: &mut Vec<PendingPush>,
     ) -> bool {
         let sql = grouped_statement(
-            tenant,
+            cq,
             &self.config.samples_table,
             &self.config.hist_samples_table,
             &push,
@@ -2472,20 +2454,15 @@ impl MetricsEngine {
     /// `fingerprint IN (…)` fetch, with its read recorded under explain.
     fn fan_out_plan(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         groups: super::labels::MetricGroups,
         (lower_excl, upper_incl): (i64, i64),
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
     ) -> Result<SelectorFetchPlan, ReadError> {
-        let (fetch_plan, read) = self.multi_fetch_plan(
-            tenant,
-            groups.into_groups(),
-            lower_excl,
-            upper_incl,
-            explain,
-        )?;
+        let (fetch_plan, read) =
+            self.multi_fetch_plan(cq, groups.into_groups(), lower_excl, upper_incl, explain)?;
         if let Some(pred) = read {
             reads.push(compile::SelectorRead {
                 selector: selector_id,
@@ -2501,7 +2478,7 @@ impl MetricsEngine {
     /// or not — and today's fetch as its fallback, sent only on F6.
     fn concrete_raw_side(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         sel: &SelectorSpec,
         metric_name: &str,
@@ -2510,7 +2487,7 @@ impl MetricsEngine {
     ) -> PushSide {
         let listed = series.naming_listed_len();
         let ids_sql = super::render::series::historical_series_subquery(
-            tenant,
+            cq.tenant(),
             &self.config.series_table,
             &self.config.labels_table,
             metric_name,
@@ -2518,7 +2495,7 @@ impl MetricsEngine {
             &sel.matchers,
         );
         let fallback = self.concrete_fetch_plan(
-            tenant,
+            cq,
             selector_id,
             sel,
             series.into_naming(),
@@ -2543,7 +2520,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     fn level_side(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
         selector_id: SelectorId,
         range: Option<&super::grouped::RangeShape>,
@@ -2612,7 +2589,7 @@ impl MetricsEngine {
         };
         let form = super::render::names::SideForm::new(kind, known);
         let ids_sql = super::render::series::historical_series_subquery(
-            tenant,
+            cq.tenant(),
             &self.config.series_table,
             &self.config.labels_table,
             metric_name,
@@ -2620,7 +2597,7 @@ impl MetricsEngine {
             &sel.matchers,
         );
         let fallback = self.rollup_fetch_plan(
-            tenant,
+            cq,
             sel,
             route.clone(),
             series,
@@ -2658,7 +2635,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     fn stage_mem_push(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         sel: &SelectorSpec,
         self_pos: usize,
@@ -2675,7 +2652,7 @@ impl MetricsEngine {
         };
         let ByIndex { ids_sql: ids, cap } = by_index;
         let r_sql = super::render::series::nameless_resolution_query(
-            tenant,
+            cq.tenant(),
             self.series_tables(),
             &sel.matchers,
             window,
@@ -2697,7 +2674,7 @@ impl MetricsEngine {
                     .as_ref()
                     .is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"));
                 let sql = render::grouped_by_mem(
-                    tenant,
+                    cq,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     &ids,
@@ -2731,7 +2708,7 @@ impl MetricsEngine {
             PushedKind::Range(shape) => {
                 let push = super::grouped::decide_range(shape);
                 let sql = render::range_by_mem(
-                    tenant,
+                    cq,
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     push.grouping.as_ref(),
@@ -2745,14 +2722,14 @@ impl MetricsEngine {
                 // F6: part 5's read of the selector, sent only if the
                 // statement counts a histogram sample.
                 let labels = super::render::series::nameless_series_labels(
-                    tenant,
+                    cq.tenant(),
                     &self.config.labels_table,
                     &ids,
                     cap,
                 );
                 let fallback = SelectorFetchPlan::Nameless {
                     sql: render::labelled(
-                        tenant,
+                        cq,
                         &self.config.samples_table,
                         &self.config.hist_samples_table,
                         &ids,
@@ -2800,7 +2777,7 @@ impl MetricsEngine {
     /// none when the cache lists no series.
     fn stage_range_push(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
@@ -2814,7 +2791,7 @@ impl MetricsEngine {
         let (selector_id, ids_sql) = (side.selector, &side.ids_sql);
         let sql = (side.series != Some(0)).then(|| {
             render::range(
-                tenant,
+                cq,
                 &self.config.samples_table,
                 &self.config.hist_samples_table,
                 &self.config.labels_table,
@@ -2858,7 +2835,7 @@ impl MetricsEngine {
     /// #579 part 2 builds a pushed shape-A node's F6 fallback without it.
     fn multi_fetch_plan(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         groups: Vec<MetricSeriesGroup>,
         lower_excl: i64,
         upper_incl: i64,
@@ -2886,7 +2863,7 @@ impl MetricsEngine {
         // #835 addendum: one paired statement, today's two past the text
         // limit.
         let sql = multi_statements(
-            tenant,
+            cq,
             &self.config.samples_table,
             &self.config.hist_samples_table,
             &sql_literals(&fps),
@@ -2982,7 +2959,7 @@ impl MetricsEngine {
     /// again. Every row is charged to `budget`, a row two reads hold twice.
     async fn read_listed_together(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         plans: &[SelectorFetchPlan],
         pushed: bool,
         budget: &SampleBudget,
@@ -2990,7 +2967,7 @@ impl MetricsEngine {
     ) -> Result<Vec<Option<Vec<PairedSampleRow>>>, ReadError> {
         let mut out: Vec<Option<Vec<PairedSampleRow>>> = (0..plans.len()).map(|_| None).collect();
         let Some((selectors, sql)) = merged_listed_read(
-            tenant,
+            cq,
             &self.config.samples_table,
             &self.config.hist_samples_table,
             plans,
@@ -3285,7 +3262,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     async fn stage_pushed_node(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
@@ -3371,7 +3348,7 @@ impl MetricsEngine {
         } else {
             let render = |hist_parts: Option<&str>| {
                 self.render_node(
-                    tenant,
+                    cq,
                     &node,
                     &specs,
                     &super::render::grouped::Counts { hist_parts },
@@ -3458,7 +3435,7 @@ impl MetricsEngine {
     /// at the window's end.
     fn render_node(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         node: &NodePlan<'_>,
         specs: &[SideSpec<'_>],
         counts: &super::render::grouped::Counts<'_>,
@@ -3473,7 +3450,7 @@ impl MetricsEngine {
                 render::NodeSide::new(
                     &side.form,
                     &side.ids_sql,
-                    tenant,
+                    cq,
                     &self.config.samples_table,
                     &self.config.labels_table,
                     spec,
@@ -3510,7 +3487,7 @@ impl MetricsEngine {
     #[allow(clippy::too_many_arguments)]
     fn rollup_fetch_plan(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
         route: super::rollup::Route,
         series: RollupSeries,
@@ -3525,7 +3502,7 @@ impl MetricsEngine {
             RollupSeries::Known(mut pairs) => {
                 pairs.sort_unstable_by_key(|(fp, _)| *fp);
                 let ids = super::render::series::historical_series_subquery(
-                    tenant,
+                    cq.tenant(),
                     &self.config.series_table,
                     &self.config.labels_table,
                     name,
@@ -3548,7 +3525,7 @@ impl MetricsEngine {
         // and the other routed selectors the label cache lists.
         let others = scope.others(&[sel.id]);
         let (sql, named) = render::routed(
-            tenant,
+            cq,
             &self.routed_tables(&route.table),
             name,
             &super::render::routed::RoutedWindow {
@@ -3593,7 +3570,7 @@ impl MetricsEngine {
     /// that names its series as `again` says.
     async fn fetch_raw_again(
         &self,
-        tenant: &Tenant,
+        cq: &CompiledQuery<'_>,
         sel: &SelectorSpec,
         again: Again,
         budget: &SampleBudget,
@@ -3601,7 +3578,7 @@ impl MetricsEngine {
         use super::rollup::RoutedRow;
         let metric_name = concrete_name(sel)?;
         let stmt = render::routed_again(
-            tenant,
+            cq,
             // The raw form reads no level.
             &self.routed_tables(""),
             metric_name,
@@ -5947,7 +5924,7 @@ const MAX_MERGED_READS: usize = 64;
 /// no series are left out), fewer than 2 or more than
 /// [`MAX_MERGED_READS`] reads remain, or the text reaches `cap`.
 fn merged_listed_read(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_table: &str,
     plans: &[SelectorFetchPlan],
@@ -6008,7 +5985,7 @@ fn merged_listed_read(
             upper_incl_ms: *upper_incl_ms,
         })
         .collect();
-    let sql = render::paired_merged(tenant, samples_table, hist_table, &parts);
+    let sql = render::paired_merged(cq, samples_table, hist_table, &parts);
     fits_text(sql.sql(), cap).then_some((selectors, sql))
 }
 
@@ -6266,7 +6243,7 @@ fn split_paired(rows: Vec<PairedSampleRow>) -> (Vec<SampleRow>, Vec<HistSampleRo
 /// #904 part 2), or `None` when the resolution is empty and nothing is
 /// sent. `gids` is parallel to `fingerprints`, both in member order.
 fn grouped_statement(
-    tenant: &Tenant,
+    cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     push: &super::grouped::GroupedPush,
@@ -6277,7 +6254,7 @@ fn grouped_statement(
         return None;
     }
     Some(render::grouped(
-        tenant,
+        cq,
         samples_table,
         hist_samples_table,
         &sql_literals(&push.fingerprints),
@@ -7143,6 +7120,24 @@ pub(super) fn value_to_query_result(value: QueryValue) -> QueryResult {
 mod tests {
     use super::*;
 
+    /// **T63c-4** (issue #989 step 6.3c), its executor half: the future
+    /// `read_selectors` returns holds the compiled query across its awaits
+    /// and is `Send`. A compile-time check: this test builds only if it
+    /// holds.
+    #[test]
+    fn t63c_4_the_read_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        #[allow(dead_code)]
+        fn read_is_send(
+            e: &MetricsEngine,
+            cq: &CompiledQuery<'_>,
+            plan: &pulsus_promql::QueryPlan,
+            budget: &SampleBudget,
+        ) {
+            assert_send(e.read_selectors(cq, plan, true, budget, None));
+        }
+    }
+
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
         Tenant::from_header(None, false).expect("no header is the empty tenant")
@@ -7630,7 +7625,10 @@ mod tests {
             instant: false,
         };
         let sql = grouped_statement(
-            &no_tenant(),
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &no_tenant(),
+            ),
             "metric_samples",
             "metric_hist_samples",
             &push,
@@ -7650,7 +7648,10 @@ mod tests {
         push.gids.clear();
         assert_eq!(
             grouped_statement(
-                &no_tenant(),
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &no_tenant()
+                ),
                 "metric_samples",
                 "metric_hist_samples",
                 &push,
@@ -8158,7 +8159,10 @@ mod tests {
         // single resulting SQL's `IN (...)` list must read ascending
         // regardless of input order.
         let sqls = listed_statements(
-            &no_tenant(),
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &no_tenant(),
+            ),
             "metric_samples",
             "metric_hist_samples",
             sql_literals(&[
@@ -8197,7 +8201,10 @@ mod tests {
         // Issue #989 step 6.3a: compared by their texts.
         let listed = |cap| -> Vec<String> {
             listed_statements(
-                &t,
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &t,
+                ),
                 "metric_samples",
                 "metric_hist_samples",
                 sql_literals(&fps),
@@ -8238,7 +8245,10 @@ mod tests {
         // Issue #989 step 6.3a: compared by their texts.
         let multi = |cap| -> Vec<String> {
             match multi_statements(
-                &t,
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &t,
+                ),
                 "metric_samples",
                 "metric_hist_samples",
                 ten,
@@ -8271,7 +8281,10 @@ mod tests {
         let fps: Vec<Fingerprint> = (0..1_200).map(Fingerprint::from_raw).collect();
         // Past the text limit only (#835 addendum).
         let sqls = listed_statements(
-            &no_tenant(),
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &no_tenant(),
+            ),
             "metric_samples",
             "metric_hist_samples",
             sql_literals(&fps),
@@ -9708,7 +9721,10 @@ mod tests {
         };
         let merge = |plans: &[SelectorFetchPlan], pushed: bool, cap: u64| {
             merged_listed_read(
-                &t,
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &t,
+                ),
                 "metric_samples",
                 "metric_hist_samples",
                 plans,
@@ -9870,7 +9886,10 @@ mod tests {
         let collected = || LISTS_COLLECTED.with(std::cell::Cell::get);
         let merge = |plans: &[SelectorFetchPlan]| {
             merged_listed_read(
-                &t,
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &t,
+                ),
                 "metric_samples",
                 "metric_hist_samples",
                 plans,
@@ -10726,7 +10745,17 @@ mod read_settings_tests {
         let lits = [Fingerprint::from_raw(1).sql_literal()];
         // Review r1 finding 3: the series source alone decides the facts.
         let facts = |series| {
-            let s = paired_multi(&t, "s", "h", series, 0, 1);
+            let s = paired_multi(
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &t,
+                ),
+                "s",
+                "h",
+                series,
+                0,
+                1,
+            );
             (s.shape(), s.form())
         };
         assert_eq!(
@@ -11040,7 +11069,10 @@ mod routed_form_tests {
                 None => e,
             };
             let got = e.rollup_fetch_plan(
-                &Tenant::from_header(None, false).expect("the empty tenant"),
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &Tenant::from_header(None, false).expect("the empty tenant"),
+                ),
                 sel,
                 route.clone(),
                 RollupSeries::Known(pairs.clone()),

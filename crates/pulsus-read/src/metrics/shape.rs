@@ -440,7 +440,7 @@ impl super::exec::MetricsEngine {
         use super::matcher::DataWindow;
         let whole = self.compile_whole(expr, p);
         let front = self.compile_front(tenant, expr, &whole, p, super::compiled::MemoryMode::Off);
-        let compiled = self.compile(p, front.planned?);
+        let compiled = self.compile(p, front.tenant, front.planned?);
         let (plan, route) = (&compiled.plan, &compiled.route);
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
@@ -457,7 +457,7 @@ impl super::exec::MetricsEngine {
         };
         let mut series = self.first_answers(tenant, plan, &window_of).await;
         self.split(
-            tenant,
+            &compiled,
             plan,
             &mut series,
             &candidates,
@@ -471,7 +471,7 @@ impl super::exec::MetricsEngine {
         candidates.push_declined(None);
         let mut out = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            let taken = self.take_series(tenant, &mut series, id, sel, window_of(sel))?;
+            let taken = self.take_series(&compiled, &mut series, id, sel, window_of(sel))?;
             let Choice { shape, declined } = choose(taken, id, &candidates, &route.arms);
             out.push((shape.kind(), declined));
         }

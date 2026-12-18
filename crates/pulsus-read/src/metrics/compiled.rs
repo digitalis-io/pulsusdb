@@ -5,7 +5,6 @@
 //! ([`WholeRequest`]); its key, its plan facts and every evaluation of it
 //! read that one compile.
 
-use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use pulsus_model::Tenant;
@@ -56,6 +55,8 @@ pub(super) struct Front<'q> {
     /// compile was asked to serve (`MemoryMode::Serve`).
     pub serving: Option<&'q Arc<RecentRoute>>,
     pub planned: Result<Planned, ReadError>,
+    /// Issue #989 step 6.3c: the request's tenant, until `compile` takes it.
+    pub tenant: &'q Tenant,
 }
 
 /// The one plan of an evaluated grid and the routing inputs read with it.
@@ -64,7 +65,7 @@ pub(super) struct Planned {
     pub plan: QueryPlan,
     /// The plan's facts, computed the first time they are asked for, or
     /// carried from the whole request that computed them.
-    facts: OnceCell<PlanFacts>,
+    facts: OnceLock<PlanFacts>,
     /// The whole request's level-list read; `None` with no levels.
     pub levels: Option<Arc<Levels>>,
     /// The request's kind, as `Front.kind`: stage R reads it.
@@ -92,16 +93,25 @@ pub(super) struct CompiledQuery<'q> {
     /// The planned plan: the routing-off view (D9).
     pub raw_plan: QueryPlan,
     /// `raw_plan`'s facts, carried from [`Planned`].
-    facts: OnceCell<PlanFacts>,
+    facts: OnceLock<PlanFacts>,
     /// `raw_plan`, rounded or ranged at the lattice by stage R.
     pub plan: QueryPlan,
     pub route: Route,
+    /// Issue #989 step 6.3c: the request's tenant, from the `Front`; every
+    /// statement of the request renders it.
+    tenant: &'q Tenant,
 }
 
 impl CompiledQuery<'_> {
     /// `raw_plan`'s facts, computed at most once.
     pub(super) fn facts(&self) -> PlanFacts {
         *self.facts.get_or_init(|| plan_facts_of(&self.raw_plan))
+    }
+
+    /// Issue #989 step 6.3c: the request's tenant, the one every
+    /// statement after `compile` reads.
+    pub(super) fn tenant(&self) -> &Tenant {
+        self.tenant
     }
 }
 
@@ -250,7 +260,7 @@ impl MetricsEngine {
         };
         let front = self.compile_front(tenant, expr, whole, grid, self.memory_mode(None));
         let (result, annotations) = self
-            .query_inner_facts(tenant, front, None, Some(&mut facts))
+            .query_inner_facts(front, None, Some(&mut facts))
             .await?;
         Ok((result, annotations, facts))
     }
@@ -272,7 +282,7 @@ impl MetricsEngine {
             stats,
         });
         let front = self.compile_front(tenant, expr, whole, grid, mode);
-        self.explain_only_front(tenant, front).await
+        self.explain_only_front(front).await
     }
 
     /// The first pass of `grid` of `whole`: its plan, the routing inputs
@@ -280,7 +290,7 @@ impl MetricsEngine {
     /// whole request's when `grid` is the whole request, else `grid`'s own.
     pub(super) fn compile_front<'q>(
         &'q self,
-        tenant: &Tenant,
+        tenant: &'q Tenant,
         expr: &Expr,
         whole: &WholeRequest,
         grid: &'q MetricQueryParams,
@@ -304,6 +314,7 @@ impl MetricsEngine {
             memory,
             serving,
             planned,
+            tenant,
         }
     }
 
@@ -326,7 +337,7 @@ impl MetricsEngine {
         });
         Planned {
             plan,
-            facts: facts.map_or_else(OnceCell::new, OnceCell::from),
+            facts: facts.map_or_else(OnceLock::new, OnceLock::from),
             levels,
             kind,
             width,
@@ -396,11 +407,12 @@ impl MetricsEngine {
     pub(super) fn compile<'q>(
         &self,
         grid: &'q MetricQueryParams,
+        tenant: &'q Tenant,
         planned: Planned,
     ) -> CompiledQuery<'q> {
         let now_ms = self.now_ms();
         let mut plan = planned.plan.clone();
-        let route = super::route::decide(
+        let route = crate::metrics::route::decide(
             &planned,
             grid,
             &mut plan,
@@ -414,6 +426,7 @@ impl MetricsEngine {
             facts: planned.facts,
             plan,
             route,
+            tenant,
         }
     }
 
@@ -436,7 +449,7 @@ pub(crate) mod plan_probe {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// A source file's product text: every `#[cfg(test)]` module left out
     /// (a declaration's line, or an inline module's lines to its closing
     /// brace), wherever it sits in the file; comment lines left out.
@@ -474,6 +487,56 @@ mod tests {
             out.push(line);
         }
         out
+    }
+
+    /// Tests only (issue #989 step 6.3c): an instant grid at 0, for a test's
+    /// compiled query.
+    pub(crate) static TEST_GRID: super::MetricQueryParams = super::MetricQueryParams {
+        start_ms: 0,
+        end_ms: 0,
+        step_ms: 0,
+        peer_view: None,
+    };
+
+    /// Tests only (issue #989 step 6.3c): `m` over `grid`, compiled for
+    /// `tenant` with no levels, for a test that calls a function after
+    /// `compile` directly.
+    pub(crate) fn compiled_for<'q>(
+        grid: &'q super::MetricQueryParams,
+        tenant: &'q super::Tenant,
+    ) -> super::CompiledQuery<'q> {
+        let expr = pulsus_promql::parse("m").expect("parses");
+        let plan = pulsus_promql::plan(&expr, grid.plan_params(false, 300_000)).expect("plans");
+        let planned = super::Planned {
+            plan,
+            facts: super::OnceLock::new(),
+            levels: None,
+            kind: super::Kind::of(grid.step_ms),
+            width: None,
+            grid_routing: None,
+        };
+        let mut plan = planned.plan.clone();
+        let route = crate::metrics::route::decide(&planned, grid, &mut plan, false, 300_000);
+        super::CompiledQuery {
+            grid,
+            now_ms: grid.end_ms,
+            raw_plan: planned.plan,
+            facts: planned.facts,
+            plan,
+            route,
+            tenant,
+        }
+    }
+
+    /// **T63c-4** (issue #989 step 6.3c): a borrowed compiled query can move
+    /// between threads, so a read that holds it across an await is `Send`.
+    /// A compile-time check: this test builds only if it holds.
+    #[test]
+    fn t63c_4_a_compiled_query_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let t = super::Tenant::from_header(None, false).expect("the empty tenant");
+        let cq = compiled_for(&TEST_GRID, &t);
+        assert_send(&cq);
     }
 
     /// `src` cut at its first `#[cfg(test)]` line followed by a `mod` line.

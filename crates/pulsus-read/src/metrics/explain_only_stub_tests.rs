@@ -3120,31 +3120,42 @@ mod split_lookup {
         let (plan, mut series) = e.series_for_plan(&t, &expr, &p).await.expect("stage S");
         let mut got = Vec::new();
         for (id, sel) in plan.selectors.iter().enumerate() {
-            got.push(match e.take_series(&t, &mut series, id, sel, window) {
-                Ok(Taken::Concrete { series, name }) => {
-                    format!("concrete {name} {:?}", series.naming_listed_len())
-                }
-                Ok(Taken::Excluded) => "excluded".to_string(),
-                Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
-                    format!("index {cap} {}", ids_sql == S3_12_IDS)
-                }
-                Ok(Taken::Groups(g)) => {
-                    let ids: Vec<(String, Vec<String>)> = g
-                        .groups()
-                        .iter()
-                        .map(|grp| {
-                            let fps = grp
-                                .series
-                                .iter()
-                                .map(|(fp, _)| fp.sql_literal().to_string())
-                                .collect();
-                            (grp.metric_name.clone(), fps)
-                        })
-                        .collect();
-                    format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
-                }
-                Err(err) => format!("error {err:?}"),
-            });
+            got.push(
+                match e.take_series(
+                    &crate::metrics::compiled::tests::compiled_for(
+                        &crate::metrics::compiled::tests::TEST_GRID,
+                        &t,
+                    ),
+                    &mut series,
+                    id,
+                    sel,
+                    window,
+                ) {
+                    Ok(Taken::Concrete { series, name }) => {
+                        format!("concrete {name} {:?}", series.naming_listed_len())
+                    }
+                    Ok(Taken::Excluded) => "excluded".to_string(),
+                    Ok(Taken::ByIndex(ByIndex { ids_sql, cap })) => {
+                        format!("index {cap} {}", ids_sql == S3_12_IDS)
+                    }
+                    Ok(Taken::Groups(g)) => {
+                        let ids: Vec<(String, Vec<String>)> = g
+                            .groups()
+                            .iter()
+                            .map(|grp| {
+                                let fps = grp
+                                    .series
+                                    .iter()
+                                    .map(|(fp, _)| fp.sql_literal().to_string())
+                                    .collect();
+                                (grp.metric_name.clone(), fps)
+                            })
+                            .collect();
+                        format!("groups {} {} {ids:?}", g.series_len(), g.names_len())
+                    }
+                    Err(err) => format!("error {err:?}"),
+                },
+            );
         }
         assert_eq!(
             got,
@@ -3158,7 +3169,16 @@ mod split_lookup {
         );
         let bad = pulsus_promql::parse(r#"{__name__="m",__name__=~"[a--b]"}"#).expect("parses");
         let (plan, mut series) = e.series_for_plan(&t, &bad, &p).await.expect("stage S");
-        match e.take_series(&t, &mut series, 0, &plan.selectors[0], window) {
+        match e.take_series(
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &t,
+            ),
+            &mut series,
+            0,
+            &plan.selectors[0],
+            window,
+        ) {
             Err(crate::ReadError::Promql(pulsus_promql::PromqlError::InvalidRegexMatcher {
                 detail,
             })) => assert_eq!(detail, BAD_RANGE),
@@ -3424,7 +3444,7 @@ mod split_lookup {
             &p,
             super::super::compiled::MemoryMode::Serve(&route),
         );
-        let _ = e.query_inner_facts(&t, front, None, None).await;
+        let _ = e.query_inner_facts(front, None, None).await;
         assert_eq!(route.outcome_total(Outcome::Resolution), 1);
         assert_eq!(e.recent_outcome(), Some(Outcome::Resolution));
         assert!(!since(&a, before).is_empty(), "the storage path ran");
@@ -4883,7 +4903,16 @@ mod shapes {
             end_ms: T,
         };
         let taken = e
-            .take_series(&tenant(), &mut series, 0, &plan.selectors[0], window)
+            .take_series(
+                &crate::metrics::compiled::tests::compiled_for(
+                    &crate::metrics::compiled::tests::TEST_GRID,
+                    &tenant(),
+                ),
+                &mut series,
+                0,
+                &plan.selectors[0],
+                window,
+            )
             .expect("taken");
         assert!(matches!(taken, Taken::Groups(_)), "the cache's groups");
         let groups = choose(taken, 0, &owners, &arms);
@@ -5111,4 +5140,75 @@ mod exemplar_settings {
             ("transfer_overflow_mode", "throw"),
         ],
     ];
+}
+
+/// **T63c-2** (issue #989 step 6.3c): the request's tenant goes from the
+/// `Front` to the compiled query, and through the production path every
+/// withheld statement of C1 cases 1, 8 (a filled range) and 14 (a lookup,
+/// then a level push) in tenant `t2` reads it; case 8 keeps its filled
+/// range's read grid (`720000 AS grid_step`, `11 AS grid_n`). The shared
+/// build marker's `org_id = ''` is no request data and is left out.
+#[tokio::test(flavor = "multi_thread")]
+async fn t63c_2_the_compiled_query_carries_the_requests_tenant() {
+    use super::compiled::{Front, MemoryMode};
+    use super::compiler_baseline_tests::{case_engine, cases, tenant};
+    use super::render::tenancy::SHARED_MARKERS;
+    let t2 = tenant("t2");
+    let org = regex::Regex::new(r"org_id = '([^']*)'").expect("a pattern");
+    let mut failures = Vec::new();
+    for id in ["1", "8", "14"] {
+        let case = cases().into_iter().find(|c| c.id == id).expect("a C1 case");
+        let (_a, _b, e) = case_engine(&case, "t2").await;
+        let expr = pulsus_promql::parse(case.q).expect("parses");
+        // The handoff: a `Front` for `t2` gives a compiled query for `t2`.
+        let whole = e.compile_whole(&expr, &case.p);
+        let front = e.compile_front(&t2, &expr, &whole, &case.p, MemoryMode::Off);
+        let Front {
+            grid,
+            tenant,
+            planned,
+            ..
+        } = front;
+        let cq = e.compile(grid, tenant, planned.expect("the case plans"));
+        if cq.tenant().as_str() != "t2" {
+            failures.push(format!(
+                "case {id}: the compiled query's tenant is {:?}",
+                cq.tenant().as_str()
+            ));
+        }
+        // End to end, through `query_inner_facts`.
+        let answer = e
+            .query_explain_only_whole(
+                &t2,
+                &expr,
+                &e.compile_whole(&expr, &case.p),
+                &case.p,
+                None,
+                false,
+            )
+            .await
+            .expect("an explain-only answer");
+        if answer.statements.is_empty() {
+            failures.push(format!("case {id}: no statement"));
+        }
+        for s in &answer.statements {
+            let data = s.sql.replace(SHARED_MARKERS, "");
+            let orgs: Vec<&str> = org
+                .captures_iter(&data)
+                .map(|c| c.get(1).expect("the literal").as_str())
+                .collect();
+            if orgs.is_empty() || orgs.iter().any(|o| *o != "t2") {
+                failures.push(format!("case {id}: a statement reads tenants {orgs:?}"));
+            }
+        }
+        if id == "8"
+            && !answer
+                .statements
+                .iter()
+                .any(|s| s.sql.contains("720000 AS grid_step") && s.sql.contains("11 AS grid_n"))
+        {
+            failures.push("case 8: the filled range's read grid is gone".to_string());
+        }
+    }
+    assert!(failures.is_empty(), "T63c-2:\n{}", failures.join("\n"));
 }
