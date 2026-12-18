@@ -916,7 +916,7 @@ pub fn push_from_mem(
 
 /// Issue #989 step 5.1: what a range row is, by its key: one of the four
 /// sentinels, or a value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeClass {
     /// P3-cut: a level statement's carrier, the built point its scan saw.
     Built(i64),
@@ -930,17 +930,23 @@ pub enum RangeClass {
 
 /// A range row's class, by its key, in the order `push_plain` tested them.
 pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    if is_built_sentinel(&row.gid) {
+    class_of_key(&row.gid, row.agg)
+}
+
+/// The one reading of a row's key into its class, for a range row and a
+/// keyed statement's sentinel arm alike.
+fn class_of_key(gid: &[(String, String)], agg: Option<f64>) -> RangeClass {
+    if is_built_sentinel(gid) {
         // A point in milliseconds, written as a whole Float64.
-        RangeClass::Built(row.agg.unwrap_or(0.0) as i64)
-    } else if is_histogram_sentinel(&row.gid) {
+        RangeClass::Built(agg.unwrap_or(0.0) as i64)
+    } else if is_histogram_sentinel(gid) {
         RangeClass::HistSentinel
-    } else if is_hist_n_sentinel(&row.gid) {
+    } else if is_hist_n_sentinel(gid) {
         RangeClass::HistNSentinel
-    } else if is_series_sentinel(&row.gid) {
+    } else if is_series_sentinel(gid) {
         // A count, so whole and non-negative.
-        RangeClass::SeriesSentinel(row.agg.unwrap_or(0.0) as u64)
-    } else if is_match_sentinel(&row.gid) {
+        RangeClass::SeriesSentinel(agg.unwrap_or(0.0) as u64)
+    } else if is_match_sentinel(gid) {
         RangeClass::MatchSentinel
     } else {
         RangeClass::Value
@@ -954,11 +960,10 @@ pub enum KeyedClass {
     Key,
     /// Arm 0: a data cell.
     Cell,
-    /// P3-cut: the carrier, a sentinel arm keyed
-    /// [`super::render::grouped::BUILT_SENTINEL_KEY`], read as a plain row.
-    Carrier,
-    /// Any other arm: a sentinel, read as a plain row.
-    Plain,
+    /// Any other arm: a sentinel, read as a plain row of the class its key
+    /// gives (P3-cut: the carrier is [`RangeClass::Built`]), decided here
+    /// once and carried to [`RangeRows::push_plain_as`].
+    Plain(RangeClass),
 }
 
 /// A keyed row's class, by its arm.
@@ -966,8 +971,7 @@ pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
     match row.arm {
         2 => KeyedClass::Key,
         0 => KeyedClass::Cell,
-        _ if is_built_sentinel(&row.gid) => KeyedClass::Carrier,
-        _ => KeyedClass::Plain,
+        _ => KeyedClass::Plain(class_of_key(&row.gid, row.agg)),
     }
 }
 
@@ -1078,13 +1082,14 @@ impl RangeRows {
                 }),
                 None => self.null_agg = true,
             },
-            KeyedClass::Carrier | KeyedClass::Plain => {
-                self.push_plain(super::grouped_rows::RangeAggRow {
+            KeyedClass::Plain(class) => self.push_plain_as(
+                super::grouped_rows::RangeAggRow {
                     gid: row.gid,
                     gi: row.gi,
                     agg: row.agg,
-                })
-            }
+                },
+                class,
+            ),
         }
     }
 

@@ -315,7 +315,10 @@ impl Metered for KeyedAggRow {
             ChargeRule::KeyedValues => {
                 use super::grouped::KeyedClass;
                 let class = super::grouped::keyed_class(self);
-                if !matches!(class, KeyedClass::Key | KeyedClass::Carrier) {
+                if !matches!(
+                    class,
+                    KeyedClass::Key | KeyedClass::Plain(super::grouped::RangeClass::Built(_))
+                ) {
                     meter
                         .budget
                         .charge_one()
@@ -677,6 +680,8 @@ mod tests {
             "routed_is_hist_n",
             "keyed_class",
             "range_class",
+            // P3-cut: the one reading of a key, under both classifiers.
+            "class_of_key",
             "paired_is_hist",
         ];
         let tests = [
@@ -687,6 +692,8 @@ mod tests {
             "is_histogram_sentinel(",
             "is_hist_n_sentinel(",
             "is_match_sentinel(",
+            // P3-cut: the carrier is classified once, here.
+            "is_built_sentinel(",
         ];
         for (name, lines) in &files {
             let owners = blocks(lines, &fn_named(CLASSIFIERS));
@@ -991,13 +998,17 @@ mod tests {
         let rows = vec![keyed(0), keyed(1), keyed(2)];
         assert_eq!(
             rows.iter().map(keyed_class).collect::<Vec<_>>(),
-            vec![KeyedClass::Cell, KeyedClass::Plain, KeyedClass::Key]
+            vec![
+                KeyedClass::Cell,
+                KeyedClass::Plain(RangeClass::HistNSentinel),
+                KeyedClass::Key
+            ]
         );
         assert_eq!(
             takes(ChargeRule::KeyedValues, &rows),
             vec![
                 (KeyedClass::Cell, 1),
-                (KeyedClass::Plain, 1),
+                (KeyedClass::Plain(RangeClass::HistNSentinel), 1),
                 (KeyedClass::Key, 0)
             ]
         );

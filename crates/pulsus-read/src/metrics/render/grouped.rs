@@ -4584,11 +4584,19 @@ UNION ALL
                     lv.then(|| level(built)),
                 )
             };
+            // On a range grid the second side's window starts earlier than
+            // the first's, so each side's own start is told apart.
             let n = |lv: bool| {
                 side(
                     "n_total",
                     SideSeries::Ids { ids: n_ids },
-                    lv.then(|| level(built)),
+                    lv.then(|| LevelRead {
+                        served: (
+                            if built { T_PCUT_3_N_LO } else { T11_WINDOW.0 },
+                            T11_WINDOW.1,
+                        ),
+                        ..level(built)
+                    }),
                 )
             };
             let spec = MatchSpec {
@@ -4642,6 +4650,30 @@ UNION ALL
         out
     }
 
+    /// T-Pcut-3: the second side's window start on a range grid, 4 minutes
+    /// before the first's.
+    const T_PCUT_3_N_LO: i64 = T11_WINDOW.0 - 240_000;
+
+    /// T-Pcut-3: which of a statement's sides carry, `(first, second)`, by
+    /// its label.
+    fn t_pcut_3_carriers(label: &str) -> (usize, usize) {
+        if !label.starts_with("range ") {
+            return (0, 0);
+        }
+        if label.starts_with("range level ") {
+            return (1, 0);
+        }
+        let sides = label
+            .split_once(" join ")
+            .or_else(|| label.split_once(" match "))
+            .map(|(_, rest)| rest)
+            .unwrap_or("");
+        (
+            usize::from(sides.starts_with("level,")),
+            usize::from(sides.starts_with("raw, level") || sides.starts_with("level, level")),
+        )
+    }
+
     /// The base's (b26d5c50) text of each T-Pcut-3 statement that carries
     /// no point, by the first 16 hex digits of its sha256.
     const T_PCUT_3_BASE: &[(&str, &str)] = &[
@@ -4678,11 +4710,21 @@ UNION ALL
         let lo = t11_level().served.0;
         // The scan names each row's shard `shard`.
         let point = built_point_sql("shard", "t_end", 2, lo);
+        let n_point = built_point_sql("shard", "t_end", 2, T_PCUT_3_N_LO);
         let mut failures = Vec::new();
         let mut digests = Vec::new();
         for (label, sql, carried) in t_pcut_3_statements() {
+            let (m_c, n_c) = t_pcut_3_carriers(&label);
             if carried > 0 {
-                if point.is_empty() || sql.matches(point.as_str()).count() != carried {
+                // Each carrying side's built point over its own window start.
+                if sql.matches(point.as_str()).count() != m_c
+                    || sql.matches(n_point.as_str()).count() != n_c
+                {
+                    failures.push(format!(
+                        "{label}: a side's built point over another's start"
+                    ));
+                }
+                if point.is_empty() || m_c + n_c != carried {
                     failures.push(format!(
                         "{label}: the built point {} times, want {carried}",
                         if point.is_empty() {
@@ -4714,7 +4756,8 @@ UNION ALL
                 // r6: a two-sided carrier takes each carrying side's window
                 // start where that side saw no run row.
                 if (label.contains(" join ") || label.contains(" match "))
-                    && sql.matches(&format!("toFloat64({lo})")).count() != carried
+                    && (sql.matches(&format!("toFloat64({lo})")).count() != m_c
+                        || sql.matches(&format!("toFloat64({T_PCUT_3_N_LO})")).count() != n_c)
                 {
                     failures.push(format!("{label}: a carrying side without its window start"));
                 }
