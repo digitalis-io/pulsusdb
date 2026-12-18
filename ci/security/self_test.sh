@@ -27,7 +27,7 @@ acc "$today" "$(date -u -d "+30 days" +%F)" live.toml; acc 2026-01-01 2026-01-02
 expect advisory-planted fail RUSTSEC-2026-0592 -- deny "$tmp/vuln" "$repo/security/accepted.toml" advisories
 expect advisory-twin pass "" -- deny "$tmp/fixed" "$repo/security/accepted.toml" advisories
 expect accepted-in-force pass "" -- deny "$tmp/vuln" "$tmp/live.toml" advisories
-expect accepted-expired fail RUSTSEC-2026-0592 -- deny "$tmp/vuln" "$tmp/expired.toml" advisories
+expect accepted-expired fail "ID: RUSTSEC-2026-0592" -- deny "$tmp/vuln" "$tmp/expired.toml" advisories
 # Rust licences: a path dependency under GPL-2.0-only
 mkdir -p "$tmp/gpl/src"; : > "$tmp/gpl/src/lib.rs"
 printf '[package]\nname = "gpl"\nversion = "0.1.0"\nedition = "2021"\nlicense = "GPL-2.0-only"\npublish = false\n' > "$tmp/gpl/Cargo.toml"
