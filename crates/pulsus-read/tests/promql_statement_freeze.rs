@@ -118,7 +118,7 @@ use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
 use pulsus_read::metrics::grouped::Grid;
 use pulsus_read::metrics::matcher::DataWindow;
-use pulsus_read::metrics::{MetricsConfig, grouped, grouped_sql, sample_sql, sql as metrics_sql};
+use pulsus_read::metrics::{MetricsConfig, grouped, render};
 
 /// The marker the writer emits before every statement, and the prefix the
 /// live corpus check splits on (issue #549).
@@ -315,7 +315,7 @@ fn render() -> String {
                         "-- pushed op={:?} func={:?} grouping={:?}\n",
                         shape.op, shape.func, shape.grouping
                     ));
-                    let ids_sql = metrics_sql::historical_series_subquery(
+                    let ids_sql = render::series::historical_series_subquery(
                         &no_tenant(),
                         "metric_series",
                         "metric_labels",
@@ -328,7 +328,7 @@ fn render() -> String {
                     );
                     emit(
                         &mut out,
-                        &grouped_sql::range_aggregate_fetch(
+                        &render::grouped::range_aggregate_fetch(
                             &no_tenant(),
                             SAMPLES,
                             HIST,
@@ -349,7 +349,7 @@ fn render() -> String {
                     out.push_str(&format!("-- grouped op={:?} gids={GIDS:?}\n", shape.op));
                     emit(
                         &mut out,
-                        &grouped_sql::grouped_fetch(
+                        &render::grouped::grouped_fetch(
                             &no_tenant(),
                             SAMPLES,
                             HIST,
@@ -365,23 +365,29 @@ fn render() -> String {
                 (_, Some(_)) => {
                     emit(
                         &mut out,
-                        &sample_sql::sample_fetch(&no_tenant(), SAMPLES, &fps(), lo, hi),
+                        &render::sample::sample_fetch(&no_tenant(), SAMPLES, &fps(), lo, hi),
                     );
                     emit(
                         &mut out,
-                        &sample_sql::hist_sample_fetch(&no_tenant(), HIST, &fps(), lo, hi),
+                        &render::sample::hist_sample_fetch(&no_tenant(), HIST, &fps(), lo, hi),
                     );
                 }
                 (_, None) => {
                     emit(
                         &mut out,
-                        &sample_sql::sample_fetch_multi(&no_tenant(), SAMPLES, &fps(), lo, hi)
+                        &render::sample::sample_fetch_multi(&no_tenant(), SAMPLES, &fps(), lo, hi)
                             .expect("fits"),
                     );
                     emit(
                         &mut out,
-                        &sample_sql::hist_sample_fetch_multi(&no_tenant(), HIST, &fps(), lo, hi)
-                            .expect("fits"),
+                        &render::sample::hist_sample_fetch_multi(
+                            &no_tenant(),
+                            HIST,
+                            &fps(),
+                            lo,
+                            hi,
+                        )
+                        .expect("fits"),
                     );
                 }
             }
@@ -514,7 +520,7 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         .and_then(std::path::Path::parent)
         .expect("workspace root");
     let schemas = std::fs::read_to_string(root.join("docs/schemas.md")).expect("read schemas.md");
-    let rendered = grouped_sql::grouped_fetch(
+    let rendered = render::grouped::grouped_fetch(
         &no_tenant(),
         SAMPLES,
         HIST,

@@ -375,7 +375,7 @@ impl MetricsEngine {
                 .remove(&id)
                 .expect("a refused slot keeps its refusal")),
             Some(Slot::Index) => Ok(Taken::ByIndex(ByIndex {
-                ids_sql: super::sql::nameless_ids_query(
+                ids_sql: super::render::series::nameless_ids_query(
                     tenant,
                     self.series_tables(),
                     &sel.matchers,
@@ -984,7 +984,7 @@ mod tests {
                 ));
             }
         }
-        let names = file("names.rs");
+        let names = file("render/names.rs");
         let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
             .map_or(&[][..], |at| block(names, at));
         if count(side_form, "LEVEL_IDS_KNOWN_ABOVE") != 1 {

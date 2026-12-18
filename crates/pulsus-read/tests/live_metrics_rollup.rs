@@ -8467,13 +8467,13 @@ fn t1_render(
 ) -> String {
     use pulsus_model::{Fingerprint, FpLiteral, LabelSet};
     use pulsus_read::metrics::grouped::{Grid, PushedRangeFn, RangeAggOp};
-    use pulsus_read::metrics::grouped_sql::{
+    use pulsus_read::metrics::render::grouped::{
         BuiltCut, Counts, LevelRead, SideSeries, SideSql, level_aggregate_fetch, level_members,
         members_known,
     };
-    use pulsus_read::metrics::names::Set;
-    use pulsus_read::metrics::rollup::hist_part;
-    use pulsus_read::metrics::sample_sql::render_fingerprint_list;
+    use pulsus_read::metrics::render::names::Set;
+    use pulsus_read::metrics::render::routed::hist_part;
+    use pulsus_read::metrics::render::sample::render_fingerprint_list;
     let list_of = |s: &[(u128, LabelSet)]| {
         let lits: Vec<FpLiteral> = s
             .iter()
@@ -8641,7 +8641,7 @@ async fn t1a_the_cap_judges_the_statement_sent() {
             .iter()
             .map(|(fp, _)| pulsus_model::Fingerprint::from_raw(*fp).sql_literal())
             .collect();
-        pulsus_read::metrics::sample_sql::render_fingerprint_list(&lits)
+        pulsus_read::metrics::render::sample::render_fingerprint_list(&lits)
     };
     assert!(v_list.len() >= T1_CAP, "v983's IDs: {}", v_list.len());
     assert!(t1_len(&v_once) >= T1_CAP);

@@ -732,7 +732,7 @@ fn check_d8_the_like_renderer_states_its_pruning_residual() {
 /// `ch_regex_anchored_checked` and holds no capability at all.
 ///
 /// Issue #315 moved the entry from `metrics/sql.rs` to
-/// `metrics/series_where.rs`. The replaced row pinned `sql.rs` at
+/// `metrics/render/series_where.rs`. The replaced row pinned `sql.rs` at
 /// `(4, 2)`: 4 production spellings — the `Re`/`Nre` arms of its two
 /// predicate renderers, `matcher_predicate` and `metric_name_predicate` —
 /// plus 2 in its tests. This table pins the single production call inside
@@ -742,7 +742,7 @@ fn check_d8_the_like_renderer_states_its_pruning_residual() {
 #[test]
 fn check_d7_exemption_call_sites_match_the_committed_table() {
     let cases = [(
-        "src/metrics/series_where.rs",
+        "src/metrics/render/series_where.rs",
         "ch_regex_anchored_promql_re2(",
         1,
         0,
@@ -755,14 +755,16 @@ fn check_d7_exemption_call_sites_match_the_committed_table() {
     // series_where.rs, so the aliased call this census cannot see fails
     // to compile — `E0624` — from sql.rs and every other module alike
     // (series_where.rs's module doc carries the measured battery).
-    assert_eq!(
-        read("src/metrics/sql.rs")
-            .matches("ch_regex_anchored_promql_re2(")
-            .count(),
-        0,
-        "src/metrics/sql.rs must reach the escaper only through \
-         series_where.rs's sealed renderer"
-    );
+    for builders in ["src/metrics/sql.rs", "src/metrics/render/series.rs"] {
+        assert_eq!(
+            read(builders)
+                .matches("ch_regex_anchored_promql_re2(")
+                .count(),
+            0,
+            "{builders} must reach the escaper only through \
+             series_where.rs's sealed renderer"
+        );
+    }
     for (rel, needle, want_prod, want_test) in cases {
         let text = read(rel);
         let split = text.find("mod tests {").unwrap_or(text.len());
@@ -2128,7 +2130,7 @@ const MATCH_RENDER_INVENTORY: &[(&str, usize)] = &[
     // adds four to `series_where.rs`, in U2's expectations of statement 1
     // whole: the probe line and the label-values regex in each.
     // Issue #989 step 6.1: 28 of them are T6-4's pinned statement texts.
-    ("pulsus-read/src/metrics/series_where.rs", 59),
+    ("pulsus-read/src/metrics/render/series_where.rs", 59),
     ("pulsus-read/src/metrics/sql.rs", 24),
     // Issue #821: the catalogue reads' legacy label-name rule, in the label
     // names and series statements and their two test expectations. A fixed
@@ -2822,7 +2824,7 @@ fn normalize_signature(sig: &str) -> String {
 /// invoked here expands here, so the expansion reaches the private field.
 /// **Compiled and confirmed** (issue #286 plan review round 2). This is a
 /// known limit of a text census, not an oversight, and it is the same
-/// residual `metrics/series_where.rs:34-42` records from #315's round 9.
+/// residual `metrics/render/series_where.rs:34-42` records from #315's round 9.
 /// `check_h_self_test_detects_every_known_bypass_shape` holds that shape as a
 /// fixture and asserts it is NOT caught, so the blind spot cannot quietly
 /// change.

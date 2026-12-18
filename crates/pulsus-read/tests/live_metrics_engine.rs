@@ -13,7 +13,7 @@
 //! contract (both selectors of a binop query issue their fetches before
 //! either completes). Pure, DB-free coverage (exact-semantics goldens,
 //! SQL-plan snapshots) lives in `pulsus-promql`'s own test suite and
-//! `src/metrics/{sample_sql,sql}.rs`.
+//! `src/metrics/{render/sample,render/series,sql}.rs`.
 //!
 //! To run these:
 //!
@@ -2634,7 +2634,7 @@ async fn discovery_endpoints_honor_the_query_window_and_include_name() {
 /// which ACCEPTS `\p{Alphabetic}` (a Unicode property RE2 has no table
 /// for) — asserted below, so the premise of this test cannot rot
 /// silently. The pattern therefore reaches ClickHouse *by design* (RE2
-/// is the authority — `metrics::series_where`'s `PromqlRe2Fallback` exemption),
+/// is the authority — `metrics::render::series_where`'s `PromqlRe2Fallback` exemption),
 /// and before this fix ClickHouse's `Code: 427 CANNOT_COMPILE_REGEXP`
 /// came back as a bare `ReadError::Clickhouse` → **500 `internal`**.
 ///

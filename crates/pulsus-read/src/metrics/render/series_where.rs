@@ -97,7 +97,7 @@
 //! | attempted spelling | rustc |
 //! |---|---|
 //! | `anchored_re2_literal(..)`, `matcher_regex_literal(..)`, `predicate(..)` — unqualified | `E0425` cannot find function in this scope |
-//! | `crate::metrics::series_where::predicate(..)` — fully qualified | `E0603` private function |
+//! | `crate::metrics::render::series_where::predicate(..)` — fully qualified | `E0603` private function |
 //! | `SeriesWhere { activity: … }` (struct literal) | `E0451` private field |
 //! | `w.activity` (field access) | `E0616` private field |
 //! | `PromqlRe2Fallback::new()` — including under a `use … as` alias | `E0624` private associated function |
@@ -142,8 +142,8 @@
 use crate::logql::escape::{ch_regex_anchored_promql_re2, ch_string};
 use pulsus_model::LabelMatcher as Matcher;
 
-use super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
-use super::{TenantLit, sql_text, table_read};
+use super::super::matcher::{DataWindow, LabelMatcher, MatchOp, matches_empty};
+use super::tenancy::{TenantLit, sql_text, table_read};
 use pulsus_model::Tenant;
 
 /// Capability token (issue #240). Possession proves the caller is on the
@@ -183,11 +183,11 @@ impl PromqlRe2Fallback {
 /// added without the build failing here — the same "adding a variant
 /// breaks the build" property the `MatchOp` arms already carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum MatcherTarget {
+pub(in crate::metrics) enum MatcherTarget {
     /// Ordinary label matchers, read out of the lookup row's canonical JSON
     /// (`metric_labels`, one row per series, issue #623).
     /// `JSONExtractString` returns `''` for a missing key, which is
-    /// Prometheus's absent-label rule and matches `super::labels`'
+    /// Prometheus's absent-label rule and matches `super::super::labels`'
     /// in-process `""` — load-bearing for the cache-vs-SQL differential.
     Labels,
     /// `__name__` matchers, which address the lookup's **`metric_name`
@@ -205,11 +205,11 @@ pub(super) enum MatcherTarget {
 /// lookup, and the label index with its values table. Both index tables are
 /// `None` where a read must not use them; the index route needs both.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct SeriesTables<'a> {
-    pub(super) series: &'a str,
-    pub(super) labels: &'a str,
-    pub(super) label_index: Option<&'a str>,
-    pub(super) label_values: Option<&'a str>,
+pub(in crate::metrics) struct SeriesTables<'a> {
+    pub(in crate::metrics) series: &'a str,
+    pub(in crate::metrics) labels: &'a str,
+    pub(in crate::metrics) label_index: Option<&'a str>,
+    pub(in crate::metrics) label_values: Option<&'a str>,
 }
 
 /// What a series read matches on the lookup table (issue #623): the
@@ -218,10 +218,10 @@ pub(super) struct SeriesTables<'a> {
 /// matchers. Every one of them runs on the lookup; the activity table
 /// answers only the window.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Lookup<'a> {
-    pub(super) scope: &'a [String],
-    pub(super) name_matchers: &'a [LabelMatcher],
-    pub(super) matchers: &'a [LabelMatcher],
+pub(in crate::metrics) struct Lookup<'a> {
+    pub(in crate::metrics) scope: &'a [String],
+    pub(in crate::metrics) name_matchers: &'a [LabelMatcher],
+    pub(in crate::metrics) matchers: &'a [LabelMatcher],
 }
 
 /// A series read's window on the activity table and its matchers on the
@@ -247,7 +247,7 @@ pub(super) struct Lookup<'a> {
 /// therefore carries one `0 * match('', <pattern>) = 0` line per regex
 /// matcher, over a **constant** subject, which ClickHouse folds during
 /// query analysis, before a single part is read: a pattern RE2 refuses
-/// raises `Code: 427 CANNOT_COMPILE_REGEXP` there, and [`super::dispatch`]
+/// raises `Code: 427 CANNOT_COMPILE_REGEXP` there, and [`super::super::dispatch`]
 /// classifies it into the same 400 the row predicate would have produced.
 /// The patterns themselves run on the lookup rows, inside the activity
 /// read's `fingerprint IN` set, so no activity row evaluates a regex.
@@ -257,7 +257,7 @@ pub(super) struct Lookup<'a> {
 /// FIRST invalid pattern is the one reported, matching upstream's own
 /// order and issue #316's in-process `first_invalid_regex_detail`.
 #[derive(Debug)]
-pub(super) struct SeriesWhere {
+pub(in crate::metrics) struct SeriesWhere {
     /// The activity read's conditions after `WHERE`: the day range, the
     /// probe lines and the hour mask, one per line, unindented.
     activity: Vec<String>,
@@ -279,7 +279,11 @@ impl SeriesWhere {
     /// Renders `window` as the activity read's day range and hour mask, the
     /// compile probe for every regex in `lookup`, and `lookup`'s
     /// predicates.
-    pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {
+    pub(in crate::metrics) fn activity(
+        tenant: &Tenant,
+        window: DataWindow,
+        lookup: Lookup<'_>,
+    ) -> Self {
         let (first, _) = day_and_hour(window.start_ms);
         let (last, _) = day_and_hour(window.end_ms);
         let lit = TenantLit::of(tenant);
@@ -335,7 +339,7 @@ impl SeriesWhere {
     /// Statement 1's `FROM … WHERE …`: the activity rows in the window
     /// whose IDs the lookup predicates select. A builder prepends its own
     /// projection.
-    pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {
+    pub(in crate::metrics) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {
         self.activity_read(t, "")
     }
 
@@ -344,7 +348,7 @@ impl SeriesWhere {
     /// argument of one scalar subquery, so a statement that nests this
     /// text several times matches labels once, on the server that received
     /// it; the activity read around it runs wherever the statement reads.
-    pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {
+    pub(in crate::metrics) fn ids(&self, t: SeriesTables<'_>) -> String {
         let (mut lines, set) = self.activity_parts(t, "");
         lines.insert(0, "SELECT fingerprint".to_string());
         if let Some(set) = set {
@@ -362,7 +366,7 @@ impl SeriesWhere {
     /// Statement 2 whole: each series the lookup predicates select whose
     /// ID the activity read finds in the window, with its own name and
     /// labels, once.
-    pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {
+    pub(in crate::metrics) fn with_labels(&self, t: SeriesTables<'_>) -> String {
         let r = table_read(t.labels, None, &self.lit);
         // On the index route the ID set decides every matcher, so the
         // outer read repeats none of them.
@@ -397,7 +401,7 @@ impl SeriesWhere {
 
     /// Issue #635: the distinct label keys of the series this read selects,
     /// from the label index.
-    pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {
+    pub(in crate::metrics) fn label_keys(&self, t: SeriesTables<'_>) -> String {
         let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
         sql_text(format_args!(
             "SELECT DISTINCT key\n\
@@ -416,7 +420,7 @@ impl SeriesWhere {
 
     /// Issue #635: the distinct values of `key` over the series this read
     /// selects, from the label index.
-    pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {
+    pub(in crate::metrics) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {
         let r = table_read(t.label_index.unwrap_or_default(), None, &self.lit);
         sql_text(format_args!(
             "SELECT DISTINCT value\n\
@@ -645,7 +649,7 @@ fn matcher_regex_literal(m: &LabelMatcher) -> Option<String> {
 }
 
 /// One matcher, against whichever column `target` names. Label keys are
-/// always string literals (see `super::sql`'s escaping table) — never
+/// always string literals (see `super::super::sql`'s escaping table) — never
 /// `ch_ident`, which is reserved for trusted schema identifiers.
 fn predicate(m: &LabelMatcher, target: MatcherTarget) -> String {
     let column = match target {
@@ -975,23 +979,23 @@ mod tests {
             declared("pub"),
             [
                 "pub(crate) struct PromqlRe2Fallback(());",
-                "pub(super) enum MatcherTarget {",
-                "pub(super) struct SeriesTables<'a> {",
-                "pub(super) series: &'a str,",
-                "pub(super) labels: &'a str,",
-                "pub(super) label_index: Option<&'a str>,",
-                "pub(super) label_values: Option<&'a str>,",
-                "pub(super) struct Lookup<'a> {",
-                "pub(super) scope: &'a [String],",
-                "pub(super) name_matchers: &'a [LabelMatcher],",
-                "pub(super) matchers: &'a [LabelMatcher],",
-                "pub(super) struct SeriesWhere {",
-                "pub(super) fn activity(tenant: &Tenant, window: DataWindow, lookup: Lookup<'_>) -> Self {",
-                "pub(super) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn ids(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
-                "pub(super) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) enum MatcherTarget {",
+                "pub(in crate::metrics) struct SeriesTables<'a> {",
+                "pub(in crate::metrics) series: &'a str,",
+                "pub(in crate::metrics) labels: &'a str,",
+                "pub(in crate::metrics) label_index: Option<&'a str>,",
+                "pub(in crate::metrics) label_values: Option<&'a str>,",
+                "pub(in crate::metrics) struct Lookup<'a> {",
+                "pub(in crate::metrics) scope: &'a [String],",
+                "pub(in crate::metrics) name_matchers: &'a [LabelMatcher],",
+                "pub(in crate::metrics) matchers: &'a [LabelMatcher],",
+                "pub(in crate::metrics) struct SeriesWhere {",
+                "pub(in crate::metrics) fn activity(",
+                "pub(in crate::metrics) fn ids_from_where(&self, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn ids(&self, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn with_labels(&self, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn label_keys(&self, t: SeriesTables<'_>) -> String {",
+                "pub(in crate::metrics) fn label_values(&self, key: &str, t: SeriesTables<'_>) -> String {",
                 "pub(crate) fn profile_series(t: &Tenant, w: DataWindow, from: &str, ms: &[LabelMatcher]) -> String {",
                 "pub(crate) fn profile_series_where(t: &Tenant, w: DataWindow, f: &str, ms: &[Matcher]) -> String {",
                 "pub(crate) fn profile_service_terms(ms: &[Matcher]) -> String {",

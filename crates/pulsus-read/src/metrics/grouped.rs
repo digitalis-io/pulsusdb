@@ -52,7 +52,7 @@
 //!
 //! Shape A (issue #579 part 3): the statement computes each series' group
 //! key from its stored labels, by `group_key_of`'s rule
-//! ([`super::grouped_sql::group_key_expression`]), and each row carries
+//! ([`super::render::grouped::group_key_expression`]), and each row carries
 //! its group's labels, so no ID list reaches the statement whatever the
 //! series count.
 //!
@@ -438,7 +438,7 @@ pub fn node_verdicts(
     arms: &HashMap<SelectorId, Arm>,
 ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
     // The flag is read HERE and nowhere else in this module or in
-    // `grouped_sql`.
+    // `render::grouped`.
     if !cfg.grouped_push {
         return Vec::new();
     }
@@ -838,19 +838,19 @@ pub fn decide_range(shape: &RangeShape) -> RangePush {
 
 /// Issue #579 part 3: whether a shape-A row is the sentinel that counts
 /// the window's histogram samples — the one key no series' labels make,
-/// [`super::grouped_sql::HISTOGRAM_SENTINEL_KEY`].
+/// [`super::render::grouped::HISTOGRAM_SENTINEL_KEY`].
 pub fn is_histogram_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v.is_empty())
 }
 
 /// Issue #810 (D9): whether a row carries `hist_n`,
-/// [`super::grouped_sql::HIST_N_SENTINEL_KEY`].
+/// [`super::render::grouped::HIST_N_SENTINEL_KEY`].
 pub fn is_hist_n_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "hist_n")
 }
 
 /// Issue #904 part 6: whether a shape-A row carries a statement-R-fed
-/// statement's series count, [`super::grouped_sql::SERIES_SENTINEL_KEY`].
+/// statement's series count, [`super::render::grouped::SERIES_SENTINEL_KEY`].
 pub fn is_series_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "series")
 }
@@ -963,7 +963,7 @@ pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
 }
 
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
-/// [`super::grouped_sql::MATCH_SENTINEL_KEY`].
+/// [`super::render::grouped::MATCH_SENTINEL_KEY`].
 pub fn is_match_sentinel(gid: &[(String, String)]) -> bool {
     matches!(gid, [(k, v)] if k.is_empty() && v == "match")
 }

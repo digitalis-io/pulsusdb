@@ -160,7 +160,7 @@ impl ChError {
     /// 0. Reading it out of that text is **not possible soundly**: the result
     /// bytes are tenant data, and the exception's own description echoes the
     /// failing SQL — including tenant regexes that `pulsus-read` renders into
-    /// `match()` (`metrics::series_where`, `logql::plan`). Both halves can
+    /// `match()` (`metrics::render::series_where`, `logql::plan`). Both halves can
     /// therefore contain a forged `Code: N. DB::Exception:`, so a
     /// first-occurrence rule loses to the result bytes and a last-occurrence
     /// rule loses to the description. Measured, both ways, on 26.3.17.110.
@@ -535,7 +535,7 @@ mod tests {
     /// The other forgery channel, and the one that killed every text rule:
     /// ClickHouse echoes the failing SQL into the exception description, and
     /// `pulsus-read` renders tenant regexes into `match()` predicates
-    /// (`metrics::series_where`, `logql::plan`), so a tenant string lands
+    /// (`metrics::render::series_where`, `logql::plan`), so a tenant string lands
     /// AFTER the server's own code. Reading byte 0 ignores it.
     ///
     /// Verbatim 489-byte body measured on 24.8.14.39 — the HTTP 500 arm,

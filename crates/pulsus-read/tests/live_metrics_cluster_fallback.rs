@@ -27,9 +27,9 @@ use pulsus_clickhouse::{
 };
 use pulsus_model::ACTIVITY_BUCKET_MS;
 use pulsus_promql::parser::parse;
+use pulsus_read::metrics::render::sample::sample_fetch_subquery;
+use pulsus_read::metrics::render::series::historical_series_subquery;
 use pulsus_read::metrics::sample_rows::SampleRow;
-use pulsus_read::metrics::sample_sql::sample_fetch_subquery;
-use pulsus_read::metrics::sql::historical_series_subquery;
 use pulsus_read::{
     DataWindow, ExplainStage, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig,
     MetricsEngine, PlanExplain, QueryResult, ReadError, Resolution, SeriesResolver,
@@ -736,10 +736,11 @@ async fn label_reads_are_shard_local_and_answer_each_series_once() {
         ..named.clone()
     };
     let (series, labels) = ("metric_series_dist", "metric_labels_dist");
+    use pulsus_read::metrics::render::series;
     use pulsus_read::metrics::sql;
     let subquery =
         historical_series_subquery(&no_tenant(), series, labels, metric_name, window, &matchers);
-    let resolution = sql::historical_resolution_query(
+    let resolution = series::historical_resolution_query(
         &no_tenant(),
         series,
         labels,

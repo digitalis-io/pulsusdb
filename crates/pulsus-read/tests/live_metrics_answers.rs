@@ -53,7 +53,7 @@
 //!   +-------------------------------+                  +--------------------------+
 //!   | side A -- the read path       |                  | side B -- no read path   |
 //!   |  LabelCache::resolve_labelled |                  |  its own matcher code    |
-//!   |  sample_sql::sample_fetch*    |                  |                          |
+//!   |  render::sample::sample_fetch*|                  |                          |
 //!   |  ChClient fetch, RowBinary    |                  |   (no SQL, no database)  |
 //!   |  group_rows / merge_series    |                  |                          |
 //!   |  value_to_query_result        |                  |                          |
@@ -96,7 +96,7 @@
 //! * **A fetch window that is too *wide*.** The in-memory side is given
 //!   every sample the fixture declares, so extra fetched rows change no
 //!   answer. It costs bytes, not correctness. The statement-text tests in
-//!   `metrics::sample_sql` guard the window expression, including the
+//!   `metrics::render::sample` guard the window expression, including the
 //!   lower bound's inclusivity, which no answer can see at all: the
 //!   evaluator's lookback is left-open over the same instant, so a sample
 //!   exactly on the bound is discarded whichever way the SQL reads.
@@ -312,7 +312,7 @@ fn expected_histogram() -> FloatHistogram {
 /// raising the threshold fails the build rather than silently removing
 /// this suite's chunk coverage.
 const _: () = assert!(
-    501 > pulsus_read::metrics::sample_sql::CHUNK_THRESHOLD,
+    501 > pulsus_read::metrics::render::sample::CHUNK_THRESHOLD,
     "the chunked fixture no longer spans two chunks: raise its series count above CHUNK_THRESHOLD"
 );
 

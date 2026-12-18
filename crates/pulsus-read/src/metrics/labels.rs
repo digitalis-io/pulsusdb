@@ -752,7 +752,7 @@ fn sql_fallback_sql(
     window: DataWindow,
     matchers: &[LabelMatcher],
 ) -> String {
-    super::sql::historical_series_subquery(
+    super::render::series::historical_series_subquery(
         tenant,
         &config.series_table,
         &config.labels_table,

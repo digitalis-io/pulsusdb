@@ -317,8 +317,9 @@ mod split_lookup {
     }
 
     fn paired_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str =
-            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        let h: &'static str = Box::leak(
+            format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
+        );
         vec![
             ("arm", "UInt8"),
             ("fingerprint", "UInt128"),
@@ -431,7 +432,7 @@ mod split_lookup {
             start_ms: T - 30 * HOUR - 300_000,
             end_ms: T,
         };
-        let s1 = super::super::exec::split_lookup_query(
+        let s1 = super::super::render::series::split_lookup_query(
             &t,
             "metric_series",
             "metric_labels",
@@ -1455,8 +1456,9 @@ mod split_lookup {
 
     /// A routed statement's header, `RoutedRow`'s columns.
     fn routed_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str =
-            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE).into_boxed_str());
+        let h: &'static str = Box::leak(
+            format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
+        );
         vec![
             ("arm", "UInt8"),
             ("fingerprint", "UInt128"),
@@ -1936,8 +1938,9 @@ mod split_lookup {
 
     /// A labelled statement's header, `LabelledPairedRow`'s columns.
     fn labelled_header() -> Vec<(&'static str, &'static str)> {
-        let h: &'static str =
-            Box::leak(format!("Array({})", super::super::rollup::HIST_TUPLE_L).into_boxed_str());
+        let h: &'static str = Box::leak(
+            format!("Array({})", super::super::render::routed::HIST_TUPLE_L).into_boxed_str(),
+        );
         vec![
             ("arm", "UInt8"),
             ("fingerprint", "UInt128"),
@@ -3487,13 +3490,13 @@ mod level_ids {
 
     use super::super::compiled::WholeRequest;
     use super::super::exec::{MetricQueryParams, MetricsEngine};
-    use super::super::grouped_sql::members_probe;
     use super::super::labels::LabelCache;
     use super::super::pass_failure_tests::{cache_config, stub_client};
     use super::super::promql_label_index::LabelIndex;
     use super::super::read_cache_stub_tests::metrics_config;
+    use super::super::render::grouped::members_probe;
+    use super::super::render::sample;
     use super::super::rollup::{Level, LevelSlot, Levels, slot_probe};
-    use super::super::sample_sql;
     use super::super::stub_server::{Mode, StubServer};
     use super::T;
 
@@ -3575,7 +3578,7 @@ mod level_ids {
         let fps: Vec<_> = (1..=n)
             .map(|i| Fingerprint::from_raw(FP + i as u128).sql_literal())
             .collect();
-        sample_sql::render_fingerprint_list(&fps)
+        sample::render_fingerprint_list(&fps)
     }
 
     /// **E1**: the listed route at 256 and 257 series; at 256 the level

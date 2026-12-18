@@ -70,7 +70,7 @@ body are why:
   first-occurrence rule returns the forgery.
 - **The exception description echoes the failing SQL**, and `pulsus-read`
   renders tenant regexes into `match()` predicates
-  (`crates/pulsus-read/src/metrics/series_where.rs`,
+  (`crates/pulsus-read/src/metrics/render/series_where.rs`,
   `crates/pulsus-read/src/logql/plan.rs`). So a last-occurrence rule returns
   the forgery too. Measured: a tenant literal in `match()` plus a late
   `intDiv` failure gave a real code of 153 and a parsed code of 210 — and 210

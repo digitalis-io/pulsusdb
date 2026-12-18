@@ -6,7 +6,7 @@ use std::fmt;
 
 use pulsus_model::FpLiteral;
 
-use super::grouped_sql::SideSeries;
+use super::grouped::SideSeries;
 
 /// The statement's array of its side's IDs (issue #983).
 pub const LEVEL_IDS: &str = "level_ids";
@@ -658,7 +658,7 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for (name, text) in product() {
-            if name == "names.rs" || name == "series_where.rs" {
+            if name == "render/names.rs" || name == "render/series_where.rs" {
                 continue;
             }
             let exempt: Vec<(usize, usize)> = if name == "sql.rs" {
@@ -744,7 +744,7 @@ mod tests {
 
     /// **T62-4**: the side's form is read, never re-derived: exec.rs holds
     /// no `ids_once()`, `MemberForm`, `member_form`, `sql_series(` or
-    /// `LEVEL_IDS_KNOWN_ABOVE`, and grouped_sql.rs no `fn filter(`.
+    /// `LEVEL_IDS_KNOWN_ABOVE`, and render/grouped.rs no `fn filter(`.
     #[test]
     fn t62_4_no_consumer_re_derives_the_form() {
         let files = product();
@@ -762,11 +762,43 @@ mod tests {
             ("exec.rs", "member_form"),
             ("exec.rs", "sql_series("),
             ("exec.rs", "LEVEL_IDS_KNOWN_ABOVE"),
-            ("grouped_sql.rs", "fn filter("),
+            ("render/grouped.rs", "fn filter("),
+            // Step 6.3b: exec.rs's statement items moved here.
+            ("render/sample.rs", "ids_once()"),
+            ("render/sample.rs", "MemberForm"),
+            ("render/sample.rs", "member_form"),
+            ("render/sample.rs", "sql_series("),
+            ("render/sample.rs", "LEVEL_IDS_KNOWN_ABOVE"),
+            ("render/series.rs", "ids_once()"),
+            ("render/series.rs", "MemberForm"),
+            ("render/series.rs", "member_form"),
+            ("render/series.rs", "sql_series("),
+            ("render/series.rs", "LEVEL_IDS_KNOWN_ABOVE"),
         ] {
             let n = file(name).matches(token).count();
             if n != 0 {
                 failures.push(format!("{name}: `{token}` {n}"));
+            }
+        }
+        // Review r3 note 1: and exec.rs's `shard_expr`, now in
+        // render/routed.rs.
+        let routed = file("render/routed.rs");
+        let shard: String = fn_spans(routed, "shard_expr")
+            .into_iter()
+            .map(|(a, b)| &routed[a..b])
+            .collect();
+        if shard.is_empty() {
+            failures.push("render/routed.rs: no `fn shard_expr`".to_string());
+        }
+        for token in [
+            "ids_once()",
+            "MemberForm",
+            "member_form",
+            "sql_series(",
+            "LEVEL_IDS_KNOWN_ABOVE",
+        ] {
+            if shard.contains(token) {
+                failures.push(format!("render/routed.rs: `{token}` in `shard_expr`"));
             }
         }
         assert!(failures.is_empty(), "T62-4:\n{}", failures.join("\n"));
