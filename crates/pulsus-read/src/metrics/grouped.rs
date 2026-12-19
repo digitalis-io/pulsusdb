@@ -111,6 +111,27 @@ use pulsus_promql::{
 use super::exec::MetricsConfig;
 use pulsus_model::{Fingerprint, LabelSet};
 
+/// P4r: how a range run statement turns its members' readings into runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunForm {
+    /// Each reading copied onto every chart point it covers, then grouped
+    /// per point: any group size.
+    PerPoint,
+    /// One row a reading that reaches a chart point, equal neighbours
+    /// merged per group: every group has exactly one member.
+    PerSeries,
+}
+
+impl RunForm {
+    /// The one decision of a run statement's form: `PerSeries` when every
+    /// one of `groups` holds exactly one of `members`.
+    pub fn of(members: usize, groups: usize) -> Self {
+        // Stub (tests commit): always today's form.
+        let _ = (members, groups);
+        RunForm::PerPoint
+    }
+}
+
 /// The four aggregations that are exactly reproducible in a statement
 /// with no runtime condition.
 ///
@@ -240,6 +261,13 @@ pub struct GroupedPush {
     pub grid: Grid,
     pub expr_pos: usize,
     pub instant: bool,
+}
+
+impl GroupedPush {
+    /// P4r: this node's run statement form, by [`RunForm::of`].
+    pub fn run_form(&self) -> RunForm {
+        RunForm::of(self.fingerprints.len(), self.groups.len())
+    }
 }
 
 /// Issue #904: past this many series × steps a node listing more than
@@ -2105,6 +2133,20 @@ mod tests {
             expr_pos: 7,
             instant,
         }
+    }
+
+    /// **T-P4r-1**: a run statement is per series exactly when every group
+    /// has one member; a push decides by its own members and groups.
+    #[test]
+    fn t_p4r_1_one_member_a_group_reads_per_series() {
+        assert_eq!(
+            [RunForm::of(3, 3), RunForm::of(3, 2), RunForm::of(0, 0)],
+            [RunForm::PerSeries, RunForm::PerPoint, RunForm::PerPoint]
+        );
+        let mut push = push_of(GroupedOp::Max, 3, 10, false);
+        push.fingerprints = (1..=3u128).map(Fingerprint::from_raw).collect();
+        push.gids = vec![0, 1, 2];
+        assert_eq!(push.run_form(), RunForm::PerSeries);
     }
 
     /// The one fixed histogram shape these tests need — a value, not a
