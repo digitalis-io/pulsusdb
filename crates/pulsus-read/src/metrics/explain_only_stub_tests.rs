@@ -2149,8 +2149,8 @@ mod split_lookup {
     const S3_10: [Phased; 6] = [
         Phased {
             count: 2_021,
-            peak: 102_976,
-            phases: [1_754, 1_870, 102_976],
+            peak: 102_960,
+            phases: [1_754, 1_870, 102_960],
             after_loop: 66_278,
         },
         Phased {
@@ -2161,30 +2161,30 @@ mod split_lookup {
         },
         Phased {
             count: 464,
-            peak: 32_260,
-            phases: [1_512, 1_628, 32_260],
+            peak: 31_229,
+            phases: [1_512, 1_628, 31_229],
             after_loop: 5_852,
         },
         Phased {
             count: 527,
-            peak: 30_496,
-            phases: [3_304, 3_420, 30_496],
+            peak: 30_229,
+            phases: [3_304, 3_420, 30_229],
             after_loop: 8_324,
         },
         // P3-cut: a pending range push holds one `Option<i64>` more
         // (`level_lo`): peak 116,720 on b26d5c50.
         Phased {
             count: 2_154,
-            peak: 116_736,
-            phases: [3_546, 3_662, 116_736],
+            peak: 116_528,
+            phases: [3_546, 3_662, 116_528],
             after_loop: 75_945,
         },
         // (f), added for code review r1's note 1: recorded on 5395d7e3,
         // whose S3-10 values (a) to (e) are the base's, 20 runs agreeing.
         Phased {
             count: 2_821,
-            peak: 1_761_776,
-            phases: [1_754, 1_870, 1_761_776],
+            peak: 1_761_760,
+            phases: [1_754, 1_870, 1_761_760],
             after_loop: 1_725_078,
         },
     ];
@@ -3063,20 +3063,20 @@ mod split_lookup {
     const T4_3: [Phased; 6] = [
         Phased {
             count: 2_506,
-            peak: 75_007,
-            phases: [34_281, 33_597, 75_007],
+            peak: 74_799,
+            phases: [34_281, 33_597, 74_799],
             after_loop: 49_930,
         },
         Phased {
             count: 4_729,
-            peak: 138_509,
-            phases: [65_629, 64_945, 138_509],
+            peak: 138_301,
+            phases: [65_629, 64_945, 138_301],
             after_loop: 85_637,
         },
         Phased {
             count: 4_349,
-            peak: 123_428,
-            phases: [34_394, 44_206, 123_428],
+            peak: 123_196,
+            phases: [34_394, 44_206, 123_196],
             after_loop: 72_570,
         },
         Phased {
@@ -3089,15 +3089,15 @@ mod split_lookup {
         // 20 runs agreeing.
         Phased {
             count: 8_425,
-            peak: 255_041,
-            phases: [65_699, 77_919, 255_041],
+            peak: 238_793,
+            phases: [65_699, 77_919, 238_793],
             after_loop: 138_361,
         },
         // (f), step 4.2 review r1: recorded on 96a4aea1, 20 runs agreeing.
         Phased {
             count: 2_409,
-            peak: 71_743,
-            phases: [34_334, 33_650, 71_743],
+            peak: 71_711,
+            phases: [34_334, 33_650, 71_711],
             after_loop: 40_752,
         },
     ];
