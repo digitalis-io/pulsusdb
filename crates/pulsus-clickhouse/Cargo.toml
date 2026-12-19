@@ -38,5 +38,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 pulsus-config = { path = "../pulsus-config" }
 # Issue #790: test-only — the TLS tests make their certificates with
 # `rcgen` and serve them over loopback with `tokio-rustls`.
-rcgen = "0.13"
+rcgen = "0.14"
 tokio-rustls.workspace = true

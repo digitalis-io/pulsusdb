@@ -144,7 +144,7 @@ snap.workspace = true
 # `tls.rs` loader unit tests and `tests/tls_live.rs` — no private key is
 # ever committed to this (public) repo, and generated material never
 # expires under CI's clock.
-rcgen = "0.13"
+rcgen = "0.14"
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the issue
 # #174 accept-error backoff test in `tls.rs` (the pulsus-write precedent).
 tokio = { workspace = true, features = ["test-util"] }
