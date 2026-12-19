@@ -478,6 +478,7 @@ pub(in crate::metrics) fn grouped(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    form: super::grouped::RunForm,
 ) -> Statement {
     let sql = grouped::grouped_fetch(
         cq.tenant(),
@@ -489,6 +490,7 @@ pub(in crate::metrics) fn grouped(
         lower_excl_ms,
         upper_incl_ms,
         op,
+        form,
     );
     built(
         cq,
@@ -1006,9 +1008,31 @@ mod tests {
         );
         row(
             "grouped",
-            grouped(&cq, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
+            grouped(
+                &cq,
+                "s",
+                "h",
+                &lits,
+                &[1, 2],
+                grid(),
+                1,
+                2,
+                GroupedOp::Max,
+                crate::metrics::grouped::RunForm::PerPoint,
+            ),
             (Samples, Some(ChargeRule::Every), one(Array), List),
-            grouped::grouped_fetch(&t, "s", "h", &lits, &[1, 2], grid(), 1, 2, GroupedOp::Max),
+            grouped::grouped_fetch(
+                &t,
+                "s",
+                "h",
+                &lits,
+                &[1, 2],
+                grid(),
+                1,
+                2,
+                GroupedOp::Max,
+                crate::metrics::grouped::RunForm::PerPoint,
+            ),
         );
         row(
             "grouped_by_mem",
@@ -1845,7 +1869,18 @@ mod tests {
                 ] {
                     put(
                         format!("grouped {op:?}"),
-                        grouped(&cq, s, h, &three, &[0, 0, 1], grid, lo, hi, op),
+                        grouped(
+                            &cq,
+                            s,
+                            h,
+                            &three,
+                            &[0, 0, 1],
+                            grid,
+                            lo,
+                            hi,
+                            op,
+                            crate::metrics::grouped::RunForm::PerPoint,
+                        ),
                     );
                     for (gn, gr) in &groupings {
                         for name_in_key in [false, true] {

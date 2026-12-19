@@ -60,7 +60,7 @@ use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, ChRow, Idempotency, Que
 use pulsus_model::{ACTIVITY_BUCKET_MS, Fingerprint, FpLiteral, STALE_NAN_BITS};
 use pulsus_promql::DEFAULT_LOOKBACK_MS;
 use pulsus_promql::parser::parse;
-use pulsus_read::metrics::grouped::{Grid, GroupedOp};
+use pulsus_read::metrics::grouped::{Grid, GroupedOp, RunForm};
 use pulsus_read::metrics::render::{grouped, sample};
 use pulsus_read::{
     HistOrFloat, LabelCache, LabelCacheConfig, MetricQueryParams, MetricsConfig, MetricsEngine,
@@ -1241,6 +1241,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
                 case.lower_excl_ms,
                 case.upper_incl_ms,
                 op,
+                RunForm::of(gids.len(), keys.len()),
             );
             let pushed = h
                 .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
@@ -1285,6 +1286,7 @@ async fn pushed_rows_never_exceed_twice_the_raw_rows() {
             case.lower_excl_ms,
             case.upper_incl_ms,
             GroupedOp::Max,
+            RunForm::PerPoint,
         );
         let raw_sql = sample::sample_fetch(
             &no_tenant(),
@@ -1747,6 +1749,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
+        RunForm::PerPoint,
     );
     let first_charge = h
         .count(&format!("SELECT toUInt64(count()) AS n FROM (\n{sql}\n)"))
@@ -1791,6 +1794,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
         params.start_ms - DEFAULT_LOOKBACK_MS,
         params.end_ms,
         GroupedOp::Max,
+        RunForm::PerPoint,
     );
     const ROWS: u64 = 50_000;
     for (rows, light_ok, heavy_ok) in [
@@ -2008,6 +2012,7 @@ async fn the_grouped_fps_array_types_as_uint128_and_maps_each_boundary_value() {
         1_782_907_200_000,
         1_782_907_230_000,
         GroupedOp::Max,
+        RunForm::PerPoint,
     );
     assert!(
         statement.contains(&format!("{rendered} AS fps")),
@@ -2235,4 +2240,232 @@ async fn group_stages_equal_their_folds() {
 #[allow(dead_code)]
 fn no_tenant() -> pulsus_model::Tenant {
     pulsus_model::Tenant::from_header(None, false).expect("no header is the empty tenant")
+}
+
+// ---------------------------------------------------------------- P4r
+
+/// A `max` or `min` run row as the statement returns it.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct P4rFlagged {
+    gid: u32,
+    gi_start: u32,
+    gi_end: u32,
+    agg: f64,
+    flags: u8,
+}
+
+/// A `count` or `group` run row as the statement returns it.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct P4rCounted {
+    gid: u32,
+    gi_start: u32,
+    gi_end: u32,
+    agg: u32,
+}
+
+/// One run row as the comparison reads it: `agg` by its bits (a count as
+/// its value), `flags` 0 for `count` and `group`, which return none.
+#[derive(Debug, Clone, PartialEq)]
+struct P4rRun {
+    gid: u32,
+    gi_start: u32,
+    gi_end: u32,
+    bits: u64,
+    flags: u8,
+}
+
+/// P4r's edge fixture (plan-P4r §3.1): 40 series, eight kinds, each in both
+/// tenants (`t2`'s floats doubled), read from three hours before `end`:
+/// constant stretches; 60 s readings with staleness markers; gaps longer
+/// than the lookback; two NaN payloads; runs of `-0.` and `0.`;
+/// histograms with histogram staleness markers; float and histogram
+/// readings in one series; duplicate timestamps. Each kind is read at
+/// readings spaced finer and coarser than the grids, so some readings
+/// reach no chart point.
+fn p4r_land(db: &str, end: i64) -> Vec<String> {
+    let from = end - 3 * 3_600_000;
+    let stale = "reinterpretAsFloat64(toUInt64(9218868437227405314))";
+    // `s` the series (0..40), `k = s % 8` its kind, `n` the reading.
+    let fp = "toUInt128(700000 + s)";
+    let mut out = Vec::new();
+    for (t, org) in ["", "t2"].into_iter().enumerate() {
+        let x = t + 1;
+        let floats = format!(
+            "INSERT INTO {db}.metric_samples (org_id, fingerprint, unix_milli, value) \
+             SELECT '{org}', {fp}, ts, v FROM ( \
+               SELECT s, n, s % 8 AS k, \
+                 toInt64({from}) + toInt64(n) * if(k = 1, 60000, 15000) + (s % 5) * 1000 AS ts, \
+                 multiIf( \
+                   k = 0, toFloat64(intDiv(n, 10) * {x}), \
+                   k = 1, if(n % 7 = 3, {stale}, toFloat64(n * {x})), \
+                   k = 2, toFloat64(n % 4 * {x}), \
+                   k = 3, if(intDiv(n, 6) % 3 = 0, reinterpretAsFloat64(toUInt64(9221120237041090561)), \
+                          if(intDiv(n, 6) % 3 = 1, reinterpretAsFloat64(toUInt64(9221120237041090562)), toFloat64({x}))), \
+                   k = 4, if(intDiv(n, 5) % 2 = 0, -0., 0.), \
+                   k = 6, toFloat64(intDiv(n, 4) * {x}), \
+                   toFloat64((n % 3) * {x})) AS v \
+               FROM (SELECT number AS s FROM numbers(40)) AS a, (SELECT number AS n FROM numbers(720)) AS b \
+               WHERE k != 5 AND NOT (k = 2 AND n % 80 >= 40) AND NOT (k = 6 AND n % 2 = 1) \
+                 AND ts <= {end})"
+        );
+        out.push(floats);
+        // Kind 7: a second reading at the same timestamp.
+        out.push(format!(
+            "INSERT INTO {db}.metric_samples (org_id, fingerprint, unix_milli, value) \
+             SELECT '{org}', {fp}, toInt64({from}) + toInt64(n) * 15000 + (s % 5) * 1000, toFloat64(n % 3 + 10 * {x}) \
+             FROM (SELECT number AS s FROM numbers(40)) AS a, (SELECT number AS n FROM numbers(720)) AS b \
+             WHERE s % 8 = 7 AND n % 9 = 0"
+        ));
+        // Kinds 5 and 6: histograms, kind 5 with histogram staleness markers.
+        out.push(format!(
+            "INSERT INTO {db}.metric_hist_samples (org_id, fingerprint, unix_milli, schema, zero_threshold, zero_count, \
+                count, sum, pos_span_offsets, pos_span_lengths, pos_bucket_deltas, neg_span_offsets, \
+                neg_span_lengths, neg_bucket_deltas, custom_values) \
+             SELECT '{org}', {fp}, toInt64({from}) + toInt64(n) * 15000 + (s % 5) * 1000, 0, 0., 0, 4 + n, \
+                if(s % 8 = 5 AND n % 11 = 4, {stale}, 5. + toFloat64(n)), [0], [3], [1, 1, -1], [], [], [], [] \
+             FROM (SELECT number AS s FROM numbers(40)) AS a, (SELECT number AS n FROM numbers(720)) AS b \
+             WHERE (s % 8 = 5 OR (s % 8 = 6 AND n % 2 = 1)) AND toInt64({from}) + toInt64(n) * 15000 <= {end}"
+        ));
+    }
+    out
+}
+
+/// **T-P4r-4**: on the edge fixture, for each tenant, grid and op, the
+/// per-series statement of 40 one-member groups returns the per-point
+/// statement's rows: the same count and order, `gid`, `gi_start`,
+/// `gi_end`, `agg` by its bits and, for `max` and `min`, `flags`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
+    skip_unless_live!();
+    let db = pulsus_testkit::test_db("pulsus_read_it_grouped_p4r");
+    let bootstrap = ChClient::new(test_config("default"))
+        .await
+        .expect("connect (bootstrap)");
+    init_db(&bootstrap, &db).await;
+    let client = ChClient::new(test_config(&db)).await.expect("connect");
+    let end = (now_ms() / 60_000) * 60_000 - 60_000;
+    for sql in p4r_land(&db, end) {
+        client
+            .execute(&sql, &QuerySettings::new(), Idempotency::NonIdempotent)
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+    }
+    let fps: Vec<FpLiteral> = (0..40u128)
+        .map(|s| Fingerprint::from_raw(700_000 + s).sql_literal())
+        .collect();
+    let gids: Vec<u32> = (0..40).collect();
+    let grid = |start_ms: i64, step_ms: i64, points: u32| Grid {
+        start_ms,
+        step_ms,
+        points,
+        lookback_ms: DEFAULT_LOOKBACK_MS,
+    };
+    let grids = [
+        ("1h at 15s", grid(end - 3_600_000, 15_000, 241)),
+        (
+            "1h at 7s, 3,001 ms off",
+            grid(end - 3_600_000 + 3_001, 7_000, 514),
+        ),
+        ("2h at 60s", grid(end - 7_200_000, 60_000, 121)),
+        ("10m at 1s", grid(end - 600_000, 1_000, 601)),
+    ];
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for (t, org) in ["", "t2"].into_iter().enumerate() {
+        let tenant = if t == 0 {
+            no_tenant()
+        } else {
+            pulsus_model::Tenant::from_header(Some(&http::HeaderValue::from_static("t2")), false)
+                .expect("t2")
+        };
+        for (gn, g) in &grids {
+            let lo = g.start_ms - g.lookback_ms;
+            let hi = g.start_ms + (i64::from(g.points) - 1) * g.step_ms;
+            for op in [
+                GroupedOp::Max,
+                GroupedOp::Min,
+                GroupedOp::Count,
+                GroupedOp::Group,
+            ] {
+                let form = RunForm::of(fps.len(), gids.len());
+                let render = |form| {
+                    grouped::grouped_fetch(
+                        &tenant,
+                        "metric_samples",
+                        "metric_hist_samples",
+                        &fps,
+                        &gids,
+                        *g,
+                        lo,
+                        hi,
+                        op,
+                        form,
+                    )
+                };
+                let (per_series, per_point) = (render(form), render(RunForm::PerPoint));
+                if per_series.contains("arrayJoin(range(") {
+                    failures.push(format!(
+                        "'{org}' {gn} {op:?}: the per-series text copies readings"
+                    ));
+                    continue;
+                }
+                // Each statement's rows as it returns them, in its own
+                // order: `agg` by its bits, `flags` 0 for `count` and
+                // `group`, which return none.
+                let mut rows = Vec::new();
+                for sql in [&per_series, &per_point] {
+                    let got: Vec<P4rRun> = if matches!(op, GroupedOp::Max | GroupedOp::Min) {
+                        let mut stream = client
+                            .query_stream::<P4rFlagged>(sql, &QuerySettings::new())
+                            .await
+                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+                        let mut got = Vec::new();
+                        while let Some(r) = stream.next().await {
+                            let r = r.expect("a run row");
+                            got.push(P4rRun {
+                                gid: r.gid,
+                                gi_start: r.gi_start,
+                                gi_end: r.gi_end,
+                                bits: r.agg.to_bits(),
+                                flags: r.flags,
+                            });
+                        }
+                        got
+                    } else {
+                        let mut stream = client
+                            .query_stream::<P4rCounted>(sql, &QuerySettings::new())
+                            .await
+                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+                        let mut got = Vec::new();
+                        while let Some(r) = stream.next().await {
+                            let r = r.expect("a run row");
+                            got.push(P4rRun {
+                                gid: r.gid,
+                                gi_start: r.gi_start,
+                                gi_end: r.gi_end,
+                                bits: u64::from(r.agg),
+                                flags: 0,
+                            });
+                        }
+                        got
+                    };
+                    rows.push(got);
+                }
+                compared += 1;
+                if rows[0] != rows[1] {
+                    let first = rows[0].iter().zip(&rows[1]).position(|(a, b)| a != b);
+                    failures.push(format!(
+                        "'{org}' {gn} {op:?}: {} rows against {}, first difference at {first:?}",
+                        rows[0].len(),
+                        rows[1].len()
+                    ));
+                } else if rows[0].is_empty() {
+                    failures.push(format!("'{org}' {gn} {op:?}: no rows"));
+                }
+            }
+        }
+    }
+    drop_database(&bootstrap, &db).await;
+    assert_eq!(compared, 32, "T-P4r-4: the comparisons");
+    assert!(failures.is_empty(), "T-P4r-4:\n{}", failures.join("\n"));
 }
