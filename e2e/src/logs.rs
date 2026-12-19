@@ -2761,7 +2761,7 @@ async fn run_sm_case(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use pulsus_model::Fingerprint;
     use std::ops::ControlFlow;
 
@@ -5314,13 +5314,16 @@ mod tests {
     }
 
     /// Reads one full HTTP request off `socket` — headers, then exactly
-    /// `Content-Length` body bytes — without ever writing a response. This
-    /// is the "ingested, then the transport died" fault: from the client's
-    /// perspective the connection was established and the request fully
-    /// sent, but the response read fails, which `classify_push_send`
-    /// classifies as post-connect (issue #105's terminal arm), never a
-    /// safe-to-retry connect failure.
-    async fn read_full_request_then_drop(socket: &mut tokio::net::TcpStream) {
+    /// `Content-Length` body bytes — without writing anything. Every stub
+    /// server reads the request before it answers: a client may refuse a
+    /// response that arrives before its request was sent ("received
+    /// unexpected message from connection"). The ingest-then-drop store
+    /// below calls it and then drops the socket, which is the "ingested,
+    /// then the transport died" fault: the request was fully sent but the
+    /// response read fails, which `classify_push_send` classifies as
+    /// post-connect (issue #105's terminal arm), never a safe-to-retry
+    /// connect failure.
+    pub(crate) async fn read_full_request(socket: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -5352,8 +5355,6 @@ mod tests {
                 Ok(n) => have += n,
             }
         }
-        // Full body read; drop the socket without writing any response —
-        // the deterministic post-ingest transport-death fault.
     }
 
     /// Ingest-then-drop fake store: accepts connections in a LOOP,
@@ -5371,7 +5372,7 @@ mod tests {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
-            read_full_request_then_drop(&mut socket).await;
+            read_full_request(&mut socket).await;
             hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             drop(socket);
         }
@@ -5574,6 +5575,7 @@ mod tests {
             while let Ok((mut socket, _)) = listener.accept().await {
                 let body = body.clone();
                 tokio::spawn(async move {
+                    read_full_request(&mut socket).await;
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len(),
