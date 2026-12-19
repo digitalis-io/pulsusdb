@@ -3,7 +3,7 @@
 # run fetches nothing from a package registry. Its build context is
 # e2e/profileql. Published by .github/workflows/profileql-e2e-images.yml; the e2e
 # stack pins the digest that workflow prints.
-FROM mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579
+FROM mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
 
 WORKDIR /opt/profileql
 COPY package.json package-lock.json ./
