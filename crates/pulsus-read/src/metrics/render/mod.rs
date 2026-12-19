@@ -2241,13 +2241,13 @@ mod tests {
         let texts = [
             (
                 "12j",
-                include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.sql"),
+                include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.txt"),
                 Forms::Two(table, table),
                 Forms::Two(Form::Inline, Form::Inline),
             ),
             (
                 "13p",
-                include_str!("../../../tests/golden/promql_compiler/p3b_13p_table.sql"),
+                include_str!("../../../tests/golden/promql_compiler/p3b_13p_table.txt"),
                 Forms::One(once),
                 Forms::One(Form::Array),
             ),

@@ -1597,7 +1597,7 @@ mod tests {
     /// is one.
     #[test]
     fn t_p3b_6_a_supplied_table_is_no_table_access() {
-        let table = include_str!("../../tests/golden/promql_compiler/p3b_12j_table.sql");
+        let table = include_str!("../../tests/golden/promql_compiler/p3b_12j_table.txt");
         let supplied = ["ids_lhs", "ids_rhs"];
         let lookup = table.replacen(
             "(SELECT fp FROM ids_rhs)",

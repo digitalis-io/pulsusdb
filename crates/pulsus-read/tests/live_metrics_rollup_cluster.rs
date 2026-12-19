@@ -4696,77 +4696,88 @@ struct P3Fx {
     short: Arc<LabelCache>,
 }
 
-/// The three databases, built once per run of the binary.
-async fn p3_databases() -> (i64, [P3Fx; 3]) {
+/// The databases the cases read, each built once per run of the binary:
+/// `main`, `late` and `lag`, in that order, `None` where no case reads it.
+async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
     let end = cc_anchor(
         &ChClient::new(shard1_config("default"))
             .await
             .expect("connect"),
     )
     .await;
+    let readers = |f: Fixture, warm: Option<Arc<LabelCache>>, short: Option<Arc<LabelCache>>| async move {
+        let slot = cc_slot(&f).await;
+        let warm = match warm {
+            Some(w) => w,
+            None => cc_cache(&f, 16 * 24 * HOUR).await,
+        };
+        let short = match short {
+            Some(s) => s,
+            None => cc_cache_at(&f, HOUR, end + MIN).await,
+        };
+        P3Fx {
+            f,
+            slot,
+            warm,
+            short,
+        }
+    };
     // Main: C2's data and `wl_total`.
-    let main = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_main"), end).await;
-    let rows = cc_land(&main).await;
-    let wl = p3_land_wl(&main).await;
-    cc_check_rows(&main, [rows[0] + wl[0], rows[1] + wl[1]]).await;
-    cc_levels(&main).await;
+    let main = if need[0] {
+        let main = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_main"), end).await;
+        let rows = cc_land(&main).await;
+        let wl = p3_land_wl(&main).await;
+        cc_check_rows(&main, [rows[0] + wl[0], rows[1] + wl[1]]).await;
+        cc_levels(&main).await;
+        Some(readers(main, None, None).await)
+    } else {
+        None
+    };
     // Late: `z` lands after the warm cache's pass, before the levels.
-    let late = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_late"), end).await;
-    let rows = cc_land(&late).await;
-    cc_check_rows(&late, rows).await;
-    let late_warm = cc_cache(&late, 16 * 24 * HOUR).await;
-    p3_land_late(&late).await;
-    cc_levels(&late).await;
-    let late_short = cc_cache_at(&late, HOUR, end + MIN).await;
+    let late = if need[1] {
+        let late = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_late"), end).await;
+        let rows = cc_land(&late).await;
+        cc_check_rows(&late, rows).await;
+        let late_warm = cc_cache(&late, 16 * 24 * HOUR).await;
+        p3_land_late(&late).await;
+        cc_levels(&late).await;
+        let late_short = cc_cache_at(&late, HOUR, end + MIN).await;
+        Some(readers(late, Some(late_warm), Some(late_short)).await)
+    } else {
+        None
+    };
     // Lag: the 60 s level, and the 720 s level built from it, stop 48
     // minutes before the end.
-    let lag = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_lag"), end).await;
-    let rows = cc_land(&lag).await;
-    cc_check_rows(&lag, rows).await;
-    build_level_to(&lag, end - 48 * MIN).await;
-    for node in [&lag.shard1, &lag.shard2] {
-        until_idle_on(node, &lag.db, 720).await;
-    }
-    for r in [60, 720] {
-        exec(
-            &lag.shard1b,
-            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", lag.db),
-        )
-        .await;
-    }
-    assert_eq!(
-        pc_newest_run(&lag, 60).await,
-        [end - 48 * MIN; 2],
-        "lag 60 s"
-    );
-    assert_eq!(
-        pc_newest_run(&lag, 720).await,
-        [end - 48 * MIN; 2],
-        "lag 720 s"
-    );
-    let fx = |f: Fixture, slot, warm, short| P3Fx {
-        f,
-        slot,
-        warm,
-        short,
+    let lag = if need[2] {
+        let lag = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_lag"), end).await;
+        let rows = cc_land(&lag).await;
+        cc_check_rows(&lag, rows).await;
+        build_level_to(&lag, end - 48 * MIN).await;
+        for node in [&lag.shard1, &lag.shard2] {
+            until_idle_on(node, &lag.db, 720).await;
+        }
+        for r in [60, 720] {
+            exec(
+                &lag.shard1b,
+                &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", lag.db),
+            )
+            .await;
+        }
+        assert_eq!(
+            pc_newest_run(&lag, 60).await,
+            [end - 48 * MIN; 2],
+            "lag 60 s"
+        );
+        assert_eq!(
+            pc_newest_run(&lag, 720).await,
+            [end - 48 * MIN; 2],
+            "lag 720 s"
+        );
+        Some(readers(lag, None, None).await)
+    } else {
+        None
     };
-    let (main_slot, late_slot, lag_slot) = (
-        cc_slot(&main).await,
-        cc_slot(&late).await,
-        cc_slot(&lag).await,
-    );
-    let main_warm = cc_cache(&main, 16 * 24 * HOUR).await;
-    let main_short = cc_cache_at(&main, HOUR, end + MIN).await;
-    let lag_warm = cc_cache(&lag, 16 * 24 * HOUR).await;
-    let lag_short = cc_cache_at(&lag, HOUR, end + MIN).await;
-    (
-        end,
-        [
-            fx(main, main_slot, main_warm, main_short),
-            fx(late, late_slot, late_warm, late_short),
-            fx(lag, lag_slot, lag_warm, lag_short),
-        ],
-    )
+    (end, [main, late, lag])
 }
 
 /// The first 12 hex digits of `text`'s sha256.
@@ -5036,23 +5047,25 @@ fn p3_rule(d: u64, m: Option<u64>) -> Vec<u64> {
 /// computed cap. In `Reference` mode the rule's sample caps are the run's
 /// own charges; in `Subject` mode the committed base's.
 async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
-    let (end, dbs) = p3_databases().await;
-    let golden = (mode == PcMode::Subject).then(p3_golden);
-    let mut lines = Vec::new();
-    let mut caps = Vec::new();
     // `P3B_ONLY`: a comma-separated list of case ids, to run a part.
     let only: Option<Vec<String>> = std::env::var("P3B_ONLY")
         .ok()
         .map(|s| s.split(',').map(str::to_string).collect());
-    for case in p3_cases(end)
-        .into_iter()
-        .filter(|c| only.as_ref().is_none_or(|o| o.iter().any(|id| id == c.id)))
-    {
+    let chosen = |c: &P3Case| only.as_ref().is_none_or(|o| o.iter().any(|id| id == c.id));
+    let need = [P3Db::Main, P3Db::Late, P3Db::Lag]
+        .map(|db| p3_cases(0).iter().any(|c| c.db == db && chosen(c)));
+    let (end, dbs) = p3_databases(need).await;
+    let golden = (mode == PcMode::Subject).then(p3_golden);
+    let mut lines = Vec::new();
+    let mut caps = Vec::new();
+    for case in p3_cases(end).into_iter().filter(|c| chosen(c)) {
         let fx = match case.db {
             P3Db::Main => &dbs[0],
             P3Db::Late => &dbs[1],
             P3Db::Lag => &dbs[2],
-        };
+        }
+        .as_ref()
+        .expect("the case's database is built");
         let cache = match case.cache {
             P3Cache::Warm => &fx.warm,
             P3Cache::Short => &fx.short,
@@ -5141,7 +5154,7 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             }
         }
     }
-    for fx in &dbs {
+    for fx in dbs.iter().flatten() {
         drop_database(&fx.f.bootstrap, &fx.f.db).await;
     }
     (lines, caps)
@@ -5644,7 +5657,7 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
         let others: Vec<&String> = o.sent.iter().filter(|s| !s.starts_with('T')).collect();
         let kept = others.iter().all(|s| base_sent.contains(&s.as_str()));
         if (o.status.as_str(), o.charge, o.statements) != ("ok", charge, 3)
-            || base.get(3).map(String::as_str) != Some(o.digest.as_str())
+            || base.get(4).map(String::as_str) != Some(o.digest.as_str())
             || declines != 1
             || pieces != 1
             || !tabled
