@@ -105,6 +105,14 @@ impl Sides {
             Sides::Two(sides) => sides,
         }
     }
+
+    /// P3b: the sides in order, to give each its table form.
+    pub(super) fn as_mut_slice(&mut self) -> &mut [PushSide] {
+        match self {
+            Sides::One(side) => std::slice::from_mut(side),
+            Sides::Two(sides) => sides,
+        }
+    }
 }
 
 /// The sides in order, their count exact, so a list collected from them

@@ -4019,14 +4019,16 @@ cut\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
 cut\tc12p5tail\t't2'\tmax_samples 2\tok\n\
 cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n";
 
-/// T-Pcut-6's committed lines.
+/// T-Pcut-6's committed lines. P3b (T-P3b-16): `c12band`'s node, over the
+/// text cap with its fallback in its first form, is pushed with its list as
+/// a table, so its lines are the in-cap push's.
 const PC_BAND_WANT: &str = "\
-full\tc12band\t''\tok\t180\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
-full\tc12band\t''\tmax_samples 180\tok\n\
-full\tc12band\t''\tmax_samples 179\tMetricSamples { cap: 179 }\n\
-full\tc12band\t't2'\tok\t210\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
-full\tc12band\t't2'\tmax_samples 210\tok\n\
-full\tc12band\t't2'\tmax_samples 209\tMetricSamples { cap: 209 }\n\
+full\tc12band\t''\tok\t182\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc12band\t''\tmax_samples 182\tok\n\
+full\tc12band\t''\tmax_samples 181\tMetricSamples { cap: 181 }\n\
+full\tc12band\t't2'\tok\t212\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc12band\t't2'\tmax_samples 212\tok\n\
+full\tc12band\t't2'\tmax_samples 211\tMetricSamples { cap: 211 }\n\
 full\tc12hdrop\t''\tok\t10112\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
 full\tc12hdrop\t''\tmax_samples 10112\tok\n\
 full\tc12hdrop\t''\tmax_samples 10111\tMetricSamples { cap: 10111 }\n\
@@ -4039,12 +4041,12 @@ full\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
 full\tc12htry2\t't2'\tok\t11520\t2\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
 full\tc12htry2\t't2'\tmax_samples 11520\tok\n\
 full\tc12htry2\t't2'\tmax_samples 11519\tMetricSamples { cap: 11519 }\n\
-cut\tc12band\t''\tok\t156\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
-cut\tc12band\t''\tmax_samples 156\tok\n\
-cut\tc12band\t''\tmax_samples 155\tMetricSamples { cap: 155 }\n\
-cut\tc12band\t't2'\tok\t182\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
-cut\tc12band\t't2'\tmax_samples 182\tok\n\
-cut\tc12band\t't2'\tmax_samples 181\tMetricSamples { cap: 181 }\n\
+cut\tc12band\t''\tok\t158\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc12band\t''\tmax_samples 158\tok\n\
+cut\tc12band\t''\tmax_samples 157\tMetricSamples { cap: 157 }\n\
+cut\tc12band\t't2'\tok\t184\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc12band\t't2'\tmax_samples 184\tok\n\
+cut\tc12band\t't2'\tmax_samples 183\tMetricSamples { cap: 183 }\n\
 cut\tc12hdrop\t''\tok\t10108\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
 cut\tc12hdrop\t''\tmax_samples 10108\tok\n\
 cut\tc12hdrop\t''\tmax_samples 10107\tMetricSamples { cap: 10107 }\n\
@@ -4132,4 +4134,1575 @@ async fn regenerate_p3cut_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
     let (cut, band, instant) = pc_record(PcMode::Reference).await;
     println!("=== cut\n{cut}=== band\n{band}=== instant\n{instant}");
+}
+
+// ===== P3b: a level node over the text cap pushed with external tables ====
+//
+// Issue #989 step P3b (plan-P3b): C2's fixture plus `wl_total` (300
+// series, one 200-character label `p`), a `late` database holding a series
+// landed after the cache's pass and before the levels were built, and a
+// `lag` database whose levels stop 48 minutes before the end. Each case
+// runs at the default cap, at the length of its node's own statement
+// (`len`: the node does not fit, its fallbacks do) and at the caps its test
+// names, both tenants. The expected lines are the base's (b3a34008), in
+// `golden/promql_compiler/p3b_answers.tsv`, written by
+// `regenerate_p3b_lines` on that build and never from the run under test.
+
+/// The database a P3b case reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum P3Db {
+    Main,
+    Late,
+    Lag,
+}
+
+impl P3Db {
+    fn name(self) -> &'static str {
+        match self {
+            P3Db::Main => "c2",
+            P3Db::Late => "late",
+            P3Db::Lag => "lag",
+        }
+    }
+}
+
+/// The label cache a P3b case reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum P3Cache {
+    /// Every series of the window listed.
+    Warm,
+    /// A cache that cannot list the window: each list from a lookup.
+    Short,
+}
+
+/// A statement cap a P3b case runs at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum P3Cap {
+    /// The node statement's own escaped length at the default cap.
+    Len,
+    One,
+    /// The node's statement without the other selectors' parts (try 2),
+    /// as `len` pushes it: its escaped length.
+    NoOthers,
+    /// The float side's fallback with the histogram part, as `len` routes
+    /// it: its escaped length, so the part is dropped and the list kept.
+    HistDrop,
+    /// A cap a tenant.
+    Fixed([u64; 2]),
+}
+
+impl P3Cap {
+    fn label(self) -> &'static str {
+        match self {
+            P3Cap::Len => "len",
+            P3Cap::One => "one",
+            P3Cap::NoOthers => "noothers",
+            P3Cap::HistDrop => "histdrop",
+            P3Cap::Fixed(_) => "fixed",
+        }
+    }
+}
+
+/// What a case's run at a cap is compared with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum P3Want {
+    /// The base at `default`: the node is the base's in-cap push.
+    Default,
+    /// The base at the same cap.
+    Same,
+    /// Its own test's values.
+    Own,
+}
+
+/// The sample caps a case runs at.
+#[derive(Clone, Copy)]
+enum P3Budgets {
+    None,
+    /// T-P3b-12's: `d`, `d − 1` (`d` the base's `default` charge) and,
+    /// where it differs and is at least 2, `m`, `m − 1` (`m` its `len`
+    /// charge), at `default` and at `len`.
+    Rule,
+    /// These, a tenant, at `default` and at each other cap.
+    Listed([&'static [u64]; 2]),
+}
+
+struct P3Case {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    db: P3Db,
+    cache: P3Cache,
+    caps: Vec<(P3Cap, P3Want)>,
+    budgets: P3Budgets,
+    /// A text the node's statement holds, where the request pushes another.
+    node: Option<&'static str>,
+}
+
+/// What one run gave.
+#[derive(Clone, Default)]
+struct P3Out {
+    status: String,
+    charge: u64,
+    statements: usize,
+    series: usize,
+    digest: String,
+    /// The explained run's stage names, a declined node's decline in
+    /// brackets.
+    stages: String,
+    /// Each statement sent: `T` (an external table read), `L` (a level
+    /// read) or `R`, its shape's digest, and its kept settings' digest.
+    sent: Vec<String>,
+    /// The explained run's stages: `(name, statement, note)`.
+    explained: Vec<(String, String, String)>,
+    /// An explain-only run's `undetermined` entries and statements.
+    explain_only: Option<(Vec<String>, Vec<String>)>,
+}
+
+/// One record: the run's key and what it gave.
+struct P3Line {
+    db: &'static str,
+    id: &'static str,
+    cap: &'static str,
+    org: &'static str,
+    budget: Option<u64>,
+    out: P3Out,
+}
+
+impl P3Line {
+    fn key(&self) -> String {
+        p3_key(self.db, self.id, self.cap, self.org, self.budget)
+    }
+
+    fn text(&self) -> String {
+        let o = &self.out;
+        match self.budget {
+            Some(_) => format!("{}\t{}", self.key(), o.status),
+            None => format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                self.key(),
+                o.status,
+                o.charge,
+                o.statements,
+                o.series,
+                o.digest,
+                o.stages,
+                o.sent.join(",")
+            ),
+        }
+    }
+}
+
+fn p3_key(db: &str, id: &str, cap: &str, org: &str, budget: Option<u64>) -> String {
+    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("{db}\t{id}\t{cap}\t'{org}'\t{b}")
+}
+
+/// The committed base lines, by key; each value the line's fields after
+/// the key.
+fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
+    include_str!("golden/promql_compiler/p3b_answers.tsv")
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (
+                f[..5].join("\t"),
+                f[5..].iter().map(|s| s.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// P3b's cases (plan-P3b §3, §4).
+fn p3_cases(end: i64) -> Vec<P3Case> {
+    use P3Cap::{Fixed, HistDrop, Len, NoOthers, One};
+    use P3Want::{Default, Own, Same};
+    let d = || cc_range(end, 48 * HOUR, 12 * MIN);
+    let three = || cc_range(end, 72 * HOUR, 24 * MIN);
+    let two_h = || cc_range(end, 2 * HOUR, MIN);
+    let c = |id, q, p, cache, caps, budgets| P3Case {
+        id,
+        q,
+        p,
+        db: P3Db::Main,
+        cache,
+        caps,
+        budgets,
+        node: None,
+    };
+    let at = |db, case: P3Case| P3Case { db, ..case };
+    let table = || vec![(Len, Default), (One, Same)];
+    let declined = || vec![(Len, Same)];
+    let matrix = || vec![(Len, Default)];
+    use P3Budgets::{Listed, Rule};
+    use P3Cache::{Short, Warm};
+    let s12 = r#"sum by (i) (rate(m_total{job="x"}[12m]))"#;
+    let j12 = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
+    let mut cases = vec![
+        // T-P3b-1, T-P3b-2 and T-P3b-3; 12 and 12j are §3.2's S and FF.
+        c("12", s12, d(), Warm, table(), Rule),
+        c("12j", j12, d(), Warm, table(), Rule),
+        c("14", s12, d(), Short, table(), P3Budgets::None),
+        c(
+            "13p",
+            "sum by (p) (rate(wl_total[24m]))",
+            three(),
+            Warm,
+            table(),
+            P3Budgets::None,
+        ),
+        // T-P3b-2: P3b declines, as the base.
+        c(
+            "13b",
+            "sum by (i) (rate(w_total[24m]))",
+            three(),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "13w",
+            "sum without (i) (rate(w_total[24m]))",
+            three(),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "13q",
+            "sum without (p) (rate(wl_total[24m]))",
+            three(),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "15",
+            "sum(rate(w_total[24m]))",
+            three(),
+            Short,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "27",
+            r#"sum(rate(m_total{job="x"}[3h]))"#,
+            cc_instant(end),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "11",
+            r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "7b",
+            r#"max by (job) (g{job="x"})"#,
+            cc_instant(end),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        c(
+            "12h",
+            r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]))"#,
+            d(),
+            Warm,
+            vec![(Len, Same), (NoOthers, Same)],
+            P3Budgets::None,
+        ),
+        // T-P3b-12: §3.2's rows.
+        c(
+            "FH",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(h[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "HF",
+            r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "HH",
+            "sum(rate(h[12m]) / rate(h[12m]))",
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "EF",
+            r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="x"}[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "FE",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="nope"}[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "EH",
+            r#"sum(rate(m_total{job="nope"}[12m]) / rate(h[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "HE",
+            r#"sum(rate(h[12m]) / rate(m_total{job="nope"}[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "EE",
+            r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="nope"}[12m]))"#,
+            d(),
+            Warm,
+            vec![(Fixed([4_000; 2]), Same)],
+            P3Budgets::None,
+        ),
+        c(
+            "FFg",
+            r#"sum(rate(m_total{job="x"}[12m]) > rate(n_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "FFw",
+            j12,
+            cc_range(end - 6 * HOUR, 24 * HOUR, 24 * MIN),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "Jon",
+            r#"sum(rate(m_total{job="x"}[12m]) / on(i) rate(n_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "FHs",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(h[12m]))"#,
+            d(),
+            Short,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "HFs",
+            r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
+            d(),
+            Short,
+            matrix(),
+            Rule,
+        ),
+        c("FFs", j12, d(), Short, matrix(), Rule),
+        c("Sh", "sum(rate(h[12m]))", d(), Warm, matrix(), Rule),
+        c(
+            "Sor",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        c(
+            "Sx",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) * 2 > 0"#,
+            d(),
+            Warm,
+            matrix(),
+            Rule,
+        ),
+        // T-P3b-18: beside a raw node, and beside a routed, listed selector.
+        P3Case {
+            node: Some("t_end > "),
+            ..c(
+                "Sraw",
+                r#"sum by (i) (rate(m_total{job="x"}[12m])) + on(i) sum by (i) (irate(n_total{job="x"}[5m]))"#,
+                d(),
+                Warm,
+                matrix(),
+                Rule,
+            )
+        },
+        c(
+            "Sout",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) + on(i) sum by (i) (rate(n_total{job="x"}[1m]))"#,
+            d(),
+            Warm,
+            declined(),
+            P3Budgets::None,
+        ),
+        // T-P3b-14: the float side's fallback drops the histogram part.
+        c(
+            "HFd",
+            r#"sum(rate(h[12m]) / rate(m_total{job="x"}[12m]))"#,
+            d(),
+            Warm,
+            vec![(Len, Default), (HistDrop, Same)],
+            P3Budgets::None,
+        ),
+        // T-P3b-15: the match error.
+        c(
+            "12e",
+            r#"sum(rate(m_total{job="x"}[12m]) / on(job) rate(n_total{job="x"}[12m]))"#,
+            d(),
+            Warm,
+            matrix(),
+            Listed([&[359, 360, 391, 392], &[419, 420, 451, 452]]),
+        ),
+        // T-P3b-19: a listed node beside a lookup-backed one, the cap under
+        // both nodes and over the listed node's fallback; the sibling alone.
+        c(
+            "Sib",
+            r#"sum by (i) (rate(m_total{job="x"}[24m])) or sum(rate(w_total[24m]))"#,
+            three(),
+            Short,
+            vec![(Fixed([5_982, 5_992]), Own)],
+            Listed([&[9_091, 9_092], &[9_106, 9_107]]),
+        ),
+        c(
+            "SibW",
+            "sum(rate(w_total[24m]))",
+            three(),
+            Short,
+            vec![(Fixed([5_982, 5_992]), Same)],
+            P3Budgets::None,
+        ),
+    ];
+    // T-P3b-2b: list against lookup, on `late`.
+    for (id, q) in [("late12", s12), ("late12j", j12)] {
+        cases.push(at(
+            P3Db::Late,
+            c(id, q, d(), Warm, table(), P3Budgets::None),
+        ));
+    }
+    // T-P3b-13: the levels stop 48 minutes before the end.
+    for (id, q) in [
+        ("lag12", s12),
+        ("lag12j", j12),
+        (
+            "lag12or",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
+        ),
+    ] {
+        cases.push(at(
+            P3Db::Lag,
+            c(id, q, d(), Warm, matrix(), P3Budgets::None),
+        ));
+    }
+    cases
+}
+
+/// `wl_total`: 300 series of `{job="wl", p="x…x<i>"}`, `p` 200 characters,
+/// on C2's grid and in both tenants; returns the sample rows per tenant.
+async fn p3_land_wl(f: &Fixture) -> [u64; 2] {
+    let n = 6 * HOUR / CC_SCRAPE;
+    let fp = cc_fp("wl_total", 0).replace(", 0)", ", s)");
+    let labels =
+        r#"concat('{"job":"wl","p":"', repeat('x', 197), leftPad(toString(s), 3, '0'), '"}')"#;
+    let (from, hours) = cc_hours(f.lo + CC_SCRAPE, f.hi);
+    for (t, org) in CC_TENANTS.iter().enumerate() {
+        exec(
+            &f.shard1,
+            &format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
+                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'wl_total', {fp}, \
+                        toInt64({from}) + toInt64(h.number) * {HOUR} + 1000, {labels}, 0 \
+                 FROM (SELECT number AS s FROM numbers(300)) AS w, numbers({hours}) AS h"
+            ),
+        )
+        .await;
+        exec(
+            &f.shard1,
+            &format!(
+                "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                 {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'wl_total', {fp}, \
+                        toInt64({}) + toInt64(n) * {CC_SCRAPE}, toFloat64(n * ({} + s % 3)) \
+                 FROM (SELECT number AS s FROM numbers(300)) AS w, \
+                      (SELECT number AS n FROM numbers(1, {n})) AS k",
+                f.lo,
+                t + 1
+            ),
+        )
+        .await;
+    }
+    [300 * n as u64; 2]
+}
+
+/// `late`'s series `{i="z", job="x"}` of `m_total` and `n_total`, both
+/// tenants, landed after the cache's pass.
+async fn p3_land_late(f: &Fixture) {
+    let n = 6 * HOUR / CC_SCRAPE;
+    for (t, org) in CC_TENANTS.iter().enumerate() {
+        for (name, val) in [
+            ("m_total", ["toFloat64(n * 13)", "toFloat64(n * 17)"]),
+            ("n_total", ["toFloat64(n * 19)", "toFloat64(n * 23)"]),
+        ] {
+            let labels = r#"{"i":"z","job":"x"}"#;
+            exec(
+                &f.shard1,
+                &cc_register(org, name, 7, labels, 0, f.lo + CC_SCRAPE, f.hi),
+            )
+            .await;
+            exec(
+                &f.shard1,
+                &format!(
+                    "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                     {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
+                            toInt64({}) + toInt64(n) * {CC_SCRAPE}, {} \
+                     FROM (SELECT number AS n FROM numbers(1, {n}))",
+                    cc_fp(name, 7),
+                    f.lo,
+                    val[t]
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// One database and its readers.
+struct P3Fx {
+    f: Fixture,
+    slot: Arc<LevelSlot>,
+    warm: Arc<LabelCache>,
+    short: Arc<LabelCache>,
+}
+
+/// The databases the cases read, each built once per run of the binary:
+/// `main`, `late` and `lag`, in that order, `None` where no case reads it.
+async fn p3_databases(need: [bool; 3]) -> (i64, [Option<P3Fx>; 3]) {
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let readers = |f: Fixture, warm: Option<Arc<LabelCache>>, short: Option<Arc<LabelCache>>| async move {
+        let slot = cc_slot(&f).await;
+        let warm = match warm {
+            Some(w) => w,
+            None => cc_cache(&f, 16 * 24 * HOUR).await,
+        };
+        let short = match short {
+            Some(s) => s,
+            None => cc_cache_at(&f, HOUR, end + MIN).await,
+        };
+        P3Fx {
+            f,
+            slot,
+            warm,
+            short,
+        }
+    };
+    // Main: C2's data and `wl_total`.
+    let main = if need[0] {
+        let main = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_main"), end).await;
+        let rows = cc_land(&main).await;
+        let wl = p3_land_wl(&main).await;
+        cc_check_rows(&main, [rows[0] + wl[0], rows[1] + wl[1]]).await;
+        cc_levels(&main).await;
+        Some(readers(main, None, None).await)
+    } else {
+        None
+    };
+    // Late: `z` lands after the warm cache's pass, before the levels.
+    let late = if need[1] {
+        let late = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_late"), end).await;
+        let rows = cc_land(&late).await;
+        cc_check_rows(&late, rows).await;
+        let late_warm = cc_cache(&late, 16 * 24 * HOUR).await;
+        p3_land_late(&late).await;
+        cc_levels(&late).await;
+        let late_short = cc_cache_at(&late, HOUR, end + MIN).await;
+        Some(readers(late, Some(late_warm), Some(late_short)).await)
+    } else {
+        None
+    };
+    // Lag: the 60 s level, and the 720 s level built from it, stop 48
+    // minutes before the end.
+    let lag = if need[2] {
+        let lag = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3b_lag"), end).await;
+        let rows = cc_land(&lag).await;
+        cc_check_rows(&lag, rows).await;
+        build_level_to(&lag, end - 48 * MIN).await;
+        for node in [&lag.shard1, &lag.shard2] {
+            until_idle_on(node, &lag.db, 720).await;
+        }
+        for r in [60, 720] {
+            exec(
+                &lag.shard1b,
+                &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", lag.db),
+            )
+            .await;
+        }
+        assert_eq!(
+            pc_newest_run(&lag, 60).await,
+            [end - 48 * MIN; 2],
+            "lag 60 s"
+        );
+        assert_eq!(
+            pc_newest_run(&lag, 720).await,
+            [end - 48 * MIN; 2],
+            "lag 720 s"
+        );
+        Some(readers(lag, None, None).await)
+    } else {
+        None
+    };
+    (end, [main, late, lag])
+}
+
+/// The first 12 hex digits of `text`'s sha256.
+fn p3_hash(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// One run of `q` over `p` in `org` on `fx`, pushed, under the statement
+/// cap `scap` and the sample cap `budget` when given; explained too when
+/// `explain`.
+#[allow(clippy::too_many_arguments)]
+async fn p3_run(
+    fx: &P3Fx,
+    cache: &Arc<LabelCache>,
+    q: &str,
+    p: &MetricQueryParams,
+    org: &str,
+    scap: Option<u64>,
+    budget: Option<u64>,
+    explain: bool,
+    end: i64,
+) -> P3Out {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let f = &fx.f;
+    let comment = format!(
+        "{}_p3b_{}_{}",
+        f.db,
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let mut cfg = MetricsConfig {
+        grouped_push: true,
+        ..engine_config(&f.db)
+    };
+    if let Some(b) = budget {
+        cfg.max_samples = b;
+    }
+    let engine = |comment: String| {
+        let (cache, slot, db, cfg) = (
+            Arc::clone(cache),
+            Arc::clone(&fx.slot),
+            f.db.clone(),
+            cfg.clone(),
+        );
+        async move {
+            let e = MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment);
+            match scap {
+                Some(c) => e.with_statement_cap(c),
+                None => e,
+            }
+        }
+    };
+    let expr = parse(q).expect("parses");
+    let t = cc_tenant(org);
+    let answered = engine(comment.clone())
+        .await
+        .query_with_facts(&t, &expr, p)
+        .await;
+    let mut out = P3Out::default();
+    match &answered {
+        Ok((r, ann, facts)) => {
+            let (variant, series) = cc_series(r, p);
+            let text = format!(
+                "{variant}\n{}\n{:?}",
+                series.join("\n"),
+                ann.as_strings(q, 10, 10)
+            );
+            out.status = "ok".to_string();
+            out.charge = facts.charged_samples;
+            out.series = series.len();
+            out.digest = p3_hash(&text);
+        }
+        Err(e) => {
+            let e = cc_epochs(&format!("{e:?}"), end);
+            out.status = match e.find("MetricSamples") {
+                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {}", p3_hash(&e)),
+            };
+            out.digest = "-".to_string();
+        }
+    }
+    let sent = cc_sent(f, &comment).await;
+    out.statements = sent.len();
+    out.sent = sent
+        .iter()
+        .map(|(sql, settings)| {
+            let kind = if sql.contains("FROM ids_") {
+                'T'
+            } else if sql.contains("t_end > ") {
+                'L'
+            } else {
+                'R'
+            };
+            let shape = cc_shape(sql);
+            format!("{kind}{}/{}", &shape[..12], p3_hash(settings))
+        })
+        .collect();
+    out.sent.sort();
+    out.stages = "-".to_string();
+    if explain {
+        let got = match engine(format!("{comment}_e"))
+            .await
+            .query_explained(&t, &expr, p)
+            .await
+        {
+            Ok((_, _, e)) => Some(e),
+            // A request that errors after its reads (the match error): its
+            // stages from an explain-only run.
+            Err(_) => engine(format!("{comment}_x"))
+                .await
+                .explain_only()
+                .query_explain_only(&t, &expr, p, None, false)
+                .await
+                .ok()
+                .map(|x| x.explain),
+        };
+        if let Some(e) = got {
+            out.stages = e
+                .stages
+                .iter()
+                .map(|s| {
+                    if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
+                        format!("pushed_aggregate[{}]", s.sql)
+                    } else {
+                        s.name.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            out.explained = e
+                .stages
+                .iter()
+                .map(|s| {
+                    (
+                        s.name.to_string(),
+                        s.sql.clone(),
+                        s.note.clone().unwrap_or_default(),
+                    )
+                })
+                .collect();
+        }
+    }
+    out
+}
+
+/// `case` on an explain-only engine under the statement cap `n`: its
+/// `undetermined` entries and its statements.
+async fn p3_explain_only(
+    fx: &P3Fx,
+    cache: &Arc<LabelCache>,
+    case: &P3Case,
+    org: &str,
+    n: u64,
+) -> (Vec<String>, Vec<String>) {
+    let e = MetricsEngine::new(
+        ChClient::new(shard1_config(&fx.f.db))
+            .await
+            .expect("connect"),
+        Arc::clone(cache),
+        MetricsConfig {
+            grouped_push: true,
+            ..engine_config(&fx.f.db)
+        },
+    )
+    .with_rollup_levels(Arc::clone(&fx.slot))
+    .with_statement_cap(n)
+    .explain_only();
+    let got = e
+        .query_explain_only(
+            &cc_tenant(org),
+            &parse(case.q).expect("parses"),
+            &case.p,
+            None,
+            false,
+        )
+        .await
+        .expect("explain-only");
+    (
+        got.explain.undetermined,
+        got.statements.into_iter().map(|s| s.sql).collect(),
+    )
+}
+
+/// The escaped length of `text`, as the dispatcher measures it.
+fn p3_escaped(text: &str) -> u64 {
+    text.replace('?', "??").len() as u64
+}
+
+/// The cap `cap` stands for in tenant `t`, from the explained runs at
+/// `default` and at `len`.
+fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&P3Out>) -> u64 {
+    let node = |o: &P3Out| {
+        o.explained
+            .iter()
+            .filter(|(n, sql, _)| {
+                (n == "pushed_aggregate" || n == "grouped_fetch")
+                    && !sql.starts_with("declined")
+                    && case.node.is_none_or(|holds| sql.contains(holds))
+            })
+            .map(|(_, sql, _)| p3_escaped(sql))
+            .max()
+    };
+    match cap {
+        P3Cap::One => 1,
+        P3Cap::Fixed(caps) => caps[t],
+        P3Cap::Len => node(default).unwrap_or_else(|| panic!("{}: no node at default", case.id)),
+        P3Cap::NoOthers => len
+            .and_then(node)
+            .unwrap_or_else(|| panic!("{}: no node at len", case.id)),
+        // The longer first form of the two fallbacks: it drops the other
+        // side's histogram part, and both keep their lists.
+        P3Cap::HistDrop => len
+            .and_then(|o| {
+                o.explained
+                    .iter()
+                    .filter(|(n, _, _)| n == "rollup_piece")
+                    .map(|(_, sql, _)| p3_escaped(sql))
+                    .max()
+            })
+            .unwrap_or_else(|| panic!("{}: no float fallback at len", case.id)),
+    }
+}
+
+/// The base's `default` and `len` charges of `case` in `org`, from the
+/// committed lines.
+fn p3_base_charges(
+    golden: &std::collections::BTreeMap<String, Vec<String>>,
+    case: &P3Case,
+    org: &str,
+) -> (u64, Option<u64>) {
+    let charge = |cap: &str| {
+        golden
+            .get(&p3_key(case.db.name(), case.id, cap, org, None))
+            .and_then(|f| f.get(1))
+            .and_then(|c| c.parse().ok())
+    };
+    (
+        charge("default").unwrap_or_else(|| panic!("{}: no base default line", case.id)),
+        charge("len"),
+    )
+}
+
+/// The sample caps of T-P3b-12's rule.
+fn p3_rule(d: u64, m: Option<u64>) -> Vec<u64> {
+    let mut b = vec![d, d.saturating_sub(1)];
+    if let Some(m) = m.filter(|m| *m != d && *m >= 2) {
+        b.extend([m, m - 1]);
+    }
+    b.retain(|b| *b > 0);
+    b.sort_unstable();
+    b.dedup();
+    b
+}
+
+/// Every record of every case: a line a run, and a `bytes` line for each
+/// computed cap. In `Reference` mode the rule's sample caps are the run's
+/// own charges; in `Subject` mode the committed base's.
+async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
+    // `P3B_ONLY`: a comma-separated list of case ids, to run a part.
+    let only: Option<Vec<String>> = std::env::var("P3B_ONLY")
+        .ok()
+        .map(|s| s.split(',').map(str::to_string).collect());
+    let chosen = |c: &P3Case| only.as_ref().is_none_or(|o| o.iter().any(|id| id == c.id));
+    let need = [P3Db::Main, P3Db::Late, P3Db::Lag]
+        .map(|db| p3_cases(0).iter().any(|c| c.db == db && chosen(c)));
+    let (end, dbs) = p3_databases(need).await;
+    let golden = (mode == PcMode::Subject).then(p3_golden);
+    let mut lines = Vec::new();
+    let mut caps = Vec::new();
+    for case in p3_cases(end).into_iter().filter(|c| chosen(c)) {
+        let fx = match case.db {
+            P3Db::Main => &dbs[0],
+            P3Db::Late => &dbs[1],
+            P3Db::Lag => &dbs[2],
+        }
+        .as_ref()
+        .expect("the case's database is built");
+        let cache = match case.cache {
+            P3Cache::Warm => &fx.warm,
+            P3Cache::Short => &fx.short,
+        };
+        let db = case.db.name();
+        for (t, org) in CC_TENANTS.iter().enumerate() {
+            let run = |scap, budget, explain| {
+                p3_run(fx, cache, case.q, &case.p, org, scap, budget, explain, end)
+            };
+            let default = run(None, None, true).await;
+            let mut len_run: Option<P3Out> = None;
+            let mut at: Vec<(P3Cap, u64, P3Out)> = Vec::new();
+            for (cap, _) in &case.caps {
+                let n = p3_cap_of(&case, *cap, t, &default, len_run.as_ref());
+                if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
+                    caps.push(format!(
+                        "{db}\t{}\t{}\t'{org}'\tbytes {n}",
+                        case.id,
+                        cap.label()
+                    ));
+                }
+                let mut o = run(Some(n), None, true).await;
+                if case.id == "12j" && *cap == P3Cap::Len {
+                    o.explain_only = Some(p3_explain_only(fx, cache, &case, org, n).await);
+                }
+                if *cap == P3Cap::Len {
+                    len_run = Some(o.clone());
+                }
+                at.push((*cap, n, o));
+            }
+            let budgets: Vec<u64> = match case.budgets {
+                P3Budgets::None => Vec::new(),
+                P3Budgets::Listed(b) => b[t].to_vec(),
+                P3Budgets::Rule => match &golden {
+                    Some(g) => {
+                        let (d, m) = p3_base_charges(g, &case, org);
+                        p3_rule(d, m)
+                    }
+                    None => p3_rule(
+                        default.charge,
+                        at.iter()
+                            .find(|(c, _, _)| *c == P3Cap::Len)
+                            .map(|(_, _, o)| o.charge),
+                    ),
+                },
+            };
+            for b in &budgets {
+                let o = run(None, Some(*b), false).await;
+                lines.push(P3Line {
+                    db,
+                    id: case.id,
+                    cap: "default",
+                    org,
+                    budget: Some(*b),
+                    out: o,
+                });
+            }
+            lines.push(P3Line {
+                db,
+                id: case.id,
+                cap: "default",
+                org,
+                budget: None,
+                out: default,
+            });
+            for (cap, n, o) in at {
+                for b in &budgets {
+                    let o = run(Some(n), Some(*b), false).await;
+                    lines.push(P3Line {
+                        db,
+                        id: case.id,
+                        cap: cap.label(),
+                        org,
+                        budget: Some(*b),
+                        out: o,
+                    });
+                }
+                lines.push(P3Line {
+                    db,
+                    id: case.id,
+                    cap: cap.label(),
+                    org,
+                    budget: None,
+                    out: o,
+                });
+            }
+        }
+    }
+    for fx in dbs.iter().flatten() {
+        drop_database(&fx.f.bootstrap, &fx.f.db).await;
+    }
+    (lines, caps)
+}
+
+static P3_RECORD: tokio::sync::OnceCell<(Vec<P3Line>, Vec<String>)> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p3_subject() -> &'static (Vec<P3Line>, Vec<String>) {
+    P3_RECORD.get_or_init(|| p3_record(PcMode::Subject)).await
+}
+
+/// Each case's runs at `default` and at the caps `sel` names for it,
+/// compared with the committed base lines by what its case declares: at a
+/// cap read as `Default`, each field but the sent statements equals the
+/// base's `default` line (budget runs: the status); at a `Same` cap and at
+/// `default`, every field equals the base's line at that cap. Every cap
+/// read as `Default` equals the base's node length.
+fn p3_check(sel: &[(&str, &[&str])], what: &str) {
+    let named = |id: &str, cap: &str| {
+        sel.iter()
+            .any(|(i, caps)| *i == id && (cap == "default" || caps.contains(&cap)))
+    };
+    let (lines, caps) = P3_RECORD.get().expect("recorded");
+    let golden = p3_golden();
+    let end = 0;
+    let cases = p3_cases(end);
+    let mut failures = Vec::new();
+    let mut seen = 0;
+    for line in lines.iter().filter(|l| named(l.id, l.cap)) {
+        let case = cases.iter().find(|c| c.id == line.id).expect("a case");
+        let want = case
+            .caps
+            .iter()
+            .find(|(c, _)| c.label() == line.cap)
+            .map_or(P3Want::Same, |(_, w)| *w);
+        let base_cap = match want {
+            P3Want::Own => continue,
+            P3Want::Default => "default",
+            P3Want::Same => line.cap,
+        };
+        seen += 1;
+        let key = p3_key(line.db, line.id, base_cap, line.org, line.budget);
+        let Some(base) = golden.get(&key) else {
+            failures.push(format!("{}: no base line {key}", line.key()));
+            continue;
+        };
+        let got = line.text();
+        let got: Vec<&str> = got.split('\t').skip(5).collect();
+        let n = if line.budget.is_some() {
+            1
+        } else if want == P3Want::Default {
+            6
+        } else {
+            7
+        };
+        let base: Vec<&str> = base.iter().map(String::as_str).take(n).collect();
+        if got[..n.min(got.len())] != base[..] {
+            failures.push(format!(
+                "{}:\n  got  {:?}\n  want {:?} (base {base_cap})",
+                line.key(),
+                &got[..n.min(got.len())],
+                base
+            ));
+        }
+    }
+    // A cap read as `Default` is the base's node length. A cap kept at
+    // `Same` only has to be over the node, and a lookup's or a raw read's
+    // text varies by a few bytes with the clock, so its length is not
+    // compared.
+    let at_default = |id: &str, cap: &str| {
+        cases.iter().any(|c| {
+            c.id == id
+                && c.caps
+                    .iter()
+                    .any(|(k, w)| k.label() == cap && *w == P3Want::Default)
+        })
+    };
+    for cap in caps.iter().filter(|c| {
+        let f: Vec<&str> = c.split('\t').collect();
+        named(f[1], f[2]) && at_default(f[1], f[2])
+    }) {
+        let key: String = cap.rsplitn(2, '\t').last().unwrap_or("").to_string();
+        let want = include_str!("golden/promql_compiler/p3b_answers.tsv")
+            .lines()
+            .find(|l| l.starts_with(&format!("{key}\tbytes ")));
+        if want != Some(cap.as_str()) {
+            failures.push(format!("cap {cap}: base {want:?}"));
+        }
+    }
+    if seen == 0 {
+        failures.push("no run compared".to_string());
+    }
+    assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
+}
+
+/// Whether `id` is left out of this run by `P3B_ONLY`.
+fn p3_left_out(id: &str) -> bool {
+    std::env::var("P3B_ONLY").is_ok_and(|o| !o.split(',').any(|x| x == id))
+}
+
+/// The record of `id` at `cap` in `org` (no sample cap).
+fn p3_line<'a>(lines: &'a [P3Line], id: &str, cap: &str, org: &str) -> &'a P3Out {
+    &lines
+        .iter()
+        .find(|l| l.id == id && l.cap == cap && l.org == org && l.budget.is_none())
+        .unwrap_or_else(|| panic!("no record {id} {cap} '{org}'"))
+        .out
+}
+
+/// The status of `id` at `cap` in `org` under the sample cap `b`.
+fn p3_budget<'a>(lines: &'a [P3Line], id: &str, cap: &str, org: &str, b: u64) -> &'a str {
+    &lines
+        .iter()
+        .find(|l| l.id == id && l.cap == cap && l.org == org && l.budget == Some(b))
+        .unwrap_or_else(|| panic!("no record {id} {cap} '{org}' max_samples {b}"))
+        .out
+        .status
+}
+
+/// Whether an explained run declined a node for its text's length.
+fn p3_too_large(o: &P3Out) -> bool {
+    o.explained
+        .iter()
+        .any(|(_, sql, _)| sql == "declined: StatementTooLarge")
+}
+
+/// The pushed statements and notes of an explained run.
+fn p3_pushed(o: &P3Out) -> Vec<(&str, &str)> {
+    o.explained
+        .iter()
+        .filter(|(n, sql, _)| n == "pushed_aggregate" && !sql.starts_with("declined"))
+        .map(|(_, sql, note)| (sql.as_str(), note.as_str()))
+        .collect()
+}
+
+/// **T-P3b-1**: 12, 12j, 14 and 13p at `len`: the base's in-cap push
+/// (answers, charge, statements, stages), its node with its lists as
+/// tables, no decline, and the note naming each table with its rows;
+/// explain-only's `undetermined` holds the node's entry and no
+/// selector's.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(
+        &[
+            ("12", &["len"]),
+            ("12j", &["len"]),
+            ("14", &["len"]),
+            ("13p", &["len"]),
+        ],
+        "T-P3b-1",
+    );
+    let mut failures = Vec::new();
+    for (id, holds, rows) in [
+        (
+            "12",
+            "fingerprint IN (SELECT fp FROM ids_lhs)",
+            ["ids_lhs (6 rows)", "ids_lhs (7 rows)"],
+        ),
+        (
+            "14",
+            "fingerprint IN (SELECT fp FROM ids_lhs)",
+            ["ids_lhs (6 rows)", "ids_lhs (7 rows)"],
+        ),
+        (
+            "12j",
+            "fingerprint IN (SELECT fp FROM ids_lhs)",
+            [
+                "ids_lhs (6 rows), ids_rhs (6 rows)",
+                "ids_lhs (7 rows), ids_rhs (7 rows)",
+            ],
+        ),
+        (
+            "13p",
+            "(SELECT groupArray(fp) FROM ids_lhs) AS level_ids",
+            ["ids_lhs (300 rows)"; 2],
+        ),
+    ] {
+        if p3_left_out(id) {
+            continue;
+        }
+        for (t, org) in CC_TENANTS.iter().enumerate() {
+            let o = p3_line(lines, id, "len", org);
+            let pushed = p3_pushed(o);
+            let note = format!(
+                "P3b: the series lists are sent beside the statement as external tables: {}",
+                rows[t]
+            );
+            if o.stages.contains("declined") || pushed.len() != 1 {
+                failures.push(format!("{id} '{org}': stages {}", o.stages));
+            } else if !pushed[0].0.contains(holds) || pushed[0].1 != note {
+                failures.push(format!("{id} '{org}': note {:?}", pushed[0].1));
+            }
+        }
+    }
+    // Explain-only, 12j at `len`.
+    for org in CC_TENANTS.iter().filter(|_| !p3_left_out("12j")) {
+        let o = p3_line(lines, "12j", "len", org);
+        let (u, sent) = o.explain_only.as_ref().expect("12j's explain-only run");
+        let nodes = u.iter().filter(|e| e.starts_with("node ")).count();
+        let selectors = u.iter().filter(|e| e.starts_with("selector ")).count();
+        let tabled = sent.iter().filter(|s| s.contains("FROM ids_lhs")).count();
+        if nodes != 1 || selectors != 0 || tabled != 1 {
+            failures.push(format!(
+                "12j '{org}' explain-only: undetermined {u:?}, {tabled} table statements"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-1:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-2**: the same cases at cap 1, the lookup-backed, instant, raw
+/// and shape-B cases at `len`, and 12h at its node's no-others length keep
+/// the base's decline, charges and answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_2_every_other_node_keeps_its_decline() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(
+        &[
+            ("12", &["one"]),
+            ("12j", &["one"]),
+            ("14", &["one"]),
+            ("13p", &["one"]),
+            ("13b", &["len"]),
+            ("13w", &["len"]),
+            ("13q", &["len"]),
+            ("15", &["len"]),
+            ("27", &["len"]),
+            ("11", &["len"]),
+            ("7b", &["len"]),
+            ("12h", &["len", "noothers"]),
+        ],
+        "T-P3b-2",
+    );
+    let mut failures = Vec::new();
+    for (id, cap) in [
+        ("12", "one"),
+        ("12j", "one"),
+        ("14", "one"),
+        ("13p", "one"),
+        ("13b", "len"),
+        ("13w", "len"),
+        ("13q", "len"),
+        ("15", "len"),
+        ("27", "len"),
+        ("11", "len"),
+        ("7b", "len"),
+        ("12h", "noothers"),
+    ] {
+        if p3_left_out(id) {
+            continue;
+        }
+        for org in CC_TENANTS {
+            let o = p3_line(lines, id, cap, org);
+            if !p3_too_large(o) || o.sent.iter().any(|s| s.starts_with('T')) {
+                failures.push(format!("{id} {cap} '{org}': {}", o.stages));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-2:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-2b**: on `late`, a list answers without the series landed after
+/// the cache's pass and a lookup with it: at `len` the table push is the
+/// base's in-cap list; at cap 1 the base's lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_2b_a_table_holds_the_list_not_the_lookup() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(
+        &[("late12", &["len", "one"]), ("late12j", &["len", "one"])],
+        "T-P3b-2b",
+    );
+    let mut failures = Vec::new();
+    for id in ["late12", "late12j"] {
+        if p3_left_out(id) {
+            continue;
+        }
+        for org in CC_TENANTS {
+            let (len, one) = (
+                p3_line(lines, id, "len", org),
+                p3_line(lines, id, "one", org),
+            );
+            if len.digest == one.digest || !p3_too_large(one) {
+                failures.push(format!(
+                    "{id} '{org}': len {} one {}",
+                    len.digest, one.digest
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-2b:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-3**: the refusal moves with the charge: 12 `''` at `len` is
+/// refused at 181 and answered at 182; 12j `t2` at 31 and 32.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_3_a_table_push_is_charged_as_the_in_cap_push() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    let got = [
+        p3_budget(lines, "12", "len", "", 181),
+        p3_budget(lines, "12", "len", "", 182),
+        p3_budget(lines, "12j", "len", "t2", 31),
+        p3_budget(lines, "12j", "len", "t2", 32),
+    ];
+    assert_eq!(
+        got,
+        [
+            "MetricSamples { cap: 181 }",
+            "ok",
+            "MetricSamples { cap: 31 }",
+            "ok"
+        ],
+        "T-P3b-3"
+    );
+}
+
+/// **T-P3b-12**: §3.2's rows at `len` are the base's in-cap push in both
+/// tenants (status, charge, statements, stages, answers) and refused
+/// where it is at each budget; EE declines at staging at a cap of 4,000.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_12_each_side_kind_is_its_in_cap_push() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    let len: &[&str] = &["len"];
+    let mut sel: Vec<(&str, &[&str])> = [
+        "12j", "FH", "HF", "HH", "EF", "FE", "EH", "HE", "FFg", "FFw", "Jon", "FHs", "HFs", "FFs",
+        "12", "Sh", "Sor", "Sx", "Sraw",
+    ]
+    .into_iter()
+    .map(|id| (id, len))
+    .collect();
+    sel.push(("EE", &["fixed"]));
+    p3_check(&sel, "T-P3b-12");
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let o = p3_line(lines, "EE", "fixed", org);
+        let stages = "pushed_aggregate[declined: NoSeriesListed],rollup_piece,rollup_piece";
+        if (o.charge, o.statements) != (0, 2) || !o.stages.contains(stages) || o.series != 0 {
+            failures.push(format!(
+                "EE '{org}': {}/{} {}",
+                o.charge, o.statements, o.stages
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-12:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-13**: with the levels 48 minutes behind, the table pushes
+/// answer as the base's in-cap pushes: no point after the built point,
+/// `or vector(0)` included.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_13_a_table_push_is_cut_at_the_built_point() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(
+        &[
+            ("lag12", &["len"]),
+            ("lag12j", &["len"]),
+            ("lag12or", &["len"]),
+        ],
+        "T-P3b-13",
+    );
+    for id in ["lag12", "lag12j", "lag12or"] {
+        if p3_left_out(id) {
+            continue;
+        }
+        for org in CC_TENANTS {
+            let o = p3_line(lines, id, "len", org);
+            assert!(
+                o.sent.iter().any(|s| s.starts_with('T')),
+                "T-P3b-13: {id} '{org}' sent no table statement: {:?}",
+                o.sent
+            );
+        }
+    }
+}
+
+/// **T-P3b-14**: where the float side's fallback keeps its list but drops
+/// the histogram part, the node declines, as the base.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_14_a_fallback_in_a_later_form_keeps_the_decline() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(&[("HFd", &["histdrop"])], "T-P3b-14");
+    for org in CC_TENANTS {
+        let o = p3_line(lines, "HFd", "histdrop", org);
+        assert!(
+            p3_too_large(o) && !o.sent.iter().any(|s| s.starts_with('T')),
+            "T-P3b-14 '{org}': {} {:?}",
+            o.stages,
+            o.sent
+        );
+        // Both fallbacks keep their lists: no routed read by a lookup.
+        let lookups = o
+            .explained
+            .iter()
+            .filter(|(n, sql, _)| n == "rollup_piece" && sql.contains("GLOBAL IN ("))
+            .count();
+        assert_eq!(lookups, 0, "T-P3b-14 '{org}': a fallback took its lookup");
+    }
+}
+
+/// **T-P3b-15**: the match error at `len`: the table node, then its two
+/// reads; refused for samples up to the band's top, the evaluator's error
+/// above it.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_15_the_match_error_follows_the_in_cap_node() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(&[("12e", &["len"])], "T-P3b-15");
+    let mut failures = Vec::new();
+    for (org, band) in [("", [359u64, 360, 391, 392]), ("t2", [419, 420, 451, 452])] {
+        let o = p3_line(lines, "12e", "len", org);
+        if o.statements != 3 || !o.status.starts_with("err ") {
+            failures.push(format!("12e '{org}': {} {}", o.status, o.statements));
+        }
+        for b in &band[..3] {
+            let s = p3_budget(lines, "12e", "len", org, *b);
+            if s != format!("MetricSamples {{ cap: {b} }}") {
+                failures.push(format!("12e '{org}' at {b}: {s}"));
+            }
+        }
+        if p3_budget(lines, "12e", "len", org, band[3]) != o.status {
+            failures.push(format!("12e '{org}' at {}: not the match error", band[3]));
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-15:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-18**: beside a raw node the level node is pushed with its table
+/// and the raw node's statement and settings are the base's; beside a
+/// routed, listed selector it keeps the base's route.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_18_a_node_beside_another_selector() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(&[("Sraw", &["len"]), ("Sout", &["len"])], "T-P3b-18");
+    let golden = p3_golden();
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let o = p3_line(lines, "Sraw", "len", org);
+        let base = golden
+            .get(&p3_key("c2", "Sraw", "default", org, None))
+            .and_then(|f| f.get(6))
+            .cloned()
+            .unwrap_or_default();
+        let raw = |sent: &mut dyn Iterator<Item = String>| {
+            sent.filter(|s| s.starts_with('R')).collect::<Vec<_>>()
+        };
+        let got_raw = raw(&mut o.sent.iter().cloned());
+        let base_raw = raw(&mut base.split(',').map(str::to_string));
+        if got_raw != base_raw || got_raw.len() != 1 || !o.sent.iter().any(|s| s.starts_with('T')) {
+            failures.push(format!("Sraw '{org}': {:?}, base {base}", o.sent));
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-18:\n{}", failures.join("\n"));
+}
+
+/// **T-P3b-19**: a listed node beside a lookup-backed one, the cap under
+/// both and over the listed node's fallback: the listed node is its in-cap
+/// push and the sibling keeps its decline (9,092 / 9,107 charged, three
+/// statements); refused one below; the sibling alone is the base's.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p3b_19_each_node_takes_its_own_route() {
+    if skipping() {
+        return;
+    }
+    let (lines, _) = p3_subject().await;
+    p3_check(&[("Sib", &[]), ("SibW", &["fixed"])], "T-P3b-19");
+    let golden = p3_golden();
+    let mut failures = Vec::new();
+    for (org, charge) in [("", 9_092u64), ("t2", 9_107)] {
+        let o = p3_line(lines, "Sib", "fixed", org);
+        let base = golden
+            .get(&p3_key("c2", "Sib", "fixed", org, None))
+            .cloned()
+            .unwrap_or_default();
+        let base_sent: Vec<&str> = base
+            .get(6)
+            .map(|s| s.split(',').collect())
+            .unwrap_or_default();
+        let pushed = p3_pushed(o);
+        let declines = o
+            .stages
+            .matches("pushed_aggregate[declined: StatementTooLarge]")
+            .count();
+        let pieces = o.stages.matches("rollup_piece").count();
+        let tabled = pushed.len() == 1 && pushed[0].1.starts_with("P3b: the series lists");
+        let others: Vec<&String> = o.sent.iter().filter(|s| !s.starts_with('T')).collect();
+        let kept = others.iter().all(|s| base_sent.contains(&s.as_str()));
+        if (o.status.as_str(), o.charge, o.statements) != ("ok", charge, 3)
+            || base.get(4).map(String::as_str) != Some(o.digest.as_str())
+            || declines != 1
+            || pieces != 1
+            || !tabled
+            || others.len() != 2
+            || !kept
+        {
+            failures.push(format!(
+                "Sib '{org}': {} {}/{} {} stages {} sent {:?}, base {base:?}",
+                o.status, o.charge, o.statements, o.digest, o.stages, o.sent
+            ));
+        }
+        let (below, at) = (
+            p3_budget(lines, "Sib", "fixed", org, charge - 1),
+            p3_budget(lines, "Sib", "fixed", org, charge),
+        );
+        if below != format!("MetricSamples {{ cap: {} }}", charge - 1) || at != "ok" {
+            failures.push(format!("Sib '{org}': {below} below, {at} at the charge"));
+        }
+    }
+    assert!(failures.is_empty(), "T-P3b-19:\n{}", failures.join("\n"));
+}
+
+/// Writes the base's P3b lines to `P3B_LINES_OUT` (run on the base build).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the base's lines"]
+async fn regenerate_p3b_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let (lines, caps) = p3_record(PcMode::Reference).await;
+    let mut out: Vec<String> = lines.iter().map(P3Line::text).collect();
+    out.extend(caps);
+    let text = out.join("\n") + "\n";
+    match std::env::var("P3B_LINES_OUT") {
+        Ok(path) => std::fs::write(path, text).expect("write the lines"),
+        Err(_) => print!("{text}"),
+    }
 }

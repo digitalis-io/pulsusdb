@@ -1192,8 +1192,19 @@ pub struct BuiltCut<'a> {
 /// fingerprints and members as literals.
 #[derive(Debug, Clone, Copy)]
 pub enum SideSeries<'a> {
-    Ids { ids: &'a str },
-    Known { list: &'a str, members: &'a str },
+    Ids {
+        ids: &'a str,
+    },
+    Known {
+        list: &'a str,
+        members: &'a str,
+    },
+    /// P3b: the list and members read from an external table; `ids`, the
+    /// selector's ID statement, is held for `SideForm::named` only.
+    Table {
+        name: names::TableName,
+        ids: &'a str,
+    },
 }
 
 /// Issue #810 (D9): what a pushed statement counts beside its groups:
@@ -1213,6 +1224,28 @@ pub fn members_known(pairs: &[(FpLiteral, &pulsus_model::LabelSet)]) -> String {
     members_known_for(pairs, None, None)
 }
 
+/// P3b: the one member-JSON writer: `{"k":"v",…}` over `labels` but
+/// `__name__`, only the names in `keep` when given.
+pub fn member_json(labels: &pulsus_model::LabelSet, keep: Option<&[String]>, out: &mut String) {
+    let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
+    out.push('{');
+    let mut first = true;
+    for (k, v) in labels
+        .iter()
+        .filter(|(k, _)| *k != "__name__")
+        .filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
+    {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&json(k));
+        out.push(':');
+        out.push_str(&json(v));
+    }
+    out.push('}');
+}
+
 /// Issue #983: [`members_known`] for a level node. `keep`: only these
 /// label names are written (a `by` grouping reads no other); `ids`: the
 /// statement's ID array by name, in place of a second copy of the list.
@@ -1223,19 +1256,13 @@ pub fn members_known_for(
 ) -> String {
     #[cfg(test)]
     members_probe::CALLS.with(|c| c.set(c.get() + 1));
-    let json = |s: &str| serde_json::to_string(s).expect("a str encodes as a JSON string");
     let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
     let labels = pairs
         .iter()
         .map(|(_, labels)| {
-            let body = labels
-                .iter()
-                .filter(|(k, _)| *k != "__name__")
-                .filter(|(k, _)| keep.is_none_or(|keep| keep.iter().any(|l| l == k)))
-                .map(|(k, v)| format!("{}:{}", json(k), json(v)))
-                .collect::<Vec<_>>()
-                .join(",");
-            ch_string(&format!("{{{body}}}"))
+            let mut body = String::new();
+            member_json(labels, keep, &mut body);
+            ch_string(&body)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1257,6 +1284,7 @@ impl<'a> SideSeries<'a> {
         match *self {
             SideSeries::Ids { ids } => Set::Lookup(ids),
             SideSeries::Known { list, .. } => Set::List(list),
+            SideSeries::Table { name, .. } => Set::Table(name),
         }
     }
 }
@@ -1522,6 +1550,7 @@ pub fn members(side: &SideSql<'_>) -> String {
         SideSeries::Ids { ids } => ids,
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
+        SideSeries::Table { name, .. } => return names::members_from(name),
     };
     let name = ch_string(side.metric_name);
     let lit = TenantLit::of(side.tenant);
@@ -1796,6 +1825,10 @@ pub fn level_aggregate_statement(
             "{}",
             level_ids_decl(LevelIdsFrom::Lookup(ids))
         )),
+        SideSeries::Table { name, .. } => sql_text(format_args!(
+            "{}",
+            level_ids_decl(LevelIdsFrom::Table(name))
+        )),
     };
     let named = SideSql {
         series: SideSeries::Ids {
@@ -1862,7 +1895,10 @@ pub fn level_aggregate_statement(
 /// [`names::LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
 fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
     ids_once
-        && matches!(side.series, SideSeries::Known { .. })
+        && matches!(
+            side.series,
+            SideSeries::Known { .. } | SideSeries::Table { .. }
+        )
         && grouping.is_some_and(|g| g.without)
 }
 
@@ -2357,12 +2393,26 @@ pub fn level_members(
     pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
     grouping: Option<&Grouping>,
 ) -> String {
-    match grouping {
-        None => String::new(),
+    listed_members(pairs, names::FormKind::ListedOnce, grouping)
+}
+
+/// P3b: a listed side's literal members, the labels each carries chosen by
+/// [`names::member_projection`], the rule the table rows follow: every
+/// label for `Listed` ([`members_known`]); for `ListedOnce` the compact
+/// form over `level_ids`.
+pub fn listed_members(
+    pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
+    kind: names::FormKind,
+    grouping: Option<&Grouping>,
+) -> String {
+    match names::member_projection(kind, grouping) {
+        names::Projection::All => members_known(pairs),
         // Issue #989 step 1: the keyed form reads its members' labels from
         // the label table, so none is formatted here.
-        Some(g) if g.without => String::new(),
-        Some(g) => members_known_for(pairs, Some(g.labels.as_slice()), Some(names::LEVEL_IDS)),
+        names::Projection::None => String::new(),
+        names::Projection::Keep(keep) => {
+            members_known_for(pairs, Some(keep), Some(names::LEVEL_IDS))
+        }
     }
 }
 
@@ -3646,7 +3696,11 @@ mod tests {
                     spec,
                     &Counts::default(),
                 );
-                assert_eq!(one_table_per_access(&sql), want, "{what}, {sides}:\n{sql}");
+                assert_eq!(
+                    one_table_per_access(&sql, &[]),
+                    want,
+                    "{what}, {sides}:\n{sql}"
+                );
             }
         }
     }

@@ -249,6 +249,12 @@ impl Limits<'_> {
     pub(super) fn fits_text(&self, sql: &str) -> bool {
         fits_text(sql, self.text_cap)
     }
+    /// P3b: whether `sql`, finished, fits a request with external tables
+    /// (P3a's limit). Not the planning cap: that models `max_query_size`,
+    /// and the form limit is below it.
+    pub(super) fn fits_with_tables(&self, sql: &str) -> bool {
+        sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX
+    }
     /// The one `info()` refusal: `n` series past the info cap.
     pub(super) fn info_bound(&self, n: u64) -> Option<TooBroadReason> {
         info_cardinality_bound(n, self.max_info_series())
@@ -799,11 +805,30 @@ pub type SplitProbe = std::sync::Arc<dyn Fn(SelectorId, &[PairedSampleRow]) + Se
 #[cfg(test)]
 pub(crate) type TestHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// TEST SEAM (P3b, T-P3b-8): the range rows a node's reader has taken
+/// whose key holds [`held_rows::KEY`], counted as each is taken.
+#[cfg(test)]
+pub(crate) mod held_rows {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const KEY: &str = "p3b_held";
+    pub(crate) static TAKEN: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn taken(gid: &[(String, String)]) {
+        if gid.iter().any(|(k, _)| k == KEY) {
+            TAKEN.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// TEST SEAM (P3-cut, T-Pcut-7): the pushed nodes rendered on this
     /// thread, counted where a node's statement is built.
     pub(crate) static NODE_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// TEST SEAM (P3b, T-P3b-11): when set, the length a node's table form
+    /// is padded to before its fit is tested.
+    pub(crate) static TABLE_FORM_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// TEST SEAM (issue #989 step 6.4a): run on this thread as a query's
     /// raw re-reads begin, before the re-read selectors are collected. A
     /// thread-local, so the engine's size (T5-9) is unchanged.
@@ -2617,15 +2642,13 @@ impl MetricsEngine {
                 // node's members name the statement's ID
                 // array, and only the labels its
                 // grouping reads; none with no grouping.
-                let members = match kind {
-                    super::render::names::FormKind::ListedOnce => {
-                        super::render::grouped::level_members(
-                            &members,
-                            range.and_then(|shape| shape.grouping.as_ref()),
-                        )
-                    }
-                    _ => super::render::grouped::members_known(&members),
-                };
+                // P3b: the labels each member carries by the one rule the
+                // table rows follow.
+                let members = super::render::grouped::listed_members(
+                    &members,
+                    kind,
+                    range.and_then(|shape| shape.grouping.as_ref()),
+                );
                 Some((
                     sample::render_fingerprint_list(&sql_literals(&fps)),
                     members,
@@ -2957,45 +2980,51 @@ impl MetricsEngine {
             ids_seen: None,
         };
         let (sql, settings, mut meter) = self.charged(sql, budget)?;
-        self.fetch_each_charged::<LabelledPairedRow>(sql, &settings, &mut meter, |row, class| {
-            match class {
-                // Neither charged nor kept: the count of series IDs.
-                LabelledClass::IdCount(t) => {
-                    got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+        self.fetch_each_charged::<LabelledPairedRow, _>(
+            sql,
+            &settings,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |row, class| {
+                match class {
+                    // Neither charged nor kept: the count of series IDs.
+                    LabelledClass::IdCount(t) => {
+                        got.ids_seen = Some(u64::try_from(t).unwrap_or(0));
+                    }
+                    LabelledClass::Label => {
+                        let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
+                            ReadError::NamelessSelectorUnresolvable {
+                                reason: "issue #904 part 5: a label row without its text".into(),
+                            }
+                        })?;
+                        // Parsed as it arrives, overlapping the decode of the
+                        // rows still to come (addendum 1).
+                        let (name, labels) = if nameless {
+                            nameless_label_row(&text)?
+                        } else {
+                            (
+                                String::new(),
+                                crate::canonical_labels::parse_canonical_label_set(&text),
+                            )
+                        };
+                        got.labels.push((row.fingerprint, name, labels));
+                    }
+                    LabelledClass::Sample => got.paired.push(PairedSampleRow {
+                        arm: row.arm,
+                        fingerprint: row.fingerprint,
+                        t: row.t,
+                        v: row.v,
+                        h: row.h.into_iter().map(|x| x.hist).collect(),
+                    }),
+                    other => {
+                        return Err(ReadError::NamelessSelectorUnresolvable {
+                            reason: format!("issue #989 step 5.1: a labelled read's row {other:?}"),
+                        });
+                    }
                 }
-                LabelledClass::Label => {
-                    let text = row.h.into_iter().next().map(|x| x.labels).ok_or_else(|| {
-                        ReadError::NamelessSelectorUnresolvable {
-                            reason: "issue #904 part 5: a label row without its text".into(),
-                        }
-                    })?;
-                    // Parsed as it arrives, overlapping the decode of the
-                    // rows still to come (addendum 1).
-                    let (name, labels) = if nameless {
-                        nameless_label_row(&text)?
-                    } else {
-                        (
-                            String::new(),
-                            crate::canonical_labels::parse_canonical_label_set(&text),
-                        )
-                    };
-                    got.labels.push((row.fingerprint, name, labels));
-                }
-                LabelledClass::Sample => got.paired.push(PairedSampleRow {
-                    arm: row.arm,
-                    fingerprint: row.fingerprint,
-                    t: row.t,
-                    v: row.v,
-                    h: row.h.into_iter().map(|x| x.hist).collect(),
-                }),
-                other => {
-                    return Err(ReadError::NamelessSelectorUnresolvable {
-                        reason: format!("issue #989 step 5.1: a labelled read's row {other:?}"),
-                    });
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .await?;
         Ok(got)
     }
@@ -3064,46 +3093,52 @@ impl MetricsEngine {
         // Each row goes, as it is decoded, to every read that holds its
         // series and whose window holds its time, copied for all but the
         // last and charged once per copy.
-        self.fetch_each_charged::<PairedSampleRow>(sql, &settings, &mut meter, |paired, ()| {
-            let bits = match last_fp {
-                Some((fp, bits)) if fp == paired.fingerprint => bits,
-                _ => {
-                    let bits = *held.get(&paired.fingerprint).ok_or_else(unnamed)?;
-                    last_fp = Some((paired.fingerprint, bits));
-                    bits
+        self.fetch_each_charged::<PairedSampleRow, _>(
+            sql,
+            &settings,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |paired, ()| {
+                let bits = match last_fp {
+                    Some((fp, bits)) if fp == paired.fingerprint => bits,
+                    _ => {
+                        let bits = *held.get(&paired.fingerprint).ok_or_else(unnamed)?;
+                        last_fp = Some((paired.fingerprint, bits));
+                        bits
+                    }
+                };
+                let mut mask = 0u64;
+                let mut rest = bits;
+                while rest != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    let (lo, hi) = windows[k];
+                    if paired.t > lo && paired.t <= hi {
+                        mask |= 1u64 << k;
+                    }
                 }
-            };
-            let mut mask = 0u64;
-            let mut rest = bits;
-            while rest != 0 {
-                let k = rest.trailing_zeros() as usize;
-                rest &= rest - 1;
-                let (lo, hi) = windows[k];
-                if paired.t > lo && paired.t <= hi {
-                    mask |= 1u64 << k;
+                if mask == 0 {
+                    return Err(unnamed());
                 }
-            }
-            if mask == 0 {
-                return Err(unnamed());
-            }
-            let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
-                let read = selectors
-                    .get(k)
-                    .and_then(|&selector| out[selector].as_mut())
-                    .ok_or_else(unnamed)?;
-                copies.charge()?;
-                read.push(row);
-                Ok(())
-            };
-            let last = 63 - mask.leading_zeros() as usize;
-            let mut rest = mask & !(1u64 << last);
-            while rest != 0 {
-                let k = rest.trailing_zeros() as usize;
-                rest &= rest - 1;
-                push(k, paired.clone())?;
-            }
-            push(last, paired)
-        })
+                let mut push = |k: usize, row: PairedSampleRow| -> Result<(), ReadError> {
+                    let read = selectors
+                        .get(k)
+                        .and_then(|&selector| out[selector].as_mut())
+                        .ok_or_else(unnamed)?;
+                    copies.charge()?;
+                    read.push(row);
+                    Ok(())
+                };
+                let last = 63 - mask.leading_zeros() as usize;
+                let mut rest = mask & !(1u64 << last);
+                while rest != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    push(k, paired.clone())?;
+                }
+                push(last, paired)
+            },
+        )
         .await?;
         Ok(out)
     }
@@ -3303,7 +3338,7 @@ impl MetricsEngine {
     async fn stage_pushed_node(
         &self,
         cq: &CompiledQuery<'_>,
-        node: NodePlan<'_>,
+        mut node: NodePlan<'_>,
         explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
@@ -3350,17 +3385,7 @@ impl MetricsEngine {
         // label cache lists, those dropped from a statement that would pass
         // the text cap with them.
         let own: Vec<SelectorId> = sides.iter().map(|s| s.selector).collect();
-        let own_parts: Vec<String> = sides
-            .iter()
-            .filter(|s| s.level.is_some())
-            .map(|s| {
-                // Issue #983: a level statement names its IDs once.
-                super::render::routed::hist_part(
-                    s.form.count_set(&s.ids_sql),
-                    scope.raw_window(s.selector).unwrap_or(s.window),
-                )
-            })
-            .collect();
+        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides, scope));
         let other_parts = scope.others(&own);
         let hist_parts = |with_others: bool| {
             let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
@@ -3419,15 +3444,28 @@ impl MetricsEngine {
             if droppable && too_large(stmt.sql()) {
                 stmt = render(without.as_deref());
             }
+            let mut note = None;
             if too_large(stmt.sql()) {
-                decline(explain, TOO_LARGE);
-                return Ok(Some(node.sides));
+                // P3b, try 3: the node with each side's list read from its
+                // table, when it is the in-cap node with its lists moved.
+                drop(stmt);
+                match self.table_form(cq, &mut node, &specs, droppable, scope) {
+                    Some((t, n)) => {
+                        stmt = t;
+                        note = Some(n);
+                    }
+                    None => {
+                        decline(explain, TOO_LARGE);
+                        return Ok(Some(node.sides));
+                    }
+                }
             }
             if let Some(e) = explain.as_mut() {
-                e.push("pushed_aggregate", stmt.sql().to_string(), None);
+                e.push("pushed_aggregate", stmt.sql().to_string(), note);
             }
             Some(stmt)
         };
+        let sides = node.sides.as_slice();
         if explain.is_some() && sql.is_some() {
             for (side, spec) in sides.iter().zip(&specs) {
                 if side.level.is_some() {
@@ -3485,6 +3523,74 @@ impl MetricsEngine {
             level_lo,
         });
         Ok(None)
+    }
+
+    /// P3b, try 3: the node's statement with each side read from its
+    /// external table, and its explain note; `None` unless the node is the
+    /// in-cap node with its lists moved (no other selector's part offered,
+    /// a grid that reads its built point, every side listed with a
+    /// first-form fallback) and the text fits a request with tables.
+    fn table_form(
+        &self,
+        cq: &CompiledQuery<'_>,
+        node: &mut NodePlan<'_>,
+        specs: &[SideSpec<'_>],
+        others_offered: bool,
+        scope: &HistScope,
+    ) -> Option<(Statement, String)> {
+        if others_offered || !reads_built_point(node) {
+            return None;
+        }
+        let forms: Vec<super::render::names::SideForm> = node
+            .sides
+            .as_slice()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                s.level.as_ref()?;
+                s.form.to_table(
+                    s.fallback.first_listed(),
+                    super::render::names::TableName::of_side(i),
+                )
+            })
+            .collect::<Option<_>>()?;
+        for (s, f) in node.sides.as_mut_slice().iter_mut().zip(forms) {
+            s.form = f;
+        }
+        let sides = node.sides.as_slice();
+        let own_parts = super::render::routed::hist_parts(own_hist_inputs(sides, scope));
+        let own: Vec<&str> = own_parts.iter().map(String::as_str).collect();
+        let parts = super::render::routed::hist_alternatives(&own, &[]);
+        let stmt = self.render_node(
+            cq,
+            node,
+            specs,
+            &super::render::grouped::Counts {
+                hist_parts: parts.as_deref(),
+            },
+        );
+        #[cfg(test)]
+        let stmt = match TABLE_FORM_LEN.with(std::cell::Cell::get) {
+            Some(len) => stmt.padded_for_test(len),
+            None => stmt,
+        };
+        if !self.limits().fits_with_tables(stmt.sql()) {
+            return None;
+        }
+        // The note names the tables the send will attach: the statement's
+        // own enumeration, each with its side's listed count.
+        let tables: Vec<String> = stmt
+            .table_sides()
+            .map(|(i, name, _)| {
+                let rows = sides.get(i).and_then(|s| s.series).unwrap_or(0);
+                format!("{} ({rows} rows)", name.as_str())
+            })
+            .collect();
+        let note = format!(
+            "P3b: the series lists are sent beside the statement as external tables: {}",
+            tables.join(", ")
+        );
+        Some((stmt, note))
     }
 
     /// Issue #579 part 4: the node's statement, built by `render::node`
@@ -3586,7 +3692,7 @@ impl MetricsEngine {
         // Addendum r6: the statement counts its own series as it names them
         // and the other routed selectors the label cache lists.
         let others = scope.others(&[sel.id]);
-        let (sql, named) = render::routed(
+        let (sql, named, first_form) = render::routed(
             cq,
             &self.routed_tables(&route.table),
             name,
@@ -3607,6 +3713,7 @@ impl MetricsEngine {
         }
         SelectorFetchPlan::Rollup(Box::new(RollupFetch {
             shards,
+            first_form,
             route,
             pairs,
             named,
@@ -3830,10 +3937,11 @@ impl MetricsEngine {
                 // cap and the route judged after the stream.
                 let (sql, settings, mut meter) = self.charged(sql, budget)?;
                 let mut read = MemRunsRead::default();
-                self.fetch_each_charged::<LabelledPairedRow>(
+                self.fetch_each_charged::<LabelledPairedRow, _>(
                     sql,
                     &settings,
                     &mut meter,
+                    clickhouse::query::NoTables,
                     |row, class| read.row(row, class),
                 )
                 .await?;
@@ -3875,53 +3983,15 @@ impl MetricsEngine {
                     });
                 };
                 // Issue #989 step 6.3a: the statement's own rule says
-                // which rows it is.
-                let (sql, settings, mut meter) = self.charged(sql, budget)?;
-                let mut read = super::grouped::RangeRows::default();
-                let read = match meter.rule() {
-                    // Issue #904 part 6: statement R inside it; the cap
-                    // judged after the stream.
-                    ChargeRule::RangeSentinels => {
-                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
-                            sql,
-                            &settings,
-                            &mut meter,
-                            |row, class| {
-                                read.push_plain_as(row, class);
-                                Ok(())
-                            },
-                        )
-                        .await?;
-                        range_finish(meter.series_n(), meter.cap(), read)?
-                    }
-                    // Issue #989 step 1: the keyed form.
-                    ChargeRule::KeyedValues => {
-                        self.fetch_each_charged::<super::grouped_rows::KeyedAggRow>(
-                            sql,
-                            &settings,
-                            &mut meter,
-                            |row, class| {
-                                read.push_keyed_as(row, class);
-                                Ok(())
-                            },
-                        )
-                        .await?;
-                        read.seal().map_err(ReadError::Promql)?
-                    }
-                    // Each row charged, then interned.
-                    _ => {
-                        self.fetch_each_charged::<super::grouped_rows::RangeAggRow>(
-                            sql,
-                            &settings,
-                            &mut meter,
-                            |row, class| {
-                                read.push_plain_as(row, class);
-                                Ok(())
-                            },
-                        )
-                        .await?;
-                        read
-                    }
+                // which rows it is. P3b: a table node's tables are built
+                // here, from its fallbacks' pairs, and its read boxed, so
+                // every other node's read is today's.
+                let read = if sql.table_sides().next().is_some() {
+                    let tables = node_tables(&sql, &push, &fallbacks);
+                    Box::pin(self.range_rows(sql, budget, tables)).await?
+                } else {
+                    self.range_rows(sql, budget, clickhouse::query::NoTables)
+                        .await?
                 };
                 // P3-cut: the point the statement's scan observed.
                 let built = level_lo.map(|lo| super::grouped::observed(read.built(), lo));
@@ -3937,6 +4007,68 @@ impl MetricsEngine {
                 })
             }
         }
+    }
+
+    /// A range node's rows, read by its statement's own rule, with
+    /// `tables` beside it (P3b; `NoTables` for every other node).
+    async fn range_rows<C: clickhouse::query::Tables>(
+        &self,
+        sql: Statement,
+        budget: &SampleBudget,
+        tables: C,
+    ) -> Result<super::grouped::RangeRows, ReadError> {
+        let (sql, settings, mut meter) = self.charged(sql, budget)?;
+        let mut read = super::grouped::RangeRows::default();
+        Ok(match meter.rule() {
+            // Issue #904 part 6: statement R inside it; the cap
+            // judged after the stream.
+            ChargeRule::RangeSentinels => {
+                self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
+                    sql,
+                    &settings,
+                    &mut meter,
+                    tables,
+                    |row, class| {
+                        read.push_plain_as(row, class);
+                        Ok(())
+                    },
+                )
+                .await?;
+                range_finish(meter.series_n(), meter.cap(), read)?
+            }
+            // Issue #989 step 1: the keyed form.
+            ChargeRule::KeyedValues => {
+                self.fetch_each_charged::<super::grouped_rows::KeyedAggRow, _>(
+                    sql,
+                    &settings,
+                    &mut meter,
+                    tables,
+                    |row, class| {
+                        read.push_keyed_as(row, class);
+                        Ok(())
+                    },
+                )
+                .await?;
+                read.seal().map_err(ReadError::Promql)?
+            }
+            // Each row charged, then interned.
+            _ => {
+                self.fetch_each_charged::<super::grouped_rows::RangeAggRow, _>(
+                    sql,
+                    &settings,
+                    &mut meter,
+                    tables,
+                    |row, class| {
+                        #[cfg(test)]
+                        held_rows::taken(&row.gid);
+                        read.push_plain_as(row, class);
+                        Ok(())
+                    },
+                )
+                .await?;
+                read
+            }
+        })
     }
 
     /// Issue #549: runs the node's one grouped statement (issue #904
@@ -4006,17 +4138,18 @@ impl MetricsEngine {
 
     /// Issue #989 step 6.3a: [`Self::fetch_charged`], each row handed to
     /// `each` with its class as it arrives.
-    async fn fetch_each_charged<R: ChRow + Metered>(
+    async fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
         &self,
         stmt: Statement,
         settings: &QuerySettings,
         meter: &mut Meter<'_>,
+        tables: C,
         each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
         let sql = meter.sendable(stmt)?;
         let in_flight = self.in_flight().await;
         self.dispatch
-            .fetch_each_charged(sql, settings, in_flight, meter, each)
+            .fetch_each_charged(sql, settings, in_flight, meter, tables, each)
             .await
     }
 
@@ -5719,6 +5852,76 @@ enum RollupSeries {
     Resolve(String),
 }
 
+/// Addendum r6, issue #983: the node's own histogram parts' inputs, each
+/// level side's set as the statement names it and its raw window. P3b: the
+/// one choice, for tries 1–2 and for the table form; `render` writes them.
+fn own_hist_inputs<'a>(
+    sides: &'a [PushSide],
+    scope: &'a HistScope,
+) -> impl Iterator<Item = (super::render::names::Set<'a>, (i64, i64))> + 'a {
+    sides.iter().filter(|s| s.level.is_some()).map(|s| {
+        (
+            s.form.count_set(&s.ids_sql),
+            scope.raw_window(s.selector).unwrap_or(s.window),
+        )
+    })
+}
+
+/// P3b: the external tables of `stmt`'s table sides, in written side
+/// order, each from its side's fallback pairs (ascending by fingerprint,
+/// rank its 1-based position, what `arrayEnumerate` over the ascending
+/// list gives); labels as [`super::render::names::member_projection`]
+/// says, `''` for none. Empty, and allocating nothing, for a statement with
+/// no table side.
+fn node_tables(
+    stmt: &Statement,
+    push: &super::grouped::RangePush,
+    fallbacks: &[(SelectorId, SelectorFetchPlan)],
+) -> Vec<clickhouse::query::ExternalTable> {
+    use super::render::names::{FormKind, Projection, member_projection};
+    let mut out = Vec::with_capacity(2);
+    for (i, name, once) in stmt.table_sides() {
+        let Some((_, SelectorFetchPlan::Rollup(r))) = fallbacks.get(i) else {
+            continue;
+        };
+        let pairs = r.pairs.as_deref().unwrap_or(&[]);
+        let kind = if once {
+            FormKind::ListedOnce
+        } else {
+            FormKind::Listed
+        };
+        let projection = member_projection(kind, push.grouping.as_ref());
+        let mut json = String::new();
+        let mut ends: Vec<u32> = Vec::with_capacity(pairs.len());
+        for (_, labels) in pairs {
+            match projection {
+                Projection::None => {}
+                Projection::All => super::render::grouped::member_json(labels, None, &mut json),
+                Projection::Keep(keep) => {
+                    super::render::grouped::member_json(labels, Some(keep), &mut json)
+                }
+            }
+            ends.push(json.len() as u32);
+        }
+        let rows = || {
+            pairs.iter().enumerate().map(|(j, (fp, _))| {
+                let start = if j == 0 { 0 } else { ends[j - 1] as usize };
+                (
+                    pulsus_recent::wire::raw(*fp),
+                    j as u64 + 1,
+                    &json[start..ends[j] as usize],
+                )
+            })
+        };
+        let table = pulsus_clickhouse::id_table::encode(rows);
+        drop(ends);
+        drop(json);
+        let table = table.into_table(name.as_str().to_string());
+        out.push(table);
+    }
+    out
+}
+
 /// Issue #810 (D11): a routed selector's one statement, decided in phase 1.
 struct RollupFetch {
     route: super::rollup::Route,
@@ -5735,9 +5938,19 @@ struct RollupFetch {
     raw_window: (i64, i64),
     /// Issue #836: the shards its built point is taken over.
     shards: u32,
+    /// P3b: whether its statement took the first form offered (6.2b's
+    /// `routed_fetch`), so a table node's fallback is the in-cap node's.
+    first_form: bool,
 }
 
 impl SelectorFetchPlan {
+    /// P3b: whether this is a routed read that named the cache's list in
+    /// the first form offered: the fallback a table side requires.
+    fn first_listed(&self) -> bool {
+        matches!(self, SelectorFetchPlan::Rollup(r)
+            if r.first_form && r.named.form() == super::render::names::Form::Inline)
+    }
+
     /// Issue #989 step 6.4a: the plan's statements, in place.
     fn statements(&self) -> impl Iterator<Item = &Statement> {
         let (many, one, two): (&[Statement], Option<&Statement>, Option<&Statement>) = match self {
@@ -9908,6 +10121,7 @@ mod tests {
             window: (0, 300_000),
             raw_window: (0, 300_000),
             shards: 1,
+            first_form: false,
         }));
         let two = MultiSql::Two {
             sql: test_statement::fan_out(false),
@@ -11235,7 +11449,7 @@ mod routed_form_tests {
 
 /// Issue #989 step 6.3a: a statement sent through its own meter.
 #[cfg(test)]
-mod statement_tests {
+pub(crate) mod statement_tests {
     use super::super::render::names::{Form, LabelSource};
     use super::super::render::{Forms, Statement};
     use super::*;
@@ -11414,7 +11628,13 @@ mod statement_tests {
         .expect("a meter");
         let (stmt, settings) = e.settings_of(stmt);
         let got = e
-            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()))
+            .fetch_each_charged::<PairedSampleRow, _>(
+                stmt,
+                &settings,
+                &mut meter,
+                clickhouse::query::NoTables,
+                |_, _| Ok(()),
+            )
             .await;
         if !refused(&got) {
             failures.push(format!("fetch_each_charged: {got:?}"));
@@ -11508,10 +11728,16 @@ mod statement_tests {
             .expect("parts");
         let mut held = 0i64;
         let got = e
-            .fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
-                held = held.max(alloc_meter::live());
-                Ok(())
-            })
+            .fetch_each_charged::<PairedSampleRow, _>(
+                stmt,
+                &settings,
+                &mut meter,
+                clickhouse::query::NoTables,
+                |_, _| {
+                    held = held.max(alloc_meter::live());
+                    Ok(())
+                },
+            )
             .await;
         alloc_meter::stop();
         eprintln!("T63a-7 (a) held at the rows {held}, {got:?}");
@@ -11634,7 +11860,13 @@ mod statement_tests {
         let (stmt, settings, mut meter) = e
             .charged(charged("S", ChargeRule::Every), &budget)
             .expect("parts");
-        let f = e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| Ok(()));
+        let f = e.fetch_each_charged::<PairedSampleRow, _>(
+            stmt,
+            &settings,
+            &mut meter,
+            clickhouse::query::NoTables,
+            |_, _| Ok(()),
+        );
         let each_n = size_of_val(&f);
         drop(f);
         let stmt = Statement::for_test(
@@ -11670,10 +11902,16 @@ mod statement_tests {
             let stmt = charged("SELECT merged", ChargeRule::PerCopy);
             let (stmt, settings, mut meter) = e.charged(stmt, budget)?;
             let copies = meter.copy_charger()?;
-            e.fetch_each_charged::<PairedSampleRow>(stmt, &settings, &mut meter, |_, _| {
-                copies.charge()?;
-                copies.charge()
-            })
+            e.fetch_each_charged::<PairedSampleRow, _>(
+                stmt,
+                &settings,
+                &mut meter,
+                clickhouse::query::NoTables,
+                |_, _| {
+                    copies.charge()?;
+                    copies.charge()
+                },
+            )
             .await
         }
         async fn listed(e: &MetricsEngine, budget: &SampleBudget) -> Result<(), ReadError> {
@@ -11699,5 +11937,511 @@ mod statement_tests {
             }
         }
         assert!(failures.is_empty(), "T63a-6:\n{}", failures.join("\n"));
+    }
+
+    /// The rows of an ID table: `(fp, rank, labels)`, read back from its
+    /// `RowBinary` (16 bytes, 8 bytes, a leb128 length and the bytes).
+    fn id_rows(data: &[u8]) -> Vec<(u128, u64, String)> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let fp = u128::from_le_bytes(data[at..at + 16].try_into().expect("16 bytes"));
+            let rank = u64::from_le_bytes(data[at + 16..at + 24].try_into().expect("8 bytes"));
+            at += 24;
+            let (mut len, mut shift) = (0usize, 0);
+            loop {
+                let b = data[at];
+                at += 1;
+                len |= ((b & 0x7f) as usize) << shift;
+                shift += 7;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            out.push((
+                fp,
+                rank,
+                String::from_utf8(data[at..at + len].to_vec()).expect("utf-8"),
+            ));
+            at += len;
+        }
+        out
+    }
+
+    /// A routed fallback holding `pairs`.
+    fn fallback_of(pairs: Vec<(Fingerprint, LabelSet)>) -> SelectorFetchPlan {
+        SelectorFetchPlan::Rollup(Box::new(RollupFetch {
+            route: super::super::rollup::Route {
+                level: 0,
+                res_ms: 720_000,
+                table: "metric_samples_720s".to_string(),
+                use_: pulsus_promql::RollupUse::Last,
+            },
+            pairs: Some(pairs),
+            named: super::super::render::names::Named::Inline {
+                list: "'1'".to_string(),
+            },
+            sql: charged("SELECT 1", ChargeRule::Routed),
+            window: (0, 300_000),
+            raw_window: (0, 300_000),
+            shards: 1,
+            first_form: true,
+        }))
+    }
+
+    /// **T-P3b-10** (plan-P3b §2.4): a table node's rows: ascending
+    /// fingerprints, ranks from 1, and each member's labels by the one
+    /// projection rule (every label but `__name__` for `Listed`, the `by`
+    /// labels for `ListedOnce` grouped `by`, none ungrouped), JSON as
+    /// `members_known_for` writes it; a side listing no series is a table
+    /// of no rows.
+    #[test]
+    fn t_p3b_10_a_table_holds_its_sides_members() {
+        use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
+        let labels = |i: &str| {
+            LabelSet::from_verbatim([
+                ("__name__".to_string(), "m_total".to_string()),
+                ("i".to_string(), i.to_string()),
+                ("job".to_string(), "x".to_string()),
+            ])
+        };
+        let pairs: Vec<(Fingerprint, LabelSet)> = [(11u128, "a"), (205, "b\"q"), (9_000_000, "c")]
+            .into_iter()
+            .map(|(fp, i)| (Fingerprint::from_raw(fp), labels(i)))
+            .collect();
+        let push = |grouping: Option<pulsus_promql::Grouping>| RangePush {
+            op: RangeAggOp::Sum,
+            func: PushedRangeFn::Rate,
+            selector: 0,
+            metric_name: Some("m_total".to_string()),
+            grouping,
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 60_000,
+                points: 61,
+                lookback_ms: 300_000,
+            },
+            range_ms: 300_000,
+        };
+        let by = Some(pulsus_promql::Grouping {
+            without: false,
+            labels: vec!["i".to_string()],
+        });
+        let all = [
+            r#"{"i":"a","job":"x"}"#,
+            r#"{"i":"b\"q","job":"x"}"#,
+            r#"{"i":"c","job":"x"}"#,
+        ];
+        let by_i = [r#"{"i":"a"}"#, r#"{"i":"b\"q"}"#, r#"{"i":"c"}"#];
+        let none = ["", "", ""];
+        let mut failures = Vec::new();
+        for (what, once, grouping, want) in [
+            ("Listed, by", false, by.clone(), all),
+            ("ListedOnce, by", true, by.clone(), by_i),
+            ("ListedOnce, ungrouped", true, None, none),
+        ] {
+            let form = Form::Table { once };
+            let stmt = Statement::for_test(
+                "SELECT 1",
+                ReadShape::Samples,
+                Some(ChargeRule::Every),
+                Forms::Two(form, form),
+                LabelSource::Groups,
+            );
+            let fallbacks = vec![
+                (0, fallback_of(pairs.clone())),
+                (1, fallback_of(Vec::new())),
+            ];
+            let tables = node_tables(&stmt, &push(grouping), &fallbacks);
+            let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+            if names != ["ids_lhs", "ids_rhs"] {
+                failures.push(format!("{what}: tables {names:?}"));
+                continue;
+            }
+            let got = id_rows(&tables[0].data);
+            let expected: Vec<(u128, u64, String)> = [11u128, 205, 9_000_000]
+                .into_iter()
+                .zip(want)
+                .enumerate()
+                .map(|(k, (fp, l))| (fp, k as u64 + 1, l.to_string()))
+                .collect();
+            if got != expected {
+                failures.push(format!("{what}: rows {got:?}, want {expected:?}"));
+            }
+            if !tables[1].data.is_empty() {
+                failures.push(format!(
+                    "{what}: the empty side holds {:?}",
+                    id_rows(&tables[1].data)
+                ));
+            }
+            let structure = (tables[0].structure, tables[0].format);
+            if structure != (pulsus_clickhouse::id_table::STRUCTURE, "RowBinary") {
+                failures.push(format!("{what}: {structure:?}"));
+            }
+        }
+        // A statement with no table side has no table.
+        let plain = charged("SELECT 1", ChargeRule::Every);
+        if !node_tables(&plain, &push(None), &[(0, fallback_of(pairs.clone()))]).is_empty() {
+            failures.push("a statement with no table side has a table".to_string());
+        }
+        assert!(failures.is_empty(), "T-P3b-10:\n{}", failures.join("\n"));
+    }
+
+    /// P3b's unit fixture (T-P3b-6, T-P3b-11): 12j,
+    /// `sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))`
+    /// over 48 h at 12 m, each side seven listed series, on an explain-only
+    /// engine with the 60 s and 720 s levels, under `cap` when given.
+    pub(crate) async fn p3b_join_explain_only(cap: Option<u64>) -> ExplainOnly {
+        use std::sync::Arc;
+
+        use crate::metrics::labels::LabelCache;
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::promql_label_index::LabelIndex;
+        use crate::metrics::read_cache_stub_tests::metrics_config;
+        use crate::metrics::rollup::{Level, LevelSlot, Levels};
+        const MIN: i64 = 60_000;
+        const HOUR: i64 = 3_600_000;
+        const T: i64 = 1_764_999_360_000;
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let b = StubServer::start(Mode::Code(60));
+        let cache = Arc::new(LabelCache::new(stub_client(&[&b]).await, cache_config()));
+        let mut index = LabelIndex::default();
+        for (m, metric) in ["m_total", "n_total"].into_iter().enumerate() {
+            for (s, i) in ["a", "b", "c", "d", "e", "f", "g"].into_iter().enumerate() {
+                index.apply(
+                    Fingerprint::from_raw(7_000_000 + (m as u128) * 1_000 + s as u128),
+                    metric,
+                    T - HOUR,
+                    0,
+                    || {
+                        LabelSet::from_normalized(vec![
+                            ("i".to_string(), i.to_string()),
+                            ("job".to_string(), "x".to_string()),
+                        ])
+                        .0
+                    },
+                );
+            }
+        }
+        index.sweep_time_ms = T;
+        index.covered_from_ms = T - 50 * HOUR;
+        index.generation = 1;
+        *cache.tenant_cache(&tenant).write_index() = index;
+        let p = MetricQueryParams {
+            start_ms: T - 48 * HOUR,
+            end_ms: T,
+            step_ms: 12 * MIN,
+            peer_view: None,
+        };
+        let expr = pulsus_promql::parse(
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
+        )
+        .expect("parses");
+        let a = StubServer::start(Mode::Code(60));
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: [60_000i64, 720_000]
+                .into_iter()
+                .map(|res_ms| Level {
+                    res_ms,
+                    table: format!("metric_samples_{}s", res_ms / 1_000),
+                    from_ms: 0,
+                })
+                .collect(),
+            shards: 1,
+            counter_buckets: 0,
+        });
+        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
+            .with_rollup_levels(Arc::new(slot))
+            .explain_only();
+        let e = match cap {
+            Some(c) => e.with_statement_cap(c),
+            None => e,
+        };
+        e.query_explain_only(&tenant, &expr, &p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{err:?}"))
+    }
+
+    /// The escaped length of the node `got` pushed.
+    pub(crate) fn p3b_node_len(got: &ExplainOnly) -> u64 {
+        let node = got
+            .explain
+            .stages
+            .iter()
+            .find(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"))
+            .unwrap_or_else(|| panic!("no pushed node: {:#?}", got.explain.stages));
+        node.sql.replace('?', "??").len() as u64
+    }
+
+    /// **T-P3b-11** (plan-P3b §2.3): with the cap below both of the node's
+    /// table-less forms, a table form of 131,072 bytes is sent, one node
+    /// statement; one of 131,073 bytes is declined, no node statement.
+    #[tokio::test]
+    async fn t_p3b_11_the_table_form_is_the_third_try() {
+        let len = p3b_node_len(&p3b_join_explain_only(None).await);
+        let mut failures = Vec::new();
+        for (pad, sent) in [(TABLE_QUERY_MAX, 1usize), (TABLE_QUERY_MAX + 1, 0)] {
+            TABLE_FORM_LEN.with(|l| l.set(Some(pad)));
+            let got = p3b_join_explain_only(Some(len)).await;
+            TABLE_FORM_LEN.with(|l| l.set(None));
+            let nodes: Vec<&str> = got
+                .statements
+                .iter()
+                .map(|s| s.sql.as_str())
+                .filter(|sql| sql.contains("grid_start"))
+                .collect();
+            let declined =
+                got.explain.stages.iter().any(|s| {
+                    s.name == "pushed_aggregate" && s.sql == "declined: StatementTooLarge"
+                });
+            let tabled = nodes
+                .iter()
+                .all(|sql| sql.contains("FROM ids_lhs") && sql.len() == pad);
+            if nodes.len() != sent || declined != (sent == 0) || !tabled {
+                failures.push(format!(
+                    "table form {pad} bytes: {} node statements ({:?}), declined {declined}",
+                    nodes.len(),
+                    nodes.iter().map(|s| s.len()).collect::<Vec<_>>()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T-P3b-11:\n{}", failures.join("\n"));
+    }
+
+    const TABLE_QUERY_MAX: usize = pulsus_clickhouse::TABLE_QUERY_TEXT_MAX;
+
+    /// A server for T-P3b-8 on a loopback port: it answers the connect
+    /// ping, and the one request carrying an external table with the
+    /// header and `first` row, then holds `second` until the reader has
+    /// taken a held row or 5 s pass. It sends back that request's target
+    /// and body, and whether it waited the 5 s out.
+    fn held_server(
+        header: Vec<u8>,
+        first: Vec<u8>,
+        second: Vec<u8>,
+    ) -> (u16, std::sync::mpsc::Receiver<(String, Vec<u8>, bool)>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let (tx, header, first, second) =
+                    (tx.clone(), header.clone(), first.clone(), second.clone());
+                std::thread::spawn(move || {
+                    let mut pending = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let head_end = loop {
+                            if let Some(i) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            match sock.read(&mut buf) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&pending[..head_end]).to_string();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(0);
+                        while pending.len() < head_end + len {
+                            match sock.read(&mut buf) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        }
+                        let body = pending[head_end..head_end + len].to_vec();
+                        pending.drain(..head_end + len);
+                        let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                        let block = |b: &[u8]| clickhouse::_priv::lz4_compress(b).expect("lz4");
+                        let reply = |sock: &mut std::net::TcpStream, parts: &[Vec<u8>]| {
+                            let n: usize = parts.iter().map(Vec::len).sum();
+                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\n\r\n");
+                            sock.write_all(head.as_bytes()).is_ok()
+                        };
+                        if !body.windows(7).any(|w| w == b"ids_lhs") {
+                            let one = block(b"1\n").to_vec();
+                            if !reply(&mut sock, std::slice::from_ref(&one))
+                                || sock.write_all(&one).is_err()
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                        let mut a = header.clone();
+                        a.extend_from_slice(&first);
+                        let (a, b) = (block(&a).to_vec(), block(&second).to_vec());
+                        if !reply(&mut sock, &[a.clone(), b.clone()]) || sock.write_all(&a).is_err()
+                        {
+                            return;
+                        }
+                        let _ = sock.flush();
+                        let since = std::time::Instant::now();
+                        let mut waited_out = false;
+                        while held_rows::TAKEN.load(Ordering::SeqCst) == 0 {
+                            if since.elapsed() > std::time::Duration::from_secs(5) {
+                                waited_out = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        let _ = sock.write_all(&b);
+                        let _ = sock.flush();
+                        let _ = tx.send((target, body, waited_out));
+                    }
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    /// **T-P3b-8** (plan-P3b §2.4): a table node's statement left unmarked
+    /// is refused before anything is sent; a marked one is sent with its
+    /// table, and its rows reach the reader as they arrive: the first is
+    /// taken while the second is held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p3b_8_a_table_read_streams_its_rows() {
+        use super::super::grouped::{Grid, PushedRangeFn, RangeAggOp, RangePush};
+        use super::render::check::UNCHECKED;
+        let table = Form::Table { once: false };
+        // The node's tables as the send builds them, from its fallback.
+        let push = RangePush {
+            op: RangeAggOp::Sum,
+            func: PushedRangeFn::Rate,
+            selector: 0,
+            metric_name: Some("m_total".to_string()),
+            grouping: None,
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 60_000,
+                points: 2,
+                lookback_ms: 300_000,
+            },
+            range_ms: 300_000,
+        };
+        let fallbacks = vec![(
+            0,
+            fallback_of(vec![(
+                Fingerprint::from_raw(7),
+                LabelSet::from_verbatim([("i".to_string(), "a".to_string())]),
+            )]),
+        )];
+        let of = |stmt: &Statement| node_tables(stmt, &push, &fallbacks);
+        let mut failures = Vec::new();
+        // An unmarked table statement: refused, nothing sent.
+        let a = StubServer::start(Mode::Code(60));
+        let from = a.answered();
+        let e = engine(&a).await;
+        let unmarked = Statement::unchecked_for_test(
+            "SELECT gid, gi, agg FROM ids_lhs",
+            ReadShape::Samples,
+            Some(ChargeRule::Every),
+            Forms::One(table),
+            LabelSource::Groups,
+        );
+        let tables = of(&unmarked);
+        let got = e
+            .range_rows(unmarked, &SampleBudget::new(100), tables)
+            .await;
+        if !matches!(&got, Err(ReadError::Contract(b)) if *b == UNCHECKED) {
+            failures.push(format!("unmarked: {:?}", got.err()));
+        }
+        if a.answered() != from || !a.recorded().is_empty() {
+            failures.push(format!("unmarked: {} sent", a.answered() - from));
+        }
+        // A marked one through the held server.
+        let header = {
+            let mut h = vec![3u8];
+            for name in ["gid", "gi", "agg"] {
+                h.push(name.len() as u8);
+                h.extend_from_slice(name.as_bytes());
+            }
+            for ty in [
+                "Array(Tuple(String, String))",
+                "UInt32",
+                "Nullable(Float64)",
+            ] {
+                h.push(ty.len() as u8);
+                h.extend_from_slice(ty.as_bytes());
+            }
+            h
+        };
+        let row = |gi: u32, v: f64| {
+            let mut r = vec![1u8];
+            for s in [held_rows::KEY, "x"] {
+                r.push(s.len() as u8);
+                r.extend_from_slice(s.as_bytes());
+            }
+            r.extend_from_slice(&gi.to_le_bytes());
+            r.push(0);
+            r.extend_from_slice(&v.to_le_bytes());
+            r
+        };
+        held_rows::TAKEN.store(0, std::sync::atomic::Ordering::SeqCst);
+        let (port, rx) = held_server(header, row(0, 1.0), row(1, 2.0));
+        let client = ChClient::new(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: "127.0.0.1".to_string(),
+                http_port: port,
+                zone: None,
+            }],
+            database: "default".to_string(),
+            pool_size: 2,
+            query_timeout: std::time::Duration::from_secs(15),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("connect to the held server");
+        let e = MetricsEngine::new(
+            client,
+            std::sync::Arc::new(super::super::labels::LabelCache::new(
+                stub_client_of(&a).await,
+                super::super::pass_failure_tests::cache_config(),
+            )),
+            crate::metrics::read_cache_stub_tests::metrics_config(),
+        );
+        let marked = Statement::for_test(
+            "SELECT gid, gi, agg FROM ids_lhs",
+            ReadShape::Samples,
+            Some(ChargeRule::Every),
+            Forms::One(table),
+            LabelSource::Groups,
+        );
+        let tables = of(&marked);
+        if tables.len() != 1 {
+            failures.push(format!("{} tables for one table side", tables.len()));
+        }
+        let got = e.range_rows(marked, &SampleBudget::new(100), tables).await;
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok((target, body, waited_out)) => {
+                if waited_out {
+                    failures.push("row 1 was not taken while row 2 was held".to_string());
+                }
+                let body = String::from_utf8_lossy(&body);
+                if !target.contains("ids_lhs_structure=") || !body.contains("name=\"ids_lhs\"") {
+                    failures.push(format!("the request carries no table: {target}"));
+                }
+            }
+            Err(e) => failures.push(format!("no request: {e}")),
+        }
+        let taken = held_rows::TAKEN.load(std::sync::atomic::Ordering::SeqCst);
+        if got.is_err() || taken != 2 {
+            failures.push(format!("{taken} rows taken: {:?}", got.err()));
+        }
+        assert!(failures.is_empty(), "T-P3b-8:\n{}", failures.join("\n"));
+    }
+
+    async fn stub_client_of(a: &StubServer) -> ChClient {
+        super::super::pass_failure_tests::stub_client(&[a]).await
     }
 }

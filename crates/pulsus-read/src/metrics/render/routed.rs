@@ -77,6 +77,11 @@ pub(crate) fn hist_alternatives(own: &[&str], others: &[&str]) -> Option<String>
     Some(parts.join(" OR "))
 }
 
+/// P3b: a node's own histogram parts, one [`hist_part`] a level side.
+pub fn hist_parts<'a>(sides: impl Iterator<Item = (Set<'a>, (i64, i64))>) -> Vec<String> {
+    sides.map(|(set, window)| hist_part(set, window)).collect()
+}
+
 pub fn hist_part(set: Set<'_>, (rlo, rhi): (i64, i64)) -> String {
     sql_text(format_args!(
         "({} AND unix_milli > {rlo} AND unix_milli <= {rhi})",
@@ -99,13 +104,17 @@ Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, 
 pub struct Routed {
     pub sql: String,
     pub named: Named,
+    /// P3b: whether the form is the first offered: the list with the
+    /// others' parts, or the list alone when no other was offered.
+    pub first_form: bool,
 }
 
 /// Issue #989 step 6.2b: the routed statement, its form chosen by text fit,
 /// the one choice: the list with the others' parts, the list alone, the
 /// lookup with the others, the lookup alone, the first whose escaped text
 /// passes `text_cap` (the last whatever its length). It keeps the text the
-/// statement used and drops the other.
+/// statement used and drops the other. P3b: it records whether the form
+/// taken is the first offered.
 #[allow(clippy::too_many_arguments)]
 pub fn routed_fetch(
     tenant: &Tenant,
@@ -130,20 +139,36 @@ pub fn routed_fetch(
         if !others.is_empty()
             && let Some(sql) = fitting(&named, others)
         {
-            return Routed { sql, named };
+            return Routed {
+                sql,
+                named,
+                first_form: true,
+            };
         }
         if let Some(sql) = fitting(&named, &[]) {
-            return Routed { sql, named };
+            return Routed {
+                sql,
+                named,
+                first_form: others.is_empty(),
+            };
         }
     }
     let named = Named::Lookup { ids };
     if !others.is_empty()
         && let Some(sql) = fitting(&named, others)
     {
-        return Routed { sql, named };
+        return Routed {
+            sql,
+            named,
+            first_form: false,
+        };
     }
     let sql = routed_statement(tenant, tables, name, window, fetch, named.as_ref(), &[]);
-    Routed { sql, named }
+    Routed {
+        sql,
+        named,
+        first_form: false,
+    }
 }
 
 /// Issue #989 step 6.2b: the raw re-read in the recorded form: the raw arms

@@ -4646,7 +4646,9 @@ async fn a_series_registered_after_the_sweep_is_left_out_by_both_routes() {
 }
 
 /// **T65 (issue #18 part 2c): a statement at the cap declines, and one
-/// byte below it pushes.**
+/// byte below it pushes.** P3b (T-P3b-4): at the cap the node is pushed with
+/// its list as a table; at a cap its fallback's list does not fit either
+/// (1) it declines.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
     skip_unless_live!();
@@ -4675,15 +4677,33 @@ async fn a_statement_at_the_cap_declines_and_one_below_pushes() {
         &p,
     )
     .await;
-    if at.declines() != ["declined: StatementTooLarge"] || !at.pushed().is_empty() {
+    let tabled = at.pushed().len() == 1 && at.pushed()[0].contains("FROM ids_lhs");
+    if !at.declines().is_empty() || !tabled {
         failures.push(format!(
-            "at the cap: declines {:?}, {} pushed",
+            "at the cap: declines {:?}, {} pushed, with a table {tabled}",
             at.declines(),
             at.pushed().len()
         ));
     }
     if vector_or_matrix(&at) != vector_or_matrix(&b) {
         failures.push("at the cap: cells differ from push off".to_string());
+    }
+    let one = ask(
+        &built.pushed_engine(None).await.with_statement_cap(1),
+        &t,
+        q,
+        &p,
+    )
+    .await;
+    if one.declines() != ["declined: StatementTooLarge"] || !one.pushed().is_empty() {
+        failures.push(format!(
+            "at cap 1: declines {:?}, {} pushed",
+            one.declines(),
+            one.pushed().len()
+        ));
+    }
+    if vector_or_matrix(&one) != vector_or_matrix(&b) {
+        failures.push("at cap 1: cells differ from push off".to_string());
     }
     let below = ask(
         &built.pushed_engine(None).await.with_statement_cap(n + 1),
