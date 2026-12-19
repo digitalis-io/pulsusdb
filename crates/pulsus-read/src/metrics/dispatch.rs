@@ -1487,6 +1487,7 @@ mod tests {
             1_782_906_900_000,
             1_782_910_800_000,
             GroupedOp::Max,
+            crate::metrics::grouped::RunForm::PerPoint,
         );
         assert!(grouped.contains("fingerprint IN fps"), "{grouped}");
         let cases: [(&str, &str, bool); 8] = [

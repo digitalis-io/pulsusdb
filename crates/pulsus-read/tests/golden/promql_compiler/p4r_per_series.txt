@@ -1,0 +1,156 @@
+-- Max
+WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n, 300000 AS lookback,
+     CAST(['11', '205', '9000000'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2], 'Array(UInt32)') AS gids
+SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg, run.4 AS flags
+FROM (
+  SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), if(is_hist, 0., v), toUInt8(1 + is_hist)))) AS s,
+    arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,
+    arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT (reinterpretAsUInt64(a) = reinterpretAsUInt64(pa)) OR f != pf),
+      starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, arrayPushFront(arrayPopBack(vals), vals[1]),
+      kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,
+    arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),
+      arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run
+  FROM (
+    SELECT gid, is_hist, v, toUInt32(least(toInt64(grid_n), if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))) AS lo, toUInt32(least(toInt64(grid_n), if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step)))) AS hi
+    FROM (
+      SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,
+        least(leadInFrame(ts, 1, toInt64(1765000135000) + lookback + 1) OVER (
+                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
+                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                  ts + lookback) AS cover_end
+      FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+      )
+    )
+    WHERE NOT stale
+  )
+  WHERE lo < hi
+  GROUP BY gid
+)
+ORDER BY gid, gi_start
+-- Min
+WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n, 300000 AS lookback,
+     CAST(['11', '205', '9000000'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2], 'Array(UInt32)') AS gids
+SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg, run.4 AS flags
+FROM (
+  SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), if(is_hist, 0., v), toUInt8(1 + is_hist)))) AS s,
+    arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,
+    arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT (reinterpretAsUInt64(a) = reinterpretAsUInt64(pa)) OR f != pf),
+      starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, arrayPushFront(arrayPopBack(vals), vals[1]),
+      kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,
+    arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),
+      arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run
+  FROM (
+    SELECT gid, is_hist, v, toUInt32(least(toInt64(grid_n), if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))) AS lo, toUInt32(least(toInt64(grid_n), if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step)))) AS hi
+    FROM (
+      SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,
+        least(leadInFrame(ts, 1, toInt64(1765000135000) + lookback + 1) OVER (
+                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
+                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                  ts + lookback) AS cover_end
+      FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+      )
+    )
+    WHERE NOT stale
+  )
+  WHERE lo < hi
+  GROUP BY gid
+)
+ORDER BY gid, gi_start
+-- Count
+WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n, 300000 AS lookback,
+     CAST(['11', '205', '9000000'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2], 'Array(UInt32)') AS gids
+SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg
+FROM (
+  SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), toUInt32(1), toUInt8(0)))) AS s,
+    arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,
+    arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT (a = pa) OR f != pf),
+      starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, arrayPushFront(arrayPopBack(vals), vals[1]),
+      kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,
+    arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),
+      arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run
+  FROM (
+    SELECT gid, is_hist, v, toUInt32(least(toInt64(grid_n), if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))) AS lo, toUInt32(least(toInt64(grid_n), if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step)))) AS hi
+    FROM (
+      SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,
+        least(leadInFrame(ts, 1, toInt64(1765000135000) + lookback + 1) OVER (
+                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
+                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                  ts + lookback) AS cover_end
+      FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+      )
+    )
+    WHERE NOT stale
+  )
+  WHERE lo < hi
+  GROUP BY gid
+)
+ORDER BY gid, gi_start
+-- Group
+WITH 1765000000000 AS grid_start, 15000 AS grid_step, 10 AS grid_n, 300000 AS lookback,
+     CAST(['11', '205', '9000000'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2], 'Array(UInt32)') AS gids
+SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg
+FROM (
+  SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), toUInt32(1), toUInt8(0)))) AS s,
+    arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,
+    arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT (a = pa) OR f != pf),
+      starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, arrayPushFront(arrayPopBack(vals), vals[1]),
+      kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,
+    arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),
+      arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run
+  FROM (
+    SELECT gid, is_hist, v, toUInt32(least(toInt64(grid_n), if(ts <= grid_start, 0, intDiv(ts - grid_start + grid_step - 1, grid_step)))) AS lo, toUInt32(least(toInt64(grid_n), if(cover_end <= grid_start, 0, intDiv(cover_end - grid_start + grid_step - 1, grid_step)))) AS hi
+    FROM (
+      SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,
+        least(leadInFrame(ts, 1, toInt64(1765000135000) + lookback + 1) OVER (
+                    PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)
+                    ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                  ts + lookback) AS cover_end
+      FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000135000 AND fingerprint IN fps
+      )
+    )
+    WHERE NOT stale
+  )
+  WHERE lo < hi
+  GROUP BY gid
+)
+ORDER BY gid, gi_start

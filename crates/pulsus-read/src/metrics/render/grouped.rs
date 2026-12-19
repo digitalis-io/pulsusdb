@@ -87,7 +87,7 @@ use pulsus_promql::{BinOp, Grouping};
 
 use crate::logql::escape::ch_string;
 
-use super::super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp};
+use super::super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp, RunForm};
 use super::names::{self, Col, LevelIdsFrom, Set, level_ids_decl, member, scope};
 use super::routed::hist_n;
 use super::sample;
@@ -138,6 +138,7 @@ pub fn grouped_fetch(
     lower_excl_ms: i64,
     upper_incl_ms: i64,
     op: GroupedOp,
+    form: RunForm,
 ) -> String {
     let fp_array = sample::render_fingerprint_array(fps);
     let gid_list = gids
@@ -160,6 +161,7 @@ pub fn grouped_fetch(
         op,
         None,
         is_instant(grid, lower_excl_ms, upper_incl_ms),
+        form,
     );
     format!(
         "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \
@@ -211,6 +213,97 @@ fn run_samples(
     ))
 }
 
+/// P4r review: the one policy of how an op's runs compare and which flags
+/// they carry, read by both run forms. `min` and `max` compare a value by
+/// its bits (a NaN payload that does not change stays one run, and `-0.`
+/// and `0.` differ) and carry the float and histogram flags; `count` and
+/// `group` compare by value and carry none.
+#[derive(Debug, Clone, Copy)]
+struct RunPolicy {
+    flags: bool,
+    bitwise: bool,
+}
+
+/// The run flags' two bits: a float member, a histogram member.
+const FLOAT_FLAG: u8 = 1;
+const HIST_FLAG: u8 = 2;
+
+impl RunPolicy {
+    fn of(op: GroupedOp) -> Self {
+        match op {
+            GroupedOp::Min | GroupedOp::Max => RunPolicy {
+                flags: true,
+                bitwise: true,
+            },
+            GroupedOp::Count | GroupedOp::Group => RunPolicy {
+                flags: false,
+                bitwise: false,
+            },
+        }
+    }
+
+    /// Whether values `a` and `b` differ.
+    fn differs(self, a: &str, b: &str) -> String {
+        if self.bitwise {
+            format!("reinterpretAsUInt64({a}) != reinterpretAsUInt64({b})")
+        } else {
+            format!("{a} != {b}")
+        }
+    }
+
+    /// Whether values `a` and `b` are the same.
+    fn equals(self, a: &str, b: &str) -> String {
+        if self.bitwise {
+            format!("reinterpretAsUInt64({a}) = reinterpretAsUInt64({b})")
+        } else {
+            format!("{a} = {b}")
+        }
+    }
+
+    /// A group's flags over its readings at one chart point.
+    fn group_flags() -> String {
+        format!(
+            "toUInt8(if(countIf(NOT is_hist) > 0, {FLOAT_FLAG}, 0) + \
+             if(countIf(is_hist) > 0, {HIST_FLAG}, 0))"
+        )
+    }
+
+    /// One reading's flag: the float flag, or the histogram flag for a
+    /// histogram reading.
+    fn reading_flag() -> String {
+        let step = HIST_FLAG - FLOAT_FLAG;
+        let hist = if step == 1 {
+            "is_hist".to_string()
+        } else {
+            format!("is_hist * {step}")
+        };
+        format!("toUInt8({FLOAT_FLAG} + {hist})")
+    }
+}
+
+/// P4r review: the one definition of a reading's coverage, read by both
+/// run forms. The chart-point index of time `x`: the first point at or
+/// after it, `grid_n` past the grid; `sep` is the layout between its two
+/// parts, as each form writes it.
+fn chart_index(x: &str, sep: &str) -> String {
+    format!(
+        "toUInt32(least(toInt64(grid_n),{sep}if({x} <= grid_start, 0, \
+         intDiv({x} - grid_start + grid_step - 1, grid_step))))"
+    )
+}
+
+/// A reading's coverage end: the next reading of its series (in the
+/// window's order), or its lookback expiry, whichever is first; past the
+/// window's end, the end plus the lookback.
+fn cover_end(upper_incl_ms: i64) -> String {
+    format!(
+        "least(leadInFrame(ts, 1, toInt64({upper_incl_ms}) + lookback + 1) OVER (\n\
+         \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
+         \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
+         \x20                 ts + lookback) AS cover_end"
+    )
+}
+
 /// The run statement's body, `SELECT gid, min(gi) …` to `GROUP BY gid,
 /// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
 /// text, shared by [`grouped_fetch`] and, issue #904 part 6,
@@ -234,6 +327,7 @@ fn run_body(
     op: GroupedOp,
     cap: Option<u64>,
     instant: bool,
+    form: RunForm,
 ) -> (String, &'static str) {
     // Addendum 4, `grouped_fetch_by_mem` only (`cap` given): the cap guard
     // inside the `IN` set, and today's raw count of a node today's
@@ -247,49 +341,45 @@ fn run_body(
     // The four templates differ in exactly these four fragments. Every
     // other character — the union, the coverage arithmetic, the run
     // windowing — is one text for all four.
-    let (outer_tail, carried, (agg_expr, agg_tail), value_term) = match op {
+    // The four templates differ in their value and in the run policy
+    // (`RunPolicy`): whether the value compares by its bits, and whether
+    // the runs carry flags.
+    let policy = RunPolicy::of(op);
+    let agg_expr = match op {
         GroupedOp::Min | GroupedOp::Max => {
             let extremum = if matches!(op, GroupedOp::Min) {
                 "minIf"
             } else {
                 "maxIf"
             };
-            (
-                ", any(flags) AS flags",
-                ", flags",
-                (
-                    format!(
-                        "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-                         argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           \
-                         {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
-                    ),
-                    ",\n        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + \
-                     if(countIf(is_hist) > 0, 2, 0)) AS flags",
-                ),
-                // A float compares by its BITS, so a NaN answer that does
-                // not change across grid indices stays one run: `nan !=
-                // nan` is true in SQL and would start a fresh run at
-                // every index.
-                "\n              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)\
-                 \n              OR flags != lagInFrame(flags) OVER w",
+            format!(
+                "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
+                 argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           \
+                 {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
             )
         }
-        // `count` counts a histogram member rather than ignoring it, so
-        // there is no `flags` column on these two templates at all and
-        // nothing downstream reads one.
-        GroupedOp::Count => (
-            "",
-            "",
-            ("toUInt32(count())".to_string(), ""),
-            "\n              OR agg != lagInFrame(agg) OVER w",
-        ),
-        GroupedOp::Group => (
-            "",
-            "",
-            ("toUInt32(1)".to_string(), ""),
-            "\n              OR agg != lagInFrame(agg) OVER w",
-        ),
+        // `count` counts a histogram member rather than ignoring it.
+        GroupedOp::Count => "toUInt32(count())".to_string(),
+        GroupedOp::Group => "toUInt32(1)".to_string(),
     };
+    let (outer_tail, carried, agg_tail) = if policy.flags {
+        (
+            ", any(flags) AS flags",
+            ", flags",
+            format!(",\n        {} AS flags", RunPolicy::group_flags()),
+        )
+    } else {
+        ("", "", String::new())
+    };
+    let value_term = format!(
+        "\n              OR {}{}",
+        policy.differs("agg", "lagInFrame(agg) OVER w"),
+        if policy.flags {
+            "\n              OR flags != lagInFrame(flags) OVER w"
+        } else {
+            ""
+        }
+    );
 
     let agg_projection = match decl {
         Some(d) => format!("        if({d} AND gi = grid_n, sum(w), {agg_expr}) AS agg{agg_tail}"),
@@ -323,6 +413,11 @@ fn run_body(
         &in_set,
         in_order,
     );
+    // P4r: a range statement of one member a group answers each group from
+    // its readings.
+    if !instant && form == RunForm::PerSeries {
+        return (per_series_body(&samples, op, upper_incl_ms), flags);
+    }
     let coverage = if instant {
         let (count, index, keep) = match decl {
             Some(d) => (
@@ -359,14 +454,15 @@ fn run_body(
              \x20     )"
         )
     } else {
-        let range = "range(\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(ts <= grid_start, 0, \
-             intDiv(ts - grid_start + grid_step - 1, grid_step)))),\n\
-             \x20           toUInt32(least(toInt64(grid_n),\n\
-             \x20             if(cover_end <= grid_start, 0, \
-             intDiv(cover_end - grid_start + grid_step - 1, grid_step))))\n\
-             \x20         )";
+        let sep = "\n\x20             ";
+        let range = format!(
+            "range(\n\
+             \x20           {},\n\
+             \x20           {}\n\
+             \x20         )",
+            chart_index("ts", sep),
+            chart_index("cover_end", sep)
+        );
         let (index, keep) = match decl {
             Some(d) => (
                 format!(
@@ -385,16 +481,14 @@ fn run_body(
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              fingerprint,\n\
              \x20           ts, v, is_hist, stale,\n\
-             \x20           least(leadInFrame(ts, 1, toInt64({upper_incl_ms}) + lookback + 1) OVER (\n\
-             \x20                   PARTITION BY fingerprint ORDER BY ts, is_hist, reinterpretAsUInt64(v)\n\
-             \x20                   ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),\n\
-             \x20                 ts + lookback) AS cover_end\n\
+             \x20           {cover_end}\n\
              \x20         FROM (\n\
              \x20           {samples}\n\
              \x20         )\n\
              \x20       )\n\
              \x20       WHERE {keep}\n\
-             \x20     )"
+             \x20     )",
+            cover_end = cover_end(upper_incl_ms),
         )
     };
 
@@ -420,6 +514,56 @@ fn run_body(
          GROUP BY gid, run"
     );
     (body, flags)
+}
+
+/// P4r: the run body of a statement whose every group has one member
+/// (plan-P4r §1): one row a reading that reaches a chart point, its stretch
+/// the two chart-point indexes of today's coverage arithmetic, equal
+/// neighbours merged per group by today's `is_new` test; the same columns
+/// as [`run_body`]'s other forms. `samples` is [`run_samples`]' text.
+fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
+    // One member a group: the group's value at a point is its reading.
+    let val = match op {
+        GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
+        GroupedOp::Count | GroupedOp::Group => "toUInt32(1)",
+    };
+    let policy = RunPolicy::of(op);
+    let (kind, out) = if policy.flags {
+        (RunPolicy::reading_flag(), ", run.4 AS flags")
+    } else {
+        ("toUInt8(0)".to_string(), "")
+    };
+    let same = policy.equals("a", "pa");
+    let (lo, hi) = (chart_index("ts", " "), chart_index("cover_end", " "));
+    let cover_end = cover_end(upper_incl_ms);
+    format!(
+        "SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg{out}\n\
+         FROM (\n\
+         \x20 SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), {val}, {kind}))) AS s,\n\
+         \x20   arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, \
+         arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,\n\
+         \x20   arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT ({same}) OR f != pf),\n\
+         \x20     starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, \
+         arrayPushFront(arrayPopBack(vals), vals[1]),\n\
+         \x20     kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,\n\
+         \x20   arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), \
+         arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),\n\
+         \x20     arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run\n\
+         \x20 FROM (\n\
+         \x20   SELECT gid, is_hist, v, {lo} AS lo, {hi} AS hi\n\
+         \x20   FROM (\n\
+         \x20     SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,\n\
+         \x20       {cover_end}\n\
+         \x20     FROM (\n\
+         \x20           {samples}\n\
+         \x20     )\n\
+         \x20   )\n\
+         \x20   WHERE NOT stale\n\
+         \x20 )\n\
+         \x20 WHERE lo < hi\n\
+         \x20 GROUP BY gid\n\
+         )"
+    )
 }
 
 /// Issue #904 part 6: a shape-B node over a selector with no metric name as
@@ -496,6 +640,7 @@ pub fn grouped_fetch_by_mem(
         op,
         Some(cap),
         is_instant(grid, lower_excl_ms, upper_incl_ms),
+        RunForm::PerPoint,
     );
     let Grid {
         start_ms,
@@ -2458,6 +2603,7 @@ mod tests {
             1_782_906_900_000,
             1_782_910_800_000,
             op,
+            RunForm::PerPoint,
         )
     }
 
@@ -2594,6 +2740,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
+            RunForm::PerPoint,
         );
         let b = grouped_fetch(
             &no_tenant(),
@@ -2608,6 +2755,7 @@ mod tests {
             0,
             100,
             GroupedOp::Max,
+            RunForm::PerPoint,
         );
         assert_ne!(a, b);
         assert_eq!(
@@ -3852,6 +4000,145 @@ mod tests {
         Tenant::from_header(Some(&http::HeaderValue::from_static(name)), false).expect("tenant")
     }
 
+    /// P4r's fixed inputs: three members in three groups over a 10-point
+    /// range grid, tenant `''`.
+    fn p4r_render(op: GroupedOp, form: RunForm, grid: Grid, lo: i64, hi: i64) -> String {
+        let fps: Vec<FpLiteral> = [11u128, 205, 9_000_000]
+            .map(|v| Fingerprint::from_raw(v).sql_literal())
+            .to_vec();
+        grouped_fetch(
+            &Tenant::from_header(None, false).expect("the empty tenant"),
+            "metric_samples",
+            "metric_hist_samples",
+            &fps,
+            &[0, 1, 2],
+            grid,
+            lo,
+            hi,
+            op,
+            form,
+        )
+    }
+
+    const P4R_OPS: [GroupedOp; 4] = [
+        GroupedOp::Max,
+        GroupedOp::Min,
+        GroupedOp::Count,
+        GroupedOp::Group,
+    ];
+
+    fn p4r_range() -> (Grid, i64, i64) {
+        (
+            Grid {
+                start_ms: 1_765_000_000_000,
+                step_ms: 15_000,
+                points: 10,
+                lookback_ms: 300_000,
+            },
+            1_765_000_000_000 - 300_000,
+            1_765_000_000_000 + 9 * 15_000,
+        )
+    }
+
+    /// The per-series statements of [`P4R_OPS`], one block an op, each
+    /// headed `-- <op>`: what `p4r_per_series.txt` holds.
+    fn p4r_per_series_text() -> String {
+        let (grid, lo, hi) = p4r_range();
+        P4R_OPS
+            .iter()
+            .map(|op| {
+                format!(
+                    "-- {op:?}\n{}\n",
+                    p4r_render(*op, RunForm::PerSeries, grid, lo, hi)
+                )
+            })
+            .collect()
+    }
+
+    /// **T-P4r-2**: a range statement of one member a group is written in
+    /// the per-series form, each op's text the committed one, with no
+    /// reading copied onto the chart points.
+    #[test]
+    fn t_p4r_2_the_per_series_text_is_the_committed_one() {
+        let got = p4r_per_series_text();
+        if let Ok(path) = std::env::var("P4R_WRITE") {
+            std::fs::write(path, &got).expect("write the per-series texts");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p4r_per_series.txt");
+        assert_eq!(got, want, "T-P4r-2: the per-series texts");
+        let (grid, lo, hi) = p4r_range();
+        for op in P4R_OPS {
+            let per_series = p4r_render(op, RunForm::PerSeries, grid, lo, hi);
+            assert!(
+                !per_series.contains("arrayJoin(range("),
+                "{op:?}: {per_series}"
+            );
+            let per_point = p4r_render(op, RunForm::PerPoint, grid, lo, hi);
+            assert!(
+                per_point.contains("arrayJoin(range("),
+                "{op:?}: {per_point}"
+            );
+        }
+    }
+
+    /// **T-P4r-3**: an instant grid keeps its one body whatever the form.
+    #[test]
+    fn t_p4r_3_an_instant_keeps_its_body() {
+        let grid = Grid {
+            start_ms: 1_765_000_000_000,
+            step_ms: 15_000,
+            points: 1,
+            lookback_ms: 300_000,
+        };
+        let (lo, hi) = (grid.start_ms - grid.lookback_ms, grid.start_ms);
+        for op in P4R_OPS {
+            assert_eq!(
+                p4r_render(op, RunForm::PerSeries, grid, lo, hi),
+                p4r_render(op, RunForm::PerPoint, grid, lo, hi),
+                "{op:?}"
+            );
+        }
+    }
+
+    /// The name-less statements of [`P4R_OPS`] on P4r's range grid, one
+    /// block an op, each headed `-- <op>`: what `p4r_by_mem.txt` holds.
+    fn p4r_by_mem_text() -> String {
+        let (grid, lo, hi) = p4r_range();
+        P4R_OPS
+            .iter()
+            .map(|op| {
+                let sql = grouped_fetch_by_mem(
+                    &Tenant::from_header(None, false).expect("the empty tenant"),
+                    "metric_samples",
+                    "metric_hist_samples",
+                    "SELECT 2",
+                    "SELECT 1",
+                    None,
+                    false,
+                    grid,
+                    lo,
+                    hi,
+                    *op,
+                    100,
+                );
+                format!("-- {op:?}\n{sql}\n")
+            })
+            .collect()
+    }
+
+    /// **T-P4r-6**: the name-less statement, whose membership is unknown
+    /// when its text is written, keeps today's text byte for byte: the
+    /// committed `p4r_by_mem.txt`, written at the base.
+    #[test]
+    fn t_p4r_6_the_name_less_statement_keeps_the_per_point_body() {
+        let got = p4r_by_mem_text();
+        if let Ok(path) = std::env::var("P4R_BY_MEM_WRITE") {
+            std::fs::write(path, &got).expect("write the name-less texts");
+        }
+        let want = include_str!("../../../tests/golden/promql_compiler/p4r_by_mem.txt");
+        assert_eq!(got, want, "T-P4r-6: the name-less texts");
+    }
+
     /// **U1 (issue #904 part 6): a run statement reads its members from
     /// statement R.** Rendered for two tenants and two windows: the
     /// statement of plan section 2.1 as addendum 1 amends it (the runs
@@ -3919,6 +4206,7 @@ mod tests {
                     lo,
                     hi,
                     GroupedOp::Count,
+                    RunForm::PerPoint,
                 );
                 // Addendum 4: the cap guard inside the set, and today's raw
                 // count of a declined node at the extra grid index.
@@ -4102,6 +4390,7 @@ UNION ALL
                     lo,
                     hi,
                     GroupedOp::Count,
+                    RunForm::PerPoint,
                 ),
             ]
         };

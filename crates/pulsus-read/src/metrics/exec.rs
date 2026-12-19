@@ -6612,6 +6612,7 @@ fn grouped_statement(
         lower_excl_ms,
         upper_incl_ms,
         push.op,
+        push.run_form(),
     ))
 }
 
@@ -7942,6 +7943,53 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// **T-P4r-5**: a push of four members in four groups, on a range grid,
+    /// sends the per-series statement: no reading copied onto the chart
+    /// points, one grouping by group.
+    #[test]
+    fn t_p4r_5_a_push_of_one_member_a_group_reads_per_series() {
+        use super::super::grouped::{Grid, GroupedOp, GroupedPush};
+        let fingerprints: Vec<Fingerprint> = (1..=4u128).map(Fingerprint::from_raw).collect();
+        let push = GroupedPush {
+            op: GroupedOp::Max,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            gids: vec![0, 1, 2, 3],
+            fingerprints,
+            groups: (0..4)
+                .map(|i| {
+                    (
+                        pulsus_promql::Labels::new([("g".to_string(), i.to_string())]),
+                        None::<String>,
+                    )
+                })
+                .collect(),
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 60_000,
+                points: 10,
+                lookback_ms: 300_000,
+            },
+            expr_pos: 0,
+            instant: false,
+        };
+        let stmt = grouped_statement(
+            &crate::metrics::compiled::tests::compiled_for(
+                &crate::metrics::compiled::tests::TEST_GRID,
+                &no_tenant(),
+            ),
+            "metric_samples",
+            "metric_hist_samples",
+            &push,
+            -300_000,
+            540_000,
+        )
+        .expect("four members send a statement");
+        let sql = stmt.sql();
+        assert!(!sql.contains("arrayJoin(range("), "{sql}");
+        assert_eq!(sql.matches("GROUP BY gid").count(), 1, "{sql}");
     }
 
     /// Issue #904 part 2, U1: a shape-B node is ONE run statement over all
