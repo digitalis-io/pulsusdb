@@ -268,8 +268,7 @@ pub(crate) fn one_table_per_access(sql: &str, supplied: &[&str]) -> bool {
                 while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
                     k += 1;
                 }
-                // Stub (tests commit): the supplied names are ignored.
-                if supplied.len() < usize::MAX || !supplied.contains(&&sql[j..k]) {
+                if !supplied.contains(&&sql[j..k]) {
                     return false;
                 }
                 i = k;

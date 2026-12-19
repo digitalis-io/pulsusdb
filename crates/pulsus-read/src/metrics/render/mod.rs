@@ -77,8 +77,8 @@ impl Facts {
             Form::Lookup => 1,
             Form::Array => 2,
             Form::Tuple => 3,
-            // Stub (tests commit): the facts lose `Table`.
-            Form::Table { .. } => 0,
+            Form::Table { once: false } => 4,
+            Form::Table { once: true } => 5,
         };
         let forms = match forms {
             Forms::One(a) => form(a) << 1,

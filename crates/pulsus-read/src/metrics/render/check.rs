@@ -80,8 +80,7 @@ impl<'a> ContractTables<'a> {
     /// needs no tenant and no window.
     pub(in crate::metrics) fn for_statement(cq: &'a CompiledQuery<'_>, stmt: &Statement) -> Self {
         let mut external = [None, None];
-        // Stub (tests commit): `of`.
-        for (i, name, _) in stmt.table_sides().filter(|_| false) {
+        for (i, name, _) in stmt.table_sides() {
             external[i] = Some(name.as_str());
         }
         ContractTables {

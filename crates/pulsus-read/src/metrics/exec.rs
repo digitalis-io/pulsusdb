@@ -253,9 +253,7 @@ impl Limits<'_> {
     /// (P3a's limit). Not the planning cap: that models `max_query_size`,
     /// and the form limit is below it.
     pub(super) fn fits_with_tables(&self, sql: &str) -> bool {
-        // Stub (tests commit): never fits.
-        let _ = sql;
-        false
+        sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX
     }
     /// The one `info()` refusal: `n` series past the info cap.
     pub(super) fn info_bound(&self, n: u64) -> Option<TooBroadReason> {
@@ -5882,10 +5880,6 @@ fn node_tables(
 ) -> Vec<clickhouse::query::ExternalTable> {
     use super::render::names::{FormKind, Projection, member_projection};
     let mut out = Vec::with_capacity(2);
-    // Stub (tests commit): no table.
-    if stmt.sql().len() < usize::MAX {
-        return out;
-    }
     for (i, name, once) in stmt.table_sides() {
         let Some((_, SelectorFetchPlan::Rollup(r))) = fallbacks.get(i) else {
             continue;

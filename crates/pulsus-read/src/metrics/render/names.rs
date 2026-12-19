@@ -84,9 +84,11 @@ impl TableName {
 }
 
 /// P3b: a table side's members, read from its table.
-pub fn members_from(_t: TableName) -> String {
-    // Stub (tests commit): no text.
-    String::new()
+pub fn members_from(t: TableName) -> String {
+    format!(
+        "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM {}",
+        t.as_str()
+    )
 }
 
 /// P3b: the labels a listed member carries.
@@ -169,8 +171,7 @@ impl Member<'_> {
             Set::Lookup(q) => q.len() + "(\n\n)".len() + self.close.len(),
             Set::LevelIds => LEVEL_IDS_SELECT.len() + 2,
             Set::Tuple(e) => e.len(),
-            // Stub (tests commit): no text.
-            Set::Table(_) => 0,
+            Set::Table(t) => "(SELECT fp FROM )".len() + t.as_str().len(),
         }
     }
 
@@ -198,8 +199,7 @@ impl fmt::Display for Member<'_> {
             Set::Lookup(q) => write!(f, "{col} {op} (\n{q}\n{})", self.close),
             Set::LevelIds => write!(f, "{col} {op} ({LEVEL_IDS_SELECT})"),
             Set::Tuple(e) => write!(f, "{col} {op} {e}"),
-            // Stub (tests commit): no text.
-            Set::Table(_) => Ok(()),
+            Set::Table(t) => write!(f, "{col} {op} (SELECT fp FROM {})", t.as_str()),
         }
     }
 }
@@ -256,8 +256,13 @@ pub fn level_ids_decl(from: LevelIdsFrom<'_>) -> impl fmt::Display + '_ {
             f,
             "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {LEVEL_IDS}"
         ),
-        // Stub (tests commit): no text.
-        LevelIdsFrom::Table(_) => Ok(()),
+        LevelIdsFrom::Table(t) => {
+            write!(
+                f,
+                "(SELECT groupArray(fp) FROM {}) AS {LEVEL_IDS}",
+                t.as_str()
+            )
+        }
     })
 }
 
@@ -400,9 +405,15 @@ impl SideForm {
     /// `name`, when its routed fallback took its first form
     /// (`fallback_first`); `None` otherwise, and for a lookup side.
     pub fn to_table(&self, fallback_first: bool, name: TableName) -> Option<SideForm> {
-        // Stub (tests commit): never a table.
-        let _ = (fallback_first, name);
-        None
+        match self {
+            SideForm::Listed { .. } if fallback_first => {
+                Some(SideForm::Table { once: false, name })
+            }
+            SideForm::ListedOnce { .. } if fallback_first => {
+                Some(SideForm::Table { once: true, name })
+            }
+            _ => None,
+        }
     }
 }
 
