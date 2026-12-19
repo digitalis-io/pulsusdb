@@ -401,6 +401,38 @@ pub enum NodeDecline {
     Matching,
 }
 
+/// The operator of a pushed join (shape C), as its statement writes it: an
+/// arithmetic operator or a comparison. [`JoinOp::of`] is the one owner of
+/// which PromQL operators are pushed and of the SQL each is written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOp {
+    Arith(&'static str),
+    Cmp(&'static str),
+}
+
+impl JoinOp {
+    /// `bin`'s join operator, or the decline for an operator no join
+    /// statement computes. Every operator is named: a new one must be
+    /// placed here before it compiles.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn of(bin: pulsus_promql::BinOp) -> Result<JoinOp, NodeDecline> {
+        use pulsus_promql::BinOp;
+        // Stub (tests commit): today's two maps and gate, joined.
+        Ok(match bin {
+            BinOp::Eq => JoinOp::Cmp("="),
+            BinOp::Ne => JoinOp::Cmp("!="),
+            BinOp::Gt => JoinOp::Cmp(">"),
+            BinOp::Lt => JoinOp::Cmp("<"),
+            BinOp::Ge => JoinOp::Cmp(">="),
+            BinOp::Le => JoinOp::Cmp("<="),
+            BinOp::Add => JoinOp::Arith("+"),
+            BinOp::Sub => JoinOp::Arith("-"),
+            BinOp::Mul => JoinOp::Arith("*"),
+            _ => JoinOp::Arith("/"),
+        })
+    }
+}
+
 /// Issue #579: a shape-A node the database answers. Part 3: its
 /// statements read the selector's ID statement and compute the groups
 /// themselves, so nothing here depends on the resolution.
@@ -3171,6 +3203,8 @@ mod tests {
                 "sum(rate(rx[5m]) % rate(tx[5m]))",
                 "sum(rate(rx[5m]) ^ rate(tx[5m]))",
                 "sum(rate(rx[5m]) atan2 rate(tx[5m]))",
+                "sum(rate(rx[5m]) </ rate(tx[5m]))",
+                "sum(rate(rx[5m]) >/ rate(tx[5m]))",
             ],
             &[],
             NodeDecline::Operator,
@@ -3190,6 +3224,36 @@ mod tests {
             v.iter().any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
             "{q}: {v:?}"
         );
+    }
+
+    /// Every PromQL operator, in a fixed list, maps to one join operator or
+    /// declines (`JoinOp::of`, the one owner of the pushed operator set).
+    #[test]
+    fn every_promql_operator_maps_to_one_join_op_or_declines() {
+        use pulsus_promql::BinOp;
+        let want = [
+            (BinOp::Add, Ok(JoinOp::Arith("+"))),
+            (BinOp::Sub, Ok(JoinOp::Arith("-"))),
+            (BinOp::Mul, Ok(JoinOp::Arith("*"))),
+            (BinOp::Div, Ok(JoinOp::Arith("/"))),
+            (BinOp::Mod, Err(NodeDecline::Operator)),
+            (BinOp::Pow, Err(NodeDecline::Operator)),
+            (BinOp::Atan2, Err(NodeDecline::Operator)),
+            (BinOp::Eq, Ok(JoinOp::Cmp("="))),
+            (BinOp::Ne, Ok(JoinOp::Cmp("!="))),
+            (BinOp::Lt, Ok(JoinOp::Cmp("<"))),
+            (BinOp::Le, Ok(JoinOp::Cmp("<="))),
+            (BinOp::Gt, Ok(JoinOp::Cmp(">"))),
+            (BinOp::Ge, Ok(JoinOp::Cmp(">="))),
+            (BinOp::TrimUpper, Err(NodeDecline::Operator)),
+            (BinOp::TrimLower, Err(NodeDecline::Operator)),
+        ];
+        let failures: Vec<String> = want
+            .iter()
+            .filter(|(bin, w)| JoinOp::of(*bin) != *w)
+            .map(|(bin, w)| format!("{bin:?}: {:?}, want {w:?}", JoinOp::of(*bin)))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// T8: a `Level` arm at the finest level is pushed for both shapes, and
