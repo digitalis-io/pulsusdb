@@ -598,6 +598,7 @@ jobs:
   # so the workflow_dispatch dry-run publishes nothing.
   packages-release:
     runs-on: ubuntu-latest
+    outputs: { validated: "${{ steps.publish.outputs.validated }}" }  # part 4d: set once the packages passed
     needs: [packages, security]
     if: github.event_name == 'push'
     permissions:
@@ -622,11 +623,13 @@ jobs:
       # (`|| true` tolerates a rerun or a pre-existing Release) and upload the
       # six assets + SHA256SUMS, clobbering on re-run so the job is idempotent.
       - name: Checksums and publish to the Release
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           packaging/release-assets.sh dist-packages
+          echo "validated=true" >> "$GITHUB_OUTPUT"  # the packages passed: security-publish may make the Release
           cd dist-packages
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --generate-notes || true
@@ -733,3 +736,244 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: security-report, path: out/, if-no-files-found: warn }
+
+  # Publication of the security results to the Release (part 4d).
+  on-main:
+    # the event's commit is on main: the one thing that lets security-publish hold contents: write. Read-only
+    # here, so nothing with that grant runs for a tag outside main (packages checks the same, but a failed
+    # package smoke test must not keep the security section from being this run's)
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - name: The event's commit is on main
+        run: |
+          # main...SHA: identical or behind means the commit is an ancestor of main
+          st="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)" || { echo "::error::could not compare $GITHUB_SHA with main"; exit 1; }
+          case "$st" in identical|behind) echo "$GITHUB_SHA is on main";; *) echo "::error::$GITHUB_SHA is not on main ($st)"; exit 1;; esac
+  security-publish:
+    # runs after every tag push whose commit is on main (on-main), whatever else failed, so that an existing
+    # Release's section always becomes this run's (an earlier one, perhaps clean, must not stay beside a new
+    # finding); a Release is made only when packages-release says its packages passed (VALIDATED)
+    needs: [on-main, security-report, packages-release]
+    if: ${{ !cancelled() && needs.on-main.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    env:
+      GH_TOKEN: "${{ github.token }}"
+      VALIDATED: "${{ needs.packages-release.outputs.validated }}"
+      REPORT_ATTEMPT: "${{ needs.security-report.outputs.attempt }}"  # the attempt whose report this attaches
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      # the report bundle, and the scan artifacts themselves: publication attaches each file once, from the
+      # bundle where it was staged and from its scan artifact otherwise. The bundle is the one the report job
+      # stored in the attempt it ran (by id: a name could find an earlier attempt's); none stored, none taken
+      - if: ${{ !cancelled() && needs.security-report.outputs.bundle-id != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { artifact-ids: "${{ needs.security-report.outputs.bundle-id }}", path: out/, merge-multiple: true }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: security-source, path: in/security-source }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: "security-image-*", path: in/ }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: "security-binary-*", path: in/ }
+      - name: Attach to the Release
+        if: ${{ !cancelled() }}
+        run: |
+          # attach each file once: the staged copy in out/assets where there is one, the scan artifact's
+          # otherwise; a copy that does not match the report's checksum, or an incomplete Markdown report, is
+          # passed over by name; a file the report expected (out/upload-list) that is in no place is named.
+          # Nothing attached is ever deleted before its replacement is there ("replace" below). After the
+          # uploads the Release is listed twice: the checksum list is written from the first listing, and the
+          # last one alone decides what the notes link and name.
+          set +e -uo pipefail
+          out=out in=in tag="${GITHUB_REF_NAME:?}" repo="${GITHUB_REPOSITORY:?}"; rc=0
+          run="https://github.com/$repo/actions/runs/${GITHUB_RUN_ID:-}"; base="https://github.com/$repo/releases/download/$tag"
+          # the security results among a Release's assets (pulsusdb's packages share the Release)
+          ours='^(sbom-|grype-|security-report\.|licences|licence-texts-|THIRD-PARTY-LICENSES|cargo-deny-|gitleaks|govulncheck-|codeql-)|\.openvex\.json$'
+          declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
+          from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
+          while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
+          for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/*; do
+            b="$(basename "$f")"
+            [ "$b" != SECURITY-SHA256SUMS ] && [ -f "$f" ] && [ -s "$f" ] && [ -z "${have[$b]:-}" ] || continue
+            if [ "$b" = security-report.md ] && ! grep -q '<!-- security-report:end -->' "$f"; then
+              echo "::error::$f is incomplete: passed over"; rc=1; continue
+            fi
+            if [ -n "${sum[$b]:-}" ] && [ "$(sha256sum < "$f" | cut -d' ' -f1)" != "${sum[$b]}" ]; then
+              echo "::error::$f does not match its checksum: passed over"; rc=1; continue
+            fi
+            have[$b]=1; expect[$b]=1; files+=("$f")
+            case "$f" in "$out"/assets/*) from[$b]=security-report;; *) from[$b]="$(basename "$(dirname "$f")")";; esac
+          done
+          if [ -f "$out/upload-list" ]; then
+            while IFS= read -r e; do
+              b="$(basename "$e")"; [ -n "$e" ] && [ "$b" != SECURITY-SHA256SUMS ] || continue
+              expect[$b]=1; [ -n "${from[$b]:-}" ] || from[$b]=security-report
+              [ -n "${have[$b]:-}" ] || { echo "::error::not recovered: $b"; rc=1; }
+            done < "$out/upload-list"
+          else echo "::error::the report's list of assets is missing: attaching what is present"; rc=1; fi
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::nothing to attach"; rc=1; }
+          # "id name state digest" per asset; LIST fails when the Release cannot be listed
+          # the notes read and edit are tried three times, 10 s apart: a notes edit that does not land would leave
+          # an earlier section, perhaps clean, beside newer results
+          thrice() { local i; for i in 1 2 3; do "$@" && return 0; [ "$i" = 3 ] || sleep 10; done; return 1; }
+          # tag names this step writes into links and edit patterns: letters, digits and . _ + - only (the release
+          # tags in use); any other is named and nothing is written
+          [[ "$tag" =~ ^v[0-9A-Za-z._+-]+$ ]] || { echo "::error::tag $tag has characters this step does not write: nothing is written"; exit 1; }
+          # the Release: packages-release makes it; if its create failed after the packages passed, this one does
+          # ("already exists" is fine). If the packages did not pass, no Release is made here: a Release must
+          # not appear without its packages; the step then attaches nothing and says so
+          if ! gh release view "$tag" --repo "$repo" --json name > /dev/null 2>&1; then  # one lookup decides
+            if [ "${VALIDATED:-}" = true ]; then
+              gh release create "$tag" --repo "$repo" --title "$tag" --generate-notes --verify-tag 2> "$work/create.err" ||
+                grep -Eqi "already[ _]exists" "$work/create.err" || { echo "::error::the Release could not be created: $(head -c 300 "$work/create.err")"; rc=1; }
+            else echo "::error::no Release for $tag, and its packages did not pass: none is made here"; rc=1; fi
+          fi
+          list() { gh api "repos/$repo/releases/tags/$tag" --jq '.assets[] | "\(.id) \(.name) \(.state) \(.digest // "-")"'; }
+          remote="$(list)" || { echo "::error::the Release's assets could not be listed: uploading without replacing anything"; rc=1; remote=""; first=unlisted; }
+          attach() {  # attach FILE, never deleting a copy before its replacement is there
+            local f="$1" b d old new stage id n st dg i; b="$(basename "$f")"; d="$(sha256sum < "$f" | cut -d' ' -f1)"
+            old="$(awk -v n="$b" '$2 == n' <<< "$remote" | head -n1)"
+            if [ -n "$old" ] && [ "$(cut -d' ' -f3- <<< "$old")" = "uploaded sha256:$d" ]; then echo "$b attached already, identical"; return 0; fi
+            if [ -z "$old" ]; then  # not there (or the list unreadable): a plain upload, which never replaces
+              gh release upload "$tag" "$f" --repo "$repo" && return 0
+              echo "::error::upload failed: $b"; return 1
+            fi
+            # replace: a different or incomplete copy is attached. This copy goes up under a staging name first: a
+            # NAME.newK already holding it (an earlier attempt's) is used as it is, otherwise the first NAME.newK
+            # not taken, so no upload ever replaces an attached file (no --clobber). Only once it is there is the
+            # old copy deleted and the staged one renamed. A failed upload leaves everything attached in place.
+            stage=""; new=""
+            while read -r id n st dg; do case "$n" in "$b.new"*) [ "$st $dg" = "uploaded sha256:$d" ] && { stage="$n"; new="$id"; };; esac; done <<< "$remote"
+            if [ -n "$stage" ]; then echo "$b already staged as $stage: used as it is"
+            else
+              stage="$b.new"; i=1; while awk -v n="$stage" '$2 == n {f=1} END {exit !f}' <<< "$remote"; do i=$((i + 1)); stage="$b.new$i"; done
+              cp "$f" "$work/$stage"
+              if ! gh release upload "$tag" "$work/$stage" --repo "$repo"; then echo "::error::upload failed: $b (what is attached is kept)"; return 1; fi
+              new="$(gh api "repos/$repo/releases/tags/$tag" --jq ".assets[] | select(.name == \"$stage\") | .id")" || new=""
+            fi
+            [ -n "$new" ] && gh api -X DELETE "repos/$repo/releases/assets/${old%% *}" > /dev/null &&
+              gh api -X PATCH "repos/$repo/releases/assets/$new" -f "name=$b" > /dev/null && return 0
+            echo "::error::$b not swapped in: what is attached is listed below"; return 1
+          }
+          for f in "${files[@]}"; do attach "$f" || rc=1; done
+          declare -A loc at; for f in "${files[@]}"; do loc[$(basename "$f")]="$(sha256sum < "$f" | cut -d' ' -f1)"; done
+          # the checksum list of the security results attached now (a NAME.new counts as NAME's kind), from the
+          # first listing after the uploads that succeeds; attached as SECURITY-SHA256SUMS and printed in the log
+          sums() {
+            while read -r id n st dg; do [ "$st" = uploaded ] && [ "${n%.new*}" != SECURITY-SHA256SUMS ] &&
+              grep -Eq "$ours" <<< "${n%.new*}" && printf '%s  %s\n' "${dg#sha256:}" "$n"; done <<< "$1" | sort -k2 > publish-out/SECURITY-SHA256SUMS
+            if [ -s publish-out/SECURITY-SHA256SUMS ]; then
+              echo "SECURITY-SHA256SUMS:"; cat publish-out/SECURITY-SHA256SUMS
+              loc[SECURITY-SHA256SUMS]="$(sha256sum < publish-out/SECURITY-SHA256SUMS | cut -d' ' -f1)"; expect[SECURITY-SHA256SUMS]=1
+              remote="$1"; attach publish-out/SECURITY-SHA256SUMS && sums_ok=1 || rc=1  # against this listing
+            else echo "::error::no security results on the Release to list"; rc=1; fi
+          }
+          # the last listing decides what the notes say; the checksum list's own state is its attach's outcome
+          # when no listing followed it (this run's if it succeeded, else unknown). With no listing at all,
+          # every file is "unknown" and the notes say this run's results could not be confirmed
+          declare -A unkn
+          if after="$(list)"; then sums "$after"; else echo "::error::the Release could not be listed after the uploads"; rc=1; fi
+          if final="$(list)"; then listed=1; [ -n "${after:-}" ] || { sums "$final"; late=1; }
+          elif [ -n "${after:-}" ]; then listed=1; final="$after"; late=1; echo "::error::the Release could not be listed at the end: the notes follow the listing before the checksum list"; rc=1
+          else echo "::error::the Release could not be listed at the end either: the checksum list is not rewritten"; rc=1; fi
+          while read -r id n st dg; do [ "$st" = uploaded ] && at[$n]="${dg#sha256:}"; done <<< "${final:-}"
+          if [ -n "${late:-}" ] && [ -n "${loc[SECURITY-SHA256SUMS]:-}" ]; then
+            if [ -n "${sums_ok:-}" ]; then at[SECURITY-SHA256SUMS]="${loc[SECURITY-SHA256SUMS]}"; for k in "${!at[@]}"; do case "$k" in SECURITY-SHA256SUMS.new*) unset "at[$k]";; esac; done; else unkn[SECURITY-SHA256SUMS]=1; fi
+          fi
+          # each file's state: cur (this run's copy attached), new (attached as NAME.new), old (another copy),
+          # none (not attached), unk (no listing; or the checksum list, when its attach and the last listing failed)
+          staged() { local k; for k in "${!at[@]}"; do case "$k" in "$1.new"*) [ "${at[$k]}" = "$2" ] && { echo "$k"; return 0; };; esac; done; return 1; }
+          stg() { staged "$1" "${loc[$1]:-${sum[$1]:-}}"; }  # the staging name this run's copy is attached under
+          state() { local n="$1" l="${loc[$1]:-${sum[$1]:-}}"
+            if [ -z "${listed:-}" ] || [ -n "${unkn[$n]:-}" ]; then echo unk
+            elif [ -n "$l" ] && [ "${at[$n]:-}" = "$l" ]; then echo cur
+            elif [ -n "$l" ] && staged "$n" "$l" > /dev/null; then echo new
+            elif [ -n "${at[$n]+x}" ]; then echo old
+            else echo none; fi; }
+          # the section to put in the notes: the first copy carrying both markers
+          sec=""
+          # only notes-section.md, never the staged Markdown report in its place
+          for c in "$out/notes-section.md"; do
+            grep -q '<!-- security-report:begin -->' "$c" 2>/dev/null && grep -q '<!-- security-report:end -->' "$c" || continue
+            # this run's section only: it must match its line in the bundle's checksum list (part 4a r3)
+            [ -n "${sum[notes-section.md]:-}" ] && [ "$(sha256sum < "$c" | cut -d' ' -f1)" = "${sum[notes-section.md]}" ] ||
+              { echo "::error::notes-section.md does not match the bundle's checksum list: not used"; rc=1; continue; }
+            sec="$c"; break
+          done
+          if [ -z "$sec" ]; then  # no report here: a section saying so replaces any earlier one, which may no longer hold
+            echo "::error::no complete security section (the report bundle is missing): the notes say so"; rc=1; sec="$work/missing.md"
+            printf '%s\n' '<!-- security-report:begin -->' '## Security report' '' \
+              "This run's report could not be read here (its bundle is missing): see [the run]($run)." '<!-- security-report:end -->' > "$sec"
+          fi
+          # the full report: this run's Markdown report, else its JSON one, wherever attached; else the run
+          full=""; for c in security-report.md security-report.json; do case "$(state "$c")" in cur|new) full="$c"; break;; esac; done
+          notes="$(mktemp)"; brief="$(mktemp)"  # GitHub keeps a Release body to 125,000 characters
+          printf '%s\n' '<!-- security-report:begin -->' '## Security report' '' \
+            "Too large for these notes: see the [full report](${full:+$base/$full})." '<!-- security-report:end -->' | sed "s#\[full report\]()#[full report]($run)#" > "$brief"
+          # each section names the run that made it: one a later run could not replace shows whose it is
+          # and where a later run's results are, should a later run not be able to replace it
+          later="https://github.com/$repo/actions/workflows/release.yml?query=branch%3A$(jq -rn --arg t "$tag" '$t | @uri')"
+          stamp() { awk -v l="_The results of [run ${GITHUB_RUN_ID:-}, attempt ${REPORT_ATTEMPT:-${GITHUB_RUN_ATTEMPT:-1}}]($run), as of that run; [every release run for $tag]($later) shows any later one._" \
+            '!d && $0 == "## Security report" { print; print ""; print l; d = 1; next } { print }'; }
+          # every link to a security file says what is there; each file not as this run left it is also named
+          # below. A file this run has no copy of is "not available from this run".
+          where() { if [ -z "${loc[$1]:-}" ]; then echo "not available from this run ($run)"
+            elif [ "${from[$1]:-}" = log ]; then echo "in the log of $run"; else echo "in the ${from[$1]:-security-report} artifact of $run"; fi; }
+          what() { case "$(state "$1")" in
+            new) echo "attached as $(stg "$1")";; old) echo "an earlier copy; this run's is $(where "$1")";;
+            none) echo "not attached; $(where "$1")";; unk) echo "not known to be attached; this run's is $(where "$1")";; esac; }
+          gone=""; for b in $(printf '%s\n' "${!expect[@]}" | sort); do
+            [ "$(state "$b")" = cur ] || gone="${gone:+$gone; }$b ($(what "$b"))"; done
+          links() {  # links [bare]: bare leaves out the paragraph naming the files
+            local t n g="$gone"; t="$(cat)"; [ "${1:-}" = bare ] && g=""
+            # a link to the Markdown report stands for the full report: if that is not this run's, the best one
+            [ -n "$full" ] && [ "$full" != security-report.md ] && t="$(sed "s#($base/security-report.md)#($base/$full)#g" <<< "$t")"
+            for n in $(grep -o "$base/[^) ]*" <<< "$t" | sed "s#^$base/##" | sort -u); do
+              case "$(state "$n")" in
+                new) if [ -n "$g" ]; then t="$(sed "s#\]($base/$n)#]($base/$(stg "$n")) ($(what "$n"))#g" <<< "$t")"
+                     else t="$(sed "s#\]($base/$n)#]($base/$(stg "$n"))#g" <<< "$t")"; fi;;  # bare: the link only
+                old) t="$(sed "s#\(\[[^]]*\]($base/$n)\)#\1 ($(what "$n"))#g" <<< "$t")";;
+                none) t="$(sed "s#\[\([^]]*\)\]($base/$n)#\1 ($n $(what "$n"))#g" <<< "$t")";;
+                unk) t="$(sed "s#\](\($base/$n\))#]($run) ($n: $(what "$n"))#g" <<< "$t")";;
+              esac
+            done
+            [ -z "$g" ] || t="$(sed "s#<!-- security-report:end -->#**Not current on this Release:** $g\n<!-- security-report:end -->#" <<< "$t")"
+            # with no listing at all, the section is still this run's (an earlier one, perhaps clean, must not stay)
+            [ -n "${listed:-}" ] || t="$(sed "s#<!-- security-report:end -->#**This run's results could not be confirmed on the Release** (it could not be listed): see [the run]($run).\n<!-- security-report:end -->#" <<< "$t")"
+            printf '%s\n' "$t"
+          }
+          [ -z "$gone" ] || echo "::error::not current on the Release: $gone"
+          if ! body="$(thrice gh release view "$tag" --repo "$repo" --json body --jq .body)"; then
+            echo "::error::the release notes for $tag could not be read; left unchanged"; rc=1
+          elif printf '%s\n' "$body" | sed '/<!-- security-report:begin -->/,/<!-- security-report:end -->/d' > "$notes"; then
+            links < "$sec" | stamp > "$notes.sec"; links < "$brief" | stamp > "$notes.brief"; links bare < "$brief" | stamp > "$notes.link"
+            fits() { [ $(( $(wc -m < "$notes") + $(wc -m < "$1") )) -le 125000 ]; }
+            if ! [ -s "$notes.sec" ] || ! [ -s "$notes.brief" ] || ! [ -s "$notes.link" ]; then
+              echo "::error::the release notes could not be rendered; left unchanged"; rc=1; notes=""
+            elif fits "$notes.sec"; then cat "$notes.sec" >> "$notes"
+            elif fits "$notes.brief"; then
+              cat "$notes.brief" >> "$notes"; echo "::error::the release notes hold only a link to the report: the full section did not fit"; rc=1
+            elif fits "$notes.link"; then
+              cat "$notes.link" >> "$notes"; echo "::error::the release notes hold only a link to the report (the files not attached are named in the log only)"; rc=1
+            elif printf '%s\n' '<!-- security-report:begin -->' "Security report: see [the run]($run); [every release run for $tag]($later)." '<!-- security-report:end -->' > "$notes.min" && fits "$notes.min"; then
+              cat "$notes.min" >> "$notes"; echo "::error::the release notes have room only for a pointer to the run"; rc=1
+            elif grep -q '<!-- security-report:begin -->' <<< "$body"; then  # an earlier section must not stay
+              echo "::error::the release notes have no room for the report: the earlier section removed"; rc=1
+            else echo "::error::the release notes have no room even for a link to the report; left unchanged"; rc=1; notes=""; fi
+            [ -z "$notes" ] || thrice gh release edit "$tag" --repo "$repo" --notes-file "$notes" || { echo "::error::the release notes were not updated"; rc=1; }
+          else
+            echo "::error::the release notes for $tag could not be assembled; left unchanged"; rc=1
+          fi
+          exit $rc
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: security-publish-checksums, path: publish-out/, if-no-files-found: ignore }

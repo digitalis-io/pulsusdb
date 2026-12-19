@@ -29,6 +29,9 @@ jobs:
       - name: The release report keeps reporting after each failure
         if: ${{ !cancelled() }}
         run: ci/security/test_report_scripts.sh
+      - name: Publication to the Release carries on after a failure
+        if: ${{ !cancelled() && steps.co.outcome == 'success' }}
+        run: ci/security/test_publish.sh
       - name: Nightly rescan carries on after a failure
         if: ${{ !cancelled() && steps.co.outcome == 'success' }}
         run: ci/security/test_rescan.sh
