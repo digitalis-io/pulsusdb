@@ -38,8 +38,8 @@ docs/query-lowering.md	crates/pulsus-read/src/canonical_labels.rs:131-163	crates
 docs/query-lowering.md	crates/pulsus-read/src/compile/fold.rs:626	crates/pulsus-read/src/compile/fold.rs	626		prose	Relation	Relation
 docs/query-lowering.md	crates/pulsus-read/src/compile/fold.rs:977-984	crates/pulsus-read/src/compile/fold.rs	977	984	line	residual_effect	Capability::No(reason) => { rel = lw.residual_effect(stage, rel); how.push(Disposition::Residual(ResidualReason::Blocked
 docs/query-lowering.md	crates/pulsus-read/src/compile/plan.rs:550	crates/pulsus-read/src/compile/plan.rs	550		line	Disposition	Disposition::Residual(_) => {
-docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:763-764	crates/pulsus-read/src/logql/error.rs	763	764	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
-docs/query-lowering.md	crates/pulsus-read/src/logql/params.rs:124	crates/pulsus-read/src/logql/params.rs	124		line	DEFAULT_MAX_STREAMS	pub const DEFAULT_MAX_STREAMS: usize = 100_000;
+docs/query-lowering.md	crates/pulsus-read/src/logql/error.rs:746-747	crates/pulsus-read/src/logql/error.rs	746	747	line	PipelineInvalid	#[error("{reason}")] PipelineInvalid { reason: String },
+docs/query-lowering.md	crates/pulsus-read/src/logql/params.rs:121	crates/pulsus-read/src/logql/params.rs	121		line	DEFAULT_NARROW_ABOVE_STREAMS	pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1663	crates/pulsus-read/src/logql/plan.rs	1663		line	result_limit	let result_limit = p.limit;
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1664	crates/pulsus-read/src/logql/plan.rs	1664		line	has_unpushed_dropping_stage	let fetch_until_limit = has_unpushed_dropping_stage(&log_expr.pipeline);
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:1693	crates/pulsus-read/src/logql/plan.rs	1693		line	oversample	/// oversample and parser-only pipelines keep byte-identical SQL.
@@ -128,7 +128,7 @@ docs/query-to-sql.md	crates/pulsus-read/src/compile/fold.rs:691-712	crates/pulsu
 docs/query-to-sql.md	crates/pulsus-read/src/logql/compile.rs:338	crates/pulsus-read/src/logql/compile.rs	338		prose	NotPushable	BlockReason::NotPushable
 docs/query-to-sql.md	crates/pulsus-read/src/logql/compile.rs:671	crates/pulsus-read/src/logql/compile.rs	671		prose	template	Never
 docs/query-to-sql.md	crates/pulsus-read/src/logql/compile.rs:672	crates/pulsus-read/src/logql/compile.rs	672		line	capability	fn capability(&self, _s: &LqlLink, _rel: &Relation<Lql>) -> Capability {
-docs/query-to-sql.md	crates/pulsus-read/src/logql/error.rs:774-777	crates/pulsus-read/src/logql/error.rs	774	777	line	intentionally	"pipeline error: '{error_type}' for series: '{series}'.\n\ Use a label filter to intentionally skip this error. (e.g | _
+docs/query-to-sql.md	crates/pulsus-read/src/logql/error.rs:757-760	crates/pulsus-read/src/logql/error.rs	757	760	line	intentionally	"pipeline error: '{error_type}' for series: '{series}'.\n\ Use a label filter to intentionally skip this error. (e.g | _
 docs/query-to-sql.md	crates/pulsus-read/src/logql/ip.rs:169	crates/pulsus-read/src/logql/ip.rs	169		prose	get_or_init	[0-9]{1,3}(?:\.[0-9]{1,3}){3}
 docs/query-to-sql.md	crates/pulsus-read/src/logql/ip.rs:197-210	crates/pulsus-read/src/logql/ip.rs	197	210	line	ipv6_candidate_re	pub(crate) fn line_has_ip_in(matcher: &IpMatcher, line: &str) -> bool { match matcher { IpMatcher::V4 { .. } => ipv4_can
 docs/query-to-sql.md	crates/pulsus-read/src/logql/labels.rs:328	crates/pulsus-read/src/logql/labels.rs	328		prose	merge_labels_with_structured_metadata	structured_metadata
@@ -165,14 +165,14 @@ docs/query-to-sql.md	escape.rs:94	crates/pulsus-read/src/logql/escape.rs	94		lin
 docs/query-to-sql.md	labels.rs:328	crates/pulsus-read/src/logql/labels.rs	328		prose	merge_labels_with_structured_metadata	structured_metadata
 docs/query-to-sql.md	labels.rs:66	crates/pulsus-read/src/logql/labels.rs	66		prose	render_labels_json_sorted	render_labels_json_sorted
 docs/query-to-sql.md	logql/charge.rs:1326	crates/pulsus-read/src/logql/charge.rs	1326		line	MAX_STREAMS_RESULT_BYTES	pub const MAX_STREAMS_RESULT_BYTES: u64 = 1024 * 1024 * 1024;
-docs/query-to-sql.md	logql/error.rs:767-773	crates/pulsus-read/src/logql/error.rs	767	773	prose	aggregation	400
-docs/query-to-sql.md	logql/error.rs:774-777	crates/pulsus-read/src/logql/error.rs	774	777	prose	intentionally	pipeline
-docs/query-to-sql.md	logql/exec/metric.rs:341	crates/pulsus-read/src/logql/exec/metric.rs	341		line	rate_after_sum	let series = match rate_after_sum(mp) {
-docs/query-to-sql.md	logql/exec/metric.rs:588	crates/pulsus-read/src/logql/exec/metric.rs	588		line	one_point_answer	apply_leaf_aggs(mp, one_point_answer(mp, result), 0)
+docs/query-to-sql.md	logql/error.rs:750-756	crates/pulsus-read/src/logql/error.rs	750	756	prose	aggregation	400
+docs/query-to-sql.md	logql/error.rs:757-760	crates/pulsus-read/src/logql/error.rs	757	760	prose	intentionally	pipeline
+docs/query-to-sql.md	logql/exec/metric.rs:344	crates/pulsus-read/src/logql/exec/metric.rs	344		line	rate_after_sum	let series = match rate_after_sum(mp) {
+docs/query-to-sql.md	logql/exec/metric.rs:591	crates/pulsus-read/src/logql/exec/metric.rs	591		line	one_point_answer	apply_leaf_aggs(mp, one_point_answer(mp, result), 0)
 docs/query-to-sql.md	logql/exec/metric_routes.rs:383	crates/pulsus-read/src/logql/exec/metric_routes.rs	383		line	apply_leaf_aggs	apply_leaf_aggs(mp, result, folded)
 docs/query-to-sql.md	logql/exec/query.rs:210	crates/pulsus-read/src/logql/exec/query.rs	210		prose	apply_vector_aggs	vector_aggs
 docs/query-to-sql.md	logql/fold.rs:543	crates/pulsus-read/src/logql/fold.rs	543		line	SelectFold	pub(in crate::logql) struct SelectFold {
-docs/query-to-sql.md	logql/params.rs:124	crates/pulsus-read/src/logql/params.rs	124		line	DEFAULT_MAX_STREAMS	pub const DEFAULT_MAX_STREAMS: usize = 100_000;
+docs/query-to-sql.md	logql/params.rs:121	crates/pulsus-read/src/logql/params.rs	121		line	DEFAULT_NARROW_ABOVE_STREAMS	pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 docs/query-to-sql.md	logql/pipeline.rs:1360	crates/pulsus-read/src/logql/pipeline.rs	1360		line	PipelineError	pub fn compile(stages: &[Stage]) -> Result<Self, PipelineError> {
 docs/query-to-sql.md	logql/predicate.rs:1532	crates/pulsus-read/src/logql/predicate.rs	1532		line	format	sql: format!(
 docs/query-to-sql.md	logql/predicate.rs:1602	crates/pulsus-read/src/logql/predicate.rs	1602		line	regex_predicate	fn regex_predicate(pattern: &str) -> Result<String, PipelineError> {

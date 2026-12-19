@@ -229,7 +229,7 @@ fn engine_config(db: &str, scan_budget_bytes: u64) -> EngineConfig {
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes,
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
+        narrow_above_streams: 100_000,
         pipeline_scan_factor: 10,
         distributed: true,
     }

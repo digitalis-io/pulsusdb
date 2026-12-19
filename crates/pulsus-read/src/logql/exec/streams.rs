@@ -26,7 +26,10 @@ impl LogQlEngine {
                 );
             }
         }
-        let fingerprints = self.resolve_fingerprints(&sp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&sp.stage1_sql, sp.read_window(), explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok((Vec::new(), false));
         }

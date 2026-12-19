@@ -91,7 +91,7 @@ fn engine_config(db: &str) -> EngineConfig {
         patterns_table: "log_patterns".to_string(),
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
+        narrow_above_streams: 100_000,
         pipeline_scan_factor: 10,
         distributed: false,
     }
@@ -1659,7 +1659,7 @@ async fn a_selector_matching_more_streams_than_one_statement_could_list_is_answe
 }
 
 /// **T2 (issue #399).** Discovery has no stream cap: a store with more
-/// active streams than `max_streams` is answered whole. The answer is
+/// active streams than `narrow_above_streams` is answered whole. The answer is
 /// label values, not streams.
 #[tokio::test]
 async fn discovery_is_not_capped_by_the_stream_count() {
@@ -1672,7 +1672,7 @@ async fn discovery_is_not_capped_by_the_stream_count() {
     let engine = LogQlEngine::new(
         data_client(&db).await,
         EngineConfig {
-            max_streams: 2,
+            narrow_above_streams: 2,
             ..engine_config(&db)
         },
         pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),

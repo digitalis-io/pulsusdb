@@ -135,7 +135,7 @@ impl LogQlEngine {
     /// dispatch for `/labels`, `/label/{name}/values` and
     /// `/detected_labels` (issues #482 and #399).
     ///
-    /// One statement; no stream cap; an empty answer is zero rows. The
+    /// One statement; an empty answer is zero rows. The
     /// selector's stage-1 statement, when there is one, is nested inside the
     /// activity read, which is nested inside the index scan (issue #399,
     /// D1–D3). The answer is bounded at [`Self::discovery_max_rows`] rows:
@@ -278,8 +278,8 @@ impl LogQlEngine {
     /// so `/series` with no `match[]` — and `/series?match[]={}` — is a
     /// `200` over every series there. That branch skips stage 1 entirely
     /// and reads [`LogQlEngine::all_active_fingerprints`], bounded by the
-    /// same `max_streams` cap and the same scan budget as the matched
-    /// path, over two statements instead of three.
+    /// same scan budget as the matched path, over two statements instead of
+    /// three.
     pub async fn series(
         &self,
         selectors: &[Expr],
@@ -331,6 +331,10 @@ impl LogQlEngine {
         // applied as its own statement.
         let window = self.activity_window(b);
         let mut withheld = false;
+        // Issue #1025: `true` while every selector's set was narrowed to the
+        // streams with data in `window`, which the activity filter below
+        // would keep whole.
+        let mut every_set_narrowed = true;
         if selectors.is_empty() {
             // Issue #406 Part A: no `match[]` (or a lone `{}`) means
             // "every series active in the window". There is no selector to
@@ -350,8 +354,6 @@ impl LogQlEngine {
                     None,
                 );
             }
-            // Capped inside the streaming loop, so `check_stream_cap` must
-            // NOT be repeated on the result here.
             fingerprints = self.all_active_fingerprints(window).await?;
         } else {
             for expr in selectors {
@@ -373,7 +375,10 @@ impl LogQlEngine {
                     // Issue #914: on an engine that withholds, a selector
                     // whose stage 1 is withheld ends there, and the next
                     // selector's stage 1 is still built.
-                    let fps = match self.resolve_fingerprints(&stage1_sql).await {
+                    let resolved = match self
+                        .resolve_streams(&stage1_sql, window, explain.as_deref_mut())
+                        .await
+                    {
                         Err(ReadError::Clickhouse(ChError::NotSent))
                             if self.client.withholding() =>
                         {
@@ -382,7 +387,8 @@ impl LogQlEngine {
                         }
                         r => r?,
                     };
-                    fingerprints.extend(fps);
+                    every_set_narrowed &= resolved.narrowed;
+                    fingerprints.extend(resolved.fingerprints);
                     streams_table = table;
                 }
             }
@@ -391,39 +397,29 @@ impl LogQlEngine {
             }
             fingerprints.sort_unstable();
             fingerprints.dedup();
-            // Each selector's own `resolve_fingerprints` call already caps
-            // that *individual* selector at `max_streams`
-            // (`check_stream_cap` inside it), but says nothing about the
-            // deduped union across selectors — N disjoint `match[]` values
-            // can each stay under the cap individually while their union
-            // blows well past it, building an oversized stage-2
-            // `fingerprint IN (...)` hydration query (round-1 code review
-            // finding 1). Re-check the cap on the union before proceeding.
-            check_stream_cap(fingerprints.len(), self.config.max_streams)?;
             if fingerprints.is_empty() {
                 return Ok(Vec::new());
             }
-            // Ordering is load-bearing in both directions: filtering first
-            // would silently relax `max_streams` to the post-window
-            // survivors
-            // (`series_stream_cap.rs::series_cap_counts_the_pre_window_union`).
-            if let Some(e) = explain.as_mut() {
-                e.push(
-                    "series_activity_filter",
-                    over_streams(&fingerprints, |set| {
-                        super::sql::active_fingerprints(
-                            &self.tenant,
-                            &self.config.rollup_table,
-                            super::sql::ActivityScope::Listed(set),
-                            window,
-                            self.config.rollup_res_ns,
-                        )
-                    })
-                    .sql,
-                    None,
-                );
+            // A narrowed set is already the streams with data in `window`.
+            if !every_set_narrowed {
+                if let Some(e) = explain.as_mut() {
+                    e.push(
+                        "series_activity_filter",
+                        over_streams(&fingerprints, |set| {
+                            super::sql::active_fingerprints(
+                                &self.tenant,
+                                &self.config.rollup_table,
+                                super::sql::ActivityScope::Listed(set),
+                                window,
+                                self.config.rollup_res_ns,
+                            )
+                        })
+                        .sql,
+                        None,
+                    );
+                }
+                fingerprints = self.active_fingerprints(&fingerprints, window).await?;
             }
-            fingerprints = self.active_fingerprints(&fingerprints, window).await?;
         }
         if fingerprints.is_empty() {
             return Ok(Vec::new());

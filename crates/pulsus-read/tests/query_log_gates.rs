@@ -111,7 +111,6 @@ fn plan_ctx(db: &str) -> PlanCtx<'_> {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     }
 }
@@ -710,7 +709,7 @@ fn engine_config(db: &str, scan_budget_bytes: u64) -> EngineConfig {
         patterns_table: "log_patterns".to_string(),
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes,
-        max_streams: 100_000,
+        narrow_above_streams: 100_000,
         pipeline_scan_factor: 10,
         distributed: false,
     }

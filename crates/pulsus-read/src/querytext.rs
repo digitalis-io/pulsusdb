@@ -26,7 +26,7 @@
 //! stream/fingerprint cap) is never rejected.
 //!
 //! **Sizing argument for [`MAX_QUERY_TEXT_BYTES`] (8 MiB).** The
-//! guaranteed-admitted envelope this cap must cover: `DEFAULT_MAX_STREAMS`
+//! guaranteed-admitted envelope this cap must cover: `DEFAULT_NARROW_ABOVE_STREAMS`
 //! (100,000) worst-case fingerprint set elements (`'` + 39 digits + `'` +
 //! the `", "` separator = 43 B/entry ⇒ 4,299,998 B; issue #399), plus 10,000
 //! distinct 64-byte escaped service literals (~660 KB), plus 1 MiB of
@@ -36,7 +36,7 @@
 //! template/window/keyset-tuple overhead (< 400 B) — 6,074,510 B, 1.38×
 //! under 8 MiB and well above
 //! ClickHouse's 262,144-byte default (which admits only ≈6,096 such
-//! elements — below the product's own 100k stream cap).
+//! elements — below `DEFAULT_NARROW_ABOVE_STREAMS`).
 //! Requests whose rendered text exceeds this envelope (unbounded
 //! service/filter width, or a large metrics fan-out) are rejected by
 //! [`ensure_query_text_fits`] before dispatch, never sent to ClickHouse to

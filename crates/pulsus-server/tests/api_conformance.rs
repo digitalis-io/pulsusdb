@@ -37,21 +37,15 @@
 //! fails if two collide.
 //!
 //! **`query_too_broad` (422) live coverage** (code-review round-1 finding):
-//! `TooBroadReason` has two independent triggers (`logql/error.rs`) —
-//! `StreamCap` (`DEFAULT_MAX_STREAMS = 100_000`, hard-coded, **no** config
-//! knob exists to lower it — `PULSUS_LOGQL_MAX_STREAMS` is a doc-comment
-//! aspiration in `pulsus-read`, never wired into `pulsus-config`/`env.rs`)
-//! and `ScanBudgetBytes` (`reader.logql_scan_budget_bytes`, **is**
-//! configurable via `PULSUS_LOGQL_SCAN_BUDGET_BYTES`, default 50 GiB). The
-//! sixth spawn below sets that budget to `1` byte and seeds two minimal
-//! rows — any real read exceeds 1 byte, tripping ClickHouse's `code 307
-//! TOO_MANY_BYTES` -> `ReadError::QueryTooBroad(ScanBudgetBytes)` -> the
-//! same documented `422` taxonomy row `StreamCap` would
-//! have produced (this matrix asserts status/envelope only, never internal
-//! correctness — either `TooBroadReason` variant proves the same live
-//! contract). The `StreamCap` trigger specifically stays unit-level-only
-//! (`logql/exec.rs::exceeding_the_stream_cap_maps_to_stream_cap_not_scan_budget_bytes`),
-//! since it has no config knob to reach cheaply.
+//! `ScanBudgetBytes` (`reader.logql_scan_budget_bytes`, configurable via
+//! `PULSUS_LOGQL_SCAN_BUDGET_BYTES`, default 50 GiB) is the LogQL trigger
+//! reachable by configuration; no LogQL query is refused for its stream
+//! count (issue #1025). The sixth spawn below sets that budget to `1` byte
+//! and seeds two minimal rows — any read exceeds 1 byte, tripping
+//! ClickHouse's `code 307 TOO_MANY_BYTES` ->
+//! `ReadError::QueryTooBroad(ScanBudgetBytes)` -> the documented `422`
+//! taxonomy row (this matrix asserts status/envelope only, never internal
+//! correctness).
 
 #[path = "support/live_db.rs"]
 mod live_db;
@@ -3393,8 +3387,7 @@ async fn reader_only_mode_compat_on_writer_compat_route_404() {
 // ---------------------------------------------------------------------
 // Spawn 6: PULSUS_LOGQL_SCAN_BUDGET_BYTES=1 — the live `422
 // query_too_broad` case (code-review round-1 finding: `scan_budget_bytes`
-// *is* configurable, unlike the hard-coded `DEFAULT_MAX_STREAMS` — see
-// this module's doc comment for the full rationale).
+// is configurable — see this module's doc comment).
 // ---------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]

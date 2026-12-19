@@ -333,7 +333,6 @@ fn every_corpus_log_query_still_plans_ok_under_regex_validation() {
                 rollup_table: "log_metrics_5s",
                 rollup_res_ns: 5_000_000_000,
                 scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-                max_streams: 100_000,
                 pipeline_scan_factor: 10,
             };
             plan(&expr, &params, &ctx).unwrap_or_else(|e| {
@@ -532,7 +531,6 @@ fn pushed_filter_count(query: &str) -> usize {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     };
     match plan(&expr, &params, &ctx) {
@@ -801,7 +799,6 @@ fn has_a_wrapped_variant_with_a_pipeline(query: &str) -> bool {
         rollup_table: "log_metrics_5s",
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams: 100_000,
         pipeline_scan_factor: 10,
     };
     match plan(&expr, &params, &ctx) {

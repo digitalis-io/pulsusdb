@@ -4,8 +4,8 @@
 //! enough context to be actionable in the `X-Pulsus-Explain`/query-error
 //! envelope #13 builds.
 //!
-//! **Budget vs stream-cap are structurally distinct** (architect plan
-//! amendment §4, review finding 4): a ClickHouse row/stream limit must
+//! **Budget vs row limits are structurally distinct** (architect plan
+//! amendment §4, review finding 4): a ClickHouse row limit must
 //! never masquerade as the byte scan budget, and neither is ever surfaced
 //! as a generic `ChError::Timeout` — a caller inspecting `ReadError` can
 //! always tell "this query was too broad" from "this query's execution
@@ -28,9 +28,6 @@ use thiserror::Error;
 ///   `max_bytes_to_read` (code 307), the traces `max_bytes_to_read`/
 ///   `max_result_bytes` throw settings (codes 307/396), and the traces
 ///   engine's Rust-side retention counter.
-/// - [`TooBroadReason::StreamCap`] — the LogQL Stage-1 fingerprint cap,
-///   a Rust-side structural limit; never produced from a ClickHouse
-///   error code.
 /// - [`TooBroadReason::TraceScanBudgetRows`] — `max_rows_to_read` (code
 ///   158) on the traces read paths only; LogQL never sets that setting.
 /// - [`TooBroadReason::TraceMetricsSetRows`] — the trace-metrics
@@ -74,14 +71,6 @@ pub enum TooBroadReason {
         budget_bytes: u64,
         estimate: Option<u64>,
     },
-    /// Stage 1 resolved more fingerprints than [`crate::logql::params::DEFAULT_MAX_STREAMS`]
-    /// (or a caller-supplied cap) — a Rust-side structural limit, never a
-    /// ClickHouse row cap. `max_rows_to_read` is never set on **LogQL**
-    /// read paths (the traces scan budget sets it deliberately on its
-    /// generator queries, where code 158 maps to
-    /// [`TooBroadReason::TraceScanBudgetRows`]), so on the LogQL path
-    /// ClickHouse code 158 `TOO_MANY_ROWS` can never masquerade as this.
-    StreamCap { count: usize, cap: usize },
     /// The traces search scan budget (`reader.traceql_scan_budget_rows`,
     /// applied as `max_rows_to_read` + `read_overflow_mode='throw'` to
     /// every candidate-generator/hydration query — issue #57 plan v4
@@ -427,12 +416,6 @@ impl fmt::Display for TooBroadReason {
                 ),
                 None => write!(f, "scan budget of {budget_bytes} bytes exceeded"),
             },
-            TooBroadReason::StreamCap { count, cap } => {
-                write!(
-                    f,
-                    "resolved {count} streams, exceeding the {cap}-stream cap"
-                )
-            }
             TooBroadReason::TraceScanBudgetRows { budget_rows } => {
                 write!(f, "trace scan budget of {budget_rows} rows exceeded")
             }
@@ -933,19 +916,6 @@ mod tests {
     }
 
     #[test]
-    fn stream_cap_display_names_count_and_cap() {
-        let reason = TooBroadReason::StreamCap {
-            count: 150_000,
-            cap: 100_000,
-        };
-        let msg = reason.to_string();
-        assert!(msg.contains("150000"));
-        assert!(msg.contains("100000"));
-    }
-
-    /// Issue M6-10 review round 1: the two client-aggregation breadth
-    /// guards are named, actionable too-broad reasons.
-    #[test]
     fn metric_buckets_display_names_count_and_cap() {
         let msg = TooBroadReason::MetricBuckets {
             buckets: 3_600_000,
@@ -1069,7 +1039,10 @@ mod tests {
 
     #[test]
     fn query_too_broad_display_wraps_the_reason() {
-        let err = ReadError::QueryTooBroad(TooBroadReason::StreamCap { count: 1, cap: 1 });
+        let err = ReadError::QueryTooBroad(TooBroadReason::ScanBudgetBytes {
+            budget_bytes: 1,
+            estimate: None,
+        });
         assert!(err.to_string().contains("query too broad"));
     }
 

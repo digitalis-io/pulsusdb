@@ -144,7 +144,7 @@ fn bucket_grid(grid_start: i64, end_ns: i64, step_ns: u64) -> Vec<i64> {
 /// accumulator materialization (review round 1, finding 2 — an
 /// `absent_over_time` over a huge range with a tiny step must never
 /// allocate an attacker-sized grid). A documented constant, not a config
-/// field (the `DEFAULT_MAX_STREAMS` precedent).
+/// field (the `DEFAULT_NARROW_ABOVE_STREAMS` precedent).
 pub const MAX_CLIENT_AGG_BUCKETS: u64 = 11_000;
 
 /// **The one grid-resolution guard** (issue #227 review round 7,
