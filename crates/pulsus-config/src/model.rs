@@ -1197,6 +1197,20 @@ impl Config {
 mod tests {
     use super::*;
 
+    /// **T-P4e-1**: the removed push flag is an unknown key: a file setting
+    /// it is refused at load, naming the key.
+    #[test]
+    fn t_p4e_1_the_push_flag_is_an_unknown_key() {
+        let got = serde_norway::from_str::<Config>("reader:\n  promql_grouped_push: false\n");
+        match got {
+            Err(e) => assert!(
+                e.to_string().contains("promql_grouped_push"),
+                "the refusal names the key: {e}"
+            ),
+            Ok(_) => panic!("a file setting `reader.promql_grouped_push` loads"),
+        }
+    }
+
     #[test]
     fn config_default_matches_documented_defaults() {
         let cfg = Config::default();

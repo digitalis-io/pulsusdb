@@ -5706,3 +5706,86 @@ async fn regenerate_p3b_lines() {
         Err(_) => print!("{text}"),
     }
 }
+
+// ===== P4e: the push flag removed ==========================================
+
+/// **T-P4e-8**: the default engine pushes: `sum(rate(m_total{job="x"}[5m]))`
+/// over 1 h at 60 s is one pushed statement charging 62 in both tenants,
+/// refused at `max_samples` 61 and answered at 62.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4e_8_the_default_engine_pushes() {
+    if skipping() {
+        return;
+    }
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4e"), end).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let cache = cc_cache(&f, 16 * 24 * HOUR).await;
+    let expr = parse(r#"sum(rate(m_total{job="x"}[5m]))"#).expect("parses");
+    let p = cc_range(end, HOUR, MIN);
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let t = cc_tenant(org);
+        for (cap, answers) in [(None, true), (Some(61u64), false), (Some(62), true)] {
+            // At the base the file's `engine_config` sets push off; P4e
+            // removes the field and this line with it.
+            let mut cfg = MetricsConfig {
+                grouped_push: true,
+                ..engine_config(&f.db)
+            };
+            if let Some(c) = cap {
+                cfg.max_samples = c;
+            }
+            let e = MetricsEngine::new(
+                ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+                Arc::clone(&cache),
+                cfg,
+            )
+            .with_rollup_levels(Arc::clone(&slot));
+            let got = e.query_explained(&t, &expr, &p).await;
+            match (&got, answers) {
+                (Ok((_, _, explain)), true) => {
+                    let pushed = explain
+                        .stages
+                        .iter()
+                        .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"))
+                        .count();
+                    if pushed != 1 {
+                        failures.push(format!("'{org}' {cap:?}: {pushed} pushed statements"));
+                    }
+                }
+                (Err(e), false) => {
+                    if !format!("{e:?}").contains("MetricSamples { cap: 61 }") {
+                        failures.push(format!("'{org}' {cap:?}: {e:?}"));
+                    }
+                }
+                _ => failures.push(format!("'{org}' {cap:?}: {:?}", got.as_ref().err())),
+            }
+        }
+        let (_, _, facts) = MetricsEngine::new(
+            ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            Arc::clone(&cache),
+            MetricsConfig {
+                grouped_push: true,
+                ..engine_config(&f.db)
+            },
+        )
+        .with_rollup_levels(Arc::clone(&slot))
+        .query_with_facts(&t, &expr, &p)
+        .await
+        .expect("the default answers");
+        if facts.charged_samples != 62 {
+            failures.push(format!("'{org}': charge {}", facts.charged_samples));
+        }
+    }
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
+}

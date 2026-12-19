@@ -7468,6 +7468,54 @@ pub(super) fn value_to_query_result(value: QueryValue) -> QueryResult {
 
 #[cfg(test)]
 mod tests {
+    /// **T-P4e-4**: in the metrics product files the push switch is a
+    /// test seam only: `without_push` is defined once, under
+    /// `#[cfg(any(test, feature = "test-support"))]`, and called nowhere;
+    /// no `grouped_push` identifier is left (the explain stage's name
+    /// `"grouped_push"` stays); `read_selectors` takes no `push`.
+    #[test]
+    fn t_p4e_4_the_push_switch_is_a_test_seam() {
+        let mut failures = Vec::new();
+        let mut defined = 0;
+        for (name, lines) in crate::metrics::series::tests::metrics_product() {
+            for (k, line) in lines.iter().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("without_push") {
+                    let gated = k >= 1
+                        && lines[k.saturating_sub(3)..k]
+                            .iter()
+                            .any(|l| l.contains("#[cfg(any(test, feature = \"test-support\"))]"));
+                    if code.contains("fn without_push") && gated {
+                        defined += 1;
+                    } else {
+                        failures.push(format!("{name}:{}: {}", k + 1, line.trim()));
+                    }
+                }
+                if code
+                    .replace("\"grouped_push\"", "")
+                    .contains("grouped_push")
+                {
+                    failures.push(format!("{name}:{}: {}", k + 1, line.trim()));
+                }
+            }
+            if name == "exec.rs" {
+                let text = lines.join("\n");
+                if let Some(at) = text.find("fn read_selectors(") {
+                    let sig = &text[at..at + text[at..].find('{').unwrap_or(0)];
+                    if sig.contains("push") {
+                        failures.push(format!("read_selectors takes a push: {sig}"));
+                    }
+                }
+            }
+        }
+        if defined != 1 {
+            failures.push(format!(
+                "{defined} gated definitions of without_push, want 1"
+            ));
+        }
+        assert!(failures.is_empty(), "T-P4e-4:\n{}", failures.join("\n"));
+    }
+
     use super::*;
 
     /// **T63c-4** (issue #989 step 6.3c), its executor half: the future

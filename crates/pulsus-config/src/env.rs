@@ -640,6 +640,33 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
 
+    /// **T-P4e-2**: `PULSUS_PROMQL_GROUPED_PUSH` is no longer read: it is
+    /// not listed, and whatever it holds the configuration is the default.
+    #[test]
+    fn t_p4e_2_the_push_variable_is_ignored() {
+        assert!(
+            !ALL_ENV_VARS.contains(&"PULSUS_PROMQL_GROUPED_PUSH"),
+            "ALL_ENV_VARS lists the removed variable"
+        );
+        let base = {
+            let mut cfg = Config::default();
+            apply_env(&mut cfg).expect("the environment as it is");
+            cfg.to_redacted_yaml().expect("dump")
+        };
+        for value in ["false", "maybe"] {
+            // SAFETY: test-only; no other test in this crate reads this
+            // variable.
+            unsafe { std::env::set_var("PULSUS_PROMQL_GROUPED_PUSH", value) };
+            let mut cfg = Config::default();
+            let got = apply_env(&mut cfg).map(|()| cfg.to_redacted_yaml().expect("dump"));
+            unsafe { std::env::remove_var("PULSUS_PROMQL_GROUPED_PUSH") };
+            match got {
+                Ok(dump) => assert_eq!(dump, base, "{value}: the configuration moved"),
+                Err(e) => panic!("{value}: refused at load: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn all_env_vars_has_no_duplicates() {
         let mut sorted = ALL_ENV_VARS.to_vec();
