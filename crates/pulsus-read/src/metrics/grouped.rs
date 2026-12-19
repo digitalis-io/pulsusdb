@@ -401,13 +401,21 @@ pub enum NodeDecline {
     Matching,
 }
 
-/// The operator of a pushed join (shape C), as its statement writes it: an
-/// arithmetic operator or a comparison. [`JoinOp::of`] is the one owner of
-/// which PromQL operators are pushed and of the SQL each is written as.
+/// The operator of a pushed join (shape C). [`JoinOp::of`] is the one owner
+/// of which PromQL operators are pushed, and [`JoinOp::sql`] of the SQL
+/// each is written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinOp {
-    Arith(&'static str),
-    Cmp(&'static str),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 impl JoinOp {
@@ -419,17 +427,41 @@ impl JoinOp {
         use pulsus_promql::BinOp;
         // Stub (tests commit): today's two maps and gate, joined.
         Ok(match bin {
-            BinOp::Eq => JoinOp::Cmp("="),
-            BinOp::Ne => JoinOp::Cmp("!="),
-            BinOp::Gt => JoinOp::Cmp(">"),
-            BinOp::Lt => JoinOp::Cmp("<"),
-            BinOp::Ge => JoinOp::Cmp(">="),
-            BinOp::Le => JoinOp::Cmp("<="),
-            BinOp::Add => JoinOp::Arith("+"),
-            BinOp::Sub => JoinOp::Arith("-"),
-            BinOp::Mul => JoinOp::Arith("*"),
-            _ => JoinOp::Arith("/"),
+            BinOp::Add => JoinOp::Add,
+            BinOp::Sub => JoinOp::Sub,
+            BinOp::Mul => JoinOp::Mul,
+            BinOp::Eq => JoinOp::Eq,
+            BinOp::Ne => JoinOp::Ne,
+            BinOp::Lt => JoinOp::Lt,
+            BinOp::Le => JoinOp::Le,
+            BinOp::Gt => JoinOp::Gt,
+            BinOp::Ge => JoinOp::Ge,
+            _ => JoinOp::Div,
         })
+    }
+
+    /// The operator as the statement writes it.
+    pub fn sql(self) -> &'static str {
+        match self {
+            JoinOp::Add => "+",
+            JoinOp::Sub => "-",
+            JoinOp::Mul => "*",
+            JoinOp::Div => "/",
+            JoinOp::Eq => "=",
+            JoinOp::Ne => "!=",
+            JoinOp::Lt => "<",
+            JoinOp::Le => "<=",
+            JoinOp::Gt => ">",
+            JoinOp::Ge => ">=",
+        }
+    }
+
+    /// Whether it is a comparison.
+    pub fn is_cmp(self) -> bool {
+        match self {
+            JoinOp::Add | JoinOp::Sub | JoinOp::Mul | JoinOp::Div => false,
+            JoinOp::Eq | JoinOp::Ne | JoinOp::Lt | JoinOp::Le | JoinOp::Gt | JoinOp::Ge => true,
+        }
     }
 }
 
@@ -3232,19 +3264,19 @@ mod tests {
     fn every_promql_operator_maps_to_one_join_op_or_declines() {
         use pulsus_promql::BinOp;
         let want = [
-            (BinOp::Add, Ok(JoinOp::Arith("+"))),
-            (BinOp::Sub, Ok(JoinOp::Arith("-"))),
-            (BinOp::Mul, Ok(JoinOp::Arith("*"))),
-            (BinOp::Div, Ok(JoinOp::Arith("/"))),
+            (BinOp::Add, Ok(JoinOp::Add)),
+            (BinOp::Sub, Ok(JoinOp::Sub)),
+            (BinOp::Mul, Ok(JoinOp::Mul)),
+            (BinOp::Div, Ok(JoinOp::Div)),
             (BinOp::Mod, Err(NodeDecline::Operator)),
             (BinOp::Pow, Err(NodeDecline::Operator)),
             (BinOp::Atan2, Err(NodeDecline::Operator)),
-            (BinOp::Eq, Ok(JoinOp::Cmp("="))),
-            (BinOp::Ne, Ok(JoinOp::Cmp("!="))),
-            (BinOp::Lt, Ok(JoinOp::Cmp("<"))),
-            (BinOp::Le, Ok(JoinOp::Cmp("<="))),
-            (BinOp::Gt, Ok(JoinOp::Cmp(">"))),
-            (BinOp::Ge, Ok(JoinOp::Cmp(">="))),
+            (BinOp::Eq, Ok(JoinOp::Eq)),
+            (BinOp::Ne, Ok(JoinOp::Ne)),
+            (BinOp::Lt, Ok(JoinOp::Lt)),
+            (BinOp::Le, Ok(JoinOp::Le)),
+            (BinOp::Gt, Ok(JoinOp::Gt)),
+            (BinOp::Ge, Ok(JoinOp::Ge)),
             (BinOp::TrimUpper, Err(NodeDecline::Operator)),
             (BinOp::TrimLower, Err(NodeDecline::Operator)),
         ];
@@ -3254,6 +3286,16 @@ mod tests {
             .map(|(bin, w)| format!("{bin:?}: {:?}, want {w:?}", JoinOp::of(*bin)))
             .collect();
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A join operator is the size of the operator it replaces, so no shape
+    /// that holds one grows.
+    #[test]
+    fn join_op_is_the_size_of_bin_op() {
+        assert_eq!(
+            std::mem::size_of::<JoinOp>(),
+            std::mem::size_of::<pulsus_promql::BinOp>()
+        );
     }
 
     /// T8: a `Level` arm at the finest level is pushed for both shapes, and
