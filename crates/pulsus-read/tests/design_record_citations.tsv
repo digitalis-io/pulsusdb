@@ -52,7 +52,7 @@ docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:4365	crates/pulsus-r
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:4400	crates/pulsus-read/src/logql/plan.rs	4400		prose	is_pushable_line_filter	is_pushable_line_filter
 docs/query-lowering.md	crates/pulsus-read/src/logql/plan.rs:83	crates/pulsus-read/src/logql/plan.rs	83		line	fetch_until_limit	pub fetch_until_limit: bool,
 docs/query-lowering.md	crates/pulsus-read/src/logql/post_agg.rs:3307-3350	crates/pulsus-read/src/logql/post_agg.rs	3307	3350	line	label_replace_peak_bytes	fn merge_matrix_collisions( items: Vec<MatrixSeries>, l: &Ledger<'_>, ) -> Result<Vec<MatrixSeries>, ReadError> { // Ent
-docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:1132	crates/pulsus-read/src/logql/sql.rs	1132		prose	stage3_keyset	stage3_keyset
+docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:1141	crates/pulsus-read/src/logql/sql.rs	1141		prose	stage3_keyset	stage3_keyset
 docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:709	crates/pulsus-read/src/logql/sql.rs	709		line	stage1	pub fn stage1(
 docs/query-lowering.md	crates/pulsus-read/src/logql/sql.rs:748	crates/pulsus-read/src/logql/sql.rs	748		line	probe	pub fn probe(
 docs/query-lowering.md	crates/pulsus-read/src/metrics/labels.rs:285	crates/pulsus-read/src/metrics/labels.rs	285		line	compile_user_regex_anchored	let re = pulsus_re2::compile_user_regex_anchored(&re2_pattern_to_rust(&m.value))
@@ -139,10 +139,10 @@ docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3430	crates/pulsus
 docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:3481	crates/pulsus-read/src/logql/pipeline.rs	3481		line	duration	/// not a duration unit.
 docs/query-to-sql.md	crates/pulsus-read/src/logql/pipeline.rs:6943	crates/pulsus-read/src/logql/pipeline.rs	6943		line	serde_json	serde_json::Value::Number(n) => n.to_string(),
 docs/query-to-sql.md	crates/pulsus-read/src/logql/plan.rs:2890	crates/pulsus-read/src/logql/plan.rs	2890		line	client	let client = if force_client
-docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1582	crates/pulsus-read/src/logql/sql.rs	1582		line	formation	/// full-body `tie_rank` order is imposed in Rust at group formation. And
-docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1582-1636	crates/pulsus-read/src/logql/sql.rs	1582	1636	prose	metric_raw_samples_sliding_with_rx	metric_raw_samples_sliding
-docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1649	crates/pulsus-read/src/logql/sql.rs	1649		prose	timestamp_ns	ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
-docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:950	crates/pulsus-read/src/logql/sql.rs	950		line	streams_table	pub fn stage2(tenant: &Tenant, streams_table: &str, fingerprints: &[FpLiteral]) -> String {
+docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1635	crates/pulsus-read/src/logql/sql.rs	1635		line	formation	/// full-body `tie_rank` order is imposed in Rust at group formation. And
+docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1626-1689	crates/pulsus-read/src/logql/sql.rs	1626	1689	prose	metric_raw_samples_sliding_with_rx	metric_raw_samples_sliding
+docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:1709	crates/pulsus-read/src/logql/sql.rs	1709		prose	timestamp_ns	ORDER BY service ASC, fingerprint ASC, timestamp_ns ASC
+docs/query-to-sql.md	crates/pulsus-read/src/logql/sql.rs:950	crates/pulsus-read/src/logql/sql.rs	950		line	streams_table	pub fn stage2(tenant: &Tenant, streams_table: &str, fingerprints: StreamSet<'_>) -> String {
 docs/query-to-sql.md	crates/pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		line	MAX_QUERY_TEXT_BYTES	pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 docs/query-to-sql.md	crates/pulsus-schema/src/checks.rs:29	crates/pulsus-schema/src/checks.rs	29		line	minor	if (major, minor) < (26, 11) {
 docs/query-to-sql.md	crates/pulsus-schema/src/checks.rs:76	crates/pulsus-schema/src/checks.rs	76		line	format	let sql = format!(
@@ -167,9 +167,9 @@ docs/query-to-sql.md	labels.rs:66	crates/pulsus-read/src/logql/labels.rs	66		pro
 docs/query-to-sql.md	logql/charge.rs:1326	crates/pulsus-read/src/logql/charge.rs	1326		line	MAX_STREAMS_RESULT_BYTES	pub const MAX_STREAMS_RESULT_BYTES: u64 = 1024 * 1024 * 1024;
 docs/query-to-sql.md	logql/error.rs:767-773	crates/pulsus-read/src/logql/error.rs	767	773	prose	aggregation	400
 docs/query-to-sql.md	logql/error.rs:774-777	crates/pulsus-read/src/logql/error.rs	774	777	prose	intentionally	pipeline
-docs/query-to-sql.md	logql/exec/metric.rs:336	crates/pulsus-read/src/logql/exec/metric.rs	336		line	rate_after_sum	let series = match rate_after_sum(mp) {
-docs/query-to-sql.md	logql/exec/metric.rs:570	crates/pulsus-read/src/logql/exec/metric.rs	570		line	one_point_answer	apply_leaf_aggs(mp, one_point_answer(mp, result), 0)
-docs/query-to-sql.md	logql/exec/metric_routes.rs:365	crates/pulsus-read/src/logql/exec/metric_routes.rs	365		line	apply_leaf_aggs	apply_leaf_aggs(mp, result, folded)
+docs/query-to-sql.md	logql/exec/metric.rs:341	crates/pulsus-read/src/logql/exec/metric.rs	341		line	rate_after_sum	let series = match rate_after_sum(mp) {
+docs/query-to-sql.md	logql/exec/metric.rs:588	crates/pulsus-read/src/logql/exec/metric.rs	588		line	one_point_answer	apply_leaf_aggs(mp, one_point_answer(mp, result), 0)
+docs/query-to-sql.md	logql/exec/metric_routes.rs:383	crates/pulsus-read/src/logql/exec/metric_routes.rs	383		line	apply_leaf_aggs	apply_leaf_aggs(mp, result, folded)
 docs/query-to-sql.md	logql/exec/query.rs:210	crates/pulsus-read/src/logql/exec/query.rs	210		prose	apply_vector_aggs	vector_aggs
 docs/query-to-sql.md	logql/fold.rs:543	crates/pulsus-read/src/logql/fold.rs	543		line	SelectFold	pub(in crate::logql) struct SelectFold {
 docs/query-to-sql.md	logql/params.rs:124	crates/pulsus-read/src/logql/params.rs	124		line	DEFAULT_MAX_STREAMS	pub const DEFAULT_MAX_STREAMS: usize = 100_000;
@@ -238,11 +238,12 @@ docs/query-to-sql.md	pulsus-read/src/logql/plan.rs:1057	crates/pulsus-read/src/l
 docs/query-to-sql.md	pulsus-read/src/querytext.rs:54	crates/pulsus-read/src/querytext.rs	54		line	MAX_QUERY_TEXT_BYTES	pub const MAX_QUERY_TEXT_BYTES: u64 = 8 * 1024 * 1024;
 docs/query-to-sql.md	pulsus-server/src/logs_api/mod.rs:56-60	crates/pulsus-server/src/logs_api/mod.rs	56	60	line	mount_log_query_routes	fn mount_log_query_routes(router: Router<AppState>, prefix: &str) -> Router<AppState> { router .route( &format!("{prefix
 docs/query-to-sql.md	sql.rs:111	crates/pulsus-read/src/logql/sql.rs	111		prose	RollupBytes	sum
-docs/query-to-sql.md	sql.rs:1703	crates/pulsus-read/src/logql/sql.rs	1703		prose	metric_range_bucketed	metric_range_bucketed
-docs/query-to-sql.md	sql.rs:1859	crates/pulsus-read/src/logql/sql.rs	1859		prose	metric_range_sliding	metric_range_sliding
-docs/query-to-sql.md	sql.rs:2055	crates/pulsus-read/src/logql/sql.rs	2055		prose	reduced_conversion_columns	reduced_conversion_columns
-docs/query-to-sql.md	sql.rs:2471	crates/pulsus-read/src/logql/sql.rs	2471		prose	metric_range_reduced	metric_range_reduced
-docs/query-to-sql.md	sql.rs:2843	crates/pulsus-read/src/logql/sql.rs	2843		prose	metric_range_rollup	metric_range_rollup
+docs/query-to-sql.md	sql.rs:1563	crates/pulsus-read/src/logql/sql.rs	1563		prose	metric_raw_samples	metric_raw_samples
+docs/query-to-sql.md	sql.rs:1763	crates/pulsus-read/src/logql/sql.rs	1763		prose	metric_range_bucketed	metric_range_bucketed
+docs/query-to-sql.md	sql.rs:1934	crates/pulsus-read/src/logql/sql.rs	1934		prose	metric_range_sliding	metric_range_sliding
+docs/query-to-sql.md	sql.rs:2138	crates/pulsus-read/src/logql/sql.rs	2138		prose	reduced_conversion_columns	reduced_conversion_columns
+docs/query-to-sql.md	sql.rs:2554	crates/pulsus-read/src/logql/sql.rs	2554		prose	metric_range_reduced	metric_range_reduced
+docs/query-to-sql.md	sql.rs:3009	crates/pulsus-read/src/logql/sql.rs	3009		prose	metric_range_rollup	metric_range_rollup
 docs/query-to-sql.md	sql.rs:322	crates/pulsus-read/src/logql/sql.rs	322		prose	LOGFMT_DECIDED_LINE	LOGFMT_DECIDED_LINE
 docs/query-to-sql.md	sql.rs:336	crates/pulsus-read/src/logql/sql.rs	336		prose	logfmt_count_columns	logfmt_count_columns
 docs/query-to-sql.md	sql.rs:748	crates/pulsus-read/src/logql/sql.rs	748		prose	probe	probe
