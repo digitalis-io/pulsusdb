@@ -26,7 +26,7 @@
 //! stream/fingerprint cap) is never rejected.
 //!
 //! **Sizing argument for [`MAX_QUERY_TEXT_BYTES`] (8 MiB).** The
-//! guaranteed-admitted envelope this cap must cover: `DEFAULT_MAX_STREAMS`
+//! guaranteed-admitted envelope this cap must cover: `DEFAULT_NARROW_ABOVE_STREAMS`
 //! (100,000) worst-case fingerprint set elements (`'` + 39 digits + `'` +
 //! the `", "` separator = 43 B/entry ⇒ 4,299,998 B; issue #399), plus 10,000
 //! distinct 64-byte escaped service literals (~660 KB), plus 1 MiB of

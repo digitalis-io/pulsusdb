@@ -349,7 +349,10 @@ impl LogQlEngine {
             .into_iter()
             .filter(|fp| setup.resolved.binary_search(fp).is_err())
             .collect();
-        check_stream_cap(setup.resolved.len() + added.len(), self.config.max_streams)?;
+        check_stream_cap(
+            setup.resolved.len() + added.len(),
+            self.config.narrow_above_streams,
+        )?;
         let mut pending: Vec<Fingerprint> = setup
             .resolved
             .iter()

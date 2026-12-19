@@ -240,7 +240,7 @@ pub(crate) fn engine_config_from(config: &Config) -> EngineConfig {
         // logql::exec::read_query_settings`, the single origin every LogQL
         // dispatch site's settings object comes from.
         read_max_memory_bytes: config.reader.logql_read_max_memory_bytes,
-        max_streams: pulsus_read::DEFAULT_MAX_STREAMS,
+        narrow_above_streams: pulsus_read::DEFAULT_NARROW_ABOVE_STREAMS,
         pipeline_scan_factor: config.reader.logql_pipeline_scan_factor,
         // Issue #399: the same predicate the `_dist` suffix above uses —
         // gates `distributed_product_mode='local'` on the three label-
@@ -776,7 +776,10 @@ mod tests {
             engine_cfg.scan_budget_bytes,
             config.reader.logql_scan_budget_bytes.0
         );
-        assert_eq!(engine_cfg.max_streams, pulsus_read::DEFAULT_MAX_STREAMS);
+        assert_eq!(
+            engine_cfg.narrow_above_streams,
+            pulsus_read::DEFAULT_NARROW_ABOVE_STREAMS
+        );
     }
 
     /// Issue #399: `EngineConfig.distributed` is true iff a cluster is

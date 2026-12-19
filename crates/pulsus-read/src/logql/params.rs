@@ -93,7 +93,6 @@ pub struct PlanCtx<'a> {
     pub rollup_table: &'a str,
     pub rollup_res_ns: u64,
     pub scan_budget_bytes: u64,
-    pub max_streams: usize,
     /// `reader.logql_pipeline_scan_factor` (issue M6-09): the stage-3
     /// `LIMIT` oversample applied when the pipeline contains an unpushed
     /// dropping stage (see [`super::plan::StreamsPlan::scan_limit`]).
@@ -116,12 +115,10 @@ pub struct TimeBounds {
     pub end_ns: i64,
 }
 
-/// Hard structural cap on the number of fingerprints stage 1 may resolve
-/// before hydration/sample reads (task-manager resolution #1 on issue #11):
-/// a documented constant, not a config field, same precedent as #8's
-/// decompress cap and #9's spool dir/LRU cap. Promote to a
-/// `PULSUS_LOGQL_MAX_STREAMS` config field only when a deployment needs it.
-pub const DEFAULT_MAX_STREAMS: usize = 100_000;
+/// Past this many streams of the month, a route that hydrates reads only
+/// the streams with data in its window (issue #1025). Nothing is refused for
+/// its stream count; every request at or under it sends today's statements.
+pub const DEFAULT_NARROW_ABOVE_STREAMS: usize = 100_000;
 
 /// The row bound on a discovery answer — `/labels`, `/label/{name}/values`
 /// and `/detected_labels` (issue #399). Past it the first this-many rows in
@@ -256,7 +253,7 @@ mod tests {
 
     #[test]
     fn default_max_streams_is_the_documented_100k_constant() {
-        assert_eq!(DEFAULT_MAX_STREAMS, 100_000);
+        assert_eq!(DEFAULT_NARROW_ABOVE_STREAMS, 100_000);
     }
 
     /// Issue #227 review round 10: the validated domain is the reference's

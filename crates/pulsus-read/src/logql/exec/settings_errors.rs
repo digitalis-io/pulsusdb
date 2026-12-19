@@ -58,7 +58,7 @@ pub(crate) fn escape_query_placeholders(sql: &str) -> Cow<'_, str> {
 /// unchanged from before this issue) plus `max_query_size` — ClickHouse's
 /// own SQL-text parse-buffer setting, raised to
 /// [`crate::querytext::MAX_QUERY_TEXT_BYTES`] so the documented worst-case
-/// stage2/stage3 `IN` lists (at `DEFAULT_MAX_STREAMS`) never trip the
+/// stage2/stage3 `IN` lists (at `DEFAULT_NARROW_ABOVE_STREAMS`) never trip the
 /// 262,144-byte server default. Single source of truth — [`LogQlEngine::
 /// budget_settings`]/[`LogQlEngine::paging_settings`] both delegate to this
 /// rather than re-deriving the trio, and the `xtask` bench sources
@@ -612,7 +612,7 @@ mod tests {
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes: 1024,
             read_max_memory_bytes: TEST_READ_MEM,
-            max_streams: 100,
+            narrow_above_streams: 100,
             pipeline_scan_factor: 1,
             distributed: false,
             skip_unavailable_shards: false,
@@ -660,7 +660,7 @@ mod tests {
 
     /// Issue #35 acceptance criterion 2: the full-shape admission
     /// identity — `stage2`'s worst-case rendering (100,000 `u64::MAX`
-    /// fingerprint literals, the documented `DEFAULT_MAX_STREAMS` cap)
+    /// fingerprint literals, the documented `DEFAULT_NARROW_ABOVE_STREAMS` cap)
     /// fits comfortably under [`crate::querytext::MAX_QUERY_TEXT_BYTES`]
     /// while exceeding ClickHouse's 262,144-byte default — proving the
     /// raised setting is load-bearing, not vacuous.
@@ -668,7 +668,7 @@ mod tests {
     fn stage2_at_default_max_streams_worst_case_fits_under_the_query_text_cap() {
         let fps: Vec<FpLiteral> = std::iter::repeat_n(
             Fingerprint::from_raw(u128::MAX).sql_literal(),
-            super::super::params::DEFAULT_MAX_STREAMS,
+            super::super::params::DEFAULT_NARROW_ABOVE_STREAMS,
         )
         .collect();
         let sql = super::super::sql::stage2(
@@ -712,7 +712,7 @@ mod tests {
     ) {
         let fps: Vec<FpLiteral> = std::iter::repeat_n(
             Fingerprint::from_raw(u128::MAX).sql_literal(),
-            super::super::params::DEFAULT_MAX_STREAMS,
+            super::super::params::DEFAULT_NARROW_ABOVE_STREAMS,
         )
         .collect();
         // 64-byte literals (`'` + 62 chars + `'`). Issue #286: minted, not

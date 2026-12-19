@@ -95,7 +95,7 @@ pub enum LqlKind {
 }
 
 /// What crosses between two LogQL parts: the resolved fingerprint list,
-/// bounded by `DEFAULT_MAX_STREAMS`.
+/// bounded by `DEFAULT_NARROW_ABOVE_STREAMS`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LqlHandoff(pub Vec<u64>);
 

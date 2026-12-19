@@ -38,7 +38,7 @@
 //!
 //! **`query_too_broad` (422) live coverage** (code-review round-1 finding):
 //! `TooBroadReason` has two independent triggers (`logql/error.rs`) —
-//! `StreamCap` (`DEFAULT_MAX_STREAMS = 100_000`, hard-coded, **no** config
+//! `StreamCap` (`DEFAULT_NARROW_ABOVE_STREAMS = 100_000`, hard-coded, **no** config
 //! knob exists to lower it — `PULSUS_LOGQL_MAX_STREAMS` is a doc-comment
 //! aspiration in `pulsus-read`, never wired into `pulsus-config`/`env.rs`)
 //! and `ScanBudgetBytes` (`reader.logql_scan_budget_bytes`, **is**
@@ -3393,7 +3393,7 @@ async fn reader_only_mode_compat_on_writer_compat_route_404() {
 // ---------------------------------------------------------------------
 // Spawn 6: PULSUS_LOGQL_SCAN_BUDGET_BYTES=1 — the live `422
 // query_too_broad` case (code-review round-1 finding: `scan_budget_bytes`
-// *is* configurable, unlike the hard-coded `DEFAULT_MAX_STREAMS` — see
+// *is* configurable, unlike the hard-coded `DEFAULT_NARROW_ABOVE_STREAMS` — see
 // this module's doc comment for the full rationale).
 // ---------------------------------------------------------------------
 

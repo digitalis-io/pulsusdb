@@ -399,7 +399,7 @@ impl LogQlEngine {
             // blows well past it, building an oversized stage-2
             // `fingerprint IN (...)` hydration query (round-1 code review
             // finding 1). Re-check the cap on the union before proceeding.
-            check_stream_cap(fingerprints.len(), self.config.max_streams)?;
+            check_stream_cap(fingerprints.len(), self.config.narrow_above_streams)?;
             if fingerprints.is_empty() {
                 return Ok(Vec::new());
             }

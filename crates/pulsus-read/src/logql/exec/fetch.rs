@@ -113,7 +113,7 @@ impl LogQlEngine {
                 )
             })?;
             fingerprints.push(row.fingerprint);
-            check_stream_cap(fingerprints.len(), self.config.max_streams)?;
+            check_stream_cap(fingerprints.len(), self.config.narrow_above_streams)?;
         }
         // The server returns the rows in no fixed order; sorted, every
         // statement built from the list has one text, and so does the
@@ -184,7 +184,7 @@ impl LogQlEngine {
                     )
                 })?;
                 fingerprints.push(row.fingerprint);
-                check_stream_cap(fingerprints.len(), self.config.max_streams)?;
+                check_stream_cap(fingerprints.len(), self.config.narrow_above_streams)?;
             }
         }
         fingerprints.sort_unstable();

@@ -74,7 +74,7 @@ pub enum TooBroadReason {
         budget_bytes: u64,
         estimate: Option<u64>,
     },
-    /// Stage 1 resolved more fingerprints than [`crate::logql::params::DEFAULT_MAX_STREAMS`]
+    /// Stage 1 resolved more fingerprints than [`crate::logql::params::DEFAULT_NARROW_ABOVE_STREAMS`]
     /// (or a caller-supplied cap) — a Rust-side structural limit, never a
     /// ClickHouse row cap. `max_rows_to_read` is never set on **LogQL**
     /// read paths (the traces scan budget sets it deliberately on its

@@ -140,7 +140,7 @@ pub struct EngineConfig {
     /// site can be missed. Breach → server code 241 →
     /// [`TooBroadReason::LogqlReadMemory`] → `422`.
     pub read_max_memory_bytes: u64,
-    pub max_streams: usize,
+    pub narrow_above_streams: usize,
     /// `reader.logql_pipeline_scan_factor` (issue M6-09) — see
     /// [`PlanCtx::pipeline_scan_factor`].
     pub pipeline_scan_factor: u32,
@@ -167,7 +167,6 @@ impl EngineConfig {
             rollup_table: &self.rollup_table,
             rollup_res_ns: self.rollup_res_ns,
             scan_budget_bytes: self.scan_budget_bytes,
-            max_streams: self.max_streams,
             pipeline_scan_factor: self.pipeline_scan_factor,
         }
     }
