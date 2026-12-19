@@ -35,15 +35,17 @@ run() { # run FAIL_TOOL : a fresh copy of the repository's scripts, scanned with
 base="$(run none)"; [ "$base" = 0 ] || { echo "FAIL no planted failure: exit $base"; tail -5 "$tmp/log"; bad=1; }
 expected="$(cd "$tmp/r/out" && find . -type f | sort)"
 # the stages agree on names: what the scan writes is what the release report reads (no input of the
-# report missing) and what publication lists in its checksum list (each top-level output matches it)
+# report missing) and what publication lists in its checksum list (each top-level output is one of the
+# contract's release assets, ci/security/assets.json, which publication reads)
 eco="$("$repo/ci/security/detect.sh" ecosystem)"
 mkdir -p "$tmp/in"; cp -r "$tmp/r/out" "$tmp/in/security-source"
 "$repo/ci/security/release-report.py" "$tmp/in" "$tmp/rep" --ecosystem "$eco" --tag v1.0.0 --repo x/y --image ghcr.io/x/y --accepted "$repo/security/accepted.toml" > /dev/null 2>&1
 lost="$(jq -r '.not_scanned[] | select(test("licen|govulncheck|cargo-deny|secrets|gitleaks|grype-source|sbom-source"; "i"))' "$tmp/rep/assets/security-report.json" 2>/dev/null)"
-ours="$(yq '.jobs.security-publish.steps[] | select(.name == "Attach to the Release") | .run' "$repo/.github/workflows/release.yml" | sed -n "s/^ *ours='\(.*\)'\$/\1/p")"
-unlisted="$(cd "$tmp/r/out" && for f in *; do grep -Eq "$ours" <<< "${f%.tar.gz}" || echo "$f"; done)"
-if [ -s "$tmp/rep/assets/security-report.json" ] && [ -z "$lost" ] && [ -n "$ours" ] && [ -z "$unlisted" ]; then echo "ok   the scan's outputs are the report's inputs and publication's names"
-else echo "FAIL the stages disagree: report missing [${lost//$'\n'/; }], publication does not list [${unlisted//$'\n'/ }], pattern '${ours}'"; bad=1; fi
+prefixes="$(jq -r '.release_asset_prefixes[]' "$repo/ci/security/assets.json")"; suffixes="$(jq -r '.release_asset_suffixes[]' "$repo/ci/security/assets.json")"
+ours() { local p; for p in $prefixes; do [[ "$1" == "$p"* ]] && return 0; done; for p in $suffixes; do [[ "$1" == *"$p" ]] && return 0; done; return 1; }
+unlisted="$(cd "$tmp/r/out" && for f in *; do ours "${f%.tar.gz}" || echo "$f"; done)"
+if [ -s "$tmp/rep/assets/security-report.json" ] && [ -z "$lost" ] && [ -n "$prefixes" ] && [ -z "$unlisted" ]; then echo "ok   the scan's outputs are the report's inputs and publication's names"
+else echo "FAIL the stages disagree: report missing [${lost//$'\n'/; }], publication does not list [${unlisted//$'\n'/ }]"; bad=1; fi
 for t in $tools; do
   grep -q "$t" "$repo/ci/security/scan-source.sh" "$repo/ci/security/sbom-scan.sh" "$repo/ci/security/go-gates.sh" 2>/dev/null || continue
   [ "$t" = govulncheck ] || [ "$t" = go-licenses ] && [ "$("$repo/ci/security/detect.sh" go)" = false ] && continue

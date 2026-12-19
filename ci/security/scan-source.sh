@@ -23,8 +23,10 @@ run "gates fail on planted input" ci/security/self_test_full.sh
 run "accepted file" ci/security/accepted.py lint security/accepted.toml
 run "cargo-deny" deny
 run "secrets, full history" gitleaks git . --no-banner --redact --report-format json --report-path out/gitleaks.json
-run "licence texts" about ci/security/about.md.hbs -o out/THIRD-PARTY-LICENSES.md
-run "licence inventory" about --format json -o out/licences.json
+# the file names are the contract's (ci/security/assets.json), which the report and publication read too
+name() { jq -r --arg k "$1" '.ecosystems.rust[$k]' ci/security/assets.json; }
+run "licence texts" about ci/security/about.md.hbs -o "out/$(name licence_texts)"
+run "licence inventory" about --format json -o "out/$(name licence_inventory)"
 run "source SBOM and scan" ci/security/sbom-scan.sh source dir:. --exclude './vendor/*/Cargo.lock' \
   --exclude './out/**' --exclude './target/**'
 exit $rc

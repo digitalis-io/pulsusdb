@@ -23,6 +23,9 @@ jobs:
       - run: ci/security/install-tools.sh cargo-deny gitleaks zizmor actionlint hadolint
       - name: Each gate fails on its planted input
         run: ci/security/self_test.sh
+      - name: Every job gets the inputs of the shared steps it runs
+        if: ${{ !cancelled() && steps.co.outcome == 'success' }}
+        run: ci/security/test_workflows.sh
       - name: Full-scan scripts carry on after a failure
         if: ${{ !cancelled() }}
         run: ci/security/test_scan_scripts.sh
@@ -69,7 +72,9 @@ jobs:
         with: { egress-policy: audit }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - id: cat  # the category the release report expects for this analysis
+        run: echo "category=$(ci/security/release-report.py --field "$(ci/security/detect.sh ecosystem)" codeql-category "actions")" >> "$GITHUB_OUTPUT"
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with: { languages: actions, build-mode: none, queries: security-extended }
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with: { category: /language:actions }
+        with: { category: "${{ steps.cat.outputs.category }}" }

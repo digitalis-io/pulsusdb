@@ -27,9 +27,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, sparse-checkout: ci/pins.env, sparse-checkout-cone-mode: false }
-      - name: Build pins, from ci/pins.env
-        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+        with: { persist-credentials: false, sparse-checkout: "ci/pins.env\n.github/actions/pins", sparse-checkout-cone-mode: false }
+      - uses: ./.github/actions/pins  # the build pins
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:

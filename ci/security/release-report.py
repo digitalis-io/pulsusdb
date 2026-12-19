@@ -14,6 +14,9 @@ import findings  # which findings count: the same rules as the scan scripts
 import release_targets  # the architectures, from .github/release-targets.json
 
 ARCHS = release_targets.archs()
+# the result names, from their one contract (ci/security/assets.json), shared with the scans and publication
+NAMES = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets.json")))["ecosystems"]
+def named(eco, kind, arch=""): return NAMES[eco][kind].replace("{arch}", arch)
 SEV = findings.SEVERITIES
 
 def read_json(path, lines=False):
@@ -45,7 +48,7 @@ def rust_policy(IN):
     return next((x["fields"] for x in pol if x.get("type") == "summary"), None)
 
 def rust_licences(IN, missing):
-    lic = read_json(f"{IN}/security-source/licences.json")
+    lic = read_json(f"{IN}/security-source/{named('rust', 'licence_inventory')}")
     return None if not isinstance(lic, dict) else sorted(((l.get("id", "?"), l.get("count", 0)) for l in lic.get("overview", [])), key=lambda x: -x[1])
 
 def go_advisories(IN, live, missing):  # called govulncheck findings not accepted, over the architectures read
@@ -61,7 +64,7 @@ def go_licences(IN, missing):  # go-licenses report rows (module, url, licence),
     mods = {}
     for a in ARCHS:
         try:
-            with open(f"{IN}/security-source/licences-linux-{a}.csv", newline="") as f:
+            with open(f"{IN}/security-source/{named('go', 'licence_inventory', a)}", newline="") as f:
                 for row in csv.reader(f):
                     if len(row) >= 3: mods[row[0]] = row[2]
         except OSError: missing.append(f"licence inventory linux/{a}")
@@ -73,15 +76,15 @@ def go_licences(IN, missing):  # go-licenses report rows (module, url, licence),
 # report calls them. A repository picks one with --ecosystem; nothing else in the report differs.
 ECOSYSTEMS = {
     "rust": {"package_type": "rust-crate", "codeql": "/language:rust,/language:actions",
-             "required": ("THIRD-PARTY-LICENSES.md", "licences.json"),
+             "required": (named("rust", "licence_texts"), named("rust", "licence_inventory")),
              "advisories": ("Rust advisories (cargo-deny)", "cargo-deny advisories", rust_advisories),
              "policy": ("Bans, licences, sources", "cargo-deny bans, licences, sources", rust_policy),
-             "licences": rust_licences, "texts": (("texts", "THIRD-PARTY-LICENSES.md"),), "scan_jobs": ("security", "build", "packages")},
+             "licences": rust_licences, "texts": (("texts", named("rust", "licence_texts")),), "scan_jobs": ("security", "build", "packages")},
     "go": {"package_type": "go-module", "codeql": "/language:go,/language:actions",
-           "required": tuple(f"licences-linux-{a}.csv" for a in ARCHS),
+           "required": tuple(named("go", "licence_inventory", a) for a in ARCHS),
            "advisories": ("Go vulnerabilities (govulncheck, called, not accepted)", "govulncheck", go_advisories),
-           "policy": None, "licences": go_licences, "texts": tuple((f"{a} texts", f"licence-texts-linux-{a}.tar.gz") for a in ARCHS),
-           "text_dirs": tuple(f"licence-texts-linux-{a}" for a in ARCHS), "scan_jobs": ("security", "image", "build")},
+           "policy": None, "licences": go_licences, "texts": tuple((f"{a} texts", named("go", "licence_texts", a) + ".tar.gz") for a in ARCHS),
+           "text_dirs": tuple(named("go", "licence_texts", a) for a in ARCHS), "scan_jobs": ("security", "image", "build")},
 }
 
 def readable(path, name):  # a scan file read the way its tool writes it: JSON, JSON lines, or a JSON stream
@@ -107,10 +110,15 @@ def guarded(fn, fallback, missing, label):  # one section failing in an unforese
         missing.append(f"{label} could not be read ({type(e).__name__})"); return fallback
 
 def field_main(argv):
-    """release-report.py --field ECOSYSTEM NAME : one value of an ecosystem's row, for a workflow that must
-    act on the same decision (the SBOM package type, the CodeQL languages)."""
+    """release-report.py --field ECOSYSTEM NAME [LANGUAGE] : one value of an ecosystem's row, for a workflow
+    that must act on the same decision (the SBOM package type, the CodeQL languages, a language's CodeQL
+    category)."""
     eco, name = ECOSYSTEMS[argv[0]], argv[1]
     if name == "codeql-languages": print(json.dumps([c.split(":", 1)[1] for c in eco["codeql"].split(",")]))
+    elif name == "codeql-category":  # the category an analysis of language argv[2] uploads under: the one this report expects
+        cats = [c for c in eco["codeql"].split(",") if c.split(":", 1)[1] == argv[2]]
+        if not cats: print(f"no CodeQL category for {argv[2]} in {argv[0]}", file=sys.stderr); return 1
+        print(cats[0])
     else: print(eco[name])
     return 0
 

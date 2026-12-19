@@ -13,7 +13,7 @@ yq '.jobs.security-publish.steps[] | select(.name == "Attach to the Release") | 
 [ -s "$t/publish.sh" ] || no "the publication step could not be read from release.yml"
 # each call publishes to a new Release (no assets) unless KEEP_REMOTE is set (a rerun on the same Release)
 sleep() { :; }; export -f sleep  # the retries' waits
-pub() { rm -f "$t/viewed" "$t/edit-failed" "$t/created"; mkdir -p "$t/run"; ln -sfn "$1" "$t/run/out"; ln -sfn "$t/in" "$t/run/in"; [ -n "${KEEP_REMOTE:-}" ] || : > "$t/remote"; rm -f "$t/listed"; (cd "$t/run" && bash "$t/publish.sh"); }
+pub() { rm -f "$t/viewed" "$t/edit-failed" "$t/created"; mkdir -p "$t/run/ci/security"; cp "$repo/ci/security/assets.json" "$t/run/ci/security/"; ln -sfn "$1" "$t/run/out"; ln -sfn "$t/in" "$t/run/in"; [ -n "${KEEP_REMOTE:-}" ] || : > "$t/remote"; rm -f "$t/listed"; (cd "$t/run" && bash "$t/publish.sh"); }
 # resum DIR FILE...: the bundle's checksum list given each file's new digest (a newer report, not a damaged copy)
 resum() { local d="$1" f x; shift; for f in "$@"; do x="$d/assets/$f"; [ -e "$x" ] || x="$d/$f"
   sed -i "/  $f\$/d" "$d/assets/SECURITY-SHA256SUMS"; echo "$(sha256sum < "$x" | cut -d" " -f1)  $f" >> "$d/assets/SECURITY-SHA256SUMS"; done; }
@@ -343,4 +343,27 @@ echo two > "$t/in/release-files/y-1.0.0-linux-amd64.tar.gz"; : > "$t/gh.log"
 KEEP_REMOTE=1 GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/o2" > "$t/p90.out" 2>&1
 check "publish: a release file is attached, and a changed one replaced by staging, not by an upload over it" '[ -n "$first" ] && grep -q "release upload v1.0.0 .*y-1.0.0-linux-amd64.tar.gz.new " "$t/gh.log" && grep -q " y-1.0.0-linux-amd64.tar.gz uploaded sha256:$(echo two | sha256sum | cut -d" " -f1)$" "$t/remote" && ! grep -q "y-1.0.0-linux-amd64.tar.gz.new" "$t/remote"'
 rm -r "$t/in/release-files"
+# the agent keeps an attached signature bundle that verifies, and one it cannot read (part 4e §4); a
+# repository without that step skips these cases
+yq '.jobs.security-publish.steps[] | select(.name == "Keep an attached signature bundle that verifies") | .run' "$repo/.github/workflows/release.yml" > "$t/bundle.sh"
+if [ -s "$t/bundle.sh" ] && [ "$(cat "$t/bundle.sh")" != null ]; then
+  mkdir -p "$t/kb/bin"
+  cat > "$t/kb/bin/gh" <<'KB'
+#!/usr/bin/env bash
+case "$1 $2" in
+  "api repos/"*) [ -n "${KB_LIST_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }; printf 'SHA256SUMS\nSHA256SUMS.sigstore.json\n'; exit 0;;
+  "release download") [ -n "${KB_DL_FAIL:-}" ] && { echo "HTTP 502" >&2; exit 1; }
+     d=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; shift; done; echo sums > "$d/SHA256SUMS"; echo old > "$d/SHA256SUMS.sigstore.json"; exit 0;;
+esac; exit 2
+KB
+  printf '#!/bin/sh\nexit 0\n' > "$t/kb/bin/cosign"; chmod +x "$t/kb/bin/gh" "$t/kb/bin/cosign"
+  kb() { rm -rf "$t/kb/w"; mkdir -p "$t/kb/w/in/release-files"; echo sums > "$t/kb/w/in/release-files/SHA256SUMS"; echo new > "$t/kb/w/in/release-files/SHA256SUMS.sigstore.json"
+         (cd "$t/kb/w" && PATH="$t/kb/bin:$PATH" GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y bash "$t/bundle.sh") > "$t/kb/out" 2>&1; }
+  KB_DL_FAIL=1 kb; rc=$?
+  check "bundle: an attached bundle that cannot be read is kept (this one not attached) and named, exit 1" '[ $rc = 1 ] && [ ! -e "$t/kb/w/in/release-files/SHA256SUMS.sigstore.json" ] && grep -q "could not be read" "$t/kb/out"'
+  KB_LIST_FAIL=1 kb; rc=$?
+  check "bundle: the Release unlisted: the attached bundle kept and named, exit 1" '[ $rc = 1 ] && [ ! -e "$t/kb/w/in/release-files/SHA256SUMS.sigstore.json" ] && grep -q "could not be listed" "$t/kb/out"'
+  kb; rc=$?
+  check "bundle: an attached bundle that verifies this SHA256SUMS is kept, exit 0" '[ $rc = 0 ] && [ ! -e "$t/kb/w/in/release-files/SHA256SUMS.sigstore.json" ]'
+fi
 rm -rf "$t"; exit $bad

@@ -128,5 +128,12 @@ assets; echo x > "$A/pulsusdb_0.0.0~smoketest_amd64.deb"
 expect_fail R3 "ending in _amd64.deb" "$ROOT/packaging/release-assets.sh" "$A"
 assets; echo x > "$A/notes.txt"
 expect_fail R4 "want 6 entries, found 7" "$ROOT/packaging/release-assets.sh" "$A"
+# the asset list and the architectures follow .github/release-targets.json: a copy declaring one target
+mkdir -p "$T/one/packaging" "$T/one/.github"; cp "$ROOT/packaging/release-assets.sh" "$ROOT/packaging/release-env.sh" "$T/one/packaging/"
+printf '[ { "arch": "riscv64", "rpm_arch": "riscv64", "runner": "x" } ]\n' > "$T/one/.github/release-targets.json"
+A="$T/one/a"; mkdir -p "$A"; for f in pulsusdb_1.2.3_riscv64.deb pulsusdb-1.2.3-1.riscv64.rpm pulsusdb-1.2.3-linux-riscv64.tar.gz; do echo "$f" > "$A/$f"; done
+expect_ok R5 "$T/one/packaging/release-assets.sh" "$A"
+expect_ok R6 test "$(GITHUB_REF_NAME=v1 "$T/one/packaging/release-env.sh" riscv64 | grep PKG_ARCH)" = PKG_ARCH=riscv64
+expect_fail R7 "unsupported arch" env GITHUB_REF_NAME=v1 "$T/one/packaging/release-env.sh" amd64
 
 echo "release packaging self-test: $pass cases passed"

@@ -68,8 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
 
-      - name: Build pins, from ci/pins.env
-        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -125,8 +124,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build pins, from ci/pins.env
-        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -297,7 +295,7 @@ jobs:
   # publish; every step below is therefore unconditional within the job.
   merge:
     runs-on: ubuntu-latest
-    needs: [build, packages, security]
+    needs: [targets, build, packages, security]
     if: github.event_name == 'push'
     outputs: { index-digest: "${{ steps.index.outputs.digest }}" }
     permissions:
@@ -318,7 +316,7 @@ jobs:
 
       # the pins file alone, for the builder image
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, sparse-checkout: ci/pins.env, sparse-checkout-cone-mode: false }
+        with: { persist-credentials: false, sparse-checkout: "ci/pins.env\n.github/actions/pins", sparse-checkout-cone-mode: false }
 
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -326,8 +324,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build pins, from ci/pins.env
-        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -374,15 +371,16 @@ jobs:
       # (addressed by its immutable digest, NOT the mutable tag) carries both
       # arches.
       - name: Verify multi-arch manifest
+        env: { TARGETS: "${{ needs.targets.outputs.include }}" }
         run: |
           set -euo pipefail
           IMG=ghcr.io/digitalis-io/pulsusdb@${{ steps.index.outputs.digest }}
           RAW=$(docker buildx imagetools inspect "$IMG" --raw)
           echo "$RAW"
-          echo "$RAW" | grep -q '"architecture": *"amd64"' \
-            || { echo "::error::amd64 missing from published index"; exit 1; }
-          echo "$RAW" | grep -q '"architecture": *"arm64"' \
-            || { echo "::error::arm64 missing from published index"; exit 1; }
+          for a in $(jq -r '.[].arch' <<< "$TARGETS"); do  # every release target
+            echo "$RAW" | grep -q "\"architecture\": *\"$a\"" \
+              || { echo "::error::$a missing from published index"; exit 1; }
+          done
 
       # --- Supply chain: keyless cosign sign + attestations (issue #44) ---
       #
@@ -532,8 +530,7 @@ jobs:
       # package with a DISTINCT payload (smoke-base/) so the smoke upgrade leg can
       # prove the on-disk binary is actually replaced. Restore the real binary at
       # dist/pulsusdb afterwards so smoke.sh's REAL_SHA is the real payload.
-      - name: Build pins, from ci/pins.env
-        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+      - uses: ./.github/actions/pins  # the build pins
 
       - name: Build packages (deb + rpm) + synthetic base
         id: pkgs
@@ -772,6 +769,10 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
+      # the names contract only (data: nothing from the tag runs here)
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, sparse-checkout: ci/security/assets.json, sparse-checkout-cone-mode: false }
       # the report bundle, and the scan artifacts themselves: publication attaches each file once, from the
       # bundle where it was staged and from its scan artifact otherwise. The bundle is the one the report job
       # stored in the attempt it ran (by id: a name could find an earlier attempt's); none stored, none taken
@@ -799,8 +800,13 @@ jobs:
           set +e -uo pipefail
           out=out in=in tag="${GITHUB_REF_NAME:?}" repo="${GITHUB_REPOSITORY:?}"; rc=0
           run="https://github.com/$repo/actions/runs/${GITHUB_RUN_ID:-}"; base="https://github.com/$repo/releases/download/$tag"
-          # the security results among a Release's assets (pulsusdb's packages share the Release)
-          ours='^(sbom-|grype-|security-report\.|licences|licence-texts-|THIRD-PARTY-LICENSES|cargo-deny-|gitleaks|govulncheck-|codeql-)|\.openvex\.json$'
+          # the security results among a Release's assets (pulsusdb's packages share the Release), by the
+          # names of the one contract the scans and the report read (ci/security/assets.json)
+          mapfile -t prefixes < <(jq -r '.release_asset_prefixes[]' ci/security/assets.json)
+          mapfile -t suffixes < <(jq -r '.release_asset_suffixes[]' ci/security/assets.json)
+          [ "${#prefixes[@]}" -gt 0 ] || { echo "::error::ci/security/assets.json not read: no security result can be recognised"; exit 1; }
+          ours() { local p; for p in "${prefixes[@]}"; do [[ "$1" == "$p"* ]] && return 0; done
+                   for p in "${suffixes[@]}"; do [[ "$1" == *"$p" ]] && return 0; done; return 1; }
           declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
           from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
@@ -879,7 +885,7 @@ jobs:
           # first listing after the uploads that succeeds; attached as SECURITY-SHA256SUMS and printed in the log
           sums() {
             while read -r id n st dg; do [ "$st" = uploaded ] && [ "${n%.new*}" != SECURITY-SHA256SUMS ] &&
-              grep -Eq "$ours" <<< "${n%.new*}" && printf '%s  %s\n' "${dg#sha256:}" "$n"; done <<< "$1" | sort -k2 > publish-out/SECURITY-SHA256SUMS
+              ours "${n%.new*}" && printf '%s  %s\n' "${dg#sha256:}" "$n"; done <<< "$1" | sort -k2 > publish-out/SECURITY-SHA256SUMS
             if [ -s publish-out/SECURITY-SHA256SUMS ]; then
               echo "SECURITY-SHA256SUMS:"; cat publish-out/SECURITY-SHA256SUMS
               loc[SECURITY-SHA256SUMS]="$(sha256sum < publish-out/SECURITY-SHA256SUMS | cut -d' ' -f1)"; expect[SECURITY-SHA256SUMS]=1
