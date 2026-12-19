@@ -642,6 +642,7 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions: { contents: read }
+    outputs: { result: "${{ steps.result.outputs.json }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
@@ -653,7 +654,12 @@ jobs:
         with: { name: packages-amd64, path: in/packages-amd64 }
       - name: Rebuild the amd64 binary and compare (reported, not gating)
         if: ${{ !cancelled() }}
-        run: ci/security/reproduce.sh
+        run: >-
+          ci/security/reproduce.sh 'in/packages-amd64/pulsusdb-*-linux-amd64.tar.gz' pulsusdb dist/pulsusdb
+          packaging/build-binary.sh
+      - id: result  # the comparison in one line, for the report if the artifact below is lost
+        if: ${{ !cancelled() }}
+        run: '[ ! -s out/reproducible.json ] || echo "json=$(jq -c . out/reproducible.json)" >> "$GITHUB_OUTPUT"'
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: reproducible, path: out/reproducible.json, if-no-files-found: warn }
@@ -661,7 +667,7 @@ jobs:
     # the bundle's id (empty if it was not stored), and the attempt that made it: a rerun of failed jobs reuses
     # both, so publication says whose results it attaches
     outputs: { bundle-id: "${{ steps.bundle.outputs.artifact-id }}", attempt: "${{ github.run_attempt }}" }
-    needs: [security, merge, packages-release, reproduce]
+    needs: [build, packages, security, merge, packages-release, reproduce]  # each named by the report if it fails
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions: { contents: read, security-events: read }
@@ -689,6 +695,12 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { name: reproducible, path: in/reproducible }
+      - name: The comparison's result, from the job that made it
+        # the job's output is this attempt's comparison; the artifact found by name could be an earlier
+        # attempt's, so it never stands in: no output, no comparison ("not checked")
+        if: ${{ !cancelled() }}
+        env: { RESULT: "${{ needs.reproduce.outputs.result }}" }
+        run: 'rm -f in/reproducible/reproducible.json; [ -z "$RESULT" ] || { mkdir -p in/reproducible && printf "%s\n" "$RESULT" > in/reproducible/reproducible.json; }'
       - name: CodeQL state at this tag
         if: ${{ !cancelled() }}
         run: |
@@ -716,14 +728,21 @@ jobs:
       - name: Report and VEX
         if: ${{ !cancelled() && steps.co.outcome == 'success' }}
         run: >-
-          ci/security/release-report.py in out --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
-          --image ghcr.io/digitalis-io/pulsusdb --index-digest "$INDEX_DIGEST" --require-type rust-crate
+          ci/security/release-report.py in out --ecosystem rust --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          --image ghcr.io/digitalis-io/pulsusdb --index-digest "$INDEX_DIGEST"
+          --held "build=${{ needs.build.result }}" --held "packages=${{ needs.packages.result }}" --held "security=${{ needs.security.result }}"
+          --held "merge=${{ needs.merge.result }}" --held "packages-release=${{ needs.packages-release.result }}"
       - name: Report in the run summary
         if: ${{ always() && steps.co.outcome == 'success' }}
         run: |
           # the short form, else the full report if it is within the summary's limit (1 MiB; 500,000 bytes kept)
+          run="https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           for c in out/notes-section.md out/assets/security-report.md; do
-            grep -q '<!-- security-report:end -->' "$c" 2>/dev/null && [ "$(wc -c < "$c")" -le 500000 ] && { cat "$c" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+            grep -q '<!-- security-report:end -->' "$c" 2>/dev/null && [ "$(wc -c < "$c")" -le 500000 ] || continue
+            # each "(…/releases/download/<tag>/<file>)" becomes "(<run>)"; matched as text, so any tag is safe
+            awk -v p="(https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/" -v r="($run)" \
+              '{ o = ""; while ((i = index($0, p)) > 0) { o = o substr($0, 1, i - 1) r; s = substr($0, i + length(p)); j = index(s, ")"); $0 = j ? substr(s, j + 1) : "" } print o $0 }' "$c" >> "$GITHUB_STEP_SUMMARY"
+            echo "Links here go to this run: its security-report and scan artifacts hold every file." >> "$GITHUB_STEP_SUMMARY"; exit 0
           done
           echo "::error::no report short enough for the run summary: it is in the security-report artifact"
           echo "Security report: see the security-report artifact of this run." >> "$GITHUB_STEP_SUMMARY" || true
@@ -803,6 +822,11 @@ jobs:
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
           for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/*; do
             b="$(basename "$f")"
+            if [ -d "$f" ] && [ -n "$(ls -A "$f" 2>/dev/null)" ] && [ -z "${have[$b.tar.gz]:-}" ]; then  # a directory (licence texts) goes as one archive
+              a="$work/$(basename "$(dirname "$f")")"; mkdir -p "$a"  # kept under its scan artifact's name, for the notes
+              tar -czf "$a/$b.tar.gz" -C "$(dirname "$f")" "$b" && f="$a/$b.tar.gz" && b="$b.tar.gz" || { echo "::error::$b not archived"; rc=1; continue; }
+              echo "::warning::$b archived again from the scan artifact (not the report's own copy)"; unset "sum[$b]"
+            fi
             [ "$b" != SECURITY-SHA256SUMS ] && [ -f "$f" ] && [ -s "$f" ] && [ -z "${have[$b]:-}" ] || continue
             if [ "$b" = security-report.md ] && ! grep -q '<!-- security-report:end -->' "$f"; then
               echo "::error::$f is incomplete: passed over"; rc=1; continue

@@ -37,6 +37,9 @@ for t in $tools; do
   [ "$t" = govulncheck ] || [ "$t" = go-licenses ] && [ ! -e "$repo/go.mod" ] && continue
   rc="$(run "$t")"; got="$(cd "$tmp/r/out" && find . -type f | sort)"
   missing="$(comm -23 <(echo "$expected") <(echo "$got") | tr '\n' ' ')"
+  # a failed govulncheck leaves no report (a cut-short stream would read as clean); everything else is written
+  [ "$t" = govulncheck ] && { [ -z "$(cd "$tmp/r/out" && find . -name 'govulncheck-linux-*.json')" ] || missing="govulncheck report kept"
+    missing="$(tr ' ' '\n' <<< "$missing" | grep -v '^\./govulncheck-linux-.*\.json$' | tr '\n' ' ' | sed 's/ *$//')"; }
   if [ "$rc" = 1 ] && grep -q "planted failure in $t" "$tmp/log" && grep -q "::error::" "$tmp/log" && [ -z "$missing" ]; then echo "ok   $t fails: exit 1, every other output written"
   else echo "FAIL $t: exit $rc, missing: ${missing:-none}"; tail -5 "$tmp/log"; bad=1; fi
 done

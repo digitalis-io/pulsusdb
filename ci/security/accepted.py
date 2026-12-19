@@ -48,6 +48,27 @@ def load(path, today):
         else: live.append(e)
     return errors, live
 
+def govulncheck_called(path):
+    """The called (symbol-level) findings of one govulncheck -format json report, or None if it is not a
+    whole govulncheck report. Shared by the gate here and the release report."""
+    def text_(v): return isinstance(v, str) and v.strip() != ""
+    dec, text, i, seen, called = json.JSONDecoder(), open(path).read(), 0, False, set()
+    while i < len(text):
+        while i < len(text) and text[i].isspace(): i += 1
+        if i >= len(text): break
+        obj, i = dec.raw_decode(text, i)
+        if not isinstance(obj, dict): return None
+        if "config" in obj:
+            if not isinstance(obj["config"], dict): return None
+            seen = seen or obj["config"].get("scanner_name") == "govulncheck"
+        if "finding" in obj:
+            f = obj["finding"]; t = f.get("trace") if isinstance(f, dict) else None
+            if not (isinstance(f, dict) and text_(f.get("osv")) and isinstance(t, list) and t and
+                    all(isinstance(x, dict) and text_(x.get("module")) and
+                        ("function" not in x or isinstance(x["function"], str)) for x in t)): return None
+            if text_(t[0].get("function")): called.add(f["osv"])
+    return called if seen else None
+
 def main(argv):
     argv, today = args(argv)
     cmd, rest = argv[0], argv[1:]
@@ -77,26 +98,8 @@ def main(argv):
         return rc
     if cmd == "govulncheck":
         ok = {e["id"] for e in live}; open_ = set(); unread = []
-        def text_(v): return isinstance(v, str) and v.strip() != ""
-        def read(path):  # the called findings of one report, or None if it is not a whole govulncheck report
-            dec, text, i, seen, called = json.JSONDecoder(), open(path).read(), 0, False, set()
-            while i < len(text):
-                while i < len(text) and text[i].isspace(): i += 1
-                if i >= len(text): break
-                obj, i = dec.raw_decode(text, i)
-                if not isinstance(obj, dict): return None
-                if "config" in obj:
-                    if not isinstance(obj["config"], dict): return None
-                    seen = seen or obj["config"].get("scanner_name") == "govulncheck"
-                if "finding" in obj:
-                    f = obj["finding"]; t = f.get("trace") if isinstance(f, dict) else None
-                    if not (isinstance(f, dict) and text_(f.get("osv")) and isinstance(t, list) and t and
-                            all(isinstance(x, dict) and text_(x.get("module")) and
-                                ("function" not in x or isinstance(x["function"], str)) for x in t)): return None
-                    if text_(t[0].get("function")): called.add(f["osv"])
-            return called if seen else None
         for path in rest[1:]:
-            try: called = read(path)
+            try: called = govulncheck_called(path)
             except (OSError, ValueError, TypeError, AttributeError): called = None
             if called is None: unread.append(path)
             else: open_ |= called - ok

@@ -65,7 +65,7 @@ export T="$t" PATH="$t/bin:$PATH"
 mkdir -p "$t/in/security-image-amd64" "$t/in/digests-amd64"; touch "$t/in/digests-amd64/abc"
 echo '{"matches":[],"ignoredMatches":[{"vulnerability":{"id":"CVE-9"},"artifact":{"name":"z"}}]}' > "$t/in/security-image-amd64/grype-image-linux-amd64.json"
 printf '[[accepted]]\nid = "CVE-9"\npackage = "z"\nreason = "r"\nrecorded = %s\nexpires = %s\n' "$(date -u +%F)" "$(date -u -d '+30 days' +%F)" > "$t/acc.toml"
-"$repo/ci/security/release-report.py" "$t/in" "$t/o2" --tag v1.0.0 --repo x/y --image ghcr.io/x/y --accepted "$t/acc.toml" >/dev/null
+"$repo/ci/security/release-report.py" "$t/in" "$t/o2" --ecosystem rust --tag v1.0.0 --repo x/y --image ghcr.io/x/y --accepted "$t/acc.toml" >/dev/null
 # then an image SBOM arrives in the scan artifact that o2 did not stage
 echo '{"artifacts":[{"type":"deb","name":"zlib1g"}]}' > "$t/in/security-image-amd64/sbom-image-linux-amd64.syft.json"
 # a Release body near GitHub's 125,000-character limit: the notes get a link only, never more than fit
@@ -320,4 +320,18 @@ check "publish, room for the pointer only on a first publication: the pointer to
 # a publisher-only retry (attempt 2) of attempt 1's report: the section says attempt 1, whose results they are
 : > "$t/remote"; : > "$t/gh.log"; rm -f "$t/edited.md"; GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT=2 REPORT_ATTEMPT=1 GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/o2" > /dev/null 2>&1
 check "publish, a publisher-only retry: the section names the attempt that made the report" 'grep -q "^_The results of \[run 77, attempt 1\]" "$t/edited.md"'
+# no report bundle: a licence-text directory in the scan artifact is attached as one archive
+mkdir -p "$t/in/security-source/licence-texts-linux-amd64/example.com/m"; echo "MIT text" > "$t/in/security-source/licence-texts-linux-amd64/example.com/m/LICENSE"
+: > "$t/gh.log"; GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/no-out2" > "$t/p25.out" 2>&1; rc=$?
+lt="$(awk '/release upload .*licence-texts-linux-amd64.tar.gz /{print $5}' "$t/gh.log")"; ls_="$t/run/$(awk '/release upload .*SECURITY-SHA256SUMS /{print $5}' "$t/gh.log")"
+check "publish with no bundle: a licence-text directory attached as one archive, with its line in the attached checksum list, exit 1" '[ $rc = 1 ] && [ -s "$lt" ] && grep -qx "$(sha256sum < "$lt" | cut -d" " -f1)  licence-texts-linux-amd64.tar.gz" "$ls_"'
+rm -r "$t/in/security-source/licence-texts-linux-amd64"
+# the report's licence-text archive lost, its checksum kept: the scan artifact's directory archived again and
+# attached (its bytes differ from the report's archive, so the checksum is not held against it)
+mkdir -p "$t/in/security-source/licence-texts-linux-amd64/example.com/m"; echo "MIT text" > "$t/in/security-source/licence-texts-linux-amd64/example.com/m/LICENSE"
+cp -r "$t/o2" "$t/o26"; echo "0000000000000000000000000000000000000000000000000000000000000000  licence-texts-linux-amd64.tar.gz" >> "$t/o26/assets/SECURITY-SHA256SUMS"
+: > "$t/gh.log"; GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/o26" > "$t/p26.out" 2>&1; rc=$?
+lt="$(awk '/release upload .*licence-texts-linux-amd64.tar.gz /{print $5}' "$t/gh.log")"; ls_="$t/run/$(awk '/release upload .*SECURITY-SHA256SUMS /{print $5}' "$t/gh.log")"
+check "publish: a lost licence-text archive archived again and attached, with a checksum list that matches it" '[ -s "$lt" ] && grep -q "archived again" "$t/p26.out" && grep -qx "$(sha256sum < "$lt" | cut -d" " -f1)  licence-texts-linux-amd64.tar.gz" "$ls_" && grep -q "  security-report.json$\|  grype-image-linux-amd64.json$" "$ls_"'
+rm -r "$t/in/security-source/licence-texts-linux-amd64"
 rm -rf "$t"; exit $bad
