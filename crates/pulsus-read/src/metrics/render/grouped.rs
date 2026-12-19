@@ -83,11 +83,11 @@
 
 use pulsus_model::{FpLiteral, Tenant};
 
-use pulsus_promql::{BinOp, Grouping};
+use pulsus_promql::Grouping;
 
 use crate::logql::escape::ch_string;
 
-use super::super::grouped::{Grid, GroupedOp, PushedRangeFn, RangeAggOp, RunForm};
+use super::super::grouped::{Grid, GroupedOp, JoinOp, PushedRangeFn, RangeAggOp, RunForm};
 use super::names::{self, Col, LevelIdsFrom, Set, level_ids_decl, member, scope};
 use super::routed::hist_n;
 use super::sample;
@@ -2175,7 +2175,7 @@ pub fn match_aggregate_fetch(
     grouping: Option<&Grouping>,
     grid: Grid,
     op: RangeAggOp,
-    bin: BinOp,
+    bin: JoinOp,
     bool_modifier: bool,
     spec: &super::super::grouped::MatchSpec,
     counts: &Counts<'_>,
@@ -2211,29 +2211,15 @@ pub fn match_aggregate_fetch(
     } else {
         ("x.2", "one[1].2")
     };
-    let cmp = match bin {
-        BinOp::Eq => Some("="),
-        BinOp::Ne => Some("!="),
-        BinOp::Gt => Some(">"),
-        BinOp::Lt => Some("<"),
-        BinOp::Ge => Some(">="),
-        BinOp::Le => Some("<="),
-        _ => None,
+    let sym = bin.sql();
+    let (val, keep) = if !bin.is_cmp() {
+        (format!("{l} {sym} {r}"), "1".to_string())
+    } else if bool_modifier {
+        (format!("toFloat64({l} {sym} {r})"), "1".to_string())
+    } else {
+        (l.to_string(), format!("{l} {sym} {r}"))
     };
-    let (val, keep) = match cmp {
-        None => {
-            let arith = match bin {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                _ => "/",
-            };
-            (format!("{l} {arith} {r}"), "1".to_string())
-        }
-        Some(c) if bool_modifier => (format!("toFloat64({l} {c} {r})"), "1".to_string()),
-        Some(c) => (l.to_string(), format!("{l} {c} {r}")),
-    };
-    let arith = cmp.is_none();
+    let arith = !bin.is_cmp();
     // Each label list is built as a vector and joined, so a list never
     // renders empty or with a leading comma. An include list holding only
     // `__name__` takes the empty list's form: the name is `{IDNAME}`'s.
@@ -2402,42 +2388,25 @@ pub fn join_aggregate_fetch(
     grouping: Option<&Grouping>,
     grid: Grid,
     op: RangeAggOp,
-    bin: BinOp,
+    bin: JoinOp,
     bool_modifier: bool,
     counts: &Counts<'_>,
 ) -> String {
-    let cmp = match bin {
-        BinOp::Eq => Some("="),
-        BinOp::Ne => Some("!="),
-        BinOp::Gt => Some(">"),
-        BinOp::Lt => Some("<"),
-        BinOp::Ge => Some(">="),
-        BinOp::Le => Some("<="),
-        _ => None,
-    };
-    let arith = match bin {
-        BinOp::Add => "+",
-        BinOp::Sub => "-",
-        BinOp::Mul => "*",
-        _ => "/",
-    };
-    let (val, outkv) = match cmp {
-        None => (
-            format!("l.v {arith} r.v"),
+    let sym = bin.sql();
+    let (val, outkv) = match bin.is_cmp() {
+        false => (
+            format!("l.v {sym} r.v"),
             "arrayFilter(k -> k.2 != '', arrayFilter(kv -> kv.1 NOT IN ('__type__', '__unit__'), lm.kv))",
         ),
-        Some(c) if bool_modifier => (
-            format!("toFloat64(l.v {c} r.v)"),
+        true if bool_modifier => (
+            format!("toFloat64(l.v {sym} r.v)"),
             "arrayFilter(k -> k.2 != '', lm.kv)",
         ),
-        Some(_) => ("l.v".to_string(), "arrayFilter(k -> k.2 != '', lm.kv)"),
+        true => ("l.v".to_string(), "arrayFilter(k -> k.2 != '', lm.kv)"),
     };
     // A comparison without `bool` keeps the pairs it holds for: the one
     // owner of that filter, for both join forms below.
-    let keep = match cmp {
-        Some(c) if !bool_modifier => Some(format!("l.v {c} r.v")),
-        _ => None,
-    };
+    let keep = (bin.is_cmp() && !bool_modifier).then(|| format!("l.v {sym} r.v"));
     // P3-cut r6: with a level side's carrier, both joins are left joins,
     // so no join returns a row its built input left unmatched. The
     // statement reads from a carrying side (the left side when it carries,
@@ -2573,6 +2542,7 @@ pub(crate) mod members_probe {
 mod tests {
     use super::*;
     use pulsus_model::Fingerprint;
+    use pulsus_promql::BinOp;
 
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {
@@ -3372,7 +3342,7 @@ mod tests {
                         None,
                         grid(),
                         RangeAggOp::Sum,
-                        BinOp::Add,
+                        JoinOp::of(BinOp::Add).expect("a pushed operator"),
                         false,
                         &t2_counts("P"),
                     ),
@@ -3725,7 +3695,7 @@ mod tests {
                 by_instance.as_ref(),
                 t11_grid(),
                 RangeAggOp::Sum,
-                BinOp::Add,
+                JoinOp::of(BinOp::Add).expect("a pushed operator"),
                 false,
                 &t11_counts(),
             ),
@@ -3739,7 +3709,7 @@ mod tests {
                 without_device.as_ref(),
                 t11_grid(),
                 RangeAggOp::Count,
-                BinOp::Gt,
+                JoinOp::of(BinOp::Gt).expect("a pushed operator"),
                 true,
                 &t11_counts(),
             ),
@@ -3754,7 +3724,7 @@ mod tests {
                 without_device.as_ref(),
                 t11_grid(),
                 RangeAggOp::Count,
-                BinOp::Gt,
+                JoinOp::of(BinOp::Gt).expect("a pushed operator"),
                 false,
                 &t11_counts(),
             ),
@@ -3839,7 +3809,7 @@ mod tests {
                     None,
                     t11_grid(),
                     RangeAggOp::Sum,
-                    *bin,
+                    JoinOp::of(*bin).expect("a pushed operator"),
                     false,
                     spec,
                     &Counts::default(),
@@ -3984,7 +3954,7 @@ mod tests {
                     grouping.as_ref(),
                     t11_grid(),
                     *op,
-                    *bin,
+                    JoinOp::of(*bin).expect("a pushed operator"),
                     *bool_modifier,
                     spec,
                     &Counts::default(),
@@ -4963,7 +4933,7 @@ UNION ALL
                             None,
                             grid,
                             RangeAggOp::Sum,
-                            bin,
+                            JoinOp::of(bin).expect("a pushed operator"),
                             false,
                             &counts,
                         ),
@@ -4979,7 +4949,7 @@ UNION ALL
                         None,
                         grid,
                         RangeAggOp::Sum,
-                        BinOp::Div,
+                        JoinOp::of(BinOp::Div).expect("a pushed operator"),
                         false,
                         &spec,
                         &counts,

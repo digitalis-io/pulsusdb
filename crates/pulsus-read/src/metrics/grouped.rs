@@ -343,7 +343,7 @@ pub struct JoinSide {
 pub struct JoinShape {
     pub op: RangeAggOp,
     pub grouping: Option<Grouping>,
-    pub bin: pulsus_promql::BinOp,
+    pub bin: JoinOp,
     pub bool_modifier: bool,
     pub lhs: JoinSide,
     pub rhs: JoinSide,
@@ -429,6 +429,72 @@ pub enum NodeDecline {
     Operator,
     /// Part 4, D7: shape C names `on`, `ignoring (…)`, `group_*` or `fill`.
     Matching,
+}
+
+/// The operator of a pushed join (shape C). [`JoinOp::of`] is the one owner
+/// of which PromQL operators are pushed, and [`JoinOp::sql`] of the SQL
+/// each is written as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl JoinOp {
+    /// `bin`'s join operator, or the decline for an operator no join
+    /// statement computes. Every operator is named: a new one must be
+    /// placed here before it compiles.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn of(bin: pulsus_promql::BinOp) -> Result<JoinOp, NodeDecline> {
+        use pulsus_promql::BinOp;
+        match bin {
+            BinOp::Add => Ok(JoinOp::Add),
+            BinOp::Sub => Ok(JoinOp::Sub),
+            BinOp::Mul => Ok(JoinOp::Mul),
+            BinOp::Div => Ok(JoinOp::Div),
+            BinOp::Eq => Ok(JoinOp::Eq),
+            BinOp::Ne => Ok(JoinOp::Ne),
+            BinOp::Lt => Ok(JoinOp::Lt),
+            BinOp::Le => Ok(JoinOp::Le),
+            BinOp::Gt => Ok(JoinOp::Gt),
+            BinOp::Ge => Ok(JoinOp::Ge),
+            BinOp::Mod | BinOp::Pow | BinOp::Atan2 | BinOp::TrimUpper | BinOp::TrimLower => {
+                Err(NodeDecline::Operator)
+            }
+        }
+    }
+
+    /// The operator as the statement writes it.
+    pub fn sql(self) -> &'static str {
+        match self {
+            JoinOp::Add => "+",
+            JoinOp::Sub => "-",
+            JoinOp::Mul => "*",
+            JoinOp::Div => "/",
+            JoinOp::Eq => "=",
+            JoinOp::Ne => "!=",
+            JoinOp::Lt => "<",
+            JoinOp::Le => "<=",
+            JoinOp::Gt => ">",
+            JoinOp::Ge => ">=",
+        }
+    }
+
+    /// Whether it is a comparison.
+    pub fn is_cmp(self) -> bool {
+        match self {
+            JoinOp::Add | JoinOp::Sub | JoinOp::Mul | JoinOp::Div => false,
+            JoinOp::Eq | JoinOp::Ne | JoinOp::Lt | JoinOp::Le | JoinOp::Gt | JoinOp::Ge => true,
+        }
+    }
 }
 
 /// Issue #579: a shape-A node the database answers. Part 3: its
@@ -704,12 +770,10 @@ fn verdict_of(
             if by_name(grouping) {
                 return Some(Err(NodeDecline::NameGrouping));
             }
-            use pulsus_promql::BinOp;
-            if !(matches!(bin, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-                || bin.is_comparison())
-            {
-                return Some(Err(NodeDecline::Operator));
-            }
+            let bin = match JoinOp::of(*bin) {
+                Ok(b) => b,
+                Err(d) => return Some(Err(d)),
+            };
             // Part 5, D7a: `fill` stays in the process.
             if *fill != pulsus_promql::FillValues::default() {
                 return Some(Err(NodeDecline::Matching));
@@ -736,7 +800,7 @@ fn verdict_of(
             Some(Ok(PushKind::Join(JoinShape {
                 op,
                 grouping: grouping.cloned(),
-                bin: *bin,
+                bin,
                 bool_modifier: *bool_modifier,
                 lhs,
                 rhs,
@@ -3076,7 +3140,7 @@ mod tests {
         let j = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
         assert_eq!(
             (j.op, j.bin, j.bool_modifier),
-            (RangeAggOp::Sum, pulsus_promql::BinOp::Add, false)
+            (RangeAggOp::Sum, JoinOp::Add, false)
         );
         assert_eq!(
             (j.lhs.selector, j.lhs.metric_name.as_str(), j.lhs.func),
@@ -3215,6 +3279,8 @@ mod tests {
                 "sum(rate(rx[5m]) % rate(tx[5m]))",
                 "sum(rate(rx[5m]) ^ rate(tx[5m]))",
                 "sum(rate(rx[5m]) atan2 rate(tx[5m]))",
+                "sum(rate(rx[5m]) </ rate(tx[5m]))",
+                "sum(rate(rx[5m]) >/ rate(tx[5m]))",
             ],
             &[],
             NodeDecline::Operator,
@@ -3233,6 +3299,46 @@ mod tests {
         assert!(
             v.iter().any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
             "{q}: {v:?}"
+        );
+    }
+
+    /// Every PromQL operator, in a fixed list, maps to one join operator or
+    /// declines (`JoinOp::of`, the one owner of the pushed operator set).
+    #[test]
+    fn every_promql_operator_maps_to_one_join_op_or_declines() {
+        use pulsus_promql::BinOp;
+        let want = [
+            (BinOp::Add, Ok(JoinOp::Add)),
+            (BinOp::Sub, Ok(JoinOp::Sub)),
+            (BinOp::Mul, Ok(JoinOp::Mul)),
+            (BinOp::Div, Ok(JoinOp::Div)),
+            (BinOp::Mod, Err(NodeDecline::Operator)),
+            (BinOp::Pow, Err(NodeDecline::Operator)),
+            (BinOp::Atan2, Err(NodeDecline::Operator)),
+            (BinOp::Eq, Ok(JoinOp::Eq)),
+            (BinOp::Ne, Ok(JoinOp::Ne)),
+            (BinOp::Lt, Ok(JoinOp::Lt)),
+            (BinOp::Le, Ok(JoinOp::Le)),
+            (BinOp::Gt, Ok(JoinOp::Gt)),
+            (BinOp::Ge, Ok(JoinOp::Ge)),
+            (BinOp::TrimUpper, Err(NodeDecline::Operator)),
+            (BinOp::TrimLower, Err(NodeDecline::Operator)),
+        ];
+        let failures: Vec<String> = want
+            .iter()
+            .filter(|(bin, w)| JoinOp::of(*bin) != *w)
+            .map(|(bin, w)| format!("{bin:?}: {:?}, want {w:?}", JoinOp::of(*bin)))
+            .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// A join operator is the size of the operator it replaces, so no shape
+    /// that holds one grows.
+    #[test]
+    fn join_op_is_the_size_of_bin_op() {
+        assert_eq!(
+            std::mem::size_of::<JoinOp>(),
+            std::mem::size_of::<pulsus_promql::BinOp>()
         );
     }
 
