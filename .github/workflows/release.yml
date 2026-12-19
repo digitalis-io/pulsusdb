@@ -38,20 +38,21 @@ env:
   NFPM_IMAGE: ghcr.io/goreleaser/nfpm:v2.43.1
 
 jobs:
-  # The release targets, written once: each architecture, its RPM name and its
-  # native runner. dry-run, build and packages all take their matrix from here.
+  # The release targets come from .github/release-targets.json, their one owner: each
+  # architecture, its RPM name and its native runner. dry-run, build and packages take their
+  # matrix from here, and security-full.yml reads the same file.
   targets:
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions: { contents: read }
     outputs:
       include: ${{ steps.targets.outputs.include }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, sparse-checkout: .github/release-targets.json, sparse-checkout-cone-mode: false }
       - id: targets
-        run: >-
-          echo 'include=[{"arch":"amd64","rpm_arch":"x86_64","runner":"ubuntu-latest"},{"arch":"arm64","rpm_arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
-          >> "$GITHUB_OUTPUT"
+        run: echo "include=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
 
   # The manual dry run (workflow_dispatch, issue #42/#111) as its own job, so a
   # dispatch never holds `packages: write`: each leg builds its arch with no
@@ -183,12 +184,14 @@ jobs:
       #    `--platform` that now runs NATIVELY (no QEMU). Tag-path only; the
       #    dry-run above already covered the build.
       - name: Build and load ${{ matrix.arch }} for smoke test
+        id: smoke-build
         if: github.event_name == 'push'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
           load: true
+          no-cache-filters: runtime
           tags: pulsusdb:release-smoke-${{ matrix.arch }}
           build-args: |
             PULSUS_BUILD_VERSION=${{ github.ref_name }}
@@ -279,13 +282,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # If the smoke test or the push failed, the smoke-tested image is kept, so
+      # the security scan still scans what was built.
+      - name: Keep the smoke-tested image
+        if: ${{ failure() && steps.smoke-build.outcome == 'success' }}
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker save "pulsusdb:release-smoke-$ARCH" -o "$RUNNER_TEMP/image.tar"
+
+      - name: Upload the smoke-tested image
+        if: ${{ failure() && steps.smoke-build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: smoke-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+
+  # The full security scan (security-full.yml) of what build and packages produced,
+  # whatever their result; merge and packages-release wait for it, so a gating
+  # finding, or a scan that could not run, stops the publish.
+  security:
+    needs: [build, packages]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    permissions: { contents: read, security-events: write }
+    uses: ./.github/workflows/security-full.yml
+    with: { mode: release }
+
   # Fan-in: assemble the multi-arch OCI index from the per-arch digests and run
   # the #44 supply-chain seam against the immutable index digest (issue #111).
   # Push-gated at the job level, so the `workflow_dispatch` dry-run produces no
   # publish; every step below is therefore unconditional within the job.
   merge:
     runs-on: ubuntu-latest
-    needs: build
+    needs: [build, packages, security]
     if: github.event_name == 'push'
     permissions:
       contents: read
@@ -507,23 +536,28 @@ jobs:
       # FIXED path dist/pulsusdb (nfpm does not env-expand contents[].src; each
       # runner is single-arch so no ${arch} in the path is needed).
       - name: Build release binary against glibc floor (bullseye)
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          # The image's minor release is rust-toolchain.toml's; cargo in it installs the exact patch the file names.
-          rust_minor="$(sed -n 's/^channel = "\([0-9]*\.[0-9]*\)\..*"$/\1/p' rust-toolchain.toml)"
-          docker run --rm -v "$PWD":/src -w /src \
-            -e PULSUS_BUILD_VERSION="${GITHUB_REF_NAME}" \
-            -e PULSUS_BUILD_REVISION="${GITHUB_SHA}" \
-            "docker.io/library/rust:${rust_minor:?}-bullseye" \
-            cargo build --release -p pulsus-server --bin pulsusdb
-          cp target/release/pulsusdb dist/pulsusdb
+        id: binary
+        run: packaging/build-binary.sh
+
+      # The binary archive packs the same dist/pulsusdb the packages are built
+      # from, into out/ so the upload below carries it. It is built before the
+      # packages, so a failed package build still leaves it for the binary scan.
+      # The check runs on every event, on this leg's own native runner
+      # (packaging/archive.sh).
+      - name: Build binary archive
+        id: archive
+        run: packaging/archive.sh build
+
+      - name: Check binary archive (members, arch, same binary, --version)
+        run: packaging/archive.sh check
 
       # Emit the real .deb + .rpm (out/), then a synthetic lower-version base
       # package with a DISTINCT payload (smoke-base/) so the smoke upgrade leg can
       # prove the on-disk binary is actually replaced. Restore the real binary at
       # dist/pulsusdb afterwards so smoke.sh's REAL_SHA is the real payload.
       - name: Build packages (deb + rpm) + synthetic base
+        id: pkgs
+        if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
         run: |
           set -euo pipefail
           mkdir -p out smoke-base
@@ -541,23 +575,14 @@ jobs:
           done
           mv dist/pulsusdb.real dist/pulsusdb
 
-      # The binary archive packs the same dist/pulsusdb the packages were built
-      # from, into out/ so the upload below carries it. The check runs on every
-      # event, on this leg's own native runner (packaging/archive.sh).
-      - name: Build binary archive
-        run: packaging/archive.sh build
-
-      - name: Check binary archive (members, arch, same binary, --version)
-        run: packaging/archive.sh check
-
       - name: Smoke test deb+rpm (install/upgrade/scriptlets/uninstall)
-        if: github.event_name == 'push'
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.pkgs.outcome == 'success' }}
         env:
           ARCH: ${{ matrix.arch }}
         run: ./packaging/smoke.sh "$ARCH" "$PKG_VERSION"
 
       - name: Upload package and archive artifacts
-        if: github.event_name == 'push'
+        if: ${{ !cancelled() && github.event_name == 'push' && steps.archive.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packages-${{ matrix.arch }}
@@ -572,7 +597,7 @@ jobs:
   # so the workflow_dispatch dry-run publishes nothing.
   packages-release:
     runs-on: ubuntu-latest
-    needs: packages
+    needs: [packages, security]
     if: github.event_name == 'push'
     permissions:
       contents: write

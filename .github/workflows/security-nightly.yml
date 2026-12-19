@@ -1,0 +1,12 @@
+# Nightly full scan of main (design §2). A red run e-mails the owner; results are the run's artifacts
+# and, for CodeQL, the Security tab.
+name: security-nightly
+on:
+  schedule: [ { cron: "17 3 * * *" } ]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  full:
+    permissions: { contents: read, security-events: write }
+    uses: ./.github/workflows/security-full.yml
+    with: { mode: nightly }

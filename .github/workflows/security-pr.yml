@@ -22,6 +22,9 @@ jobs:
       - run: ci/security/install-tools.sh cargo-deny gitleaks zizmor actionlint hadolint
       - name: Each gate fails on its planted input
         run: ci/security/self_test.sh
+      - name: Full-scan scripts carry on after a failure
+        if: ${{ !cancelled() }}
+        run: ci/security/test_scan_scripts.sh
       - name: Accepted findings file
         if: ${{ !cancelled() }}
         run: ci/security/accepted.py lint security/accepted.toml
