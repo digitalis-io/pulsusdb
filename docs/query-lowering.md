@@ -845,8 +845,9 @@ measurement.
   `log_streams_idx` (`crates/pulsus-read/src/logql/sql.rs:709`), then reads `log_streams` and
   `log_samples` filtered on `fingerprint IN (…)` (`sql.rs:950`, `sql.rs:768`). Three statements; in
   the core's terms that is two source handoffs, but LogQL's compiler does not use `Cut`. Its seed is
-  the fingerprint list, bounded by `DEFAULT_MAX_STREAMS = 100_000`
-  (`crates/pulsus-read/src/logql/params.rs:124`).
+  the fingerprint list: stage 1's set at or under `DEFAULT_NARROW_ABOVE_STREAMS = 100_000`
+  (`crates/pulsus-read/src/logql/params.rs:121`), past it the streams with data in the window
+  (issue #1025).
 - The TraceQL search response's root summary is read trace-wide with **no time bound**, and
   `TraceSearchResult.root` is not optional (`crates/pulsus-read/src/traces/exec.rs:276`,
   `crates/pulsus-read/src/traces/search_sql.rs:596`). The seed is the winners' trace ids, bounded
@@ -1012,8 +1013,9 @@ decision point.
 2. **A part may not be seeded by a value our own engine computed per row.** Under the cost model
    (§9.1) such a seed crosses the metered hop twice and its size grows with the rows read. **Every
    admissible seed is bounded by a plan-time constant** — the request `limit`,
-   `reader.traceql_max_candidates`, `BATCH_TRACES`; LogQL's own compiler bounds its fingerprint seed
-   by `DEFAULT_MAX_STREAMS` in the same way, outside the core — and `L::handoff_bound` returning `None` is what
+   `reader.traceql_max_candidates`, `BATCH_TRACES`; LogQL's own compiler, outside the core, seeds with
+   stage 1's set up to `DEFAULT_NARROW_ABOVE_STREAMS` and past it with the streams that have data in
+   the window (issue #1025) — and `L::handoff_bound` returning `None` is what
    refuses the cut. This is what stops a plan from shipping rewritten lines back to the database
    after a stage that rewrites the line.
 3. **A predicate that engages no index does not cut and is not declined.** §2.7.5 measures why.

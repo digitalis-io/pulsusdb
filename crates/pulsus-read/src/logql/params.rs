@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn default_max_streams_is_the_documented_100k_constant() {
+    fn default_narrow_above_streams_is_the_documented_100k_constant() {
         assert_eq!(DEFAULT_NARROW_ABOVE_STREAMS, 100_000);
     }
 

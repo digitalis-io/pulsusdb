@@ -36,7 +36,7 @@
 //! template/window/keyset-tuple overhead (< 400 B) — 6,074,510 B, 1.38×
 //! under 8 MiB and well above
 //! ClickHouse's 262,144-byte default (which admits only ≈6,096 such
-//! elements — below the product's own 100k stream cap).
+//! elements — below `DEFAULT_NARROW_ABOVE_STREAMS`).
 //! Requests whose rendered text exceeds this envelope (unbounded
 //! service/filter width, or a large metrics fan-out) are rejected by
 //! [`ensure_query_text_fits`] before dispatch, never sent to ClickHouse to

@@ -479,9 +479,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_error_query_too_broad_maps_to_422() {
-        let err = ReadError::QueryTooBroad(pulsus_read::logql::TooBroadReason::StreamCap {
-            count: 1,
-            cap: 1,
+        let err = ReadError::QueryTooBroad(pulsus_read::logql::TooBroadReason::ScanBudgetBytes {
+            budget_bytes: 1,
+            estimate: None,
         });
         let expected = err.to_string();
         let (status, body) = rendered(ApiError::Read(err)).await;

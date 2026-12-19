@@ -1292,8 +1292,8 @@ async fn producer_loop<F: TailFetcher>(
                 if may_fail_over(&mut fetcher, &mut failed_over.poll) {
                     continue;
                 }
-                // Fatal poll failure (e.g. a broad selector tripping the
-                // stream cap, or a second server failure in a row): hand the
+                // Fatal poll failure (e.g. a broad selector past the scan
+                // budget, or a second server failure in a row): hand the
                 // reason to the writer, which closes the socket with it.
                 let _ = send_fatal(&events, e, &mut shutdown, &mut cancel).await;
                 break;
@@ -2193,7 +2193,7 @@ mod tests {
         }
     }
 
-    /// A fetcher that fails immediately (e.g. the stream cap tripping on
+    /// A fetcher that fails immediately (e.g. the scan budget tripping on
     /// a too-broad selector).
     struct FailingFetcher;
     impl TailFetcher for FailingFetcher {
@@ -2205,9 +2205,9 @@ mod tests {
             _fetch_limit: u32,
         ) -> Result<TailPage, ReadError> {
             Err(ReadError::QueryTooBroad(
-                pulsus_read::logql::TooBroadReason::StreamCap {
-                    count: 200_000,
-                    cap: 100_000,
+                pulsus_read::logql::TooBroadReason::ScanBudgetBytes {
+                    budget_bytes: 1,
+                    estimate: None,
                 },
             ))
         }
@@ -5581,9 +5581,9 @@ mod tests {
         let run = run_failover(vec![
             (
                 Err(ReadError::QueryTooBroad(
-                    pulsus_read::logql::TooBroadReason::StreamCap {
-                        count: 200_000,
-                        cap: 100_000,
+                    pulsus_read::logql::TooBroadReason::ScanBudgetBytes {
+                        budget_bytes: 1,
+                        estimate: None,
                     },
                 )),
                 false,

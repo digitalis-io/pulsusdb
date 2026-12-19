@@ -424,7 +424,10 @@ impl LogQlEngine {
                 );
             }
         }
-        let fingerprints = self.resolve_fingerprints(&scan.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&scan.stage1_sql, scan.read_window(), explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             // An `absent_over_time` variant must still report absence
             // when the selector resolves NO streams at all — drive the

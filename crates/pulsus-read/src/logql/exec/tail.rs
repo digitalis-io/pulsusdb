@@ -158,8 +158,9 @@ pub const TAIL_CATCH_UP_RECHECK_NS: i64 = 60_000_000_000;
 /// connection: stage-2/3 read the cached union, not just the current
 /// poll's narrow result, so a fingerprint resolved once (in its
 /// registration month) stays resolvable for the rest of the connection.
-/// The cache is capped by the same `max_streams` ceiling stage-1 already
-/// obeys (reject, not silently truncate). These fields are only ever
+/// The cache is not refused for its size (issue #1025): past
+/// `narrow_above_streams` a poll adds only streams with data in its window.
+/// These fields are only ever
 /// constructed by [`LogQlEngine::tail_setup`], so `TailSetup`'s public
 /// re-export surface is unchanged.
 ///
@@ -338,10 +339,24 @@ impl LogQlEngine {
         let plan_full = setup.covered_months.0 == plan::year_month(start);
         let sweep = !plan_full
             && lower_ns.saturating_sub(setup.last_full_scan_lower_ns) >= TAIL_REGISTRATION_GRACE_NS;
-        let mut found = self.resolve_fingerprints(&setup.plan.stage1_sql).await?;
+        // Issue #1025: past `narrow_above_streams`, the poll reads the streams
+        // with data in its own window; `setup.resolved` keeps every stream
+        // seen so far.
+        let poll_window = super::sql::TimeWindow {
+            start_ns: lower_ns,
+            end_ns: upper_ns.max(lower_ns),
+        };
+        let mut found = self
+            .resolve_streams(&setup.plan.stage1_sql, poll_window, None)
+            .await?
+            .fingerprints;
         if sweep {
             let sql = self.full_span_stage1(setup, start, upper_ns.max(lower_ns))?;
-            found.extend(self.resolve_fingerprints(&sql).await?);
+            found.extend(
+                self.resolve_streams(&sql, poll_window, None)
+                    .await?
+                    .fingerprints,
+            );
             found.sort_unstable();
             found.dedup();
         }
@@ -349,10 +364,6 @@ impl LogQlEngine {
             .into_iter()
             .filter(|fp| setup.resolved.binary_search(fp).is_err())
             .collect();
-        check_stream_cap(
-            setup.resolved.len() + added.len(),
-            self.config.narrow_above_streams,
-        )?;
         let mut pending: Vec<Fingerprint> = setup
             .resolved
             .iter()

@@ -90,15 +90,55 @@ impl LogQlEngine {
         })
     }
 
-    /// Stage 1 — stream resolution. **Budget-capped** (fix-plan amendment
-    /// §1, code review finding "Stage 1 bypasses the scan budget"):
-    /// docs/schemas.md §3.2 line 305 ties the "aborts with 'query too
-    /// broad'" guarantee to the stage-1 index scan itself, not just
-    /// stage 3/metric reads — a broad `log_streams_idx` scan must never run
-    /// uncapped.
-    pub(super) async fn resolve_fingerprints(
+    /// Stage 1, stream resolution: the one place that decides whether a
+    /// selector's streams are narrowed (issue #1025). Budget-capped, as
+    /// every stage-1 read is. At or under `narrow_above_streams` streams of
+    /// the month the set is stage 1's, sorted, with no other read. Past it,
+    /// stage 1 is abandoned after `narrow_above_streams + 1` rows and the
+    /// streams are read again as only those with data in `window`, the
+    /// window the caller's reads cover: stage 1 nested in the activity read
+    /// label discovery sends, recorded in `explain` as
+    /// `stage1_active_streams`. Nothing is refused for its stream count.
+    pub(super) async fn resolve_streams(
         &self,
         stage1_sql: &str,
+        window: super::sql::TimeWindow,
+        explain: Option<&mut PlanExplain>,
+    ) -> Result<ResolvedStreams, ReadError> {
+        let above = self.config.narrow_above_streams;
+        let mut fingerprints = self.read_stage1(stage1_sql, above).await?;
+        if fingerprints.len() <= above {
+            // The server returns the rows in no fixed order; sorted, every
+            // statement built from the list has one text, and so does the
+            // explain trace (issue #624, part 3d).
+            fingerprints.sort_unstable();
+            return Ok(ResolvedStreams {
+                fingerprints,
+                narrowed: false,
+            });
+        }
+        drop(fingerprints);
+        let sql = super::sql::active_fingerprints(
+            &self.tenant,
+            &self.config.rollup_table,
+            super::sql::ActivityScope::Resolved(stage1_sql),
+            window,
+            self.config.rollup_res_ns,
+        );
+        if let Some(e) = explain {
+            e.push("stage1_active_streams", sql.clone(), None);
+        }
+        Ok(ResolvedStreams {
+            fingerprints: self.run_activity_scan(&sql).await?,
+            narrowed: true,
+        })
+    }
+
+    /// Stage 1's rows, unsorted; stops after `stop_above + 1`.
+    async fn read_stage1(
+        &self,
+        stage1_sql: &str,
+        stop_above: usize,
     ) -> Result<Vec<Fingerprint>, ReadError> {
         let mut fingerprints = Vec::new();
         let mut stream = self
@@ -113,12 +153,10 @@ impl LogQlEngine {
                 )
             })?;
             fingerprints.push(row.fingerprint);
-            check_stream_cap(fingerprints.len(), self.config.narrow_above_streams)?;
+            if fingerprints.len() > stop_above {
+                break;
+            }
         }
-        // The server returns the rows in no fixed order; sorted, every
-        // statement built from the list has one text, and so does the
-        // explain trace (issue #624, part 3d), as the unscoped read below.
-        fingerprints.sort_unstable();
         Ok(fingerprints)
     }
 
@@ -127,11 +165,6 @@ impl LogQlEngine {
     /// `label_names`/`label_values`/`detected_labels` already render today
     /// (issue #399). Issue #406 Part A: this is what `/series` with no
     /// `match[]` resolves against.
-    ///
-    /// Caps INSIDE the streaming loop, exactly as
-    /// [`LogQlEngine::resolve_fingerprints`] does, so an oversized store is
-    /// refused after `max_streams + 1` rows rather than after all of them —
-    /// and so the caller must not re-check the cap on the result.
     ///
     /// Sorted before returning so the stage-2 `fingerprint IN (...)` text
     /// (and therefore the explain trace) is deterministic, matching the
@@ -155,13 +188,9 @@ impl LogQlEngine {
     /// Runs one already-rendered [`super::sql::active_fingerprints`] statement
     /// and returns its sorted, deduplicated result.
     ///
-    /// **The cap is applied INSIDE the streaming loop**, so an oversized store
-    /// is refused after `max_streams + 1` rows rather than after all of them —
-    /// and the caller must not re-check it on the result. That refusal is the
-    /// shipped `422 query_too_broad` carrying `TooBroadReason::StreamCap`, the
-    /// same one stage-1 resolution has always raised. Since issue #399 only
-    /// `/series` reads its activity set this way; label discovery nests the
-    /// read inside its one statement.
+    /// Since issue #399 only `/series` reads its activity set this way;
+    /// label discovery nests the read inside its one statement; issue #1025
+    /// adds narrowed resolution ([`LogQlEngine::resolve_streams`]).
     ///
     /// Sorted before returning so the rendered `fingerprint IN (...)` text —
     /// and therefore the explain trace — is deterministic. `DISTINCT
@@ -184,7 +213,6 @@ impl LogQlEngine {
                     )
                 })?;
                 fingerprints.push(row.fingerprint);
-                check_stream_cap(fingerprints.len(), self.config.narrow_above_streams)?;
             }
         }
         fingerprints.sort_unstable();
@@ -272,9 +300,7 @@ impl LogQlEngine {
     /// always has; the three label-discovery endpoints nest it inside their
     /// one statement instead (issue #399).
     ///
-    /// Runs AFTER `check_stream_cap` so the cap keeps its current meaning
-    /// — the deduped pre-window union — and the cap test keeps failing for
-    /// the reason it was written for (`series_stream_cap.rs`). PK-pruned:
+    /// PK-pruned:
     /// the caller's list is the `(fingerprint, bucket_ns)` prefix
     /// (measured, issue #399: 73,728 rows vs 29,080,654 unscoped on the
     /// cost fixture). Dispatched with [`LogQlEngine::budget_settings`], as
@@ -395,6 +421,39 @@ impl LogQlEngine {
                 .saturating_mul(self.config.pipeline_scan_factor)
         } else {
             sp.result_limit
+        }
+    }
+}
+
+/// What [`LogQlEngine::resolve_streams`] resolved (issue #1025).
+pub(super) struct ResolvedStreams {
+    /// Sorted.
+    pub(super) fingerprints: Vec<Fingerprint>,
+    /// `true` when the set is the streams with data in the caller's window,
+    /// read by the narrowed statement; `false` when it is stage 1's month
+    /// set.
+    pub(super) narrowed: bool,
+}
+
+// The window narrowed resolution reads (issue #1025) is the window the
+// plan's reads cover, so each route passes its plan's, never one of its own.
+impl crate::logql::plan::StreamsPlan {
+    /// `start_ns..end_ns`, the bounds of every read of a log query.
+    pub(crate) fn read_window(&self) -> super::sql::TimeWindow {
+        super::sql::TimeWindow {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+        }
+    }
+}
+
+impl crate::logql::plan::MetricPlan {
+    /// `start_ns..end_ns`: `start_ns` is already widened by the range, so
+    /// every grid point's lookback is inside it.
+    pub(crate) fn read_window(&self) -> super::sql::TimeWindow {
+        super::sql::TimeWindow {
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
         }
     }
 }

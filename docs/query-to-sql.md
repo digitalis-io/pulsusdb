@@ -5271,7 +5271,7 @@ engine will read, and what it will return:
 | LogQL query span | 157,680,000,000,000,000 ns, which is 43,800 hours | `pulsus-logql/src/limits.rs:96`; over it is `400` |
 | LogQL entry limit | default 100, ceiling 5,000; above the ceiling is `400` | `docs/api.md` §2.1 |
 | LogQL metric grid | at most 11,000 intervals; over it is `422` | `logql/window.rs:148` |
-| LogQL stream count | 100,000 fingerprints | `logql/params.rs:124` |
+| LogQL stream count | no refusal; past 100,000 streams of the month a route reads only the streams with data in its window (issue #1025) | `logql/params.rs:121` |
 | LogQL byte scan budget | `reader.logql_scan_budget_bytes`, default 50 GiB | field at `pulsus-config/src/model.rs:568`, default at `:758`. Exhausting it returns the entries already kept, with `stats.pulsus_partial: true` |
 | LogQL per-query memory | `reader.logql_read_max_memory_bytes`, default 8 GiB | field at `model.rs:639`, default at `:770`; exceeding it is `422`. The setting refuses rather than writing intermediate state to disk |
 | LogQL result bytes | 1 GiB still held when the statement ends | `logql/charge.rs:1326`; refused `422`, never cut short |

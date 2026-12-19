@@ -3,8 +3,8 @@ use super::*;
 impl LogQlEngine {
     /// The one statement of [`is_one_statement_sum`]'s shape (issue #839):
     /// no row is the empty vector, one row is one sample with no labels.
-    /// The 100,000-stream cap does not apply, as no fingerprint list is held
-    /// here; the scan budget applies to the whole statement.
+    /// No fingerprint list is held here; the scan budget applies to the
+    /// whole statement.
     async fn run_metric_one_statement(
         &self,
         mp: &MetricPlan,
@@ -116,7 +116,10 @@ impl LogQlEngine {
         if one_statement {
             return self.run_metric_one_statement(mp, explain).await;
         }
-        let fingerprints = self.resolve_fingerprints(&mp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&mp.stage1_sql, mp.read_window(), explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             // `absent_over_time` must still report absence when the
             // selector resolves NO streams at all.

@@ -173,8 +173,8 @@ did not lower, and the handoff is a candidate set bounded by its own cap instead
 - **A seed with no plan-time upper bound is not admissible, and the cut is refused rather than
   taken.** Every seed this design admits is bounded by a request parameter, a config field or a
   named constant — the request `limit`, `reader.traceql_max_candidates`, `BATCH_TRACES`. LogQL's
-  own compiler bounds its fingerprint seed by `DEFAULT_MAX_STREAMS` in the same way, outside the
-  core. A seed whose size grows with the rows read would cross the metered hop twice and
+  own compiler, outside the core, seeds with stage 1's set up to `DEFAULT_NARROW_ABOVE_STREAMS` and
+  past it with the streams that have data in the window (issue #1025). A seed whose size grows with the rows read would cross the metered hop twice and
   grow with the read, which is the opposite of what this work is for; `Lang::handoff_bound`
   returning `None` is what refuses it (query-lowering.md §2.7.6, rule 2).
 

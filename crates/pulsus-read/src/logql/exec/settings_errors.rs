@@ -184,24 +184,6 @@ pub(super) fn map_read_error(
     ReadError::Clickhouse(e)
 }
 
-/// The Rust-side structural stream cap (task-manager resolution #1 on
-/// issue #11): a `count` past `cap` is [`TooBroadReason::StreamCap`], a
-/// distinct "too broad" family from the ClickHouse byte budget — never a
-/// ClickHouse row limit, since `max_rows_to_read` is never set on LogQL
-/// read paths (the traces scan budget sets it deliberately on its
-/// generator queries — issue #57); on the LogQL path code 158 cannot
-/// masquerade as `StreamCap`.
-pub(super) fn check_stream_cap(count: usize, cap: usize) -> Result<(), ReadError> {
-    if count > cap {
-        Err(ReadError::QueryTooBroad(TooBroadReason::StreamCap {
-            count,
-            cap,
-        }))
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,8 +439,7 @@ mod tests {
         // pinned `max_rows_to_transfer` and `transfer_overflow_mode` on a
         // `GLOBAL IN`, and measured against the server version the clustered
         // fixture pins, that pair does not bind the statement this path
-        // generates. What bounds the set now is `check_stream_cap` and the
-        // rendered-SQL ceiling, both already in the tree.
+        // generates. What bounds the set now is the read's memory ceiling.
         // `transfer_overflow_mode` and `set_overflow_mode` are sent, as
         // `throw`: they are answer pins (#603 follow-up), and a mode with no
         // limit beside it bounds nothing.
@@ -660,12 +641,12 @@ mod tests {
 
     /// Issue #35 acceptance criterion 2: the full-shape admission
     /// identity — `stage2`'s worst-case rendering (100,000 `u64::MAX`
-    /// fingerprint literals, the documented `DEFAULT_NARROW_ABOVE_STREAMS` cap)
+    /// fingerprint literals, the documented `DEFAULT_NARROW_ABOVE_STREAMS`)
     /// fits comfortably under [`crate::querytext::MAX_QUERY_TEXT_BYTES`]
     /// while exceeding ClickHouse's 262,144-byte default — proving the
     /// raised setting is load-bearing, not vacuous.
     #[test]
-    fn stage2_at_default_max_streams_worst_case_fits_under_the_query_text_cap() {
+    fn stage2_at_default_narrow_above_streams_worst_case_fits_under_the_query_text_cap() {
         let fps: Vec<FpLiteral> = std::iter::repeat_n(
             Fingerprint::from_raw(u128::MAX).sql_literal(),
             super::super::params::DEFAULT_NARROW_ABOVE_STREAMS,
@@ -808,24 +789,6 @@ mod tests {
             "stage3_keyset envelope SQL is {bytes} B, expected < {}",
             crate::querytext::MAX_QUERY_TEXT_BYTES
         );
-    }
-
-    #[test]
-    fn exceeding_the_stream_cap_maps_to_stream_cap_not_scan_budget_bytes() {
-        let err = check_stream_cap(100_001, 100_000).unwrap_err();
-        match err {
-            ReadError::QueryTooBroad(TooBroadReason::StreamCap { count, cap }) => {
-                assert_eq!(count, 100_001);
-                assert_eq!(cap, 100_000);
-            }
-            other => panic!("expected QueryTooBroad(StreamCap), got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_count_at_or_below_the_cap_is_not_too_broad() {
-        assert!(check_stream_cap(100_000, 100_000).is_ok());
-        assert!(check_stream_cap(1, 100_000).is_ok());
     }
 
     #[test]

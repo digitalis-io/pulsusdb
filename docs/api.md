@@ -684,7 +684,7 @@ Response: `{"status":"success","data":{"resultType":"streams"|"matrix","result":
     {"kind": "sql", "name": "log_samples", "issue": "per_seed:keyset",
      "cut": {"why": "source_handoff", "source": "log_samples", "key": "fingerprint"},
      "seed": {"from": [0],
-              "bound": {"kind": "constant", "name": "DEFAULT_MAX_STREAMS", "value": 100000}},
+              "bound": {"kind": "constant", "name": "DEFAULT_NARROW_ABOVE_STREAMS", "value": 100000}},
      "yields": "candidates"},
     {"kind": "sql", "name": "metric_samples", "issue": "per_seed:chunks",
      "cut": {"why": "handoff_exceeds_bound",
@@ -794,7 +794,7 @@ The cap is per-variant only at the root. Any other root — including `variants(
 
 The tie rule is a PulsusDB determinism pin, not a mirror of the reference, which orders on the value alone through an unstable sort and so specifies no order among equal-valued samples. Registered as `sort-tie-order` in the same ledger. A client must key on the value and the label set, never on a sample's position within a run of equal values.
 
-**An ungrouped instant sum of a count (issue #839).** An instant `sum(count_over_time(…))` or `sum(bytes_over_time(…))` with no grouping, and no stage but line filters the database runs (not `ip(…)`), is at most one statement (none when the time range is empty). Stream resolution runs inside it, so the 100,000-stream cap does not apply; the scan budget does.
+**An ungrouped instant sum of a count (issue #839).** An instant `sum(count_over_time(…))` or `sum(bytes_over_time(…))` with no grouping, and no stage but line filters the database runs (not `ip(…)`), is at most one statement (none when the time range is empty). Stream resolution runs inside it, so no fingerprint list is held; the scan budget applies.
 
 ### 2.3 Labels & series
 
@@ -808,7 +808,7 @@ GET|POST /api/logs/v1/series                 ?match[]=<selector>&start=&end=&sin
 
 **`match[]` is optional, and so is `match`.** The reference reads both keys, unions them, sorts and dedupes (`ParseSeriesQuery`, `pkg/loghttp/series.go:23-38` @ grafana/loki v3.7.4 `b318f2829f0ae2094ab3a1e90780450e9e4b03be`), and an empty group set is legal: `MatchForSeriesRequest(nil)` returns no error (`pkg/logql/matchers.go:13-26`). So, matching it (issue #406):
 
-- **No `match[]` at all is a `200`** listing every series active in the window — the discovery call, and the first thing a new integration tries. It is bounded by the window and by `max_streams` (100,000), with no result-count cap, and it costs two statements rather than the matched path's three (the rollup activity scan, then stream hydration — `log_samples` is never touched).
+- **No `match[]` at all is a `200`** listing every series active in the window — the discovery call, and the first thing a new integration tries. It is bounded by the window, with no result-count or stream-count cap, and it costs two statements rather than the matched path's three (the rollup activity scan, then stream hydration — `log_samples` is never touched).
 - **A lone `?match[]={}`** — or `{ }`, after stripping ASCII spaces — means the same thing. The collapse applies only when the deduped set has **exactly one** element: `?match[]={}&match[]={app="a"}` is a `400` on both stores.
 - **`?match={app="a"}`** (Prometheus's unbracketed spelling) is read as well, and unions with `match[]`.
 
@@ -831,7 +831,7 @@ Responses: `{"status":"success","data":[...]}` — `labels`/`label/{name}/values
 
 The accept surface moved with it: `?query=<garbage>` on these two routes was a silent `200` with the full label set and is now a `400`.
 
-**All three answer the requested window, not the month containing it (issue #399).** `log_streams_idx` carries no time column, so `[start, end]` is applied as a semi-join against the log rollup (`log_metrics_<res>`) — `fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE bucket_ns >= … AND bucket_ns <= …)` — alongside the month predicate, which stays where it is as the partition-pruning bound. `GLOBAL` computes the set once over every shard: a stream's index rows and its rollup rows can be on different shards. A stream with no log line in the window is absent from all three answers. `/series` applies it as its own statement after the `max_streams` cap, so the cap keeps counting the pre-window union.
+**All three answer the requested window, not the month containing it (issue #399).** `log_streams_idx` carries no time column, so `[start, end]` is applied as a semi-join against the log rollup (`log_metrics_<res>`) — `fingerprint GLOBAL IN (SELECT DISTINCT fingerprint FROM log_metrics_5s WHERE bucket_ns >= … AND bucket_ns <= …)` — alongside the month predicate, which stays where it is as the partition-pruning bound. `GLOBAL` computes the set once over every shard: a stream's index rows and its rollup rows can be on different shards. A stream with no log line in the window is absent from all three answers. `/series` applies it as its own statement to the union of its selectors' streams, and does not send it when every selector's streams were already narrowed to the window (issue #1025, under Errors below).
 
 The lower bound is the rollup **bucket containing** `start`, not `start` itself (the rollup stores `bucket_ns = intDiv(timestamp_ns, res) * res`), so the filter can over-include by at most one rollup resolution — 5s by default — at each edge, and can never drop a stream with a line in the window. The reference is looser here, not tighter: its `/labels` and `/label/{name}/values` ignore `from`/`through` entirely and are bounded only by which index files overlap the window, while its `/series` is chunk-granular. Registered as `detected-labels-window-scoped-to-rollup-bucket` in `docs/benchmarks/logs-differential-ledger.md`.
 
@@ -899,11 +899,13 @@ one to the other.
 | LogQL query text of **131,072 bytes or more** (`pulsus_logql::MAX_QUERY_BYTES`, an exclusive maximum — the longest accepted query is **131,071 bytes**; the reference's `maxInputSize` at grafana/loki v3.7.4 `pkg/logql/syntax/parser.go:42`, enforced `>=` at `:86`; applies at every LogQL parse, incl. per `match[]` value and `/tail`) | `400` |
 | LogQL nesting past **64 levels** (`MAX_DEPTH`, `crates/pulsus-logql/src/error.rs:24`) or label-filter parenthesis nesting past **91** (`LABEL_FILTER_MAX_DEPTH`, `:43`), body `query nesting exceeds the N level limit`. The reference has no such bound — accepted divergence, below | `400` |
 | Pipeline/plan rejection (bad regex — **including an uncompilable pushed-down line-filter or stream-matcher regex, since #240** — bad parser expression, unwrap-arity, …) | `400` |
-| Query rejected as too broad (scan-budget or stream-count cap exceeded) | `422` |
+| Query rejected as too broad (scan budget exceeded) | `422` |
 | Metric result over **500 series** (`max_query_series`, the reference's own threshold and `> cap` test, applied to the FINAL result — never to scanned or inner-aggregation groups). The body is the reference's, verbatim, with no prefix. A request whose `X-Query-Tags` carries `Source=grafana-lokiexplore-app` (the reference's parse: split on `,`, then `=`, key and value compared ignoring case) is served instead: `200`, 500 series, and the warning `maximum number of series (500) reached for a single query; returning partial results` (issue #605). The 500 are the reference's where it defines them: for an instant query ending in `sort`/`sort_desc`, the first 500 in that order; for a range query whose root is an ungrouped `sort`/`sort_desc`, the first 500 by the step each series first appears at, then by its value there. Otherwise the reference's choice follows its evaluation order, and PulsusDB keeps the first 500 by label set, a range query's admitted step by step. A range answer stops at the step where the cap is reached, as the reference's walk does; the reference also splits a range query by hour, and that merge is not reproduced. A header value holding non-ASCII bytes is not recognised (the reference replaces those bytes and can still match a later piece). Two more documented limits, for queries the drilldown app does not send: a range query whose root wraps the sort in an operator, such as `sort_desc(…) * 1`, keeps the first 500 by step and label set where the reference keeps each step's sorted order; and a range query whose `label_replace` maps more than 500 of one step's series onto one label set answers that one series whole with no warning, where the reference cuts the step's 600 samples to 500 before they merge and answers 500 points with the warning. | `400` |
 | Metric evaluation over **12,000,000 result point-slots** or over the post-aggregation byte bound **`MAX_POST_AGG_BYTES` (8 GiB)** — both charged BEFORE the allocation they guard, so an over-wide query is a clean refusal rather than an OOM. The byte bound is a registered divergence with no reference equivalent (it evaluates step-ordered and never materialises the inner matrix); its `by(...)` and `group_left/right(include)` amplifier thresholds are in `docs/benchmarks/logs-differential-ledger.md` §"Issue #236" (d)/(e) | `422` |
 | ClickHouse read timed out | `504` |
 | Unclassified ClickHouse/internal failure | `500` |
+
+**No LogQL query is refused for the number of streams it matches (issue #1025).** When a selector matches more than 100,000 streams of the month (`DEFAULT_NARROW_ABOVE_STREAMS`), the route reads only the streams with a log line in the window its reads cover: the log, metric and `variants` queries, `/index/stats`, `/index/volume`, `/patterns`, `/detected_fields`, `/detected_field/{name}/values`, each `/series` selector and each tail poll. That costs one more statement, the stream index read again inside the rollup's activity read, named `stage1_active_streams` in the `X-Pulsus-Explain` trace. At or under 100,000 the statements are unchanged. A metric query's window starts at `start` minus its range and offset; a tail poll's is the poll's own.
 
 The `422` rows are a **status** divergence and are unchanged by #264's
 container change: the reference's classifier
