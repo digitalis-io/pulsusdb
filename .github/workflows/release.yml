@@ -31,20 +31,38 @@ on:
 permissions:
   contents: read
 
+# Written once for every job below: the mirrored buildkit image (buildkit-mirror.yml
+# prints the digest) and the packaging tool's image.
+env:
+  BUILDKIT_IMAGE: ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+  NFPM_IMAGE: ghcr.io/goreleaser/nfpm:v2.43.1
+
 jobs:
+  # The release targets, written once: each architecture, its RPM name and its
+  # native runner. dry-run, build and packages all take their matrix from here.
+  targets:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      include: ${{ steps.targets.outputs.include }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - id: targets
+        run: >-
+          echo 'include=[{"arch":"amd64","rpm_arch":"x86_64","runner":"ubuntu-latest"},{"arch":"arm64","rpm_arch":"aarch64","runner":"ubuntu-24.04-arm"}]'
+          >> "$GITHUB_OUTPUT"
+
   # The manual dry run (workflow_dispatch, issue #42/#111) as its own job, so a
   # dispatch never holds `packages: write`: each leg builds its arch with no
   # push and no load.
   dry-run:
     if: github.event_name == 'workflow_dispatch'
+    needs: targets
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -57,7 +75,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       # Build-only dry-run (workflow_dispatch, issue #42/#111): compile THIS
       # leg's arch natively with no push and no load — `type=cacheonly`
@@ -87,14 +105,11 @@ jobs:
   # hands its digest to `merge` via a per-arch artifact. `fail-fast: false` so
   # one arch's failure still surfaces the other's result.
   build:
+    needs: targets
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-latest
-          - arch: arm64
-            runner: ubuntu-24.04-arm
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
     runs-on: ${{ matrix.runner }}
     if: github.event_name == 'push'
     permissions:
@@ -130,7 +145,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       # Tag/label derivation. `flavor: latest=auto` + `type=semver` is what
       # gives us the prerelease-suppression contract this workflow relies
@@ -296,7 +311,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       # Provides `DOCKER_METADATA_OUTPUT_JSON` (the tag list applied to the
       # assembled index) with the same prerelease-suppression contract as the
@@ -456,12 +471,11 @@ jobs:
   # attached to the Release by the dependent `packages-release` fan-in job;
   # nothing here touches GHCR/cosign.
   packages:
+    needs: targets
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arch: amd64, rpm_arch: x86_64,  runner: ubuntu-latest }
-          - { arch: arm64, rpm_arch: aarch64, runner: ubuntu-24.04-arm }
+        include: ${{ fromJSON(needs.targets.outputs.include) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -496,10 +510,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
+          # The image's minor release is rust-toolchain.toml's; cargo in it installs the exact patch the file names.
+          rust_minor="$(sed -n 's/^channel = "\([0-9]*\.[0-9]*\)\..*"$/\1/p' rust-toolchain.toml)"
           docker run --rm -v "$PWD":/src -w /src \
             -e PULSUS_BUILD_VERSION="${GITHUB_REF_NAME}" \
             -e PULSUS_BUILD_REVISION="${GITHUB_SHA}" \
-            docker.io/library/rust:1.93-bullseye \
+            "docker.io/library/rust:${rust_minor:?}-bullseye" \
             cargo build --release -p pulsus-server --bin pulsusdb
           cp target/release/pulsusdb dist/pulsusdb
 
@@ -513,14 +529,14 @@ jobs:
           mkdir -p out smoke-base
           for pkgr in deb rpm; do
             docker run --rm -e PKG_VERSION -e PKG_ARCH -v "$PWD":/w -w /w \
-              ghcr.io/goreleaser/nfpm:v2.43.1 package \
+              "$NFPM_IMAGE" package \
               --config packaging/nfpm.yaml --packager "$pkgr" --target out/
           done
           cp dist/pulsusdb dist/pulsusdb.real
           printf 'PULSUSDB_SMOKETEST_BASE' >> dist/pulsusdb
           for pkgr in deb rpm; do
             docker run --rm -e "PKG_VERSION=0.0.0~smoketest" -e PKG_ARCH -v "$PWD":/w -w /w \
-              ghcr.io/goreleaser/nfpm:v2.43.1 package \
+              "$NFPM_IMAGE" package \
               --config packaging/nfpm.yaml --packager "$pkgr" --target smoke-base/
           done
           mv dist/pulsusdb.real dist/pulsusdb
