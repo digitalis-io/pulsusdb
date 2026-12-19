@@ -316,6 +316,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build, packages, security]
     if: github.event_name == 'push'
+    outputs: { index-digest: "${{ steps.index.outputs.digest }}" }
     permissions:
       contents: read
       packages: write
@@ -631,3 +632,104 @@ jobs:
             --title "$GITHUB_REF_NAME" --generate-notes || true
           gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             ./*.deb ./*.rpm ./*.tar.gz SHA256SUMS --clobber
+
+  # The rebuild check and the per-release security report (part 4a).
+  reproduce:
+    needs: [packages]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: packages-amd64, path: in/packages-amd64 }
+      - name: Rebuild the amd64 binary and compare (reported, not gating)
+        if: ${{ !cancelled() }}
+        run: ci/security/reproduce.sh
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: reproducible, path: out/reproducible.json, if-no-files-found: warn }
+  security-report:
+    # the bundle's id (empty if it was not stored), and the attempt that made it: a rerun of failed jobs reuses
+    # both, so publication says whose results it attaches
+    outputs: { bundle-id: "${{ steps.bundle.outputs.artifact-id }}", attempt: "${{ github.run_attempt }}" }
+    needs: [security, merge, packages-release, reproduce]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: read }
+    env: { GH_TOKEN: "${{ github.token }}", INDEX_DIGEST: "${{ needs.merge.outputs.index-digest }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - id: co
+        if: ${{ !cancelled() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      # the scan artifacts only: "security-*" would also find an earlier attempt's security-report bundle
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: security-source, path: in/security-source }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: "security-image-*", path: in/ }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: "security-binary-*", path: in/ }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { pattern: "digests-*", path: in/ }
+      - if: ${{ !cancelled() }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: { name: reproducible, path: in/reproducible }
+      - name: CodeQL state at this tag
+        if: ${{ !cancelled() }}
+        run: |
+          # page by page, each kept: a page that fails after others were read marks the list incomplete and
+          # keeps what was read. The fields are sent encoded, so a tag such as v1.2.3+build.1 is queried as
+          # itself. A copy goes into out/assets, so the Release gets it even if the report cannot be built.
+          mkdir -p in out/assets; rc=0
+          for kind in alerts analyses; do
+            q=(-X GET -f "ref=refs/tags/$GITHUB_REF_NAME" -f tool_name=CodeQL -f per_page=100)
+            [ "$kind" = alerts ] && q+=(-f state=open)
+            pages=()
+            p=0
+            while :; do  # until a short page or a failed one
+              p=$((p + 1))
+              f="$RUNNER_TEMP/codeql-$kind-$p.json"
+              if ! gh api "${q[@]}" -f "page=$p" "repos/$GITHUB_REPOSITORY/code-scanning/$kind" > "$f" || ! n="$(jq -e 'length' "$f")"; then
+                echo "::error::CodeQL $kind: page $p could not be read"; rc=1
+                [ "$p" -gt 1 ] && touch "in/codeql-$kind.incomplete"; break
+              fi
+              pages+=("$f"); [ "$n" -lt 100 ] && break
+            done
+            [ "${#pages[@]}" -gt 0 ] && jq -s . "${pages[@]}" > "in/codeql-$kind.json" && cp "in/codeql-$kind.json" out/assets/ || rc=1
+          done
+          exit $rc
+      - name: Report and VEX
+        if: ${{ !cancelled() && steps.co.outcome == 'success' }}
+        run: >-
+          ci/security/release-report.py in out --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          --image ghcr.io/digitalis-io/pulsusdb --index-digest "$INDEX_DIGEST" --require-type rust-crate
+      - name: Report in the run summary
+        if: ${{ always() && steps.co.outcome == 'success' }}
+        run: |
+          # the short form, else the full report if it is within the summary's limit (1 MiB; 500,000 bytes kept)
+          for c in out/notes-section.md out/assets/security-report.md; do
+            grep -q '<!-- security-report:end -->' "$c" 2>/dev/null && [ "$(wc -c < "$c")" -le 500000 ] && { cat "$c" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          done
+          echo "::error::no report short enough for the run summary: it is in the security-report artifact"
+          echo "Security report: see the security-report artifact of this run." >> "$GITHUB_STEP_SUMMARY" || true
+          exit 1
+      - if: ${{ always() && steps.co.outcome != 'success' }}
+        run: |
+          echo "::error::checkout failed: no report was built; the scan results stay in their own artifacts"
+          exit 1
+      - id: bundle  # its id is how security-publish asks for this attempt's bundle (part 4d)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: security-report, path: out/, if-no-files-found: warn }

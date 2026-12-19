@@ -14,6 +14,11 @@ An expired entry is no acceptance: it is left out, so its finding fails the gate
 import datetime, json, sys, tomllib
 
 FIELDS = {"id": str, "package": str, "reason": str, "recorded": datetime.date, "expires": datetime.date}
+# The VEX fields (design §3): status is optional, "affected" (the default) or "not_affected"; not_affected
+# needs a justification from the OpenVEX 0.2.0 list.
+STATUSES = ("affected", "not_affected")
+JUSTIFICATIONS = ("component_not_present", "vulnerable_code_not_present", "vulnerable_code_not_in_execute_path",
+                  "vulnerable_code_cannot_be_controlled_by_adversary", "inline_mitigations_already_exist")
 
 def args(argv):
     today = datetime.date.today()
@@ -32,7 +37,11 @@ def load(path, today):
         bad = [k for k, t in FIELDS.items() if type(e.get(k)) is not t or (t is str and not e[k].strip())]
         if bad:
             errors.append(f"entry {n} ({e.get('id', '?')}): missing or wrong type: {', '.join(bad)}"); continue
-        if e["recorded"] > today: errors.append(f"entry {n} ({e['id']}): recorded {e['recorded']} is after today")
+        status = e.get("status", "affected")
+        if status not in STATUSES: errors.append(f"entry {n} ({e['id']}): status {status!r} is not one of {', '.join(STATUSES)}")
+        elif status == "not_affected" and e.get("justification") not in JUSTIFICATIONS:
+            errors.append(f"entry {n} ({e['id']}): not_affected needs a justification: one of {', '.join(JUSTIFICATIONS)}")
+        elif e["recorded"] > today: errors.append(f"entry {n} ({e['id']}): recorded {e['recorded']} is after today")
         elif e["recorded"] > e["expires"]: errors.append(f"entry {n} ({e['id']}): recorded after expires")
         elif (e["expires"] - e["recorded"]).days > 365: errors.append(f"entry {n} ({e['id']}): accepted for more than 365 days")
         elif e["expires"] < today: print(f"expired: {e['id']} ({e['package']}) on {e['expires']}: no longer accepted", file=sys.stderr)
