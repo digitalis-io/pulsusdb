@@ -4746,6 +4746,12 @@ UNION ALL
                 if sql.contains("arrayDistinct(groupArray(shard))") {
                     failures.push(format!("{label}: a second built-point text"));
                 }
+                // The point's aggregate takes the run rows alone, and the
+                // value array keeps main's condition: over every row they
+                // cost a level node about 5 % of its CPU on dev.
+                if sql.contains("maxMap([") || sql.contains("t_last > 0 OR fingerprint = 0") {
+                    failures.push(format!("{label}: the built point read over every row"));
+                }
                 // r6: no join returns its right input's unmatched rows, and
                 // a join reads from a carrying side.
                 if sql.contains("FULL JOIN") || sql.contains("RIGHT JOIN") {
