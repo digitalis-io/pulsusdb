@@ -1,3 +1,7 @@
 rules:
   cache-poisoning:
     ignore: [ci.yml]
+  # GitHub documents ./.github/workflows/<file> for a reusable workflow in the same
+  # repository; this audit asks for another spelling of the same thing.
+  self-repository:
+    disable: true

@@ -1,0 +1,48 @@
+# Nightly (design §2): the full scan of main, and the rescan of supported releases. The two jobs are
+# independent: either failing leaves the other to run. A red run e-mails the owner.
+name: security-nightly
+on:
+  schedule: [ { cron: "17 3 * * *" } ]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  full:
+    permissions: { contents: read, security-events: write }
+    uses: ./.github/workflows/security-full.yml
+    with: { mode: nightly }
+  rescan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120  # the rescan's own budget is 90 minutes, after at most 15 of checkout and install
+    permissions: { contents: read, issues: write }
+    env: { GH_TOKEN: "${{ github.token }}", MINORS: "${{ vars.SUPPORTED_MINORS }}", SINCE: "${{ vars.SBOM_SINCE }}" }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - id: co
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - id: co2
+        name: Checkout, second attempt
+        if: ${{ !cancelled() && steps.co.outcome != 'success' }}
+        timeout-minutes: 5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - if: ${{ !cancelled() && (steps.co.outcome == 'success' || steps.co2.outcome == 'success') }}
+        timeout-minutes: 5  # a stalled download fails this step; the rescan still runs and names grype missing
+        run: ci/security/install-tools.sh grype
+      - if: ${{ !cancelled() && (steps.co.outcome == 'success' || steps.co2.outcome == 'success') }}
+        run: ci/security/rescan.py --repo="$GITHUB_REPOSITORY" --supported-minors="$MINORS" --since="$SINCE"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: { name: rescan-results, path: out/rescan/, if-no-files-found: warn }
+      - name: Rescan not run
+        if: ${{ !cancelled() && steps.co.outcome != 'success' && steps.co2.outcome != 'success' }}
+        run: |
+          echo "::error::rescan not run: the repository could not be checked out twice; no supported release was scanned tonight"
+          echo "Rescan not run: checkout failed twice." >> "$GITHUB_STEP_SUMMARY" || true
+          # name what went unscanned, with the runner's own gh
+          timeout 60 gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 20 \
+            --json tagName --jq '"not scanned tonight; the 20 most recent stable releases are: " + ([.[].tagName] | join(", "))' || echo "::error::the releases could not be listed either"
+          exit 1

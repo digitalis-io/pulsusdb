@@ -1,0 +1,9 @@
+# The one step that loads the build pins: every job that builds, or reads a pin, uses it
+# (ci/security/test_workflows.sh checks that none goes without).
+name: build pins
+description: Load ci/pins.env, the build pins' one owner, into the job's environment (comment lines left out).
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"

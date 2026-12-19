@@ -2313,9 +2313,10 @@ jobs:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - name: Build pulsusdb:e2e
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -2358,9 +2359,10 @@ jobs:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - name: Build pulsusdb:e2e
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -2408,9 +2410,10 @@ jobs:
         with:
           shared-key: "workspace"
 
+      - uses: ./.github/actions/pins  # the build pins
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - name: Build pulsusdb:e2e
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

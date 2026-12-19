@@ -41,6 +41,23 @@ platform: an early warning within 24 hours, a notification within 72 hours, and 
 within 14 days of a corrective measure being available (one month for an incident). We tell users
 about the vulnerability and the fix. We keep vulnerability-handling records for the support period.
 
+## What every release carries
+
+Each release has these files attached:
+
+- `security-report.md` and `security-report.json`: the vulnerability counts for the source, each
+  image and each binary, the Rust advisories, the secrets scan, the licences, the CodeQL alerts open
+  at the tag, and the rebuild check. A short form is in the release notes.
+- `pulsusdb-<version>.openvex.json`: an OpenVEX statement for each accepted vulnerability found in
+  the release.
+- SBOMs of the source, each image and each binary, in SPDX, CycloneDX and syft form
+  (`sbom-*.json`), and their vulnerability scans (`grype-*.json`).
+- `THIRD-PARTY-LICENSES.md` and `licences.json`: the licence texts and inventory.
+- `SECURITY-SHA256SUMS`: the SHA-256 of each of these files.
+
+The image is signed with cosign (keyless) and carries SLSA build provenance and an SPDX SBOM
+attestation.
+
 ## Cryptography
 
 TLS uses rustls with the `ring` provider. It is not a FIPS-validated module. Cloud credentials come
