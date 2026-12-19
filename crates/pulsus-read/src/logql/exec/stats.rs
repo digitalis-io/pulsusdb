@@ -112,7 +112,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push("stage1_stream_resolution", sp.stage1_sql.clone(), None);
         }
-        let fingerprints = self.resolve_fingerprints(&sp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&sp.stage1_sql, sp.read_window(), explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok(LogStats::default());
         }
@@ -279,7 +282,18 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push("stage1_stream_resolution", sp.stage1_sql.clone(), None);
         }
-        let fingerprints = self.resolve_fingerprints(&sp.stage1_sql).await?;
+        // Issue #1025: a pattern bucket selected by its start holds lines up
+        // to one stored bucket past `end`; `step_ns` is at least that width.
+        let covered = super::sql::TimeWindow {
+            start_ns: b.start_ns,
+            end_ns: b
+                .end_ns
+                .saturating_add(i64::try_from(step_ns).unwrap_or(i64::MAX)),
+        };
+        let fingerprints = self
+            .resolve_streams(&sp.stage1_sql, covered, explain.as_deref_mut())
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok(Vec::new());
         }

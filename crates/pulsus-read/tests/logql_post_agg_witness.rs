@@ -1813,7 +1813,6 @@ fn every_exclusion_is_real() {
             rollup_table: "log_metrics_5s",
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-            max_streams: 100_000,
             pipeline_scan_factor: 10,
         }
     }

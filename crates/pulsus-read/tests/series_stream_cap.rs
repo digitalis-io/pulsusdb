@@ -1,30 +1,20 @@
-//! Live regression test for round-1 code-review finding 1 on issue #13
-//! (adjudicated "confirmed" by architect plan amendment 3 §1):
-//! `LogQlEngine::series`'s `match[]` union must re-check `max_streams` on
-//! the **deduped union** of every selector's resolved fingerprints, not
-//! just each selector individually — two (or more) disjoint selectors can
-//! each stay under the cap on their own while their union blows past it.
+//! `/series` with several `match[]` selectors (issue #13, reworked by
+//! issue #1025). No selector and no union is refused for its stream count:
+//! each selector is resolved by `LogQlEngine::resolve_streams`, then the
+//! deduped union passes the window's activity filter and is hydrated.
 //!
 //! Live ClickHouse, gated behind `PULSUS_TEST_CLICKHOUSE=1`, reusing
 //! `explain_indexes.rs`'s harness idiom (`should_run`/`test_config`/
-//! `run_init`) — `series` never reaches stage 3, and the cap must trip
-//! *before* hydration.
+//! `run_init`) — `series` never reaches stage 3.
 //!
 //! **Seeding, since issue #399:** `log_streams` alone is no longer
-//! enough. `/series` now narrows the resolved fingerprints to those with
+//! enough. `/series` narrows the resolved fingerprints to those with
 //! log lines in the requested window, via a standalone
 //! `sql::active_fingerprints` statement over the log rollup, so a stream
 //! with no rollup row is correctly absent from the answer. Cases that
 //! expect a stream back therefore seed `log_metrics_5s` too ([`seed_activity`])
 //! — directly, not through `log_samples`, so nothing else about the
 //! fixture changes.
-//!
-//! **The cap runs BEFORE that filter, and that ordering is the thing this
-//! file guards.** `series_union_across_disjoint_selectors_trips_the_stream_cap…`
-//! survives #399 only because of it — filtering first would count the
-//! post-window survivors and silently relax `max_streams`. That is what
-//! `series_cap_counts_the_pre_window_union` pins, so the ordering cannot
-//! be moved by a later refactor without something reddening.
 //!
 //! Run locally:
 //!
@@ -39,7 +29,7 @@ use std::time::Duration;
 
 use pulsus_clickhouse::{ChClient, ChConnConfig, ChProto, Idempotency, QuerySettings};
 use pulsus_logql::{Expr, LogExpr, parse_selector};
-use pulsus_read::logql::{EngineConfig, LogQlEngine, ReadError, TimeBounds, TooBroadReason};
+use pulsus_read::logql::{EngineConfig, LogQlEngine, TimeBounds};
 use pulsus_schema::{RenderCtx, SchemaParams};
 use pulsus_schema_testkit::run_init;
 
@@ -143,7 +133,7 @@ async fn seed_activity(client: &ChClient, db: &str, ts_ns: i64, fingerprints: &[
         .expect("seed log_metrics_5s");
 }
 
-fn engine_config(db: &str, max_streams: usize) -> EngineConfig {
+fn engine_config(db: &str, narrow_above_streams: usize) -> EngineConfig {
     EngineConfig {
         skip_unavailable_shards: false,
         // Issue #398: the per-query ClickHouse memory ceiling; the
@@ -157,7 +147,7 @@ fn engine_config(db: &str, max_streams: usize) -> EngineConfig {
         patterns_table: "log_patterns".to_string(),
         rollup_res_ns: 5_000_000_000,
         scan_budget_bytes: 50 * 1024 * 1024 * 1024,
-        max_streams,
+        narrow_above_streams,
         pipeline_scan_factor: 10,
         distributed: false,
     }
@@ -171,8 +161,7 @@ fn selector_expr(src: &str) -> Expr {
 }
 
 #[tokio::test]
-async fn series_union_across_disjoint_selectors_trips_the_stream_cap_even_though_each_selector_is_individually_under_it()
- {
+async fn series_union_of_disjoint_selectors_past_the_point_is_answered() {
     if !should_run() {
         eprintln!(
             "skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test \
@@ -194,9 +183,9 @@ async fn series_union_across_disjoint_selectors_trips_the_stream_cap_even_though
         .expect("connect (data client)");
 
     let base_ns = now_ns();
-    // Two selectors, each matching exactly one distinct fingerprint — a
-    // cap of 1 lets *each* selector pass individually (`count == cap`),
-    // but their deduped union is 2 fingerprints, which must trip the cap.
+    // Two selectors, each matching exactly one distinct fingerprint: with
+    // `narrow_above_streams = 1` each is at the point, and their deduped
+    // union of 2 is past it. Neither stream has a line in the window.
     seed_streams(
         &data_client,
         db,
@@ -222,21 +211,15 @@ async fn series_union_across_disjoint_selectors_trips_the_stream_cap_even_though
         selector_expr(r#"{team="beta"}"#),
     ];
 
-    let err = engine
+    let labels = engine
         .series(&selectors, bounds)
         .await
-        .expect_err("union of 2 fingerprints must exceed the cap of 1");
-    match err {
-        ReadError::QueryTooBroad(TooBroadReason::StreamCap { count, cap }) => {
-            assert_eq!(count, 2);
-            assert_eq!(cap, 1);
-        }
-        other => panic!("expected QueryTooBroad(StreamCap {{ count: 2, cap: 1 }}), got {other:?}"),
-    }
+        .expect("issue #1025: the union is answered, not refused");
+    assert_eq!(labels.len(), 0, "neither stream has a line in the window");
 }
 
 #[tokio::test]
-async fn series_union_at_or_under_the_cap_still_succeeds() {
+async fn series_union_at_the_point_is_answered() {
     if !should_run() {
         eprintln!(
             "skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test \
@@ -269,9 +252,7 @@ async fn series_union_at_or_under_the_cap_still_succeeds() {
     )
     .await;
     // Issue #399: both streams must be ACTIVE in the queried window for
-    // `/series` to return them. The `labels.len() == 2` assertion below
-    // is unchanged and still measures what it always did — that the cap
-    // does not fire at `count == cap`.
+    // `/series` to return them.
     seed_activity(
         &data_client,
         db,
@@ -297,24 +278,15 @@ async fn series_union_at_or_under_the_cap_still_succeeds() {
     let labels = engine
         .series(&selectors, bounds)
         .await
-        .expect("union of 2 fingerprints at cap 2 must succeed");
+        .expect("a union of 2 fingerprints at the point of 2 is answered");
     assert_eq!(labels.len(), 2);
 }
 
-/// Issue #399 AC14 — **a preservation criterion, labelled as one.**
-///
-/// It does NOT fail on `main`: main has no activity filter for the cap to
-/// be ordered against, so it passes there. What it discriminates is a
-/// plausible WRONG implementation of #399 — narrowing the fingerprint set
-/// by activity BEFORE `check_stream_cap` would make the cap count the
-/// post-window survivors (1 here) instead of the deduped pre-window union
-/// (2), silently relaxing `max_streams` for every request whose window is
-/// narrower than its months. Under that ordering this case returns a
-/// successful one-stream body instead of `StreamCap { count: 2, cap: 1 }`.
-///
-/// Fixture: two streams, only ONE of them active in the queried window.
+/// Issue #1025: two selectors at the point of 1 each, a union of 2 past
+/// it, one of them active in the window. The union is answered with the
+/// active stream; on the base it was `422`.
 #[tokio::test]
-async fn series_cap_counts_the_pre_window_union() {
+async fn series_union_answers_the_streams_active_in_the_window() {
     if !should_run() {
         eprintln!(
             "skipping: set PULSUS_TEST_CLICKHOUSE=1 with a live ClickHouse to run this test \
@@ -346,7 +318,7 @@ async fn series_cap_counts_the_pre_window_union() {
     )
     .await;
     // `alpha` is active inside the window; `beta`'s only activity is six
-    // hours before it, so the post-window survivor set has ONE member.
+    // hours before it.
     seed_activity(&data_client, db, base_ns, &[FP_ACTIVE]).await;
     seed_activity(
         &data_client,
@@ -370,21 +342,15 @@ async fn series_cap_counts_the_pre_window_union() {
         selector_expr(r#"{team="beta"}"#),
     ];
 
-    let err = engine
+    let labels = engine
         .series(&selectors, bounds)
         .await
-        .expect_err("the cap must see the PRE-window union of 2, not the 1 survivor");
-    match err {
-        ReadError::QueryTooBroad(TooBroadReason::StreamCap { count, cap }) => {
-            assert_eq!(
-                count, 2,
-                "the cap counts the deduped pre-window union; filtering by activity first \
-                 would report 1 and silently relax max_streams"
-            );
-            assert_eq!(cap, 1);
-        }
-        other => panic!("expected QueryTooBroad(StreamCap {{ count: 2, cap: 1 }}), got {other:?}"),
-    }
+        .expect("issue #1025: the union is answered, not refused");
+    assert_eq!(labels.len(), 1, "only alpha has a line in the window");
+    assert!(
+        labels[0].contains(r#""team":"alpha""#),
+        "the answer is alpha: {labels:?}"
+    );
 }
 
 /// Re-lands the rows a fixture seeded into `log_streams` through

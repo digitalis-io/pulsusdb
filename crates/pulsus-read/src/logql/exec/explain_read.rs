@@ -30,7 +30,10 @@ impl LogQlEngine {
                 Some(format!("key = {}", probe.key)),
             );
         }
-        let fingerprints = self.resolve_fingerprints(&sp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&sp.stage1_sql, sp.read_window(), Some(&mut explain))
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok(explain);
         }
@@ -93,7 +96,10 @@ impl LogQlEngine {
                 Some(format!("key = {}", probe.key)),
             );
         }
-        let fingerprints = self.resolve_fingerprints(&mp.stage1_sql).await?;
+        let fingerprints = self
+            .resolve_streams(&mp.stage1_sql, mp.read_window(), Some(&mut *explain))
+            .await?
+            .fingerprints;
         if fingerprints.is_empty() {
             return Ok(());
         }

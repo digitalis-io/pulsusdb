@@ -313,6 +313,9 @@ logql_json_key_sanitization	pool	all	PULSUSDB_LOGQL_DIFF_URL=http://localhost:13
 # (the documented best-effort-approximate-under-re-send semantics).
 log_patterns_fidelity	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-write --test log_patterns_fidelity
 series_stream_cap	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test series_stream_cap
+# Issue #1025: past `narrow_above_streams`, every LogQL route answers from
+# the streams with data in its window instead of refusing.
+logql_narrowed_resolution	pool	all	PULSUS_TEST_CLICKHOUSE=1 PULSUS_TEST_CH_HTTP_PORT=19123	cargo test -p pulsus-read --test logql_narrowed_resolution
 # Issue #74: /api/logs/v1/stats — seeded exact counters (chunks =
 # the adjudicated partition-count proxy), the Tier-1 rollup-vs-raw
 # pushdown routing gate from X-Pulsus-Explain stage SQL, and

@@ -85,7 +85,6 @@ impl Tables {
             // Well above every breadth this scenario sweeps (<= 50_000),
             // and below §3.2's 100k cap (architect plan edge case #5): the
             // sweep stays deliberately sub-cap.
-            max_streams: 1_000_000,
             pipeline_scan_factor: 10,
         }
     }

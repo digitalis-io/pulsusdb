@@ -531,7 +531,6 @@ mod tests {
             rollup_table: "log_metrics_5s",
             rollup_res_ns: 5_000_000_000,
             scan_budget_bytes: 1 << 40,
-            max_streams: 100_000,
             pipeline_scan_factor: 10,
         };
         let window = super::super::sql::TimeWindow {
@@ -630,7 +629,6 @@ mod tests {
                 rollup_table: "log_metrics_5s",
                 rollup_res_ns: 5_000_000_000,
                 scan_budget_bytes: 1024,
-                max_streams: 100_000,
                 pipeline_scan_factor: 10,
             };
             match plan::plan(&expr, &params, &ctx).expect("plan") {
