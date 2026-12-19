@@ -41,7 +41,7 @@ hashbrown = "0.15"
 # `metrics::counter!`/`histogram!` without depending on the server's registry.
 axum = "0.8"
 tower = "0.5"
-tower-http = { version = "0.6", features = ["compression-gzip", "cors", "trace", "timeout", "validate-request"] }
+tower-http = { version = "0.7", features = ["compression-gzip", "cors", "trace", "timeout", "validate-request"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 metrics = "0.24"
