@@ -240,9 +240,7 @@ impl Limits<'_> {
     /// text cannot fit the planning cap. A necessary condition only: a
     /// statement it passes is rendered and tested by [`Self::fits_text`].
     pub(super) fn cannot_fit(&self, lower: u64) -> bool {
-        // TESTS-FIRST STUB: main's, which renders every node.
-        let _ = (lower, self.text_cap);
-        false
+        lower >= self.text_cap
     }
     /// P3b: whether `sql`, finished, fits a request with external tables
     /// (P3a's limit). Not the planning cap: that models `max_query_size`,
@@ -3412,11 +3410,19 @@ impl MetricsEngine {
         #[cfg(not(test))]
         let counted_series = listed;
         let listed_large = known_nodes > super::grouped::SPLIT_LISTED_NODES;
+        // P4c: each side's literal list length where the label cache lists
+        // it (`SideForm::series`, the one classifier of a side's form).
+        let lists: Vec<Option<u64>> = sides
+            .iter()
+            .map(|s| match s.form.series(&s.ids_sql) {
+                super::render::grouped::SideSeries::Known { list, .. } => Some(list.len() as u64),
+                _ => None,
+            })
+            .collect();
         // P4c: the count stands in for `max_ast_elements`, which counts a
         // literal list as one element; a node of listed level sides on a
         // range grid is not counted (its fit is the text cap's).
-        // TESTS-FIRST STUB: main's count, kept for every node.
-        let counted = true;
+        let counted = !(reads_built_point(&node) && lists.iter().all(Option::is_some));
         if counted
             && listed_large
             && counted_series.is_none_or(|n| {
@@ -3461,13 +3467,7 @@ impl MetricsEngine {
             // `render::node`, the sides' forms in written order.
             // P4c: every table-less form writes each side's list at least
             // once, so lists that reach the cap need no render of tries 1–2.
-            let lower: u64 = sides
-                .iter()
-                .map(|s| match s.form.series(&s.ids_sql) {
-                    super::render::grouped::SideSeries::Known { list, .. } => list.len() as u64,
-                    _ => 0,
-                })
-                .sum();
+            let lower: u64 = lists.iter().flatten().sum();
             let mut stmt = if self.limits().cannot_fit(lower) {
                 None
             } else {
