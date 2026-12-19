@@ -118,7 +118,7 @@ use pulsus_model::{Fingerprint, FpLiteral};
 use pulsus_promql::{DEFAULT_LOOKBACK_MS, PlanParams, parse, plan};
 use pulsus_read::metrics::grouped::Grid;
 use pulsus_read::metrics::matcher::DataWindow;
-use pulsus_read::metrics::{MetricsConfig, grouped, render};
+use pulsus_read::metrics::{grouped, render};
 
 /// The marker the writer emits before every statement, and the prefix the
 /// live corpus check splits on (issue #549).
@@ -156,34 +156,6 @@ fn marker_line(index: usize, offset: usize, len: usize) -> String {
 /// sets the resolver returned, and this freeze has no resolver. Writing
 /// them out keeps the golden from moving with a fixture it does not have.
 const GIDS: [u32; 3] = [0, 1, 0];
-
-/// The engine configuration this freeze renders against: the grouped
-/// push ON, because the freeze is a characterization of what the
-/// statement builders produce and the pushed statement is one of them.
-fn freeze_config() -> MetricsConfig {
-    MetricsConfig {
-        max_replica_delay_secs: 5,
-        skip_unavailable_shards: false,
-        db: "d".to_string(),
-        samples_table: SAMPLES.to_string(),
-        hist_samples_table: HIST.to_string(),
-        series_table: "metric_series".to_string(),
-        labels_table: "metric_labels".to_string(),
-        label_index_table: "metric_label_index".to_string(),
-        label_values_table: "metric_label_values".to_string(),
-        exemplars_table: "metric_exemplars".to_string(),
-        metadata_table: "metric_metadata".to_string(),
-        experimental_functions: true,
-        max_metric_fanout: 1_000,
-        max_cache_scan: 200_000,
-        cache_max_series: 50_000,
-        max_info_series: 100_000,
-        max_samples: 50_000_000,
-        distributed: false,
-        read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-        grouped_push: true,
-    }
-}
 
 const GOLDEN: &str = include_str!("golden/promql_statements.txt");
 const PINNED: &str = include_str!("golden/promql_statements.sha256");
@@ -293,7 +265,7 @@ fn render() -> String {
         // Issue #549: the same decision `exec` takes, so an eligibility
         // change reaches this golden.
         // Issue #579: any node, either shape.
-        let pushed = grouped::pushed_nodes(&p, &params, &freeze_config());
+        let pushed = grouped::pushed_nodes(&p, &params, true);
         for (i, sel) in p.selectors.iter().enumerate() {
             let (lo, hi) = sel.fetch_window(&params);
             out.push_str(&format!(

@@ -108,7 +108,6 @@ use pulsus_promql::{
     PromqlError, PushedNode, QueryPlan, QueryValue, RangeSeries, SelectorId, group_key_of,
 };
 
-use super::exec::MetricsConfig;
 use pulsus_model::{Fingerprint, LabelSet};
 
 /// P4r: how a range run statement turns its members' readings into runs.
@@ -464,12 +463,12 @@ pub enum RangeOutcome {
 pub fn node_verdicts(
     plan: &QueryPlan,
     params: &PlanParams,
-    cfg: &MetricsConfig,
+    push: bool,
     arms: &HashMap<SelectorId, Arm>,
 ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
-    // The flag is read HERE and nowhere else in this module or in
+    // The switch is read HERE and nowhere else in this module or in
     // `render::grouped`.
-    if !cfg.grouped_push {
+    if !push {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -843,8 +842,8 @@ pub fn members_of_groups(groups: &[super::labels::MetricSeriesGroup]) -> Vec<Mem
 }
 
 /// Issue #579: every `Aggregate` node the database can answer.
-pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, cfg: &MetricsConfig) -> Vec<PushShape> {
-    node_verdicts(plan, params, cfg, &HashMap::new())
+pub fn pushed_nodes(plan: &QueryPlan, params: &PlanParams, push: bool) -> Vec<PushShape> {
+    node_verdicts(plan, params, push, &HashMap::new())
         .into_iter()
         .filter_map(|(_, v)| v.ok())
         .collect()
@@ -1697,31 +1696,6 @@ mod tests {
 
     use pulsus_promql::{DEFAULT_LOOKBACK_MS, parse};
 
-    fn cfg(grouped_push: bool) -> MetricsConfig {
-        MetricsConfig {
-            max_replica_delay_secs: 5,
-            skip_unavailable_shards: false,
-            db: "d".to_string(),
-            samples_table: "metric_samples".to_string(),
-            hist_samples_table: "metric_hist_samples".to_string(),
-            series_table: "metric_series".to_string(),
-            labels_table: "metric_labels".to_string(),
-            label_index_table: "metric_label_index".to_string(),
-            label_values_table: "metric_label_values".to_string(),
-            exemplars_table: "metric_exemplars".to_string(),
-            metadata_table: "metric_metadata".to_string(),
-            experimental_functions: true,
-            max_metric_fanout: 1_000,
-            max_cache_scan: 200_000,
-            cache_max_series: 50_000,
-            max_info_series: 100_000,
-            max_samples: 50_000_000,
-            distributed: false,
-            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-            grouped_push,
-        }
-    }
-
     fn params(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
         PlanParams {
             start_ms,
@@ -1740,7 +1714,7 @@ mod tests {
     /// than one.
     fn shape(q: &str, p: PlanParams, on: bool) -> Option<GroupedShape> {
         let plan = pulsus_promql::plan(&parse(q).expect("parse"), p).expect("plan");
-        let mut instant: Vec<GroupedShape> = pushed_nodes(&plan, &p, &cfg(on))
+        let mut instant: Vec<GroupedShape> = pushed_nodes(&plan, &p, on)
             .into_iter()
             .filter_map(|n| match n.kind {
                 PushKind::Instant(g) => Some(g),
@@ -2433,11 +2407,11 @@ mod tests {
     }
 
     fn nodes(q: &str, p: PlanParams) -> Vec<PushShape> {
-        pushed_nodes(&plan_of(q, p), &p, &cfg(true))
+        pushed_nodes(&plan_of(q, p), &p, true)
     }
 
     fn verdicts(q: &str, p: PlanParams) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
-        node_verdicts(&plan_of(q, p), &p, &cfg(true), &HashMap::new())
+        node_verdicts(&plan_of(q, p), &p, true, &HashMap::new())
     }
 
     /// T5: the issue's query pushes two nodes — shape A at `sum`, shape B
@@ -2626,8 +2600,8 @@ mod tests {
     fn the_flag_off_pushes_no_node_of_either_shape() {
         let p = range_params();
         let plan = plan_of(ISSUE_QUERY, p);
-        assert!(pushed_nodes(&plan, &p, &cfg(false)).is_empty());
-        assert!(node_verdicts(&plan, &p, &cfg(false), &HashMap::new()).is_empty());
+        assert!(pushed_nodes(&plan, &p, false).is_empty());
+        assert!(node_verdicts(&plan, &p, false, &HashMap::new()).is_empty());
     }
 
     fn range_shape_for(q: &str) -> RangeShape {
@@ -3051,7 +3025,7 @@ mod tests {
         arms: &[(SelectorId, Arm)],
     ) -> Vec<(usize, Result<PushShape, NodeDecline>)> {
         let p = range_params();
-        node_verdicts(plan, &p, &cfg(true), &arms.iter().cloned().collect())
+        node_verdicts(plan, &p, true, &arms.iter().cloned().collect())
     }
 
     /// The one verdict of `q`'s plan under `arms`.
@@ -3229,7 +3203,7 @@ mod tests {
         let end_ms = i64::MAX - 5_000_000_000_000;
         let p = params(end_ms - 10_000_000_000_000, end_ms, 10_000_000_000);
         let q = "sum(rate(rx[5m]) + rate(tx[200y]))";
-        let v = node_verdicts(&plan_of(q, p), &p, &cfg(true), &HashMap::new());
+        let v = node_verdicts(&plan_of(q, p), &p, true, &HashMap::new());
         assert!(
             v.iter().any(|(_, r)| *r == Err(NodeDecline::GridOverflow)),
             "{q}: {v:?}"

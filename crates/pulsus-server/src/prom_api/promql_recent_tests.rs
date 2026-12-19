@@ -470,7 +470,7 @@ enum Expect {
 
 async fn h2(db: &pulsus_testkit::TestDb, slots: usize, started_ms: i64) -> H2 {
     let db = db.name().to_string();
-    let config = engine_config(&db, true);
+    let config = engine_config(&db);
     let (bootstrap, admin) = fresh_database(&db).await;
     let store = Arc::new(PromqlStore::new(StoreConfig {
         budget_bytes: 256 << 20,

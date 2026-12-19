@@ -103,7 +103,7 @@ fn cache_config(db: &str) -> LabelCacheConfig {
     }
 }
 
-fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -124,7 +124,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push,
     }
 }
 
@@ -277,12 +276,13 @@ impl Fixture {
     /// An engine over `cache`, pushed or in process, its statements under
     /// `comment`.
     async fn engine(&self, cache: &Arc<LabelCache>, push: bool, comment: &str) -> MetricsEngine {
-        MetricsEngine::new(
+        let engine = MetricsEngine::new(
             ChClient::new(test_config(&self.db)).await.expect("connect"),
             Arc::clone(cache),
-            engine_config(&self.db, push),
+            engine_config(&self.db),
         )
-        .with_query_log_comment(comment)
+        .with_query_log_comment(comment);
+        if push { engine } else { engine.without_push() }
     }
 
     /// The statements sent under `comment` that began a query, oldest

@@ -761,7 +761,7 @@ pub fn cache_config(db: &str) -> LabelCacheConfig {
     }
 }
 
-pub fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+pub fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -782,7 +782,6 @@ pub fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push,
     }
 }
 
@@ -945,13 +944,14 @@ async fn engines(bootstrap: ChClient, client: ChClient, db: &str, t: i64) -> Har
     let pushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(db, true),
+        engine_config(db),
     );
     let unpushed = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(db, false),
-    );
+        engine_config(db),
+    )
+    .without_push();
     Harness {
         bootstrap,
         admin: client,

@@ -722,7 +722,7 @@ impl MetricsEngine {
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
             &plan.params,
-            &self.config,
+            self.push,
             &route.arms,
         ));
         let window_of = |sel: &SelectorSpec| {

@@ -196,19 +196,6 @@ pub struct MetricsConfig {
     /// `PULSUS_SKIP_UNAVAILABLE_SHARDS` (#603 follow-up): sent on every
     /// metrics read as part of the answer pins ([`metrics_read_settings`]).
     pub skip_unavailable_shards: bool,
-    /// Issue #549: `reader.promql_grouped_push` — compile `min`/`max`/
-    /// `count`/`group` over a plain instant selector into ONE statement
-    /// per fingerprint chunk ([`super::grouped`]), returning the answer
-    /// already reduced as a step function; and, issue #579, `sum`/`avg`/
-    /// `count`/`min`/`max` over `rate`/`irate`/`increase` into one
-    /// statement per node; both at any node of the query.
-    ///
-    /// **Read in exactly one place**, [`super::grouped::node_verdicts`]:
-    /// neither `decide` nor the statement builders re-check it, so there
-    /// is one line in the tree that decides whether the push is
-    /// available. `false` → every query takes today's route and nothing
-    /// else in this module changes.
-    pub grouped_push: bool,
     /// Issue #18 part 2c: `PULSUS_PROMQL_MAX_REPLICA_DELAY`, seconds: every
     /// PromQL read sets `max_replica_delay_for_distributed_queries` to it.
     pub max_replica_delay_secs: u64,
@@ -656,6 +643,11 @@ pub struct MetricsEngine {
     dispatch: super::dispatch::MetricsDispatch,
     pub(super) resolver: std::sync::Arc<super::labels::LabelCache>,
     pub(super) config: MetricsConfig,
+    /// Issue #549, #579: whether aggregate nodes are offered to the
+    /// database. `true` from [`MetricsEngine::new`]; P4e: off only through
+    /// the test seam [`MetricsEngine::without_push`]. Read only by
+    /// `node_verdicts`, through its one parameter.
+    pub(super) push: bool,
     /// Issue #101: the process-wide eval-concurrency permit bounding the
     /// one CPU-bound offload below (`evaluate_offloaded`). `new` seeds a
     /// throwaway default gate so the ~28 in-crate/live-test call sites need
@@ -888,6 +880,7 @@ impl MetricsEngine {
             dispatch: super::dispatch::MetricsDispatch::new(client, config.read_max_memory_bytes),
             resolver,
             config,
+            push: true,
             eval_gate: std::sync::Arc::new(crate::eval_gate::EvalGate::new(
                 crate::eval_gate::DEFAULT_EVAL_CONCURRENCY,
             )),
@@ -920,6 +913,14 @@ impl MetricsEngine {
             lead: std::sync::atomic::AtomicBool::new(false),
             notes: std::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Tests only (P4e): this engine with no aggregate node offered to the
+    /// database: the push-off reference route.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn without_push(mut self) -> Self {
+        self.push = false;
+        self
     }
 
     /// Issue #914: the statement about to be withheld is a lead: its rows
@@ -1376,14 +1377,8 @@ impl MetricsEngine {
             self.read_filled(&mut compiled, &budget, explain.as_deref_mut())
                 .await?
         } else {
-            self.read_selectors(
-                &compiled,
-                &compiled.plan,
-                true,
-                &budget,
-                explain.as_deref_mut(),
-            )
-            .await?
+            self.read_selectors(&compiled, &compiled.plan, &budget, explain.as_deref_mut())
+                .await?
         };
         let p = compiled.grid;
         // D9: a statement counted a native-histogram sample of a routed
@@ -1485,7 +1480,7 @@ impl MetricsEngine {
         let mut first = compiled.plan.clone();
         first.params = route.read_params;
         let data = self
-            .read_selectors(compiled, &first, true, budget, explain)
+            .read_selectors(compiled, &first, budget, explain)
             .await?;
         let (width_ms, until_ms) = (route.read_grid.step_ms, route.read_grid.end_ms);
         for s in compiled.plan.selectors.iter_mut() {
@@ -1507,7 +1502,6 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         plan: &pulsus_promql::QueryPlan,
-        push: bool,
         budget: &SampleBudget,
         mut explain: Option<&mut PlanExplain>,
     ) -> Result<Read, ReadError> {
@@ -1526,13 +1520,14 @@ impl MetricsEngine {
         // Issues #549 and #579: which aggregate nodes the database can
         // answer. PURE, decided before the resolution; a node that is not
         // pushed leaves every line below exactly as it was. `node_verdicts`
-        // is the sole reader of `config.grouped_push` and the sole owner of
-        // the grid-overflow guard.
-        let mut candidates = Candidates::new(if push {
-            super::grouped::node_verdicts(plan, &plan_params, &self.config, arms)
-        } else {
-            Vec::new()
-        });
+        // is the sole reader of the engine's push switch and the sole owner
+        // of the grid-overflow guard.
+        let mut candidates = Candidates::new(super::grouped::node_verdicts(
+            plan,
+            &plan_params,
+            self.push,
+            arms,
+        ));
         // Stage S (design part 1 §4.1): each concrete-name selector's
         // series, over its read's own fetch window.
         let window_of = |sel: &SelectorSpec| {
@@ -1615,7 +1610,7 @@ impl MetricsEngine {
         // Issues #549 and #579: which aggregate nodes the database can
         // answer. PURE, decided before the loop; a node that is not pushed
         // leaves every line below exactly as it was. `node_verdicts` is
-        // the sole reader of `config.grouped_push` and the sole owner of
+        // the sole reader of the engine's push switch and the sole owner of
         // the grid-overflow guard.
         // The declined nodes' stages, in verdict order; only the accepted
         // nodes are held through the loop.
@@ -7532,7 +7527,7 @@ mod tests {
             plan: &pulsus_promql::QueryPlan,
             budget: &SampleBudget,
         ) {
-            assert_send(e.read_selectors(cq, plan, true, budget, None));
+            assert_send(e.read_selectors(cq, plan, budget, None));
         }
     }
 

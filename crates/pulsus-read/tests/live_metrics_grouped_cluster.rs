@@ -212,7 +212,7 @@ fn cache_config(db: &str) -> LabelCacheConfig {
     }
 }
 
-fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -233,7 +233,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: true,
-        grouped_push,
     }
 }
 
@@ -423,13 +422,14 @@ async fn the_grouped_read_over_the_dist_tables_answers_what_the_shipped_route_do
     let pushed = MetricsEngine::new(
         ChClient::new(shard1_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, true),
+        engine_config(&db),
     );
     let unpushed = MetricsEngine::new(
         ChClient::new(shard1_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, false),
-    );
+        engine_config(&db),
+    )
+    .without_push();
 
     let params = MetricQueryParams {
         start_ms: start,
@@ -579,13 +579,14 @@ async fn the_pushed_rate_over_the_dist_tables_sees_every_shards_rows() {
     let pushed = MetricsEngine::new(
         ChClient::new(shard1_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, true),
+        engine_config(&db),
     );
     let unpushed = MetricsEngine::new(
         ChClient::new(shard1_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, false),
-    );
+        engine_config(&db),
+    )
+    .without_push();
     let params = MetricQueryParams {
         start_ms: start,
         end_ms: t,

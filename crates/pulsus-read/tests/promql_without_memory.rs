@@ -176,7 +176,7 @@ async fn a_wide_without_holds_no_more_than_v0_0_19() {
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache,
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_rollup_levels(slot);
     let p = MetricQueryParams {
