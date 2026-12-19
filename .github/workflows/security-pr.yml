@@ -1,0 +1,62 @@
+# PR security checks (design §1). Every check runs even if an earlier one failed, so one run shows them all.
+name: security-pr
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: security-pr-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  supply-chain:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
+      - run: ci/security/install-tools.sh cargo-deny gitleaks zizmor actionlint hadolint
+      - name: Each gate fails on its planted input
+        run: ci/security/self_test.sh
+      - name: Accepted findings file
+        if: ${{ !cancelled() }}
+        run: ci/security/accepted.py lint security/accepted.toml
+      - name: Dependencies (advisories, licences, bans, sources)
+        if: ${{ !cancelled() }}
+        run: |
+          ci/security/accepted.py deny-config deny.toml security/accepted.toml > "$RUNNER_TEMP/deny.toml"
+          cargo-deny --locked --config "$RUNNER_TEMP/deny.toml" check advisories bans licenses sources
+      - name: Secrets in this change
+        if: ${{ !cancelled() }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # The change against its base when the base is in this clone; else every commit reachable from HEAD.
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null; then opts=(--log-opts="$BASE..HEAD"); else opts=(); fi
+          gitleaks git . --no-banner --redact -v "${opts[@]}"
+      - name: Workflow audit
+        if: ${{ !cancelled() }}
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: zizmor --min-severity low .github/workflows
+      - name: Workflow syntax and expressions
+        if: ${{ !cancelled() }}
+        run: actionlint -shellcheck= -pyflakes=
+      - name: Dockerfile lint
+        if: ${{ !cancelled() }}
+        run: hadolint Dockerfile deploy/e2e/profileql/*.Dockerfile
+  codeql-actions:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with: { egress-policy: audit }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { languages: actions, build-mode: none, queries: security-extended }
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with: { category: /language:actions }

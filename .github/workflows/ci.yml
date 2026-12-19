@@ -25,6 +25,9 @@ on:
   schedule:
     - cron: "17 3 * * *"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
@@ -33,16 +36,15 @@ jobs:
   ci:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
-          components: rustfmt, clippy
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
 
@@ -116,6 +118,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy security lints (shipped code), after their self-test
+        run: ci/checks/clippy_security.sh --self-test
+
       # Issue #585: `vendor/clickhouse-types` is a `[patch.crates-io]` path
       # source, not a workspace member, so `cargo test --workspace` never
       # compiles its 42 `#[test]`s. The patch there makes nineteen byte
@@ -136,7 +141,7 @@ jobs:
       # cache is keyed by the manifest, and old-pin entries live in
       # sha-keyed subdirs that would only be dead weight.
       - name: Cache promqltest upstream corpus (pinned fetch, issue #156)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/pulsusdb/promqltest
           key: promqltest-testdata-v1-${{ hashFiles('crates/pulsus-promql/tests/promqltest/corpus/upstream/upstream-manifest.json') }}
@@ -220,7 +225,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-ci
           path: target/test-summary/
@@ -326,8 +331,9 @@ jobs:
   wire-baseline-freeze:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Wire-baseline freeze gates (issue 335 B0, direction rule Stage C)
@@ -591,8 +597,9 @@ jobs:
   conformance-evidence-debt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Conformance evidence debt may only shrink (issue 335 Stage D0)
@@ -637,13 +644,13 @@ jobs:
   schema-it-logql:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -918,7 +925,7 @@ jobs:
             --report-out /tmp/logs-hydration-ci.md
 
       - name: Upload M1 late-hydration evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: logs-hydration-ci-evidence
           path: |
@@ -938,7 +945,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ github.job }}
           path: target/test-summary/
@@ -951,13 +958,13 @@ jobs:
   schema-it-promql-p1:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1013,7 +1020,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ github.job }}
           path: target/test-summary/
@@ -1022,13 +1029,13 @@ jobs:
   schema-it-promql-p2:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1084,7 +1091,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ github.job }}
           path: target/test-summary/
@@ -1093,16 +1100,16 @@ jobs:
   schema-it-promql-p3:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Issue #980 part 3: the base commit the comparisons below build.
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1184,7 +1191,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ github.job }}
           path: target/test-summary/
@@ -1197,6 +1204,7 @@ jobs:
   # P3 the read cache suite.
   schema-it-promql:
     if: always()
+    permissions: {}
     needs: [schema-it-promql-p1, schema-it-promql-p2, schema-it-promql-p3]
     runs-on: ubuntu-latest
     steps:
@@ -1212,13 +1220,13 @@ jobs:
   schema-it-tiering:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1266,13 +1274,13 @@ jobs:
   schema-it-traceql:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1516,7 +1524,7 @@ jobs:
 
       - name: Upload test results (JUnit)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results-${{ github.job }}
           path: target/test-summary/
@@ -1528,13 +1536,13 @@ jobs:
   setup-cluster:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1561,13 +1569,13 @@ jobs:
           nproc
           free -g
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1806,13 +1814,13 @@ jobs:
           nproc
           free -g
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1960,13 +1968,13 @@ jobs:
           nproc
           free -g
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -2141,6 +2149,7 @@ jobs:
   # was skipped.
   schema-it-cluster:
     if: always()
+    permissions: {}
     needs: [schema-it-cluster-c1, schema-it-cluster-c2, schema-it-cluster-c3]
     runs-on: ubuntu-latest
     steps:
@@ -2173,13 +2182,13 @@ jobs:
           nproc
           free -g
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -2292,31 +2301,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Build pulsusdb:e2e
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           tags: pulsusdb:e2e
@@ -2334,7 +2336,7 @@ jobs:
       # failure so a green run carries no extra CI artifact weight.
       - name: Upload metrics-differential mismatch artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-single-metrics-diff-artifacts
           path: target/e2e-artifacts/**
@@ -2344,31 +2346,24 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Build pulsusdb:e2e
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           tags: pulsusdb:e2e
@@ -2381,7 +2376,7 @@ jobs:
 
       - name: Upload metrics-differential mismatch artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-cluster-metrics-diff-artifacts
           path: target/e2e-artifacts/**
@@ -2402,30 +2397,23 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
 
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 
       - name: Build pulsusdb:e2e
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           tags: pulsusdb:e2e
@@ -2458,7 +2446,7 @@ jobs:
 
       - name: Upload metrics-differential evidence/mismatch artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-metrics-full-${{ matrix.variant }}-artifacts
           path: target/e2e-artifacts/**
@@ -2477,13 +2465,13 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
 
@@ -2515,13 +2503,13 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
 
@@ -2548,13 +2536,13 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
 
@@ -2589,7 +2577,7 @@ jobs:
             --report-out /tmp/logs-read-dist.md
 
       - name: Upload evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: logs-read-dist-evidence
           path: |
@@ -2609,13 +2597,13 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -2646,13 +2634,13 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "workspace"
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -2708,11 +2696,11 @@ jobs:
   release-packaging:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.93.0"
+      - name: Rust toolchain, as rust-toolchain.toml names it
+        run: rustup toolchain install
 
       - name: Release packaging scripts self-test
         run: ci/checks/release_packaging_self_test.sh
