@@ -22,6 +22,10 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 webpki-roots.workspace = true
 tracing.workspace = true
+# Issue #989 step P3a: the ID-table encoder writes each label's length with
+# `put_leb128`. Issue #585 added it test-only for `DataTypeNode::new`; the
+# root `[patch.crates-io]` entry redirects it to `vendor/clickhouse-types`.
+clickhouse-types = "0.1.2"
 
 [dev-dependencies]
 # Issue #320: the shared live-gate guard for the environment-gated
@@ -32,11 +36,6 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"
 # Issue #133: test-only — the pool-size ceiling test references
 # `pulsus_config::POOL_SIZE_CEILING` rather than duplicating the literal.
 pulsus-config = { path = "../pulsus-config" }
-# Issue #585: test-only — the named-tuple cases call `DataTypeNode::new`
-# directly. `clickhouse` does not re-export it, so this is the only door to
-# the type parser from a workspace crate; the root `[patch.crates-io]` entry
-# redirects this requirement to `vendor/clickhouse-types`.
-clickhouse-types = "0.1.2"
 # Issue #790: test-only — the TLS tests make their certificates with
 # `rcgen` and serve them over loopback with `tokio-rustls`.
 rcgen = "0.13"

@@ -14,6 +14,8 @@
 mod client;
 mod config;
 mod error;
+// Issue #989 step P3a: the ID table a read carries beside its SQL.
+pub mod id_table;
 // Issue #587: `pub`, because `pulsus-read` and `pulsus-write` both name
 // `pulsus_clickhouse::json_column::…` — the `JSON` column's own RowBinary
 // codec, one home for the write side's encoder and the read side's decoder.
@@ -26,6 +28,9 @@ mod tls;
 #[cfg(test)]
 mod tls_tests;
 
+/// Issue #989 step P3a: the longest finished query a read with external
+/// tables carries.
+pub use clickhouse::EXTERNAL_TABLES_QUERY_MAX as TABLE_QUERY_TEXT_MAX;
 pub use client::{ChClient, ChRow, ChRowStream, Row, WithheldStatement};
 pub use config::{
     ChConnConfig, ChEndpoint, ChProto, ConsistencyConfig, ReadSpread, ResolvedEndpoint,

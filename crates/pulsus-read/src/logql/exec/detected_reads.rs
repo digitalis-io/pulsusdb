@@ -263,11 +263,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &sp.streams_table,
-                    &sql_literals(&fingerprints),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &sp.streams_table, set)
+                })
+                .sql,
                 None,
             );
         }
@@ -294,21 +293,23 @@ impl LogQlEngine {
             // `LIMIT line_limit` rows ARE the newest `line_limit`
             // post-pipeline matches (`scan_limit == line_limit` by
             // construction). Never partial.
-            let sql = super::sql::stage3_with_rx(
-                &self.tenant,
-                &sp.samples_table,
-                &services,
-                &sql_literals(&fingerprints),
-                window,
-                &sp.line_filters,
-                sp.direction,
-                sp.scan_limit,
-                rx.as_ref(),
-            );
+            let stmt = over_streams(&fingerprints, |set| {
+                super::sql::stage3_with_rx(
+                    &self.tenant,
+                    &sp.samples_table,
+                    &services,
+                    set,
+                    window,
+                    &sp.line_filters,
+                    sp.direction,
+                    sp.scan_limit,
+                    rx.as_ref(),
+                )
+            });
             if let Some(e) = explain.as_mut() {
                 e.push(
                     "detected_fields_read",
-                    sql.clone(),
+                    stmt.sql.clone(),
                     Some("single-scan: no unpushed dropping stage".to_string()),
                 );
             }
@@ -323,8 +324,8 @@ impl LogQlEngine {
                 // line_limit`), and the lease still releases at end of
                 // scope, before `finish()`.
                 let mut stream = self
-                    .query_rows::<SampleRow, SampleRxRow>(
-                        &sql,
+                    .query_statement_rows::<SampleRow, SampleRxRow>(
+                        &stmt,
                         &self.budget_settings(),
                         rx.is_some(),
                     )
@@ -369,21 +370,23 @@ impl LogQlEngine {
         // review fix) — keyset-page until `line_limit` post-pipeline
         // matches, window exhaustion, or budget exhaustion.
         if let Some(e) = explain.as_mut() {
-            let first_page_sql = super::sql::stage3_keyset_with_rx(
-                &self.tenant,
-                &sp.samples_table,
-                &services,
-                &sql_literals(&fingerprints),
-                window,
-                super::sql::KeysetLower::First,
-                sp.direction,
-                &sp.line_filters,
-                sp.scan_limit.max(1),
-                rx.as_ref(),
-            );
+            let stmt = over_streams(&fingerprints, |set| {
+                super::sql::stage3_keyset_with_rx(
+                    &self.tenant,
+                    &sp.samples_table,
+                    &services,
+                    set,
+                    window,
+                    super::sql::KeysetLower::First,
+                    sp.direction,
+                    &sp.line_filters,
+                    sp.scan_limit.max(1),
+                    rx.as_ref(),
+                )
+            });
             e.push(
                 "detected_fields_read",
-                first_page_sql,
+                stmt.sql,
                 Some("paged: unpushed dropping stage".to_string()),
             );
         }
@@ -488,10 +491,9 @@ impl LogQlEngine {
             // Never issue a zero cap (ClickHouse's *unlimited* sentinel) —
             // once the budget is spent, return partial (the first-page
             // `spent == 0` case never reaches here).
-            if scan_budget_spent(st.spent, budget) {
+            let Some(page_cap) = next_page_cap(st.spent, budget) else {
                 return Ok(true);
-            }
-            let page_cap = budget.saturating_sub(st.spent); // now always > 0
+            };
             let ks_lower = match st.cursor {
                 None => super::sql::KeysetLower::First,
                 Some(c) => super::sql::KeysetLower::After {
@@ -503,18 +505,20 @@ impl LogQlEngine {
                     offset: c.seen,
                 },
             };
-            let sql = super::sql::stage3_keyset_with_rx(
-                &self.tenant,
-                &sp.samples_table,
-                services,
-                &sql_literals(fingerprints),
-                window,
-                ks_lower,
-                sp.direction,
-                &sp.line_filters,
-                st.page_size,
-                rx,
-            );
+            let stmt = over_streams(fingerprints, |set| {
+                super::sql::stage3_keyset_with_rx(
+                    &self.tenant,
+                    &sp.samples_table,
+                    services,
+                    set,
+                    window,
+                    ks_lower,
+                    sp.direction,
+                    &sp.line_filters,
+                    st.page_size,
+                    rx,
+                )
+            });
 
             // Open, then stream-drain one page; `read_bytes` is meaningful
             // only after the drain (wait_end_of_query=1). Scoped so the
@@ -523,8 +527,8 @@ impl LogQlEngine {
             // releases before the next page opens.
             let decision = {
                 let mut stream = match self
-                    .query_rows::<TailSampleRow, TailSampleRxRow>(
-                        &sql,
+                    .query_statement_rows::<TailSampleRow, TailSampleRxRow>(
+                        &stmt,
                         &self.paging_settings(page_cap),
                         rx.is_some(),
                     )

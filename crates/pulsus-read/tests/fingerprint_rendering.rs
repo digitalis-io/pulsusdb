@@ -143,7 +143,7 @@ fn site_1_fp_list_renders_the_set_form() {
     let sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_streams",
-        &literals(),
+        pulsus_read::logql::sql::StreamSet::Listed(&literals()),
     );
     assert_every_boundary_value_is_in_the_set_form("fp_list (through stage2)", &sql);
 }
@@ -160,7 +160,7 @@ fn site_2_stage3_keyset_renders_the_exact_call_form_in_its_tuple() {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[predicate::literal("checkout")],
-            &literals(),
+            pulsus_read::logql::sql::StreamSet::Listed(&literals()),
             WINDOW,
             KeysetLower::After {
                 tuple: (

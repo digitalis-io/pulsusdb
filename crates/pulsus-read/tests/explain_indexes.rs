@@ -1007,7 +1007,9 @@ async fn stage2_hydration_uses_the_fingerprint_primary_key() {
     let sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
     );
 
     let usage = explain(&client, &sql).await;
@@ -1057,7 +1059,9 @@ async fn stage3_sql(db: &str, ts_ns: i64, query: &str) -> String {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -1517,7 +1521,9 @@ async fn keyset_page_usage(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: ts_ns - WINDOW_BACK_NS,
             end_ns: ts_ns + WINDOW_FORWARD_NS,
@@ -1619,7 +1625,9 @@ async fn metric_range_sliding_statement_prunes_on_the_service_fingerprint_timest
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         sql::MetricSource::new(&table, sql::MetricShape::RawCount),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         sql::SlidingScan {
             window: TimeWindow {
                 start_ns: mp.start_ns,
@@ -1655,7 +1663,10 @@ async fn a_staged_range_reads_the_lowered_statement() {
                 mp.source_shape().expect("a counting plan"),
             ),
             &[literal("checkout")],
-            &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(u128::from(
+                FP_PROD,
+            ))
+            .sql_literal()]),
             sql::SlidingScan {
                 window: TimeWindow {
                     start_ns: mp.start_ns,
@@ -1737,7 +1748,9 @@ async fn a_regexp_count_reads_the_lowered_statement() {
             panel.source_shape().expect("a counting plan"),
         ),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         sql::SlidingScan {
             window: TimeWindow {
                 start_ns: panel.start_ns,
@@ -1777,7 +1790,9 @@ async fn volume_rollup_read_uses_the_fingerprint_bucket_primary_key() {
     let sql = sql::log_volume_rollup(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: ts_ns - WINDOW_BACK_NS,
             end_ns: ts_ns + WINDOW_FORWARD_NS,
@@ -1942,7 +1957,9 @@ async fn detected_labels_activity_subquery_prunes_the_rollup_by_bucket_range() {
     let scoped = sql::active_fingerprints(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
-        sql::ActivityScope::Listed(&[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()]),
+        sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal(),
+        ])),
         window,
         ROLLUP_RES_NS,
     );
@@ -2053,7 +2070,10 @@ async fn series_without_a_selector_prunes_the_rollup_and_hits_the_streams_primar
             &sql::stage2(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 &streams,
-                &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()]
+                pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(u128::from(
+                    FP_PROD
+                ))
+                .sql_literal()])
             )
         )
         .await,
@@ -2259,7 +2279,9 @@ async fn metric_instant_read_routes_to_raw_and_uses_the_service_fingerprint_time
                 .expect("plan::metric_plan writes both columns out of MetricShape"),
         ),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,
@@ -3028,7 +3050,9 @@ async fn m6_10_unpiped_count_over_time_range_slides_raw() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         sql::MetricSource::new(&table, sql::MetricShape::RawCount),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         sql::SlidingScan {
             window: TimeWindow {
                 start_ns: mp.start_ns,
@@ -3070,7 +3094,9 @@ async fn m6_10_unwrapped_sum_over_time_reads_log_samples_raw_on_the_primary_key(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,
@@ -3118,7 +3144,10 @@ async fn a_grouped_range_aggregation_plans_the_same_single_raw_scan_as_its_ungro
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             &table,
             &[literal("checkout")],
-            &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(u128::from(
+                FP_PROD,
+            ))
+            .sql_literal()]),
             TimeWindow {
                 start_ns: mp.start_ns,
                 end_ns: mp.end_ns,
@@ -3184,7 +3213,9 @@ async fn metric_raw_fallback_uses_the_service_fingerprint_timestamp_primary_key(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_PROD)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,

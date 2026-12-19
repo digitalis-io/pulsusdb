@@ -452,19 +452,21 @@ impl LogQlEngine {
         after_ns: i64,
         ceiling: TailCeiling,
     ) -> Result<Vec<(Fingerprint, i64)>, ReadError> {
-        let sql = super::sql::tail_first_lines(
-            &self.tenant,
-            &setup.plan.samples_table,
-            &distinct_escaped_services(&setup.hydrated),
-            &sql_literals(fps),
-            super::sql::TimeWindow {
-                start_ns: after_ns,
-                end_ns: ceiling.ts(),
-            },
-        );
+        let stmt = over_streams(fps, |set| {
+            super::sql::tail_first_lines(
+                &self.tenant,
+                &setup.plan.samples_table,
+                &distinct_escaped_services(&setup.hydrated),
+                set,
+                super::sql::TimeWindow {
+                    start_ns: after_ns,
+                    end_ns: ceiling.ts(),
+                },
+            )
+        });
         let mut out = Vec::new();
         let mut stream = self
-            .query_stream::<FirstLineRow>(&sql, &self.budget_settings())
+            .query_statement::<FirstLineRow>(&stmt, &self.budget_settings())
             .await?;
         while let Some(row) = stream.next().await {
             let row = row.map_err(|e| {
@@ -526,18 +528,20 @@ impl LogQlEngine {
         // Issue #624, part 3a (D6): the database runs the `regexp` stages
         // over the stored line.
         let rx = rx_column(&setup.compiled)?;
-        let sql = super::sql::stage3_keyset_with_rx(
-            &self.tenant,
-            &setup.plan.samples_table,
-            &services,
-            &sql_literals(fingerprints),
-            window,
-            ks_lower,
-            Direction::Forward,
-            &setup.plan.line_filters,
-            fetch_limit,
-            rx.as_ref(),
-        );
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::stage3_keyset_with_rx(
+                &self.tenant,
+                &setup.plan.samples_table,
+                &services,
+                set,
+                window,
+                ks_lower,
+                Direction::Forward,
+                &setup.plan.line_filters,
+                fetch_limit,
+                rx.as_ref(),
+            )
+        });
 
         // Streamed, not staged (issue #312): a poll used to build a
         // page-sized `Vec<TailSampleRow>` and re-materialise it into a
@@ -553,8 +557,8 @@ impl LogQlEngine {
             // Scoped: the row stream holds its pooled connection until
             // dropped (the `ChRowStream` lease rule).
             let mut stream = self
-                .query_rows::<TailSampleRow, TailSampleRxRow>(
-                    &sql,
+                .query_statement_rows::<TailSampleRow, TailSampleRxRow>(
+                    &stmt,
                     &self.budget_settings(),
                     rx.is_some(),
                 )

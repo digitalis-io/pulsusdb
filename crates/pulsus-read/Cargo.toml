@@ -37,6 +37,7 @@ pulsus-traceql = { path = "../pulsus-traceql" }
 # `pulsus-clickhouse` (same pattern as `pulsus-schema`/`pulsus-write`'s
 # Cargo.toml).
 clickhouse.workspace = true
+bytes.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 # The span rows' binary columns (`traces::spans::rows`): `serde_bytes`

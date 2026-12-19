@@ -3273,6 +3273,7 @@ mod tests {
                 include_str!("exec/settings_errors.rs"),
             ),
             ("exec/stats.rs", include_str!("exec/stats.rs")),
+            ("exec/stream_table.rs", include_str!("exec/stream_table.rs")),
             ("exec/streams.rs", include_str!("exec/streams.rs")),
             ("exec/tail.rs", include_str!("exec/tail.rs")),
             ("exec/tail_state.rs", include_str!("exec/tail_state.rs")),
