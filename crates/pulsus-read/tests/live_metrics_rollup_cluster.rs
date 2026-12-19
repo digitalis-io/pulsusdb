@@ -1281,22 +1281,10 @@ async fn a_pushed_level_node_is_one_statement_on_two_shards() {
     assert!(failures.is_empty(), "T6:\n{}", failures.join("\n"));
 }
 
-/// **E2 (issue #836): a panel ends at the newest bucket every shard has
-/// built.** A counter rising 1 every 15 s on forty series, half on each
-/// shard; shard 2's level 20 minutes behind shard 1's. `sum(rate(m[5m]))`
-/// over 8 h at 60 s, pushed and in process: the last step answered is shard
-/// 2's built point, no step is below the steady sum, one statement each.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
-    if skipping() {
-        return;
-    }
-    let f = fixture(
-        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t836_e2"),
-        &[],
-        true,
-    )
-    .await;
+/// E2's data on `f`: a counter rising 1 every 15 s on forty series, half
+/// on each shard; both shards' first level built to 20 minutes before the
+/// end, then shard 1's to the end. Returns shard 2's built point.
+async fn e2_data(f: &Fixture) -> i64 {
     let fp = fp_of(0);
     exec(
         &f.shard1,
@@ -1322,13 +1310,33 @@ async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
     )
     .await;
     let behind = f.hi - 20 * MIN;
-    build_level_to(&f, behind).await;
+    build_level_to(f, behind).await;
     exec(&f.shard1, &first_level_insert(&f.ctx, behind, f.hi)).await;
     exec(
         &f.shard1b,
         &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
     )
     .await;
+    behind
+}
+
+/// **E2 (issue #836): a panel ends at the newest bucket every shard has
+/// built.** A counter rising 1 every 15 s on forty series, half on each
+/// shard; shard 2's level 20 minutes behind shard 1's. `sum(rate(m[5m]))`
+/// over 8 h at 60 s, pushed and in process: the last step answered is shard
+/// 2's built point, no step is below the steady sum, one statement each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_ends_at_the_newest_bucket_every_shard_has_built() {
+    if skipping() {
+        return;
+    }
+    let f = fixture(
+        pulsus_testkit::test_db("pulsus_read_it_rollup_cluster_t836_e2"),
+        &[],
+        true,
+    )
+    .await;
+    let behind = e2_data(&f).await;
     let (cache, slot) = warm(&f).await;
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let p = MetricQueryParams {
@@ -1403,38 +1411,7 @@ async fn a_shard_with_no_run_row_answers_no_step() {
         true,
     )
     .await;
-    let fp = fp_of(0);
-    exec(
-        &f.shard1,
-        &format!(
-            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, labels, value_type) \
-             SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 2, 'm', {fp}, \
-                    toInt64({lo}) + toInt64(h) * {HOUR} + 1000, concat('{{\"s\":\"', toString(s), '\"}}'), 0 \
-             FROM (SELECT toUInt32(number) AS s FROM numbers(40)) ARRAY JOIN [0, 1, 2] AS h",
-            lo = f.lo
-        ),
-    )
-    .await;
-    exec(
-        &f.shard1,
-        &format!(
-            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
-             SETTINGS insert_distributed_sync = 1 SELECT '', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'm', {fp}, \
-                    toInt64({lo}) + toInt64(i) * 15000 + 2000, toFloat64(i) \
-             FROM (SELECT toUInt32(a.number) AS s, b.number AS i FROM numbers(40) AS a, numbers(1, {}) AS b)",
-            (f.hi - f.lo) / 15_000 - 1,
-            lo = f.lo
-        ),
-    )
-    .await;
-    let behind = f.hi - 20 * MIN;
-    build_level_to(&f, behind).await;
-    exec(&f.shard1, &first_level_insert(&f.ctx, behind, f.hi)).await;
-    exec(
-        &f.shard1b,
-        &format!("SYSTEM SYNC REPLICA {}.metric_samples_60s", f.db),
-    )
-    .await;
+    e2_data(&f).await;
     exec(
         &f.shard2,
         &format!(
@@ -1482,6 +1459,136 @@ async fn a_shard_with_no_run_row_answers_no_step() {
     )
     .await;
     assert!(failures.is_empty(), "U2-6:\n{}", failures.join("\n"));
+}
+
+/// The points of every series of `r`, `(time, value)`, in answer order.
+fn pc_points(r: &QueryResult) -> Vec<(i64, u64)> {
+    cells(r).into_values().flatten().collect()
+}
+
+/// **T-Pcut-2 (P3-cut): a pushed node folds the point its own scan saw.**
+/// E2's data. (a) U2-6's: shard 2's run rows deleted, so its point is the
+/// read's window start: `sum(rate(m[5m])) or vector(0)` pushed answers no
+/// step, as in process. (b) A run row on shard 2 starting after the grid's
+/// last step and before the fetch window's end (the request's end, 30 s
+/// past its last step) ends at the end: `sum(rate(m[5m]))` pushed answers
+/// to the grid's last step, as in process, not to shard 2's older point.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_pcut_2_a_pushed_node_folds_the_point_its_scan_saw() {
+    if skipping() {
+        return;
+    }
+    let mut failures = Vec::new();
+    for part in ["a", "b"] {
+        let f = fixture(
+            pulsus_testkit::test_db(&format!("pulsus_read_it_p3cut_t2{part}")),
+            &[],
+            true,
+        )
+        .await;
+        let behind = e2_data(&f).await;
+        let (q, p) = if part == "a" {
+            exec(
+                &f.shard2,
+                &format!(
+                    "ALTER TABLE {}.metric_samples_60s DELETE WHERE kind = 1 SETTINGS mutations_sync = 2",
+                    f.db
+                ),
+            )
+            .await;
+            (
+                "sum(rate(m[5m])) or vector(0)",
+                MetricQueryParams {
+                    start_ms: f.hi - 8 * HOUR,
+                    end_ms: f.hi,
+                    step_ms: MIN,
+                    peer_view: None,
+                },
+            )
+        } else {
+            exec(
+                &f.shard2,
+                &format!(
+                    "INSERT INTO {}.metric_samples_60s (kind, org_id, fingerprint, t_end, t_last) \
+                     VALUES (1, '', 0, {}, {})",
+                    f.db,
+                    f.hi,
+                    f.hi - 45_000
+                ),
+            )
+            .await;
+            (
+                "sum(rate(m[5m]))",
+                MetricQueryParams {
+                    start_ms: f.hi - 8 * HOUR,
+                    end_ms: f.hi - 30_000,
+                    step_ms: MIN,
+                    peer_view: None,
+                },
+            )
+        };
+        let (cache, slot) = warm(&f).await;
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        if part == "b" {
+            // The case's premise: the pushed statement reads data to an
+            // end before the run row's start, and run rows past it.
+            let e = level_engine(&f, &cache, &slot, true, None).await;
+            let (_, _, explain) = e
+                .query_explained(&tenant, &parse(q).expect("parse"), &p)
+                .await
+                .expect("the explained panel");
+            let sql = explain
+                .stages
+                .iter()
+                .find(|s| s.name == "pushed_aggregate")
+                .map(|s| s.sql.clone())
+                .unwrap_or_default();
+            let bound = |pre: &str| -> Option<i64> {
+                let i = sql.find(pre)? + pre.len();
+                sql[i..]
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            };
+            eprintln!(
+                "T-Pcut-2 (b): data to {:?}, run rows from before {:?}, the run row starts {}",
+                bound("AND t_end <= "),
+                bound("AND t_last < "),
+                f.hi - 45_000
+            );
+        }
+        let mut answers = Vec::new();
+        for push in [true, false] {
+            let e = level_engine(&f, &cache, &slot, push, None).await;
+            let (r, _) = e
+                .query(&tenant, &parse(q).expect("parse"), &p)
+                .await
+                .expect("the panel");
+            answers.push(pc_points(&r));
+        }
+        let last = answers[0].last().map(|(t, _)| *t);
+        match part {
+            "a" if !answers[0].is_empty() => failures.push(format!(
+                "(a) pushed: {} points, want none",
+                answers[0].len()
+            )),
+            "b" if last != Some(f.hi - MIN) => failures.push(format!(
+                "(b) pushed: the last step {last:?}, want the grid's last {} (shard 2's older point {behind})",
+                f.hi - MIN
+            )),
+            _ => {}
+        }
+        if answers[0] != answers[1] {
+            failures.push(format!(
+                "({part}) pushed {} points, in process {}",
+                answers[0].len(),
+                answers[1].len()
+            ));
+        }
+        drop_database(&f.bootstrap, &f.db).await;
+    }
+    assert!(failures.is_empty(), "T-Pcut-2:\n{}", failures.join("\n"));
 }
 
 /// **T28 (issue #810): an unlisted selector reads on two shards**: a label
@@ -3334,4 +3441,695 @@ fn u1_5_an_undeclared_or_idle_override_is_refused() {
         .is_err(),
         "a case not in the committed file was accepted"
     );
+}
+
+// --------------------------------------------------------------- P3-cut
+//
+// Every pushed level node reports the built point its own scan observed.
+// Two databases with C2's data: `full`, levels built to the end; `cut`,
+// the 60 s level stopped 40 minutes before the end and the 720 s level
+// built from it. Each case runs pushed, in both tenants; its record line
+// is `db case tenant status charge statements series digest`, the digest
+// the first 16 hex digits of the sha256 of the answer (series order,
+// labels, value bits, annotations). The committed lines hold main's
+// answer (in process for a range grid, pushed for an instant, as
+// `pc_reference` runs it) and the charge and statement count of the
+// plan's section 2, after the change.
+
+/// One P3-cut case: its id, query, grid, and whether it is read as a read
+/// cache tail (the whole request compiled, its last step read).
+struct PcCase {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    tail: bool,
+}
+
+/// What one run of a case gave.
+struct PcOut {
+    status: String,
+    charge: u64,
+    statements: usize,
+    series: usize,
+    digest: String,
+    stages: String,
+}
+
+/// The two databases, built once per run of the binary.
+struct PcDbs {
+    end: i64,
+    full: Fixture,
+    cut: Fixture,
+}
+
+fn pc_two_days(end: i64) -> MetricQueryParams {
+    cc_range(end, 48 * HOUR, 12 * MIN)
+}
+
+/// T-Pcut-1's cases (section "cut").
+fn pc_cut_cases(end: i64) -> Vec<PcCase> {
+    let d = || pc_two_days(end);
+    let c = |id, q, p, tail| PcCase { id, q, p, tail };
+    vec![
+        c(
+            "c12",
+            r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            d(),
+            false,
+        ),
+        c(
+            "c12or",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "c12n",
+            r#"sum(rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "c12cnt",
+            r#"count by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cwk",
+            r#"sum without (i) (rate(w_total[24m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjor",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjgt",
+            r#"sum(rate(m_total{job="x"}[12m]) > rate(n_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjon",
+            r#"sum(rate(m_total{job="x"}[12m]) / on(i) rate(n_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjmix2",
+            r#"sum(rate(m_total{job="x"}[12m]) / irate(n_total{job="x"}[5m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjmix3",
+            r#"sum(irate(n_total{job="x"}[5m]) / rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjmix4",
+            r#"sum(irate(n_total{job="x"}[5m]) / on(i) rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cjlvl",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[5m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "c12miss",
+            r#"sum(rate(m_total{job="missing"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cee",
+            r#"sum(rate(m_total{job="nope"}[12m]) / rate(n_total{job="nope"}[12m])) or vector(0)"#,
+            d(),
+            false,
+        ),
+        c(
+            "cdead",
+            r#"sum(rate(m_total{job="x"}[12m])) or vector(0)"#,
+            cc_range(end - 12 * HOUR, 48 * HOUR, 12 * MIN),
+            false,
+        ),
+        c(
+            "c12tail",
+            r#"sum by (i) (rate(m_total{job="x"}[12m])) or vector(0)"#,
+            d(),
+            true,
+        ),
+        c(
+            "c12ctail",
+            r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+            d(),
+            true,
+        ),
+        c(
+            "c1hctail",
+            r#"sum by (i) (rate(m_total{job="x"}[1h]))"#,
+            d(),
+            true,
+        ),
+        c(
+            "cjtail",
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
+            d(),
+            true,
+        ),
+        c(
+            "c12p5tail",
+            r#"sum(rate(m_total{job="x"}[12m]))"#,
+            cc_range(end - 39 * MIN, 48 * HOUR, 5 * MIN),
+            true,
+        ),
+    ]
+}
+
+/// T-Pcut-6's node: c12h, a level side beside a sibling that reads `h`.
+const PC_C12H: &str = r#"sum(rate(m_total{job="x"}[12m])) + count(last_over_time(h[12m]))"#;
+
+/// T-Pcut-6's band rows: `(id, query, statement cap by tenant)`.
+const PC_BAND: [(&str, &str, [u64; 2]); 3] = [
+    (
+        "c12band",
+        r#"sum by (i) (rate(m_total{job="x"}[12m]))"#,
+        [6_700, 6_900],
+    ),
+    ("c12hdrop", PC_C12H, [6_900, 7_100]),
+    ("c12htry2", PC_C12H, [6_700, 6_900]),
+];
+
+/// T-Pcut-11's instants, at the anchor.
+const PC_INSTANTS: [(&str, &str); 5] = [
+    ("c27", r#"sum(rate(m_total{job="x"}[3h]))"#),
+    ("c27or", r#"sum(rate(m_total{job="x"}[3h])) or vector(0)"#),
+    (
+        "c27miss",
+        r#"sum(rate(m_total{job="x"}[3h])) or sum(rate(m_total{job="missing"}[3h]))"#,
+    ),
+    (
+        "c27j",
+        r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+    ),
+    (
+        "c27ee",
+        r#"sum(rate(m_total{job="missing"}[3h])) or vector(1)"#,
+    ),
+];
+
+/// The newest run-row end of `level` on each shard of `f`.
+async fn pc_newest_run(f: &Fixture, level: u32) -> [i64; 2] {
+    let sql = format!(
+        "SELECT toUInt64(max(t_end)) AS n FROM {}.metric_samples_{level}s WHERE kind = 1",
+        f.db
+    );
+    [
+        count_on(&f.shard1, &sql).await as i64,
+        count_on(&f.shard2, &sql).await as i64,
+    ]
+}
+
+/// Both databases, their levels' newest run ends asserted.
+async fn pc_databases() -> PcDbs {
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let full = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_full"), end).await;
+    let rows = cc_land(&full).await;
+    cc_check_rows(&full, rows).await;
+    cc_levels(&full).await;
+    let cut = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p3cut_cut"), end).await;
+    let rows = cc_land(&cut).await;
+    cc_check_rows(&cut, rows).await;
+    build_level_to(&cut, end - 40 * MIN).await;
+    for node in [&cut.shard1, &cut.shard2] {
+        until_idle_on(node, &cut.db, 720).await;
+    }
+    exec(
+        &cut.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", cut.db),
+    )
+    .await;
+    // The anchor is on the 1,440 s lattice, so the 720 s level built from
+    // the 60 s level's end − 40 min ends 48 minutes before the end.
+    assert_eq!(pc_newest_run(&full, 60).await, [end; 2], "full 60 s");
+    assert_eq!(pc_newest_run(&full, 720).await, [end; 2], "full 720 s");
+    assert_eq!(
+        pc_newest_run(&cut, 60).await,
+        [end - 40 * MIN; 2],
+        "cut 60 s"
+    );
+    assert_eq!(
+        pc_newest_run(&cut, 720).await,
+        [end - 48 * MIN; 2],
+        "cut 720 s"
+    );
+    PcDbs { end, full, cut }
+}
+
+/// One run of `case` on `f` in `org`: pushed or in process, under a
+/// statement cap and a sample cap when given; with `explain`, the
+/// explained run's stage names (a declined node's decline in brackets).
+#[allow(clippy::too_many_arguments)]
+async fn pc_run(
+    f: &Fixture,
+    cache: &Arc<LabelCache>,
+    slot: &Arc<LevelSlot>,
+    case: &PcCase,
+    org: &str,
+    push: bool,
+    scap: Option<u64>,
+    cap: Option<u64>,
+    explain: bool,
+) -> PcOut {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let comment = format!(
+        "{}_pc_{}_{}_{}",
+        f.db,
+        case.id,
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let mut cfg = MetricsConfig {
+        grouped_push: push,
+        ..engine_config(&f.db)
+    };
+    if let Some(c) = cap {
+        cfg.max_samples = c;
+    }
+    let engine = |comment: String| {
+        let cache = Arc::clone(cache);
+        let slot = Arc::clone(slot);
+        let db = f.db.clone();
+        let cfg = cfg.clone();
+        async move {
+            let e = MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment);
+            match scap {
+                Some(c) => e.with_statement_cap(c),
+                None => e,
+            }
+        }
+    };
+    let expr = parse(case.q).expect("parses");
+    let t = cc_tenant(org);
+    // A tail reads the whole request's last step, routed as the whole.
+    let last = case.p.start_ms
+        + (case.p.end_ms - case.p.start_ms) / case.p.step_ms.max(1) * case.p.step_ms;
+    let tail_p = MetricQueryParams {
+        start_ms: last,
+        end_ms: last,
+        step_ms: case.p.step_ms,
+        peer_view: None,
+    };
+    let answered = if case.tail {
+        let e = engine(comment.clone()).await;
+        let whole = e.compile_whole(&expr, &case.p);
+        e.query_whole(&t, &expr, &whole, &tail_p).await
+    } else {
+        engine(comment.clone())
+            .await
+            .query_with_facts(&t, &expr, &case.p)
+            .await
+    };
+    let p = if case.tail { &tail_p } else { &case.p };
+    let (status, charge, series, digest) = match &answered {
+        Ok((r, ann, facts)) => {
+            use sha2::Digest;
+            let (variant, series) = cc_series(r, p);
+            let text = format!(
+                "{variant}\n{}\n{:?}",
+                series.join("\n"),
+                ann.as_strings(case.q, 10, 10)
+            );
+            let hex: String = sha2::Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            (
+                "ok".to_string(),
+                facts.charged_samples,
+                series.len(),
+                hex[..16].to_string(),
+            )
+        }
+        Err(e) => {
+            let e = format!("{e:?}");
+            let status = match e.find("MetricSamples") {
+                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {e}"),
+            };
+            (status, 0, 0, "-".to_string())
+        }
+    };
+    let statements = cc_sent(f, &comment).await.len();
+    let mut stages = String::new();
+    if explain && !case.tail {
+        let (_, _, e) = engine(format!("{comment}_e"))
+            .await
+            .query_explained(&t, &expr, p)
+            .await
+            .expect("the explained run answers");
+        stages = e
+            .stages
+            .iter()
+            .map(|s| {
+                if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
+                    format!("pushed_aggregate[{}]", s.sql)
+                } else {
+                    s.name.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+    PcOut {
+        status,
+        charge,
+        statements,
+        series,
+        digest,
+        stages,
+    }
+}
+
+/// One record line.
+fn pc_line(db: &str, id: &str, org: &str, o: &PcOut) -> String {
+    format!(
+        "{db}\t{id}\t'{org}'\t{}\t{}\t{}\t{}\t{}",
+        o.status, o.charge, o.statements, o.series, o.digest
+    )
+}
+
+/// Which records a run writes: the subject (pushed, as the tests read
+/// it), or main's reference answers (`regenerate_p3cut_lines`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PcMode {
+    Subject,
+    Reference,
+}
+
+/// The three sections' records: `(cut, band, instant)`. In `Reference`
+/// mode each line's series count and digest are main's reference
+/// answer's (in process on a range grid, pushed on an instant), the rest
+/// the pushed run's.
+async fn pc_record(mode: PcMode) -> (String, String, String) {
+    let dbs = pc_databases().await;
+    let end = dbs.end;
+    let (mut cut, mut band, mut instant) = (String::new(), String::new(), String::new());
+    for (name, f) in [("full", &dbs.full), ("cut", &dbs.cut)] {
+        let slot = cc_slot(f).await;
+        let cache = cc_cache(f, 16 * 24 * HOUR).await;
+        // T-Pcut-1.
+        for case in pc_cut_cases(end) {
+            for org in CC_TENANTS {
+                let mut o = pc_run(f, &cache, &slot, &case, org, true, None, None, false).await;
+                // r6: a one-point tail is main's statement, so its reference
+                // is main pushed; a range grid's is main in process.
+                if mode == PcMode::Reference && !case.tail {
+                    let r = pc_run(f, &cache, &slot, &case, org, false, None, None, false).await;
+                    (o.series, o.digest) = (r.series, r.digest);
+                }
+                cut.push_str(&pc_line(name, case.id, org, &o));
+                cut.push('\n');
+                if case.id == "c12p5tail" {
+                    for c in [2, 1] {
+                        let o =
+                            pc_run(f, &cache, &slot, &case, org, true, None, Some(c), false).await;
+                        cut.push_str(&format!(
+                            "{name}\t{}\t'{org}'\tmax_samples {c}\t{}\n",
+                            case.id, o.status
+                        ));
+                    }
+                }
+            }
+        }
+        // T-Pcut-6.
+        for (id, q, scaps) in PC_BAND {
+            let case = PcCase {
+                id,
+                q,
+                p: pc_two_days(end),
+                tail: false,
+            };
+            for (t, org) in CC_TENANTS.iter().enumerate() {
+                let scap = Some(scaps[t]);
+                let mut o = pc_run(f, &cache, &slot, &case, org, true, scap, None, true).await;
+                if mode == PcMode::Reference {
+                    let r = pc_run(f, &cache, &slot, &case, org, false, scap, None, false).await;
+                    (o.series, o.digest) = (r.series, r.digest);
+                }
+                band.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
+                for c in [o.charge, o.charge.saturating_sub(1)] {
+                    let at = pc_run(f, &cache, &slot, &case, org, true, scap, Some(c), false).await;
+                    band.push_str(&format!(
+                        "{name}\t{id}\t'{org}'\tmax_samples {c}\t{}\n",
+                        at.status
+                    ));
+                }
+            }
+        }
+        // T-Pcut-11: main pushed is the reference, so one run each.
+        for (id, q) in PC_INSTANTS {
+            let case = PcCase {
+                id,
+                q,
+                p: cc_instant(end),
+                tail: false,
+            };
+            for org in CC_TENANTS {
+                let o = pc_run(f, &cache, &slot, &case, org, true, None, None, true).await;
+                instant.push_str(&format!("{}\t{}\n", pc_line(name, id, org, &o), o.stages));
+            }
+        }
+    }
+    drop_database(&dbs.full.bootstrap, &dbs.full.db).await;
+    drop_database(&dbs.cut.bootstrap, &dbs.cut.db).await;
+    (cut, band, instant)
+}
+
+static PC_RECORD: tokio::sync::OnceCell<(String, String, String)> =
+    tokio::sync::OnceCell::const_new();
+
+/// T-Pcut-1's committed lines.
+const PC_CUT_WANT: &str = "\
+full\tc12\t''\tok\t182\t1\t6\td42682f3815f964d\n\
+full\tc12\t't2'\tok\t212\t1\t7\tab6bbb65b5b2a7b3\n\
+full\tc12or\t''\tok\t182\t1\t7\te891642ee76f3225\n\
+full\tc12or\t't2'\tok\t212\t1\t8\ta247ee73b4e87a32\n\
+full\tc12n\t''\tok\t32\t1\t1\t028c9f5b985181f1\n\
+full\tc12n\t't2'\tok\t32\t1\t1\ta6b71a509fae2a28\n\
+full\tc12cnt\t''\tok\t182\t1\t7\te9eec5bdcf7b75ac\n\
+full\tc12cnt\t't2'\tok\t212\t1\t8\tea81aeb8903c15cd\n\
+full\tcwk\t''\tok\t32\t1\t2\td972d8d29840c356\n\
+full\tcwk\t't2'\tok\t32\t1\t2\tc75b5cfb5b79f819\n\
+full\tcjor\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
+full\tcjor\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
+full\tcjgt\t''\tok\t2\t1\t1\t4b4c49b9bff48215\n\
+full\tcjgt\t't2'\tok\t2\t1\t1\t4b4c49b9bff48215\n\
+full\tcjon\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
+full\tcjon\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
+full\tcjmix2\t''\tok\t32\t1\t1\te91d69a18a20a137\n\
+full\tcjmix2\t't2'\tok\t32\t1\t1\t82df037a1d43ab3e\n\
+full\tcjmix3\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
+full\tcjmix3\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
+full\tcjmix4\t''\tok\t32\t1\t1\ta290e9a574b1aebd\n\
+full\tcjmix4\t't2'\tok\t32\t1\t1\t5e170a19bf25451b\n\
+full\tcjlvl\t''\tok\t32\t1\t1\t1a813a631b111d40\n\
+full\tcjlvl\t't2'\tok\t32\t1\t1\ta091f0a28705d2db\n\
+full\tc12miss\t''\tok\t0\t1\t1\t4b4c49b9bff48215\n\
+full\tc12miss\t't2'\tok\t0\t1\t1\t4b4c49b9bff48215\n\
+full\tcee\t''\tok\t0\t2\t1\t4b4c49b9bff48215\n\
+full\tcee\t't2'\tok\t0\t2\t1\t4b4c49b9bff48215\n\
+full\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12tail\t''\tok\t8\t1\t7\ta7524f8f0c9b1dff\n\
+full\tc12tail\t't2'\tok\t9\t1\t8\t862023381da63653\n\
+full\tc12ctail\t''\tok\t8\t1\t6\t1d043d616073c388\n\
+full\tc12ctail\t't2'\tok\t9\t1\t7\tc4678b03571806b1\n\
+full\tc1hctail\t''\tok\t8\t1\t6\tb646bad27b48201d\n\
+full\tc1hctail\t't2'\tok\t9\t1\t7\ted2de753feaacbcb\n\
+full\tcjtail\t''\tok\t3\t1\t1\te03a5581a8761ba4\n\
+full\tcjtail\t't2'\tok\t3\t1\t1\t3dc746687db9baa6\n\
+full\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12p5tail\t''\tmax_samples 2\tok\n\
+full\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
+full\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+full\tc12p5tail\t't2'\tmax_samples 2\tok\n\
+full\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n\
+cut\tc12\t''\tok\t158\t1\t6\t3618ae8a47a76daa\n\
+cut\tc12\t't2'\tok\t184\t1\t7\t4623a7d6ebab30db\n\
+cut\tc12or\t''\tok\t158\t1\t7\t99cc1f8b4285ebc1\n\
+cut\tc12or\t't2'\tok\t184\t1\t8\tc456315b798f92bf\n\
+cut\tc12n\t''\tok\t28\t1\t1\t6e327014a6a03302\n\
+cut\tc12n\t't2'\tok\t28\t1\t1\t99478f5ff8ec198e\n\
+cut\tc12cnt\t''\tok\t158\t1\t7\t55529c466f9dfd66\n\
+cut\tc12cnt\t't2'\tok\t184\t1\t8\t5f057bf418bb57c8\n\
+cut\tcwk\t''\tok\t28\t1\t2\tf87bb97146d9bea2\n\
+cut\tcwk\t't2'\tok\t28\t1\t2\t9831e869e1393445\n\
+cut\tcjor\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjor\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tcjgt\t''\tok\t2\t1\t1\tb7baa855e73839e5\n\
+cut\tcjgt\t't2'\tok\t2\t1\t1\tb7baa855e73839e5\n\
+cut\tcjon\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjon\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tcjmix2\t''\tok\t28\t1\t1\tb71b7760832fa4f3\n\
+cut\tcjmix2\t't2'\tok\t28\t1\t1\t052f3868d8c833ca\n\
+cut\tcjmix3\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
+cut\tcjmix3\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
+cut\tcjmix4\t''\tok\t28\t1\t1\tee8f2796726f1e3f\n\
+cut\tcjmix4\t't2'\tok\t28\t1\t1\t2bb3a6cd2b5fa655\n\
+cut\tcjlvl\t''\tok\t28\t1\t1\tee038e363b1ce5a8\n\
+cut\tcjlvl\t't2'\tok\t28\t1\t1\t1a0acd7fbf71d6fd\n\
+cut\tc12miss\t''\tok\t0\t1\t1\tb7baa855e73839e5\n\
+cut\tc12miss\t't2'\tok\t0\t1\t1\tb7baa855e73839e5\n\
+cut\tcee\t''\tok\t0\t2\t1\tb7baa855e73839e5\n\
+cut\tcee\t't2'\tok\t0\t2\t1\tb7baa855e73839e5\n\
+cut\tcdead\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcdead\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12tail\t''\tok\t2\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12tail\t't2'\tok\t2\t1\t1\t82d43e36d0b240f5\n\
+cut\tc12ctail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12ctail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc1hctail\t''\tok\t8\t1\t6\te1001f78073c061d\n\
+cut\tc1hctail\t't2'\tok\t9\t1\t7\ta7f95a04877d0c42\n\
+cut\tcjtail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tcjtail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12p5tail\t''\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12p5tail\t''\tmax_samples 2\tok\n\
+cut\tc12p5tail\t''\tmax_samples 1\tMetricSamples { cap: 1 }\n\
+cut\tc12p5tail\t't2'\tok\t2\t1\t0\tee7c9cf4e69ae386\n\
+cut\tc12p5tail\t't2'\tmax_samples 2\tok\n\
+cut\tc12p5tail\t't2'\tmax_samples 1\tMetricSamples { cap: 1 }\n";
+
+/// T-Pcut-6's committed lines.
+const PC_BAND_WANT: &str = "\
+full\tc12band\t''\tok\t180\t1\t6\td42682f3815f964d\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
+full\tc12band\t''\tmax_samples 180\tok\n\
+full\tc12band\t''\tmax_samples 179\tMetricSamples { cap: 179 }\n\
+full\tc12band\t't2'\tok\t210\t1\t7\tab6bbb65b5b2a7b3\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
+full\tc12band\t't2'\tmax_samples 210\tok\n\
+full\tc12band\t't2'\tmax_samples 209\tMetricSamples { cap: 209 }\n\
+full\tc12hdrop\t''\tok\t10112\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+full\tc12hdrop\t''\tmax_samples 10112\tok\n\
+full\tc12hdrop\t''\tmax_samples 10111\tMetricSamples { cap: 10111 }\n\
+full\tc12hdrop\t't2'\tok\t11552\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+full\tc12hdrop\t't2'\tmax_samples 11552\tok\n\
+full\tc12hdrop\t't2'\tmax_samples 11551\tMetricSamples { cap: 11551 }\n\
+full\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+full\tc12htry2\t''\tmax_samples 10080\tok\n\
+full\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
+full\tc12htry2\t't2'\tok\t11520\t2\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+full\tc12htry2\t't2'\tmax_samples 11520\tok\n\
+full\tc12htry2\t't2'\tmax_samples 11519\tMetricSamples { cap: 11519 }\n\
+cut\tc12band\t''\tok\t156\t1\t6\t3618ae8a47a76daa\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
+cut\tc12band\t''\tmax_samples 156\tok\n\
+cut\tc12band\t''\tmax_samples 155\tMetricSamples { cap: 155 }\n\
+cut\tc12band\t't2'\tok\t182\t1\t7\t4623a7d6ebab30db\trollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece\n\
+cut\tc12band\t't2'\tmax_samples 182\tok\n\
+cut\tc12band\t't2'\tmax_samples 181\tMetricSamples { cap: 181 }\n\
+cut\tc12hdrop\t''\tok\t10108\t3\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+cut\tc12hdrop\t''\tmax_samples 10108\tok\n\
+cut\tc12hdrop\t''\tmax_samples 10107\tMetricSamples { cap: 10107 }\n\
+cut\tc12hdrop\t't2'\tok\t11548\t3\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+cut\tc12hdrop\t't2'\tmax_samples 11548\tok\n\
+cut\tc12hdrop\t't2'\tmax_samples 11547\tMetricSamples { cap: 11547 }\n\
+cut\tc12htry2\t''\tok\t10080\t2\t1\t04f564512f285fe4\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+cut\tc12htry2\t''\tmax_samples 10080\tok\n\
+cut\tc12htry2\t''\tmax_samples 10079\tMetricSamples { cap: 10079 }\n\
+cut\tc12htry2\t't2'\tok\t11520\t2\t1\tce6c23a21b9a3e10\trollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,rollup_piece,rollup_piece\n\
+cut\tc12htry2\t't2'\tmax_samples 11520\tok\n\
+cut\tc12htry2\t't2'\tmax_samples 11519\tMetricSamples { cap: 11519 }\n\
+";
+
+/// T-Pcut-11's committed lines.
+const PC_INSTANT_WANT: &str = "\
+full\tc27\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27or\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27or\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate\n\
+full\tc27miss\t''\tok\t3\t1\t1\td649dc06c604ac8c\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+full\tc27miss\t't2'\tok\t3\t1\t1\tf41c105d39d7a251\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+full\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+full\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
+full\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
+cut\tc27\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27or\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27miss\t''\tok\t3\t1\t1\t2a5affd699f06fab\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27miss\t't2'\tok\t3\t1\t1\t60dbb52803e6d4fa\tseries_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route\n\
+cut\tc27j\t''\tok\t3\t1\t1\td9c3702489b671de\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27j\t't2'\tok\t3\t1\t1\t74da62ce6c2a69ce\tseries_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate\n\
+cut\tc27ee\t''\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
+cut\tc27ee\t't2'\tok\t0\t0\t1\t0d1e9f7facc939cd\tseries_resolution,rollup_route\n\
+";
+
+/// **T-Pcut-1**: on both databases and tenants, every case answers main's
+/// in-process answer, bit for bit, at the plan's charge and statement
+/// count; the one-point tail c12p5tail answers at a cap of 2 and refuses
+/// at 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_pcut_1_a_pushed_level_node_reports_its_built_point() {
+    if skipping() {
+        return;
+    }
+    let (cut, _, _) = PC_RECORD.get_or_init(|| pc_record(PcMode::Subject)).await;
+    cc_compare(cut, PC_CUT_WANT, "T-Pcut-1");
+}
+
+/// **T-Pcut-6**: the statement-size band, both databases and tenants:
+/// route, charge, statements, explain stages, and the sample cap at the
+/// charge (answered) and one below (refused); answers main's in process.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_pcut_6_the_text_band_takes_mains_next_route() {
+    if skipping() {
+        return;
+    }
+    let (_, band, _) = PC_RECORD.get_or_init(|| pc_record(PcMode::Subject)).await;
+    cc_compare(band, PC_BAND_WANT, "T-Pcut-6");
+}
+
+/// **T-Pcut-11**: an instant on a lagging level keeps main pushed's answer,
+/// charge, statements and stages; no node is declined for listing no
+/// series.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_pcut_11_an_instant_keeps_mains_answer() {
+    if skipping() {
+        return;
+    }
+    let (_, _, instant) = PC_RECORD.get_or_init(|| pc_record(PcMode::Subject)).await;
+    cc_compare(instant, PC_INSTANT_WANT, "T-Pcut-11");
+    assert!(
+        !instant.contains("NoSeriesListed"),
+        "T-Pcut-11: an instant node declined for listing no series"
+    );
+}
+
+/// Prints the three sections' records in `Reference` mode, to commit as
+/// the expected lines once the plan's declared changes are applied.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "prints the reference lines"]
+async fn regenerate_p3cut_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let (cut, band, instant) = pc_record(PcMode::Reference).await;
+    println!("=== cut\n{cut}=== band\n{band}=== instant\n{instant}");
 }

@@ -57,6 +57,15 @@ static DB_PARTS: pulsus_testkit::TestDb =
 /// How many inserts write each level's data rows in the unmerged state.
 const PARTS: u64 = 4;
 
+/// Each level's fixture rows: `(resolution, rows a series, run-row lag)`.
+/// Its one run row ends `lag` before the fixture's end and starts
+/// `rows × resolution` before it.
+const LEVEL_ROWS: [(i64, i64, i64); 3] = [
+    (60_000, 4_320, 600_000),
+    (T, 3_600, 1_440_000),
+    (W, 720, 7_200_000),
+];
+
 /// The two fixtures, merged and unmerged, built once; held for the whole
 /// of each test so the CPU gate never runs beside the differential.
 static FIXTURE: tokio::sync::Mutex<Vec<Fixture>> = tokio::sync::Mutex::const_new(Vec::new());
@@ -270,11 +279,7 @@ async fn build_fixture(merged: bool) -> Fixture {
         .await;
     }
     let end = now_ms().div_euclid(DAY) * DAY;
-    for (res, n_rows, lag) in [
-        (60_000, 4_320, 600_000),
-        (T, 3_600, 1_440_000),
-        (W, 720, 7_200_000),
-    ] {
+    for (res, n_rows, lag) in LEVEL_ROWS {
         for sql in level_insert(&db, res, n_rows, lag, end, merged) {
             exec(&client, &sql).await;
         }
@@ -484,6 +489,7 @@ fn level_statement(
                 shard: if c.dist { "_shard_num" } else { "1" },
                 shards: 1,
             }),
+            markers_hi: hi,
         }),
     };
     let grid = Grid {
@@ -571,6 +577,7 @@ fn render(fx: &Fixture, c: &Case) -> Rendered {
                 shard: if c.dist { "_shard_num" } else { "1" },
                 shards: 1,
             }),
+            markers_hi: hi,
         }),
     };
     let grid = Grid {
@@ -720,6 +727,34 @@ fn cases() -> Vec<(Case, usize)> {
     out
 }
 
+/// T-Pcut-5: whether `gid` is the carrier's key, `('', 'built')`.
+fn carrier(gid: &[(String, String)]) -> bool {
+    matches!(gid, [(k, v)] if k.is_empty() && v == "built")
+}
+
+/// T-Pcut-5: the point a case's carrier holds, `rollup::built_point` over
+/// the fixture's run rows its statement reads (`t_end > lo`, `t_last <`
+/// the window's end, one shard); `None` for a case that reads no point
+/// (one step).
+fn built_point_of(fx: &Fixture, c: &Case) -> Option<i64> {
+    if c.n <= 1 {
+        return None;
+    }
+    let start = fx.end - c.back;
+    let (lo, hi) = (start - c.range, start + i64::from(c.n - 1) * c.step);
+    let (res, n_rows, lag) = LEVEL_ROWS
+        .into_iter()
+        .find(|(res, _, _)| *res == c.res)
+        .expect("a fixture level");
+    let (t_end, t_last) = (fx.end - lag, fx.end - n_rows * res);
+    let runs: Vec<(u32, i64)> = if t_end > lo && t_last < hi {
+        vec![(1, t_end)]
+    } else {
+        Vec::new()
+    };
+    Some(pulsus_read::metrics::rollup::built_point(&runs, 1, lo))
+}
+
 /// Whether `gid` is a sentinel row's key: one pair with an empty name.
 fn sentinel(gid: &[(String, String)]) -> bool {
     gid.len() == 1 && gid[0].0.is_empty()
@@ -750,6 +785,29 @@ async fn the_level_statement_answers_as_before() {
             };
             let a: Vec<AggRow> = rows(&fx.client, &ordered(&r.before)).await;
             let b: Vec<AggRow> = rows(&fx.client, &ordered(&r.after)).await;
+            // T-Pcut-5: the carrier row, at `gi = grid_n`, checked apart.
+            let (carried, b): (Vec<AggRow>, Vec<AggRow>) =
+                b.into_iter().partition(|x| carrier(&x.gid));
+            // A statement that counts a histogram sample (`hist_n > 0`)
+            // reads no level row, so no run row either: no carrier.
+            let hist_n = b.iter().any(|x| {
+                matches!(&x.gid[..], [(k, v)] if k.is_empty() && v == "hist_n")
+                    && x.bits.is_some_and(|v| f64::from_bits(v) > 0.0)
+            });
+            let point = built_point_of(fx, c).filter(|_| !hist_n);
+            // The steps alone are read with `hist_n` 0, so they carry it.
+            let steps_point = built_point_of(fx, c);
+            let got: Vec<(u32, Option<i64>)> = carried
+                .iter()
+                .map(|x| (x.gi, x.bits.map(|v| f64::from_bits(v) as i64)))
+                .collect();
+            let want_rows: Vec<(u32, Option<i64>)> =
+                point.map(|b| (c.n, Some(b))).into_iter().collect();
+            if got != want_rows {
+                failures.push(format!(
+                    "{state} case {case} (a): carrier rows {got:?}, want {want_rows:?}"
+                ));
+            }
             if a != b {
                 let first = a
                     .iter()
@@ -766,6 +824,23 @@ async fn the_level_statement_answers_as_before() {
             }
             let sa: Vec<StepRow> = rows(&fx.client, &r.steps_before).await;
             let sb: Vec<StepRow> = rows(&fx.client, &r.steps_after).await;
+            // T-Pcut-5: the steps with `gi < grid_n` compared as before; the
+            // one step at `gi = grid_n` is the carrier, its value the point.
+            let (carried, sb): (Vec<StepRow>, Vec<StepRow>) =
+                sb.into_iter().partition(|x| x.gi == c.n);
+            let got: Vec<(String, i64)> = carried
+                .iter()
+                .map(|x| (x.fp.clone(), f64::from_bits(x.bits) as i64))
+                .collect();
+            let want_rows: Vec<(String, i64)> = steps_point
+                .map(|b| ("0".to_string(), b))
+                .into_iter()
+                .collect();
+            if got != want_rows {
+                failures.push(format!(
+                    "{state} case {case} (b): carrier steps {got:?}, want {want_rows:?}"
+                ));
+            }
             if sa != sb {
                 failures.push(format!(
                     "{state} case {case} (b): {} steps before, {} after",
@@ -896,6 +971,14 @@ async fn keyed(client: &ChClient, c: &Case, end: i64, sql: &str) -> Result<Vec<A
             bits: Some(rows.hist_n().to_bits()),
         },
     ];
+    // P3-cut: the carrier's point, as the decoder read it.
+    if let Some(b) = rows.built() {
+        out.push(AggRow {
+            gid: vec![(String::new(), "built".to_string())],
+            gi: c.n,
+            bits: Some((b as f64).to_bits()),
+        });
+    }
     let push = RangePush {
         op: c.op,
         func: c.func,
@@ -1674,6 +1757,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
                         shard: "1",
                         shards: 1,
                     }),
+                    markers_hi: window.1,
                 }),
             };
             let sql = level_aggregate_fetch(

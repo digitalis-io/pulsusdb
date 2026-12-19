@@ -916,8 +916,10 @@ pub fn push_from_mem(
 
 /// Issue #989 step 5.1: what a range row is, by its key: one of the four
 /// sentinels, or a value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeClass {
+    /// P3-cut: a level statement's carrier, the built point its scan saw.
+    Built(i64),
     HistSentinel,
     HistNSentinel,
     /// The series count, as a whole number.
@@ -928,14 +930,23 @@ pub enum RangeClass {
 
 /// A range row's class, by its key, in the order `push_plain` tested them.
 pub fn range_class(row: &super::grouped_rows::RangeAggRow) -> RangeClass {
-    if is_histogram_sentinel(&row.gid) {
+    class_of_key(&row.gid, row.agg)
+}
+
+/// The one reading of a row's key into its class, for a range row and a
+/// keyed statement's sentinel arm alike.
+fn class_of_key(gid: &[(String, String)], agg: Option<f64>) -> RangeClass {
+    if is_built_sentinel(gid) {
+        // A point in milliseconds, written as a whole Float64.
+        RangeClass::Built(agg.unwrap_or(0.0) as i64)
+    } else if is_histogram_sentinel(gid) {
         RangeClass::HistSentinel
-    } else if is_hist_n_sentinel(&row.gid) {
+    } else if is_hist_n_sentinel(gid) {
         RangeClass::HistNSentinel
-    } else if is_series_sentinel(&row.gid) {
+    } else if is_series_sentinel(gid) {
         // A count, so whole and non-negative.
-        RangeClass::SeriesSentinel(row.agg.unwrap_or(0.0) as u64)
-    } else if is_match_sentinel(&row.gid) {
+        RangeClass::SeriesSentinel(agg.unwrap_or(0.0) as u64)
+    } else if is_match_sentinel(gid) {
         RangeClass::MatchSentinel
     } else {
         RangeClass::Value
@@ -949,8 +960,10 @@ pub enum KeyedClass {
     Key,
     /// Arm 0: a data cell.
     Cell,
-    /// Any other arm: a sentinel, read as a plain row.
-    Plain,
+    /// Any other arm: a sentinel, read as a plain row of the class its key
+    /// gives (P3-cut: the carrier is [`RangeClass::Built`]), decided here
+    /// once and carried to [`RangeRows::push_plain_as`].
+    Plain(RangeClass),
 }
 
 /// A keyed row's class, by its arm.
@@ -958,8 +971,14 @@ pub fn keyed_class(row: &super::grouped_rows::KeyedAggRow) -> KeyedClass {
     match row.arm {
         2 => KeyedClass::Key,
         0 => KeyedClass::Cell,
-        _ => KeyedClass::Plain,
+        _ => KeyedClass::Plain(class_of_key(&row.gid, row.agg)),
     }
+}
+
+/// P3-cut: whether a row is a level statement's carrier,
+/// [`super::render::grouped::BUILT_SENTINEL_KEY`].
+pub fn is_built_sentinel(gid: &[(String, String)]) -> bool {
+    matches!(gid, [(k, v)] if k.is_empty() && v == "built")
 }
 
 /// Issue #579 part 5: whether a row is S3c's matching sentinel,
@@ -996,6 +1015,8 @@ pub struct RangeRows {
     histograms: f64,
     hist_n: f64,
     matched: bool,
+    /// P3-cut: the least point of the carrier rows that came.
+    built: Option<i64>,
     /// A data row came with no value: refused when the node is read.
     null_agg: bool,
 }
@@ -1012,6 +1033,7 @@ impl RangeRows {
     /// already taken ([`range_class`]).
     pub fn push_plain_as(&mut self, row: super::grouped_rows::RangeAggRow, class: RangeClass) {
         match class {
+            RangeClass::Built(b) => self.built = Some(self.built.map_or(b, |x| x.min(b))),
             RangeClass::HistSentinel => self.histograms += row.agg.unwrap_or(0.0),
             RangeClass::HistNSentinel => self.hist_n += row.agg.unwrap_or(0.0),
             RangeClass::SeriesSentinel(_) => {}
@@ -1060,11 +1082,14 @@ impl RangeRows {
                 }),
                 None => self.null_agg = true,
             },
-            KeyedClass::Plain => self.push_plain(super::grouped_rows::RangeAggRow {
-                gid: row.gid,
-                gi: row.gi,
-                agg: row.agg,
-            }),
+            KeyedClass::Plain(class) => self.push_plain_as(
+                super::grouped_rows::RangeAggRow {
+                    gid: row.gid,
+                    gi: row.gi,
+                    agg: row.agg,
+                },
+                class,
+            ),
         }
     }
 
@@ -1093,6 +1118,11 @@ impl RangeRows {
         self.hist_n
     }
 
+    /// P3-cut: the least built point of the carrier rows that came, if any.
+    pub fn built(&self) -> Option<i64> {
+        self.built
+    }
+
     /// Whether a step raised the vector match's error (part 5, F12).
     pub fn matched(&self) -> bool {
         self.matched
@@ -1106,6 +1136,12 @@ impl RangeRows {
             && !self.matched
             && !self.null_agg
     }
+}
+
+/// P3-cut: the built point a level statement that ran reports: its
+/// carrier's point, else `lo`, because its scan saw no run row.
+pub fn observed(carrier: Option<i64>, lo: i64) -> i64 {
+    carrier.unwrap_or(lo)
 }
 
 /// Issue #989 step 1 (the OOM fix): the node from compact rows, the one
@@ -3347,6 +3383,55 @@ mod tests {
             node.steps.iter().flatten().all(|s| s.v != 7.0),
             "{:?}",
             node.steps
+        );
+    }
+
+    /// **T-Pcut-7** (grouped.rs): a level statement's carrier rows, among
+    /// its data rows. (a) Two carriers: the least is the node's point, and
+    /// neither is a data cell or a count. (b) None: no point. (c)
+    /// [`observed`]: the carrier's point, else `lo`.
+    #[test]
+    fn t_pcut_7_the_carrier_sets_the_point_and_is_no_cell() {
+        use crate::metrics::grouped_rows::RangeAggRow;
+        let carrier = |b: f64| RangeAggRow {
+            gid: vec![(String::new(), "built".to_string())],
+            gi: 5,
+            agg: Some(b),
+        };
+        let data = |gi: u32| RangeAggRow {
+            gid: vec![("i".to_string(), "a".to_string())],
+            gi,
+            agg: Some(1.5),
+        };
+        // (a)
+        let mut rows = RangeRows::default();
+        for row in [
+            data(0),
+            carrier(7_200_000.),
+            data(1),
+            carrier(3_600_000.),
+            data(2),
+        ] {
+            rows.push_plain(row);
+        }
+        assert_eq!(rows.built(), Some(3_600_000), "(a) the least carrier");
+        assert_eq!(rows.cells.len(), 3, "(a) the data rows alone are cells");
+        assert_eq!(
+            (rows.histograms(), rows.hist_n(), rows.matched()),
+            (0.0, 0.0, false),
+            "(a) a carrier is no count"
+        );
+        assert_eq!(rows.keys.len(), 1, "(a) one group, the data rows'");
+        // (b)
+        let mut none = RangeRows::default();
+        none.push_plain(data(0));
+        assert_eq!(none.built(), None, "(b) no carrier, no point");
+        // (c)
+        assert_eq!(observed(None, 1_000), 1_000, "(c) no run row: lo");
+        assert_eq!(
+            observed(Some(5_000), 1_000),
+            5_000,
+            "(c) the carrier's point"
         );
     }
 }

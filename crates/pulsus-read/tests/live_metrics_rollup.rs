@@ -8529,6 +8529,7 @@ fn t1_render(
                 shard: "1",
                 shards: 1,
             }),
+            markers_hi: window.1,
         }),
     };
     level_aggregate_fetch(

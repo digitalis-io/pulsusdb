@@ -883,7 +883,7 @@ mod tests {
     /// **T64b-1** (issue #989 step 6.4b): the window rule on the walk. Each
     /// altered C1 `t2` statement whose read lost a bound is refused as
     /// `Window` at that read's `FROM`; the two-window merged read intact
-    /// passes; join_aggregate_statements.txt:201's section reports no
+    /// passes; join_aggregate_statements.txt:197's section reports no
     /// `Window` breach as written and passes with the tenant supplied on
     /// its hand-written lookups.
     #[test]
@@ -1054,7 +1054,7 @@ mod tests {
                 failures.push(format!("{name}: {got:?}, want {want:?}"));
             }
         }
-        // join_aggregate_statements.txt:201's section, tenant '': its
+        // join_aggregate_statements.txt:197's section, tenant '': its
         // hand-written lookups carry no tenant, so the walk may refuse it
         // for tenancy, never for a window; with the tenant supplied where
         // production writes it, it passes.

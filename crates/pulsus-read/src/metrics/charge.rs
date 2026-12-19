@@ -310,10 +310,15 @@ impl Metered for KeyedAggRow {
     type Class = super::grouped::KeyedClass;
     fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::KeyedClass, ReadError> {
         match meter.rule {
-            // A key row, as a label row, is not charged.
+            // A key row, as a label row, is not charged; nor is the
+            // carrier (P3-cut).
             ChargeRule::KeyedValues => {
+                use super::grouped::KeyedClass;
                 let class = super::grouped::keyed_class(self);
-                if class != super::grouped::KeyedClass::Key {
+                if !matches!(
+                    class,
+                    KeyedClass::Key | KeyedClass::Plain(super::grouped::RangeClass::Built(_))
+                ) {
                     meter
                         .budget
                         .charge_one()
@@ -331,13 +336,16 @@ impl Metered for RangeAggRow {
     fn take(&self, meter: &mut Meter<'_>) -> Result<super::grouped::RangeClass, ReadError> {
         use super::grouped::{RangeClass, range_class};
         match meter.rule {
-            // The base charges before it looks at the key.
+            // Every row but the carrier (P3-cut), which no evaluator reads.
             ChargeRule::Every => {
-                meter
-                    .budget
-                    .charge_one()
-                    .map_err(ReadError::QueryTooBroad)?;
-                Ok(range_class(self))
+                let class = range_class(self);
+                if !matches!(class, RangeClass::Built(_)) {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
+                }
+                Ok(class)
             }
             // Statement R's range rows: each data row once; the histogram
             // count once both sentinels are in, and only when
@@ -368,6 +376,7 @@ impl Metered for RangeAggRow {
                             meter.hist_waiting = true;
                         }
                     }
+                    RangeClass::Built(_) => {}
                     _ => meter
                         .budget
                         .charge_one()
@@ -671,6 +680,8 @@ mod tests {
             "routed_is_hist_n",
             "keyed_class",
             "range_class",
+            // P3-cut: the one reading of a key, under both classifiers.
+            "class_of_key",
             "paired_is_hist",
         ];
         let tests = [
@@ -681,6 +692,8 @@ mod tests {
             "is_histogram_sentinel(",
             "is_hist_n_sentinel(",
             "is_match_sentinel(",
+            // P3-cut: the carrier is classified once, here.
+            "is_built_sentinel(",
         ];
         for (name, lines) in &files {
             let owners = blocks(lines, &fn_named(CLASSIFIERS));
@@ -985,13 +998,17 @@ mod tests {
         let rows = vec![keyed(0), keyed(1), keyed(2)];
         assert_eq!(
             rows.iter().map(keyed_class).collect::<Vec<_>>(),
-            vec![KeyedClass::Cell, KeyedClass::Plain, KeyedClass::Key]
+            vec![
+                KeyedClass::Cell,
+                KeyedClass::Plain(RangeClass::HistNSentinel),
+                KeyedClass::Key
+            ]
         );
         assert_eq!(
             takes(ChargeRule::KeyedValues, &rows),
             vec![
                 (KeyedClass::Cell, 1),
-                (KeyedClass::Plain, 1),
+                (KeyedClass::Plain(RangeClass::HistNSentinel), 1),
                 (KeyedClass::Key, 0)
             ]
         );
@@ -1049,6 +1066,35 @@ mod tests {
             [0, 0]
         );
         assert_eq!(units(vec![range(None, 5.0)]), [1]);
+        // T-Pcut-7: a level statement's carrier row is never charged, under
+        // either rule a level statement's rows are read by; its data rows
+        // are, as before.
+        let carried = vec![
+            range(None, 5.0),
+            range(Some("built"), 9.0e6),
+            range(None, 6.0),
+        ];
+        assert_eq!(
+            takes(ChargeRule::Every, &carried)
+                .into_iter()
+                .map(|(_, n)| n)
+                .collect::<Vec<_>>(),
+            [1, 0, 1],
+            "T-Pcut-7: the carrier is uncharged under Every"
+        );
+        let mut keyed_carrier = keyed(1);
+        keyed_carrier.gid = vec![(String::new(), "built".to_string())];
+        assert_eq!(
+            takes(
+                ChargeRule::KeyedValues,
+                &[keyed(0), keyed_carrier, keyed(0)]
+            )
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>(),
+            [1, 0, 1],
+            "T-Pcut-7: the keyed carrier is uncharged"
+        );
         // The merged read: nothing in the drain; each copy by its charger.
         let paired = PairedSampleRow {
             arm: 3,

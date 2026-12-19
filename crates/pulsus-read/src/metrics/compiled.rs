@@ -985,7 +985,8 @@ pub(crate) mod tests {
     /// statement R's runs carry the grid's point count in their charge rule,
     /// set in `stage_mem_push`; step 6.3a: bound by `render::grouped_by_mem`.
     const POINT_LINES: &[&str] = &[
-        "metrics/exec.rs: built: (node.grid().points > 1).then(|| {",
+        // P3-cut: the one owner of a node's built-point decision.
+        "metrics/exec.rs: node.grid().points > 1",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/render/mod.rs: grid_n: grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
