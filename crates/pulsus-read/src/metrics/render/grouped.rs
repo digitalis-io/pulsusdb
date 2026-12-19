@@ -328,8 +328,9 @@ fn run_body(
     );
     // P4r: a range statement of one member a group answers each group from
     // its readings.
-    // Stub (tests commit): the form is not read; today's text.
-    let _ = (form, per_series_body);
+    if !instant && form == RunForm::PerSeries {
+        return (per_series_body(&samples, op, upper_incl_ms), flags);
+    }
     let coverage = if instant {
         let (count, index, keep) = match decl {
             Some(d) => (

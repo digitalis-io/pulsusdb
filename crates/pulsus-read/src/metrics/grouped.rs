@@ -126,9 +126,11 @@ impl RunForm {
     /// The one decision of a run statement's form: `PerSeries` when every
     /// one of `groups` holds exactly one of `members`.
     pub fn of(members: usize, groups: usize) -> Self {
-        // Stub (tests commit): always today's form.
-        let _ = (members, groups);
-        RunForm::PerPoint
+        if members > 0 && members == groups {
+            RunForm::PerSeries
+        } else {
+            RunForm::PerPoint
+        }
     }
 }
 
