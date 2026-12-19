@@ -164,8 +164,8 @@ SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64(1793299800000)) AS built FROM (
 SELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
-    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0 OR fingerprint = 0)) AS e,
-  if(fingerprint = 0, if(length(maxMap([shard], [t_end]).1) < 2, toInt64(1793299800000), arrayMin(maxMap([shard], [t_end]).2)), NULL) AS b0
+    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e,
+  if(length(maxMapIf([shard], [t_end], fingerprint = 0).1) < 2, toInt64(1793299800000), arrayMin(maxMapIf([shard], [t_end], fingerprint = 0).2)) AS b0
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32(_shard_num) AS shard
   FROM metric_samples_60s

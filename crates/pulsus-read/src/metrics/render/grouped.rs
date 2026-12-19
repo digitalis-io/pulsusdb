@@ -1082,10 +1082,14 @@ pub const BUILT_SENTINEL_KEY: &str = "CAST([('', 'built')], 'Array(Tuple(String,
 
 /// P3-cut: [`super::super::rollup::built_point`]'s rule over one scan's run
 /// rows: each `shard`'s newest `time`, the least over `shards` shards, `lo`
-/// when a shard has none. The only built-point text.
+/// when a shard has none. The only built-point text. Its aggregate takes the
+/// run rows' group alone (`-If`, fingerprint 0), so the data rows feed it
+/// nothing (over every row, `maxMap` cost a level node about 5 % of its
+/// query CPU on dev), and a data group's value is `lo`, which the scan's
+/// `max(b0) OVER ()` never prefers to the run rows' point.
 pub fn built_point_sql(shard: &str, time: &str, shards: u32, lo: i64) -> String {
     format!(
-        "if(length(maxMap([{shard}], [{time}]).1) < {shards}, toInt64({lo}), arrayMin(maxMap([{shard}], [{time}]).2))"
+        "if(length(maxMapIf([{shard}], [{time}], fingerprint = 0).1) < {shards}, toInt64({lo}), arrayMin(maxMapIf([{shard}], [{time}], fingerprint = 0).2))"
     )
 }
 
@@ -1295,16 +1299,10 @@ fn level_scan(
     let lit = TenantLit::of(tenant);
     let r = table_read(level.table, None, &lit);
     let filter = member(Col::Fp, series.set()).global();
-    // P3-cut: with a built point the run rows' group is kept, its carrier.
-    let keep = if level.built.is_some() {
-        "t_last > 0 OR fingerprint = 0"
-    } else {
-        "t_last > 0"
-    };
     let e = format!(
         "arraySort(groupArrayIf((t_end, t_last, last, inc,
     toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),
-    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), {keep})) AS e"
+    toUInt32(if(t_end <= grid_start - {range}, 0, least(intDiv(t_end - (grid_start - {range}) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e"
     );
     // Issue #836: the scan also returns the level's run rows overlapping the
     // fetch window, so the replica answering a shard's rows answers its
@@ -1319,7 +1317,7 @@ fn level_scan(
                 "SELECT fingerprint, e, built FROM (
 SELECT fingerprint, e, ifNull(max(b0) OVER (), toInt64({lo})) AS built FROM (
 SELECT fingerprint, {e},
-  if(fingerprint = 0, {point}, NULL) AS b0
+  {point} AS b0
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
   FROM {from}
