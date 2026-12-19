@@ -5768,3 +5768,757 @@ async fn t_p4e_8_the_default_engine_pushes() {
     drop_database(&f.bootstrap, &f.db).await;
     assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
 }
+
+// ----------------------------------------------------------------- P4c
+//
+// Issue #989 step P4c (plan-P4c): a range join whose sides are all listed
+// level sides is not counted, and is pushed when its statement fits. Two
+// databases with C2's data and the wide fixture (4,000 series of
+// `w904_total`, ten labels each, 60 s) beside it: `wide`, levels built to
+// the end; `lag`, its 60 s level built to 48 minutes before the end. Each
+// case runs in both tenants; its record line is `db case tenant budget
+// status charge statements series digest stages lag rows bytes`: the
+// digest is the first 16 hex digits of the sha256 of the answer, `lag` each
+// statement's `max_replica_delay_for_distributed_queries` (`-` where it is
+// not sent), sorted, and `rows`/`bytes` the request's `read_rows` and
+// `read_bytes` summed from `query_log`. The expected lines are main's, in
+// `golden/promql_compiler/p4c_answers.tsv`, written by
+// `regenerate_p4c_lines` on the tests-first commit's build, whose count and
+// `cannot_fit` are main's, and never from the run under test.
+
+/// The database a P4c case reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum P4Db {
+    Wide,
+    Lag,
+}
+
+/// The label cache a P4c case reads: the 16-day one, or one over `hours`
+/// whose one pass is taken as if a minute after the anchor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum P4Cache {
+    Warm,
+    Over(i64),
+}
+
+struct P4Case {
+    id: &'static str,
+    q: &'static str,
+    db: P4Db,
+    cache: P4Cache,
+    instant: bool,
+    /// The sample caps it runs at besides none.
+    budgets: &'static [u64],
+}
+
+/// What one run gave.
+#[derive(Default)]
+struct P4Out {
+    status: String,
+    charge: u64,
+    statements: usize,
+    series: usize,
+    digest: String,
+    stages: String,
+    /// Each statement's lag setting, sorted.
+    lag: Vec<String>,
+    /// Each statement's kept settings (`CC_SETTINGS`), in sent order.
+    settings: Vec<String>,
+    /// The explained run's `series_resolution` stages, `cache N` for one
+    /// the label cache answered with N series and `lookup` for one that
+    /// names a lookup statement.
+    resolution: Vec<String>,
+    rows: u64,
+    bytes: u64,
+}
+
+const P4_RANGE_MIN: i64 = 345;
+
+/// P4c's cases (plan-P4c §3.1, §3.3, §3.5).
+fn p4_cases() -> Vec<P4Case> {
+    use P4Cache::{Over, Warm};
+    use P4Db::{Lag, Wide};
+    let c = |id, q, db, cache, instant, budgets| P4Case {
+        id,
+        q,
+        db,
+        cache,
+        instant,
+        budgets,
+    };
+    vec![
+        c("jw", P4_JW, Wide, Warm, false, &[348, 347]),
+        c(
+            "jwb",
+            "sum by (k1) (rate(w904_total[5m]) / rate(w904_total[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c(
+            "jwm",
+            "sum(rate(w904_total[5m]) / on(instance) rate(w904_total[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c(
+            "jwgt",
+            "sum(rate(w904_total[5m]) > rate(w904_total[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c("jwor", P4_JWOR, Wide, Warm, false, &[]),
+        c(
+            "jwh",
+            "sum(rate(w904_total[5m]) / rate(h[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c(
+            "jwhs",
+            "sum(rate(w904_total[5m]) / rate(w904_total[5m])) + count(last_over_time(h[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c(
+            "jwmix",
+            "sum(rate(w904_total[5m]) / irate(w904_total[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c("jll", P4_JLL, Wide, Warm, false, &[348, 347]),
+        c("jlk", P4_JLL, Wide, Over(10), false, &[]),
+        c("jkk", P4_JLL, Wide, Over(1), false, &[]),
+        c(
+            "jlr",
+            "sum(rate(w904_total[3h]) / irate(w904_total[5m]))",
+            Wide,
+            Warm,
+            false,
+            &[],
+        ),
+        c("jw", P4_JW, Lag, Warm, false, &[300, 299]),
+        c("jwor", P4_JWOR, Lag, Warm, false, &[300, 299]),
+        c("ilk", P4_JLL, Lag, Over(4), true, &[]),
+    ]
+}
+
+const P4_JW: &str = "sum(rate(w904_total[5m]) / rate(w904_total[5m]))";
+const P4_JWOR: &str = "sum(rate(w904_total[5m]) / rate(w904_total[5m])) or vector(0)";
+const P4_JLL: &str = "sum(rate(w904_total[3h]) / rate(w904_total[6h]))";
+
+/// The two databases, built once per run of the binary.
+struct P4Dbs {
+    end: i64,
+    wide: Fixture,
+    lag: Fixture,
+}
+
+/// One database: C2's data and the wide fixture, its sample rows checked.
+async fn p4_land(name: &str, end: i64) -> Fixture {
+    let f = cc_database(&pulsus_testkit::test_db(name), end).await;
+    let c2 = cc_land(&f).await;
+    let wide = cc_land_wide(&f).await;
+    cc_check_rows(&f, [c2[0] + wide[0], c2[1] + wide[1]]).await;
+    // The raw samples merged into one part a partition, so a raw read's
+    // `read_rows` is the same whenever the fixture is built (T-P4c-9).
+    for node in [&f.shard1, &f.shard2] {
+        exec(
+            node,
+            &format!("OPTIMIZE TABLE {}.metric_samples FINAL", f.db),
+        )
+        .await;
+    }
+    exec(
+        &f.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples", f.db),
+    )
+    .await;
+    f
+}
+
+/// Both databases, their levels' newest run ends asserted.
+async fn p4_databases() -> P4Dbs {
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let wide = p4_land("pulsus_read_it_p4c_wide", end).await;
+    cc_levels(&wide).await;
+    let lag = p4_land("pulsus_read_it_p4c_lag", end).await;
+    build_level_to(&lag, end - 48 * MIN).await;
+    for node in [&lag.shard1, &lag.shard2] {
+        until_idle_on(node, &lag.db, 720).await;
+    }
+    exec(
+        &lag.shard1b,
+        &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", lag.db),
+    )
+    .await;
+    assert_eq!(pc_newest_run(&wide, 60).await, [end; 2], "wide 60 s");
+    assert_eq!(
+        pc_newest_run(&lag, 60).await,
+        [end - 48 * MIN; 2],
+        "lag 60 s built to 48 minutes before the end"
+    );
+    P4Dbs { end, wide, lag }
+}
+
+/// The request's `read_rows` and `read_bytes`, summed over its statements.
+async fn p4_reads(f: &Fixture, comment: &str) -> (u64, u64) {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Reads {
+        rows: u64,
+        bytes: u64,
+    }
+    let sql = format!(
+        "SELECT toUInt64(sum(read_rows)) AS rows, toUInt64(sum(read_bytes)) AS bytes \
+         FROM system.query_log \
+         WHERE type = 'QueryFinish' AND is_initial_query AND log_comment = '{comment}'"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<Reads>(&sql, &QuerySettings::new())
+        .await
+        .expect("query_log");
+    let r = stream.next().await.expect("one row").expect("decode");
+    (r.rows, r.bytes)
+}
+
+/// One run of `case` in `org` under the sample cap `budget` when given;
+/// without one, also its explained run's stages.
+async fn p4_run(
+    dbs: &P4Dbs,
+    caches: &std::collections::HashMap<(bool, Option<i64>), Arc<LabelCache>>,
+    slots: &[Arc<LevelSlot>; 2],
+    case: &P4Case,
+    org: &str,
+    budget: Option<u64>,
+) -> P4Out {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let lag = case.db == P4Db::Lag;
+    let f = if lag { &dbs.lag } else { &dbs.wide };
+    let slot = &slots[lag as usize];
+    let cache = &caches[&(
+        lag,
+        match case.cache {
+            P4Cache::Warm => None,
+            P4Cache::Over(h) => Some(h),
+        },
+    )];
+    let comment = format!(
+        "{}_p4c_{}_{}_{}",
+        f.db,
+        case.id,
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let mut cfg = engine_config(&f.db);
+    if let Some(c) = budget {
+        cfg.max_samples = c;
+    }
+    let engine = |comment: String| {
+        let cache = Arc::clone(cache);
+        let slot = Arc::clone(slot);
+        let db = f.db.clone();
+        let cfg = cfg.clone();
+        async move {
+            MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment)
+        }
+    };
+    let expr = parse(case.q).expect("parses");
+    let t = cc_tenant(org);
+    let p = if case.instant {
+        cc_instant(dbs.end)
+    } else {
+        cc_range(dbs.end, P4_RANGE_MIN * MIN, MIN)
+    };
+    let answered = engine(comment.clone())
+        .await
+        .query_with_facts(&t, &expr, &p)
+        .await;
+    let mut out = P4Out::default();
+    match &answered {
+        Ok((r, ann, facts)) => {
+            use sha2::Digest;
+            let (variant, series) = cc_series(r, &p);
+            let text = format!(
+                "{variant}\n{}\n{:?}",
+                series.join("\n"),
+                ann.as_strings(case.q, 10, 10)
+            );
+            let hex: String = sha2::Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            out.status = "ok".to_string();
+            out.charge = facts.charged_samples;
+            out.series = series.len();
+            out.digest = hex[..16].to_string();
+        }
+        Err(e) => {
+            let e = format!("{e:?}");
+            out.status = match e.find("MetricSamples") {
+                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {e}"),
+            };
+            out.digest = "-".to_string();
+        }
+    }
+    let sent = cc_sent(f, &comment).await;
+    out.statements = sent.len();
+    out.settings = sent.iter().map(|(_, s)| s.clone()).collect();
+    out.lag = out
+        .settings
+        .iter()
+        .map(|s| {
+            s.split(',')
+                .find_map(|kv| kv.strip_prefix("max_replica_delay_for_distributed_queries="))
+                .unwrap_or("-")
+                .to_string()
+        })
+        .collect();
+    out.lag.sort();
+    (out.rows, out.bytes) = p4_reads(f, &comment).await;
+    if budget.is_none() {
+        let (_, _, e) = engine(format!("{comment}_e"))
+            .await
+            .query_explained(&t, &expr, &p)
+            .await
+            .expect("the explained run answers");
+        out.stages = e
+            .stages
+            .iter()
+            .map(|s| {
+                if s.name == "pushed_aggregate" && s.sql.starts_with("declined: ") {
+                    format!("pushed_aggregate[{}]", s.sql)
+                } else {
+                    s.name.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        out.resolution = e
+            .stages
+            .iter()
+            .filter(|s| s.name == "series_resolution")
+            .map(|s| {
+                let text = format!("{} {}", s.sql, s.note.clone().unwrap_or_default());
+                match text.find("label cache: ") {
+                    Some(i) => format!("cache {}", text[i + 13..].split(' ').next().unwrap_or("")),
+                    None if text.contains("SELECT") => "lookup".to_string(),
+                    None => "other".to_string(),
+                }
+            })
+            .collect();
+    }
+    out
+}
+
+fn p4_key(db: P4Db, id: &str, org: &str, budget: Option<u64>) -> String {
+    let db = match db {
+        P4Db::Wide => "wide",
+        P4Db::Lag => "lag",
+    };
+    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("{db}\t{id}\t'{org}'\t{b}")
+}
+
+/// One record line: the key, then the run's fields.
+fn p4_line(key: &str, o: &P4Out) -> String {
+    format!(
+        "{key}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        o.status,
+        o.charge,
+        o.statements,
+        o.series,
+        o.digest,
+        o.stages,
+        o.lag.join(","),
+        o.resolution.join(","),
+        o.rows,
+        o.bytes
+    )
+}
+
+/// Every case's runs, keyed by [`p4_key`].
+async fn p4_record() -> std::collections::BTreeMap<String, P4Out> {
+    let dbs = p4_databases().await;
+    let slots = [cc_slot(&dbs.wide).await, cc_slot(&dbs.lag).await];
+    let mut caches = std::collections::HashMap::new();
+    for case in p4_cases() {
+        let lag = case.db == P4Db::Lag;
+        let f = if lag { &dbs.lag } else { &dbs.wide };
+        let key = match case.cache {
+            P4Cache::Warm => (lag, None),
+            P4Cache::Over(h) => (lag, Some(h)),
+        };
+        if let std::collections::hash_map::Entry::Vacant(slot) = caches.entry(key) {
+            slot.insert(match key.1 {
+                None => cc_cache(f, 16 * 24 * HOUR).await,
+                Some(h) => cc_cache_at(f, h * HOUR, dbs.end + MIN).await,
+            });
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for case in p4_cases() {
+        for org in CC_TENANTS {
+            let o = p4_run(&dbs, &caches, &slots, &case, org, None).await;
+            out.insert(p4_key(case.db, case.id, org, None), o);
+            for b in case.budgets {
+                let o = p4_run(&dbs, &caches, &slots, &case, org, Some(*b)).await;
+                out.insert(p4_key(case.db, case.id, org, Some(*b)), o);
+            }
+        }
+    }
+    drop_database(&dbs.wide.bootstrap, &dbs.wide.db).await;
+    drop_database(&dbs.lag.bootstrap, &dbs.lag.db).await;
+    out
+}
+
+static P4_RECORD: tokio::sync::OnceCell<std::collections::BTreeMap<String, P4Out>> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p4_subject() -> &'static std::collections::BTreeMap<String, P4Out> {
+    P4_RECORD.get_or_init(p4_record).await
+}
+
+/// The committed main lines, by key; each value the line's fields after
+/// the key.
+fn p4_golden() -> std::collections::BTreeMap<String, Vec<String>> {
+    include_str!("golden/promql_compiler/p4c_answers.tsv")
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            (
+                f[..4].join("\t"),
+                f[4..].iter().map(|s| s.to_string()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// A golden line's fields, by name.
+const P4_FIELDS: [&str; 10] = [
+    "status",
+    "charge",
+    "statements",
+    "series",
+    "digest",
+    "stages",
+    "lag",
+    "resolution",
+    "rows",
+    "bytes",
+];
+
+fn p4_main(key: &str, field: &str) -> String {
+    let g = p4_golden();
+    let line = g
+        .get(key)
+        .unwrap_or_else(|| panic!("p4c_answers.tsv holds no line {key}"));
+    let i = P4_FIELDS.iter().position(|f| *f == field).expect("a field");
+    line[i].clone()
+}
+
+/// The answer, as main's committed line: status, series and digest.
+fn p4_answer_is_mains(key: &str, o: &P4Out, failures: &mut Vec<String>) {
+    for (field, have) in [
+        ("status", o.status.clone()),
+        ("series", o.series.to_string()),
+        ("digest", o.digest.clone()),
+    ] {
+        let want = p4_main(key, field);
+        if have != want {
+            failures.push(format!("{key}: {field} {have}, main's {want}"));
+        }
+    }
+}
+
+/// The run's route as main's committed line: charge, statements, stages
+/// and lag settings.
+fn p4_route_is_mains(key: &str, o: &P4Out, failures: &mut Vec<String>) {
+    for (field, have) in [
+        ("charge", o.charge.to_string()),
+        ("statements", o.statements.to_string()),
+        ("stages", o.stages.clone()),
+        ("lag", o.lag.join(",")),
+    ] {
+        let want = p4_main(key, field);
+        if have != want {
+            failures.push(format!("{key}: {field} {have}, main's {want}"));
+        }
+    }
+}
+
+fn p4_get<'a>(rec: &'a std::collections::BTreeMap<String, P4Out>, key: &str) -> &'a P4Out {
+    rec.get(key).unwrap_or_else(|| panic!("no run {key}"))
+}
+
+fn p4_report(what: &str, failures: Vec<String>) {
+    assert!(failures.is_empty(), "{what}:\n{}", failures.join("\n"));
+}
+
+/// **T-P4c-1**: jw, jwb, jwm, jwgt and jwor, both tenants: main's answers;
+/// the plan's §3.1 charge and one statement; no `SplitListedMembers`
+/// decline; the node carries the lag guard, `distributed_product_mode`
+/// and the join algorithm.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_1_a_listed_level_join_is_pushed() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for (id, charge) in [
+        ("jw", 348),
+        ("jwb", 1_040),
+        ("jwm", 348),
+        ("jwgt", 2),
+        ("jwor", 348),
+    ] {
+        for org in CC_TENANTS {
+            let key = p4_key(P4Db::Wide, id, org, None);
+            let o = p4_get(rec, &key);
+            p4_answer_is_mains(&key, o, &mut failures);
+            if (o.charge, o.statements) != (charge, 1) {
+                failures.push(format!(
+                    "{key}: charge {} in {} statements, want {charge} in 1",
+                    o.charge, o.statements
+                ));
+            }
+            let pushed = o.stages.split(',').any(|s| s == "pushed_aggregate");
+            if o.stages.contains("SplitListedMembers") || !pushed {
+                failures.push(format!("{key}: stages {}", o.stages));
+            }
+            for want in [
+                "max_replica_delay_for_distributed_queries=5",
+                "distributed_product_mode=local",
+                "join_algorithm=hash",
+            ] {
+                if !o.settings.iter().all(|s| s.split(',').any(|kv| kv == want)) {
+                    failures.push(format!("{key}: {want} missing from {:?}", o.settings));
+                }
+            }
+        }
+    }
+    p4_report("T-P4c-1", failures);
+}
+
+/// **T-P4c-2**: jw and jll answer at a sample cap of 348 and refuse at 347.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_2_the_refusal_moves_with_the_charge() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for id in ["jw", "jll"] {
+        for org in CC_TENANTS {
+            for (b, want) in [(348, "ok"), (347, "MetricSamples { cap: 347 }")] {
+                let key = p4_key(P4Db::Wide, id, org, Some(b));
+                let have = &p4_get(rec, &key).status;
+                if have != want {
+                    failures.push(format!("{key}: {have}, want {want}"));
+                }
+            }
+        }
+    }
+    p4_report("T-P4c-2", failures);
+}
+
+/// **T-P4c-7**: with the 60 s level 48 minutes behind, `jw` and `jw or
+/// vector(0)` answer main's lines (no point after the built point), at a
+/// sample cap of 300, and refuse at 299.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_7_a_pushed_join_is_cut_at_the_built_point() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for id in ["jw", "jwor"] {
+        for org in CC_TENANTS {
+            let key = p4_key(P4Db::Lag, id, org, None);
+            p4_answer_is_mains(&key, p4_get(rec, &key), &mut failures);
+            for (b, want) in [(300, "ok"), (299, "MetricSamples { cap: 299 }")] {
+                let key = p4_key(P4Db::Lag, id, org, Some(b));
+                let have = &p4_get(rec, &key).status;
+                if have != want {
+                    failures.push(format!("{key}: {have}, want {want}"));
+                }
+            }
+        }
+    }
+    p4_report("T-P4c-7", failures);
+}
+
+/// **T-P4c-9**: jwmix, a raw side, keeps the count: main's decline, two
+/// statements, charge 2,840,000 and answer; its `read_rows` and
+/// `read_bytes` main's within the fixture's run-to-run spread (plan-P4c
+/// §5: 8,640 rows; bytes within 1 %).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_9_a_raw_side_keeps_the_count() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let key = p4_key(P4Db::Wide, "jwmix", org, None);
+        let o = p4_get(rec, &key);
+        p4_answer_is_mains(&key, o, &mut failures);
+        p4_route_is_mains(&key, o, &mut failures);
+        if !o
+            .stages
+            .contains("pushed_aggregate[declined: SplitListedMembers]")
+            || (o.charge, o.statements) != (2_840_000, 2)
+        {
+            failures.push(format!(
+                "{key}: {} in {} statements, stages {}",
+                o.charge, o.statements, o.stages
+            ));
+        }
+        let rows: u64 = p4_main(&key, "rows").parse().expect("rows");
+        let bytes: u64 = p4_main(&key, "bytes").parse().expect("bytes");
+        if o.rows.abs_diff(rows) > 8_640 || o.bytes.abs_diff(bytes) > bytes / 100 {
+            failures.push(format!(
+                "{key}: read {} rows, {} bytes; main {rows}, {bytes}",
+                o.rows, o.bytes
+            ));
+        }
+    }
+    p4_report("T-P4c-9", failures);
+}
+
+/// **T-P4c-11**: native histograms in the join. jwh declines
+/// `HistogramSamples` and reads its fallbacks; jwhs's kept join is removed
+/// and its sides read again raw. §3.3's charges and statement counts,
+/// main's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_11_a_histogram_takes_todays_continuation() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for (id, charge, statements) in [("jwh", 1_421_422, 3), ("jwhs", 2_841_422, 4)] {
+        for org in CC_TENANTS {
+            let key = p4_key(P4Db::Wide, id, org, None);
+            let o = p4_get(rec, &key);
+            p4_answer_is_mains(&key, o, &mut failures);
+            if (o.charge, o.statements) != (charge, statements) {
+                failures.push(format!(
+                    "{key}: {} in {} statements, want {charge} in {statements}",
+                    o.charge, o.statements
+                ));
+            }
+            let hist = o
+                .stages
+                .contains("pushed_aggregate[declined: HistogramSamples]");
+            if hist != (id == "jwh") || o.stages.contains("SplitListedMembers") {
+                failures.push(format!("{key}: stages {}", o.stages));
+            }
+        }
+    }
+    p4_report("T-P4c-11", failures);
+}
+
+/// **T-P4c-12** (beside T-Pcut-11): an instant join on the lagging level,
+/// its 6 h side a lookup, keeps main's decline, two routed reads, charge
+/// 1,816,000 and answer, evaluated at the newest built bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_12_an_instant_join_keeps_mains_answer() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let key = p4_key(P4Db::Lag, "ilk", org, None);
+        let o = p4_get(rec, &key);
+        let mut res = o.resolution.clone();
+        res.sort();
+        if res != ["cache 4000", "lookup"] {
+            failures.push(format!("{key}: series resolutions {:?}", o.resolution));
+        }
+        p4_answer_is_mains(&key, o, &mut failures);
+        p4_route_is_mains(&key, o, &mut failures);
+        if !o
+            .stages
+            .contains("pushed_aggregate[declined: SplitListedMembers]")
+            || (o.charge, o.statements) != (1_816_000, 2)
+        {
+            failures.push(format!(
+                "{key}: {} in {} statements, stages {}",
+                o.charge, o.statements, o.stages
+            ));
+        }
+    }
+    p4_report("T-P4c-12", failures);
+}
+
+/// **T-P4c-14**: the lag guard per statement (plan-P4c §3.5): jll's node
+/// keeps it; jlk's listed read keeps it and its lookup read does not; jkk's
+/// node, two lookups, does not; jlr's two reads keep it. jlk, jkk and jlr
+/// are main's route; every answer is main's.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4c_14_each_statement_keeps_mains_lag_settings() {
+    if skipping() {
+        return;
+    }
+    let rec = p4_subject().await;
+    let mut failures = Vec::new();
+    for (id, lag) in [("jll", "5"), ("jlk", "-,5"), ("jkk", "-"), ("jlr", "5,5")] {
+        for org in CC_TENANTS {
+            let key = p4_key(P4Db::Wide, id, org, None);
+            let o = p4_get(rec, &key);
+            p4_answer_is_mains(&key, o, &mut failures);
+            if o.lag.join(",") != lag {
+                failures.push(format!("{key}: lag settings {:?}, want {lag}", o.lag));
+            }
+            if id == "jll" {
+                if (o.charge, o.statements) != (348, 1) {
+                    failures.push(format!(
+                        "{key}: {} in {} statements, want 348 in 1",
+                        o.charge, o.statements
+                    ));
+                }
+            } else {
+                p4_route_is_mains(&key, o, &mut failures);
+            }
+        }
+    }
+    p4_report("T-P4c-14", failures);
+}
+
+/// Prints every P4c line, to commit as `p4c_answers.tsv` from the
+/// tests-first commit's build (main's count and `cannot_fit`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "prints main's lines"]
+async fn regenerate_p4c_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    for (key, o) in p4_subject().await {
+        println!("P4C\t{}", p4_line(key, o));
+    }
+}

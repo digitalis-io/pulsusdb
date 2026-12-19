@@ -1,0 +1,46 @@
+lag	ilk	''	-	ok	1816000	2	1	d1fcf75f6fc30ac4	series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	-,5	cache 4000,lookup	2735429	209046836
+lag	ilk	't2'	-	ok	1816000	2	1	d1fcf75f6fc30ac4	series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	-,5	cache 4000,lookup	2744606	209376927
+lag	jw	''	-	ok	2456000	2	1	6611627f507383e4	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	2699266	207843382
+lag	jw	''	max_samples 299	MetricSamples { cap: 299 }	0	2	0	-		5,5		0	0
+lag	jw	''	max_samples 300	MetricSamples { cap: 300 }	0	2	0	-		5,5		0	0
+lag	jw	't2'	-	ok	2456000	2	1	6611627f507383e4	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	2701562	208020174
+lag	jw	't2'	max_samples 299	MetricSamples { cap: 299 }	0	2	0	-		5,5		0	0
+lag	jw	't2'	max_samples 300	MetricSamples { cap: 300 }	0	2	0	-		5,5		0	0
+lag	jwor	''	-	ok	2456000	2	1	6611627f507383e4	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	2699266	207843382
+lag	jwor	''	max_samples 299	MetricSamples { cap: 299 }	0	2	0	-		5,5		0	0
+lag	jwor	''	max_samples 300	MetricSamples { cap: 300 }	0	2	0	-		5,5		0	0
+lag	jwor	't2'	-	ok	2456000	2	1	6611627f507383e4	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	2701562	208020174
+lag	jwor	't2'	max_samples 299	MetricSamples { cap: 299 }	0	2	0	-		5,5		0	0
+lag	jwor	't2'	max_samples 300	MetricSamples { cap: 300 }	0	2	0	-		5,5		0	0
+wide	jkk	''	-	ok	348	1	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate	-	lookup,lookup	3194506	155174245
+wide	jkk	't2'	-	ok	348	1	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate	-	lookup,lookup	3216074	155790815
+wide	jlk	''	-	ok	2880000	2	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	-,5	cache 4000,lookup	3149125	240901428
+wide	jlk	't2'	-	ok	2880000	2	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	-,5	cache 4000,lookup	3160546	241404307
+wide	jll	''	-	ok	2880000	2	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jll	''	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
+wide	jll	''	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
+wide	jll	't2'	-	ok	2880000	2	1	64aca5aa3a0cc45e	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
+wide	jll	't2'	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
+wide	jll	't2'	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
+wide	jlr	''	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
+wide	jlr	't2'	-	ok	2860000	2	1	cdae5411956be719	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
+wide	jw	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jw	''	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
+wide	jw	''	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
+wide	jw	't2'	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
+wide	jw	't2'	max_samples 347	MetricSamples { cap: 347 }	0	2	0	-		5,5		0	0
+wide	jw	't2'	max_samples 348	MetricSamples { cap: 348 }	0	2	0	-		5,5		0	0
+wide	jwb	''	-	ok	2840000	2	3	db1b8e816e1c539c	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jwb	't2'	-	ok	2840000	2	3	db1b8e816e1c539c	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
+wide	jwgt	''	-	ok	2840000	2	0	ee7c9cf4e69ae386	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jwgt	't2'	-	ok	2840000	2	0	ee7c9cf4e69ae386	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
+wide	jwh	''	-	ok	1421420	2	0	ee7c9cf4e69ae386	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 1	1892578	62533370
+wide	jwh	't2'	-	ok	1421420	2	0	ee7c9cf4e69ae386	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 1	1902116	62848154
+wide	jwhs	''	-	ok	2841420	3	1	061dd3696b4bef25	rollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece,rollup_piece	5,5,5	cache 4000,cache 4000,cache 1	3774083	124648355
+wide	jwhs	't2'	-	ok	2841420	3	1	061dd3696b4bef25	rollup_lattice,pushed_aggregate[declined: RangeFunction],series_resolution,rollup_route,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece,rollup_piece	5,5,5	cache 4000,cache 4000,cache 1	3793159	125277903
+wide	jwm	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jwm	't2'	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
+wide	jwmix	''	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3440641	182026267
+wide	jwmix	't2'	-	ok	2840000	2	1	88a340bc76688452	series_resolution,rollup_route,series_resolution,pushed_aggregate[declined: SplitListedMembers],rollup_piece	5,5	cache 4000,cache 4000	3452449	182515811
+wide	jwor	''	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3112962	239697974
+wide	jwor	't2'	-	ok	2840000	2	1	e7a7456d3e1f55ec	rollup_lattice,series_resolution,rollup_route,series_resolution,rollup_route,pushed_aggregate[declined: SplitListedMembers],rollup_piece,rollup_piece	5,5	cache 4000,cache 4000	3117502	240047554
