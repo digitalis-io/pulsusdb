@@ -511,7 +511,7 @@ async fn regenerate() {
 #[test]
 fn compiler_baseline_pins_its_files() {
     use sha2::Digest;
-    let files: [(&str, &[u8]); 7] = [
+    let files: [(&str, &[u8]); 8] = [
         (
             "c1.txt",
             include_bytes!("../../tests/golden/promql_compiler/c1.txt"),
@@ -539,6 +539,10 @@ fn compiler_baseline_pins_its_files() {
         (
             "p4r_per_series.txt",
             include_bytes!("../../tests/golden/promql_compiler/p4r_per_series.txt"),
+        ),
+        (
+            "p4r_by_mem.txt",
+            include_bytes!("../../tests/golden/promql_compiler/p4r_by_mem.txt"),
         ),
     ];
     let sums = include_str!("../../tests/golden/promql_compiler/SHA256SUMS");

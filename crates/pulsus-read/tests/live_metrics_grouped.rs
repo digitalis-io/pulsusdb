@@ -2244,9 +2244,28 @@ fn no_tenant() -> pulsus_model::Tenant {
 
 // ---------------------------------------------------------------- P4r
 
-/// One run row as the comparison reads it: `agg` by its bits, `flags` 0
-/// for `count` and `group`, which return none.
-#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+/// A `max` or `min` run row as the statement returns it.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct P4rFlagged {
+    gid: u32,
+    gi_start: u32,
+    gi_end: u32,
+    agg: f64,
+    flags: u8,
+}
+
+/// A `count` or `group` run row as the statement returns it.
+#[derive(Row, serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct P4rCounted {
+    gid: u32,
+    gi_start: u32,
+    gi_end: u32,
+    agg: u32,
+}
+
+/// One run row as the comparison reads it: `agg` by its bits (a count as
+/// its value), `flags` 0 for `count` and `group`, which return none.
+#[derive(Debug, Clone, PartialEq)]
 struct P4rRun {
     gid: u32,
     gi_start: u32,
@@ -2390,25 +2409,46 @@ async fn t_p4r_4_one_member_a_group_returns_todays_rows() {
                     ));
                     continue;
                 }
-                let flags = if matches!(op, GroupedOp::Max | GroupedOp::Min) {
-                    "flags"
-                } else {
-                    "toUInt8(0)"
-                };
+                // Each statement's rows as it returns them, in its own
+                // order: `agg` by its bits, `flags` 0 for `count` and
+                // `group`, which return none.
                 let mut rows = Vec::new();
                 for sql in [&per_series, &per_point] {
-                    let wrapped = format!(
-                        "SELECT gid, gi_start, gi_end, reinterpretAsUInt64(toFloat64(agg)) AS bits, \
-                         {flags} AS flags FROM (\n{sql}\n) ORDER BY gid, gi_start"
-                    );
-                    let mut stream = client
-                        .query_stream::<P4rRun>(&wrapped, &QuerySettings::new())
-                        .await
-                        .unwrap_or_else(|e| panic!("{e}\n{wrapped}"));
-                    let mut got = Vec::new();
-                    while let Some(row) = stream.next().await {
-                        got.push(row.expect("a run row"));
-                    }
+                    let got: Vec<P4rRun> = if matches!(op, GroupedOp::Max | GroupedOp::Min) {
+                        let mut stream = client
+                            .query_stream::<P4rFlagged>(sql, &QuerySettings::new())
+                            .await
+                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+                        let mut got = Vec::new();
+                        while let Some(r) = stream.next().await {
+                            let r = r.expect("a run row");
+                            got.push(P4rRun {
+                                gid: r.gid,
+                                gi_start: r.gi_start,
+                                gi_end: r.gi_end,
+                                bits: r.agg.to_bits(),
+                                flags: r.flags,
+                            });
+                        }
+                        got
+                    } else {
+                        let mut stream = client
+                            .query_stream::<P4rCounted>(sql, &QuerySettings::new())
+                            .await
+                            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+                        let mut got = Vec::new();
+                        while let Some(r) = stream.next().await {
+                            let r = r.expect("a run row");
+                            got.push(P4rRun {
+                                gid: r.gid,
+                                gi_start: r.gi_start,
+                                gi_end: r.gi_end,
+                                bits: u64::from(r.agg),
+                                flags: 0,
+                            });
+                        }
+                        got
+                    };
                     rows.push(got);
                 }
                 compared += 1;
