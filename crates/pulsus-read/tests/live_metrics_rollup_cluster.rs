@@ -5171,8 +5171,8 @@ async fn p3_subject() -> &'static (Vec<P3Line>, Vec<String>) {
 /// compared with the committed base lines by what its case declares: at a
 /// cap read as `Default`, each field but the sent statements equals the
 /// base's `default` line (budget runs: the status); at a `Same` cap and at
-/// `default`, every field equals the base's line at that cap. Every
-/// computed cap equals the base's.
+/// `default`, every field equals the base's line at that cap. Every cap
+/// read as `Default` equals the base's node length.
 fn p3_check(sel: &[(&str, &[&str])], what: &str) {
     let named = |id: &str, cap: &str| {
         sel.iter()
@@ -5221,9 +5221,21 @@ fn p3_check(sel: &[(&str, &[&str])], what: &str) {
             ));
         }
     }
+    // A cap read as `Default` is the base's node length. A cap kept at
+    // `Same` only has to be over the node, and a lookup's or a raw read's
+    // text varies by a few bytes with the clock, so its length is not
+    // compared.
+    let at_default = |id: &str, cap: &str| {
+        cases.iter().any(|c| {
+            c.id == id
+                && c.caps
+                    .iter()
+                    .any(|(k, w)| k.label() == cap && *w == P3Want::Default)
+        })
+    };
     for cap in caps.iter().filter(|c| {
         let f: Vec<&str> = c.split('\t').collect();
-        named(f[1], f[2])
+        named(f[1], f[2]) && at_default(f[1], f[2])
     }) {
         let key: String = cap.rsplitn(2, '\t').last().unwrap_or("").to_string();
         let want = include_str!("golden/promql_compiler/p3b_answers.tsv")
