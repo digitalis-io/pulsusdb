@@ -800,13 +800,14 @@ jobs:
           set +e -uo pipefail
           out=out in=in tag="${GITHUB_REF_NAME:?}" repo="${GITHUB_REPOSITORY:?}"; rc=0
           run="https://github.com/$repo/actions/runs/${GITHUB_RUN_ID:-}"; base="https://github.com/$repo/releases/download/$tag"
-          # the security results among a Release's assets (pulsusdb's packages share the Release), by the
-          # names of the one contract the scans and the report read (ci/security/assets.json)
-          mapfile -t prefixes < <(jq -r '.release_asset_prefixes[]' ci/security/assets.json)
-          mapfile -t suffixes < <(jq -r '.release_asset_suffixes[]' ci/security/assets.json)
-          [ "${#prefixes[@]}" -gt 0 ] || { echo "::error::ci/security/assets.json not read: no security result can be recognised"; exit 1; }
-          ours() { local p; for p in "${prefixes[@]}"; do [[ "$1" == "$p"* ]] && return 0; done
-                   for p in "${suffixes[@]}"; do [[ "$1" == *"$p" ]] && return 0; done; return 1; }
+          # the security results among a Release's assets (pulsusdb's packages share the Release): the names
+          # of the one contract the scans and the report read (ci/security/assets.json), each licence template
+          # with any architecture, and as an archive where it is a directory
+          # --- ours: begin (ci/security/test_scan_scripts.sh runs these lines as they are)
+          mapfile -t globs < <(jq -r '.other_results[], (.ecosystems[][] | gsub("\\{arch\\}"; "*") | ., . + ".tar.gz")' ci/security/assets.json)
+          [ "${#globs[@]}" -gt 0 ] || { echo "::error::ci/security/assets.json not read: no security result can be recognised"; exit 1; }
+          ours() { local g; for g in "${globs[@]}"; do [[ "$1" == $g ]] && return 0; done; return 1; }
+          # --- ours: end
           declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
           from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null

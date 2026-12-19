@@ -9,8 +9,12 @@
 # The workflows are read with yq (on GitHub's Ubuntu runners). Same file in both repositories.
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"; cd "$repo"; bad=0
-inputs="$(ci/security/detect.sh inputs)"
-pins=""; [ -f ci/pins.env ] && pins="$(grep -v '^#' ci/pins.env | cut -d= -f1 | tr '\n' ' ')"
+# the inputs of the shared steps: each discovered, or the test fails (it never checks against nothing)
+inputs="$(ci/security/detect.sh inputs)" && [ -n "$inputs" ] || { echo "FAIL detect.sh inputs gave nothing"; exit 1; }
+pins=""
+if [ -f ci/pins.env ]; then
+  pins="$(grep -v '^#' ci/pins.env | cut -d= -f1 | tr '\n' ' ')"; [ -n "${pins// /}" ] || { echo "FAIL ci/pins.env names no pin"; exit 1; }
+fi
 for wf in .github/workflows/*.yml; do
   yq -o=json "$wf" > "${TMPDIR:-/tmp}/wf.json" || { echo "FAIL $wf: not read"; bad=1; continue; }
   out="$(INPUTS="$inputs" PINS="$pins" WF="$wf" python3 - "${TMPDIR:-/tmp}/wf.json" <<'PY'
@@ -38,9 +42,14 @@ for job, j in (wf.get("jobs") or {}).items():
         if reads and not loaded and u != "./.github/actions/pins":
             print(f"FAIL {name} {job}: reads {', '.join(reads)} before loading the pins (.github/actions/pins)")
     ids = [s.get("id") for s in steps]
-    if "verified" in ids and "files" in ids and ids.index("verified") < ids.index("files"):
-        print(f"FAIL {name} {job}: sets verified before the verified files are stored")
-    if "files" in ids and any((s.get("uses") or "").startswith("actions/download-artifact@") for s in steps if s.get("id") == "files"):
+    outs = j.get("outputs") or {}
+    if "verified" in outs:  # the verified files are stored (id files) before verified is set
+        if "files" not in ids or "verified" not in ids: print(f"FAIL {name} {job}: outputs verified without a files step and a verified step")
+        elif ids.index("verified") < ids.index("files"): print(f"FAIL {name} {job}: sets verified before the verified files are stored")
+    handoff = any("release-files" in (jj.get("outputs") or {}) for jj in (wf.get("jobs") or {}).values())
+    if handoff and any(s.get("name") == "Attach to the Release" for s in steps):  # attached only once downloaded
+        dl = [s for s in steps if s.get("id") == "files" and (s.get("uses") or "").startswith("actions/download-artifact@")]
+        if not dl: print(f"FAIL {name} {job}: attaches to the Release with no download of the verified files (id files)")
         for s in steps:
             if s.get("name") == "Attach to the Release" and "steps.files.outcome == 'success'" not in str(s.get("if", "")):
                 print(f"FAIL {name} {job}: attaches to the Release without the verified files")

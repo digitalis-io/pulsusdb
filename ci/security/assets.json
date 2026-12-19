@@ -1,9 +1,23 @@
 {
-  "_": "The names of the security results, written once: the scan scripts write them, the release report reads them, and publication recognises them on a Release. {arch} is a release target's architecture. Same file in both repositories.",
+  "_": "The names of the security results, written once: the scan scripts write them, the release report reads them, and publication recognises them on a Release (a licence-text directory is attached as NAME.tar.gz). {arch} is a release target's architecture; * in other_results matches any text. Same file in both repositories.",
   "ecosystems": {
-    "rust": { "licence_inventory": "licences.json", "licence_texts": "THIRD-PARTY-LICENSES.md" },
-    "go": { "licence_inventory": "licences-linux-{arch}.csv", "licence_texts": "licence-texts-linux-{arch}" }
+    "rust": {
+      "licence_inventory": "licences.json",
+      "licence_texts": "THIRD-PARTY-LICENSES.md"
+    },
+    "go": {
+      "licence_inventory": "licences-linux-{arch}.csv",
+      "licence_texts": "licence-texts-linux-{arch}"
+    }
   },
-  "release_asset_prefixes": ["sbom-", "grype-", "security-report.", "licences", "licence-texts-", "THIRD-PARTY-LICENSES", "cargo-deny-", "gitleaks", "govulncheck-", "codeql-"],
-  "release_asset_suffixes": [".openvex.json"]
+  "other_results": [
+    "sbom-*",
+    "grype-*",
+    "security-report.*",
+    "cargo-deny-*",
+    "gitleaks*",
+    "govulncheck-*",
+    "codeql-*",
+    "*.openvex.json"
+  ]
 }

@@ -13,7 +13,7 @@ yq '.jobs.security-publish.steps[] | select(.name == "Attach to the Release") | 
 [ -s "$t/publish.sh" ] || no "the publication step could not be read from release.yml"
 # each call publishes to a new Release (no assets) unless KEEP_REMOTE is set (a rerun on the same Release)
 sleep() { :; }; export -f sleep  # the retries' waits
-pub() { rm -f "$t/viewed" "$t/edit-failed" "$t/created"; mkdir -p "$t/run/ci/security"; cp "$repo/ci/security/assets.json" "$t/run/ci/security/"; ln -sfn "$1" "$t/run/out"; ln -sfn "$t/in" "$t/run/in"; [ -n "${KEEP_REMOTE:-}" ] || : > "$t/remote"; rm -f "$t/listed"; (cd "$t/run" && bash "$t/publish.sh"); }
+pub() { rm -f "$t/viewed" "$t/edit-failed" "$t/created"; mkdir -p "$t/run/ci/security"; cp "${ASSETS:-$repo/ci/security/assets.json}" "$t/run/ci/security/assets.json"; ln -sfn "$1" "$t/run/out"; ln -sfn "$t/in" "$t/run/in"; [ -n "${KEEP_REMOTE:-}" ] || : > "$t/remote"; rm -f "$t/listed"; (cd "$t/run" && bash "$t/publish.sh"); }
 # resum DIR FILE...: the bundle's checksum list given each file's new digest (a newer report, not a damaged copy)
 resum() { local d="$1" f x; shift; for f in "$@"; do x="$d/assets/$f"; [ -e "$x" ] || x="$d/$f"
   sed -i "/  $f\$/d" "$d/assets/SECURITY-SHA256SUMS"; echo "$(sha256sum < "$x" | cut -d" " -f1)  $f" >> "$d/assets/SECURITY-SHA256SUMS"; done; }
@@ -366,4 +366,12 @@ KB
   kb; rc=$?
   check "bundle: an attached bundle that verifies this SHA256SUMS is kept, exit 0" '[ $rc = 0 ] && [ ! -e "$t/kb/w/in/release-files/SHA256SUMS.sigstore.json" ]'
 fi
+# publication recognises a result by the contract's own name templates: a template renamed in a copy of
+# assets.json still gets its file into the checksum list
+jq '.ecosystems.go.licence_inventory = "inventory-linux-{arch}.csv"' "$repo/ci/security/assets.json" > "$t/assets-renamed.json"
+echo "m,u,MIT" > "$t/in/security-source/inventory-linux-amd64.csv"
+: > "$t/remote"; : > "$t/gh.log"; ASSETS="$t/assets-renamed.json" GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/no-out3" > "$t/p91.out" 2>&1
+ls_="$t/run/$(awk '/release upload .*SECURITY-SHA256SUMS /{print $5}' "$t/gh.log")"
+check "publish: a renamed licence template's file is still in the checksum list" '[ -f "$ls_" ] && grep -qx "$(sha256sum < "$t/in/security-source/inventory-linux-amd64.csv" | cut -d" " -f1)  inventory-linux-amd64.csv" "$ls_"'
+rm "$t/in/security-source/inventory-linux-amd64.csv"
 rm -rf "$t"; exit $bad
