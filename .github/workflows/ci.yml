@@ -1142,9 +1142,15 @@ jobs:
       # Issue #980 part 3: `read_cache_live`'s S cases compare this build
       # with a main-built `pulsusdb` over one database, and fail when it is
       # missing. The base is the main commit this one is built on (on main
-      # itself, its parent). It is built in the job's own target directory,
-      # so the dependencies the cache holds are reused, and copied out
-      # before the suites rebuild this commit's binary there.
+      # itself, its parent).
+      #
+      # Issue #999: the base is built in its OWN target directory, seeded
+      # with a copy of the restored cache so its dependencies are reused.
+      # Built in the job's target directory, the second checkout's
+      # workspace crates were taken as fresh for this commit: this commit's
+      # `pulsus-model` was never compiled and `pulsus-read` failed on a
+      # method only this commit has. The copy is removed once the binary
+      # is out, and the cache this job saves is `target/`, as before.
       - name: Build the main-built pulsusdb
         run: |
           set -eu
@@ -1152,8 +1158,11 @@ jobs:
           if [ "$base" = "$(git rev-parse HEAD)" ]; then base=$(git rev-parse HEAD^1); fi
           echo "base commit: $base"
           git worktree add --detach "$RUNNER_TEMP/base" "$base"
-          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build -p pulsus-server --bin pulsusdb)
-          cp "$GITHUB_WORKSPACE/target/debug/pulsusdb" "$RUNNER_TEMP/pulsusdb-base"
+          base_target="$RUNNER_TEMP/base-target"
+          if [ -d "$GITHUB_WORKSPACE/target" ]; then cp -a "$GITHUB_WORKSPACE/target" "$base_target"; fi
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$base_target" cargo build -p pulsus-server --bin pulsusdb)
+          cp "$base_target/debug/pulsusdb" "$RUNNER_TEMP/pulsusdb-base"
+          rm -rf "$base_target"
           echo "PULSUS_TEST_BASE_BIN=$RUNNER_TEMP/pulsusdb-base" >> "$GITHUB_ENV"
 
       # Issue #843 part 3: this job's live suites, 4 at a time, from
@@ -1774,6 +1783,13 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
         run: cargo test -p pulsus-clickhouse --test live_read_spread
 
+      # Issue #989 step P3a: a read carrying an ID table as an external
+      # table returns its rows bit-exact, the query at the cap included.
+      - name: A read with an external ID table
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+        run: cargo test -p pulsus-clickhouse --test live_external_tables
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v
@@ -2105,6 +2121,16 @@ jobs:
           PULSUS_TEST_CLICKHOUSE: "1"
           PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
         run: cargo test -p pulsus-read --test live_logs_cluster_discovery
+
+      # Issue #999: a LogQL read over more than 512 streams sends the set as
+      # the external table `_streams`, over split placement, for both tenants:
+      # answers from the fixture's formula, the statement texts, explain, and
+      # the page budgets of both paged reads.
+      - name: Live LogQL stream set as a table (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+          PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
+        run: cargo test -p pulsus-read --test live_logql_stream_table
 
       - name: Tear down the cluster
         if: always()

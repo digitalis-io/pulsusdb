@@ -176,11 +176,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &mp.streams_table,
-                    &sql_literals(&fingerprints),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &mp.streams_table, set)
+                })
+                .sql,
                 None,
             );
         }
@@ -289,30 +288,36 @@ impl LogQlEngine {
             // one. A reduced plan has no sealed column pair, so
             // `metric_source`'s `.expect` would be reachable by an
             // ordinary query if this stayed above the branch.
-            let sql = super::sql::metric_instant(
-                &self.tenant,
-                metric_source(mp),
-                &services,
-                &sql_literals(&fingerprints),
-                super::sql::TimeWindow {
-                    start_ns: mp.start_ns,
-                    end_ns: mp.end_ns,
-                },
-                mp.scan_lower,
-                &lowered.predicates,
-                // Issue #249: this arm runs only when `is_instant`, and an
-                // instant plan is always `RouteChoice::Raw` over
-                // `log_samples` (the rollup decision requires
-                // `QuerySpec::Range`) — so the metadata column always
-                // exists here. Issue #624, part 8: it is read unless no
-                // line's metadata can reach the answer.
-                super::rollup::counting_projection(mp, &meta),
-            );
+            let stmt = over_streams(&fingerprints, |set| {
+                super::sql::metric_instant(
+                    &self.tenant,
+                    metric_source(mp),
+                    &services,
+                    set,
+                    super::sql::TimeWindow {
+                        start_ns: mp.start_ns,
+                        end_ns: mp.end_ns,
+                    },
+                    mp.scan_lower,
+                    &lowered.predicates,
+                    // Issue #249: this arm runs only when `is_instant`, and an
+                    // instant plan is always `RouteChoice::Raw` over
+                    // `log_samples` (the rollup decision requires
+                    // `QuerySpec::Range`) — so the metadata column always
+                    // exists here. Issue #624, part 8: it is read unless no
+                    // line's metadata can reach the answer.
+                    super::rollup::counting_projection(mp, &meta),
+                )
+            });
             if let Some(e) = explain.as_mut() {
-                e.push("metric_read", sql.clone(), Some(mp.routing.reason.clone()));
+                e.push(
+                    "metric_read",
+                    stmt.sql.clone(),
+                    Some(mp.routing.reason.clone()),
+                );
             }
             let mut stream = self
-                .query_stream::<MetricInstantRow>(&sql, &self.budget_settings())
+                .query_statement::<MetricInstantRow>(&stmt, &self.budget_settings())
                 .await?;
             // Issue #249: the server groups by `(fingerprint,
             // structured_metadata)`, so one fingerprint can return N rows.
@@ -415,22 +420,32 @@ impl LogQlEngine {
                     )
                     .await;
             }
-            match bucketed_range_sql(
-                &self.tenant,
-                mp,
-                &services,
-                &fingerprints,
-                &lowered.predicates,
-                self.config.rollup_res_ns,
-                super::rollup::counting_projection(mp, &meta),
-            ) {
-                Ok(sql) => {
-                    let sql = match self.key_route_test.bucketed_statement_max_memory_bytes {
+            match try_over_streams(&fingerprints, |set| {
+                bucketed_range_sql(
+                    &self.tenant,
+                    mp,
+                    &services,
+                    set,
+                    &lowered.predicates,
+                    self.config.rollup_res_ns,
+                    super::rollup::counting_projection(mp, &meta),
+                )
+                // The test hook's suffix is part of the rendered text, so
+                // the table-or-list decision measures it.
+                .map(|sql| {
+                    match self.key_route_test.bucketed_statement_max_memory_bytes {
                         Some(n) => format!("{sql}\nSETTINGS max_memory_usage = {n}"),
                         None => sql,
-                    };
+                    }
+                })
+            }) {
+                Ok(stmt) => {
                     if let Some(e) = explain.as_mut() {
-                        e.push("metric_read", sql.clone(), Some(mp.routing.reason.clone()));
+                        e.push(
+                            "metric_read",
+                            stmt.sql.clone(),
+                            Some(mp.routing.reason.clone()),
+                        );
                     }
                     let groups = PushdownRangeGroups::new(
                         &meta,
@@ -487,10 +502,7 @@ impl LogQlEngine {
                     // until dropped (the `ChRowStream` lease rule), and
                     // today's route issues another query after it.
                     let outcome = {
-                        let sql = escape_query_placeholders(&sql);
-                        if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-                            return Err(ReadError::QueryTooBroad(reason));
-                        }
+                        let sql = prepare_statement(&stmt.sql).map_err(ReadError::QueryTooBroad)?;
                         // Issue #624, part 3a: a `regexp` count's rows carry
                         // its two group-key columns.
                         let regexp = matches!(
@@ -507,8 +519,11 @@ impl LogQlEngine {
                         );
                         if logfmt {
                             match self
-                                .client
-                                .query_stream::<MetricRangeLogfmtRow>(&sql, &self.budget_settings())
+                                .send_statement::<MetricRangeLogfmtRow>(
+                                    &sql,
+                                    stmt.table.as_ref(),
+                                    &self.budget_settings(),
+                                )
                                 .await
                                 .map(RxRows::<MetricRangeBucketRow, _>::Rx)
                             {
@@ -520,8 +535,11 @@ impl LogQlEngine {
                             }
                         } else if json {
                             match self
-                                .client
-                                .query_stream::<MetricRangeJsonRow>(&sql, &self.budget_settings())
+                                .send_statement::<MetricRangeJsonRow>(
+                                    &sql,
+                                    stmt.table.as_ref(),
+                                    &self.budget_settings(),
+                                )
                                 .await
                                 .map(RxRows::<MetricRangeBucketRow, _>::Rx)
                             {
@@ -533,21 +551,21 @@ impl LogQlEngine {
                             }
                         } else {
                             let opened = if regexp {
-                                self.client
-                                    .query_stream::<MetricRangeRegexpRow>(
-                                        &sql,
-                                        &self.budget_settings(),
-                                    )
-                                    .await
-                                    .map(RxRows::<MetricRangeBucketRow, _>::Rx)
+                                self.send_statement::<MetricRangeRegexpRow>(
+                                    &sql,
+                                    stmt.table.as_ref(),
+                                    &self.budget_settings(),
+                                )
+                                .await
+                                .map(RxRows::<MetricRangeBucketRow, _>::Rx)
                             } else {
-                                self.client
-                                    .query_stream::<MetricRangeBucketRow>(
-                                        &sql,
-                                        &self.budget_settings(),
-                                    )
-                                    .await
-                                    .map(RxRows::<_, MetricRangeRegexpRow>::Plain)
+                                self.send_statement::<MetricRangeBucketRow>(
+                                    &sql,
+                                    stmt.table.as_ref(),
+                                    &self.budget_settings(),
+                                )
+                                .await
+                                .map(RxRows::<_, MetricRangeRegexpRow>::Plain)
                             };
                             match opened {
                                 Ok(stream) => fold_bucketed_rows(stream, groups).await?,

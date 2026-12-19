@@ -3,6 +3,7 @@
 //! maintenance statements is encoded in the [`Idempotency`] type rather than
 //! left to prose (issue #3 amendment, Codex finding 3).
 
+use clickhouse::query::QueryTooLongForTables;
 use thiserror::Error;
 
 /// Errors from `pulsus-clickhouse`. Every variant carries enough context
@@ -42,6 +43,11 @@ pub enum ChError {
     /// nothing (`X-Pulsus-Explain: only`). Poison: the request is not run.
     #[error("not sent: explain-only")]
     NotSent,
+    /// Issue #989 step P3a: a read with external tables whose finished
+    /// query is longer than [`crate::TABLE_QUERY_TEXT_MAX`] bytes, refused
+    /// before anything is sent. Poison: the same request is refused again.
+    #[error("query of {len} bytes is too long to send with external tables")]
+    TableQueryTooLong { len: usize },
 }
 
 /// Explicit retryable ClickHouse server error codes (poison otherwise).
@@ -124,11 +130,13 @@ impl ChError {
         match self {
             ChError::Connect(_) | ChError::Io(_) => true,
             ChError::Server { code, .. } => SERVER_FAILURE_CODES.contains(code),
+            // Issue #989 step P3a: refused before sending; no server failed.
             ChError::Timeout(_)
             | ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => false,
+            | ChError::NotSent
+            | ChError::TableQueryTooLong { .. } => false,
         }
     }
 
@@ -140,10 +148,12 @@ impl ChError {
         match self {
             ChError::Connect(_) | ChError::Timeout(_) | ChError::Io(_) => true,
             ChError::Server { code, .. } => RETRYABLE_SERVER_CODES.contains(code),
+            // Issue #989 step P3a: the same request is refused again.
             ChError::Decode(_)
             | ChError::Config(_)
             | ChError::InsertUncertain(_)
-            | ChError::NotSent => false,
+            | ChError::NotSent
+            | ChError::TableQueryTooLong { .. } => false,
         }
     }
 
@@ -245,6 +255,15 @@ impl From<clickhouse::error::Error> for ChError {
             E::Network(inner) => ChError::Io(inner.to_string()),
             E::TimedOut => ChError::Timeout(e.to_string()),
             E::BadResponse(msg) => ChError::server_from_bad_response(msg),
+            // Issue #989 step P3a: a query too long to send with external
+            // tables, recognised by its typed source (vendored patch §8).
+            E::InvalidParams(src) if src.is::<QueryTooLongForTables>() => {
+                ChError::TableQueryTooLong {
+                    len: src
+                        .downcast_ref::<QueryTooLongForTables>()
+                        .map_or(0, |q| q.0),
+                }
+            }
             E::InvalidParams(_)
             | E::Compression(_)
             | E::Decompression(_)
@@ -845,5 +864,26 @@ mod tests {
             parse_exception_code("\u{4}line Code: 158. DB::Exception: past byte 0"),
             None
         );
+    }
+
+    /// T-P3a-8 (issue #989 step P3a): a query too long to send with
+    /// external tables is refused again on a retry and is no server's
+    /// failure; `From` recognises it by its typed source only.
+    #[test]
+    fn a_table_query_too_long_is_poison_and_recognised_by_its_source() {
+        let e = ChError::TableQueryTooLong { len: 1 };
+        assert!(!e.is_retryable(), "not retryable");
+        assert!(!e.is_server_failure(), "not a server failure");
+        let typed = ChError::from(clickhouse::error::Error::InvalidParams(Box::new(
+            clickhouse::query::QueryTooLongForTables(1),
+        )));
+        assert!(
+            matches!(typed, ChError::TableQueryTooLong { len: 1 }),
+            "{typed:?}"
+        );
+        let text = ChError::from(clickhouse::error::Error::InvalidParams(
+            "unbound query argument".into(),
+        ));
+        assert!(matches!(text, ChError::Decode(_)), "{text:?}");
     }
 }

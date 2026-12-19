@@ -809,7 +809,7 @@ async fn run_streams_once(
     let stage2_sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &tables.streams,
-        &sql_literals(&fingerprints),
+        pulsus_read::logql::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
     );
     let meta = hydrate(client, &stage2_sql, &s2_id, dist).await?;
     stages.push(StageRef {
@@ -832,7 +832,7 @@ async fn run_streams_once(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &tables.samples,
         &escaped,
-        &sql_literals(&fingerprints),
+        pulsus_read::logql::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -1276,7 +1276,7 @@ async fn run_metric_shape(
         let stage2_sql = sql::stage2(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             &mp.streams_table,
-            &sql_literals(&fingerprints),
+            pulsus_read::logql::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
         );
         let meta = hydrate(client, &stage2_sql, &s2_id, dist).await?;
         stages.push(StageRef {
@@ -1306,7 +1306,7 @@ async fn run_metric_shape(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             source,
             &services,
-            &sql_literals(&fingerprints),
+            pulsus_read::logql::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
             TimeWindow {
                 start_ns: mp.start_ns,
                 end_ns: mp.end_ns,

@@ -33,11 +33,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &sp.streams_table,
-                    &sql_literals(&fingerprints),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &sp.streams_table, set)
+                })
+                .sql,
                 None,
             );
         }
@@ -55,22 +54,24 @@ impl LogQlEngine {
         // Issue #624, part 3a (D6): the database runs the `regexp` stages
         // over the stored line.
         let rx = rx_column(&compiled)?;
-        let sql = super::sql::stage3_with_rx(
-            &self.tenant,
-            &sp.samples_table,
-            &services,
-            &sql_literals(&fingerprints),
-            super::sql::TimeWindow {
-                start_ns: sp.start_ns,
-                end_ns: sp.end_ns,
-            },
-            &lowered.predicates,
-            sp.direction,
-            scan_limit,
-            rx.as_ref(),
-        );
+        let stmt = over_streams(&fingerprints, |set| {
+            super::sql::stage3_with_rx(
+                &self.tenant,
+                &sp.samples_table,
+                &services,
+                set,
+                super::sql::TimeWindow {
+                    start_ns: sp.start_ns,
+                    end_ns: sp.end_ns,
+                },
+                &lowered.predicates,
+                sp.direction,
+                scan_limit,
+                rx.as_ref(),
+            )
+        });
         if let Some(e) = explain.as_mut() {
-            e.push("stage3_samples", sql.clone(), None);
+            e.push("stage3_samples", stmt.sql.clone(), None);
         }
 
         if compiled.is_line_filter_only() {
@@ -91,7 +92,7 @@ impl LogQlEngine {
             let mut budget = StreamsResultBudget::new();
             let mut groups = FastPathGroups::new_with(opts.categorize_labels);
             let mut stream = self
-                .query_stream::<SampleRow>(&sql, &self.budget_settings())
+                .query_statement::<SampleRow>(&stmt, &self.budget_settings())
                 .await?;
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| {
@@ -141,7 +142,11 @@ impl LogQlEngine {
             // Scoped: the row stream holds its pooled connection until
             // dropped (the `ChRowStream` lease rule).
             let mut stream = self
-                .query_rows::<SampleRow, SampleRxRow>(&sql, &self.budget_settings(), rx.is_some())
+                .query_statement_rows::<SampleRow, SampleRxRow>(
+                    &stmt,
+                    &self.budget_settings(),
+                    rx.is_some(),
+                )
                 .await?;
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| {
@@ -255,10 +260,9 @@ impl LogQlEngine {
             // as a partial result (a later page's positive-cap overflow is
             // handled below; the first-page `spent == 0` case never reaches
             // here). This makes `page_cap` always > 0.
-            if scan_budget_spent(st.spent, budget) {
+            let Some(page_cap) = next_page_cap(st.spent, budget) else {
                 return Ok((acc.into_streams(), true));
-            }
-            let page_cap = budget.saturating_sub(st.spent); // now always > 0
+            };
             let ks_lower = match st.cursor {
                 None => super::sql::KeysetLower::First,
                 Some(c) => super::sql::KeysetLower::After {
@@ -270,18 +274,20 @@ impl LogQlEngine {
                     offset: c.seen,
                 },
             };
-            let sql = super::sql::stage3_keyset_with_rx(
-                &self.tenant,
-                &sp.samples_table,
-                services,
-                &sql_literals(fingerprints),
-                window,
-                ks_lower,
-                sp.direction,
-                &lowered.predicates,
-                st.page_size,
-                rx,
-            );
+            let stmt = over_streams(fingerprints, |set| {
+                super::sql::stage3_keyset_with_rx(
+                    &self.tenant,
+                    &sp.samples_table,
+                    services,
+                    set,
+                    window,
+                    ks_lower,
+                    sp.direction,
+                    &lowered.predicates,
+                    st.page_size,
+                    rx,
+                )
+            });
 
             // Open, then stream-drain one page; `read_bytes` is meaningful
             // only after the drain (wait_end_of_query=1). Scoped so the
@@ -298,8 +304,8 @@ impl LogQlEngine {
             // first-page-vs-later-page branch split unchanged.
             let decision = {
                 let mut stream = match self
-                    .query_rows::<TailSampleRow, TailSampleRxRow>(
-                        &sql,
+                    .query_statement_rows::<TailSampleRow, TailSampleRxRow>(
+                        &stmt,
                         &self.paging_settings(page_cap),
                         rx.is_some(),
                     )

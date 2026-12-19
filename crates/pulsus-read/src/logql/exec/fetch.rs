@@ -1,28 +1,30 @@
 use super::*;
+use clickhouse::query::ExternalTable;
+
+/// The one preparation of a statement's text before it is sent (issues #35
+/// and #999): the placeholder escaping every send needs, then the admission
+/// guard ([`crate::querytext::ensure_query_text_fits`]) against the FINAL,
+/// escaped text, so a `?`-heavy predicate is never undercounted.
+pub(super) fn prepare_statement(sql: &str) -> Result<Cow<'_, str>, TooBroadReason> {
+    let sql = escape_query_placeholders(sql);
+    crate::querytext::ensure_query_text_fits(&sql)?;
+    Ok(sql)
+}
 
 impl LogQlEngine {
-    /// Wraps [`ChClient::query_stream`] with the placeholder-escaping fix
-    /// (see [`escape_query_placeholders`]) every call site in this module
-    /// must apply — centralized here so no future call site can forget it.
-    /// Issue #35: also the guard choke point — [`ensure_query_text_fits`]
-    /// runs against the FINAL text (after doubling, so a `?`-heavy regex
-    /// predicate is never undercounted) before the query ever reaches
-    /// ClickHouse, and a dispatch-time `ChError` is mapped through
-    /// [`map_read_error`] here so call sites no longer need their own
-    /// outer `map_err` (per-row mapping inside the streaming loop is
-    /// unchanged — a `ChRowStream` yields raw `ChError` per row, not
-    /// through this wrapper).
-    pub(super) async fn query_stream<'a, R: ChRow>(
+    /// The one prepare-and-dispatch of every LogQL read (issue #999): the
+    /// text is escaped and admitted by [`prepare_statement`], sent with its
+    /// table if it has one by [`LogQlEngine::send_statement`], and a
+    /// dispatch-time `ChError` is mapped through [`map_read_error`] (per-row
+    /// errors of the returned stream are raw `ChError`, mapped by callers).
+    async fn dispatch<'a, R: ChRow>(
         &'a self,
         sql: &str,
+        table: Option<&ExternalTable>,
         settings: &QuerySettings,
     ) -> Result<ChRowStream<'a, R>, ReadError> {
-        let sql = escape_query_placeholders(sql);
-        if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
-            return Err(ReadError::QueryTooBroad(reason));
-        }
-        self.client
-            .query_stream::<R>(&sql, settings)
+        let sql = prepare_statement(sql).map_err(ReadError::QueryTooBroad)?;
+        self.send_statement::<R>(&sql, table, settings)
             .await
             .map_err(|e| {
                 map_read_error(
@@ -33,19 +35,58 @@ impl LogQlEngine {
             })
     }
 
-    /// [`LogQlEngine::query_stream`] for a read that sends the `rx` column
-    /// when `rx` is true (issue #624, part 3a, D6): the twin `T` is decoded
-    /// and turned into the base row `B`, which carries the captures.
-    pub(super) async fn query_rows<'a, B: ChRow, T: ChRow + Into<B>>(
+    /// A read with no stream set (stage 1, activity scans, discovery):
+    /// [`LogQlEngine::dispatch`] with no table.
+    pub(super) async fn query_stream<'a, R: ChRow>(
         &'a self,
         sql: &str,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'a, R>, ReadError> {
+        self.dispatch::<R>(sql, None, settings).await
+    }
+
+    /// A [`Statement`] over the resolved set: [`LogQlEngine::dispatch`]
+    /// with its table, if any.
+    pub(super) async fn query_statement<'a, R: ChRow>(
+        &'a self,
+        stmt: &Statement,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'a, R>, ReadError> {
+        self.dispatch::<R>(&stmt.sql, stmt.table.as_ref(), settings)
+            .await
+    }
+
+    /// The one send (issue #999): `sql` is already prepared
+    /// ([`prepare_statement`]); `table`, if any, rides beside it. The two
+    /// callers that act on a raw `ChError` (the bucketed and reduced range
+    /// reads, which fall back to today's route) call this directly.
+    pub(super) async fn send_statement<R: ChRow>(
+        &self,
+        sql: &str,
+        table: Option<&ExternalTable>,
+        settings: &QuerySettings,
+    ) -> Result<ChRowStream<'_, R>, ChError> {
+        match table {
+            None => self.client.query_stream::<R>(sql, settings).await,
+            Some(table) => {
+                self.client
+                    .query_stream_with_tables::<R>(sql, settings, vec![table.clone()])
+                    .await
+            }
+        }
+    }
+
+    /// [`LogQlEngine::query_rows`] for a [`Statement`].
+    pub(super) async fn query_statement_rows<'a, B: ChRow, T: ChRow + Into<B>>(
+        &'a self,
+        stmt: &Statement,
         settings: &QuerySettings,
         rx: bool,
     ) -> Result<RxRows<'a, B, T>, ReadError> {
         Ok(if rx {
-            RxRows::Rx(self.query_stream::<T>(sql, settings).await?)
+            RxRows::Rx(self.query_statement::<T>(stmt, settings).await?)
         } else {
-            RxRows::Plain(self.query_stream::<B>(sql, settings).await?)
+            RxRows::Plain(self.query_statement::<B>(stmt, settings).await?)
         })
     }
 
@@ -163,9 +204,11 @@ impl LogQlEngine {
         if fingerprints.is_empty() {
             return Ok(out);
         }
-        let sql = super::sql::stage2(&self.tenant, streams_table, &sql_literals(fingerprints));
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::stage2(&self.tenant, streams_table, set)
+        });
         let mut stream = self
-            .query_stream::<StreamMetaRow>(&sql, &self.budget_settings())
+            .query_statement::<StreamMetaRow>(&stmt, &self.budget_settings())
             .await?;
         while let Some(row) = stream.next().await {
             let row = row.map_err(|e| {
@@ -244,19 +287,21 @@ impl LogQlEngine {
         fingerprints: &[Fingerprint],
         window: super::sql::TimeWindow,
     ) -> Result<Vec<Fingerprint>, ReadError> {
-        let sql = super::sql::active_fingerprints(
-            &self.tenant,
-            &self.config.rollup_table,
-            super::sql::ActivityScope::Listed(&sql_literals(fingerprints)),
-            window,
-            self.config.rollup_res_ns,
-        );
+        let stmt = over_streams(fingerprints, |set| {
+            super::sql::active_fingerprints(
+                &self.tenant,
+                &self.config.rollup_table,
+                super::sql::ActivityScope::Listed(set),
+                window,
+                self.config.rollup_res_ns,
+            )
+        });
         let mut active: BTreeSet<Fingerprint> = BTreeSet::new();
         // Scoped so the pooled connection's lease drops before the caller
         // issues stage 2 (the `ChRowStream` lease contract).
         {
             let mut stream = self
-                .query_stream::<StreamRow>(&sql, &self.budget_settings())
+                .query_statement::<StreamRow>(&stmt, &self.budget_settings())
                 .await?;
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| {

@@ -7,7 +7,7 @@ path is unchanged. See
 [`docs/decisions/0007-clickhouse-vendor-patch.md`](../../docs/decisions/0007-clickhouse-vendor-patch.md)
 for the decision this copy implements, and issue #382 for the measurements.
 
-**Seven patches across five files**: §1
+**Eight patches across seven files**: §1
 (`collect_bad_response`, issue #382) and §2 (`extract_exception` and
 `DetectDbException`, issue #412), both in `src/response.rs`, §3 and §4
 (`validate_impl`, issue #585) in `src/rowbinary/validation.rs` — §3 in its
@@ -17,9 +17,10 @@ others in `src/lib.rs`'s `settings` module, and §6 (`Query::preview_fetch`
 and the `visit_url_pairs` function `Query::do_execute` now calls, issue
 #914) in `src/query.rs`, and §7 (the `X-ClickHouse-Query-Id` header kept
 on the summary, issue #956) in `src/response.rs`, `src/query_summary.rs` and
-`src/cursors/raw.rs`. One
-test-support export joins them in `src/lib.rs`'s `_priv` module and is
-named in §3; it is not a change to the driver's behaviour. Nothing else is
+`src/cursors/raw.rs`, and §8 (external tables on a read, issue #989) in
+`src/query.rs` and `src/request_body.rs`, with its query cap re-exported
+from `src/lib.rs`. Test-support exports join them in `src/lib.rs`'s `_priv` module and are
+named in §3 and §8; they are not a change to the driver's behaviour. Nothing else is
 modified. The vendored tree
 drops upstream's `examples/`, `tests/`, `benches/`, CI and toolchain files and
 their `[[example]]`/`[[test]]`/`[[bench]]` target declarations; `src/`,
@@ -687,3 +688,69 @@ before, and no error or result changes.
 **Re-vendor rule (§7):** on any `clickhouse` version bump, check whether
 upstream exposes the response's query id. If it does, read it there and
 drop this patch.
+
+## 8. A read carries named external tables
+
+Issue #989 (step P3a).
+
+### What upstream does
+
+A query is sent as the POST body, with its parameters in the URL. Nothing
+sends an external table: a named table of rows that the server reads beside
+the query for that one request.
+
+### Why that is a defect for us
+
+A PromQL read whose series list is too long to write into the statement
+text sends the list as a table instead, `fingerprint IN (SELECT fp FROM
+ids_<side>)`, on the same request. Its encoder is
+`pulsus-clickhouse/src/id_table.rs`.
+
+### The change
+
+- `Query::fetch_tables(tables)` is the one fetch body; `fetch` calls it with
+  `NoTables`. `Query::preview_fetch_with_tables(tables)` is the one preview
+  body; `preview_fetch` calls it with no tables. Both take the response
+  format from `response_format`.
+- `visit_request_pairs` writes §6's pairs unchanged, then each table's
+  `<name>_structure` and `<name>_format`, in the tables' order. Sending and
+  previewing both call it.
+- `check_tables` runs on the finished query, before anything is sent or
+  recorded. With no tables it returns at once, so a table-less request is
+  not capped. With tables, a finished query longer than
+  `EXTERNAL_TABLES_QUERY_MAX` (131,072 bytes) is refused with
+  `Error::InvalidParams` whose source is `QueryTooLongForTables(len)`.
+  The server reads the query as a form field, and its default
+  `http_max_field_value_size` is 131,072. A query or table holding the
+  multipart boundary is refused with `Error::InvalidParams` too.
+- Without tables, the request is the one upstream sends. With tables, it is
+  `multipart/form-data`: the `query` field, then one file part per table.
+  `RequestBody::parts` yields each part as its own frame, a table's bytes
+  moved rather than copied, with an exact size hint.
+- `RequestBody`'s layout: `Inner` has exactly two variants, `Full(Bytes)`
+  and `Frames(Frames)`, and `Frames` holds `Chunked` (upstream's, moved
+  unchanged) and `Parts(Box<PartsState>)`. `Bytes` has one spare value, a
+  null vtable reference, which tags the second variant, and the 16-byte
+  `Frames` fits beside it, so the type stays at 32 bytes. A third variant
+  of `Inner` makes it 40 bytes, and an unboxed `PartsState` makes it 48.
+- `_priv::multipart_body` builds and checks the body a request with tables
+  sends, for a test that polls its frames, and `_priv::RequestBody` is
+  exported for the size check. No production path calls either.
+
+### Gates
+
+- **Hermetic** (`pulsus-clickhouse/tests/external_tables.rs`):
+  `a_request_with_tables_is_one_frame_per_part_and_parses_back` (frames,
+  the table frame's pointer, the size hint, the URL order),
+  `a_withheld_read_with_tables_lists_the_pairs_it_would_send`,
+  `a_read_without_tables_is_the_base_request` (the table-less request byte
+  for byte), `a_query_too_long_for_tables_is_refused_before_sending` and
+  `the_boundary_inside_a_query_or_a_table_is_refused_before_sending`.
+- **Hermetic** (`pulsus-clickhouse/src/client.rs`):
+  `an_ordinary_read_keeps_its_future_and_body_size` (408 and 32 bytes).
+- **Live** (`pulsus-clickhouse/tests/live_external_tables.rs`): an ID table
+  returns its rows bit-exact, the query at 131,072 bytes included.
+
+**Re-vendor rule (§8):** on any `clickhouse` version bump, carry the
+external-table assembly over, or drop this patch if upstream sends external
+tables itself. Re-check `RequestBody`'s size against T-P3a-10's figure.

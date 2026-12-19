@@ -67,11 +67,17 @@ pub enum Mode {
 }
 
 /// One request other than `SELECT 1`, as it arrived (issue #914): its
-/// request target (path and query string) and its body, untrimmed.
+/// request target (path and query string) and its body, untrimmed. Issue
+/// #989 step P3a adds the request line's method, every header line as
+/// sent, and the body's raw bytes (a request with external tables carries
+/// binary parts, which `body` holds lossily).
 #[derive(Clone, Debug)]
 pub struct Recorded {
     pub target: String,
     pub body: String,
+    pub method: String,
+    pub headers: Vec<String>,
+    pub raw: Vec<u8>,
 }
 
 impl Recorded {
@@ -101,6 +107,14 @@ impl Recorded {
                 (percent_decode(k), percent_decode(v))
             })
             .collect()
+    }
+
+    /// The value of header `name`, matched without regard to case.
+    pub fn header(&self, name: &str) -> Option<String> {
+        self.headers.iter().find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
     }
 }
 
@@ -261,12 +275,31 @@ fn read_request(
             Err(_) => return None,
         }
     }
-    let body = String::from_utf8_lossy(&pending[head_end..head_end + content_length]).to_string();
+    let raw = pending[head_end..head_end + content_length].to_vec();
+    let body = String::from_utf8_lossy(&raw).to_string();
     pending.drain(..head_end + content_length);
-    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let method = request_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+    let headers = lines
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
     let recorded = Recorded {
         target: target.clone(),
         body: body.clone(),
+        method,
+        headers,
+        raw,
     };
     if !body.trim().is_empty() {
         return Some((body.trim().to_string(), recorded));

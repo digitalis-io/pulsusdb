@@ -373,7 +373,9 @@ fn stage3_renders_the_canonical_shape_with_a_single_service() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &sp.samples_table,
         &[literal("checkout")],
-        &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal()),
+        pulsus_read::logql::sql::StreamSet::Listed(
+            &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal()),
+        ),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -419,7 +421,7 @@ fn stage3_breaks_timestamp_ties_with_the_same_total_order_as_the_keyset_builder(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(1).sql_literal()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             &[],
             direction,
@@ -429,7 +431,7 @@ fn stage3_breaks_timestamp_ties_with_the_same_total_order_as_the_keyset_builder(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(1).sql_literal()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             sql::KeysetLower::First,
             direction,
@@ -458,10 +460,10 @@ fn stage3_uses_in_list_for_more_than_one_service() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_samples",
         &[literal("checkout"), literal("billing")],
-        &[
+        pulsus_read::logql::sql::StreamSet::Listed(&[
             Fingerprint::from_raw(1).sql_literal(),
             Fingerprint::from_raw(2).sql_literal(),
-        ],
+        ]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -479,7 +481,7 @@ fn direction_forward_orders_ascending() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_samples",
         &[literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -498,7 +500,7 @@ fn direction_backward_orders_descending() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_samples",
         &[literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -548,7 +550,7 @@ fn a_line_filter_before_a_parser_still_pushes_down_byte_identically() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &with_parser.samples_table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(18374).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(18374).sql_literal()]),
         TimeWindow {
             start_ns: with_parser.start_ns,
             end_ns: with_parser.end_ns,
@@ -580,7 +582,7 @@ fn a_line_filter_after_line_format_is_absent_from_stage3_sql() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &sp.samples_table,
         &[literal("checkout")],
-        &[Fingerprint::from_raw(18374).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(18374).sql_literal()]),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -676,7 +678,9 @@ fn stage2_is_byte_exact_to_schemas_md_3_2() {
         sql::stage2(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_streams",
-            &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal())
+            pulsus_read::logql::sql::StreamSet::Listed(
+                &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal())
+            )
         ),
         "SELECT fingerprint, service, labels FROM log_streams WHERE org_id = '' AND fingerprint IN ('18374', '99120')"
     );
@@ -818,7 +822,7 @@ fn sliding_sql(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &mp.table,
         services,
-        fingerprints,
+        pulsus_read::logql::sql::StreamSet::Listed(fingerprints),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,
@@ -842,7 +846,7 @@ fn lowered_sql(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         sql::MetricSource::new(&mp.table, mp.source_shape().expect("a counting plan")),
         services,
-        fingerprints,
+        pulsus_read::logql::sql::StreamSet::Listed(fingerprints),
         sql::SlidingScan {
             window: TimeWindow {
                 start_ns: mp.start_ns,
@@ -1025,11 +1029,11 @@ fn metric_range_sql_uses_intdiv_bucketing() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         rollup_source(),
         &[],
-        &[
+        pulsus_read::logql::sql::StreamSet::Listed(&[
             Fingerprint::from_raw(101).sql_literal(),
             Fingerprint::from_raw(205).sql_literal(),
             Fingerprint::from_raw(990).sql_literal(),
-        ],
+        ]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -1053,10 +1057,10 @@ fn metric_instant_sql_has_no_intdiv_bucket_expression() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         rollup_source(),
         &[],
-        &[
+        pulsus_read::logql::sql::StreamSet::Listed(&[
             Fingerprint::from_raw(101).sql_literal(),
             Fingerprint::from_raw(205).sql_literal(),
-        ],
+        ]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -1095,10 +1099,10 @@ fn log_volume_rollup_is_byte_exact() {
     let sql = sql::log_volume_rollup(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_metrics_5s",
-        &[
+        pulsus_read::logql::sql::StreamSet::Listed(&[
             Fingerprint::from_raw(101).sql_literal(),
             Fingerprint::from_raw(205).sql_literal(),
-        ],
+        ]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,
@@ -1240,7 +1244,7 @@ fn the_discovery_statement_nests_the_activity_read() {
         sql::active_fingerprints(
             &t,
             "log_metrics_5s",
-            sql::ActivityScope::Listed(&fps),
+            sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&fps)),
             DISCOVERY_WINDOW,
             DISCOVERY_RES_NS
         ),
@@ -1250,7 +1254,9 @@ fn the_discovery_statement_nests_the_activity_read() {
         sql::active_fingerprints(
             &t,
             "log_metrics_5s",
-            sql::ActivityScope::Listed(&[Fingerprint::from_raw(7).sql_literal()]),
+            sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&[
+                Fingerprint::from_raw(7).sql_literal()
+            ])),
             DISCOVERY_WINDOW,
             DISCOVERY_RES_NS
         ),
@@ -1263,7 +1269,9 @@ fn the_discovery_statement_nests_the_activity_read() {
         sql::active_fingerprints(
             &t,
             "log_metrics_5s",
-            sql::ActivityScope::Listed(&[Fingerprint::from_raw(7).sql_literal()]),
+            sql::ActivityScope::Listed(pulsus_read::logql::sql::StreamSet::Listed(&[
+                Fingerprint::from_raw(7).sql_literal()
+            ])),
             TimeWindow {
                 start_ns: 1_751_328_003_000_000_000,
                 end_ns: 1_751_331_600_000_000_000,
@@ -1483,7 +1491,9 @@ fn client_metric_sql(mp: &pulsus_read::logql::MetricPlan) -> String {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &mp.table,
         &[literal("checkout")],
-        &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal()),
+        pulsus_read::logql::sql::StreamSet::Listed(
+            &[18374, 99120].map(|v| Fingerprint::from_raw(v).sql_literal()),
+        ),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,
@@ -1663,7 +1673,7 @@ fn variants_scan_sql_is_byte_identical_to_the_single_extractor_plan() {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     &mp.table,
                     services,
-                    fps,
+                    pulsus_read::logql::sql::StreamSet::Listed(fps),
                     TimeWindow {
                         start_ns: mp.start_ns,
                         end_ns: mp.end_ns,
@@ -1781,7 +1791,7 @@ fn instant_sql(mp: &pulsus_read::logql::MetricPlan, fingerprints: &[FpLiteral]) 
                 .expect("plan::metric_plan writes both columns out of MetricShape"),
         ),
         &[literal("checkout")],
-        fingerprints,
+        pulsus_read::logql::sql::StreamSet::Listed(fingerprints),
         TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,

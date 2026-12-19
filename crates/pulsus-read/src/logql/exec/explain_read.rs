@@ -34,32 +34,33 @@ impl LogQlEngine {
         if fingerprints.is_empty() {
             return Ok(explain);
         }
-        let stage2_sql = super::sql::stage2(
-            &self.tenant,
-            &sp.streams_table,
-            &sql_literals(&fingerprints),
-        );
+        let stage2_sql = over_streams(&fingerprints, |set| {
+            super::sql::stage2(&self.tenant, &sp.streams_table, set)
+        })
+        .sql;
         explain.push("stage2_hydration", stage2_sql.clone(), None);
         let meta = self.hydrate(&sp.streams_table, &fingerprints).await?;
         let services = distinct_escaped_services(&meta);
         let lowered = stage3_predicates(sp, &fingerprints, &meta, self.metadata_budget());
         let fetch_until_limit = sp.fetch_until_limit || !lowered.metadata_lowered;
         let rx = rx_column(&CompiledPipeline::compile(&sp.pipeline)?)?;
-        let stage3_sql = super::sql::stage3_with_rx(
-            &self.tenant,
-            &sp.samples_table,
-            &services,
-            &sql_literals(&fingerprints),
-            super::sql::TimeWindow {
-                start_ns: sp.start_ns,
-                end_ns: sp.end_ns,
-            },
-            &lowered.predicates,
-            sp.direction,
-            self.effective_scan_limit(sp, fetch_until_limit),
-            rx.as_ref(),
-        );
-        explain.push("stage3_samples", stage3_sql, None);
+        let stmt = over_streams(&fingerprints, |set| {
+            super::sql::stage3_with_rx(
+                &self.tenant,
+                &sp.samples_table,
+                &services,
+                set,
+                super::sql::TimeWindow {
+                    start_ns: sp.start_ns,
+                    end_ns: sp.end_ns,
+                },
+                &lowered.predicates,
+                sp.direction,
+                self.effective_scan_limit(sp, fetch_until_limit),
+                rx.as_ref(),
+            )
+        });
+        explain.push("stage3_samples", stmt.sql, None);
         Ok(explain)
     }
 
@@ -98,11 +99,10 @@ impl LogQlEngine {
         }
         explain.push(
             "stage2_hydration",
-            super::sql::stage2(
-                &self.tenant,
-                &mp.streams_table,
-                &sql_literals(&fingerprints),
-            ),
+            over_streams(&fingerprints, |set| {
+                super::sql::stage2(&self.tenant, &mp.streams_table, set)
+            })
+            .sql,
             None,
         );
         let meta = self.hydrate(&mp.streams_table, &fingerprints).await?;
@@ -158,15 +158,18 @@ impl LogQlEngine {
                 &CompiledPipeline::compile(pipeline)?,
                 client_needs_no_labels(mp, restored),
             )?;
-            client_metric_read_sql(
-                &self.tenant,
-                mp,
-                &services,
-                &fingerprints,
-                window,
-                &lowered.predicates,
-                rx.as_ref(),
-            )
+            over_streams(&fingerprints, |set| {
+                client_metric_read_sql(
+                    &self.tenant,
+                    mp,
+                    &services,
+                    set,
+                    window,
+                    &lowered.predicates,
+                    rx.as_ref(),
+                )
+            })
+            .sql
         } else {
             match mp.step_ns {
                 // The execution twin's range arm (issue #507, the
@@ -187,15 +190,18 @@ impl LogQlEngine {
                 Some(_) => {
                     let rendered = match &mp.value {
                         super::sql::MetricValue::Shaped(_) | super::sql::MetricValue::Staged(_) => {
-                            bucketed_range_sql(
-                                &self.tenant,
-                                mp,
-                                &services,
-                                &fingerprints,
-                                &lowered.predicates,
-                                self.config.rollup_res_ns,
-                                super::rollup::counting_projection(mp, &meta),
-                            )
+                            try_over_streams(&fingerprints, |set| {
+                                bucketed_range_sql(
+                                    &self.tenant,
+                                    mp,
+                                    &services,
+                                    set,
+                                    &lowered.predicates,
+                                    self.config.rollup_res_ns,
+                                    super::rollup::counting_projection(mp, &meta),
+                                )
+                            })
+                            .map(|stmt| stmt.sql)
                         }
                         // Issue #624, part 4: the reduced statement, unless
                         // a selected stream labelled `x` meets a parser in
@@ -206,23 +212,26 @@ impl LogQlEngine {
                             match (refused || !lowered.metadata_lowered, mp.step_ns) {
                                 (false, Some(step)) => {
                                     let resolved = super::reduce::resolve_reduced(r, &meta);
-                                    super::sql::metric_range_reduced(
-                                        &self.tenant,
-                                        &mp.table,
-                                        r,
-                                        &resolved.columns,
-                                        &services,
-                                        &sql_literals(&resolved.fingerprints),
-                                        super::sql::SlidingScan {
-                                            window,
-                                            lower: mp.scan_lower,
-                                            grid_start_ns: mp.grid_start_ns,
-                                            step_ns: step.get(),
-                                            range_ns: mp.range_ns.get(),
-                                        },
-                                        &lowered.predicates,
-                                        self.key_route_test.bucketed_statement_max_memory_bytes,
-                                    )
+                                    try_over_streams(&resolved.fingerprints, |set| {
+                                        super::sql::metric_range_reduced(
+                                            &self.tenant,
+                                            &mp.table,
+                                            r,
+                                            &resolved.columns,
+                                            &services,
+                                            set,
+                                            super::sql::SlidingScan {
+                                                window,
+                                                lower: mp.scan_lower,
+                                                grid_start_ns: mp.grid_start_ns,
+                                                step_ns: step.get(),
+                                                range_ns: mp.range_ns.get(),
+                                            },
+                                            &lowered.predicates,
+                                            self.key_route_test.bucketed_statement_max_memory_bytes,
+                                        )
+                                    })
+                                    .map(|stmt| stmt.sql)
                                     .map_err(|_| BucketGridRefusal::StepNotPositive)
                                 }
                                 _ => Err(BucketGridRefusal::StepNotPositive),
@@ -247,39 +256,48 @@ impl LogQlEngine {
                             );
                             note = raw.routing.reason.clone();
                             explain.set_routing(raw.routing.clone());
-                            client_metric_read_sql(
-                                &self.tenant,
-                                &raw,
-                                &raw_services(mp, &services, &meta),
-                                &fingerprints,
-                                window,
-                                &lowered.predicates,
-                                rx_column_for(
-                                    &CompiledPipeline::compile(
-                                        &bucketed_fallback_client_agg(mp).pipeline,
-                                    )?,
-                                    client_needs_no_labels(mp, &bucketed_fallback_client_agg(mp)),
-                                )?
-                                .as_ref(),
-                            )
+                            let raw_rx = rx_column_for(
+                                &CompiledPipeline::compile(
+                                    &bucketed_fallback_client_agg(mp).pipeline,
+                                )?,
+                                client_needs_no_labels(mp, &bucketed_fallback_client_agg(mp)),
+                            )?;
+                            let raw_services = raw_services(mp, &services, &meta);
+                            over_streams(&fingerprints, |set| {
+                                client_metric_read_sql(
+                                    &self.tenant,
+                                    &raw,
+                                    &raw_services,
+                                    set,
+                                    window,
+                                    &lowered.predicates,
+                                    raw_rx.as_ref(),
+                                )
+                            })
+                            .sql
                         }
                     }
                 }
                 // The shape is read here rather than above the match,
                 // for the reason `run_metric_inner`'s instant arm gives.
-                None => super::sql::metric_instant(
-                    &self.tenant,
-                    metric_source(mp),
-                    &services,
-                    &sql_literals(&fingerprints),
-                    window,
-                    mp.scan_lower,
-                    &lowered.predicates,
-                    // The EXPLAIN twin of the execution site above, and
-                    // reached under the same `step_ns.is_none()` instant
-                    // condition — so it reports the query that runs.
-                    super::rollup::counting_projection(mp, &meta),
-                ),
+                None => {
+                    over_streams(&fingerprints, |set| {
+                        super::sql::metric_instant(
+                            &self.tenant,
+                            metric_source(mp),
+                            &services,
+                            set,
+                            window,
+                            mp.scan_lower,
+                            &lowered.predicates,
+                            // The EXPLAIN twin of the execution site above, and
+                            // reached under the same `step_ns.is_none()` instant
+                            // condition — so it reports the query that runs.
+                            super::rollup::counting_projection(mp, &meta),
+                        )
+                    })
+                    .sql
+                }
             }
         };
         explain.push("metric_read", metric_sql, Some(note));
