@@ -15,7 +15,8 @@ jobs:
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: co
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
       - name: Rust toolchain, as rust-toolchain.toml names it
         run: rustup toolchain install
@@ -28,6 +29,9 @@ jobs:
       - name: The release report keeps reporting after each failure
         if: ${{ !cancelled() }}
         run: ci/security/test_report_scripts.sh
+      - name: Nightly rescan carries on after a failure
+        if: ${{ !cancelled() && steps.co.outcome == 'success' }}
+        run: ci/security/test_rescan.sh
       - name: Accepted findings file
         if: ${{ !cancelled() }}
         run: ci/security/accepted.py lint security/accepted.toml
