@@ -42,13 +42,14 @@ pub(in crate::metrics) enum Forms {
 
 /// The four facts in one word: the shape (bit 0), the charge rule's tag
 /// (bits 1–4, 0 for none) and `MemRuns`' grid (bits 8–39), the forms (bit
-/// 40 for two, bits 41–44), and the label source (bits 45–46).
+/// 40 for two, three bits a form at 41–43 and 44–46), and the label
+/// source (bits 47–48).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
 
 impl Facts {
-    /// Issue #989 step 6.4a: bit 47, set by `check::at_build` alone.
-    const CHECKED: u64 = 1 << 47;
+    /// Issue #989 step 6.4a: bit 49, set by `check::at_build` alone.
+    const CHECKED: u64 = 1 << 49;
 
     fn new(
         shape: ReadShape,
@@ -76,10 +77,12 @@ impl Facts {
             Form::Lookup => 1,
             Form::Array => 2,
             Form::Tuple => 3,
+            // Stub (tests commit): the facts lose `Table`.
+            Form::Table { .. } => 0,
         };
         let forms = match forms {
             Forms::One(a) => form(a) << 1,
-            Forms::Two(a, b) => 1 | (form(a) << 1) | (form(b) << 3),
+            Forms::Two(a, b) => 1 | (form(a) << 1) | (form(b) << 4),
         };
         let labels = match labels {
             LabelSource::List => 0,
@@ -87,7 +90,7 @@ impl Facts {
             LabelSource::Groups => 2,
             LabelSource::PerRead => 3,
         };
-        Facts(shape | (tag << 1) | (grid << 8) | (forms << 40) | (labels << 45))
+        Facts(shape | (tag << 1) | (grid << 8) | (forms << 40) | (labels << 47))
     }
 
     fn shape(self) -> ReadShape {
@@ -115,15 +118,17 @@ impl Facts {
     }
 
     fn forms(self) -> Forms {
-        let form = |bits: u64| match bits & 3 {
+        let form = |bits: u64| match bits & 7 {
             0 => Form::Inline,
             1 => Form::Lookup,
             2 => Form::Array,
-            _ => Form::Tuple,
+            3 => Form::Tuple,
+            4 => Form::Table { once: false },
+            _ => Form::Table { once: true },
         };
         let bits = self.0 >> 40;
         if bits & 1 == 1 {
-            Forms::Two(form(bits >> 1), form(bits >> 3))
+            Forms::Two(form(bits >> 1), form(bits >> 4))
         } else {
             Forms::One(form(bits >> 1))
         }
@@ -131,7 +136,7 @@ impl Facts {
 
     #[cfg_attr(not(test), allow(dead_code))]
     fn labels(self) -> LabelSource {
-        match (self.0 >> 45) & 3 {
+        match (self.0 >> 47) & 3 {
             0 => LabelSource::List,
             1 => LabelSource::Rows,
             2 => LabelSource::Groups,
@@ -169,6 +174,22 @@ impl Statement {
         self.facts.forms()
     }
 
+    /// P3b: the one ordered enumeration of the statement's table sides:
+    /// `(side index, table, once)` for each `Form::Table` side, written
+    /// order. The send, the rows and the check all read it.
+    pub(in crate::metrics) fn table_sides(
+        &self,
+    ) -> impl Iterator<Item = (usize, names::TableName, bool)> {
+        let forms = match self.form() {
+            Forms::One(a) => [Some(a), None],
+            Forms::Two(a, b) => [Some(a), Some(b)],
+        };
+        forms.into_iter().enumerate().filter_map(|(i, f)| match f {
+            Some(Form::Table { once }) => Some((i, names::TableName::of_side(i), once)),
+            _ => None,
+        })
+    }
+
     /// Plan §2.1 declares it with the other facts; no product code reads
     /// it yet, so it is allowed to be unread.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -201,6 +222,16 @@ impl Statement {
         labels: LabelSource,
     ) -> Self {
         Statement::new(sql.to_string(), Facts::new(shape, charge, forms, labels))
+    }
+
+    /// Tests only (P3b, T-P3b-11): this statement with spaces appended to
+    /// `len` bytes, its facts and mark kept.
+    #[cfg(test)]
+    pub(in crate::metrics) fn padded_for_test(self, len: usize) -> Self {
+        let mut sql = self.sql.into_string();
+        let pad = len.saturating_sub(sql.len());
+        sql.extend(std::iter::repeat_n(' ', pad));
+        Statement::new(sql, self.facts)
     }
 
     /// Issue #989 step 6.4a: set by `check::at_build` when every rule passes.
@@ -754,8 +785,12 @@ pub(in crate::metrics) fn routed(
     known: Option<String>,
     ids: String,
     text_cap: u64,
-) -> (Statement, Named) {
-    let routed::Routed { sql, named } = routed::routed_fetch(
+) -> (Statement, Named, bool) {
+    let routed::Routed {
+        sql,
+        named,
+        first_form,
+    } = routed::routed_fetch(
         cq.tenant(),
         tables,
         name,
@@ -771,7 +806,7 @@ pub(in crate::metrics) fn routed(
         named.form(),
         named.as_ref().labels_from(),
     );
-    (built(cq, Statement::new(sql, facts)), named)
+    (built(cq, Statement::new(sql, facts)), named, first_form)
 }
 
 /// A routed read's raw re-read, in its recorded form.
@@ -1235,7 +1270,7 @@ mod tests {
             raw: (900, 2_000),
         };
         let cap = crate::querytext::MAX_QUERY_TEXT_BYTES;
-        let (stmt, named) = routed(
+        let (stmt, named, _) = routed(
             &cq,
             &tables,
             "m",
@@ -1658,7 +1693,11 @@ mod tests {
                 let mut put = |name: String, stmt: Statement| {
                     count += 1;
                     if !stmt.checked() {
-                        let why = check::walk(stmt.sql(), &check::ContractTables::of(&cq), t);
+                        let why = check::walk(
+                            stmt.sql(),
+                            &check::ContractTables::for_statement(&cq, &stmt),
+                            t,
+                        );
                         failures.push(format!("{name} grid={points}:{tn}: {why:?}"));
                     }
                 };
@@ -1937,6 +1976,22 @@ mod tests {
                                     },
                                 ),
                                 ("LookupOnce", SideForm::LookupOnce),
+                                // P3b (T-P3b-7): each listed form read
+                                // from its table.
+                                (
+                                    "Table",
+                                    SideForm::Table {
+                                        once: false,
+                                        name: names::TableName::Lhs,
+                                    },
+                                ),
+                                (
+                                    "TableOnce",
+                                    SideForm::Table {
+                                        once: true,
+                                        name: names::TableName::Lhs,
+                                    },
+                                ),
                             ];
                             for (sn, form) in &forms {
                                 let own = [routed::hist_part(form.count_set(&ids), rw)];
@@ -1978,11 +2033,19 @@ mod tests {
                         list: list.clone(),
                         members: known_members.clone(),
                     };
-                    let kinds: [(&str, &SideForm, bool, &str); 4] = [
+                    // P3b (T-P3b-7): a level side read from its table,
+                    // named by its place (`TableName::of_side`).
+                    let table_form = |i: usize| SideForm::Table {
+                        once: false,
+                        name: names::TableName::of_side(i),
+                    };
+                    let (table_l, table_r) = (table_form(0), table_form(1));
+                    let kinds: [(&str, &SideForm, bool, &str); 5] = [
                         ("level Known", &listed_form, true, "m_total"),
                         ("level Ids", &SideForm::Lookup, true, "m_total"),
                         ("raw Known", &listed_form, false, "n_total"),
                         ("raw Ids", &SideForm::Lookup, false, "n_total"),
+                        ("level Table", &table_l, true, "m_total"),
                     ];
                     let (spec_m, spec_n) = (spec("m_total", func), spec("n_total", func));
                     let join_side = |name: &str| JoinSide {
@@ -1995,6 +2058,7 @@ mod tests {
                     };
                     for (ln, lform, llevel, lname) in kinds {
                         for (rn, rform, rlevel, rname) in kinds {
+                            let rform = if rn == "level Table" { &table_r } else { rform };
                             let (lf, llv, rf, rlv) = (lform, llevel, rform, rlevel);
                             let lsp = if lname == "m_total" { &spec_m } else { &spec_n };
                             let rsp = if rname == "m_total" { &spec_m } else { &spec_n };
@@ -2122,7 +2186,7 @@ mod tests {
                 ] {
                     for (kn, known) in [("Inline", Some(list.clone())), ("Lookup", None)] {
                         for (capn, cap) in [("cap", u64::MAX), ("tight", 900)] {
-                            let (stmt, named) = routed(
+                            let (stmt, named, _) = routed(
                                 &cq,
                                 &tables,
                                 "m_total",
@@ -2154,9 +2218,83 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
-        // The matrix's size (plan §2.4: 2,908), so a dimension dropped
-        // later is seen.
-        assert_eq!(count, 2_908, "T64-9: the matrix's size");
+        // The matrix's size (plan §2.4: 2,908; P3b adds 1,056 table-form
+        // statements: 192 level ranges, 864 joins and matches), so a
+        // dimension dropped later is seen.
+        assert_eq!(count, 3_964, "T64-9: the matrix's size");
+    }
+
+    /// **T-P3b-7** (plan-P3b §2.6): the prototype's 12j and 13p table
+    /// statements as sent (tenant `t2`), checked with the facts that name
+    /// their tables: marked; with facts that name none: unmarked, the
+    /// table's `FROM` read as a level read without a `WHERE`; and a table
+    /// statement left unmarked is refused by `phase` as unchecked, not as a
+    /// tenancy breach.
+    #[test]
+    fn t_p3b_7_a_table_read_is_no_stored_read() {
+        use crate::metrics::compiled::tests::{TEST_GRID, compiled_for};
+        let t = t2();
+        let cq = compiled_for(&TEST_GRID, &t);
+        let hist = cq.config().hist_samples_table.clone();
+        let table = Form::Table { once: false };
+        let once = Form::Table { once: true };
+        let texts = [
+            (
+                "12j",
+                include_str!("../../../tests/golden/promql_compiler/p3b_12j_table.sql"),
+                Forms::Two(table, table),
+                Forms::Two(Form::Inline, Form::Inline),
+            ),
+            (
+                "13p",
+                include_str!("../../../tests/golden/promql_compiler/p3b_13p_table.sql"),
+                Forms::One(once),
+                Forms::One(Form::Array),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (what, text, with, without) in texts {
+            // The fixture's tables are `_dist`; the test config's raw
+            // histogram table is its own name.
+            let text = text.replace("metric_hist_samples_dist", &hist);
+            let stmt = |forms| {
+                Statement::unchecked_for_test(
+                    &text,
+                    ReadShape::Samples,
+                    Some(sentinels()),
+                    forms,
+                    LabelSource::Groups,
+                )
+            };
+            let mut marked = stmt(with);
+            check::at_build(&mut marked, &cq);
+            if !marked.checked() {
+                let why = check::walk(
+                    &text,
+                    &check::ContractTables::for_statement(&cq, &marked),
+                    &t,
+                );
+                failures.push(format!("{what} with its tables: unmarked, {why:?}"));
+            }
+            let mut bare = stmt(without);
+            check::at_build(&mut bare, &cq);
+            let why = check::walk(&text, &check::ContractTables::for_statement(&cq, &bare), &t);
+            let tenancy = matches!(&why, Err(b) if b.rule == check::Rule::Tenancy
+                && b.detail == "a read without a WHERE");
+            if bare.checked() || !tenancy {
+                failures.push(format!(
+                    "{what} without its tables: checked {}, {why:?}",
+                    bare.checked()
+                ));
+            }
+            let left = stmt(with);
+            let got = check::phase([&left], &cq);
+            if !matches!(&got, Err(crate::logql::error::ReadError::Contract(b)) if *b == check::UNCHECKED)
+            {
+                failures.push(format!("{what} unmarked, through phase: {got:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P3b-7:\n{}", failures.join("\n"));
     }
 
     /// **T63a-4** (its packing half): every combination of the four facts
@@ -2164,6 +2302,8 @@ mod tests {
     #[test]
     fn t63a_4_the_facts_round_trip() {
         use Form::{Array, Inline, Lookup, Tuple};
+        // P3b (T-P3b-5): both table forms, in every pair.
+        let (table, table_once) = (Form::Table { once: false }, Form::Table { once: true });
         let rules = [
             None,
             Some(ChargeRule::Every),
@@ -2176,7 +2316,7 @@ mod tests {
             Some(sentinels()),
             Some(ChargeRule::PerCopy),
         ];
-        let forms_of = [Inline, Lookup, Array, Tuple];
+        let forms_of = [Inline, Lookup, Array, Tuple, table, table_once];
         let mut forms = Vec::new();
         for a in forms_of {
             forms.push(Forms::One(a));
@@ -2199,11 +2339,28 @@ mod tests {
                         if back != (shape, rule, *f, labels) {
                             failures.push(format!("{:?} → {back:?}", (shape, rule, f, labels)));
                         }
+                        // The checked mark is its own bit: set, every fact
+                        // reads back, and unset by a new word.
+                        let mut marked = facts;
+                        marked.0 |= Facts::CHECKED;
+                        let again = (
+                            marked.shape(),
+                            marked.charge(),
+                            marked.forms(),
+                            marked.labels(),
+                        );
+                        if again != back || facts.0 & Facts::CHECKED != 0 {
+                            failures.push(format!(
+                                "checked {:?} → {again:?}",
+                                (shape, rule, f, labels)
+                            ));
+                        }
                     }
                 }
             }
         }
         assert!(failures.is_empty(), "T63a-4:\n{}", failures.join("\n"));
+        assert_eq!(size_of::<Statement>(), 24, "T-P3b-5: a statement's size");
     }
 
     /// **Review r2, finding 1**: a pushed node's side is given once, so the

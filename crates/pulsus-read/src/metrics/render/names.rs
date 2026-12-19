@@ -51,6 +51,67 @@ pub enum Set<'a> {
     LevelIds,
     /// The statement's `fps` expression: `{col} IN {expr}`.
     Tuple(&'a str),
+    /// P3b: an external table sent beside the statement:
+    /// `{col} IN (SELECT fp FROM {table})`.
+    Table(TableName),
+}
+
+/// P3b: the external tables a pushed node's listed sides are read from,
+/// in written side order; a range node's one side is `Lhs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableName {
+    Lhs,
+    Rhs,
+}
+
+impl TableName {
+    /// The table's name in the statement and in the request.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TableName::Lhs => "ids_lhs",
+            TableName::Rhs => "ids_rhs",
+        }
+    }
+
+    /// The table of side `i` in written order.
+    pub fn of_side(i: usize) -> Self {
+        if i == 0 {
+            TableName::Lhs
+        } else {
+            TableName::Rhs
+        }
+    }
+}
+
+/// P3b: a table side's members, read from its table.
+pub fn members_from(_t: TableName) -> String {
+    // Stub (tests commit): no text.
+    String::new()
+}
+
+/// P3b: the labels a listed member carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Projection<'a> {
+    /// Every label but `__name__`.
+    All,
+    /// Only these (a `by` grouping's).
+    Keep(&'a [String]),
+    /// None: the statement reads no member label text.
+    None,
+}
+
+/// P3b: the one rule for the labels a listed member carries: a `Listed`
+/// side every label; a `ListedOnce` side grouped `by` its labels; grouped
+/// `without` (the keyed form reads the label table) or ungrouped, none.
+pub fn member_projection(
+    kind: FormKind,
+    grouping: Option<&pulsus_promql::Grouping>,
+) -> Projection<'_> {
+    match (kind, grouping) {
+        (FormKind::ListedOnce, Some(g)) if !g.without => Projection::Keep(g.labels.as_slice()),
+        (FormKind::ListedOnce, _) => Projection::None,
+        _ => Projection::All,
+    }
 }
 
 /// One membership test, `<col> [GLOBAL ]IN <set>`.
@@ -108,6 +169,8 @@ impl Member<'_> {
             Set::Lookup(q) => q.len() + "(\n\n)".len() + self.close.len(),
             Set::LevelIds => LEVEL_IDS_SELECT.len() + 2,
             Set::Tuple(e) => e.len(),
+            // Stub (tests commit): no text.
+            Set::Table(_) => 0,
         }
     }
 
@@ -135,6 +198,8 @@ impl fmt::Display for Member<'_> {
             Set::Lookup(q) => write!(f, "{col} {op} (\n{q}\n{})", self.close),
             Set::LevelIds => write!(f, "{col} {op} ({LEVEL_IDS_SELECT})"),
             Set::Tuple(e) => write!(f, "{col} {op} {e}"),
+            // Stub (tests commit): no text.
+            Set::Table(_) => Ok(()),
         }
     }
 }
@@ -177,6 +242,8 @@ pub enum LevelIdsFrom<'a> {
     List(&'a str),
     /// An ID statement.
     Lookup(&'a str),
+    /// P3b: an external table.
+    Table(TableName),
 }
 
 /// The `AS level_ids` declaration.
@@ -189,6 +256,8 @@ pub fn level_ids_decl(from: LevelIdsFrom<'_>) -> impl fmt::Display + '_ {
             f,
             "(SELECT groupUniqArray(fingerprint) FROM (\n{q}\n)) AS {LEVEL_IDS}"
         ),
+        // Stub (tests commit): no text.
+        LevelIdsFrom::Table(_) => Ok(()),
     })
 }
 
@@ -234,6 +303,9 @@ pub enum SideForm {
     Listed { list: String, members: String },
     /// The cache's list, named once in [`LEVEL_IDS`], and compact members.
     ListedOnce { list: String, members: String },
+    /// P3b: a listed side whose list and members are read from the
+    /// external table `name`; `once` as `ListedOnce`.
+    Table { once: bool, name: TableName },
 }
 
 /// The one comparison against [`LEVEL_IDS_KNOWN_ABOVE`] (issue #983): a
@@ -269,6 +341,7 @@ impl SideForm {
             SideForm::Listed { .. } => Form::Inline,
             SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
             SideForm::Lookup => Form::Lookup,
+            SideForm::Table { once, .. } => Form::Table { once: *once },
         }
     }
 
@@ -281,7 +354,9 @@ impl SideForm {
             SideSeries::Known { list, .. } => Named::Inline {
                 list: list.to_string(),
             },
-            SideSeries::Ids { ids } => Named::Lookup {
+            // A table side holds no list; it is a level side, and only a
+            // raw side is asked how a routed read names it.
+            SideSeries::Ids { ids } | SideSeries::Table { ids, .. } => Named::Lookup {
                 ids: ids.to_string(),
             },
         }
@@ -294,21 +369,40 @@ impl SideForm {
                 SideSeries::Known { list, members }
             }
             SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
+            SideForm::Table { name, .. } => SideSeries::Table {
+                name: *name,
+                ids: ids_sql,
+            },
         }
     }
 
     /// Whether a level statement names the side's IDs once.
     pub fn level_ids(&self) -> bool {
-        matches!(self, SideForm::LookupOnce | SideForm::ListedOnce { .. })
+        matches!(
+            self,
+            SideForm::LookupOnce | SideForm::ListedOnce { .. } | SideForm::Table { once: true, .. }
+        )
     }
 
     /// The set the statement's histogram count reads.
     pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
         match self {
-            SideForm::LookupOnce | SideForm::ListedOnce { .. } => Set::LevelIds,
+            SideForm::LookupOnce
+            | SideForm::ListedOnce { .. }
+            | SideForm::Table { once: true, .. } => Set::LevelIds,
             SideForm::Listed { list, .. } => Set::List(list),
+            SideForm::Table { name, .. } => Set::Table(*name),
             SideForm::Lookup => Set::Lookup(ids_sql),
         }
+    }
+
+    /// P3b, the one eligibility check: this listed side read from table
+    /// `name`, when its routed fallback took its first form
+    /// (`fallback_first`); `None` otherwise, and for a lookup side.
+    pub fn to_table(&self, fallback_first: bool, name: TableName) -> Option<SideForm> {
+        // Stub (tests commit): never a table.
+        let _ = (fallback_first, name);
+        None
     }
 }
 
@@ -333,6 +427,11 @@ pub enum Form {
     Array,
     /// Issue #989 step 6.3a: statement R inside a scalar tuple.
     Tuple,
+    /// P3b: an external table sent beside the statement; `once` when the
+    /// statement names it once, in `level_ids`.
+    Table {
+        once: bool,
+    },
 }
 
 /// Where a statement's series labels come from.
@@ -535,6 +634,13 @@ mod tests {
                 "has(ids1, hs.fingerprint)",
             ),
             (
+                "table",
+                member(Col::Fp, Set::Table(TableName::Rhs))
+                    .global()
+                    .to_string(),
+                "fingerprint IN (SELECT fp FROM ids_rhs)",
+            ),
+            (
                 "has decl",
                 has_decl(2, "['1']").to_string(),
                 "['1'] AS ids2",
@@ -551,6 +657,10 @@ mod tests {
             member(Col::Hs, Set::List("'1'")),
             member(Col::Fp, Set::LevelIds),
             member(Col::S, Set::Tuple("fps")).global(),
+            // P3b: the table set, both names, `global()` ignored, another column.
+            member(Col::Fp, Set::Table(TableName::Lhs)),
+            member(Col::Fp, Set::Table(TableName::Rhs)).global(),
+            member(Col::Hs, Set::Table(TableName::Lhs)),
         ];
         for m in members {
             let (text, shown) = (m.text(), m.to_string());
@@ -569,6 +679,270 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "T62-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P3b-5** (plan-P3b §2.1–§2.2): a table side's texts, each table
+    /// member's exact length and capacity, a table side's methods, the one
+    /// eligibility check, and the one rule for the labels a listed member
+    /// carries.
+    #[test]
+    fn t_p3b_5_a_table_side_is_read_from_its_table() {
+        use pulsus_promql::Grouping;
+        let mut failures = Vec::new();
+        let texts = [
+            (
+                "member lhs",
+                member(Col::Fp, Set::Table(TableName::Lhs)).to_string(),
+                "fingerprint IN (SELECT fp FROM ids_lhs)",
+            ),
+            (
+                "member rhs, global",
+                member(Col::Fp, Set::Table(TableName::Rhs))
+                    .global()
+                    .to_string(),
+                "fingerprint IN (SELECT fp FROM ids_rhs)",
+            ),
+            (
+                "hs member lhs",
+                member(Col::Hs, Set::Table(TableName::Lhs)).to_string(),
+                "hs.fingerprint IN (SELECT fp FROM ids_lhs)",
+            ),
+            (
+                "level_ids from a table",
+                level_ids_decl(LevelIdsFrom::Table(TableName::Lhs)).to_string(),
+                "(SELECT groupArray(fp) FROM ids_lhs) AS level_ids",
+            ),
+            (
+                "members from a table",
+                members_from(TableName::Rhs),
+                "SELECT fp AS fingerprint, rank, JSONExtractKeysAndValues(labels, 'String') AS kv\nFROM ids_rhs",
+            ),
+        ];
+        for (what, got, want) in &texts {
+            if got != want {
+                failures.push(format!("{what}: {got:?}, want {want:?}"));
+            }
+        }
+        // Each table member's computed length, its text's length and its
+        // text's capacity.
+        for (m, want) in [
+            (member(Col::Fp, Set::Table(TableName::Lhs)), 39),
+            (member(Col::Fp, Set::Table(TableName::Rhs)).global(), 39),
+            (member(Col::Hs, Set::Table(TableName::Lhs)), 42),
+        ] {
+            let text = m.text();
+            if (m.len(), text.len(), text.capacity()) != (want, want, want) {
+                failures.push(format!(
+                    "{text:?}: len {}, text {}, capacity {}, want {want}",
+                    m.len(),
+                    text.len(),
+                    text.capacity()
+                ));
+            }
+        }
+        // A table side's methods.
+        for once in [false, true] {
+            for name in [TableName::Lhs, TableName::Rhs] {
+                let side = SideForm::Table { once, name };
+                let named = side.named("Q");
+                if named
+                    != (Named::Lookup {
+                        ids: "Q".to_string(),
+                    })
+                {
+                    failures.push(format!("{side:?}: named {named:?}"));
+                }
+                if side.level_ids() != once {
+                    failures.push(format!("{side:?}: level_ids {}", side.level_ids()));
+                }
+                let set = format!("{:?}", side.count_set("Q"));
+                let want = if once {
+                    format!("{:?}", Set::LevelIds)
+                } else {
+                    format!("{:?}", Set::Table(name))
+                };
+                if set != want {
+                    failures.push(format!("{side:?}: count_set {set}, want {want}"));
+                }
+                if side.form() != (Form::Table { once }) {
+                    failures.push(format!("{side:?}: form {:?}", side.form()));
+                }
+            }
+        }
+        // The one eligibility check.
+        let (list, members) = ("L".to_string(), "M".to_string());
+        let listed = SideForm::Listed {
+            list: list.clone(),
+            members: members.clone(),
+        };
+        let once = SideForm::ListedOnce { list, members };
+        for (what, side, first, want) in [
+            (
+                "Listed, first form",
+                &listed,
+                true,
+                Some(SideForm::Table {
+                    once: false,
+                    name: TableName::Rhs,
+                }),
+            ),
+            (
+                "ListedOnce, first form",
+                &once,
+                true,
+                Some(SideForm::Table {
+                    once: true,
+                    name: TableName::Rhs,
+                }),
+            ),
+            ("Listed, a later form", &listed, false, None),
+            ("ListedOnce, a later form", &once, false, None),
+            ("Lookup", &SideForm::Lookup, true, None),
+            ("LookupOnce", &SideForm::LookupOnce, true, None),
+        ] {
+            let got = side.to_table(first, TableName::Rhs);
+            if got != want {
+                failures.push(format!("to_table {what}: {got:?}, want {want:?}"));
+            }
+        }
+        if (TableName::of_side(0), TableName::of_side(1)) != (TableName::Lhs, TableName::Rhs) {
+            failures.push("of_side".to_string());
+        }
+        // The one projection rule, and the literal members it chooses.
+        let by = Grouping {
+            without: false,
+            labels: vec!["i".to_string()],
+        };
+        let without = Grouping {
+            without: true,
+            labels: vec!["i".to_string()],
+        };
+        let keep = by.labels.as_slice();
+        let a = pulsus_model::LabelSet::from_verbatim([
+            ("__name__".to_string(), "m".to_string()),
+            ("i".to_string(), "a".to_string()),
+            ("job".to_string(), "x".to_string()),
+        ]);
+        let lits = lits();
+        let pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)> = vec![(lits[0], &a), (lits[1], &a)];
+        use crate::metrics::render::grouped::{listed_members, members_known, members_known_for};
+        for (kind, gn, grouping, want, members) in [
+            (
+                FormKind::Listed,
+                "by",
+                Some(&by),
+                Projection::All,
+                members_known(&pairs),
+            ),
+            (
+                FormKind::Listed,
+                "without",
+                Some(&without),
+                Projection::All,
+                members_known(&pairs),
+            ),
+            (
+                FormKind::Listed,
+                "none",
+                None,
+                Projection::All,
+                members_known(&pairs),
+            ),
+            (
+                FormKind::ListedOnce,
+                "by",
+                Some(&by),
+                Projection::Keep(keep),
+                members_known_for(&pairs, Some(keep), Some(LEVEL_IDS)),
+            ),
+            (
+                FormKind::ListedOnce,
+                "without",
+                Some(&without),
+                Projection::None,
+                String::new(),
+            ),
+            (
+                FormKind::ListedOnce,
+                "none",
+                None,
+                Projection::None,
+                String::new(),
+            ),
+        ] {
+            let got = member_projection(kind, grouping);
+            if got != want {
+                failures.push(format!(
+                    "member_projection {kind:?} {gn}: {got:?}, want {want:?}"
+                ));
+            }
+            let text = listed_members(&pairs, kind, grouping);
+            if text != members {
+                failures.push(format!(
+                    "listed_members {kind:?} {gn}: {text:?}, want {members:?}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T-P3b-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P3b-5** (B5): the labels a listed member carries are chosen in
+    /// one place: outside names.rs `member_projection(` is called only in
+    /// `listed_members` and `node_tables`, and `level_side` writes its
+    /// members through `listed_members`.
+    #[test]
+    fn t_p3b_5_one_place_chooses_a_members_labels() {
+        use crate::metrics::tests::{fn_spans, inside};
+        let files = product();
+        let mut failures = Vec::new();
+        let mut callers = 0;
+        for (name, text) in &files {
+            if name == "render/names.rs" {
+                continue;
+            }
+            let spans: Vec<(usize, usize)> = ["listed_members", "node_tables"]
+                .iter()
+                .flat_map(|f| fn_spans(text, f))
+                .collect();
+            for (at, _) in text.match_indices("member_projection(") {
+                if inside(&spans, at) {
+                    callers += 1;
+                } else {
+                    failures.push(format!("{name}: `member_projection(` at byte {at}"));
+                }
+            }
+        }
+        if callers != 2 {
+            failures.push(format!(
+                "{callers} calls in listed_members and node_tables, want 2"
+            ));
+        }
+        let exec = &files
+            .iter()
+            .find(|(name, _)| name == "exec.rs")
+            .expect("exec.rs")
+            .1;
+        let sides = fn_spans(exec, "level_side");
+        let calls = exec
+            .match_indices("listed_members(")
+            .filter(|(at, _)| inside(&sides, *at))
+            .count();
+        if sides.len() != 1 || calls != 1 {
+            failures.push(format!(
+                "level_side: {} spans, {calls} calls of listed_members",
+                sides.len()
+            ));
+        }
+        for (at, _) in exec.match_indices("level_members(") {
+            if inside(&sides, at) {
+                failures.push("level_side calls level_members".to_string());
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "T-P3b-5 (B5):\n{}",
+            failures.join("\n")
+        );
     }
 
     /// **T62b-7**: a pushed side's routed form follows its side form: the

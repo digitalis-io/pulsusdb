@@ -211,7 +211,7 @@ impl std::fmt::Debug for MetricsDispatch {
 /// It fails closed: `false` also for an `IN` not followed by `(`, an
 /// unbalanced parenthesis or a quote left open. Text inside quotes is not
 /// read as keywords.
-pub(crate) fn one_table_per_access(sql: &str) -> bool {
+pub(crate) fn one_table_per_access(sql: &str, supplied: &[&str]) -> bool {
     let b = sql.as_bytes();
     // One entry per open parenthesis: whether it was opened by an `IN`.
     let mut open: Vec<bool> = Vec::new();
@@ -258,7 +258,21 @@ pub(crate) fn one_table_per_access(sql: &str) -> bool {
             if word.eq_ignore_ascii_case("IN") {
                 after_in = true;
             } else if word.eq_ignore_ascii_case("FROM") && open.iter().any(|&by_in| by_in) {
-                return false;
+                // P3b: `FROM` a table sent with the request is no table
+                // access.
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_') {
+                    k += 1;
+                }
+                // Stub (tests commit): the supplied names are ignored.
+                if supplied.len() < usize::MAX || !supplied.contains(&&sql[j..k]) {
+                    return false;
+                }
+                i = k;
             }
             continue;
         }
@@ -278,8 +292,8 @@ const LAG_GUARD_KEYS: [&str; 3] = [
 
 /// `settings` for `sql`: unchanged when `sql` is one-table, and otherwise
 /// without the lag guard's three settings, as before issue #18 part 2c.
-fn scoped(sql: &str, settings: &QuerySettings) -> QuerySettings {
-    if one_table_per_access(sql) {
+fn scoped(sql: &str, settings: &QuerySettings, supplied: &[&str]) -> QuerySettings {
+    if one_table_per_access(sql, supplied) {
         return settings.clone();
     }
     LAG_GUARD_KEYS
@@ -294,8 +308,9 @@ pub(crate) fn sent_settings(
     sql: &str,
     settings: &QuerySettings,
     log_comment: Option<&str>,
+    supplied: &[&str],
 ) -> QuerySettings {
-    tag(scoped(sql, settings), log_comment)
+    tag(scoped(sql, settings, supplied), log_comment)
 }
 
 /// `settings` with `log_comment = comment`, when there is one.
@@ -438,7 +453,9 @@ mod leaf {
             sql: String,
             settings: &QuerySettings,
         ) -> Result<Vec<R>, ReadError> {
-            let stream = self.stream::<R>(sql, settings).await?;
+            let stream = self
+                .stream::<R, _>(sql, settings, clickhouse::query::NoTables)
+                .await?;
             let mut out = Vec::new();
             drain_each(stream, self.read_max_memory_bytes, |row| {
                 out.push(row);
@@ -459,10 +476,17 @@ mod leaf {
             meter: &mut Meter<'_>,
         ) -> Result<Vec<R>, ReadError> {
             let mut out = Vec::new();
-            self.fetch_each_charged(sql, settings, in_flight, meter, |row, _| {
-                out.push(row);
-                Ok(())
-            })
+            self.fetch_each_charged(
+                sql,
+                settings,
+                in_flight,
+                meter,
+                clickhouse::query::NoTables,
+                |row, _| {
+                    out.push(row);
+                    Ok(())
+                },
+            )
             .await?;
             Ok(out)
         }
@@ -470,7 +494,7 @@ mod leaf {
         /// Issue #989 step 5.1: one charged statement, each row handed to
         /// `each` with its class as it is decoded (issue #904 part 4), with
         /// no `Vec` of the rows.
-        pub(crate) async fn fetch_each_charged<R: ChRow + Metered>(
+        pub(crate) async fn fetch_each_charged<R: ChRow + Metered, C: clickhouse::query::Tables>(
             &self,
             sql: String,
             settings: &QuerySettings,
@@ -478,9 +502,10 @@ mod leaf {
             // future, in place.
             #[cfg_attr(not(test), allow(unused_variables))] in_flight: InFlight<'_>,
             meter: &mut Meter<'_>,
+            tables: C,
             each: impl FnMut(R, R::Class) -> Result<(), ReadError>,
         ) -> Result<(), ReadError> {
-            let stream = self.stream::<R>(sql, settings).await?;
+            let stream = self.stream::<R, C>(sql, settings, tables).await?;
             // Tests only: the drain's rows count for the statement's probe
             // until `in_flight` drops, here at the end, or with this future
             // if it is cancelled. It is not moved after this.
@@ -494,20 +519,28 @@ mod leaf {
 
         /// The statement's text checked, its settings and `log_comment`
         /// set, and its stream opened, the dispatch's error mapped.
-        async fn stream<R: ChRow>(
+        async fn stream<R: ChRow, C: clickhouse::query::Tables>(
             &self,
             sql: String,
             settings: &QuerySettings,
+            tables: C,
         ) -> Result<ChRowStream<'_, R>, ReadError> {
             let sql = escape_query_placeholders(&sql);
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings = &super::sent_settings(&sql, settings, self.log_comment.as_deref());
-            self.client
-                .query_stream::<R>(&sql, settings)
-                .await
-                .map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))
+            let supplied: Vec<&str> = tables.as_slice().iter().map(|t| t.name.as_str()).collect();
+            let settings =
+                &super::sent_settings(&sql, settings, self.log_comment.as_deref(), &supplied);
+            let stream = if supplied.is_empty() {
+                self.client.query_stream::<R>(&sql, settings).await
+            } else {
+                drop(supplied);
+                self.client
+                    .query_stream_with_tables::<R>(&sql, settings, tables.into_vec())
+                    .await
+            };
+            stream.map_err(|e| map_metrics_read_error(e, self.read_max_memory_bytes))
         }
 
         /// [`Self::fetch_rows_with`] for an exemplar statement (issue #501
@@ -530,7 +563,7 @@ mod leaf {
             if let Err(reason) = crate::querytext::ensure_query_text_fits(&sql) {
                 return Err(ReadError::QueryTooBroad(reason));
             }
-            let settings = &super::sent_settings(&sql, settings, self.log_comment.as_deref());
+            let settings = &super::sent_settings(&sql, settings, self.log_comment.as_deref(), &[]);
             let stream: ChRowStream<'_, R> = self
                 .client
                 .query_stream::<R>(&sql, settings)
@@ -1503,11 +1536,11 @@ mod tests {
         let base = crate::metrics::exec::lag_guard(QuerySettings::new(), 7);
         for (case, sql, one_table) in cases {
             assert_eq!(
-                one_table_per_access(sql),
+                one_table_per_access(sql, &[]),
                 one_table,
                 "({case}) the classifier"
             );
-            for (step, sent) in [("sent_settings", sent_settings(sql, &base, Some("c")))] {
+            for (step, sent) in [("sent_settings", sent_settings(sql, &base, Some("c"), &[]))] {
                 assert_eq!(sent.get("log_comment"), Some("c"), "({case}) {step}");
                 for (key, value) in KEYS {
                     let want = if one_table { Some(value) } else { None };
@@ -1541,13 +1574,14 @@ mod tests {
             sql.contains("FROM metric_samples") && sql.contains("FROM metric_hist_samples AS hs"),
             "the merged read reads both tables:\n{sql}"
         );
-        assert!(one_table_per_access(&sql), "{sql}");
+        assert!(one_table_per_access(&sql, &[]), "{sql}");
         // The settings step every metrics read goes through keeps the
         // three lag guard settings on it.
         let sent = sent_settings(
             &sql,
             &crate::metrics::exec::lag_guard(QuerySettings::new(), 7),
             Some("c"),
+            &[],
         );
         for (key, value) in [
             ("max_replica_delay_for_distributed_queries", "7"),
@@ -1556,5 +1590,92 @@ mod tests {
         ] {
             assert_eq!(sent.get(key), Some(value), "{key}");
         }
+    }
+
+    /// **T-P3b-6** (plan-P3b §2.5): a `FROM` reading a table sent with the
+    /// request is no table access, so the lag guard stays on a table
+    /// statement; a name not supplied, or a side read by a metric lookup,
+    /// is one.
+    #[test]
+    fn t_p3b_6_a_supplied_table_is_no_table_access() {
+        let table = include_str!("../../tests/golden/promql_compiler/p3b_12j_table.sql");
+        let supplied = ["ids_lhs", "ids_rhs"];
+        let lookup = table.replacen(
+            "(SELECT fp FROM ids_rhs)",
+            "(SELECT fingerprint FROM metric_series_dist WHERE org_id = 't2' AND metric_name = 'n_total')",
+            1,
+        );
+        assert_ne!(lookup, table, "the lookup replaced one table read");
+        let mut failures = Vec::new();
+        for (what, sql, names, want) in [
+            ("tables supplied", table, &supplied[..], true),
+            ("no table supplied", table, &[][..], false),
+            ("one side a lookup", lookup.as_str(), &supplied[..], false),
+        ] {
+            if one_table_per_access(sql, names) != want {
+                failures.push(format!("{what}: want {want}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P3b-6:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P3b-6** (plan-P3b §2.4–§2.5): 12j's explain-only statement at
+    /// its node's length is sent with the default cap's parameters, lag
+    /// settings included, then the four table pairs.
+    #[tokio::test]
+    async fn t_p3b_6_a_table_statement_keeps_its_settings() {
+        use crate::metrics::exec::statement_tests::p3b_join_explain_only as run;
+        let at_default = run(None).await;
+        let node = at_default
+            .explain
+            .stages
+            .iter()
+            .find(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"))
+            .unwrap_or_else(|| panic!("no pushed node: {:#?}", at_default.explain.stages));
+        let len = node.sql.replace('?', "??").len() as u64;
+        assert_eq!(
+            at_default.statements.len(),
+            1,
+            "{:#?}",
+            at_default.statements
+        );
+        let at_len = run(Some(len)).await;
+        assert_eq!(at_len.statements.len(), 1, "{:#?}", at_len.statements);
+        let (base, sent) = (&at_default.statements[0], &at_len.statements[0]);
+        assert!(
+            sent.sql.contains("IN (SELECT fp FROM ids_lhs)"),
+            "{}",
+            sent.sql
+        );
+        let mut want: Vec<(String, String)> = base.params.clone();
+        let mut got: Vec<(String, String)> = sent.params.clone();
+        let tables: Vec<(String, String)> = got.split_off(got.len().min(base.params.len()));
+        want.sort();
+        got.sort();
+        let mut failures = Vec::new();
+        if got != want {
+            failures.push(format!("params: {got:?}, want {want:?}"));
+        }
+        for key in [
+            "max_replica_delay_for_distributed_queries",
+            "fallback_to_stale_replicas_for_distributed_queries",
+            "prefer_localhost_replica",
+        ] {
+            if !got.iter().any(|(k, _)| k == key) {
+                failures.push(format!("the lag setting {key} is missing"));
+            }
+        }
+        let names: Vec<&str> = tables.iter().map(|(k, _)| k.as_str()).collect();
+        if names
+            != [
+                "ids_lhs_structure",
+                "ids_lhs_format",
+                "ids_rhs_structure",
+                "ids_rhs_format",
+            ]
+        {
+            failures.push(format!("the table pairs: {tables:?}"));
+        }
+        assert!(failures.is_empty(), "T-P3b-6:\n{}", failures.join("\n"));
     }
 }

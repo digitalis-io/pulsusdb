@@ -55,6 +55,8 @@ pub(crate) const UNCHECKED: Breach = Breach {
 /// stack; allocates nothing.
 pub(in crate::metrics) struct ContractTables<'a> {
     names: [&'a str; 6],
+    /// P3b: the external tables the statement is sent with, by its facts.
+    external: [Option<&'static str>; 2],
 }
 
 impl<'a> ContractTables<'a> {
@@ -69,6 +71,22 @@ impl<'a> ContractTables<'a> {
                 &c.label_index_table,
                 &c.label_values_table,
             ],
+            external: [None, None],
+        }
+    }
+
+    /// P3b: [`ContractTables::of`] with the external tables `stmt`'s facts
+    /// say it is sent with: a read of one carries no stored data, so it
+    /// needs no tenant and no window.
+    pub(in crate::metrics) fn for_statement(cq: &'a CompiledQuery<'_>, stmt: &Statement) -> Self {
+        let mut external = [None, None];
+        // Stub (tests commit): `of`.
+        for (i, name, _) in stmt.table_sides().filter(|_| false) {
+            external[i] = Some(name.as_str());
+        }
+        ContractTables {
+            external,
+            ..ContractTables::of(cq)
         }
     }
 
@@ -84,6 +102,8 @@ impl<'a> ContractTables<'a> {
         let [samples, hist, ..] = self.names;
         if table == samples || table == hist {
             TableKind::Raw
+        } else if self.external.contains(&Some(table)) {
+            TableKind::External
         } else if self.holds(table) {
             TableKind::Other
         } else {
@@ -101,6 +121,8 @@ pub(in crate::metrics) enum TableKind {
     Level,
     /// The config's series, labels, label index and label values tables.
     Other,
+    /// P3b: an external table sent with the statement.
+    External,
 }
 
 /// Every clause that can follow `WHERE` in a `SELECT`, and every set
@@ -378,7 +400,7 @@ impl Read<'_, '_> {
         let (lower, uppers): (&str, &[&str]) = match self.kind {
             TableKind::Raw => ("unix_milli > ", &["unix_milli <= "]),
             TableKind::Level => ("t_end > ", &["t_end <= ", "t_last < "]),
-            TableKind::Other => return,
+            TableKind::Other | TableKind::External => return,
         };
         // A raw read's bounds are on its own alias.
         let pred = match (self.kind, self.alias) {
@@ -488,8 +510,9 @@ fn read(
             k = e;
         }
     }
-    if t.called(k) {
-        // A table function, not a read.
+    if t.called(k) || kind == TableKind::External {
+        // A table function, or a table sent with the request: not a read
+        // of stored data.
         return Ok(());
     }
     // Its WHERE: the next at the read's depth, before a boundary or the
@@ -534,7 +557,13 @@ fn read(
 /// Walks `stmt` and marks it checked when every rule passes; a breaching
 /// statement is left unmarked.
 pub(in crate::metrics) fn at_build(stmt: &mut Statement, cq: &CompiledQuery<'_>) {
-    if walk(stmt.sql(), &ContractTables::of(cq), cq.tenant()).is_ok() {
+    if walk(
+        stmt.sql(),
+        &ContractTables::for_statement(cq, stmt),
+        cq.tenant(),
+    )
+    .is_ok()
+    {
         stmt.mark_checked();
     }
 }
@@ -547,9 +576,13 @@ pub(in crate::metrics) fn phase<'s>(
 ) -> Result<(), ReadError> {
     for stmt in stmts {
         if !stmt.checked() {
-            let breach = walk(stmt.sql(), &ContractTables::of(cq), cq.tenant())
-                .err()
-                .unwrap_or(UNCHECKED);
+            let breach = walk(
+                stmt.sql(),
+                &ContractTables::for_statement(cq, stmt),
+                cq.tenant(),
+            )
+            .err()
+            .unwrap_or(UNCHECKED);
             return Err(ReadError::Contract(breach));
         }
     }
