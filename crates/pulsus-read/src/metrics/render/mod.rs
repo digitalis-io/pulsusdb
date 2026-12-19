@@ -1221,7 +1221,8 @@ mod tests {
         let join = super::super::grouped::JoinShape {
             op: RangeAggOp::Sum,
             grouping: None,
-            bin: pulsus_promql::BinOp::Add,
+            bin: crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
+                .expect("a pushed operator"),
             bool_modifier: false,
             lhs: join_side("a"),
             rhs: join_side("b"),
@@ -1236,7 +1237,8 @@ mod tests {
             None,
             grid(),
             RangeAggOp::Sum,
-            pulsus_promql::BinOp::Add,
+            crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
+                .expect("a pushed operator"),
             false,
             &counts,
         );
@@ -2109,7 +2111,8 @@ mod tests {
                                     let join = JoinShape {
                                         op: RangeAggOp::Sum,
                                         grouping: Some(grouping(false)),
-                                        bin,
+                                        bin: crate::metrics::grouped::JoinOp::of(bin)
+                                            .expect("a pushed operator"),
                                         bool_modifier,
                                         lhs: join_side(lname),
                                         rhs: join_side(rname),
@@ -2136,7 +2139,8 @@ mod tests {
                                     let join = JoinShape {
                                         op: RangeAggOp::Sum,
                                         grouping: None,
-                                        bin: BinOp::Mul,
+                                        bin: crate::metrics::grouped::JoinOp::of(BinOp::Mul)
+                                            .expect("a pushed operator"),
                                         bool_modifier: false,
                                         lhs: join_side(lname),
                                         rhs: join_side(rname),
@@ -3091,6 +3095,8 @@ mod tests {
             ("exemplars.rs", "hydration_chunks"),
             ("exemplars.rs", "hex"),
             ("grouped.rs", "ignored_in_aggregation_name"),
+            // A pushed join's operator token, as `compile.rs`' `bin_op_name`.
+            ("grouped.rs", "sql"),
             ("labels.rs", "sql_fallback_sql"),
             ("promql_label_index.rs", "get"),
             ("promql_label_index.rs", "metric_name"),

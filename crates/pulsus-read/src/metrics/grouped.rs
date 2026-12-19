@@ -313,7 +313,7 @@ pub struct JoinSide {
 pub struct JoinShape {
     pub op: RangeAggOp,
     pub grouping: Option<Grouping>,
-    pub bin: pulsus_promql::BinOp,
+    pub bin: JoinOp,
     pub bool_modifier: bool,
     pub lhs: JoinSide,
     pub rhs: JoinSide,
@@ -425,19 +425,21 @@ impl JoinOp {
     #[deny(clippy::wildcard_enum_match_arm)]
     pub fn of(bin: pulsus_promql::BinOp) -> Result<JoinOp, NodeDecline> {
         use pulsus_promql::BinOp;
-        // Stub (tests commit): today's two maps and gate, joined.
-        Ok(match bin {
-            BinOp::Add => JoinOp::Add,
-            BinOp::Sub => JoinOp::Sub,
-            BinOp::Mul => JoinOp::Mul,
-            BinOp::Eq => JoinOp::Eq,
-            BinOp::Ne => JoinOp::Ne,
-            BinOp::Lt => JoinOp::Lt,
-            BinOp::Le => JoinOp::Le,
-            BinOp::Gt => JoinOp::Gt,
-            BinOp::Ge => JoinOp::Ge,
-            _ => JoinOp::Div,
-        })
+        match bin {
+            BinOp::Add => Ok(JoinOp::Add),
+            BinOp::Sub => Ok(JoinOp::Sub),
+            BinOp::Mul => Ok(JoinOp::Mul),
+            BinOp::Div => Ok(JoinOp::Div),
+            BinOp::Eq => Ok(JoinOp::Eq),
+            BinOp::Ne => Ok(JoinOp::Ne),
+            BinOp::Lt => Ok(JoinOp::Lt),
+            BinOp::Le => Ok(JoinOp::Le),
+            BinOp::Gt => Ok(JoinOp::Gt),
+            BinOp::Ge => Ok(JoinOp::Ge),
+            BinOp::Mod | BinOp::Pow | BinOp::Atan2 | BinOp::TrimUpper | BinOp::TrimLower => {
+                Err(NodeDecline::Operator)
+            }
+        }
     }
 
     /// The operator as the statement writes it.
@@ -738,12 +740,10 @@ fn verdict_of(
             if by_name(grouping) {
                 return Some(Err(NodeDecline::NameGrouping));
             }
-            use pulsus_promql::BinOp;
-            if !(matches!(bin, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-                || bin.is_comparison())
-            {
-                return Some(Err(NodeDecline::Operator));
-            }
+            let bin = match JoinOp::of(*bin) {
+                Ok(b) => b,
+                Err(d) => return Some(Err(d)),
+            };
             // Part 5, D7a: `fill` stays in the process.
             if *fill != pulsus_promql::FillValues::default() {
                 return Some(Err(NodeDecline::Matching));
@@ -770,7 +770,7 @@ fn verdict_of(
             Some(Ok(PushKind::Join(JoinShape {
                 op,
                 grouping: grouping.cloned(),
-                bin: *bin,
+                bin,
                 bool_modifier: *bool_modifier,
                 lhs,
                 rhs,
@@ -3096,7 +3096,7 @@ mod tests {
         let j = join_of("sum by (instance) (rate(rx[5m]) + rate(tx[5m]))", &[]);
         assert_eq!(
             (j.op, j.bin, j.bool_modifier),
-            (RangeAggOp::Sum, pulsus_promql::BinOp::Add, false)
+            (RangeAggOp::Sum, JoinOp::Add, false)
         );
         assert_eq!(
             (j.lhs.selector, j.lhs.metric_name.as_str(), j.lhs.func),
