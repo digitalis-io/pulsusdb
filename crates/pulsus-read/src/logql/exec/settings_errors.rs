@@ -119,11 +119,12 @@ pub(super) fn scan_budget_spent(spent: u64, budget: u64) -> bool {
 /// ClickHouse's *unlimited* sentinel, so a zero cap is never issued). The
 /// one decision both paged reads (log lines, detected fields) take.
 #[inline]
-#[allow(dead_code)]
 pub(super) fn next_page_cap(spent: u64, budget: u64) -> Option<u64> {
-    // Tests-commit stub: the whole budget, whatever was spent.
-    let _ = spent;
-    Some(budget)
+    if scan_budget_spent(spent, budget) {
+        None
+    } else {
+        Some(budget - spent)
+    }
 }
 
 /// Maps a ClickHouse error to [`ReadError`], translating the byte-budget

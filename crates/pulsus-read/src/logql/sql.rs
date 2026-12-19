@@ -2880,8 +2880,7 @@ impl std::fmt::Display for StreamSet<'_> {
         match self {
             // Straight into the caller's buffer: no list text is built first.
             StreamSet::Listed(fps) => std::fmt::Display::fmt(&fp_list(fps), f),
-            // Tests-commit stub: the table is not named.
-            StreamSet::Table => Ok(()),
+            StreamSet::Table => write!(f, "SELECT fingerprint FROM {STREAM_TABLE}"),
         }
     }
 }
@@ -2916,9 +2915,13 @@ fn samples_prewhere(
     start_ns: i64,
     end_ns: i64,
 ) -> String {
-    // Tests-commit stub: the services alone, whatever the set.
-    let _ = (set, col, lower_op, start_ns, end_ns);
-    service_predicate(services)
+    let services = service_predicate(services);
+    match set {
+        StreamSet::Listed(_) => services,
+        StreamSet::Table => {
+            format!("{services} AND {col} {lower_op} {start_ns} AND {col} <= {end_ns}")
+        }
+    }
 }
 
 /// The `PREWHERE` clause of a metric read over the resolved set, after

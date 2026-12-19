@@ -2,9 +2,6 @@
 //! The one owner of the decision; every statement over the set is built
 //! through [`over_streams`] or [`try_over_streams`].
 
-// Tests-commit stub: nothing calls this module yet.
-#![allow(dead_code, unused_imports)]
-
 use clickhouse::query::ExternalTable;
 use pulsus_model::Fingerprint;
 
@@ -47,8 +44,22 @@ pub(crate) fn try_over_streams<E>(
     fingerprints: &[Fingerprint],
     render: impl Fn(StreamSet<'_>) -> Result<String, E>,
 ) -> Result<Statement, E> {
-    // Tests-commit stub: always listed.
     let lits = sql_literals(fingerprints);
+    if fingerprints.len() > STREAM_TABLE_MIN {
+        let sql = render(StreamSet::Table)?;
+        if sql.len() <= pulsus_clickhouse::TABLE_QUERY_TEXT_MAX {
+            let data = bytes::Bytes::from(pulsus_model::FpSet(&lits).row_binary());
+            return Ok(Statement {
+                sql,
+                table: Some(ExternalTable {
+                    name: STREAM_TABLE.to_string(),
+                    structure: STREAM_TABLE_STRUCTURE,
+                    format: "RowBinary",
+                    data,
+                }),
+            });
+        }
+    }
     Ok(Statement {
         sql: render(StreamSet::Listed(&lits))?,
         table: None,

@@ -75,6 +75,7 @@ mod discovery;
 mod explain_only_tests;
 mod explain_read;
 mod fetch;
+use fetch::prepare_statement;
 mod metric;
 mod metric_read;
 mod metric_routes;
@@ -105,7 +106,6 @@ pub use tail::*;
 pub use tail_state::*;
 pub use volume::*;
 mod stream_table;
-#[allow(unused_imports)]
 pub(crate) use stream_table::{Statement, over_streams, try_over_streams};
 
 /// Mints a resolved fingerprint set into the only form that may enter SQL

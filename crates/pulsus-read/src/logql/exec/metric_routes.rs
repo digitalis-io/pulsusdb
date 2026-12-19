@@ -97,45 +97,50 @@ impl LogQlEngine {
         let statement = match (refused, mp.step_ns) {
             (false, Some(step)) => {
                 let resolved = super::reduce::resolve_reduced(value, meta);
-                super::sql::metric_range_reduced(
-                    &self.tenant,
-                    &mp.table,
-                    value,
-                    &resolved.columns,
-                    services,
-                    super::sql::StreamSet::Listed(&sql_literals(&resolved.fingerprints)),
-                    super::sql::SlidingScan {
-                        window: super::sql::TimeWindow {
-                            start_ns: mp.start_ns,
-                            end_ns: mp.end_ns,
+                try_over_streams(&resolved.fingerprints, |set| {
+                    super::sql::metric_range_reduced(
+                        &self.tenant,
+                        &mp.table,
+                        value,
+                        &resolved.columns,
+                        services,
+                        set,
+                        super::sql::SlidingScan {
+                            window: super::sql::TimeWindow {
+                                start_ns: mp.start_ns,
+                                end_ns: mp.end_ns,
+                            },
+                            lower: mp.scan_lower,
+                            grid_start_ns: mp.grid_start_ns,
+                            step_ns: step.get(),
+                            range_ns: mp.range_ns.get(),
                         },
-                        lower: mp.scan_lower,
-                        grid_start_ns: mp.grid_start_ns,
-                        step_ns: step.get(),
-                        range_ns: mp.range_ns.get(),
-                    },
-                    predicates,
-                    self.key_route_test.bucketed_statement_max_memory_bytes,
-                )
+                        predicates,
+                        self.key_route_test.bucketed_statement_max_memory_bytes,
+                    )
+                })
                 .ok()
-                .map(|sql| (sql, resolved.class_labels))
+                .map(|stmt| (stmt, resolved.class_labels))
             }
             _ => None,
         };
-        let Some((sql, class_labels)) = statement else {
+        let Some((stmt, class_labels)) = statement else {
             return self
                 .run_bucketed_fallback(mp, fingerprints, meta, services, predicates, explain)
                 .await;
         };
         if let Some(e) = explain.as_mut() {
-            e.push("metric_read", sql.clone(), Some(mp.routing.reason.clone()));
+            e.push(
+                "metric_read",
+                stmt.sql.clone(),
+                Some(mp.routing.reason.clone()),
+            );
         }
-        let sql = escape_query_placeholders(&sql);
-        if crate::querytext::ensure_query_text_fits(&sql).is_err() {
+        let Ok(sql) = prepare_statement(&stmt.sql) else {
             return self
                 .run_bucketed_fallback(mp, fingerprints, meta, services, predicates, explain)
                 .await;
-        }
+        };
         let mut fold = super::reduce::ReducedFold::new(
             value,
             class_labels,
@@ -154,8 +159,11 @@ impl LogQlEngine {
         // and today's route issues another query after it.
         let todays_route = {
             let mut stream = match self
-                .client
-                .query_stream::<MetricReducedRow>(&sql, &self.budget_settings())
+                .send_statement::<MetricReducedRow>(
+                    &sql,
+                    stmt.table.as_ref(),
+                    &self.budget_settings(),
+                )
                 .await
             {
                 Ok(stream) => stream,
@@ -247,15 +255,17 @@ impl LogQlEngine {
         // (`optimize_read_in_order`, no server sort) for the streaming slide;
         // an instant query keeps the total-timestamp order its reducers pin.
         let rx = rx_column_for(compiled, client_needs_no_labels(mp, client))?;
-        let sql = client_metric_read_sql(
-            &self.tenant,
-            mp,
-            services,
-            fingerprints,
-            time_window,
-            predicates,
-            rx.as_ref(),
-        );
+        let stmt = over_streams(fingerprints, |set| {
+            client_metric_read_sql(
+                &self.tenant,
+                mp,
+                services,
+                set,
+                time_window,
+                predicates,
+                rx.as_ref(),
+            )
+        });
         // Issue #398: the hard-coded 8 GiB `max_memory_usage` override
         // that used to sit here is gone — every
         // LogQL read now carries the ceiling from
@@ -269,7 +279,11 @@ impl LogQlEngine {
             self.budget_settings()
         };
         if let Some(e) = explain.as_mut() {
-            e.push("metric_read", sql.clone(), Some(mp.routing.reason.clone()));
+            e.push(
+                "metric_read",
+                stmt.sql.clone(),
+                Some(mp.routing.reason.clone()),
+            );
         }
         // Stream the raw scan into reducer state (review round 1,
         // finding 1): rows fold into `ClientAggState` in bounded chunks,
@@ -344,7 +358,11 @@ impl LogQlEngine {
             // dropped (the `ChRowStream` lease rule) — no other query
             // runs inside this block, and the lease ends at the brace.
             let mut stream = self
-                .query_rows::<MetricScanRow, MetricScanRxRow>(&sql, &settings, rx.is_some())
+                .query_statement_rows::<MetricScanRow, MetricScanRxRow>(
+                    &stmt,
+                    &settings,
+                    rx.is_some(),
+                )
                 .await?;
             while let Some(row) = stream.next().await {
                 chunk.push(row.map_err(|e| {
@@ -425,11 +443,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &scan.streams_table,
-                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &scan.streams_table, set)
+                })
+                .sql,
                 None,
             );
         }
@@ -456,15 +473,17 @@ impl LogQlEngine {
                 &arena.rx_skipped(variants),
             )?)
         };
-        let sql = client_metric_read_sql(
-            &self.tenant,
-            scan,
-            &services,
-            &fingerprints,
-            time_window,
-            &lowered.predicates,
-            rx.as_ref(),
-        );
+        let stmt = over_streams(&fingerprints, |set| {
+            client_metric_read_sql(
+                &self.tenant,
+                scan,
+                &services,
+                set,
+                time_window,
+                &lowered.predicates,
+                rx.as_ref(),
+            )
+        });
         // Issue #398: the hard-coded 8 GiB `max_memory_usage` override
         // that used to sit here is gone — every
         // LogQL read now carries the ceiling from
@@ -480,7 +499,7 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "metric_read",
-                sql.clone(),
+                stmt.sql.clone(),
                 Some(scan.routing.reason.clone()),
             );
         }
@@ -491,7 +510,11 @@ impl LogQlEngine {
             // Scoped: the row stream holds its pooled connection until
             // dropped (the `ChRowStream` lease rule).
             let mut stream = self
-                .query_rows::<MetricScanRow, MetricScanRxRow>(&sql, &settings, rx.is_some())
+                .query_statement_rows::<MetricScanRow, MetricScanRxRow>(
+                    &stmt,
+                    &settings,
+                    rx.is_some(),
+                )
                 .await?;
             while let Some(row) = stream.next().await {
                 chunk.push(row.map_err(|e| {

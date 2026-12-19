@@ -181,8 +181,11 @@ impl FpSet<'_> {
     /// each fingerprint's 16 bytes, little-endian, in order (issue #999).
     /// The data form of the same set [`FpSet`]'s `Display` writes as text.
     pub fn row_binary(&self) -> Vec<u8> {
-        // Tests-commit stub: no bytes.
-        Vec::new()
+        let mut out = Vec::with_capacity(self.0.len() * 16);
+        for lit in self.0 {
+            out.extend_from_slice(&lit.0.0.to_le_bytes());
+        }
+        out
     }
 }
 

@@ -410,15 +410,16 @@ impl LogQlEngine {
             if let Some(e) = explain.as_mut() {
                 e.push(
                     "series_activity_filter",
-                    super::sql::active_fingerprints(
-                        &self.tenant,
-                        &self.config.rollup_table,
-                        super::sql::ActivityScope::Listed(super::sql::StreamSet::Listed(
-                            &sql_literals(&fingerprints),
-                        )),
-                        window,
-                        self.config.rollup_res_ns,
-                    ),
+                    over_streams(&fingerprints, |set| {
+                        super::sql::active_fingerprints(
+                            &self.tenant,
+                            &self.config.rollup_table,
+                            super::sql::ActivityScope::Listed(set),
+                            window,
+                            self.config.rollup_res_ns,
+                        )
+                    })
+                    .sql,
                     None,
                 );
             }
@@ -430,11 +431,10 @@ impl LogQlEngine {
         if let Some(e) = explain.as_mut() {
             e.push(
                 "stage2_hydration",
-                super::sql::stage2(
-                    &self.tenant,
-                    &streams_table,
-                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::stage2(&self.tenant, &streams_table, set)
+                })
+                .sql,
                 None,
             );
         }

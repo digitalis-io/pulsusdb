@@ -123,12 +123,14 @@ impl LogQlEngine {
         };
         let (sql, routing) = if matches!(expr, Expr::Log(le) if le.pipeline.is_empty()) {
             (
-                super::sql::log_stats_rollup(
-                    &self.tenant,
-                    &self.config.rollup_table,
-                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-                    window,
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::log_stats_rollup(
+                        &self.tenant,
+                        &self.config.rollup_table,
+                        set,
+                        window,
+                    )
+                }),
                 super::plan::RoutingDecision {
                     chosen: super::plan::RouteChoice::Rollup,
                     reason: "rollup: no line filter — stats served from the rollup with zero \
@@ -143,25 +145,26 @@ impl LogQlEngine {
             if let Some(e) = explain.as_mut() {
                 e.push(
                     "stage2_hydration",
-                    super::sql::stage2(
-                        &self.tenant,
-                        &sp.streams_table,
-                        super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-                    ),
+                    over_streams(&fingerprints, |set| {
+                        super::sql::stage2(&self.tenant, &sp.streams_table, set)
+                    })
+                    .sql,
                     None,
                 );
             }
             let meta = self.hydrate(&sp.streams_table, &fingerprints).await?;
             let services = distinct_escaped_services(&meta);
             (
-                super::sql::log_stats_raw(
-                    &self.tenant,
-                    &sp.samples_table,
-                    &services,
-                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-                    window,
-                    &sp.line_filters,
-                ),
+                over_streams(&fingerprints, |set| {
+                    super::sql::log_stats_raw(
+                        &self.tenant,
+                        &sp.samples_table,
+                        &services,
+                        set,
+                        window,
+                        &sp.line_filters,
+                    )
+                }),
                 super::plan::RoutingDecision {
                     chosen: super::plan::RouteChoice::Raw,
                     reason: format!(
@@ -174,13 +177,13 @@ impl LogQlEngine {
         };
         if let Some(e) = explain.as_mut() {
             e.set_routing(routing.clone());
-            e.push("stats_read", sql.clone(), Some(routing.reason.clone()));
+            e.push("stats_read", sql.sql.clone(), Some(routing.reason.clone()));
         }
 
         // An aggregation with no GROUP BY always returns exactly one row.
         let mut result = LogStats::default();
         let mut stream = self
-            .query_stream::<LogStatsRow>(&sql, &self.budget_settings())
+            .query_statement::<LogStatsRow>(&sql, &self.budget_settings())
             .await?;
         while let Some(row) = stream.next().await {
             let row = row.map_err(|e| {
@@ -285,15 +288,17 @@ impl LogQlEngine {
             start_ns: b.start_ns,
             end_ns: b.end_ns,
         };
-        let sql = super::sql::log_patterns_read(
-            &self.tenant,
-            &self.config.patterns_table,
-            super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
-            window,
-            step_ns,
-        );
+        let stmt = over_streams(&fingerprints, |set| {
+            super::sql::log_patterns_read(
+                &self.tenant,
+                &self.config.patterns_table,
+                set,
+                window,
+                step_ns,
+            )
+        });
         if let Some(e) = explain.as_mut() {
-            e.push("patterns_read", sql.clone(), None);
+            e.push("patterns_read", stmt.sql.clone(), None);
         }
 
         let mut series: Vec<PatternSeries> = Vec::new();
@@ -301,7 +306,7 @@ impl LogQlEngine {
             // Scoped so the stream's pooled-connection lease drops before the
             // (pure-CPU) ns→seconds mapping below.
             let mut stream = self
-                .query_stream::<PatternFetchRow>(&sql, &self.budget_settings())
+                .query_statement::<PatternFetchRow>(&stmt, &self.budget_settings())
                 .await?;
             while let Some(row) = stream.next().await {
                 let row = row.map_err(|e| {
