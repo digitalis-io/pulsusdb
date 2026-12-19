@@ -105,19 +105,22 @@ impl LogQlEngine {
         window: super::sql::TimeWindow,
         explain: Option<&mut PlanExplain>,
     ) -> Result<ResolvedStreams, ReadError> {
-        let above = self.config.narrow_above_streams;
-        let mut fingerprints = self.read_stage1(stage1_sql, above).await?;
-        if fingerprints.len() <= above {
-            // The server returns the rows in no fixed order; sorted, every
-            // statement built from the list has one text, and so does the
-            // explain trace (issue #624, part 3d).
-            fingerprints.sort_unstable();
-            return Ok(ResolvedStreams {
-                fingerprints,
-                narrowed: false,
-            });
+        match self
+            .read_stage1(stage1_sql, self.config.narrow_above_streams)
+            .await?
+        {
+            Stage1::Complete(mut fingerprints) => {
+                // The server returns the rows in no fixed order; sorted, every
+                // statement built from the list has one text, and so does the
+                // explain trace (issue #624, part 3d).
+                fingerprints.sort_unstable();
+                return Ok(ResolvedStreams {
+                    fingerprints,
+                    narrowed: false,
+                });
+            }
+            Stage1::PastThePoint => {}
         }
-        drop(fingerprints);
         let sql = super::sql::active_fingerprints(
             &self.tenant,
             &self.config.rollup_table,
@@ -134,12 +137,11 @@ impl LogQlEngine {
         })
     }
 
-    /// Stage 1's rows, unsorted; stops after `stop_above + 1`.
-    async fn read_stage1(
-        &self,
-        stage1_sql: &str,
-        stop_above: usize,
-    ) -> Result<Vec<Fingerprint>, ReadError> {
+    /// Stage 1's rows, unsorted, when there are at most `stop_above` of
+    /// them; [`Stage1::PastThePoint`] as soon as row `stop_above + 1`
+    /// arrives, when the read is abandoned and the rows are dropped. The
+    /// one comparison with the point (issue #1025).
+    async fn read_stage1(&self, stage1_sql: &str, stop_above: usize) -> Result<Stage1, ReadError> {
         let mut fingerprints = Vec::new();
         let mut stream = self
             .query_stream::<StreamRow>(stage1_sql, &self.budget_settings())
@@ -152,12 +154,12 @@ impl LogQlEngine {
                     self.config.read_max_memory_bytes,
                 )
             })?;
-            fingerprints.push(row.fingerprint);
-            if fingerprints.len() > stop_above {
-                break;
+            if fingerprints.len() == stop_above {
+                return Ok(Stage1::PastThePoint);
             }
+            fingerprints.push(row.fingerprint);
         }
-        Ok(fingerprints)
+        Ok(Stage1::Complete(fingerprints))
     }
 
     /// Every fingerprint ACTIVE in `window`, with no selector to narrow it
@@ -423,6 +425,14 @@ impl LogQlEngine {
             sp.result_limit
         }
     }
+}
+
+/// What [`LogQlEngine::read_stage1`] read (issue #1025).
+enum Stage1 {
+    /// Every row, at most `narrow_above_streams` of them.
+    Complete(Vec<Fingerprint>),
+    /// More rows than `narrow_above_streams`; none are kept.
+    PastThePoint,
 }
 
 /// What [`LogQlEngine::resolve_streams`] resolved (issue #1025).

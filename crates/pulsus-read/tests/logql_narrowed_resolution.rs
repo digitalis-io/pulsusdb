@@ -740,6 +740,34 @@ async fn the_narrowed_statement_runs_only_past_the_point() {
         "E6: the month build filters the month set"
     );
     assert_eq!(got, month_got, "E6: the answer is the month build's");
+    // E9: a mixed pair, in both orders. `{app="cap"}` is past the point and
+    // narrowed (p1, p2); `{app="cap", pod="p4"}` is under it and adds p4,
+    // which has no line. The union is filtered, so p4 is not answered.
+    for (order, pair) in [
+        (
+            "narrowed first",
+            [r#"{app="cap"}"#, r#"{app="cap", pod="p4"}"#],
+        ),
+        (
+            "narrowed last",
+            [r#"{app="cap", pod="p4"}"#, r#"{app="cap"}"#],
+        ),
+    ] {
+        let (got, mixed) = a
+            .series_explained(&[selector(pair[0]), selector(pair[1])], w())
+            .await
+            .unwrap_or_else(|e| panic!("E9 {order}: {e}"));
+        assert_eq!(
+            got,
+            vec![labels_of(1), labels_of(2)],
+            "E9 {order}: the inactive p4 is not answered"
+        );
+        assert!(
+            names(&mixed).iter().any(|n| n == "series_activity_filter"),
+            "E9 {order}: a set under the point keeps the activity filter: {:?}",
+            names(&mixed)
+        );
+    }
     // E7: the explain helper of a log query, past the point.
     let only_streams = a
         .explain(&selector(r#"{app="cap"}"#), &range(W_NS, W_END_NS))
