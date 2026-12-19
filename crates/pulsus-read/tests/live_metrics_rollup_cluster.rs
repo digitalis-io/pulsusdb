@@ -5925,9 +5925,10 @@ struct P4Dbs {
     lag: Fixture,
 }
 
-/// One database: C2's data and the wide fixture, its sample rows checked.
-async fn p4_land(name: &str, end: i64) -> Fixture {
-    let f = cc_database(&pulsus_testkit::test_db(name), end).await;
+/// One database, `db`: C2's data and the wide fixture, its sample rows
+/// checked.
+async fn p4_land(db: &str, end: i64) -> Fixture {
+    let f = cc_database(db, end).await;
     let c2 = cc_land(&f).await;
     let wide = cc_land_wide(&f).await;
     cc_check_rows(&f, [c2[0] + wide[0], c2[1] + wide[1]]).await;
@@ -5956,9 +5957,9 @@ async fn p4_databases() -> P4Dbs {
             .expect("connect"),
     )
     .await;
-    let wide = p4_land("pulsus_read_it_p4c_wide", end).await;
+    let wide = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_wide"), end).await;
     cc_levels(&wide).await;
-    let lag = p4_land("pulsus_read_it_p4c_lag", end).await;
+    let lag = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_lag"), end).await;
     build_level_to(&lag, end - 48 * MIN).await;
     for node in [&lag.shard1, &lag.shard2] {
         until_idle_on(node, &lag.db, 720).await;
@@ -6135,12 +6136,12 @@ async fn p4_run(
 }
 
 fn p4_key(db: P4Db, id: &str, org: &str, budget: Option<u64>) -> String {
-    let db = match db {
+    let which = match db {
         P4Db::Wide => "wide",
         P4Db::Lag => "lag",
     };
     let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
-    format!("{db}\t{id}\t'{org}'\t{b}")
+    format!("{which}\t{id}\t'{org}'\t{b}")
 }
 
 /// One record line: the key, then the run's fields.
