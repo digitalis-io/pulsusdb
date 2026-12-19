@@ -187,7 +187,7 @@ promql-parser = "=0.10.0"
 # `sha2` backs the corpus integrity check in `upstream_parser_corpus.rs`
 # (recomputes the vendored corpus's SHA-256 and asserts it against
 # `manifest.json` before running any case).
-sha2 = "0.10"
+sha2 = "0.11"
 
 # ADR 0003 (patch-and-vendor `promql-parser`, superseding ADR 0002's default
 # port-fallback): 5 leaf-level fixes (reserved-keyword lexing, backtick
