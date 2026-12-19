@@ -867,7 +867,11 @@ async fn a_list_at_the_stream_cap_is_admitted() {
     let lits = far_literals(100_000);
     let tenant = pulsus_model::Tenant::from_header(None, false).expect("the empty tenant");
 
-    let sql = pulsus_read::logql::sql::stage2(&tenant, "log_streams", &lits);
+    let sql = pulsus_read::logql::sql::stage2(
+        &tenant,
+        "log_streams",
+        pulsus_read::logql::sql::StreamSet::Listed(&lits),
+    );
     let r = try_read_all::<logql_rows::StreamMetaRow>(&client, &sql, &settings).await;
     assert!(r.is_ok(), "stage2: {r:?}");
     assert!(r.unwrap().is_empty(), "stage2: zero rows");

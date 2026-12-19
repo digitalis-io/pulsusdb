@@ -310,7 +310,9 @@ async fn filter_indices(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &format!("{db}.log_samples"),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: ts_ns - 3_600_000_000_000,
             end_ns: ts_ns + 3_600_000_000_000,

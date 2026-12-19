@@ -112,7 +112,7 @@ pub(super) fn bucketed_range_sql(
         return super::sql::metric_range_rollup(
             tenant,
             metric_source(mp),
-            &sql_literals(fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
             super::sql::SlidingScan {
                 window,
                 lower: mp.scan_lower,
@@ -173,7 +173,7 @@ pub(super) fn bucketed_range_sql(
             tenant,
             metric_source(mp),
             services,
-            &sql_literals(fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
             super::sql::SlidingScan {
                 window,
                 lower: mp.scan_lower,
@@ -194,7 +194,7 @@ pub(super) fn bucketed_range_sql(
         tenant,
         metric_source(mp),
         services,
-        &sql_literals(fingerprints),
+        super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
         super::sql::BucketedScan {
             window,
             lower: mp.scan_lower,
@@ -463,7 +463,7 @@ pub(super) fn client_metric_read_sql(
             tenant,
             &mp.table,
             services,
-            &sql_literals(fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
             window,
             mp.scan_lower,
             predicates,
@@ -475,7 +475,7 @@ pub(super) fn client_metric_read_sql(
             tenant,
             &mp.table,
             services,
-            &sql_literals(fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
             window,
             mp.scan_lower,
             predicates,

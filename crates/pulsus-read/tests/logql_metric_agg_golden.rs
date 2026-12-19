@@ -2856,7 +2856,7 @@ fn rate_counter_excludes_a_sample_at_exactly_t_minus_range() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &mp.table,
         &[pulsus_read::logql::predicate::literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         pulsus_read::logql::sql::TimeWindow {
             start_ns: mp.start_ns,
             end_ns: mp.end_ns,

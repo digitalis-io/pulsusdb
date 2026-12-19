@@ -37,7 +37,7 @@ impl LogQlEngine {
         let stage2_sql = super::sql::stage2(
             &self.tenant,
             &sp.streams_table,
-            &sql_literals(&fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
         );
         explain.push("stage2_hydration", stage2_sql.clone(), None);
         let meta = self.hydrate(&sp.streams_table, &fingerprints).await?;
@@ -49,7 +49,7 @@ impl LogQlEngine {
             &self.tenant,
             &sp.samples_table,
             &services,
-            &sql_literals(&fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
             super::sql::TimeWindow {
                 start_ns: sp.start_ns,
                 end_ns: sp.end_ns,
@@ -101,7 +101,7 @@ impl LogQlEngine {
             super::sql::stage2(
                 &self.tenant,
                 &mp.streams_table,
-                &sql_literals(&fingerprints),
+                super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
             ),
             None,
         );
@@ -212,7 +212,9 @@ impl LogQlEngine {
                                         r,
                                         &resolved.columns,
                                         &services,
-                                        &sql_literals(&resolved.fingerprints),
+                                        super::sql::StreamSet::Listed(&sql_literals(
+                                            &resolved.fingerprints,
+                                        )),
                                         super::sql::SlidingScan {
                                             window,
                                             lower: mp.scan_lower,
@@ -271,7 +273,7 @@ impl LogQlEngine {
                     &self.tenant,
                     metric_source(mp),
                     &services,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                     window,
                     mp.scan_lower,
                     &lowered.predicates,

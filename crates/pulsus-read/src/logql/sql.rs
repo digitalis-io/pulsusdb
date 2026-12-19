@@ -906,7 +906,7 @@ pub fn active_fingerprints(
     match scope {
         ActivityScope::All => {}
         ActivityScope::Listed(fps) => {
-            sql.push_str(&format!("fingerprint IN ({}) AND ", fp_list(fps)));
+            sql.push_str(&format!("fingerprint IN ({fps}) AND "));
         }
         ActivityScope::Resolved(stage1) => {
             sql.push_str(&format!("fingerprint GLOBAL IN (\n{stage1}\n) AND "));
@@ -947,8 +947,8 @@ fn join_fragments(branches: &[CheckedFragment]) -> String {
 /// Stage 2 — hydration (docs/schemas.md §3.2 line 307), byte-exact to the
 /// canonical shape: `SELECT fingerprint, service, labels FROM log_streams
 /// WHERE fingerprint IN (...)`.
-pub fn stage2(tenant: &Tenant, streams_table: &str, fingerprints: &[FpLiteral]) -> String {
-    let fp_list = fp_list(fingerprints);
+pub fn stage2(tenant: &Tenant, streams_table: &str, fingerprints: StreamSet<'_>) -> String {
+    let fp_list = fingerprints;
     format!(
         "SELECT fingerprint, service, labels FROM {streams_table} WHERE org_id = {} AND fingerprint IN ({fp_list})",
         tenant.sql_literal()
@@ -1002,7 +1002,7 @@ pub fn stage3(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     line_filters: &[CheckedFragment],
     direction: Direction,
@@ -1038,7 +1038,7 @@ pub fn stage3_with_rx(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     line_filters: &[CheckedFragment],
     direction: Direction,
@@ -1046,8 +1046,17 @@ pub fn stage3_with_rx(
     rx: Option<&CheckedFragment>,
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
+    let lower_op = ">";
+    let service_pred = samples_prewhere(
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower_op,
+        window.start_ns,
+        window.end_ns,
+    );
+    let fp_list = fingerprints;
     let order = match direction {
         Direction::Backward => "DESC",
         Direction::Forward => "ASC",
@@ -1056,7 +1065,7 @@ pub fn stage3_with_rx(
     let rx = rx_projection(rx);
 
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns > {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT fingerprint, timestamp_ns, body, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in line_filters {
         sql.push_str("\n  AND ");
@@ -1133,7 +1142,7 @@ pub fn stage3_keyset(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: KeysetLower,
     direction: Direction,
@@ -1161,7 +1170,7 @@ pub fn stage3_keyset_with_rx(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: KeysetLower,
     direction: Direction,
@@ -1170,20 +1179,34 @@ pub fn stage3_keyset_with_rx(
     rx: Option<&CheckedFragment>,
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
+    // The page's time bounds, decided once: its `WHERE` carries them, and
+    // over the table its `PREWHERE` repeats them. A later page starts
+    // (forward) or ends (backward) at the cursor.
+    let (lower_op, lo, hi) = match (direction, lower) {
+        (_, KeysetLower::First) => (">", start_ns, end_ns),
+        (
+            Direction::Forward,
+            KeysetLower::After {
+                tuple: (ts, ..), ..
+            },
+        ) => (">=", ts, end_ns),
+        (
+            Direction::Backward,
+            KeysetLower::After {
+                tuple: (ts, ..), ..
+            },
+        ) => (">", start_ns, ts),
+    };
+    let service_pred = samples_prewhere(services, fingerprints, "timestamp_ns", lower_op, lo, hi);
     let rx = rx_projection(rx);
 
     let mut sql = format!(
-        "SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})"
+        "SELECT fingerprint, timestamp_ns, body, cityHash64(body) AS body_hash, structured_metadata{rx}\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {lo} AND timestamp_ns <= {hi}"
     );
     match (direction, lower) {
-        (_, KeysetLower::First) => {
-            sql.push_str(&format!(
-                "\n  AND timestamp_ns > {start_ns} AND timestamp_ns <= {end_ns}"
-            ));
-        }
+        (_, KeysetLower::First) => {}
         (
             Direction::Forward,
             KeysetLower::After {
@@ -1192,7 +1215,7 @@ pub fn stage3_keyset_with_rx(
             },
         ) => {
             sql.push_str(&format!(
-                "\n  AND timestamp_ns >= {ts} AND timestamp_ns <= {end_ns}\n  AND (timestamp_ns, fingerprint, cityHash64(body)) >= ({ts}, {fp}, {hash})"
+                "\n  AND (timestamp_ns, fingerprint, cityHash64(body)) >= ({ts}, {fp}, {hash})"
             ));
         }
         (
@@ -1203,7 +1226,7 @@ pub fn stage3_keyset_with_rx(
             },
         ) => {
             sql.push_str(&format!(
-                "\n  AND timestamp_ns > {start_ns} AND timestamp_ns <= {ts}\n  AND (timestamp_ns, fingerprint, cityHash64(body)) <= ({ts}, {fp}, {hash})"
+                "\n  AND (timestamp_ns, fingerprint, cityHash64(body)) <= ({ts}, {fp}, {hash})"
             ));
         }
     }
@@ -1237,11 +1260,11 @@ pub fn stage3_keyset_with_rx(
 pub fn log_stats_rollup(
     tenant: &Tenant,
     rollup_table: &str,
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
     let t = tenant.sql_literal();
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
         "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(bucket_ns), 'UTC')) AS chunks, sum(count) AS entries, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {t} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}"
@@ -1258,16 +1281,25 @@ pub fn log_stats_raw(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     line_filters: &[CheckedFragment],
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
+    let lower_op = ">";
+    let service_pred = samples_prewhere(
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower_op,
+        window.start_ns,
+        window.end_ns,
+    );
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let mut sql = format!(
-        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(timestamp_ns), 'UTC')) AS chunks, count() AS entries, sum(length(body)) AS bytes\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns > {start_ns} AND timestamp_ns <= {end_ns}"
+        "SELECT uniqExact(fingerprint) AS streams, uniqExact(toDate(fromUnixTimestamp64Nano(timestamp_ns), 'UTC')) AS chunks, count() AS entries, sum(length(body)) AS bytes\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}"
     );
     for clause in line_filters {
         sql.push_str("\n  AND ");
@@ -1287,11 +1319,11 @@ pub fn log_stats_raw(
 pub fn log_volume_rollup(
     tenant: &Tenant,
     rollup_table: &str,
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
     let t = tenant.sql_literal();
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
         "SELECT fingerprint, sum(bytes) AS bytes\nFROM {rollup_table}\nWHERE org_id = {t} AND fingerprint IN ({fp_list}) AND bucket_ns > {start_ns} AND bucket_ns <= {end_ns}\nGROUP BY fingerprint"
@@ -1317,12 +1349,12 @@ pub const MAX_PATTERNS: usize = 1000;
 pub fn log_patterns_read(
     tenant: &Tenant,
     patterns_table: &str,
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     step_ns: u64,
 ) -> String {
     let t = tenant.sql_literal();
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let limit = MAX_PATTERNS;
     format!(
@@ -1357,7 +1389,7 @@ pub fn metric_range(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     step_ns: u64,
@@ -1366,10 +1398,17 @@ pub fn metric_range(
     let t = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     let (bucket_col, agg_expr) = (shape.bucket_col(), shape.agg_expr());
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let lower_op = lower.sql_op();
-    let prewhere = metric_prewhere(services);
+    let prewhere = metric_prewhere_over(
+        services,
+        fingerprints,
+        bucket_col,
+        lower_op,
+        start_ns,
+        end_ns,
+    );
     let mut sql = format!(
         "SELECT fingerprint, intDiv({bucket_col}, {step_ns}) * {step_ns} AS step, {agg_expr} AS n\nFROM {table}\n{prewhere}WHERE org_id = {t} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
     );
@@ -1409,7 +1448,7 @@ pub fn metric_instant(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     extra_predicates: &[CheckedFragment],
@@ -1418,10 +1457,17 @@ pub fn metric_instant(
     let t = tenant.sql_literal();
     let MetricSource { table, shape } = source;
     let (bucket_col, agg_expr) = (shape.bucket_col(), shape.agg_expr());
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let lower_op = lower.sql_op();
-    let prewhere = metric_prewhere(services);
+    let prewhere = metric_prewhere_over(
+        services,
+        fingerprints,
+        bucket_col,
+        lower_op,
+        start_ns,
+        end_ns,
+    );
     let sm = projection.column_suffix();
     let mut sql = format!(
         "SELECT fingerprint, {agg_expr} AS n{sm}\nFROM {table}\n{prewhere}WHERE org_id = {t} AND fingerprint IN ({fp_list}) AND {bucket_col} {lower_op} {start_ns} AND {bucket_col} <= {end_ns}"
@@ -1518,7 +1564,7 @@ pub fn metric_raw_samples(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     extra_predicates: &[CheckedFragment],
@@ -1545,7 +1591,7 @@ pub fn metric_raw_samples_with_rx(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     extra_predicates: &[CheckedFragment],
@@ -1553,8 +1599,15 @@ pub fn metric_raw_samples_with_rx(
     rx: Option<&CheckedFragment>,
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    let service_pred = samples_prewhere(
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower.sql_op(),
+        window.start_ns,
+        window.end_ns,
+    );
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let lower_op = lower.sql_op();
     let sm = projection.column_suffix();
@@ -1598,7 +1651,7 @@ pub fn metric_raw_samples_sliding(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     extra_predicates: &[CheckedFragment],
@@ -1625,7 +1678,7 @@ pub fn metric_raw_samples_sliding_with_rx(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
     lower: ScanLowerBound,
     extra_predicates: &[CheckedFragment],
@@ -1633,8 +1686,15 @@ pub fn metric_raw_samples_sliding_with_rx(
     rx: Option<&CheckedFragment>,
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    let service_pred = samples_prewhere(
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower.sql_op(),
+        window.start_ns,
+        window.end_ns,
+    );
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     let lower_op = lower.sql_op();
     let sm = projection.column_suffix();
@@ -1704,7 +1764,7 @@ pub fn metric_range_bucketed(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: BucketedScan,
     extra_predicates: &[CheckedFragment],
     projection: ScanProjection,
@@ -1730,7 +1790,7 @@ pub fn metric_range_bucketed_with_regexp(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: BucketedScan,
     extra_predicates: &[CheckedFragment],
     projection: ScanProjection,
@@ -1747,9 +1807,16 @@ pub fn metric_range_bucketed_with_regexp(
     } = scan;
     let TimeWindow { start_ns, end_ns } = window;
     let bucket = super::predicate::bucket_expr(bucket_col, lo_ns, step_ns, start_ns, end_ns)?;
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let lower_op = lower.sql_op();
-    let prewhere = metric_prewhere(services);
+    let prewhere = metric_prewhere_over(
+        services,
+        fingerprints,
+        bucket_col,
+        lower_op,
+        start_ns,
+        end_ns,
+    );
     let sm = projection.column_suffix();
     let bucket_sql = bucket.as_sql();
     if let Some(regexp) = regexp {
@@ -1771,8 +1838,16 @@ pub fn metric_range_bucketed_with_regexp(
         ];
         lines.extend(regexp.lines("         "));
         lines.push(format!("  FROM {table}"));
-        if !services.is_empty() {
-            lines.push(format!("  PREWHERE {}", service_predicate(services)));
+        if let Some(prewhere) = prewhere_clause(
+            "  ",
+            services,
+            fingerprints,
+            "timestamp_ns",
+            lower_op,
+            start_ns,
+            end_ns,
+        ) {
+            lines.push(prewhere);
         }
         lines.push(format!(
             "  WHERE org_id = {t} AND fingerprint IN ({fp_list})"
@@ -1860,7 +1935,7 @@ pub fn metric_range_sliding(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: SlidingScan,
     extra_predicates: &[CheckedFragment],
 ) -> Result<String, super::predicate::BucketGridRefusal> {
@@ -1884,7 +1959,7 @@ pub fn metric_range_sliding_with_regexp(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: SlidingScan,
     extra_predicates: &[CheckedFragment],
     regexp: Option<GroupExtraction<'_>>,
@@ -1911,7 +1986,7 @@ pub fn metric_range_sliding_projected(
     tenant: &Tenant,
     source: MetricSource<'_>,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: SlidingScan,
     extra_predicates: &[CheckedFragment],
     projection: ScanProjection,
@@ -1934,7 +2009,7 @@ pub fn metric_range_sliding_projected(
         super::predicate::sliding_cover(start_ns, grid_start_ns, end_ns, step_ns, range_ns)?;
     let (lo, hi, kend) = (cover.lo.as_sql(), cover.hi.as_sql(), cover.kend);
     let agg_expr = shape.agg_expr();
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let lower_op = lower.sql_op();
     // Issue #624, part 3a: a `regexp` stage's captures join the group key,
     // computed one level under the innermost `SELECT`.
@@ -1989,8 +2064,16 @@ pub fn metric_range_sliding_projected(
             ("      ", "        ")
         }
     };
-    if !services.is_empty() {
-        lines.push(format!("{inner}PREWHERE {}", service_predicate(services)));
+    if let Some(prewhere) = prewhere_clause(
+        inner,
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower_op,
+        start_ns,
+        end_ns,
+    ) {
+        lines.push(prewhere);
     }
     lines.push(format!(
         "{inner}WHERE org_id = {t} AND fingerprint IN ({fp_list})"
@@ -2474,7 +2557,7 @@ pub fn metric_range_reduced(
     value: &ReducedUnwrap,
     keys: &ReducedKeyColumns,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: SlidingScan,
     extra_predicates: &[CheckedFragment],
     max_memory: Option<u64>,
@@ -2675,13 +2758,21 @@ pub fn metric_range_reduced(
         format!("    SELECT c, kv, pk, e, lo, hi, {run}"),
         format!("    FROM {table}"),
     ];
-    if !services.is_empty() {
-        lines.push(format!("    PREWHERE {}", service_predicate(services)));
+    if let Some(prewhere) = prewhere_clause(
+        "    ",
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower_op,
+        start_ns,
+        end_ns,
+    ) {
+        lines.push(prewhere);
     }
     lines.push(format!(
         "    WHERE org_id = {} AND fingerprint IN ({}) AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}",
         tenant.sql_literal(),
-        fp_list(fingerprints)
+        fingerprints
     ));
     for clause in extra_predicates {
         lines.push(format!("      AND {}", clause.as_sql()));
@@ -2746,9 +2837,6 @@ fn unwrapped_class_expr(classes: &Option<Vec<Vec<FpLiteral>>>) -> String {
     }
 }
 
-/// Renders the metric-read `PREWHERE service ...\n` line, or an empty
-/// string when `services` is empty (the rollup path — no `service` column
-/// to filter on).
 /// `body, ` when the reducer reads the line's length, so the extraction
 /// level under a `regexp` count carries it (issue #624, part 3a); empty for
 /// `count()`.
@@ -2773,11 +2861,28 @@ fn regexp_extraction_lines(
     ]
 }
 
-fn metric_prewhere(services: &[CheckedLiteral]) -> String {
-    if services.is_empty() {
-        String::new()
-    } else {
-        format!("PREWHERE {}\n", service_predicate(services))
+/// How a statement names the request's resolved stream set (issue #999):
+/// the right side of `fingerprint IN (…)`.
+#[derive(Debug, Clone, Copy)]
+pub enum StreamSet<'a> {
+    /// In the text: `'<decimal>', '<decimal>'` ([`fp_list`]).
+    Listed(&'a [FpLiteral]),
+    /// Beside the text, as the external table [`STREAM_TABLE`]:
+    /// `SELECT fingerprint FROM _streams`.
+    Table,
+}
+
+/// The external table a [`StreamSet::Table`] statement reads (issue #999).
+pub const STREAM_TABLE: &str = "_streams";
+
+impl std::fmt::Display for StreamSet<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // Straight into the caller's buffer: no list text is built first.
+            StreamSet::Listed(fps) => std::fmt::Display::fmt(&fp_list(fps), f),
+            // Tests-commit stub: the table is not named.
+            StreamSet::Table => Ok(()),
+        }
     }
 }
 
@@ -2794,8 +2899,66 @@ fn metric_prewhere(services: &[CheckedLiteral]) -> String {
 /// `Fingerprint`, so the form is the type's rather than this function's.
 /// An empty list renders nothing; `fingerprint IN ()` is valid SQL and
 /// selects no row.
-pub(in crate::logql) fn fp_list(fingerprints: &[FpLiteral]) -> String {
-    pulsus_model::FpSet(fingerprints).to_string()
+pub(in crate::logql) fn fp_list(fingerprints: &[FpLiteral]) -> pulsus_model::FpSet<'_> {
+    pulsus_model::FpSet(fingerprints)
+}
+
+/// The `PREWHERE` predicate of a `log_samples` read over the resolved set
+/// (issue #999): the services and, when the set travels as the table, the
+/// read's own time bounds again. ClickHouse's query condition cache cannot
+/// keep a condition that holds the table's set, so the bounds are repeated
+/// in the step it can keep; the `WHERE` is unchanged.
+fn samples_prewhere(
+    services: &[CheckedLiteral],
+    set: StreamSet<'_>,
+    col: &str,
+    lower_op: &str,
+    start_ns: i64,
+    end_ns: i64,
+) -> String {
+    // Tests-commit stub: the services alone, whatever the set.
+    let _ = (set, col, lower_op, start_ns, end_ns);
+    service_predicate(services)
+}
+
+/// The `PREWHERE` clause of a metric read over the resolved set, after
+/// `indent`, or `None` when there are no services to filter on (the rollup
+/// path, or a raw read that hydrated none): the one place a metric builder
+/// decides whether it has a `PREWHERE`, with [`samples_prewhere`]'s
+/// predicate.
+fn prewhere_clause(
+    indent: &str,
+    services: &[CheckedLiteral],
+    set: StreamSet<'_>,
+    col: &str,
+    lower_op: &str,
+    start_ns: i64,
+    end_ns: i64,
+) -> Option<String> {
+    if services.is_empty() {
+        return None;
+    }
+    let predicate = samples_prewhere(services, set, col, lower_op, start_ns, end_ns);
+    Some(format!("{indent}PREWHERE {predicate}"))
+}
+
+/// [`prewhere_clause`] as a line of the metric templates: the clause and a
+/// newline, or nothing.
+fn metric_prewhere_over(
+    services: &[CheckedLiteral],
+    set: StreamSet<'_>,
+    col: &str,
+    lower_op: &str,
+    start_ns: i64,
+    end_ns: i64,
+) -> String {
+    match prewhere_clause("", services, set, col, lower_op, start_ns, end_ns) {
+        Some(mut clause) => {
+            clause.push('\n');
+            clause
+        }
+        None => String::new(),
+    }
 }
 
 /// The singleton-equality/`IN` split shared by every stage 3 style
@@ -2843,7 +3006,7 @@ fn service_predicate(services: &[CheckedLiteral]) -> String {
 pub fn metric_range_rollup(
     tenant: &Tenant,
     source: MetricSource<'_>,
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     scan: SlidingScan,
     res_ns: i64,
 ) -> Result<String, super::predicate::BucketGridRefusal> {
@@ -2879,7 +3042,7 @@ pub fn metric_range_rollup(
     let cover =
         super::predicate::sliding_cover(start_ns, grid_start_ns, end_ns, step_ns, range_ns)?;
     let (lo, hi, kend) = (cover.lo.as_sql(), cover.hi.as_sql(), cover.kend);
-    let fp_list = fp_list(fingerprints);
+    let fp_list = fingerprints;
     let lines: Vec<String> = vec![
         format!(
             "SELECT fingerprint, toInt64({grid_start_ns} + k * {step_ns}) AS bucket_ns, \
@@ -2931,8 +3094,8 @@ pub fn metric_range_rollup(
 pub enum ActivityScope<'a> {
     /// Every stream: `/series` with no `match[]`, and unscoped discovery.
     All,
-    /// A resolved list: `/series`' matched path. Renders `fingerprint IN (<FpSet>) AND `.
-    Listed(&'a [FpLiteral]),
+    /// A resolved list: `/series`' matched path. Renders `fingerprint IN (<StreamSet>) AND `.
+    Listed(StreamSet<'a>),
     /// A stage-1 statement, nested: scoped discovery.
     /// Renders `fingerprint GLOBAL IN (\n<stage1>\n) AND `.
     Resolved(&'a str),
@@ -2977,15 +3140,24 @@ pub fn tail_first_lines(
     tenant: &Tenant,
     samples_table: &str,
     services: &[CheckedLiteral],
-    fingerprints: &[FpLiteral],
+    fingerprints: StreamSet<'_>,
     window: TimeWindow,
 ) -> String {
     let t = tenant.sql_literal();
-    let service_pred = service_predicate(services);
-    let fp_list = fp_list(fingerprints);
+    // The read's lower-bound operator, decided once for `WHERE` and `PREWHERE`.
+    let lower_op = ">";
+    let service_pred = samples_prewhere(
+        services,
+        fingerprints,
+        "timestamp_ns",
+        lower_op,
+        window.start_ns,
+        window.end_ns,
+    );
+    let fp_list = fingerprints;
     let TimeWindow { start_ns, end_ns } = window;
     format!(
-        "SELECT fingerprint, min(timestamp_ns) AS first_ns\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns > {start_ns} AND timestamp_ns <= {end_ns}\nGROUP BY fingerprint"
+        "SELECT fingerprint, min(timestamp_ns) AS first_ns\nFROM {samples_table}\nPREWHERE {service_pred}\nWHERE org_id = {t} AND fingerprint IN ({fp_list})\n  AND timestamp_ns {lower_op} {start_ns} AND timestamp_ns <= {end_ns}\nGROUP BY fingerprint"
     )
 }
 
@@ -3046,6 +3218,106 @@ mod tests {
     use super::*;
     use crate::logql::predicate::{literal, month_literal};
     use pulsus_model::Fingerprint;
+
+    /// T1 (issue #999): the two names of a stream set.
+    #[test]
+    fn a_stream_set_is_listed_or_named_as_the_table() {
+        let fps = [
+            Fingerprint::from_raw(1).sql_literal(),
+            Fingerprint::from_raw(1u128 << 100).sql_literal(),
+        ];
+        assert_eq!(
+            StreamSet::Listed(&fps).to_string(),
+            "'1', '1267650600228229401496703205376'"
+        );
+        assert_eq!(
+            StreamSet::Table.to_string(),
+            "SELECT fingerprint FROM _streams"
+        );
+        assert_eq!(
+            stage2(
+                &Tenant::from_header(None, false).expect("the empty tenant"),
+                "log_streams",
+                StreamSet::Table
+            ),
+            "SELECT fingerprint, service, labels FROM log_streams WHERE org_id = '' AND fingerprint IN (SELECT fingerprint FROM _streams)"
+        );
+    }
+
+    /// T1b (issue #999): a `log_samples` read over the table repeats its own
+    /// time bounds in `PREWHERE`; the listed read keeps today's `PREWHERE`.
+    #[test]
+    fn a_read_over_the_table_repeats_its_bounds_in_prewhere() {
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let fps = [Fingerprint::from_raw(7).sql_literal()];
+        let window = TimeWindow {
+            start_ns: 10,
+            end_ns: 20,
+        };
+        let render = |set| {
+            stage3(
+                &tenant,
+                "log_samples",
+                &[literal("checkout")],
+                set,
+                window,
+                &[],
+                Direction::Backward,
+                5,
+            )
+        };
+        assert_eq!(
+            render(StreamSet::Table),
+            "SELECT fingerprint, timestamp_ns, body, structured_metadata\nFROM log_samples\nPREWHERE service = 'checkout' AND timestamp_ns > 10 AND timestamp_ns <= 20\nWHERE org_id = '' AND fingerprint IN (SELECT fingerprint FROM _streams)\n  AND timestamp_ns > 10 AND timestamp_ns <= 20\nORDER BY timestamp_ns DESC, fingerprint DESC, cityHash64(body) DESC, body DESC\nLIMIT 5"
+        );
+        assert_eq!(
+            render(StreamSet::Listed(&fps)),
+            "SELECT fingerprint, timestamp_ns, body, structured_metadata\nFROM log_samples\nPREWHERE service = 'checkout'\nWHERE org_id = '' AND fingerprint IN ('7')\n  AND timestamp_ns > 10 AND timestamp_ns <= 20\nORDER BY timestamp_ns DESC, fingerprint DESC, cityHash64(body) DESC, body DESC\nLIMIT 5"
+        );
+    }
+
+    /// T1c (issue #999): a later keyset page over the table repeats its own
+    /// bounds, the cursor's, not the window's.
+    #[test]
+    fn a_later_page_over_the_table_repeats_the_page_bounds() {
+        let tenant = Tenant::from_header(None, false).expect("the empty tenant");
+        let window = TimeWindow {
+            start_ns: 10,
+            end_ns: 20,
+        };
+        let after = KeysetLower::After {
+            tuple: (15, Fingerprint::from_raw(7).sql_literal(), 3),
+            offset: 1,
+        };
+        let page = |direction| {
+            stage3_keyset_with_rx(
+                &tenant,
+                "log_samples",
+                &[literal("checkout")],
+                StreamSet::Table,
+                window,
+                after,
+                direction,
+                &[],
+                5,
+                None,
+            )
+        };
+        assert!(
+            page(Direction::Forward).contains(
+                "PREWHERE service = 'checkout' AND timestamp_ns >= 15 AND timestamp_ns <= 20\n"
+            ),
+            "{}",
+            page(Direction::Forward)
+        );
+        assert!(
+            page(Direction::Backward).contains(
+                "PREWHERE service = 'checkout' AND timestamp_ns > 10 AND timestamp_ns <= 15\n"
+            ),
+            "{}",
+            page(Direction::Backward)
+        );
+    }
 
     /// The pushed-down fragment fixture these builders' loop tests append.
     ///
@@ -3159,10 +3431,10 @@ mod tests {
             stage2(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_streams",
-                &[
+                crate::logql::sql::StreamSet::Listed(&[
                     Fingerprint::from_raw(18374).sql_literal(),
                     Fingerprint::from_raw(99120).sql_literal()
-                ]
+                ])
             ),
             "SELECT fingerprint, service, labels FROM log_streams WHERE org_id = '' AND fingerprint IN ('18374', '99120')"
         );
@@ -3362,10 +3634,10 @@ mod tests {
             active_fingerprints(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_metrics_5s",
-                ActivityScope::Listed(&[
+                ActivityScope::Listed(crate::logql::sql::StreamSet::Listed(&[
                     Fingerprint::from_raw(101).sql_literal(),
                     Fingerprint::from_raw(205).sql_literal()
-                ]),
+                ])),
                 DISCOVERY_WINDOW,
                 RES_5S
             ),
@@ -3415,7 +3687,7 @@ mod tests {
     #[test]
     fn fp_list_joins_with_comma_space() {
         let fps = [1, 2, 3].map(|v| Fingerprint::from_raw(v).sql_literal());
-        assert_eq!(fp_list(&fps), "'1', '2', '3'");
+        assert_eq!(fp_list(&fps).to_string(), "'1', '2', '3'");
     }
 
     /// The four values where a bare decimal and an exact form first
@@ -3434,7 +3706,7 @@ mod tests {
         ]
         .map(|v| Fingerprint::from_raw(v).sql_literal());
         assert_eq!(
-            fp_list(&fps),
+            fp_list(&fps).to_string(),
             "'18446744073709551615', '18446744073709551616', \
              '18446744073709551617', '18446744073709551618'"
         );
@@ -3466,10 +3738,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_metrics_5s", MetricShape::RollupCount),
             &[],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 0,
                 end_ns: 100,
@@ -3487,10 +3759,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_samples", MetricShape::RawCount),
             &[literal("checkout")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 0,
                 end_ns: 100,
@@ -3508,10 +3780,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_samples", MetricShape::RawCount),
             &[literal("checkout"), literal("billing")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 0,
                 end_ns: 100,
@@ -3532,7 +3804,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(18374).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(18374).sql_literal()]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3564,10 +3836,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout"), literal("billing")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3605,7 +3877,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(18374).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(18374).sql_literal()]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3638,10 +3910,10 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout"), literal("billing")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(1).sql_literal(),
                 Fingerprint::from_raw(2).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3677,7 +3949,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             TimeWindow {
                 start_ns: 0,
                 end_ns: 10,
@@ -3697,10 +3969,10 @@ mod tests {
         let sql = log_stats_rollup(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_metrics_5s",
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(18374).sql_literal(),
                 Fingerprint::from_raw(99120).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3724,10 +3996,10 @@ mod tests {
         let sql = log_patterns_read(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_patterns",
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(18374).sql_literal(),
                 Fingerprint::from_raw(99120).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3768,7 +4040,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[Fingerprint::from_raw(18374).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(18374).sql_literal()]),
             TimeWindow {
                 start_ns: 1_000,
                 end_ns: 2_000,
@@ -3792,7 +4064,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_samples", MetricShape::RawCount),
             &[literal("checkout")],
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             TimeWindow {
                 start_ns: 0,
                 end_ns: 100,
@@ -3822,7 +4094,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &svc,
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             ScanLowerBound::Inclusive,
             &[],
@@ -3838,7 +4110,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &svc,
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             ScanLowerBound::Inclusive,
             &[],
@@ -3852,7 +4124,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             raw_source,
             &svc,
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             ScanLowerBound::Inclusive,
             &[],
@@ -3866,7 +4138,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             raw_source,
             &svc,
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             ScanLowerBound::Inclusive,
             60,
@@ -3893,7 +4165,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &svc,
-            &[Fingerprint::from_raw(1).sql_literal()],
+            crate::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             window,
             ScanLowerBound::Exclusive,
             &[],
@@ -4494,7 +4766,7 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     "log_samples",
                     services,
-                    &f.fingerprints,
+                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                     f.window,
                     lower,
                     predicates,
@@ -4519,7 +4791,7 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     "log_samples",
                     services,
-                    &f.fingerprints,
+                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                     f.window,
                     lower,
                     predicates,
@@ -4716,7 +4988,7 @@ mod tests {
                                 .expect("the empty tenant"),
                             MetricSource::new("log_samples", shape),
                             &f.one_service,
-                            &f.fingerprints,
+                            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                             scan,
                             &f.no_predicate,
                             projection,
@@ -4736,7 +5008,7 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     MetricSource::new("log_samples", MetricShape::RawCount),
                     services,
-                    &f.fingerprints,
+                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                     BUCKETED_SCAN,
                     predicates,
                     ScanProjection::WithStructuredMetadata,
@@ -4784,7 +5056,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 MetricSource::new("log_samples", MetricShape::RawCount),
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 BucketedScan {
                     window: TimeWindow {
                         start_ns: scan_start_ns,
@@ -4869,7 +5141,7 @@ mod tests {
                     &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                     MetricSource::new("log_samples", shape),
                     services,
-                    &f.fingerprints,
+                    crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                     SLIDING_SCAN,
                     predicates,
                 )
@@ -4934,7 +5206,7 @@ mod tests {
             &t,
             raw,
             &f.one_service,
-            &f.fingerprints,
+            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
             f.window,
             ScanLowerBound::Exclusive,
             &f.one_predicate,
@@ -4956,7 +5228,7 @@ mod tests {
             &t,
             raw,
             &f.one_service,
-            &f.fingerprints,
+            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
             BUCKETED_SCAN,
             &f.one_predicate,
             ScanProjection::MetadataBlank,
@@ -4980,7 +5252,7 @@ mod tests {
             &t,
             raw,
             &f.one_service,
-            &f.fingerprints,
+            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
             SLIDING_SCAN,
             &f.one_predicate,
             ScanProjection::MetadataBlank,
@@ -5028,7 +5300,7 @@ mod tests {
                 &t,
                 raw,
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 SLIDING_SCAN,
                 &f.no_predicate,
                 ScanProjection::WithStructuredMetadata,
@@ -5054,7 +5326,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 MetricSource::new("log_samples", MetricShape::RawCount),
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 BucketedScan {
                     window: TimeWindow { start_ns, end_ns },
                     lower: ScanLowerBound::Exclusive,
@@ -5129,7 +5401,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             MetricSource::new("log_samples", MetricShape::RawCount),
             &f.one_service,
-            &f.fingerprints,
+            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
             BucketedScan {
                 window: TimeWindow {
                     start_ns: 1_699_999_940_000_000_000,
@@ -5195,7 +5467,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &f.one_service,
-            &f.fingerprints,
+            crate::logql::sql::StreamSet::Listed(&f.fingerprints),
             f.window,
             ScanLowerBound::Exclusive,
             &f.one_predicate,
@@ -5235,7 +5507,7 @@ mod tests {
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
                         &f.one_service,
-                        &f.fingerprints,
+                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                         f.window,
                         &f.one_predicate,
                         Direction::Backward,
@@ -5251,7 +5523,7 @@ mod tests {
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
                         &f.one_service,
-                        &f.fingerprints,
+                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                         f.window,
                         KeysetLower::First,
                         Direction::Forward,
@@ -5268,7 +5540,7 @@ mod tests {
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
                         &f.one_service,
-                        &f.fingerprints,
+                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                         f.window,
                         ScanLowerBound::Exclusive,
                         &f.one_predicate,
@@ -5284,7 +5556,7 @@ mod tests {
                         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                         "log_samples",
                         &f.one_service,
-                        &f.fingerprints,
+                        crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                         f.window,
                         ScanLowerBound::Exclusive,
                         &f.one_predicate,
@@ -5299,7 +5571,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 f.window,
                 &f.one_predicate,
                 Direction::Backward,
@@ -5309,7 +5581,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 f.window,
                 KeysetLower::First,
                 Direction::Forward,
@@ -5320,7 +5592,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 f.window,
                 ScanLowerBound::Exclusive,
                 &f.one_predicate,
@@ -5330,7 +5602,7 @@ mod tests {
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 "log_samples",
                 &f.one_service,
-                &f.fingerprints,
+                crate::logql::sql::StreamSet::Listed(&f.fingerprints),
                 f.window,
                 ScanLowerBound::Exclusive,
                 &f.one_predicate,
@@ -5412,7 +5684,7 @@ mod tests {
                 &value,
                 &keys,
                 &services,
-                &fps,
+                crate::logql::sql::StreamSet::Listed(&fps),
                 SLIDING_SCAN,
                 &[],
                 None,
@@ -5553,7 +5825,7 @@ mod tests {
                 &value,
                 &ReducedKeyColumns::default(),
                 &services,
-                &fps,
+                crate::logql::sql::StreamSet::Listed(&fps),
                 SLIDING_SCAN,
                 &[],
                 None,
@@ -5779,12 +6051,20 @@ mod tests {
                 active_fingerprints(
                     &t,
                     "log_metrics_5s",
-                    ActivityScope::Listed(&fps),
+                    ActivityScope::Listed(crate::logql::sql::StreamSet::Listed(&fps)),
                     window,
                     RES_5S,
                 ),
             ),
-            ("stage2", "log_streams", stage2(&t, "log_streams", &fps)),
+            (
+                "stage2",
+                "log_streams",
+                stage2(
+                    &t,
+                    "log_streams",
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                ),
+            ),
             (
                 "stage3",
                 "log_samples",
@@ -5792,7 +6072,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     &filters,
                     Direction::Backward,
@@ -5806,7 +6086,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     &filters,
                     Direction::Backward,
@@ -5821,7 +6101,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     KeysetLower::First,
                     Direction::Forward,
@@ -5836,7 +6116,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     after,
                     Direction::Backward,
@@ -5848,42 +6128,101 @@ mod tests {
             (
                 "log_stats_rollup",
                 "log_metrics_5s",
-                log_stats_rollup(&t, "log_metrics_5s", &fps, window),
+                log_stats_rollup(
+                    &t,
+                    "log_metrics_5s",
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                ),
             ),
             (
                 "log_stats_raw",
                 "log_samples",
-                log_stats_raw(&t, "log_samples", &services, &fps, window, &filters),
+                log_stats_raw(
+                    &t,
+                    "log_samples",
+                    &services,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    &filters,
+                ),
             ),
             (
                 "log_volume_rollup",
                 "log_metrics_5s",
-                log_volume_rollup(&t, "log_metrics_5s", &fps, window),
+                log_volume_rollup(
+                    &t,
+                    "log_metrics_5s",
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                ),
             ),
             (
                 "log_patterns_read",
                 "log_patterns",
-                log_patterns_read(&t, "log_patterns", &fps, window, 60_000_000_000),
+                log_patterns_read(
+                    &t,
+                    "log_patterns",
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    60_000_000_000,
+                ),
             ),
             (
                 "metric_range, rollup",
                 "log_metrics_5s",
-                metric_range(&t, rollup, &[], &fps, window, lower, 60, &[]),
+                metric_range(
+                    &t,
+                    rollup,
+                    &[],
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    lower,
+                    60,
+                    &[],
+                ),
             ),
             (
                 "metric_range, raw",
                 "log_samples",
-                metric_range(&t, raw, &services, &fps, window, lower, 60, &filters),
+                metric_range(
+                    &t,
+                    raw,
+                    &services,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    lower,
+                    60,
+                    &filters,
+                ),
             ),
             (
                 "metric_instant",
                 "log_samples",
-                metric_instant(&t, raw, &services, &fps, window, lower, &filters, proj),
+                metric_instant(
+                    &t,
+                    raw,
+                    &services,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    lower,
+                    &filters,
+                    proj,
+                ),
             ),
             (
                 "metric_raw_samples",
                 "log_samples",
-                metric_raw_samples(&t, "log_samples", &services, &fps, window, lower, &[], proj),
+                metric_raw_samples(
+                    &t,
+                    "log_samples",
+                    &services,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    window,
+                    lower,
+                    &[],
+                    proj,
+                ),
             ),
             (
                 "metric_raw_samples_with_rx",
@@ -5892,7 +6231,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     lower,
                     &filters,
@@ -5907,7 +6246,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     lower,
                     &[],
@@ -5921,7 +6260,7 @@ mod tests {
                     &t,
                     "log_samples",
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     window,
                     lower,
                     &filters,
@@ -5932,8 +6271,16 @@ mod tests {
             (
                 "metric_range_bucketed",
                 "log_metrics_5s",
-                metric_range_bucketed(&t, rollup, &[], &fps, BUCKETED_SCAN, &[], proj)
-                    .expect("renders"),
+                metric_range_bucketed(
+                    &t,
+                    rollup,
+                    &[],
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    BUCKETED_SCAN,
+                    &[],
+                    proj,
+                )
+                .expect("renders"),
             ),
             (
                 "metric_range_bucketed_with_regexp, no stage",
@@ -5942,7 +6289,7 @@ mod tests {
                     &t,
                     raw,
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     BUCKETED_SCAN,
                     &filters,
                     proj,
@@ -5957,7 +6304,7 @@ mod tests {
                     &t,
                     raw,
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     BUCKETED_SCAN,
                     &filters,
                     proj,
@@ -5968,13 +6315,29 @@ mod tests {
             (
                 "metric_range_sliding",
                 "log_samples",
-                metric_range_sliding(&t, raw, &services, &fps, SLIDING_SCAN, &[]).expect("renders"),
+                metric_range_sliding(
+                    &t,
+                    raw,
+                    &services,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    SLIDING_SCAN,
+                    &[],
+                )
+                .expect("renders"),
             ),
             (
                 "metric_range_sliding_with_regexp, no stage",
                 "log_samples",
-                metric_range_sliding_with_regexp(&t, raw, &[], &fps, SLIDING_SCAN, &filters, None)
-                    .expect("renders"),
+                metric_range_sliding_with_regexp(
+                    &t,
+                    raw,
+                    &[],
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    SLIDING_SCAN,
+                    &filters,
+                    None,
+                )
+                .expect("renders"),
             ),
             (
                 "metric_range_sliding_with_regexp, a regexp stage",
@@ -5983,7 +6346,7 @@ mod tests {
                     &t,
                     raw,
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     SLIDING_SCAN,
                     &filters,
                     Some(GroupExtraction::Regexp(&rx)),
@@ -5999,7 +6362,7 @@ mod tests {
                     &reduced,
                     &ReducedKeyColumns::default(),
                     &services,
-                    &fps,
+                    crate::logql::sql::StreamSet::Listed(&fps),
                     SLIDING_SCAN,
                     &filters,
                     None,
@@ -6071,9 +6434,23 @@ mod tests {
         );
         let count = MetricSource::new("log_metrics_5s", MetricShape::RollupCount);
         let bytes = MetricSource::new("log_metrics_5s", MetricShape::RollupBytes);
-        let sql = metric_range_rollup(&t, count, &fps, ok, 5_000_000_000).expect("renders");
+        let sql = metric_range_rollup(
+            &t,
+            count,
+            crate::logql::sql::StreamSet::Listed(&fps),
+            ok,
+            5_000_000_000,
+        )
+        .expect("renders");
         assert_eq!(sql, ROLLUP_COUNT_STATEMENT.join("\n"));
-        let sql = metric_range_rollup(&t, bytes, &fps, ok, 5_000_000_000).expect("renders");
+        let sql = metric_range_rollup(
+            &t,
+            bytes,
+            crate::logql::sql::StreamSet::Listed(&fps),
+            ok,
+            5_000_000_000,
+        )
+        .expect("renders");
         assert_eq!(
             sql,
             ROLLUP_COUNT_STATEMENT
@@ -6125,7 +6502,13 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                metric_range_rollup(&t, source, &fps, scan, 5_000_000_000),
+                metric_range_rollup(
+                    &t,
+                    source,
+                    crate::logql::sql::StreamSet::Listed(&fps),
+                    scan,
+                    5_000_000_000
+                ),
                 Err(BucketGridRefusal::OffTheRollupGrid),
                 "{what}"
             );
@@ -6172,10 +6555,10 @@ mod tests {
             &Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[literal("checkout")],
-            &[
+            crate::logql::sql::StreamSet::Listed(&[
                 Fingerprint::from_raw(3).sql_literal(),
                 Fingerprint::from_raw(9).sql_literal(),
-            ],
+            ]),
             TimeWindow {
                 start_ns: 100,
                 end_ns: 200,

@@ -103,7 +103,7 @@ impl LogQlEngine {
                     value,
                     &resolved.columns,
                     services,
-                    &sql_literals(&resolved.fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&resolved.fingerprints)),
                     super::sql::SlidingScan {
                         window: super::sql::TimeWindow {
                             start_ns: mp.start_ns,
@@ -428,7 +428,7 @@ impl LogQlEngine {
                 super::sql::stage2(
                     &self.tenant,
                     &scan.streams_table,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                 ),
                 None,
             );

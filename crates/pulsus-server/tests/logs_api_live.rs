@@ -846,7 +846,9 @@ async fn query_range_post_explain_is_byte_exact_against_a_computed_golden() {
     let stage2_sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_streams",
-        &[Fingerprint::from_raw(u128::from(FP_A)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_A)).sql_literal()
+        ]),
     );
     // Issue #507 (W2): `count_over_time` at a step EQUAL to its range is a
     // clean bucketed chain, so the aggregation is lowered into the
@@ -866,7 +868,9 @@ async fn query_range_post_explain_is_byte_exact_against_a_computed_golden() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         MetricSource::new("log_samples", MetricShape::RawCount),
         &[literal("checkout")],
-        &[Fingerprint::from_raw(u128::from(FP_A)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_A)).sql_literal()
+        ]),
         BucketedScan {
             window: TimeWindow {
                 start_ns: window_start - POST_GOLDEN_STEP_NS,

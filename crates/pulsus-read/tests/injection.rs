@@ -252,7 +252,7 @@ fn stage3_with_an_injection_payload_in_the_line_filter_keeps_the_statement_well_
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_samples",
         &[literal("checkout")],
-        &[Fingerprint::from_raw(1).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
         TimeWindow {
             start_ns: START_NS,
             end_ns: END_NS,

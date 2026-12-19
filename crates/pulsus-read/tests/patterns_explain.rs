@@ -267,7 +267,7 @@ async fn patterns_read_prunes_at_the_primary_key_time_prefix_within_one_partitio
         &sql::log_patterns_read(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             table,
-            &[fp()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[fp()]),
             full_window,
             BUCKET_NS as u64,
         ),
@@ -290,7 +290,7 @@ async fn patterns_read_prunes_at_the_primary_key_time_prefix_within_one_partitio
         &sql::log_patterns_read(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             table,
-            &[fp()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[fp()]),
             narrow_window,
             BUCKET_NS as u64,
         ),
@@ -362,7 +362,7 @@ async fn patterns_read_prunes_daily_partitions() {
         &sql::log_patterns_read(
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             table,
-            &[fp()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[fp()]),
             window,
             BUCKET_NS as u64,
         ),

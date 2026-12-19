@@ -505,7 +505,9 @@ async fn stage3_narrow_window_read_rows_are_index_confined_not_a_full_scan() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &format!("{db}.log_samples"),
         &[literal(SERVICE)],
-        &[Fingerprint::from_raw(u128::from(FP_CORPUS)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_CORPUS)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -566,7 +568,9 @@ async fn body_search_skip_index_prunes_most_granules() {
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         &format!("{db}.log_samples"),
         &[literal(SERVICE)],
-        &[Fingerprint::from_raw(u128::from(FP_CORPUS)).sql_literal()],
+        pulsus_read::logql::sql::StreamSet::Listed(&[
+            Fingerprint::from_raw(u128::from(FP_CORPUS)).sql_literal()
+        ]),
         TimeWindow {
             start_ns: sp.start_ns,
             end_ns: sp.end_ns,
@@ -3209,7 +3213,7 @@ async fn the_sliding_statement_is_the_window_definition_at_every_range_and_step(
                 &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
                 sql::MetricSource::new("log_samples", shape),
                 &[literal(service)],
-                &fp_literals,
+                pulsus_read::logql::sql::StreamSet::Listed(&fp_literals),
                 sql::SlidingScan {
                     window: TimeWindow {
                         start_ns: case.s - case.range,

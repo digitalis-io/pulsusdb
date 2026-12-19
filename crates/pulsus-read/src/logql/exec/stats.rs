@@ -126,7 +126,7 @@ impl LogQlEngine {
                 super::sql::log_stats_rollup(
                     &self.tenant,
                     &self.config.rollup_table,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                     window,
                 ),
                 super::plan::RoutingDecision {
@@ -146,7 +146,7 @@ impl LogQlEngine {
                     super::sql::stage2(
                         &self.tenant,
                         &sp.streams_table,
-                        &sql_literals(&fingerprints),
+                        super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                     ),
                     None,
                 );
@@ -158,7 +158,7 @@ impl LogQlEngine {
                     &self.tenant,
                     &sp.samples_table,
                     &services,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                     window,
                     &sp.line_filters,
                 ),
@@ -288,7 +288,7 @@ impl LogQlEngine {
         let sql = super::sql::log_patterns_read(
             &self.tenant,
             &self.config.patterns_table,
-            &sql_literals(&fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
             window,
             step_ns,
         );

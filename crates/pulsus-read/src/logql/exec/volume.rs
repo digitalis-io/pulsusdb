@@ -143,7 +143,7 @@ impl LogQlEngine {
                 super::sql::stage2(
                     &self.tenant,
                     &sp.streams_table,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                 ),
                 None,
             );
@@ -157,7 +157,7 @@ impl LogQlEngine {
         let sql = super::sql::log_volume_rollup(
             &self.tenant,
             &self.config.rollup_table,
-            &sql_literals(&fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
             window,
         );
         if let Some(e) = explain.as_mut() {

@@ -104,6 +104,9 @@ pub use streams::*;
 pub use tail::*;
 pub use tail_state::*;
 pub use volume::*;
+mod stream_table;
+#[allow(unused_imports)]
+pub(crate) use stream_table::{Statement, over_streams, try_over_streams};
 
 /// Mints a resolved fingerprint set into the only form that may enter SQL
 /// (issue #498). Every `super::sql` builder takes `&[FpLiteral]`, so a raw

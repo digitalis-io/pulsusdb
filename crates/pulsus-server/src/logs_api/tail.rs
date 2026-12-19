@@ -1849,7 +1849,7 @@ mod tests {
             &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
             "log_samples",
             &[pulsus_read::logql::predicate::literal("checkout")],
-            &[Fingerprint::from_raw(1).sql_literal()],
+            pulsus_read::logql::sql::StreamSet::Listed(&[Fingerprint::from_raw(1).sql_literal()]),
             pulsus_read::logql::sql::TimeWindow {
                 start_ns: 0,
                 end_ns: 10,

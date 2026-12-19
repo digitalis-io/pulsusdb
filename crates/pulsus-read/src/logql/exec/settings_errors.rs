@@ -113,6 +113,19 @@ pub(super) fn scan_budget_spent(spent: u64, budget: u64) -> bool {
     spent >= budget
 }
 
+/// The cap the next keyset page is sent (issue #999): what is left of the
+/// budget after the pages so far, or `None` once it is spent, when the
+/// caller returns its survivors as partial (`max_bytes_to_read = 0` would be
+/// ClickHouse's *unlimited* sentinel, so a zero cap is never issued). The
+/// one decision both paged reads (log lines, detected fields) take.
+#[inline]
+#[allow(dead_code)]
+pub(super) fn next_page_cap(spent: u64, budget: u64) -> Option<u64> {
+    // Tests-commit stub: the whole budget, whatever was spent.
+    let _ = spent;
+    Some(budget)
+}
+
 /// Maps a ClickHouse error to [`ReadError`], translating the byte-budget
 /// overflow code and (issue #398) the memory-ceiling overflow code to
 /// structured [`ReadError::QueryTooBroad`] reasons, and leaving every
@@ -621,6 +634,17 @@ mod tests {
         }
     }
 
+    /// T8 (issue #999): a later page is sent the budget less the pages so
+    /// far; a spent budget sends nothing.
+    #[test]
+    fn the_next_page_is_sent_what_is_left_of_the_budget() {
+        assert_eq!(next_page_cap(0, 53_687_091_200), Some(53_687_091_200));
+        assert_eq!(next_page_cap(213_870, 53_687_091_200), Some(53_686_877_330));
+        assert_eq!(next_page_cap(199_999, 200_000), Some(1));
+        assert_eq!(next_page_cap(200_000, 200_000), None);
+        assert_eq!(next_page_cap(213_870, 200_000), None);
+    }
+
     /// Issue #133: the paging loop's termination guard still fires at the
     /// maximum config-accepted budget — `spent == budget` terminates
     /// (never issues a zero/unlimited remaining cap), one byte under
@@ -646,7 +670,11 @@ mod tests {
             super::super::params::DEFAULT_MAX_STREAMS,
         )
         .collect();
-        let sql = super::super::sql::stage2(&longest_tenant(), "log_streams", &fps);
+        let sql = super::super::sql::stage2(
+            &longest_tenant(),
+            "log_streams",
+            crate::logql::sql::StreamSet::Listed(&fps),
+        );
         let bytes = sql.len() as u64;
         assert!(
             bytes > 262_144,
@@ -730,7 +758,7 @@ mod tests {
             &longest_tenant(),
             "log_samples",
             &services,
-            &fps,
+            crate::logql::sql::StreamSet::Listed(&fps),
             super::super::sql::TimeWindow {
                 start_ns: 0,
                 end_ns: i64::MAX,
@@ -755,7 +783,7 @@ mod tests {
             &longest_tenant(),
             "log_samples",
             &services,
-            &fps,
+            crate::logql::sql::StreamSet::Listed(&fps),
             super::super::sql::TimeWindow {
                 start_ns: 0,
                 end_ns: i64::MAX,

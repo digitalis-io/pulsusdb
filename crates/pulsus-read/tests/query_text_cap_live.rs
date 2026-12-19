@@ -175,7 +175,7 @@ async fn stage2_oversized_sql_fails_under_ch_defaults_and_succeeds_under_the_rai
     let sql = sql::stage2(
         &pulsus_model::Tenant::from_header(None, false).expect("the empty tenant"),
         "log_streams",
-        &fps,
+        pulsus_read::logql::sql::StreamSet::Listed(&fps),
     );
     assert!(
         sql.len() > 262_144,

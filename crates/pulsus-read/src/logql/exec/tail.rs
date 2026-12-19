@@ -456,7 +456,7 @@ impl LogQlEngine {
             &self.tenant,
             &setup.plan.samples_table,
             &distinct_escaped_services(&setup.hydrated),
-            &sql_literals(fps),
+            super::sql::StreamSet::Listed(&sql_literals(fps)),
             super::sql::TimeWindow {
                 start_ns: after_ns,
                 end_ns: ceiling.ts(),
@@ -530,7 +530,7 @@ impl LogQlEngine {
             &self.tenant,
             &setup.plan.samples_table,
             &services,
-            &sql_literals(fingerprints),
+            super::sql::StreamSet::Listed(&sql_literals(fingerprints)),
             window,
             ks_lower,
             Direction::Forward,

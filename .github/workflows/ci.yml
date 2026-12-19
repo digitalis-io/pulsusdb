@@ -2113,6 +2113,16 @@ jobs:
           PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
         run: cargo test -p pulsus-read --test live_logs_cluster_discovery
 
+      # Issue #999: a LogQL read over more than 512 streams sends the set as
+      # the external table `_streams`, over split placement, for both tenants:
+      # answers from the fixture's formula, the statement texts, explain, and
+      # the page budgets of both paged reads.
+      - name: Live LogQL stream set as a table (cluster)
+        env:
+          PULSUS_TEST_CLICKHOUSE: "1"
+          PULSUS_TEST_CH_CLUSTER: "pulsus_test_cluster"
+        run: cargo test -p pulsus-read --test live_logql_stream_table
+
       - name: Tear down the cluster
         if: always()
         run: docker compose -f ci/clickhouse-cluster/compose.yaml down -v

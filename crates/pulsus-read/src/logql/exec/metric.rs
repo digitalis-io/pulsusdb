@@ -179,7 +179,7 @@ impl LogQlEngine {
                 super::sql::stage2(
                     &self.tenant,
                     &mp.streams_table,
-                    &sql_literals(&fingerprints),
+                    super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                 ),
                 None,
             );
@@ -293,7 +293,7 @@ impl LogQlEngine {
                 &self.tenant,
                 metric_source(mp),
                 &services,
-                &sql_literals(&fingerprints),
+                super::sql::StreamSet::Listed(&sql_literals(&fingerprints)),
                 super::sql::TimeWindow {
                     start_ns: mp.start_ns,
                     end_ns: mp.end_ns,
