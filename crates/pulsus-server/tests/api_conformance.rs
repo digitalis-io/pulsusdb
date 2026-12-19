@@ -41,7 +41,7 @@
 //! `PULSUS_LOGQL_SCAN_BUDGET_BYTES`, default 50 GiB) is the LogQL trigger
 //! reachable by configuration; no LogQL query is refused for its stream
 //! count (issue #1025). The sixth spawn below sets that budget to `1` byte
-//! and seeds two minimal rows — any real read exceeds 1 byte, tripping
+//! and seeds two minimal rows — any read exceeds 1 byte, tripping
 //! ClickHouse's `code 307 TOO_MANY_BYTES` ->
 //! `ReadError::QueryTooBroad(ScanBudgetBytes)` -> the documented `422`
 //! taxonomy row (this matrix asserts status/envelope only, never internal
