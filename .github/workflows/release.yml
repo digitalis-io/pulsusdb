@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -147,7 +147,7 @@ jobs:
       # applied in `merge`, where the index is assembled.
       - id: meta
         if: github.event_name == 'push'
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/digitalis-io/pulsusdb
           flavor: |
@@ -256,7 +256,7 @@ jobs:
       # `digests-*` pattern + merge-multiple.
       - name: Upload digest
         if: github.event_name == 'push'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -273,7 +273,7 @@ jobs:
 
       - name: Upload the smoke-tested image
         if: ${{ failure() && steps.smoke-build.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-image-${{ matrix.arch }}
           path: ${{ runner.temp }}/image.tar
@@ -308,7 +308,7 @@ jobs:
         with: { egress-policy: audit }
 
       - name: Download per-arch digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digests-*
           merge-multiple: true
@@ -318,7 +318,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, sparse-checkout: "ci/pins.env\n.github/actions/pins", sparse-checkout-cone-mode: false }
 
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -333,7 +333,7 @@ jobs:
       # assembled index) with the same prerelease-suppression contract as the
       # `build` leg above.
       - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/digitalis-io/pulsusdb
           flavor: |
@@ -393,7 +393,7 @@ jobs:
       # Fulcio short-lived cert -> Rekor transparency log; no private key
       # material anywhere.
       - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3.9.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Sign the index by digest. Signing the index transitively covers both
       # child (amd64 + arm64) manifests via their content-addressed digests,
@@ -413,7 +413,7 @@ jobs:
       # below — NOT `cosign verify-attestation --type slsaprovenance`, whose
       # type maps to the older v0.2 predicate URI and would silently mismatch).
       - name: Attest build provenance (SLSA v1.0)
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/digitalis-io/pulsusdb
           subject-digest: ${{ steps.index.outputs.digest }}
@@ -428,7 +428,7 @@ jobs:
       # `contents: read` cannot do, so the step would fail. The Release
       # assets are `packages-release`'s alone.
       - name: Generate SBOM (SPDX-JSON)
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ghcr.io/digitalis-io/pulsusdb@${{ steps.index.outputs.digest }}
           format: spdx-json
@@ -565,7 +565,7 @@ jobs:
 
       - name: Upload package and archive artifacts
         if: ${{ !cancelled() && github.event_name == 'push' && steps.archive.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
           path: out/*
@@ -592,7 +592,7 @@ jobs:
         with: { persist-credentials: false }
 
       - name: Download per-arch packages and archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: packages-*
           merge-multiple: true
@@ -631,7 +631,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: packages-amd64, path: in/packages-amd64 }
       - name: Rebuild the amd64 binary and compare (reported, not gating)
         if: ${{ !cancelled() }}
@@ -642,7 +642,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: '[ ! -s out/reproducible.json ] || echo "json=$(jq -c . out/reproducible.json)" >> "$GITHUB_OUTPUT"'
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: reproducible, path: out/reproducible.json, if-no-files-found: warn }
   security-report:
     # the bundle's id (empty if it was not stored), and the attempt that made it: a rerun of failed jobs reuses
@@ -662,19 +662,19 @@ jobs:
         with: { persist-credentials: false }
       # the scan artifacts only: "security-*" would also find an earlier attempt's security-report bundle
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: security-source, path: in/security-source }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-image-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-binary-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "digests-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: reproducible, path: in/reproducible }
       - name: The comparison's result, from the job that made it
         # the job's output is this attempt's comparison; the artifact found by name could be an earlier
@@ -734,7 +734,7 @@ jobs:
           exit 1
       - id: bundle  # its id is how security-publish asks for this attempt's bundle (part 4d)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: security-report, path: out/, if-no-files-found: warn }
 
   # Publication of the security results to the Release (part 4d).
@@ -777,16 +777,16 @@ jobs:
       # bundle where it was staged and from its scan artifact otherwise. The bundle is the one the report job
       # stored in the attempt it ran (by id: a name could find an earlier attempt's); none stored, none taken
       - if: ${{ !cancelled() && needs.security-report.outputs.bundle-id != '' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { artifact-ids: "${{ needs.security-report.outputs.bundle-id }}", path: out/, merge-multiple: true }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: security-source, path: in/security-source }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-image-*", path: in/ }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: "security-binary-*", path: in/ }
       - name: Attach to the Release
         if: ${{ !cancelled() }}
@@ -991,5 +991,5 @@ jobs:
           fi
           exit $rc
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: security-publish-checksums, path: publish-out/, if-no-files-found: ignore }
