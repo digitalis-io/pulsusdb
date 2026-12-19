@@ -5307,7 +5307,7 @@ mod shapes {
         let owners = super::super::shape::Candidates::new(super::super::grouped::node_verdicts(
             &plan,
             &plan.params,
-            &metrics_config(),
+            true,
             &arms,
         ));
         assert!(

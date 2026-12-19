@@ -104,7 +104,6 @@ fn engine_config(db: &str) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: true,
-        grouped_push: false,
     }
 }
 
@@ -349,12 +348,12 @@ async fn level_engine(
     let mut e = MetricsEngine::new(
         ChClient::new(shard1_config(&f.db)).await.expect("connect"),
         Arc::clone(cache),
-        MetricsConfig {
-            grouped_push: push,
-            ..engine_config(&f.db)
-        },
+        engine_config(&f.db),
     )
     .with_rollup_levels(Arc::clone(slot));
+    if !push {
+        e = e.without_push();
+    }
     if let Some(c) = comment {
         e = e.with_query_log_comment(c);
     }
@@ -832,17 +831,17 @@ async fn a_lagging_replica_is_skipped_and_shown() {
         let slot = Arc::clone(&slot);
         let db = f.db.clone();
         async move {
-            MetricsEngine::new(
+            let e = MetricsEngine::new(
                 ChClient::new(shard1b_config(&db)).await.expect("connect"),
                 cache,
                 MetricsConfig {
-                    grouped_push: push,
                     max_replica_delay_secs: 5,
                     ..engine_config(&db)
                 },
             )
             .with_rollup_levels(slot)
-            .with_query_log_comment(comment)
+            .with_query_log_comment(comment);
+            if push { e } else { e.without_push() }
         }
     };
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
@@ -961,11 +960,11 @@ async fn a_two_table_statement_keeps_the_local_replica() {
         ChClient::new(shard1_config(&f.db)).await.expect("connect"),
         cold_cache(&f).await,
         MetricsConfig {
-            grouped_push: false,
             max_replica_delay_secs: 5,
             ..engine_config(&f.db)
         },
     )
+    .without_push()
     .with_query_log_comment(&comment);
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let expr = parse(r#"sum(rate(m{s=~"1.*"}[5m]))"#).expect("parse");
@@ -1615,7 +1614,8 @@ async fn an_unlisted_selector_reads_on_two_shards() {
         ChClient::new(shard1_config(&f.db)).await.expect("connect"),
         Arc::clone(&cache),
         engine_config(&f.db),
-    );
+    )
+    .without_push();
     let tenant = Tenant::from_header(None, false).expect("the empty tenant");
     let p = MetricQueryParams {
         start_ms: f.hi - 3 * HOUR,
@@ -1743,6 +1743,7 @@ async fn an_unlisted_selector_costs_only_its_own_guard() {
                     ..engine_config(&db)
                 },
             )
+            .without_push()
             .with_rollup_levels(slot)
             .with_query_log_comment(comment)
         }
@@ -3164,10 +3165,7 @@ async fn cc_baseline() -> (String, String) {
     let wide_cache = cc_cache(&wide, 16 * 24 * HOUR).await;
     let mut answers = String::new();
     let mut statements = String::new();
-    let base = || MetricsConfig {
-        grouped_push: true,
-        ..engine_config(&f.db)
-    };
+    let base = || engine_config(&f.db);
     for case in cc_cases(end) {
         for org in CC_TENANTS {
             let (fx, cache, slot) = if case.wide {
@@ -3185,10 +3183,7 @@ async fn cc_baseline() -> (String, String) {
                     .await
                     .expect("refresh");
             }
-            let mut cfg = MetricsConfig {
-                grouped_push: true,
-                ..engine_config(&fx.db)
-            };
+            let mut cfg = engine_config(&fx.db);
             (case.cfg)(&mut cfg);
             let charge = cc_run(
                 fx,
@@ -3722,10 +3717,7 @@ async fn pc_run(
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut cfg = MetricsConfig {
-        grouped_push: push,
-        ..engine_config(&f.db)
-    };
+    let mut cfg = engine_config(&f.db);
     if let Some(c) = cap {
         cfg.max_samples = c;
     }
@@ -3742,6 +3734,7 @@ async fn pc_run(
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment);
+            let e = if push { e } else { e.without_push() };
             match scap {
                 Some(c) => e.with_statement_cap(c),
                 None => e,
@@ -4813,10 +4806,7 @@ async fn p3_run(
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     );
-    let mut cfg = MetricsConfig {
-        grouped_push: true,
-        ..engine_config(&f.db)
-    };
+    let mut cfg = engine_config(&f.db);
     if let Some(b) = budget {
         cfg.max_samples = b;
     }
@@ -4948,10 +4938,7 @@ async fn p3_explain_only(
             .await
             .expect("connect"),
         Arc::clone(cache),
-        MetricsConfig {
-            grouped_push: true,
-            ..engine_config(&fx.f.db)
-        },
+        engine_config(&fx.f.db),
     )
     .with_rollup_levels(Arc::clone(&fx.slot))
     .with_statement_cap(n)
@@ -5705,4 +5692,79 @@ async fn regenerate_p3b_lines() {
         Ok(path) => std::fs::write(path, text).expect("write the lines"),
         Err(_) => print!("{text}"),
     }
+}
+
+// ===== P4e: the push flag removed ==========================================
+
+/// **T-P4e-8**: the default engine pushes: `sum(rate(m_total{job="x"}[5m]))`
+/// over 1 h at 60 s is one pushed statement charging 62 in both tenants,
+/// refused at `max_samples` 61 and answered at 62.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4e_8_the_default_engine_pushes() {
+    if skipping() {
+        return;
+    }
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4e"), end).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let cache = cc_cache(&f, 16 * 24 * HOUR).await;
+    let expr = parse(r#"sum(rate(m_total{job="x"}[5m]))"#).expect("parses");
+    let p = cc_range(end, HOUR, MIN);
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let t = cc_tenant(org);
+        for (cap, answers) in [(None, true), (Some(61u64), false), (Some(62), true)] {
+            let mut cfg = engine_config(&f.db);
+            if let Some(c) = cap {
+                cfg.max_samples = c;
+            }
+            let e = MetricsEngine::new(
+                ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+                Arc::clone(&cache),
+                cfg,
+            )
+            .with_rollup_levels(Arc::clone(&slot));
+            let got = e.query_explained(&t, &expr, &p).await;
+            match (&got, answers) {
+                (Ok((_, _, explain)), true) => {
+                    let pushed = explain
+                        .stages
+                        .iter()
+                        .filter(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"))
+                        .count();
+                    if pushed != 1 {
+                        failures.push(format!("'{org}' {cap:?}: {pushed} pushed statements"));
+                    }
+                }
+                (Err(e), false) => {
+                    if !format!("{e:?}").contains("MetricSamples { cap: 61 }") {
+                        failures.push(format!("'{org}' {cap:?}: {e:?}"));
+                    }
+                }
+                _ => failures.push(format!("'{org}' {cap:?}: {:?}", got.as_ref().err())),
+            }
+        }
+        let (_, _, facts) = MetricsEngine::new(
+            ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            Arc::clone(&cache),
+            engine_config(&f.db),
+        )
+        .with_rollup_levels(Arc::clone(&slot))
+        .query_with_facts(&t, &expr, &p)
+        .await
+        .expect("the default answers");
+        if facts.charged_samples != 62 {
+            failures.push(format!("'{org}': charge {}", facts.charged_samples));
+        }
+    }
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
 }

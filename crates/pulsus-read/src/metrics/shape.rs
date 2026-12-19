@@ -453,7 +453,7 @@ impl super::exec::MetricsEngine {
         let candidates = Candidates::new(super::grouped::node_verdicts(
             plan,
             &plan.params,
-            &self.config,
+            self.push,
             &route.arms,
         ));
         let window_of = |sel: &pulsus_promql::SelectorSpec| {
@@ -622,7 +622,6 @@ mod tests {
     fn the_candidates_answer_ownership() {
         use super::super::exec::MetricQueryParams;
         use super::super::grouped::{Arm, node_verdicts};
-        use super::super::read_cache_stub_tests::metrics_config;
         use super::Candidates;
         let p = MetricQueryParams {
             // Fixture D's hour (explain_only_stub_tests' `T`).
@@ -639,8 +638,7 @@ mod tests {
             .expect("plans");
             let arms: std::collections::HashMap<_, _> =
                 plan.selectors.iter().map(|s| (s.id, Arm::Raw)).collect();
-            let candidates =
-                Candidates::new(node_verdicts(&plan, &plan.params, &metrics_config(), &arms));
+            let candidates = Candidates::new(node_verdicts(&plan, &plan.params, true, &arms));
             (candidates, arms)
         };
         let (c, arms) = candidates_of("sum(rate(m[5m]) / on(job) rate(n[5m]))");

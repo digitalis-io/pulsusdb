@@ -265,13 +265,14 @@ async fn uncovered_queries_take_todays_route() {
     let cold_pushed = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&cold),
-        engine_config(&db, true),
+        engine_config(&db),
     );
     let cold_unpushed = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&cold),
-        engine_config(&db, false),
-    );
+        engine_config(&db),
+    )
+    .without_push();
     let q = "sum by (mode) (rate(node_cpu_seconds_total[5m]))";
     let p = h.ten_minutes(60_000);
     let a = Harness::run(&cold_pushed, q, &p).await;
@@ -567,8 +568,9 @@ async fn multi_name_declines_keep_todays_route() {
         let engine = MetricsEngine::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
             Arc::clone(&cold),
-            engine_config(&db, push),
+            engine_config(&db),
         );
+        let engine = if push { engine } else { engine.without_push() };
         errors.push(format!(
             "{:?}",
             engine.query(&no_tenant(), &expr, &p).await.err()

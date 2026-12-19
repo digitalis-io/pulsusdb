@@ -16234,13 +16234,14 @@ mod one_raw_statement {
         if !cold {
             cache.refresh().await.expect("refresh");
         }
-        let mut config = engine_config(db, false);
+        let mut config = engine_config(db);
         config.experimental_functions = true;
         MetricsEngine::new(
             ChClient::new(test_config(db)).await.expect("connect"),
             cache,
             config,
         )
+        .without_push()
     }
 
     /// Runs `q` over `p` on `engine` and returns its answer and the
@@ -16663,8 +16664,9 @@ mod one_raw_statement {
                     MetricsEngine::new(
                         ChClient::new(test_config(&db)).await.expect("connect"),
                         cache,
-                        engine_config(&db, false),
+                        engine_config(&db),
                     )
+                    .without_push()
                     .with_statement_cap(cap)
                 }
             };
@@ -16771,8 +16773,9 @@ mod one_raw_statement {
         let chunked = MetricsEngine::new(
             ChClient::new(test_config(&db)).await.expect("connect"),
             Arc::clone(&h.cache),
-            engine_config(&db, false),
+            engine_config(&db),
         )
+        .without_push()
         .with_statement_cap(1024 * 1024);
         let r2 = Harness::run(&chunked, "mem_scale", &p).await;
         assert_eq!(r2.answer, r.answer, "R1m: the chunks answer alike");

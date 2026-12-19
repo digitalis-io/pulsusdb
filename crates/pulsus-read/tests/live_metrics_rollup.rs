@@ -450,8 +450,9 @@ impl Built {
         let mut e = MetricsEngine::new(
             self.client().await,
             Arc::clone(&self.cache),
-            engine_config(self.db(), false),
-        );
+            engine_config(self.db()),
+        )
+        .without_push();
         if routed {
             e = e.with_rollup_levels(Arc::clone(&self.slot));
         }
@@ -466,7 +467,7 @@ impl Built {
         let mut e = MetricsEngine::new(
             self.client().await,
             Arc::clone(&self.cache),
-            engine_config(self.db(), true),
+            engine_config(self.db()),
         )
         .with_rollup_levels(Arc::clone(&self.slot));
         if let Some(c) = comment {
@@ -1456,13 +1457,11 @@ async fn the_unrouted_classes_read_raw() {
 
     // The cache cannot answer: a cold cache resolves by SQL.
     let cold = Arc::new(LabelCache::new(built.client().await, cache_config(db)));
-    let cold_routed = MetricsEngine::new(
-        built.client().await,
-        Arc::clone(&cold),
-        engine_config(db, false),
-    )
-    .with_rollup_levels(Arc::clone(&built.slot));
-    let cold_raw = MetricsEngine::new(built.client().await, cold, engine_config(db, false));
+    let cold_routed =
+        MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(db))
+            .without_push()
+            .with_rollup_levels(Arc::clone(&built.slot));
+    let cold_raw = MetricsEngine::new(built.client().await, cold, engine_config(db)).without_push();
     let a = ask(&cold_routed, &no_tenant(), "rate(rollup_f[1h])", &p).await;
     let warm = ask(&routed, &no_tenant(), "rate(rollup_f[1h])", &p).await;
     let b = ask(&cold_raw, &no_tenant(), "rate(rollup_f[1h])", &p).await;
@@ -1512,7 +1511,7 @@ async fn the_unrouted_classes_read_raw() {
     let pushed = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_rollup_levels(Arc::clone(&built.slot))
     .with_query_log_comment(&comment);
@@ -2008,8 +2007,9 @@ async fn a_week_reads_two_hour_rows() {
             let mut e = MetricsEngine::new(
                 ChClient::new(test_config(&db)).await.expect("connect"),
                 cache,
-                engine_config(&db, false),
+                engine_config(&db),
             )
+            .without_push()
             .with_query_log_comment(&comment);
             if routed {
                 e = e.with_rollup_levels(slot);
@@ -2321,13 +2321,13 @@ async fn a_pushed_aggregate_beside_a_routed_selector() {
     let mut e = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(built.db(), true),
+        engine_config(built.db()),
     );
     e = e.with_rollup_levels(Arc::clone(&built.slot));
     let raw = MetricsEngine::new(
         built.client().await,
         Arc::clone(&built.cache),
-        engine_config(built.db(), true),
+        engine_config(built.db()),
     );
     let a = ask(&e, &no_tenant(), query, &range(start, end, 5 * MIN)).await;
     let series = per_series(&a);
@@ -2386,7 +2386,7 @@ async fn a_cold_cache_routed_read_answers_as_the_warm_one() {
     let cold = MetricsEngine::new(
         built.client().await,
         Arc::new(LabelCache::new(built.client().await, cache_config(db))),
-        engine_config(db, true),
+        engine_config(db),
     )
     .with_rollup_levels(Arc::clone(&built.slot))
     .with_query_log_comment(comment.as_str());
@@ -3170,8 +3170,9 @@ async fn a_level_older_than_raw_answers() {
     let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         cache,
-        engine_config(db, false),
+        engine_config(db),
     )
+    .without_push()
     .with_rollup_levels(slot);
     let a = ask(
         &engine,
@@ -3764,19 +3765,16 @@ async fn unpushed_shapes_take_todays_route() {
     let (built, end) = P.lease("unpushed_shapes_take_todays_route").await;
     let db = &built.db().to_string();
     // `fill` is an experimental modifier.
-    let engine = |push: bool| {
-        let mut cfg = engine_config(db, push);
+    let engine = || {
+        let mut cfg = engine_config(db);
         cfg.experimental_functions = true;
         cfg
     };
-    let on = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine(true))
+    let on = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine())
         .with_rollup_levels(Arc::clone(&built.slot));
-    let off = MetricsEngine::new(
-        built.client().await,
-        Arc::clone(&built.cache),
-        engine(false),
-    )
-    .with_rollup_levels(Arc::clone(&built.slot));
+    let off = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), engine())
+        .without_push()
+        .with_rollup_levels(Arc::clone(&built.slot));
     let day = range(end - 15 * HOUR, end, 2 * MIN);
     let cases: [(&str, &MetricQueryParams, Option<&str>); 7] = [
         (
@@ -4456,7 +4454,7 @@ async fn a_side_the_cache_cannot_answer_keeps_its_series_statement() {
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
-    let on = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+    let on = MetricsEngine::new(built.client().await, cold, engine_config(db))
         .with_rollup_levels(Arc::clone(&built.slot));
     let off = built.engine(true, None).await;
     let t = no_tenant();
@@ -6233,13 +6231,10 @@ async fn an_in_process_routed_selector_is_one_statement() {
         let e = if warm_cache {
             built.engine(true, Some(&comment)).await
         } else {
-            MetricsEngine::new(
-                built.client().await,
-                Arc::clone(&cold),
-                engine_config(&db, false),
-            )
-            .with_rollup_levels(Arc::clone(&built.slot))
-            .with_query_log_comment(&comment)
+            MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(&db))
+                .without_push()
+                .with_rollup_levels(Arc::clone(&built.slot))
+                .with_query_log_comment(&comment)
         };
         let (result, _) = e
             .query(&t, &parse(q).expect("parse"), &p)
@@ -6358,13 +6353,9 @@ async fn a_node_the_cache_cannot_list_is_one_statement() {
     let mut failures = Vec::new();
     for (what, want) in [("a", 2usize)] {
         let comment = comment_for(&db, &format!("t10{what}"));
-        let e = MetricsEngine::new(
-            built.client().await,
-            Arc::clone(&cold),
-            engine_config(&db, true),
-        )
-        .with_rollup_levels(Arc::clone(&built.slot))
-        .with_query_log_comment(&comment);
+        let e = MetricsEngine::new(built.client().await, Arc::clone(&cold), engine_config(&db))
+            .with_rollup_levels(Arc::clone(&built.slot))
+            .with_query_log_comment(&comment);
         let a = ask(&e, &t, q, &p).await;
         if vector_or_matrix(&a) != warm || warm.is_empty() {
             failures.push(format!("({what}) differs from the warm pushed engine"));
@@ -6856,7 +6847,7 @@ async fn a_listed_and_an_unlisted_side_are_one_statement() {
     ));
     cache.refresh().await.expect("refresh");
     let comment = comment_for(&db, "t15");
-    let on = MetricsEngine::new(built.client().await, cache, engine_config(&db, true))
+    let on = MetricsEngine::new(built.client().await, cache, engine_config(&db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(&comment);
     let q = "sum by (instance) (rate(p_rx_total[2m15s]) + rate(p_tx_total{instance=~\"i0|i1\"}[2m15s]))";
@@ -7054,7 +7045,7 @@ async fn two_series_engine(built: &Built, comment: &str) -> MetricsEngine {
         cfg,
     ));
     cache.refresh().await.expect("refresh");
-    MetricsEngine::new(built.client().await, cache, engine_config(&db, true))
+    MetricsEngine::new(built.client().await, cache, engine_config(&db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(comment)
 }
@@ -7216,7 +7207,7 @@ async fn charged(e: &MetricsEngine, q: &str, p: &MetricQueryParams) -> Result<u6
 
 /// `built`'s engine with the levels and the pushed nodes at `cap` samples.
 async fn capped(built: &Built, db: &str, cap: u64, comment: Option<&str>) -> MetricsEngine {
-    let mut cfg = engine_config(db, true);
+    let mut cfg = engine_config(db);
     cfg.max_samples = cap;
     let mut e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
         .with_rollup_levels(Arc::clone(&built.slot));
@@ -7271,7 +7262,7 @@ async fn step1_checks(built: &Built, db: &str, pl: &MetricQueryParams, end: i64)
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
-    let cold_engine = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+    let cold_engine = MetricsEngine::new(built.client().await, cold, engine_config(db))
         .with_rollup_levels(Arc::clone(&built.slot));
     let listed = ask(&built.pushed_engine(None).await, &t, q_or, &por).await;
     let unlisted = ask(&cold_engine, &t, q_or, &por).await;
@@ -7523,7 +7514,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
         ChClient::new(test_config(db)).await.expect("connect"),
         cache_config(db),
     ));
-    let g_engine = MetricsEngine::new(built.client().await, cold, engine_config(db, true))
+    let g_engine = MetricsEngine::new(built.client().await, cold, engine_config(db))
         .with_rollup_levels(Arc::clone(&built.slot))
         .with_query_log_comment(&c_g);
     let g = ask(&g_engine, &t, sum_q, &pl).await;
@@ -8085,7 +8076,7 @@ async fn listed_reads_of_one_request_are_one_statement() {
             Arc::clone(&built.cache),
             pulsus_read::MetricsConfig {
                 max_samples: cap,
-                ..engine_config(db, true)
+                ..engine_config(db)
             },
         )
         .with_rollup_levels(Arc::clone(&built.slot));
@@ -8340,7 +8331,7 @@ async fn an_empty_cold_side_is_refused_as_before() {
             ChClient::new(test_config(&db)).await.expect("connect"),
             cache_config(&db),
         ));
-        let mut cfg = engine_config(&db, true);
+        let mut cfg = engine_config(&db);
         cfg.max_samples = cap;
         let e = MetricsEngine::new(built.client().await, cold, cfg)
             .with_rollup_levels(Arc::clone(&built.slot));
@@ -8370,7 +8361,7 @@ async fn a_kept_node_is_refused_as_before() {
             cfg,
         ));
         cache.refresh().await.expect("refresh");
-        let mut ecfg = engine_config(&db, true);
+        let mut ecfg = engine_config(&db);
         ecfg.max_samples = cap;
         let e = MetricsEngine::new(built.client().await, cache, ecfg)
             .with_rollup_levels(Arc::clone(&built.slot));
@@ -8834,10 +8825,9 @@ async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
     ] {
         for pushed in [true, false] {
             let comment = format!("{db}_c2_{qn}_{pushed}_{}", now_ms());
-            let e = MetricsEngine::new(
-                built.client().await,
-                Arc::clone(&cache),
-                engine_config(db, pushed),
+            let e = pushed_or_not(
+                MetricsEngine::new(built.client().await, Arc::clone(&cache), engine_config(db)),
+                pushed,
             )
             .with_rollup_levels(Arc::clone(&built.slot))
             .with_query_log_comment(&comment);
@@ -8878,10 +8868,13 @@ async fn l4_a_trailing_end_over_the_level_route_sends_no_spent_lookup() {
                 facts.charged_samples,
                 facts.charged_samples.saturating_sub(1),
             ] {
-                let mut c = engine_config(db, pushed);
+                let mut c = engine_config(db);
                 c.max_samples = cap;
-                let e2 = MetricsEngine::new(built.client().await, Arc::clone(&cache), c)
-                    .with_rollup_levels(Arc::clone(&built.slot));
+                let e2 = pushed_or_not(
+                    MetricsEngine::new(built.client().await, Arc::clone(&cache), c),
+                    pushed,
+                )
+                .with_rollup_levels(Arc::clone(&built.slot));
                 let r = e2
                     .query_with_facts(&no_tenant(), &parse(q).expect("parse"), &p)
                     .await;
@@ -9003,10 +8996,13 @@ async fn a_future_end_with_a_histogram_side_answers_as_today() {
     let q = "sum(rate(p_rx_total[5m])) + sum(rate(p_tx_total[5m]))";
     let mut got = Vec::new();
     for pushed in [true, false] {
-        let e = MetricsEngine::new(
-            built.client().await,
-            Arc::clone(&built.cache),
-            engine_config(db, pushed),
+        let e = pushed_or_not(
+            MetricsEngine::new(
+                built.client().await,
+                Arc::clone(&built.cache),
+                engine_config(db),
+            ),
+            pushed,
         )
         .with_rollup_levels(Arc::clone(&built.slot));
         let (res, ann, facts) = e
@@ -9047,10 +9043,13 @@ async fn a_future_end_over_4000_series_is_charged_as_today() {
     let mut got = Vec::new();
     for (cap, label) in [(1_000_000_000u64, "uncapped"), (10_000u64, "cap10000")] {
         for pushed in [true, false] {
-            let mut cfg = engine_config(db, pushed);
+            let mut cfg = engine_config(db);
             cfg.max_samples = cap;
-            let e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
-                .with_rollup_levels(Arc::clone(&built.slot));
+            let e = pushed_or_not(
+                MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg),
+                pushed,
+            )
+            .with_rollup_levels(Arc::clone(&built.slot));
             let tag = format!("{label}\tpushed={pushed}");
             match e
                 .query_with_facts(
@@ -9077,4 +9076,9 @@ async fn a_future_end_over_4000_series_is_charged_as_today() {
     }
     built.finish().await;
     assert_eq!(got, future_end_golden("p3_w904_fut.tsv"));
+}
+
+/// P4e: `e`, or `e` with no aggregate node pushed when `push` is false.
+fn pushed_or_not(e: MetricsEngine, push: bool) -> MetricsEngine {
+    if push { e } else { e.without_push() }
 }

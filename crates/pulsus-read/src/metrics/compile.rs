@@ -1444,11 +1444,10 @@ mod tests {
     /// change to the eligibility rule reaches these literals.
     fn rendered_plan(query: &str) -> Vec<PlanShape> {
         let plan = planned(query);
-        let cfg = grouped_test_config();
         // Shape B is what reads as runs; a shape-A node (issue #579)
         // records the sample read, as `exec` does.
         let runs: Vec<SelectorId> =
-            crate::metrics::grouped::pushed_nodes(&plan, &plan_params(), &cfg)
+            crate::metrics::grouped::pushed_nodes(&plan, &plan_params(), true)
                 .into_iter()
                 .filter(|n| matches!(n.kind, crate::metrics::grouped::PushKind::Instant(_)))
                 .map(|n| n.selector())
@@ -1474,34 +1473,6 @@ mod tests {
             });
         }
         plan_shapes(&plan, &reads, &params()).expect("plan shapes")
-    }
-
-    /// The engine configuration these tests plan against: the grouped
-    /// push ON, so a decline is a decline on the query and not on the
-    /// flag.
-    fn grouped_test_config() -> crate::metrics::MetricsConfig {
-        crate::metrics::MetricsConfig {
-            max_replica_delay_secs: 5,
-            skip_unavailable_shards: false,
-            db: "d".to_string(),
-            samples_table: "metric_samples".to_string(),
-            hist_samples_table: "metric_hist_samples".to_string(),
-            series_table: "metric_series".to_string(),
-            labels_table: "metric_labels".to_string(),
-            label_index_table: "metric_label_index".to_string(),
-            label_values_table: "metric_label_values".to_string(),
-            exemplars_table: "metric_exemplars".to_string(),
-            metadata_table: "metric_metadata".to_string(),
-            experimental_functions: true,
-            max_metric_fanout: 1_000,
-            max_cache_scan: 200_000,
-            cache_max_series: 50_000,
-            max_info_series: 100_000,
-            max_samples: 50_000_000,
-            distributed: false,
-            read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-            grouped_push: true,
-        }
     }
 
     /// Criterion 4: **every link's residual state effect is asserted, not

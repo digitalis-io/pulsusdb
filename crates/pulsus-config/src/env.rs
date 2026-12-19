@@ -98,7 +98,6 @@ pub const ALL_ENV_VARS: &[&str] = &[
     "PULSUS_PROMQL_MAX_METRIC_FANOUT",
     "PULSUS_PROMQL_MAX_CACHE_SCAN",
     "PULSUS_PROMQL_MAX_INFO_SERIES",
-    "PULSUS_PROMQL_GROUPED_PUSH",
     "PULSUS_LOGQL_SCAN_BUDGET_BYTES",
     "PULSUS_LOGQL_PIPELINE_SCAN_FACTOR",
     "PULSUS_TEMPLATE_TIMEZONE",
@@ -508,9 +507,6 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
     if let Some(v) = read("PULSUS_PROMQL_MAX_INFO_SERIES") {
         cfg.reader.promql_max_info_series = parse_int("PULSUS_PROMQL_MAX_INFO_SERIES", &v)?;
     }
-    if let Some(v) = read("PULSUS_PROMQL_GROUPED_PUSH") {
-        cfg.reader.promql_grouped_push = parse_bool("PULSUS_PROMQL_GROUPED_PUSH", &v)?;
-    }
     if let Some(v) = read("PULSUS_LOGQL_SCAN_BUDGET_BYTES") {
         cfg.reader.logql_scan_budget_bytes = parse_size("PULSUS_LOGQL_SCAN_BUDGET_BYTES", &v)?;
     }
@@ -639,6 +635,33 @@ pub fn apply_env(cfg: &mut Config) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **T-P4e-2**: `PULSUS_PROMQL_GROUPED_PUSH` is no longer read: it is
+    /// not listed, and whatever it holds the configuration is the default.
+    #[test]
+    fn t_p4e_2_the_push_variable_is_ignored() {
+        assert!(
+            !ALL_ENV_VARS.contains(&"PULSUS_PROMQL_GROUPED_PUSH"),
+            "ALL_ENV_VARS lists the removed variable"
+        );
+        let base = {
+            let mut cfg = Config::default();
+            apply_env(&mut cfg).expect("the environment as it is");
+            cfg.to_redacted_yaml().expect("dump")
+        };
+        for value in ["false", "maybe"] {
+            // SAFETY: test-only; no other test in this crate reads this
+            // variable.
+            unsafe { std::env::set_var("PULSUS_PROMQL_GROUPED_PUSH", value) };
+            let mut cfg = Config::default();
+            let got = apply_env(&mut cfg).map(|()| cfg.to_redacted_yaml().expect("dump"));
+            unsafe { std::env::remove_var("PULSUS_PROMQL_GROUPED_PUSH") };
+            match got {
+                Ok(dump) => assert_eq!(dump, base, "{value}: the configuration moved"),
+                Err(e) => panic!("{value}: refused at load: {e}"),
+            }
+        }
+    }
 
     #[test]
     fn all_env_vars_has_no_duplicates() {

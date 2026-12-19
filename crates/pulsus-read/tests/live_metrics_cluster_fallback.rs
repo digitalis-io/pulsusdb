@@ -389,7 +389,6 @@ fn engine_config_dist(db: &str) -> MetricsConfig {
         distributed: true,
         // Issue #549: the shipped default — every suite here exercises
         // the configuration production runs.
-        grouped_push: true,
     }
 }
 

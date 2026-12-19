@@ -112,7 +112,7 @@ fn shard1b_config(db: &str) -> ChConnConfig {
     )
 }
 
-fn engine_config(db: &str, grouped_push: bool, max_samples: u64) -> MetricsConfig {
+fn engine_config(db: &str, max_samples: u64) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -133,7 +133,6 @@ fn engine_config(db: &str, grouped_push: bool, max_samples: u64) -> MetricsConfi
         max_info_series: 100_000,
         max_samples,
         distributed: true,
-        grouped_push,
     }
 }
 
@@ -308,15 +307,16 @@ impl Fixture {
     /// An engine over the fixture: pushed or in process, its sample limit,
     /// and its statements under `comment`.
     async fn engine(&self, push: bool, max_samples: u64, comment: &str) -> MetricsEngine {
-        MetricsEngine::new(
+        let e = MetricsEngine::new(
             ChClient::new(shard1_config(&self.db))
                 .await
                 .expect("connect"),
             Arc::clone(&self.cache),
-            engine_config(&self.db, push, max_samples),
+            engine_config(&self.db, max_samples),
         )
         .with_rollup_levels(Arc::clone(&self.slot))
-        .with_query_log_comment(comment)
+        .with_query_log_comment(comment);
+        if push { e } else { e.without_push() }
     }
 
     /// `metric`'s IDs in `org`, as a statement lists them.

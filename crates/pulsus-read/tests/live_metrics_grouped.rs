@@ -210,7 +210,7 @@ fn cache_config(db: &str) -> LabelCacheConfig {
     }
 }
 
-fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -231,7 +231,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push,
     }
 }
 
@@ -387,13 +386,14 @@ async fn harness(db: &str, fx: &[Series]) -> Harness {
     let pushed = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, true),
+        engine_config(&db),
     );
     let unpushed = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&cache),
-        engine_config(&db, false),
-    );
+        engine_config(&db),
+    )
+    .without_push();
     let admin = ChClient::new(test_config(&db)).await.expect("connect");
     Harness {
         bootstrap,
@@ -663,7 +663,7 @@ async fn a_grouped_node_is_one_statement_over_many_series() {
     let e = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&h.cache),
-        engine_config(&db, true),
+        engine_config(&db),
     )
     .with_query_log_comment(&c);
     let mut asked = 0u64;
@@ -702,7 +702,7 @@ async fn a_grouped_statement_past_the_text_cap_takes_the_sample_fetch() {
     let e = MetricsEngine::new(
         ChClient::new(test_config(&db)).await.expect("connect"),
         Arc::clone(&h.cache),
-        engine_config(&db, true),
+        engine_config(&db),
     )
     .with_statement_cap(1);
     let q = format!("max by (status) ({WIDE_METRIC})");
@@ -1377,7 +1377,7 @@ async fn served_at(h: &Harness, db: &str, case: &ChargeCase, cap: u64) -> bool {
         Arc::clone(&h.cache),
         MetricsConfig {
             max_samples: cap,
-            ..engine_config(db, true)
+            ..engine_config(db)
         },
     );
     let expr = parse(&case.query).expect("parse");
@@ -1848,7 +1848,7 @@ async fn the_budget_answers_before_a_later_statements_failure() {
                 resolver,
                 MetricsConfig {
                     max_samples: cap,
-                    ..engine_config(&db, true)
+                    ..engine_config(&db)
                 },
             );
             engine

@@ -185,7 +185,6 @@ pub(super) fn metrics_config() -> MetricsConfig {
         max_samples: 50_000_000,
         distributed: false,
         read_max_memory_bytes: 8 * 1024 * 1024 * 1024,
-        grouped_push: true,
     }
 }
 

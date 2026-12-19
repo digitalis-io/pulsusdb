@@ -95,14 +95,18 @@ async fn engine_on(
     pushed: bool,
     max_samples: u64,
 ) -> MetricsEngine {
-    let mut cfg = engine_config(db, max_samples);
-    cfg.grouped_push = pushed;
-    MetricsEngine::new(
+    let cfg = engine_config(db, max_samples);
+    let engine = MetricsEngine::new(
         ChClient::new(test_config(db)).await.expect("connect"),
         Arc::clone(cache),
         cfg,
     )
-    .with_query_log_comment(comment)
+    .with_query_log_comment(comment);
+    if pushed {
+        engine
+    } else {
+        engine.without_push()
+    }
 }
 
 /// One answer as the golden file writes it: a line per point (labels, step

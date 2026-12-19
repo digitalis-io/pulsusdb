@@ -55,3 +55,17 @@ fn redacted_yaml_and_debug_never_contain_secret_values() {
 
     support::clear_all();
 }
+
+/// **T-P4e-7**: the default configuration's dump no longer lists the
+/// removed push flag.
+#[test]
+fn t_p4e_7_the_dump_lists_no_push_flag() {
+    let _guard = support::lock_env();
+    support::clear_all();
+    let cfg = parse(None, None).expect("parse the defaults");
+    let dump = cfg.to_redacted_yaml().expect("redacted yaml dump");
+    assert!(
+        !dump.contains("promql_grouped_push"),
+        "the dump lists the removed flag"
+    );
+}

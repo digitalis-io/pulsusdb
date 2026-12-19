@@ -172,7 +172,6 @@ fn engine_config(db: &str, max_metric_fanout: u64) -> MetricsConfig {
         distributed: false,
         // Issue #549: the shipped default — every suite here exercises
         // the configuration production runs.
-        grouped_push: true,
     }
 }
 

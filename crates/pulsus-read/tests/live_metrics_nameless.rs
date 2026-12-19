@@ -63,7 +63,7 @@ macro_rules! skip_unless_live {
     };
 }
 
-fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
+fn engine_config(db: &str) -> MetricsConfig {
     MetricsConfig {
         max_replica_delay_secs: 5,
         skip_unavailable_shards: false,
@@ -84,7 +84,6 @@ fn engine_config(db: &str, grouped_push: bool) -> MetricsConfig {
         max_info_series: 100_000,
         max_samples: 50_000_000,
         distributed: false,
-        grouped_push,
     }
 }
 
@@ -350,8 +349,8 @@ async fn fixture(db: &str, big: bool) -> Fixture {
     ));
     cache.refresh().await.expect("refresh");
     assert!(cache.is_warm());
-    let pushed = engine(&db, &cache, engine_config(&db, true)).await;
-    let unpushed = engine(&db, &cache, engine_config(&db, false)).await;
+    let pushed = engine(&db, &cache, engine_config(&db)).await;
+    let unpushed = engine(&db, &cache, engine_config(&db)).await.without_push();
     Fixture {
         admin,
         bootstrap,
@@ -685,7 +684,7 @@ async fn p3_a_cold_cache_does_not_stop_a_name_less_selector() {
         cache_config(&fx.db),
     ));
     assert!(!cold.is_warm());
-    let fresh = engine(&fx.db, &cold, engine_config(&fx.db, true)).await;
+    let fresh = engine(&fx.db, &cold, engine_config(&fx.db)).await;
     for p in [fx.range(), fx.instant()] {
         assert_answers(&fx, &fresh, EXAMPLE, &example(), &p).await;
     }
@@ -718,7 +717,7 @@ async fn p4_more_series_than_the_cap_answers_over_cardinality() {
         &fx.cache,
         MetricsConfig {
             cache_max_series: 100,
-            ..engine_config(&fx.db, true)
+            ..engine_config(&fx.db)
         },
     )
     .await;
@@ -842,8 +841,8 @@ async fn p6_fixture(db: &str) -> Fixture {
         cache_config(&db),
     ));
     cache.refresh().await.expect("refresh");
-    let pushed = engine(&db, &cache, engine_config(&db, true)).await;
-    let unpushed = engine(&db, &cache, engine_config(&db, false)).await;
+    let pushed = engine(&db, &cache, engine_config(&db)).await;
+    let unpushed = engine(&db, &cache, engine_config(&db)).await.without_push();
     Fixture {
         admin,
         bootstrap,
@@ -1086,7 +1085,7 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
         &fx.cache,
         MetricsConfig {
             cache_max_series: 11,
-            ..engine_config(&fx.db, true)
+            ..engine_config(&fx.db)
         },
     )
     .await;
@@ -1141,7 +1140,7 @@ async fn p6b_pushed_aggregates_over_the_cap() {
         MetricsConfig {
             cache_max_series: 5,
             max_samples: 1,
-            ..engine_config(&fx.db, true)
+            ..engine_config(&fx.db)
         },
     )
     .await;
@@ -1244,10 +1243,11 @@ async fn p6c_charges_are_todays() {
                     &fx.cache,
                     MetricsConfig {
                         max_samples: cap,
-                        ..engine_config(&fx.db, push)
+                        ..engine_config(&fx.db)
                     },
                 )
                 .await;
+                let capped = if push { capped } else { capped.without_push() };
                 let marker = fx.marker().await;
                 let got = run(&capped, query, &p).await;
                 if cap == answers {
@@ -1289,7 +1289,7 @@ async fn p6c_charges_are_todays() {
             &fx.cache,
             MetricsConfig {
                 max_samples: cap,
-                ..engine_config(&fx.db, true)
+                ..engine_config(&fx.db)
             },
         )
         .await;
@@ -1330,7 +1330,7 @@ async fn p6c_charges_are_todays() {
             &fx.cache,
             MetricsConfig {
                 max_samples: cap,
-                ..engine_config(&fx.db, true)
+                ..engine_config(&fx.db)
             },
         )
         .await;
@@ -1457,7 +1457,7 @@ async fn p7_twenty_thousand_series_answer() {
         &fx.cache,
         MetricsConfig {
             max_cache_scan: 100_000_000,
-            ..engine_config(&fx.db, true)
+            ..engine_config(&fx.db)
         },
     )
     .await;
