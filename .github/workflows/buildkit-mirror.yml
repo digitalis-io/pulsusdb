@@ -8,8 +8,8 @@
 # the last step prints the copy's digest, which is what the workflows pin.
 # The job runs in the `ghcr-publish` environment, which deploys from `main`
 # only after its reviewer approves (#832).
-# To move to a newer build image, change the source digest, run this, and
-# update the pins.
+# The digest is BUILDKIT_IMAGE's in ci/pins.env, its one owner (a copy keeps the
+# digest). To move to a newer build image, change it there and run this.
 name: buildkit-mirror
 
 on:
@@ -23,8 +23,14 @@ jobs:
     runs-on: ubuntu-latest
     environment: ghcr-publish
     permissions:
+      contents: read  # the checkout of ci/pins.env
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, sparse-checkout: ci/pins.env, sparse-checkout-cone-mode: false }
+      - name: Build pins, from ci/pins.env
+        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
@@ -35,7 +41,7 @@ jobs:
         run: >-
           docker buildx imagetools create
           --tag ghcr.io/digitalis-io/buildkit:buildx-stable-1
-          docker.io/moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          "docker.io/moby/buildkit@${BUILDKIT_IMAGE#*@}"
 
       - name: Print the copy's digest
         run: docker buildx imagetools inspect ghcr.io/digitalis-io/buildkit:buildx-stable-1

@@ -11,7 +11,9 @@
 
 An expired entry is no acceptance: it is left out, so its finding fails the gate again.
 """
-import datetime, json, sys, tomllib
+import datetime, json, os, sys, tomllib
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import findings  # which findings count: the called govulncheck findings, and what an acceptance subtracts
 
 FIELDS = {"id": str, "package": str, "reason": str, "recorded": datetime.date, "expires": datetime.date}
 # The VEX fields (design §3): status is optional, "affected" (the default) or "not_affected"; not_affected
@@ -48,27 +50,6 @@ def load(path, today):
         else: live.append(e)
     return errors, live
 
-def govulncheck_called(path):
-    """The called (symbol-level) findings of one govulncheck -format json report, or None if it is not a
-    whole govulncheck report. Shared by the gate here and the release report."""
-    def text_(v): return isinstance(v, str) and v.strip() != ""
-    dec, text, i, seen, called = json.JSONDecoder(), open(path).read(), 0, False, set()
-    while i < len(text):
-        while i < len(text) and text[i].isspace(): i += 1
-        if i >= len(text): break
-        obj, i = dec.raw_decode(text, i)
-        if not isinstance(obj, dict): return None
-        if "config" in obj:
-            if not isinstance(obj["config"], dict): return None
-            seen = seen or obj["config"].get("scanner_name") == "govulncheck"
-        if "finding" in obj:
-            f = obj["finding"]; t = f.get("trace") if isinstance(f, dict) else None
-            if not (isinstance(f, dict) and text_(f.get("osv")) and isinstance(t, list) and t and
-                    all(isinstance(x, dict) and text_(x.get("module")) and
-                        ("function" not in x or isinstance(x["function"], str)) for x in t)): return None
-            if text_(t[0].get("function")): called.add(f["osv"])
-    return called if seen else None
-
 def main(argv):
     argv, today = args(argv)
     cmd, rest = argv[0], argv[1:]
@@ -97,12 +78,12 @@ def main(argv):
             print(f"  - vulnerability: {json.dumps(e['id'], ensure_ascii=False)}\n    package: {{ name: {json.dumps(e['package'], ensure_ascii=False)} }}")
         return rc
     if cmd == "govulncheck":
-        ok = {e["id"] for e in live}; open_ = set(); unread = []
+        open_ = set(); unread = []
         for path in rest[1:]:
-            try: called = govulncheck_called(path)
+            try: called = findings.govulncheck_called(path)
             except (OSError, ValueError, TypeError, AttributeError): called = None
             if called is None: unread.append(path)
-            else: open_ |= called - ok
+            else: open_ |= findings.unaccepted(called, live)
         for osv in sorted(open_): print(f"called vulnerability not accepted: {osv}")
         for path in unread: print(f"no govulncheck report in {path}")
         return 1 if open_ or unread or rc else 0

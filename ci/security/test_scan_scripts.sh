@@ -11,11 +11,12 @@ cat > "$tmp/bin/stub" <<'STUB'
 # write each output named in the arguments, then fail if this tool is the planted one
 tool="$(basename "$0")"; prev=""
 for a in "$@"; do
-  case "$prev" in --report-path|--file|-o|--save_path) [ "${a#*=}" != "$a" ] && f="${a#*=}" || f="$a"; mkdir -p "$(dirname "$f")"; echo '{"matches":[]}' > "$f";; esac
+  case "$prev" in --report-path|--file|-o) [ "${a#*=}" != "$a" ] && f="${a#*=}" || f="$a"; mkdir -p "$(dirname "$f")"; echo '{"matches":[]}' > "$f";;
+    --save_path) mkdir -p "$a/example.com/m"; echo "MIT text" > "$a/example.com/m/LICENSE";; esac  # go-licenses save: a directory of texts
   case "$a" in syft-json=*|spdx-json=*|cyclonedx-json=*) f="${a#*=}"; mkdir -p "$(dirname "$f")"; echo '{}' > "$f";; esac
   prev="$a"
 done
-[ "$tool" = cargo-deny ] && echo '{}' >&2
+[ "$tool" = cargo-deny ] && echo '{"type":"summary","fields":{}}' >&2  # a run that ends with its summary
 [ "$tool" = go-licenses ] && [ "${1:-}" = report ] && echo "m,u,MIT"
 [ "$tool" = govulncheck ] && echo '{"config":{"scanner_name":"govulncheck"}}'
 [ "${FAIL_TOOL:-}" = "$tool" ] && { echo "planted failure in $tool"; echo "planted failure in $tool" >&2; exit 3; }
@@ -26,15 +27,26 @@ tools="cargo-deny gitleaks cargo-about syft grype govulncheck go-licenses"
 for t in $tools; do ln -s stub "$tmp/bin/$t"; done
 run() { # run FAIL_TOOL : a fresh copy of the repository's scripts, scanned with the stubs
   rm -rf "$tmp/r"; mkdir -p "$tmp/r"; cp -r "$repo/ci" "$repo/security" "$tmp/r/"
-  for f in deny.toml about.toml go.mod; do [ -e "$repo/$f" ] && cp "$repo/$f" "$tmp/r/"; done
+  for f in deny.toml about.toml go.mod Cargo.toml; do [ -e "$repo/$f" ] && cp "$repo/$f" "$tmp/r/"; done
+  mkdir -p "$tmp/r/.github"; cp "$repo/.github/release-targets.json" "$tmp/r/.github/"
   printf '#!/bin/sh\nexit 0\n' > "$tmp/r/ci/security/self_test_full.sh"
   (cd "$tmp/r" && FAIL_TOOL="$1" RUNNER_TEMP="$tmp" PATH="$tmp/bin:$PATH" ci/security/scan-source.sh) > "$tmp/log" 2>&1; echo $?
 }
 base="$(run none)"; [ "$base" = 0 ] || { echo "FAIL no planted failure: exit $base"; tail -5 "$tmp/log"; bad=1; }
 expected="$(cd "$tmp/r/out" && find . -type f | sort)"
+# the stages agree on names: what the scan writes is what the release report reads (no input of the
+# report missing) and what publication lists in its checksum list (each top-level output matches it)
+eco="$("$repo/ci/security/detect.sh" ecosystem)"
+mkdir -p "$tmp/in"; cp -r "$tmp/r/out" "$tmp/in/security-source"
+"$repo/ci/security/release-report.py" "$tmp/in" "$tmp/rep" --ecosystem "$eco" --tag v1.0.0 --repo x/y --image ghcr.io/x/y --accepted "$repo/security/accepted.toml" > /dev/null 2>&1
+lost="$(jq -r '.not_scanned[] | select(test("licen|govulncheck|cargo-deny|secrets|gitleaks|grype-source|sbom-source"; "i"))' "$tmp/rep/assets/security-report.json" 2>/dev/null)"
+ours="$(yq '.jobs.security-publish.steps[] | select(.name == "Attach to the Release") | .run' "$repo/.github/workflows/release.yml" | sed -n "s/^ *ours='\(.*\)'\$/\1/p")"
+unlisted="$(cd "$tmp/r/out" && for f in *; do grep -Eq "$ours" <<< "${f%.tar.gz}" || echo "$f"; done)"
+if [ -s "$tmp/rep/assets/security-report.json" ] && [ -z "$lost" ] && [ -n "$ours" ] && [ -z "$unlisted" ]; then echo "ok   the scan's outputs are the report's inputs and publication's names"
+else echo "FAIL the stages disagree: report missing [${lost//$'\n'/; }], publication does not list [${unlisted//$'\n'/ }], pattern '${ours}'"; bad=1; fi
 for t in $tools; do
   grep -q "$t" "$repo/ci/security/scan-source.sh" "$repo/ci/security/sbom-scan.sh" "$repo/ci/security/go-gates.sh" 2>/dev/null || continue
-  [ "$t" = govulncheck ] || [ "$t" = go-licenses ] && [ ! -e "$repo/go.mod" ] && continue
+  [ "$t" = govulncheck ] || [ "$t" = go-licenses ] && [ "$("$repo/ci/security/detect.sh" go)" = false ] && continue
   rc="$(run "$t")"; got="$(cd "$tmp/r/out" && find . -type f | sort)"
   missing="$(comm -23 <(echo "$expected") <(echo "$got") | tr '\n' ' ')"
   # a failed govulncheck leaves no report (a cut-short stream would read as clean); everything else is written

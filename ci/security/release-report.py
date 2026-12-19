@@ -10,9 +10,11 @@ never a stop: the report is always written. Exit 0 when written, 1 if any input 
 import argparse, csv, datetime, glob, hashlib, json, os, shutil, sys, tarfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import accepted  # the accepted file's own reader (load, JUSTIFICATIONS)
+import findings  # which findings count: the same rules as the scan scripts
+import release_targets  # the architectures, from .github/release-targets.json
 
-ARCHS = ("amd64", "arm64")
-SEV = ("Critical", "High", "Medium", "Low", "Negligible", "Unknown")
+ARCHS = release_targets.archs()
+SEV = findings.SEVERITIES
 
 def read_json(path, lines=False):
     try:
@@ -31,16 +33,6 @@ def size(path):  # 0 for a file that is absent, empty or cannot be examined
     try: return os.path.getsize(path) if os.path.isfile(path) else 0
     except OSError: return 0
 
-SEVERITIES = ("Negligible", "Low", "Medium", "High", "Critical", "Unknown")
-FIX_STATES = ("fixed", "not-fixed", "wont-fix", "unknown", "")
-
-def text(v): return isinstance(v, str) and v.strip() != ""
-
-def valid_match(m, gate=True):  # part 3's rule for a readable grype match (sbom-scan.sh, `valid`)
-    v, a = (m.get("vulnerability"), m.get("artifact")) if isinstance(m, dict) else (None, None)
-    if not (isinstance(v, dict) and isinstance(a, dict) and text(v.get("id")) and text(a.get("name"))): return False
-    return not gate or (v.get("severity") in SEVERITIES and isinstance(v.get("fix"), dict) and v["fix"].get("state") in FIX_STATES)
-
 def rust_advisories(IN, live, missing):  # error-level cargo-deny diagnostics; None unless the run ended with its summary
     adv = read_json(f"{IN}/security-source/cargo-deny-advisories.json", lines=True)
     if adv is None or not any(x.get("type") == "summary" for x in adv): return None
@@ -57,12 +49,12 @@ def rust_licences(IN, missing):
     return None if not isinstance(lic, dict) else sorted(((l.get("id", "?"), l.get("count", 0)) for l in lic.get("overview", [])), key=lambda x: -x[1])
 
 def go_advisories(IN, live, missing):  # called govulncheck findings not accepted, over the architectures read
-    ok, found, read = {e["id"] for e in live}, set(), 0
+    found, read = set(), 0
     for a in ARCHS:
-        try: called = accepted.govulncheck_called(f"{IN}/security-source/govulncheck-linux-{a}.json")
+        try: called = findings.govulncheck_called(f"{IN}/security-source/govulncheck-linux-{a}.json")
         except (OSError, ValueError, TypeError, AttributeError): called = None
         if called is None: missing.append(f"govulncheck linux/{a} (the findings shown are the other architecture's)"); continue
-        found |= called - ok; read += 1
+        found |= findings.unaccepted(called, live); read += 1
     return sorted(found) if read else None
 
 def go_licences(IN, missing):  # go-licenses report rows (module, url, licence), each module once, over the CSVs read
@@ -94,24 +86,18 @@ ECOSYSTEMS = {
 
 def readable(path, name):  # a scan file read the way its tool writes it: JSON, JSON lines, or a JSON stream
     try:
-        if name.startswith("govulncheck-"): return accepted.govulncheck_called(path)
+        if name.startswith("govulncheck-"): return findings.govulncheck_called(path)
     except (OSError, ValueError, TypeError, AttributeError): return None
     return read_json(path, lines=name.startswith("cargo-deny-"))
 
 def grype_row(name, path):
-    d = read_json(path)
-    if not (isinstance(d, dict) and isinstance(d.get("matches"), list) and all(valid_match(m) for m in d["matches"])
-            and isinstance(d.get("ignoredMatches", []), list) and all(valid_match(m, gate=False) for m in d.get("ignoredMatches", []))):
-        return {"target": name, "scanned": False}, []  # unreadable by part 3's rule: not scanned, never "none"
-    counts = {s: 0 for s in SEV}; gating = []
+    d = findings.read_grype(path)
+    if d is None: return {"target": name, "scanned": False}, []  # unreadable by the scan's own rule: not scanned, never "none"
+    counts = {s: 0 for s in SEV}; by = {}
     for m in d["matches"]:
-        v = m.get("vulnerability", {}); sev = v.get("severity", "Unknown")
-        counts[sev if sev in counts else "Unknown"] += 1
-        if sev in ("Critical", "High") and v.get("fix", {}).get("state") == "fixed":
-            gating.append((v.get("id"), m.get("artifact", {}).get("name")))
-    ignored = [(m.get("vulnerability", {}).get("id"), m.get("artifact", {}).get("name")) for m in d.get("ignoredMatches", [])]
-    by = {}
-    for vid, pkg in gating: by.setdefault(vid, set()).add(pkg)
+        counts[m["vulnerability"]["severity"]] += 1
+        if findings.gating(m): by.setdefault(m["vulnerability"]["id"], set()).add(m["artifact"]["name"])
+    ignored = [(m["vulnerability"]["id"], m["artifact"]["name"]) for m in d.get("ignoredMatches", [])]
     return {"target": name, "scanned": True, "counts": counts, "gating": [f"{k} ({', '.join(sorted(v))})" for k, v in sorted(by.items())],
             "accepted": sorted({i for i, _ in ignored if i})}, ignored
 
@@ -120,7 +106,16 @@ def guarded(fn, fallback, missing, label):  # one section failing in an unforese
     except Exception as e:
         missing.append(f"{label} could not be read ({type(e).__name__})"); return fallback
 
+def field_main(argv):
+    """release-report.py --field ECOSYSTEM NAME : one value of an ecosystem's row, for a workflow that must
+    act on the same decision (the SBOM package type, the CodeQL languages)."""
+    eco, name = ECOSYSTEMS[argv[0]], argv[1]
+    if name == "codeql-languages": print(json.dumps([c.split(":", 1)[1] for c in eco["codeql"].split(",")]))
+    else: print(eco[name])
+    return 0
+
 def main():
+    if sys.argv[1:2] == ["--field"]: return field_main(sys.argv[2:])
     try: return report_main()
     except Exception as e:  # never leave a release without at least a named failure in the log and the notes
         msg = f"the security report could not be completed: {type(e).__name__}: {e}"
@@ -162,7 +157,7 @@ def report_main():
             if not isinstance(read_json(f"{IN}/{d}/sbom-{name}.{fmt}.json"), dict): missing.append(f"SBOM sbom-{name}.{fmt}.json")
         sy = read_json(f"{IN}/{d}/sbom-{name}.syft.json")
         t = eco["package_type"]
-        if name != "source" and isinstance(sy, dict) and not any(isinstance(x, dict) and x.get("type") == t for x in sy.get("artifacts", [])):
+        if name != "source" and isinstance(sy, dict) and not findings.sbom_has_type(sy, t):
             missing.append(f"{name}: no {t} packages in its SBOM, so the product's own dependencies were not scanned")
     for f in eco["required"]:
         if size(f"{IN}/security-source/{f}") == 0:

@@ -334,4 +334,13 @@ cp -r "$t/o2" "$t/o26"; echo "00000000000000000000000000000000000000000000000000
 lt="$(awk '/release upload .*licence-texts-linux-amd64.tar.gz /{print $5}' "$t/gh.log")"; ls_="$t/run/$(awk '/release upload .*SECURITY-SHA256SUMS /{print $5}' "$t/gh.log")"
 check "publish: a lost licence-text archive archived again and attached, with a checksum list that matches it" '[ -s "$lt" ] && grep -q "archived again" "$t/p26.out" && grep -qx "$(sha256sum < "$lt" | cut -d" " -f1)  licence-texts-linux-amd64.tar.gz" "$ls_" && grep -q "  security-report.json$\|  grype-image-linux-amd64.json$" "$ls_"'
 rm -r "$t/in/security-source/licence-texts-linux-amd64"
+# release files (the agent's verified archives, in in/release-files) take the same path: attached, and a
+# changed one replaced by staging, never by an upload over it
+mkdir -p "$t/in/release-files"; echo one > "$t/in/release-files/y-1.0.0-linux-amd64.tar.gz"
+: > "$t/remote"; GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/o2" > /dev/null 2>&1
+first="$(grep " y-1.0.0-linux-amd64.tar.gz uploaded " "$t/remote")"
+echo two > "$t/in/release-files/y-1.0.0-linux-amd64.tar.gz"; : > "$t/gh.log"
+KEEP_REMOTE=1 GITHUB_REF_NAME=v1.0.0 GITHUB_REPOSITORY=x/y pub "$t/o2" > "$t/p90.out" 2>&1
+check "publish: a release file is attached, and a changed one replaced by staging, not by an upload over it" '[ -n "$first" ] && grep -q "release upload v1.0.0 .*y-1.0.0-linux-amd64.tar.gz.new " "$t/gh.log" && grep -q " y-1.0.0-linux-amd64.tar.gz uploaded sha256:$(echo two | sha256sum | cut -d" " -f1)$" "$t/remote" && ! grep -q "y-1.0.0-linux-amd64.tar.gz.new" "$t/remote"'
+rm -r "$t/in/release-files"
 rm -rf "$t"; exit $bad

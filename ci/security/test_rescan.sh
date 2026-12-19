@@ -43,6 +43,9 @@ cat > "$t/bin/grype" <<'GR'
 # a High with a fix for every scanned SBOM except under CLEAN; GRYPE_FAIL makes it exit 1
 [ -n "${GRYPE_FAIL:-}" ] && exit 1; [ -n "${SLOW_SCAN:-}" ] && exec sleep 30
 [ -n "${CLEAN:-}" ] && { echo '{"matches":[]}'; exit 0; }
+# MIXED: a Critical with no fix, a High with no fix, a High with a fix and a Medium with a fix
+m() { printf '{"vulnerability":{"id":"%s","severity":"%s","fix":{"state":"%s"}},"artifact":{"name":"p","version":"1"}}' "$@"; }
+[ -n "${MIXED:-}" ] && { echo "{\"matches\":[$(m CVE-C Critical not-fixed),$(m CVE-U High not-fixed),$(m CVE-F High fixed),$(m CVE-M Medium fixed)]}"; exit 0; }
 echo '{"matches":[{"vulnerability":{"id":"CVE-1","severity":"High","fix":{"state":"fixed"}},"artifact":{"name":"p","version":"1"}}]}'
 GR
 chmod +x "$t/bin/gh" "$t/bin/grype"
@@ -65,6 +68,7 @@ printf '[accepted]\n' > "$t/bad.toml"; : > "$t/gh.log"; (cd "$repo" && FAIL_LIST
 check "rescan, listing and accepted file both fail: both named" '[ $rc = 1 ] && grep -q "could not be listed" "$t/rs.out" && grep -q "accepted file" "$t/rs.out"'
 FAIL_DOWNLOAD=v0.2.1 rs; rc=$?; check "rescan, one download fails: both releases processed, exit 1" '[ $rc = 1 ] && [ "$(grep -c "release download" "$t/gh.log")" = 2 ] && grep -q "issue edit 5" "$t/gh.log"'
 rs; rc=$?; check "rescan, findings in a release whose issue was closed: that issue reopened, none created" 'grep -q "issue reopen 6" "$t/gh.log" && grep -q "issue edit 6" "$t/gh.log" && ! grep -q "issue create" "$t/gh.log"'
+MIXED=1 rs; rc=$?; check "rescan, every Critical and High tracked, fixed or not; a Medium not" 'grep -q "^- Critical CVE-C p 1 \[" "$t/gh.log" && grep -q "^- High CVE-U p 1 \[" "$t/gh.log" && grep -q "^- High CVE-F p 1 (fix available) \[" "$t/gh.log" && ! grep -q "CVE-M" "$t/gh.log"'
 GRYPE_FAIL=1 rs; rc=$?; check "rescan, grype fails: issues updated with the problem, none closed, exit 1" '[ $rc = 1 ] && ! grep -q "issue close" "$t/gh.log" && grep -q "issue edit 5" "$t/gh.log" && grep -q "issue edit 6" "$t/gh.log"'
 LOCK_DIR=v0.2.1 rs; rc=$?; check "rescan, one release's download directory unreadable: named, its issue and the next release's both updated, exit 1" '[ $rc = 1 ] && [ "$(grep -c "release download" "$t/gh.log")" = 2 ] && grep -q "v0.2.1: not scanned" "$t/rs.out" && grep -A6 "issue edit 6" "$t/gh.log" | grep -q "not scanned: PermissionError" && grep -q "issue edit 5" "$t/gh.log"'
 NO_ASSETS=v0.1.3 rs; rc=$?; check "rescan, a release without SBOMs and no SBOM_SINCE: a failure with an issue, exit 1" '[ $rc = 1 ] && grep -q "issue edit 5" "$t/gh.log" && grep -q "v0.1.3: .*missing from the release" "$t/rs.out"'

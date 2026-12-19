@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120  # the rescan's own budget is 90 minutes, after at most 15 of checkout and install
     permissions: { contents: read, issues: write }
-    env: { GH_TOKEN: "${{ github.token }}", MINORS: "${{ vars.SUPPORTED_MINORS || '2' }}", SINCE: "${{ vars.SBOM_SINCE }}" }
+    env: { GH_TOKEN: "${{ github.token }}", MINORS: "${{ vars.SUPPORTED_MINORS }}", SINCE: "${{ vars.SBOM_SINCE }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }

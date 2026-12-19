@@ -8,6 +8,10 @@ failed; findings alone are tracked in the issues.
 """
 import argparse, json, os, re, subprocess, sys, tempfile, time
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import findings  # which findings count: here, every Critical and High (findings.tracked)
+import release_targets  # the architectures, whose SBOMs every covered release carries
+DEFAULT_MINORS = 2  # D4: the newest patch of each of the newest two minor lines, unless SUPPORTED_MINORS says otherwise
 LABEL = "security-rescan"
 
 TIMEOUT = 900    # seconds for any one call; a stalled download or scan fails that release only
@@ -76,14 +80,16 @@ def find_issue(repo, title, issues, complete):
     if not hits and len(found) >= SEARCH_LIMIT: raise LookupError(f"issue lookup inconclusive ({SEARCH_LIMIT} similar titles)")
     return hits[0] if hits else (None, None)
 
-def findings(path, cfg):
+def scan(path, cfg):
     rc, out, err = run("grype", f"sbom:{path}", *(["-c", cfg] if cfg else []), "-q", "-o", "json")
     if rc != 0: raise RuntimeError(f"grype exited {rc}: {err.strip()[:200]}")
-    d = json.loads(out); found = []
+    d = findings.parse_grype(out)
+    if d is None: raise ValueError("no readable grype result")
+    found = []
     for m in d["matches"]:
-        v, a = m["vulnerability"], m["artifact"]
-        if v["severity"] in ("Critical", "High"):
-            found.append(f'{v["severity"]} {v["id"]} {a["name"]} {a["version"]}' + (" (fix available)" if v["fix"]["state"] == "fixed" else ""))
+        if findings.tracked(m):
+            v, a = m["vulnerability"], m["artifact"]
+            found.append(f'{v["severity"]} {v["id"]} {a["name"]} {a.get("version", "")}' + (" (fix available)" if findings.gating(m) else ""))
     return found
 
 SUMMARY_LIMIT = 500_000  # bytes of the run summary (GitHub's limit is 1 MiB per step)
@@ -110,19 +116,19 @@ def finish(tags, summary, failed):
 def main():
     global TIMEOUT, END
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo", required=True); ap.add_argument("--supported-minors", default="2")
+    ap.add_argument("--repo", required=True); ap.add_argument("--supported-minors", default="", help=f"empty: {DEFAULT_MINORS} (D4)")
     ap.add_argument("--accepted", default="security/accepted.toml")
     ap.add_argument("--since", default="", help="the first release published with SBOM assets (repository variable SBOM_SINCE)")
-    ap.add_argument("--sboms", default="sbom-source.syft.json,sbom-image-linux-amd64.syft.json,sbom-image-linux-arm64.syft.json,"
-                    "sbom-binary-linux-amd64.syft.json,sbom-binary-linux-arm64.syft.json", help="the SBOM assets every covered release has")
+    ap.add_argument("--sboms", default=",".join(["sbom-source.syft.json"] + [f"sbom-{k}-linux-{a}.syft.json" for k in ("image", "binary")
+                    for a in release_targets.archs()]), help="the SBOM assets every covered release has (one per release target)")
     ap.add_argument("--timeout", type=int, default=TIMEOUT, help="seconds allowed for any one call")
     ap.add_argument("--budget", type=int, default=5400, help="seconds for the whole rescan; releases left after it are named")
     ap.add_argument("--retry-wait", type=int, default=5, help="seconds before the first retry of the release listing")
     o = ap.parse_args(); failed, summary = [], []
     TIMEOUT, END = o.timeout, time.monotonic() + o.budget
-    try: n = int(o.supported_minors); assert n > 0
+    try: n = int(o.supported_minors) if o.supported_minors.strip() else DEFAULT_MINORS; assert n > 0
     except (ValueError, AssertionError):
-        failed.append(f"SUPPORTED_MINORS {o.supported_minors!r} is not a positive integer: 2 used (D4)"); n = 2
+        failed.append(f"SUPPORTED_MINORS {o.supported_minors!r} is not a positive integer: {DEFAULT_MINORS} used (D4)"); n = DEFAULT_MINORS
     if o.since and ver(o.since) == (-1,):
         failed.append(f"SBOM_SINCE {o.since!r} is not a release tag: no release exempted"); o.since = ""
     rc, out, err = run(sys.executable, f"{HERE}/accepted.py", "grype-config", o.accepted)
@@ -174,7 +180,7 @@ def main():
             if rc != 0: problems.append(f"SBOM download failed: {err.strip()[:200]}")
             problems += [f"{s} missing from the release" for s in o.sboms.split(",") if s not in sboms]
             for s in sboms:
-                try: found += [f"{x} [{s}]" for x in findings(os.path.join(d, s), cfg)]
+                try: found += [f"{x} [{s}]" for x in scan(os.path.join(d, s), cfg)]
                 except (RuntimeError, ValueError, KeyError, TypeError) as e: problems.append(f"{s} not scanned: {e}")
         except Exception as e:  # a local error on one release: named, and its issue still updated
             problems.append(f"not scanned: {type(e).__name__}: {e}")

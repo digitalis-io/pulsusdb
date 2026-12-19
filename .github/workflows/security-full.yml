@@ -7,22 +7,33 @@ on:
     inputs:
       mode: { type: string, required: true }   # release | nightly
 permissions: {}
-env:
-  BUILDKIT_IMAGE: ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 jobs:
-  # The release targets, from their one owner, .github/release-targets.json (as release.yml reads it).
+  # What the scans cover, each from its one owner: the release targets (.github/release-targets.json,
+  # as release.yml reads it), and this ecosystem's SBOM package type and CodeQL languages (the release
+  # report's ECOSYSTEMS row, which the report checks against).
   targets:
     runs-on: ubuntu-latest
     permissions: { contents: read }
     outputs:
       include: ${{ steps.targets.outputs.include }}
+      pkg-type: ${{ steps.targets.outputs.pkg-type }}
+      codeql: ${{ steps.targets.outputs.codeql }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, sparse-checkout: .github/release-targets.json, sparse-checkout-cone-mode: false }
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/release-targets.json
+            ci/security
+          sparse-checkout-cone-mode: false
       - id: targets
-        run: echo "include=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "include=$(jq -c . .github/release-targets.json)" >> "$GITHUB_OUTPUT"
+          eco="$(ci/security/detect.sh ecosystem)"
+          echo "pkg-type=$(ci/security/release-report.py --field "$eco" package_type)" >> "$GITHUB_OUTPUT"
+          echo "codeql=$(ci/security/release-report.py --field "$eco" codeql-languages)" >> "$GITHUB_OUTPUT"
   source:
     runs-on: ubuntu-latest
     permissions: { contents: read }
@@ -44,11 +55,12 @@ jobs:
         with: { name: security-source, path: out/, if-no-files-found: warn }
   codeql:
     name: codeql (${{ matrix.language }})
+    needs: targets
     runs-on: ubuntu-latest
     permissions: { contents: read, security-events: write }
     strategy:
       fail-fast: false
-      matrix: { language: [rust, actions] }
+      matrix: { language: "${{ fromJSON(needs.targets.outputs.codeql) }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
@@ -69,7 +81,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.targets.outputs.include) }}
-    env: { ARCH: "${{ matrix.arch }}", SBOM_REQUIRE_TYPE: rust-crate }
+    env: { ARCH: "${{ matrix.arch }}", SBOM_REQUIRE_TYPE: "${{ needs.targets.outputs.pkg-type }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
@@ -120,7 +132,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.targets.outputs.include) }}
-    env: { ARCH: "${{ matrix.arch }}" }
+    env: { ARCH: "${{ matrix.arch }}", PKG_TYPE: "${{ needs.targets.outputs.pkg-type }}" }
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with: { egress-policy: audit }
@@ -135,7 +147,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: |
           a="$(ls in/pulsusdb-*-linux-"$ARCH".tar.gz 2>/dev/null | head -n1)"
-          ci/security/scan-binary.sh "${a:-missing archive}" "$(basename "${a:-x}" .tar.gz)/pulsusdb" "binary-linux-$ARCH" rust-crate
+          ci/security/scan-binary.sh "${a:-missing archive}" "$(basename "${a:-x}" .tar.gz)/pulsusdb" "binary-linux-$ARCH" "$PKG_TYPE"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with: { name: "security-binary-${{ matrix.arch }}", path: out/, if-no-files-found: warn }

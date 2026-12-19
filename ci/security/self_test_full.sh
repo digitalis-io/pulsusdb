@@ -12,7 +12,7 @@ expect() { # expect NAME WANT(fail|pass) PATTERN -- COMMAND...
 }
 # copies of this repository's scripts, each with its own accepted file
 for c in none all one expired; do
-  mkdir -p "$tmp/$c/ci/security" "$tmp/$c/security"; cp "$repo/ci/security/"{sbom-scan.sh,accepted.py} "$tmp/$c/ci/security/"
+  mkdir -p "$tmp/$c/ci/security" "$tmp/$c/security"; cp "$repo/ci/security/"{sbom-scan.sh,accepted.py,findings.py} "$tmp/$c/ci/security/"
 done
 printf '# none\n' > "$tmp/none/security/accepted.toml"
 acc() { printf '[[accepted]]\nid = "%s"\npackage = "golang.org/x/text"\nreason = "self-test"\nrecorded = %s\nexpires = %s\n\n' "$1" "$2" "$3"; }

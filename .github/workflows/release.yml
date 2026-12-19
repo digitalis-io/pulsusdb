@@ -31,12 +31,6 @@ on:
 permissions:
   contents: read
 
-# Written once for every job below: the mirrored buildkit image (buildkit-mirror.yml
-# prints the digest) and the packaging tool's image.
-env:
-  BUILDKIT_IMAGE: ghcr.io/digitalis-io/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
-  NFPM_IMAGE: ghcr.io/goreleaser/nfpm:v2.43.1
-
 jobs:
   # The release targets come from .github/release-targets.json, their one owner: each
   # architecture, its RPM name and its native runner. dry-run, build and packages take their
@@ -74,6 +68,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
 
+      - name: Build pins, from ci/pins.env
+        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -106,7 +102,7 @@ jobs:
   # hands its digest to `merge` via a per-arch artifact. `fail-fast: false` so
   # one arch's failure still surfaces the other's result.
   build:
-    needs: targets
+    needs: [targets, on-main]  # on-main: the tag's commit is on main, decided once for every job
     strategy:
       fail-fast: false
       matrix:
@@ -123,27 +119,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
 
-      # Mechanically enforce that this tag points at a commit that has
-      # actually been merged into main (issue #38 #115 group). Push-gated
-      # only: the workflow_dispatch dry-run has no tag/ref ancestry to
-      # check. `merge` needs `build`, so a failed gate on either matrix
-      # leg blocks the whole run.
-      - name: Enforce tag ancestry — publish only from merged main
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::${GITHUB_REF_NAME} points at $(git rev-parse HEAD), which is not an ancestor of origin/main — releases are published only from merged main commits"
-            exit 1
-          fi
-
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build pins, from ci/pins.env
+        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -333,12 +316,18 @@ jobs:
           merge-multiple: true
           path: /tmp/digests
 
+      # the pins file alone, for the builder image
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, sparse-checkout: ci/pins.env, sparse-checkout-cone-mode: false }
+
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build pins, from ci/pins.env
+        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: image=${{ env.BUILDKIT_IMAGE }}
@@ -501,7 +490,9 @@ jobs:
   # attached to the Release by the dependent `packages-release` fan-in job;
   # nothing here touches GHCR/cosign.
   packages:
-    needs: targets
+    # a tag push builds only from main (on-main, decided once for every job); a dispatch has no tag to check
+    needs: [targets, on-main]
+    if: ${{ !cancelled() && needs.targets.result == 'success' && (github.event_name != 'push' || needs.on-main.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -513,18 +504,6 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { fetch-depth: 0, persist-credentials: false }
-
-      # Byte-identical copy of the `build` job's ancestry gate (do not edit one
-      # without the other — a CI drift-guard could diff them).
-      - name: Enforce tag ancestry — publish only from merged main
-        if: github.event_name == 'push'
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin main
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "::error::${GITHUB_REF_NAME} points at $(git rev-parse HEAD), which is not an ancestor of origin/main — releases are published only from merged main commits"
-            exit 1
-          fi
 
       # PKG_VERSION, PKG_ARCH and ARCHIVE_NAME for this leg; the rules are in
       # packaging/release-env.sh (v1.2.3-rc.1 -> 1.2.3~rc.1 and
@@ -544,18 +523,18 @@ jobs:
       # from, into out/ so the upload below carries it. It is built before the
       # packages, so a failed package build still leaves it for the binary scan.
       # The check runs on every event, on this leg's own native runner
-      # (packaging/archive.sh).
+      # (packaging/archive.sh), after the packages it compares against.
       - name: Build binary archive
         id: archive
         run: packaging/archive.sh build
-
-      - name: Check binary archive (members, arch, same binary, --version)
-        run: packaging/archive.sh check
 
       # Emit the real .deb + .rpm (out/), then a synthetic lower-version base
       # package with a DISTINCT payload (smoke-base/) so the smoke upgrade leg can
       # prove the on-disk binary is actually replaced. Restore the real binary at
       # dist/pulsusdb afterwards so smoke.sh's REAL_SHA is the real payload.
+      - name: Build pins, from ci/pins.env
+        run: grep -v '^#' ci/pins.env >> "$GITHUB_ENV"
+
       - name: Build packages (deb + rpm) + synthetic base
         id: pkgs
         if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
@@ -575,6 +554,11 @@ jobs:
               --config packaging/nfpm.yaml --packager "$pkgr" --target smoke-base/
           done
           mv dist/pulsusdb.real dist/pulsusdb
+
+      # The check reads the .deb the step above built, so it runs after it.
+      - name: Check binary archive (members, arch, same binary, --version)
+        if: ${{ !cancelled() && steps.pkgs.outcome == 'success' && steps.archive.outcome == 'success' }}
+        run: packaging/archive.sh check
 
       - name: Smoke test deb+rpm (install/upgrade/scriptlets/uninstall)
         if: ${{ !cancelled() && github.event_name == 'push' && steps.pkgs.outcome == 'success' }}
@@ -728,7 +712,7 @@ jobs:
       - name: Report and VEX
         if: ${{ !cancelled() && steps.co.outcome == 'success' }}
         run: >-
-          ci/security/release-report.py in out --ecosystem rust --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          ci/security/release-report.py in out --ecosystem "$(ci/security/detect.sh ecosystem)" --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
           --image ghcr.io/digitalis-io/pulsusdb --index-digest "$INDEX_DIGEST"
           --held "build=${{ needs.build.result }}" --held "packages=${{ needs.packages.result }}" --held "security=${{ needs.security.result }}"
           --held "merge=${{ needs.merge.result }}" --held "packages-release=${{ needs.packages-release.result }}"
@@ -758,9 +742,9 @@ jobs:
 
   # Publication of the security results to the Release (part 4d).
   on-main:
-    # the event's commit is on main: the one thing that lets security-publish hold contents: write. Read-only
-    # here, so nothing with that grant runs for a tag outside main (packages checks the same, but a failed
-    # package smoke test must not keep the security section from being this run's)
+    # the event's commit is on main: decided here only, read-only, and every job that builds, packages or
+    # publishes for a tag needs it (build, packages, security-publish), so nothing with a write grant runs for
+    # a tag outside main
     if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions: { contents: read }
@@ -820,7 +804,8 @@ jobs:
           declare -A have sum from expect avail; files=(); work="$(mktemp -d)"; mkdir -p publish-out
           from[SECURITY-SHA256SUMS]=log  # printed there (and kept as the security-publish-checksums artifact)
           while read -r h n; do sum[$n]="$h"; done < "$out/assets/SECURITY-SHA256SUMS" 2>/dev/null
-          for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/*; do
+          # the release files publish verified (in/release-files, where a release has them) go the same way
+          for f in "$out"/assets/* "$in"/security-source/* "$in"/security-image-*/* "$in"/security-binary-*/* "$in"/release-files/*; do
             b="$(basename "$f")"
             if [ -d "$f" ] && [ -n "$(ls -A "$f" 2>/dev/null)" ] && [ -z "${have[$b.tar.gz]:-}" ]; then  # a directory (licence texts) goes as one archive
               a="$work/$(basename "$(dirname "$f")")"; mkdir -p "$a"  # kept under its scan artifact's name, for the notes
