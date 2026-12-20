@@ -585,6 +585,15 @@ impl LabelIndex {
         self.symbols.lookup(name)
     }
 
+    /// How many series of `metric_name` the index holds (issue #989 part
+    /// W: [`super::labels::LabelledResolution::Series`]'s `whole`).
+    pub(crate) fn metric_len(&self, metric_name: &str) -> usize {
+        self.symbols
+            .lookup(metric_name)
+            .and_then(|metric| self.by_metric.get(&metric))
+            .map_or(0, Vec::len)
+    }
+
     /// The series of `metric_name` that every matcher selects, in ID order.
     /// `Err` names the first regex that cannot be evaluated in process,
     /// met at the first candidate that needs it.

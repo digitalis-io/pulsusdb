@@ -1042,7 +1042,7 @@ pub(crate) fn resolve_labelled_over(
     matched.sort_unstable_by_key(|(fp, _)| *fp);
     metrics.hits_total.fetch_add(1, Ordering::Relaxed);
     LabelledResolution::Series {
-        whole: false,
+        whole: selected.len() == snapshot.metric_len(metric_name),
         pairs: matched,
     }
 }
