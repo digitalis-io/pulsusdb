@@ -8,7 +8,9 @@
 //! request [T − 30 min, T + 6 h] at 60 s, past the tolerance. The expected
 //! answers are today's future-end output (`golden/promql_future_end/`),
 //! derived on main before the change: points by bits with their step
-//! index, annotations, charges and errors.
+//! index, annotations, charges and errors. Queries 5 and 6 on the pushed
+//! engine carry #989 step P4a-2's charges (a unit a run: 1 and 31 in both
+//! tenants); their points are main's.
 //!
 //! Gated behind `PULSUS_TEST_CLICKHOUSE=1`:
 //!
@@ -211,6 +213,23 @@ async fn l1_a_future_end_is_answered_as_today() {
                 got.extend(lines(&tag, &r, &p));
                 if ["1", "3", "5", "6"].contains(&qn) {
                     let sent = initiating(&admin, &c).await;
+                    // Queries 5 and 6 (shape B): pushed, exactly one statement,
+                    // the grouped read over the listed members (#989 step
+                    // P4a-2); in process, exactly the sample read.
+                    if ["5", "6"].contains(&qn) {
+                        assert_eq!(sent.len(), 1, "{tag}: {sent:#?}");
+                        let listed_grouped = sent[0].contains("'Array(UInt128)') AS fps")
+                            && sent[0].contains("AS gids")
+                            && !sent[0].contains("toUInt8(3) AS arm");
+                        let sample_read = sent[0].contains("toUInt8(3) AS arm")
+                            && sent[0].contains("fingerprint IN ('")
+                            && !sent[0].contains("FROM metric_labels")
+                            && !sent[0].contains("AS gids");
+                        assert!(
+                            if pushed { listed_grouped } else { sample_read },
+                            "{tag}: {sent:#?}"
+                        );
+                    }
                     lookups.push((tag, sent.iter().filter(|s| s.contains("LIMIT 257")).count()));
                 }
             }
@@ -227,10 +246,13 @@ async fn l1_a_future_end_is_answered_as_today() {
     exec(&bootstrap, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
 
-/// **L3**: queries 5 and 6 at a sample cap of 700 answer, and at 699 are
-/// refused, on both engines: the charge is today's.
+/// **L3**: queries 5 and 6 are charged exactly as the golden file's facts
+/// lines say. In process, 700 samples: at 700 they answer, at 699 they are
+/// refused. Pushed (#989 step P4a-2, both shape B), a unit a run: query 5's
+/// count is one run (1 answers, 0 is refused), query 6's maximum 31 runs
+/// (31 answers, 30 is refused).
 #[tokio::test(flavor = "multi_thread")]
-async fn l3_the_sample_cap_charges_as_today() {
+async fn l3_each_engine_is_charged_its_rows() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_future_end_l3");
     let (bootstrap, t) = fixture(db).await;
@@ -238,7 +260,12 @@ async fn l3_the_sample_cap_charges_as_today() {
     let p = future(t);
     for (qn, q) in [&QUERIES[4], &QUERIES[5]] {
         for pushed in [true, false] {
-            for (cap, ok) in [(700u64, true), (699, false)] {
+            let charge: u64 = match (*qn, pushed) {
+                ("5", true) => 1,
+                ("6", true) => 31,
+                _ => 700,
+            };
+            for (cap, ok) in [(charge, true), (charge - 1, false)] {
                 let c = comment(db, &format!("l3_{qn}_{pushed}_{cap}"));
                 let e = engine_on(db, &cache, &c, pushed, cap).await;
                 let r = e
@@ -252,8 +279,8 @@ async fn l3_the_sample_cap_charges_as_today() {
                         matches!(
                             r,
                             Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
-                                cap: 699
-                            }))
+                                cap: c
+                            })) if c == cap
                         ),
                         "{what}: {:?}",
                         r.err()
