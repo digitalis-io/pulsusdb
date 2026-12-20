@@ -185,6 +185,13 @@ impl SelectorSeries<'_> {
         listed(&self.naming).map(<[_]>::len)
     }
 
+    /// Issue #989 step 7: whether the read's list is every series the
+    /// label cache holds for the metric (part W); false for a lookup. The
+    /// one reader of that fact.
+    pub(super) fn naming_whole(&self) -> bool {
+        matches!(self.naming, LabelledResolution::Series { whole: true, .. })
+    }
+
     /// The `info()` cap's input: how many series the first answer lists.
     /// An `info()` selector keeps its lookup inside (`split`), so its first
     /// answer is its naming.
@@ -926,11 +933,12 @@ mod tests {
     }
 
     /// The accessors of a selector's series, as its consumers call them.
-    const ACCESSORS: [&str; 4] = [
+    const ACCESSORS: [&str; 5] = [
         "info_first_answer_len(",
         ".note(",
         "basis_listed(",
         "naming_listed_len(",
+        "naming_whole(",
     ];
 
     /// **S3-8 (U3-2)**: each consumer of a selector's series reads one
@@ -987,7 +995,8 @@ mod tests {
             (".inside(", 0),
             ("take_naming(", 0),
             // Step 6.2a: the threshold is compared inside `names::side_form`.
-            ("LEVEL_IDS_KNOWN_ABOVE", 0),
+            ("SERIES_IDS_KNOWN_ABOVE", 0),
+            ("RAW_LISTED_AT_MOST", 0),
             ("TooBroadReason::InfoCardinality {", 1),
         ] {
             if count(exec, token) != want {
@@ -1000,11 +1009,13 @@ mod tests {
         let names = file("render/names.rs");
         let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
             .map_or(&[][..], |at| block(names, at));
-        if count(side_form, "LEVEL_IDS_KNOWN_ABOVE") != 1 {
-            failures.push(format!(
-                "names.rs: `LEVEL_IDS_KNOWN_ABOVE` {} in `fn side_form`, want 1",
-                count(side_form, "LEVEL_IDS_KNOWN_ABOVE")
-            ));
+        for threshold in ["SERIES_IDS_KNOWN_ABOVE", "RAW_LISTED_AT_MOST"] {
+            if count(side_form, threshold) != 1 {
+                failures.push(format!(
+                    "names.rs: `{threshold}` {} in `fn side_form`, want 1",
+                    count(side_form, threshold)
+                ));
+            }
         }
         // Each consumer's block calls its own accessor once and no other
         // (step 4.1: the consumers sit in `series_note`, `choose`,
@@ -1018,35 +1029,36 @@ mod tests {
             |anchor: &str| find(exec, start, |l| l.starts_with(anchor)).map(|at| (exec, at));
         // A consumer's block: its file's lines and where it starts.
         type Block<'a> = Option<(&'a Vec<String>, usize)>;
-        let consumers: [(&str, Block<'_>, &str); 7] = [
+        let consumers: [(&str, Block<'_>, &[&str]); 7] = [
             (
                 "info cap",
                 in_exec("if sel.info_family"),
-                "info_first_answer_len(",
+                &["info_first_answer_len("],
             ),
             (
                 "explain",
                 find(exec, 0, |l| l.starts_with("fn series_note(")).map(|at| (exec, at)),
-                ".note(",
+                &[".note("],
             ),
             (
                 "grouped instant",
                 find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
-                "basis_listed(",
+                &["basis_listed("],
             ),
             (
                 "level side",
                 find(exec, 0, |l| l.starts_with("fn level_side(")).map(|at| (exec, at)),
-                "naming_listed_len(",
+                &["naming_listed_len("],
             ),
             (
                 "raw side",
                 find(exec, 0, |l| l.starts_with("fn concrete_raw_side(")).map(|at| (exec, at)),
-                "naming_listed_len(",
+                // Issue #989 step 7: and part W's fact.
+                &["naming_listed_len(", "naming_whole("],
             ),
-            // The arms themselves read no accessor (`""` is none).
-            ("range side", in_exec("Shape::RawRange {"), ""),
-            ("join side", in_exec("Shape::RawJoinSide {"), ""),
+            // The arms themselves read no accessor.
+            ("range side", in_exec("Shape::RawRange {"), &[]),
+            ("join side", in_exec("Shape::RawJoinSide {"), &[]),
         ];
         for (consumer, at, own) in consumers {
             let Some((lines, at)) = at else {
@@ -1055,7 +1067,7 @@ mod tests {
             };
             let body = block(lines, at);
             for accessor in ACCESSORS {
-                let (got, want) = (count(body, accessor), usize::from(accessor == own));
+                let (got, want) = (count(body, accessor), usize::from(own.contains(&accessor)));
                 if got != want {
                     failures.push(format!("{consumer}: `{accessor}` {got}, want {want}"));
                 }

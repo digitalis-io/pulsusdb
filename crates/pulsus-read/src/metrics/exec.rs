@@ -78,6 +78,12 @@ fn sql_literals(fps: &[Fingerprint]) -> Vec<FpLiteral> {
     fps.iter().copied().map(Fingerprint::sql_literal).collect()
 }
 
+/// Issue #989 step 7: a listed side's pairs, each ID minted, for
+/// [`super::render::grouped::listed_side`].
+fn minted_pairs(pairs: &[(Fingerprint, LabelSet)]) -> Vec<(FpLiteral, &LabelSet)> {
+    pairs.iter().map(|(fp, l)| (fp.sql_literal(), l)).collect()
+}
+
 /// Owned table configuration a [`MetricsEngine`] plans every query
 /// against — mirrors [`crate::logql::EngineConfig`]'s "owned `String`s, no
 /// borrowed lifetime on the engine itself" shape.
@@ -1804,9 +1810,16 @@ impl MetricsEngine {
                             sides: Sides::One(raw_side(
                                 selector_id,
                                 ids_sql,
+                                super::render::names::SideForm::new(
+                                    super::render::names::side_form(
+                                        super::render::names::SideRole::NameRegex,
+                                        Some(series),
+                                    ),
+                                    None,
+                                ),
                                 Some(series),
                                 (lower_excl, upper_incl),
-                                fallback,
+                                Fallback::Plan(fallback),
                             )),
                         },
                         explain.as_deref_mut(),
@@ -1870,7 +1883,9 @@ impl MetricsEngine {
                     .await?
                     // F13: the node takes today's route.
                     .and_then(|back| back.into_iter().next())
-                    .map_or(SelectorFetchPlan::Empty, |s| s.fallback)
+                    .map_or(SelectorFetchPlan::Empty, |s| {
+                        self.fallback_plan(cq, sel, s.fallback)
+                    })
                 }
                 // Part 4: a join's level side, staged with the node after
                 // the loop.
@@ -1939,7 +1954,15 @@ impl MetricsEngine {
                     // matchers included, warm cache or not — and the
                     // cache's list, when it has one, says only whether a
                     // listed node has no series.
-                    let side = self.concrete_raw_side(cq, selector_id, sel, name, window, series);
+                    let side = self.concrete_raw_side(
+                        cq,
+                        selector_id,
+                        sel,
+                        name,
+                        window,
+                        series,
+                        Some(shape),
+                    );
                     self.stage_range_push(
                         cq,
                         NodePlan {
@@ -1961,7 +1984,8 @@ impl MetricsEngine {
                     series,
                     name,
                 } => {
-                    let side = self.concrete_raw_side(cq, selector_id, sel, name, window, series);
+                    let side =
+                        self.concrete_raw_side(cq, selector_id, sel, name, window, series, None);
                     joined
                         .entry(node.self_pos)
                         .or_insert_with(|| JoinSides::new(node, shape))
@@ -2012,13 +2036,18 @@ impl MetricsEngine {
                         .await?
                     {
                         for side in back {
-                            fetch_plans[side.selector] = side.fallback;
+                            fetch_plans[side.selector] = self.fallback_plan(
+                                cq,
+                                &plan.selectors[side.selector],
+                                side.fallback,
+                            );
                         }
                     }
                 }
                 (lhs, rhs) => {
                     for side in lhs.into_iter().chain(rhs) {
-                        fetch_plans[side.selector] = side.fallback;
+                        fetch_plans[side.selector] =
+                            self.fallback_plan(cq, &plan.selectors[side.selector], side.fallback);
                     }
                 }
             }
@@ -2221,7 +2250,7 @@ impl MetricsEngine {
                 if !level_sides.is_empty() {
                     let mut node_again = node_again;
                     for (selector, fallback) in node_fallbacks {
-                        if let SelectorFetchPlan::Rollup(rf) = fallback {
+                        if let Fallback::Plan(SelectorFetchPlan::Rollup(rf)) = fallback {
                             node_again.push((selector, rf.into_again()));
                         }
                     }
@@ -2239,6 +2268,12 @@ impl MetricsEngine {
                 });
                 continue;
             };
+            // Issue #989 step 7: the node's fallbacks are sent now, so
+            // written now.
+            let node_fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = node_fallbacks
+                .into_iter()
+                .map(|(s, f)| (s, self.fallback_plan(cq, &plan.selectors[s], f)))
+                .collect();
             if let Some(e) = explain.as_mut() {
                 e.push(
                     "pushed_aggregate",
@@ -2251,6 +2286,14 @@ impl MetricsEngine {
             }
             fallbacks.extend(node_fallbacks);
         }
+        // Issue #989 step 6.4a: the fallbacks' phase, checked before any
+        // fallback is sent (step 7: a raw side's is written at F6, above).
+        super::render::check::phase(
+            fallbacks
+                .iter()
+                .flat_map(|(_, fallback)| fallback.statements()),
+            cq,
+        )?;
         let refetched: Vec<Result<FetchedWithTrace, ReadError>> =
             join_all(fallbacks.iter_mut().map(|(selector, fallback)| {
                 let fetch_plan = std::mem::replace(fallback, SelectorFetchPlan::Empty);
@@ -2338,6 +2381,24 @@ impl MetricsEngine {
     /// records what it renders; issue #579 builds a pushed shape-A node's
     /// fallback (F6) with neither, because that plan is sent only when the
     /// pushed statement counts a histogram sample.
+    /// Issue #989 step 7: a pushed side's fallback as the fetch it sends,
+    /// written here when it is sent. The one place a [`Fallback::Raw`] is
+    /// written.
+    fn fallback_plan(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        fallback: Fallback,
+    ) -> SelectorFetchPlan {
+        match fallback {
+            Fallback::Plan(plan) => plan,
+            Fallback::Raw {
+                naming,
+                window: (lo, hi),
+            } => self.concrete_fetch_plan(cq, sel.id, sel, naming, lo, hi, None, None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn concrete_fetch_plan(
         &self,
@@ -2548,9 +2609,11 @@ impl MetricsEngine {
         Ok(fetch_plan)
     }
 
-    /// A concrete selector's raw side, for a raw range or a raw join side:
-    /// its listed count, its ID statement — matchers included, warm cache
-    /// or not — and today's fetch as its fallback, sent only on F6.
+    /// A concrete selector's raw side, for a raw range (`range`) or a raw
+    /// join side: its listed count, its ID statement — matchers included,
+    /// warm cache or not — its form, and what today's fetch is written
+    /// from, sent only on F6, F11 or F13.
+    #[allow(clippy::too_many_arguments)]
     fn concrete_raw_side(
         &self,
         cq: &CompiledQuery<'_>,
@@ -2559,8 +2622,19 @@ impl MetricsEngine {
         metric_name: &str,
         window: DataWindow,
         series: super::series::SelectorSeries<'_>,
+        range: Option<&super::grouped::RangeShape>,
     ) -> PushSide {
         let listed = series.naming_listed_len();
+        // Issue #989 step 7: a range node's raw side names its series by
+        // the range rule (design part 2 §5.1) when its list is the metric's
+        // whole cached set (part W); a join side by its ID statement.
+        let role = match range {
+            Some(_) => super::render::names::SideRole::RawRange {
+                whole: series.naming_whole(),
+            },
+            None => super::render::names::SideRole::RawJoin,
+        };
+        let kind = super::render::names::side_form(role, listed);
         let ids_sql = super::render::series::historical_series_subquery(
             cq.tenant(),
             &self.config.series_table,
@@ -2569,22 +2643,26 @@ impl MetricsEngine {
             window,
             &sel.matchers,
         );
-        let fallback = self.concrete_fetch_plan(
-            cq,
-            selector_id,
-            sel,
-            series.into_naming(),
-            window.start_ms,
-            window.end_ms,
-            None,
-            None,
-        );
+        let naming = series.into_naming();
+        let known = match &naming {
+            Naming::Listed(pairs) if kind.is_listed() => Some(super::render::grouped::listed_side(
+                kind,
+                minted_pairs(pairs),
+                range.and_then(|shape| shape.grouping.as_ref()),
+                false,
+            )),
+            _ => None,
+        };
         raw_side(
             selector_id,
             ids_sql,
+            super::render::names::SideForm::new(kind, known),
             listed,
             (window.start_ms, window.end_ms),
-            fallback,
+            Fallback::Raw {
+                naming,
+                window: (window.start_ms, window.end_ms),
+            },
         )
     }
 
@@ -2611,7 +2689,7 @@ impl MetricsEngine {
         let (lower_excl, upper_incl) = (window.start_ms, window.end_ms);
         let count = sel_series.naming_listed_len();
         let role = if range.is_some() {
-            super::render::names::SideRole::LevelRange
+            super::render::names::SideRole::Range
         } else {
             super::render::names::SideRole::LevelJoin
         };
@@ -2632,32 +2710,18 @@ impl MetricsEngine {
                 .sum(),
             RollupSeries::Resolve(_) => 0,
         };
+        // Issue #983: above 256 series a level node's members name the
+        // statement's ID array, and only the labels its grouping reads;
+        // none with no grouping. P3b: the labels each member carries by the
+        // one rule the table rows follow; step 7: the one writer of a
+        // listed side's list and members.
         let known = match &series {
-            RollupSeries::Known(pairs) => {
-                let mut sorted: Vec<(Fingerprint, &LabelSet)> =
-                    pairs.iter().map(|(fp, l)| (*fp, l)).collect();
-                sorted.sort_unstable_by_key(|(fp, _)| *fp);
-                let fps: Vec<Fingerprint> = sorted.iter().map(|(fp, _)| *fp).collect();
-                let members: Vec<(FpLiteral, &LabelSet)> = sorted
-                    .iter()
-                    .map(|(fp, l)| (fp.sql_literal(), *l))
-                    .collect();
-                // Issue #983: above 256 series a level
-                // node's members name the statement's ID
-                // array, and only the labels its
-                // grouping reads; none with no grouping.
-                // P3b: the labels each member carries by the one rule the
-                // table rows follow.
-                let members = super::render::grouped::listed_members(
-                    &members,
-                    kind,
-                    range.and_then(|shape| shape.grouping.as_ref()),
-                );
-                Some((
-                    sample::render_fingerprint_list(&sql_literals(&fps)),
-                    members,
-                ))
-            }
+            RollupSeries::Known(pairs) => Some(super::render::grouped::listed_side(
+                kind,
+                minted_pairs(pairs),
+                range.and_then(|shape| shape.grouping.as_ref()),
+                true,
+            )),
             RollupSeries::Resolve(_) => None,
         };
         let form = super::render::names::SideForm::new(kind, known);
@@ -2696,7 +2760,7 @@ impl MetricsEngine {
             known_nodes,
             series: count,
             window: (lower_excl, upper_incl),
-            fallback,
+            fallback: Fallback::Plan(fallback),
             level: Some(level),
         }
     }
@@ -2832,7 +2896,7 @@ impl MetricsEngine {
                     self_pos,
                     push,
                     sql: Some(sql),
-                    fallbacks: vec![(selector_id, fallback)],
+                    fallbacks: vec![(selector_id, Fallback::Plan(fallback))],
                     drop_name: true,
                     level_sides: Vec::new(),
                     again: Vec::new(),
@@ -2863,20 +2927,35 @@ impl MetricsEngine {
             unreachable!("a range node has one side")
         };
         let (selector_id, ids_sql) = (side.selector, &side.ids_sql);
+        // Issue #989 step 7: the side's form names its series; a statement
+        // that would pass the text cap is written in today's form
+        // (`Legacy`, design part 2 §5.3), whose size does not grow with the
+        // series count, and records that form.
         let sql = (side.series != Some(0)).then(|| {
-            render::range(
-                cq,
-                &self.config.samples_table,
-                &self.config.hist_samples_table,
-                &self.config.labels_table,
-                ids_sql,
-                push.metric_name.as_deref(),
-                push.grouping.as_ref(),
-                push.grid,
-                push.range_ms,
-                push.op,
-                push.func,
-            )
+            let render = |form: &super::render::names::SideForm| {
+                render::range(
+                    cq,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    &self.config.labels_table,
+                    form,
+                    ids_sql,
+                    push.metric_name.as_deref(),
+                    push.grouping.as_ref(),
+                    push.grid,
+                    push.range_ms,
+                    push.op,
+                    push.func,
+                )
+            };
+            let sql = render(&side.form);
+            if side.form == super::render::names::SideForm::Lookup
+                || self.limits().fits_text(sql.sql())
+            {
+                sql
+            } else {
+                render(&super::render::names::SideForm::Lookup)
+            }
         });
         if let (Some(e), Some(sql)) = (explain, sql.as_ref()) {
             let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
@@ -5657,33 +5736,52 @@ pub(super) struct PushSide {
     series: Option<usize>,
     /// The selector's fetch window `(lo, hi]`.
     window: (i64, i64),
-    /// Today's fetch for the selector, sent only on F6 or F13.
-    fallback: SelectorFetchPlan,
+    /// Today's fetch for the selector, sent only on F6, F11 or F13.
+    fallback: Fallback,
     /// `None` for a `Raw` arm.
     level: Option<LevelSide>,
 }
 
-/// A side read raw: its ID statement, its listed count, its fetch window
-/// and today's fetch as its fallback. The one place a raw side is built.
+/// A side read raw: its ID statement, its form, its listed count, its
+/// fetch window and today's fetch as its fallback. The one place a raw side
+/// is built.
 fn raw_side(
     selector: SelectorId,
     ids_sql: String,
+    form: super::render::names::SideForm,
     series: Option<usize>,
     window: (i64, i64),
-    fallback: SelectorFetchPlan,
+    fallback: Fallback,
 ) -> PushSide {
     PushSide {
         selector,
         ids_sql,
-        form: super::render::names::SideForm::new(
-            super::render::names::side_form(super::render::names::SideRole::Raw, None),
-            None,
-        ),
+        form,
         known_nodes: 0,
         series,
         window,
         fallback,
         level: None,
+    }
+}
+
+/// Issue #989 step 7: a pushed side's fallback, today's fetch for its
+/// selector. A concrete raw side records what its fetch is written from,
+/// and [`MetricsEngine::fallback_plan`] writes it only when it is sent (F6,
+/// F11, F13): the node's statement already holds the listed IDs, and an
+/// unsent fallback held them twice more, with a copy of every label set.
+enum Fallback {
+    /// Written at staging (a level side's route, a fan-out, statement R).
+    Plan(SelectorFetchPlan),
+    /// A concrete selector read raw: its naming and window.
+    Raw { naming: Naming, window: (i64, i64) },
+}
+
+impl Fallback {
+    /// P3b: [`SelectorFetchPlan::first_listed`]; a raw side's is never a
+    /// routed read.
+    fn first_listed(&self) -> bool {
+        matches!(self, Fallback::Plan(p) if p.first_listed())
     }
 }
 
@@ -5758,7 +5856,7 @@ enum PendingPush {
         push: super::grouped::RangePush,
         /// The node's one statement; none for a listed node with no series.
         sql: Option<Statement>,
-        fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
+        fallbacks: Vec<(SelectorId, Fallback)>,
         /// The output's delayed name drop: `true` over a range function,
         /// shape C's `bool` (part 4, plan section 5.3).
         drop_name: bool,
@@ -5794,7 +5892,7 @@ enum PushResult {
         /// The node's statement's rows, read compactly (issue #989 step
         /// 1); empty when none was sent.
         rows: super::grouped::RangeRows,
-        fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
+        fallbacks: Vec<(SelectorId, Fallback)>,
         drop_name: bool,
         /// The node's `Level` sides.
         level_sides: Vec<SelectorId>,
@@ -5910,12 +6008,12 @@ fn own_hist_inputs<'a>(
 fn node_tables(
     stmt: &Statement,
     push: &super::grouped::RangePush,
-    fallbacks: &[(SelectorId, SelectorFetchPlan)],
+    fallbacks: &[(SelectorId, Fallback)],
 ) -> Vec<clickhouse::query::ExternalTable> {
     use super::render::names::{FormKind, Projection, member_projection};
     let mut out = Vec::with_capacity(2);
     for (i, name, once) in stmt.table_sides() {
-        let Some((_, SelectorFetchPlan::Rollup(r))) = fallbacks.get(i) else {
+        let Some((_, Fallback::Plan(SelectorFetchPlan::Rollup(r)))) = fallbacks.get(i) else {
             continue;
         };
         let pairs = r.pairs.as_deref().unwrap_or(&[]);
@@ -5924,7 +6022,7 @@ fn node_tables(
         } else {
             FormKind::Listed
         };
-        let projection = member_projection(kind, push.grouping.as_ref());
+        let projection = member_projection(kind, push.grouping.as_ref(), true);
         let mut json = String::new();
         let mut ends: Vec<u32> = Vec::with_capacity(pairs.len());
         for (_, labels) in pairs {
@@ -6011,14 +6109,21 @@ impl PendingPush {
     /// Issue #989 step 6.4a: the push's own statement, then its
     /// fallbacks', in place.
     fn statements(&self) -> impl Iterator<Item = &Statement> {
-        let (own, fallbacks): (Option<&Statement>, &[(SelectorId, SelectorFetchPlan)]) = match self
-        {
+        let (own, fallbacks): (Option<&Statement>, &[(SelectorId, Fallback)]) = match self {
             PendingPush::Instant { sql, .. } => (sql.as_ref(), &[]),
             PendingPush::Range { sql, fallbacks, .. } => (sql.as_ref(), fallbacks),
             PendingPush::Mem { sql, .. } => (Some(sql), &[]),
         };
-        own.into_iter()
-            .chain(fallbacks.iter().flat_map(|(_, f)| f.statements()))
+        own.into_iter().chain(
+            fallbacks
+                .iter()
+                .flat_map(|(_, f)| match f {
+                    Fallback::Plan(plan) => Some(plan.statements()),
+                    // Issue #989 step 7: written when sent, and checked then.
+                    Fallback::Raw { .. } => None,
+                })
+                .flatten(),
+        )
     }
 }
 
@@ -12183,8 +12288,8 @@ pub(crate) mod statement_tests {
                 LabelSource::Groups,
             );
             let fallbacks = vec![
-                (0, fallback_of(pairs.clone())),
-                (1, fallback_of(Vec::new())),
+                (0, Fallback::Plan(fallback_of(pairs.clone()))),
+                (1, Fallback::Plan(fallback_of(Vec::new()))),
             ];
             let tables = node_tables(&stmt, &push(grouping), &fallbacks);
             let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
@@ -12215,7 +12320,13 @@ pub(crate) mod statement_tests {
         }
         // A statement with no table side has no table.
         let plain = charged("SELECT 1", ChargeRule::Every);
-        if !node_tables(&plain, &push(None), &[(0, fallback_of(pairs.clone()))]).is_empty() {
+        if !node_tables(
+            &plain,
+            &push(None),
+            &[(0, Fallback::Plan(fallback_of(pairs.clone())))],
+        )
+        .is_empty()
+        {
             failures.push("a statement with no table side has a table".to_string());
         }
         assert!(failures.is_empty(), "T-P3b-10:\n{}", failures.join("\n"));
@@ -12581,10 +12692,10 @@ pub(crate) mod statement_tests {
         };
         let fallbacks = vec![(
             0,
-            fallback_of(vec![(
+            Fallback::Plan(fallback_of(vec![(
                 Fingerprint::from_raw(7),
                 LabelSet::from_verbatim([("i".to_string(), "a".to_string())]),
-            )]),
+            )])),
         )];
         let of = |stmt: &Statement| node_tables(stmt, &push, &fallbacks);
         let mut failures = Vec::new();

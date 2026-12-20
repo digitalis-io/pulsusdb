@@ -5420,7 +5420,7 @@ async fn t_p3b_1_a_listed_node_over_the_cap_is_pushed_with_tables() {
         ),
         (
             "13p",
-            "(SELECT groupArray(fp) FROM ids_lhs) AS level_ids",
+            "(SELECT groupArray(fp) FROM ids_lhs) AS series_ids",
             ["ids_lhs (300 rows)"; 2],
         ),
     ] {

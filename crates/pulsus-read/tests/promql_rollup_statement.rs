@@ -463,7 +463,7 @@ fn level_statement(
     let table = format!("metric_samples_{}s{suffix}", c.res / 1000);
     let hist_table = format!("metric_hist_samples{suffix}");
     let names = if ids_once {
-        Set::LevelIds
+        Set::SeriesIds
     } else {
         Set::List(&list)
     };
@@ -1737,7 +1737,7 @@ async fn l4_every_statement_folds_its_members_in_id_order() {
             } else {
                 (SideSeries::Ids { ids: &ids_sql }, Set::Lookup(&ids_sql))
             };
-            let names = if ids_once { Set::LevelIds } else { names };
+            let names = if ids_once { Set::SeriesIds } else { names };
             let hist_parts = hist_part(names, window);
             let side = SideSql {
                 tenant: &tenant,

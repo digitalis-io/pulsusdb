@@ -552,13 +552,16 @@ pub(in crate::metrics) fn grouped_by_mem(
     )
 }
 
-/// A raw range push over the lookup.
+/// A raw range push, its side named as `form` says (issue #989 step 7:
+/// the list when the label cache lists the metric's whole set, else the
+/// lookup), the form recorded.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::metrics) fn range(
     cq: &CompiledQuery<'_>,
     samples_table: &str,
     hist_samples_table: &str,
     labels_table: &str,
+    form: &SideForm,
     ids_sql: &str,
     members_scope: Option<&str>,
     grouping: Option<&Grouping>,
@@ -567,11 +570,12 @@ pub(in crate::metrics) fn range(
     op: RangeAggOp,
     func: PushedRangeFn,
 ) -> Statement {
-    let sql = grouped::range_aggregate_fetch(
+    let sql = grouped::range_aggregate_side(
         cq.tenant(),
         samples_table,
         hist_samples_table,
         labels_table,
+        form,
         ids_sql,
         members_scope,
         grouping,
@@ -587,7 +591,7 @@ pub(in crate::metrics) fn range(
             one(
                 ReadShape::Series,
                 ChargeRule::Every,
-                Form::Lookup,
+                form.form(),
                 LabelSource::Rows,
             ),
         ),
@@ -720,7 +724,7 @@ pub(in crate::metrics) fn node(
             grid,
             r.op,
             counts,
-            sides[0].form.level_ids(),
+            sides[0].form.series_ids(),
         ),
         NodeForm::Join(j) => {
             let rhs = sides[1].sql();
@@ -1078,6 +1082,7 @@ mod tests {
                 "s",
                 "h",
                 "l",
+                &SideForm::Lookup,
                 "IDS",
                 Some("m"),
                 None,
@@ -1101,6 +1106,59 @@ mod tests {
                 PushedRangeFn::Rate,
             ),
         );
+        // Issue #989 step 7 (T7-F): a raw range side's listed form is
+        // recorded as sent.
+        for (what, form, want) in [
+            (
+                "range Listed",
+                SideForm::Listed {
+                    list: "'1'".to_string(),
+                    members: String::new(),
+                },
+                Inline,
+            ),
+            (
+                "range ListedOnce",
+                SideForm::ListedOnce {
+                    list: "'1'".to_string(),
+                    members: String::new(),
+                },
+                Array,
+            ),
+        ] {
+            row(
+                what,
+                range(
+                    &cq,
+                    "s",
+                    "h",
+                    "l",
+                    &form,
+                    "IDS",
+                    Some("m"),
+                    None,
+                    grid(),
+                    300_000,
+                    RangeAggOp::Sum,
+                    PushedRangeFn::Rate,
+                ),
+                (Series, Some(ChargeRule::Every), one(want), Rows),
+                grouped::range_aggregate_side(
+                    &t,
+                    "s",
+                    "h",
+                    "l",
+                    &form,
+                    "IDS",
+                    Some("m"),
+                    None,
+                    grid(),
+                    300_000,
+                    RangeAggOp::Sum,
+                    PushedRangeFn::Rate,
+                ),
+            );
+        }
         row(
             "range_by_mem",
             range_by_mem(
@@ -1217,7 +1275,7 @@ mod tests {
                 grid(),
                 RangeAggOp::Sum,
                 &counts,
-                form.level_ids(),
+                form.series_ids(),
             )
             .sql;
             row(
@@ -1925,6 +1983,7 @@ mod tests {
                                         s,
                                         h,
                                         l,
+                                        &SideForm::Lookup,
                                         &ids,
                                         scope,
                                         gr.as_ref(),
@@ -2602,16 +2661,16 @@ mod tests {
         (
             "render/names.rs",
             &[
-                "LEVEL_IDS",
-                "LEVEL_IDS_SELECT",
-                "LEVEL_IDS_KNOWN_ABOVE",
+                "SERIES_IDS",
+                "SERIES_IDS_SELECT",
+                "SERIES_IDS_KNOWN_ABOVE",
                 "Col",
                 "Set",
                 "member",
                 "Scope",
                 "scope",
-                "LevelIdsFrom",
-                "level_ids_decl",
+                "IdsFrom",
+                "series_ids_decl",
                 "has",
                 "has_decl",
                 "SideRole",

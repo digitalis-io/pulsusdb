@@ -88,7 +88,7 @@ use pulsus_promql::Grouping;
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{Grid, GroupedOp, JoinOp, PushedRangeFn, RangeAggOp, RunForm};
-use super::names::{self, Col, LevelIdsFrom, Set, SideForm, level_ids_decl, member, scope};
+use super::names::{self, Col, IdsFrom, Set, SideForm, member, scope, series_ids_decl};
 use super::routed::hist_n;
 use super::sample;
 use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
@@ -701,6 +701,14 @@ enum Members<'a> {
         ids_sql: &'a str,
         members_scope: Option<&'a str>,
     },
+    /// Issue #989 step 7: the side's listed form names its series (one
+    /// metric): its set at both reads, `series_ids` once when the form says
+    /// so, and its members: none with no grouping, else the listed members
+    /// (part W: a raw side not whole keeps [`Members::Joined`]).
+    Side {
+        form: &'a SideForm,
+        ids_sql: &'a str,
+    },
     /// Issue #904 part 6: statement R inside the statement, capped.
     Mem { r_sql: &'a str, cap: u64 },
 }
@@ -772,15 +780,16 @@ pub fn range_aggregate_fetch(
     )
 }
 
-/// Issue #989 step 7, stub until the change: [`range_aggregate_fetch`]
-/// with the side's series named as `form` says.
+/// Issue #989 step 7: [`range_aggregate_fetch`] with the side's series
+/// named as `form` says (design part 2 §5.1); [`SideForm::Lookup`] writes
+/// [`range_aggregate_fetch`]'s text.
 #[allow(clippy::too_many_arguments)]
 pub fn range_aggregate_side(
     tenant: &Tenant,
     samples_table: &str,
     hist_samples_table: &str,
     labels_table: &str,
-    _form: &SideForm,
+    form: &SideForm,
     ids_sql: &str,
     members_scope: Option<&str>,
     grouping: Option<&Grouping>,
@@ -789,18 +798,27 @@ pub fn range_aggregate_side(
     op: RangeAggOp,
     func: PushedRangeFn,
 ) -> String {
-    range_aggregate_fetch(
+    let members = match form {
+        SideForm::Lookup => Members::Joined {
+            labels_table,
+            ids_sql,
+            members_scope,
+        },
+        SideForm::Listed { .. } | SideForm::ListedOnce { .. } => Members::Side { form, ids_sql },
+        SideForm::LookupOnce | SideForm::Table { .. } => {
+            unreachable!("names::side_form gives a raw range side its list or its lookup")
+        }
+    };
+    range_aggregate_text(
         tenant,
         samples_table,
         hist_samples_table,
-        labels_table,
-        ids_sql,
-        members_scope,
         grouping,
         grid,
         range_ms,
         op,
         func,
+        members,
     )
 }
 
@@ -841,35 +859,51 @@ fn range_aggregate_text(
             labels_table,
             ids_sql,
             members_scope,
-        } => {
-            // Issue #635 part 4: the member read is scoped to the tenant like
-            // every other metrics table read.
-            let name = members_scope.map(ch_string);
-            let member_join = {
-                let lit = TenantLit::of(tenant);
-                let m = table_read(labels_table, None, &lit);
+        } => (
+            String::new(),
+            (member(Col::Fp, Set::Lookup(ids_sql)), None),
+            "m.gkey AS gid, m.rank AS rank".to_string(),
+            labels_join(tenant, labels_table, ids_sql, members_scope, &gkey),
+            String::new(),
+        ),
+        Members::Side { form, ids_sql } => {
+            // Issue #989 step 7: the form decides whether the IDs are
+            // declared once (`SideForm::series_ids`, the decision a level
+            // statement takes too) and the side says from what.
+            let with_tail = if form.series_ids() {
                 sql_text(format_args!(
-                    "      INNER JOIN (
-        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
-        FROM (
-          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
-          FROM {}
-          WHERE {} AND {}
-          GROUP BY fingerprint
-        )
-      ) AS m USING (fingerprint)",
-                    m.from(),
-                    m.org(),
-                    scope(name.as_deref(), Set::Lookup(ids_sql), Some("            "))
+                    ",\n  {}",
+                    series_ids_decl(form.series(ids_sql).ids_from())
                 ))
+            } else {
+                String::new()
             };
-            (
-                String::new(),
-                (member(Col::Fp, Set::Lookup(ids_sql)), None),
-                "m.gkey AS gid, m.rank AS rank".to_string(),
-                member_join,
-                String::new(),
-            )
+            let set = (member(Col::Fp, form.count_set(ids_sql)), None);
+            match (grouping, form) {
+                // One metric name, so the evaluator's `(name, ID)` order is
+                // ID order: with no grouping there is no join.
+                (None, _) => (
+                    with_tail,
+                    set,
+                    format!("{gkey} AS gid, s.fingerprint AS rank"),
+                    String::new(),
+                    String::new(),
+                ),
+                (
+                    Some(_),
+                    SideForm::Listed { members, .. } | SideForm::ListedOnce { members, .. },
+                ) => (
+                    with_tail,
+                    set,
+                    format!(
+                        "{} AS gid, m.rank AS rank",
+                        group_key_over(grouping, "m.kv")
+                    ),
+                    format!("\n      INNER JOIN (\n{members}\n      ) AS m USING (fingerprint)"),
+                    String::new(),
+                ),
+                (Some(_), _) => unreachable!("Members::Side holds a listed form"),
+            }
         }
         // Issue #904 part 6: the members, their order and their keys from
         // statement R; each read guarded by the cap.
@@ -888,7 +922,7 @@ fn range_aggregate_text(
              transform(s.fingerprint, fps, arrayEnumerate(fps), toUInt32(0)) AS rank"
                 .to_string(),
             sql_text(format_args!(
-                "      WHERE {}",
+                "\n      WHERE {}",
                 member(Col::S, Set::Tuple("fps"))
             )),
             format!(
@@ -934,8 +968,7 @@ FROM (
       SELECT {member_select}, arrayJoin(s.sts) AS st
       FROM (
 {windows}
-      ) AS s
-{member_join}
+      ) AS s{member_join}
     ){keep}
   )
   GROUP BY gid, gi
@@ -948,6 +981,36 @@ SELECT {HISTOGRAM_SENTINEL_KEY} AS gid, toUInt32(0) AS gi,
 ORDER BY gid, gi",
         h_from = h.from(),
         h_org = h.org(),
+    ))
+}
+
+/// Issue #579 part 3: a shape-A statement's members joined from the labels
+/// table over the side's ID statement, ranked in `(name, ID)` order.
+fn labels_join(
+    tenant: &Tenant,
+    labels_table: &str,
+    ids_sql: &str,
+    members_scope: Option<&str>,
+    gkey: &str,
+) -> String {
+    // Issue #635 part 4: the member read is scoped to the tenant like
+    // every other metrics table read.
+    let name = members_scope.map(ch_string);
+    let lit = TenantLit::of(tenant);
+    let m = table_read(labels_table, None, &lit);
+    sql_text(format_args!(
+        "\n      INNER JOIN (
+        SELECT fingerprint, row_number() OVER (ORDER BY name, fingerprint) AS rank, {gkey} AS gkey
+        FROM (
+          SELECT fingerprint, any(metric_name) AS name, any(labels) AS l
+          FROM {}
+          WHERE {} AND {}
+          GROUP BY fingerprint
+        )
+      ) AS m USING (fingerprint)",
+        m.from(),
+        m.org(),
+        scope(name.as_deref(), Set::Lookup(ids_sql), Some("            "))
     ))
 }
 
@@ -1455,6 +1518,16 @@ FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(St
 }
 
 impl<'a> SideSeries<'a> {
+    /// Issue #989 step 7: what a statement that names the side's IDs once
+    /// declares `series_ids` from, for level and raw statements alike.
+    pub fn ids_from(&self) -> IdsFrom<'a> {
+        match *self {
+            SideSeries::Known { list, .. } => IdsFrom::List(list),
+            SideSeries::Ids { ids } => IdsFrom::Lookup(ids),
+            SideSeries::Table { name, .. } => IdsFrom::Table(name),
+        }
+    }
+
     /// The set the side's statements name: the literal list for a known
     /// side, else its ID statement (issue #989 step 6.2a).
     pub fn set(&self) -> Set<'a> {
@@ -1992,24 +2065,12 @@ pub fn level_aggregate_statement(
             carrier,
         ));
     }
-    // Issue #983: the side's IDs once, as `level_ids`; every filter reads
+    // Issue #983: the side's IDs once, as `series_ids`; every filter reads
     // them through a set.
-    let ids = match side.series {
-        SideSeries::Known { list, .. } => {
-            sql_text(format_args!("{}", level_ids_decl(LevelIdsFrom::List(list))))
-        }
-        SideSeries::Ids { ids } => sql_text(format_args!(
-            "{}",
-            level_ids_decl(LevelIdsFrom::Lookup(ids))
-        )),
-        SideSeries::Table { name, .. } => sql_text(format_args!(
-            "{}",
-            level_ids_decl(LevelIdsFrom::Table(name))
-        )),
-    };
+    let ids = sql_text(format_args!("{}", series_ids_decl(side.series.ids_from())));
     let named = SideSql {
         series: SideSeries::Ids {
-            ids: names::LEVEL_IDS_SELECT,
+            ids: names::SERIES_IDS_SELECT,
         },
         ..*side
     };
@@ -2041,7 +2102,7 @@ pub fn level_aggregate_statement(
             series_steps(&named, grid)
         ),
         // The join over the side's own members: a listed side's read
-        // `level_ids`, and an ID-statement side's keep its own lookup.
+        // `series_ids`, and an ID-statement side's keep its own lookup.
         Some(_) => sql_text(format_args!(
             "    SELECT {} AS gid, m.rank AS rank, s.gi AS gi, s.v AS v
     FROM (
@@ -2069,7 +2130,7 @@ pub fn level_aggregate_statement(
 
 /// Issue #989 step 1: whether a level statement takes the keyed form (plan
 /// section 3.2): a side the label cache lists, named once (above
-/// [`names::LEVEL_IDS_KNOWN_ABOVE`] series), grouped `without`.
+/// [`names::SERIES_IDS_KNOWN_ABOVE`] series), grouped `without`.
 fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) -> bool {
     ids_once
         && matches!(
@@ -2081,7 +2142,7 @@ fn keyed_level(side: &SideSql<'_>, grouping: Option<&Grouping>, ids_once: bool) 
 
 /// Issue #989 step 1: the keyed form of a listed level node grouped
 /// `without` (plan section 3.2). The members' labels are read from the
-/// label table by `level_ids`, not written into the statement; each group
+/// label table by `series_ids`, not written into the statement; each group
 /// key is numbered by `dense_rank()` and the fold groups on the number.
 /// The rows are [`super::super::grouped_rows::KeyedAggRow`]s: `arm` 0 the data rows
 /// by number, 1 the sentinels as today, 2 each key once, read through the
@@ -2116,7 +2177,7 @@ fn keyed_level_fetch(
             group_key_over(Some(grouping), "JSONExtractKeysAndValues(l, 'String')"),
             r.from(),
             r.org(),
-            scope(Some(&ch_string(side.metric_name)), Set::LevelIds, None),
+            scope(Some(&ch_string(side.metric_name)), Set::SeriesIds, None),
         ))
     };
     let carrier = carries(side);
@@ -2531,46 +2592,53 @@ pub fn join_aggregate_fetch(
 }
 
 /// Issue #983: a listed level side's members, above
-/// [`names::LEVEL_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
+/// [`names::SERIES_IDS_KNOWN_ABOVE`] series: nothing with no grouping (the
 /// statement has no join, so no label is written or even formatted); for
 /// `by`, only its labels; for `without`, every label. The IDs are read
-/// from `level_ids`.
+/// from `series_ids`.
 pub fn level_members(
     pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
     grouping: Option<&Grouping>,
 ) -> String {
-    listed_members(pairs, names::FormKind::ListedOnce, grouping)
+    listed_members(pairs, names::FormKind::ListedOnce, grouping, true)
 }
 
 /// P3b: a listed side's literal members, the labels each carries chosen by
-/// [`names::member_projection`], the rule the table rows follow: every
-/// label for `Listed` ([`members_known`]); for `ListedOnce` the compact
-/// form over `level_ids`.
+/// [`names::member_projection`], the rule the table rows follow, for a
+/// level statement (`level`) or a raw range statement (issue #989 step 7).
+/// A `ListedOnce` side's members name `series_ids`; a `Listed` side's
+/// write the list as their array.
 pub fn listed_members(
     pairs: &[(FpLiteral, &pulsus_model::LabelSet)],
     kind: names::FormKind,
     grouping: Option<&Grouping>,
+    level: bool,
 ) -> String {
-    match names::member_projection(kind, grouping) {
-        names::Projection::All => members_known(pairs),
+    let ids = (kind == names::FormKind::ListedOnce).then_some(names::SERIES_IDS);
+    match names::member_projection(kind, grouping, level) {
+        names::Projection::All => members_known_for(pairs, None, ids),
         // Issue #989 step 1: the keyed form reads its members' labels from
-        // the label table, so none is formatted here.
+        // the label table, so none is formatted here; step 7: a raw
+        // statement with no grouping has no join.
         names::Projection::None => String::new(),
-        names::Projection::Keep(keep) => {
-            members_known_for(pairs, Some(keep), Some(names::LEVEL_IDS))
-        }
+        names::Projection::Keep(keep) => members_known_for(pairs, Some(keep), ids),
     }
 }
 
-/// Issue #989 step 7, stub until the change: a listed side's list and
-/// members.
+/// Issue #989 step 7: a listed side's list and members, the one writer for
+/// a level side and a raw range side; `pairs`, minted by the caller, in
+/// any order, written in ascending ID order (`FpLiteral` orders as the
+/// ID), the members as [`listed_members`] says.
 pub fn listed_side(
-    _kind: names::FormKind,
-    _pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)>,
-    _grouping: Option<&Grouping>,
-    _level: bool,
+    kind: names::FormKind,
+    mut pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)>,
+    grouping: Option<&Grouping>,
+    level: bool,
 ) -> (String, String) {
-    (String::new(), String::new())
+    pairs.sort_unstable_by_key(|(fp, _)| *fp);
+    let members = listed_members(&pairs, kind, grouping, level);
+    let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
+    (sample::render_fingerprint_list(&fps), members)
 }
 
 /// Issue #983, tests only: the [`members_known_for`] calls on this thread.
@@ -3695,7 +3763,7 @@ mod tests {
         ),
         (
             "S26",
-            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n     IDS,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (\nSELECT gx, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gx, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v\n    FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n  result * factor AS v\nFROM (\n  SELECT fingerprint, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint,\n      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,\n      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n)))) AS st\n      FROM (\n      SELECT fingerprint, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv\n      FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint GLOBAL IN (\nIDS\n) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)\n      )\n      )\n    )\n  )\n)\n    ) AS s\n    INNER JOIN (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(level_ids))\n          GROUP BY fingerprint))\n    ) AS m USING (fingerprint)\n  )\n  GROUP BY gx, gi\n)\n)\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND unix_milli > 1793299800000 AND unix_milli <= 1793386800000\n             AND fingerprint IN (\nIDS\n))) AS agg\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nUNION ALL\nSELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg\nFROM (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(level_ids))\n          GROUP BY fingerprint))\n)\nGROUP BY gx\nORDER BY arm, gx, gi",
+            "WITH 1782907200000 AS grid_start, 15000 AS grid_step, 241 AS grid_n,\n     IDS,\n     ifNull((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND (P)), 0) AS hist_n\nSELECT toUInt8(0) AS arm, gx, CAST([], 'Array(Tuple(String, String))') AS gid, gi, agg FROM (\nSELECT gx, gi,\n  arrayCumSum(arrayPushFront(vs, 0.)) AS t,\n  arrayLastIndex(x -> isInfinite(x), t) AS inf_at,\n  arrayMap((p, x, s, j) -> if(j <= inf_at, 0., if(abs(p) >= abs(x), (p - s) + x, (x - s) + p)),\n           arrayPopBack(t), vs, arrayPopFront(t), arrayEnumerate(vs)) AS terms,\n  t[-1] + arrayCumSum(arrayPushFront(terms, 0.))[-1] AS agg\nFROM (\n  SELECT gx, gi, arraySort((x, r) -> r, groupArray(v), groupArray(rank)) AS vs\n  FROM (\n    SELECT m.gx AS gx, m.rank AS rank, s.gi AS gi, s.v AS v\n    FROM (\nSELECT fingerprint, gi,\n  avg_dur * 1.1 AS threshold,\n  if(d_start_raw >= threshold, avg_dur / 2., d_start_raw) AS d_start_1,\n  if(result > 0. AND y_f >= 0., sampled * (y_f / result), d_start_1) AS d_zero,\n  if(d_zero < d_start_1, d_zero, d_start_1) AS d_start,\n  if(d_end_raw >= threshold, avg_dur / 2., d_end_raw) AS d_end,\n  ((sampled + d_start + d_end) / sampled) / (toFloat64(300000) / 1000.) AS factor,\n  result * factor AS v\nFROM (\n  SELECT fingerprint, gi, i_f, t_f, y_f, i_l, t_l, y_l,\n    if(y_f < 0., (y_l - y_f) + 0., y_l - y_f) AS base,\n    if(empty(rs), base, arrayCumSum(arrayPushFront(arrayMap(x -> x.2, arrayFilter(x -> x.1 > i_f AND x.1 <= i_l, rs)), base))[-1]) AS result,\n  i_l - i_f + 1 AS n,\n  toFloat64(t_f - (grid_start + gi * grid_step - 300000)) / 1000. AS d_start_raw,\n  toFloat64((grid_start + gi * grid_step) - t_l) / 1000. AS d_end_raw,\n  toFloat64(t_l - t_f) / 1000. AS sampled,\n  sampled / toFloat64(n - 1) AS avg_dur\n  FROM (\n    SELECT fingerprint, rs, toUInt32(st.3) AS gi,\n      st.1.1 AS i_f, st.1.2 AS t_f, st.1.3 AS y_f, st.2.1 AS i_l, st.2.2 AS t_l, st.2.3 AS y_l\n    FROM (\n      SELECT fingerprint,\n      arrayZip(arrayEnumerate(cv), e.2, cv) AS lt, lt AS ft,\n      arrayFilter(x -> x.1 > 0, arrayMap((y, yp, j) -> if(j > 1 AND y < yp, (toUInt32(j), yp), (toUInt32(0), 0.)),\n                                          cv, arrayPushFront(arrayPopBack(cv), 0.), arrayEnumerate(cv))) AS rs,\n      arrayJoin(arrayFilter(x -> x.1.1 > 0 AND x.2.1 > x.1.1, arrayZip(\n        arrayConcat(arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), ft, arrayPushFront(arrayPopBack(e.6), toUInt32(0)), e.6)),\n                    arrayWithConstant(grid_n - e.6[-1], (toUInt32(0), toInt64(0), 0.))),\n        arrayConcat(arrayWithConstant(e.5[1], (toUInt32(0), toInt64(0), 0.)),\n                    arrayFlatten(arrayMap((x, a, z) -> arrayWithConstant(z - a, x), lt, e.5, arrayPushBack(arrayPopFront(e.5), toUInt32(grid_n))))),\n        range(grid_n)))) AS st\n      FROM (\n      SELECT fingerprint, e,\n      arrayFirstIndex(y -> NOT isNaN(y), e.3) AS s,\n      arrayCumSum(arrayMap((y, x, i) -> if(i < s, 0., if(i = s, y, x)), e.3, e.4, arrayEnumerate(e.3))) AS c,\n      arrayMap((y, x) -> if(isNaN(y), y, x), e.3, c) AS cv\n      FROM (\nSELECT fingerprint, arraySort(groupArrayIf((t_end, t_last, last, inc,\n    toUInt32(if(t_end <= grid_start, 0, least(intDiv(t_end - grid_start + grid_step - 1, grid_step), grid_n))),\n    toUInt32(if(t_end <= grid_start - 300000, 0, least(intDiv(t_end - (grid_start - 300000) + grid_step - 1, grid_step), grid_n)))), t_last > 0)) AS e\nFROM metric_samples_60s\nWHERE kind = 0 AND org_id = 't2' AND t_end > 1793299800000 AND t_end <= 1793386800000 AND fingerprint GLOBAL IN (\nIDS\n) AND hist_n = 0\nGROUP BY fingerprint\nHAVING notEmpty(e)\n      )\n      )\n    )\n  )\n)\n    ) AS s\n    INNER JOIN (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(series_ids))\n          GROUP BY fingerprint))\n    ) AS m USING (fingerprint)\n  )\n  GROUP BY gx, gi\n)\n)\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,\n  toFloat64((SELECT count() FROM metric_hist_samples WHERE org_id = 't2' AND unix_milli > 1793299800000 AND unix_milli <= 1793386800000\n             AND fingerprint IN (\nIDS\n))) AS agg\nUNION ALL\nSELECT toUInt8(1) AS arm, toUInt32(0) AS gx, CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg\nUNION ALL\nSELECT toUInt8(2) AS arm, gx, any(gk) AS gid, toUInt32(0) AS gi, CAST(NULL, 'Nullable(Float64)') AS agg\nFROM (\n  SELECT fingerprint, rank, gk, toUInt32(dense_rank() OVER (ORDER BY gk)) AS gx FROM (\n    SELECT fingerprint, toUInt64(row_number() OVER (ORDER BY name, fingerprint)) AS rank,\n           arrayFilter(kv -> kv.1 NOT IN ('i'), JSONExtractKeysAndValues(l, 'String')) AS gk\n    FROM (SELECT fingerprint, any(metric_name) AS name, any(labels) AS l FROM metric_labels\n          WHERE org_id = 't2' AND metric_name = 'm' AND fingerprint IN (SELECT arrayJoin(series_ids))\n          GROUP BY fingerprint))\n)\nGROUP BY gx\nORDER BY arm, gx, gi",
         ),
     ];
 
@@ -4824,7 +4892,7 @@ UNION ALL
         let list = sample::render_fingerprint_list(&fps);
         let window = (T11_START - 1_740_000, T11_START + 4 * 1_440_000);
         let names = if ids_once {
-            crate::metrics::render::names::Set::LevelIds
+            crate::metrics::render::names::Set::SeriesIds
         } else {
             crate::metrics::render::names::Set::List(&list)
         };
@@ -4904,24 +4972,24 @@ UNION ALL
         let sql = u983_render(300, None, &no_tenant(), true);
         assert_eq!(sql.matches("'299', '300'").count(), 1, "{sql}");
         assert_eq!(
-            sql.matches("'Array(UInt128)') AS level_ids").count(),
+            sql.matches("'Array(UInt128)') AS series_ids").count(),
             1,
             "{sql}"
         );
         assert_eq!(
-            sql.matches("fingerprint IN (SELECT arrayJoin(level_ids))")
+            sql.matches("fingerprint IN (SELECT arrayJoin(series_ids))")
                 .count(),
             1,
             "hist_n: {sql}"
         );
         assert_eq!(
-            sql.matches("fingerprint GLOBAL IN (\nSELECT arrayJoin(level_ids)\n) AND hist_n = 0")
+            sql.matches("fingerprint GLOBAL IN (\nSELECT arrayJoin(series_ids)\n) AND hist_n = 0")
                 .count(),
             1,
             "scan: {sql}"
         );
         assert_eq!(
-            sql.matches("AND fingerprint IN (\nSELECT arrayJoin(level_ids)\n))) AS agg")
+            sql.matches("AND fingerprint IN (\nSELECT arrayJoin(series_ids)\n))) AS agg")
                 .count(),
             1,
             "sentinel: {sql}"
@@ -4931,7 +4999,7 @@ UNION ALL
         assert!(sql.contains("s.fingerprint AS rank"), "{sql}");
     }
 
-    /// U2: the ID statement appears once, inside `level_ids`, and every
+    /// U2: the ID statement appears once, inside `series_ids`, and every
     /// branch carries the request's tenant.
     #[test]
     fn u2_the_lookup_is_read_once() {
@@ -4953,7 +5021,7 @@ UNION ALL
         assert_eq!(ids.matches("org_id = 't2'").count(), 2, "{ids}");
         let side = u983_side(&t2, SideSeries::Ids { ids: &ids }, window);
         let hist_parts = crate::metrics::render::routed::hist_part(
-            crate::metrics::render::names::Set::LevelIds,
+            crate::metrics::render::names::Set::SeriesIds,
             window,
         );
         let grid = Grid {
@@ -4982,12 +5050,12 @@ UNION ALL
             );
             assert!(
                 sql.contains(&format!(
-                    "(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS level_ids"
+                    "(SELECT groupUniqArray(fingerprint) FROM (\n{ids}\n)) AS series_ids"
                 )),
                 "{sql}"
             );
             // each branch on its own
-            assert!(sql.contains("FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(level_ids))"), "hist_n: {sql}");
+            assert!(sql.contains("FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(series_ids))"), "hist_n: {sql}");
             assert!(
                 sql.contains("WHERE kind = 0 AND org_id = 't2' AND t_end > "),
                 "scan: {sql}"
@@ -5038,28 +5106,28 @@ UNION ALL
         let by = level_members(&pairs, grouping_of("by (mode)").as_ref());
         assert_eq!(by.matches("'{\"mode\":\"m\"}'").count(), 300, "{by}");
         assert!(
-            !by.contains("cpu") && by.contains("FROM (SELECT level_ids AS f)"),
+            !by.contains("cpu") && by.contains("FROM (SELECT series_ids AS f)"),
             "{by}"
         );
     }
 
     /// U3: a `by` grouping writes only its labels; (issue #989 step 1) a
     /// `without` grouping writes none, its members' labels read from the
-    /// label table by `level_ids` and its groups numbered.
+    /// label table by `series_ids` and its groups numbered.
     #[test]
     fn u3_by_writes_only_its_labels_and_without_reads_them_by_id() {
         let sql = u983_render(300, Some("by (mode)"), &no_tenant(), true);
         assert!(sql.contains("'{\"mode\":\"m1\"}'"), "{sql}");
         assert!(!sql.contains("\"cpu\""), "{sql}");
-        assert!(sql.contains("FROM (SELECT level_ids AS f)"), "{sql}");
+        assert!(sql.contains("FROM (SELECT series_ids AS f)"), "{sql}");
         let sql = u983_render(300, Some("without (cpu)"), &no_tenant(), true);
         assert!(!sql.contains("'{\""), "no label text: {sql}");
         assert!(sql.contains("dense_rank() OVER (ORDER BY gk)"), "{sql}");
         assert!(sql.contains("GROUP BY gx, gi"), "{sql}");
         assert!(
             sql.contains("FROM metric_labels_dist")
-                && sql.contains("fingerprint IN (SELECT arrayJoin(level_ids))"),
-            "labels by level_ids: {sql}"
+                && sql.contains("fingerprint IN (SELECT arrayJoin(series_ids))"),
+            "labels by series_ids: {sql}"
         );
     }
 
@@ -5068,7 +5136,7 @@ UNION ALL
     fn u4_a_short_list_keeps_todays_statement() {
         for g in [None, Some("by (mode)")] {
             let today = u983_render(256, g, &no_tenant(), false);
-            assert!(!today.contains("level_ids"));
+            assert!(!today.contains("series_ids"));
             assert_eq!(today.matches("'255', '256'").count(), 4, "{today}");
         }
     }
@@ -5283,15 +5351,17 @@ UNION ALL
     }
 
     /// The base's (b26d5c50) text of each T-Pcut-3 statement that carries
-    /// no point, by the first 16 hex digits of its sha256.
+    /// no point, by the first 16 hex digits of its sha256. Issue #989 step
+    /// 7: the three level forms that name their IDs once are the base's
+    /// text with `level_ids` renamed `series_ids`.
     const T_PCUT_3_BASE: &[(&str, &str)] = &[
         ("range join raw, raw Div", "18ecbc3207f7b06a"),
         ("range join raw, raw Gt", "5144f86c4fd2410b"),
         ("range match raw, raw", "ba46074c59416b0f"),
         ("instant level by, ids", "950fc4c5546fd292"),
-        ("instant level none, once", "a385f50ec49cb215"),
-        ("instant level by, once", "2e7430b23c1cd9eb"),
-        ("instant level without, keyed", "7b07c72a1156f6cc"),
+        ("instant level none, once", "31aa6ff505f85377"),
+        ("instant level by, once", "dd9aa3f4e4b83926"),
+        ("instant level without, keyed", "605f43cd67434204"),
         ("instant join level, level Div", "bf4c4b25a9f63c75"),
         ("instant join level, level Gt", "3f38ecb9a5dcbe5c"),
         ("instant match level, level", "9737c8e0b8593338"),

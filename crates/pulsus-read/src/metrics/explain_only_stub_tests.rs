@@ -3078,18 +3078,22 @@ mod split_lookup {
     /// more (`level_lo`), peaks 74,991 and 138,493 on b26d5c50; (c), a level
     /// node on a range grid, also its statement's carrier text (plan
     /// section 1), peak 123,069 and live after the loop 72,383.
+    /// Issue #989 step 7: (a) and (b), a raw side's fallback written only
+    /// when it is sent, 20 runs agreeing: (a) count 2,506 → 1,493, peak
+    /// 74,799 → 74,524, live 49,930 → 44,038; (b) count 4,729 → 2,655, peak
+    /// 138,301 → 121,329, live 85,637 → 68,665.
     const T4_3: [Phased; 6] = [
         Phased {
-            count: 2_506,
-            peak: 74_799,
-            phases: [34_281, 33_597, 74_799],
-            after_loop: 49_930,
+            count: 1_493,
+            peak: 74_524,
+            phases: [34_281, 33_597, 74_524],
+            after_loop: 44_038,
         },
         Phased {
-            count: 4_729,
-            peak: 138_301,
-            phases: [65_629, 64_945, 138_301],
-            after_loop: 85_637,
+            count: 2_655,
+            peak: 121_329,
+            phases: [65_629, 64_945, 121_329],
+            after_loop: 68_665,
         },
         Phased {
             count: 4_349,
@@ -3982,43 +3986,49 @@ mod split_lookup {
     /// peak, each phase's peak, the live bytes after the loop; every
     /// metered run of every process agreeing, alone and beside the P4a
     /// build.
+    /// Issue #989 step 7: A and AS name their 2,000 whole-listed series in
+    /// the statement and write no fallback until it is sent: peaks
+    /// unchanged; A count 242,893 → 242,897, bytes 30,032,313 → 30,783,804,
+    /// live after the loop 470,926 → 376,512; AS count 114,727 → 118,731,
+    /// bytes 13,137,349 → 14,013,630, live 368,026 → 275,602 (tenant `''`;
+    /// `t2` the same shift).
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
-            242_893,
-            30_032_313,
+            242_897,
+            30_783_804,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            470_926,
+            376_512,
             "series=200 points=72200 digest=c650259d1e065f02",
         ),
         want(
             Some("t2"),
-            242_893,
-            30_032_405,
+            242_897,
+            30_783_836,
             7_182_122,
             [321_062, 313_178, 7_182_122],
-            470_948,
+            376_516,
             "series=200 points=72200 digest=7bdb0f8dbbab9988",
         ),
     ];
     const WHOLE_AS: [WholeWant; 2] = [
         want(
             None,
-            114_727,
-            13_137_349,
+            118_731,
+            14_013_630,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            368_026,
+            275_602,
             "series=1999 points=28443 digest=b1e99c826a630e31",
         ),
         want(
             Some("t2"),
-            114_727,
-            13_137_441,
+            118_731,
+            14_013_662,
             3_557_146,
             [218_162, 210_278, 3_557_146],
-            368_048,
+            275_606,
             "series=1999 points=28443 digest=88bef2e16714bddd",
         ),
     ];
@@ -4107,11 +4117,29 @@ mod split_lookup {
         format!("'{}'", FP + 60_000 + k as u128)
     }
 
-    /// **T64-3** (issue #989 step 6.4a): a breach in the read phase refuses
-    /// the phase before anything of it is sent. (a) S3-3's fixture, `n`'s
-    /// listed chunk given another tenant: the merged read is not sent. (b)
-    /// T4-3 (b)'s two raw join sides, one side's fallback given another
-    /// tenant: the node's statement is not sent.
+    /// The shape A sentinel row that counts one histogram sample (F6).
+    fn one_histogram_sample() -> Reply {
+        let mut rows = vec![1u8, 0, 0];
+        rows.extend_from_slice(&0u32.to_le_bytes());
+        rows.push(0);
+        rows.extend_from_slice(&1.0f64.to_le_bytes());
+        Reply::Rows(
+            vec![
+                ("gid", "Array(Tuple(String, String))"),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            rows,
+        )
+    }
+
+    /// **T64-3** (issue #989 step 6.4a): a breach refuses its phase before
+    /// anything of it is sent. (a) S3-3's fixture, `n`'s listed chunk given
+    /// another tenant: the merged read is not sent. (b) T4-3 (b)'s two raw
+    /// join sides, the node's statement counting a histogram sample (F6),
+    /// `n`'s fallback given another tenant: the node's statement is sent and
+    /// neither fallback is (issue #989 step 7: a raw side's fallback is
+    /// written, and its phase checked, when it is sent).
     #[tokio::test]
     async fn t64_3_a_read_phase_breach_sends_nothing() {
         let mut failures = Vec::new();
@@ -4130,13 +4158,52 @@ mod split_lookup {
             .into_iter()
             .find(|(k, _)| *k == "b")
             .expect("T4-3 (b)");
+        let b = MeterCase {
+            stub: Mode::Script(vec![
+                one_histogram_sample(),
+                Reply::Empty(paired_header()),
+                Reply::Empty(paired_header()),
+            ]),
+            ..b
+        };
         let n = resident_lit(200);
         let (got, sent) =
             altered_run(b, &[&n, "fingerprint IN ("], "org_id = ''", "org_id = 't9'").await;
-        if !tenancy_breach(&got) || !sent.is_empty() {
+        if !tenancy_breach(&got) || sent.len() != 1 || !sent[0].contains("SELECT gid, gi, agg") {
             failures.push(format!("(b): {got:?}, {} sent", sent.len()));
         }
         assert!(failures.is_empty(), "T64-3:\n{}", failures.join("\n"));
+    }
+
+    /// **U7-8** (issue #989 step 7): T4-3 (a)'s raw range node, its
+    /// statement counting a histogram sample (F6), sends its fallback,
+    /// written then: byte for byte the read `rate(m[5m])` sends.
+    #[tokio::test]
+    async fn u7_8_a_raw_fallback_is_written_when_it_is_sent() {
+        let a = || {
+            push_cases()
+                .into_iter()
+                .find(|(k, _)| *k == "a")
+                .expect("T4-3 (a)")
+                .1
+        };
+        let pushed = MeterCase {
+            stub: Mode::Script(vec![one_histogram_sample(), Reply::Empty(paired_header())]),
+            ..a()
+        };
+        let (got, sent) = altered_run(pushed, &[], "\u{1}", "\u{1}").await;
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(sent.len(), 2, "the node, then its fallback: {sent:#?}");
+        assert!(sent[0].contains("AS range_ms"), "{}", sent[0]);
+        let plain = MeterCase {
+            stub: Mode::Script(vec![Reply::Empty(paired_header())]),
+            q: "rate(m[5m])",
+            ..a()
+        };
+        let (got, want) = altered_run(plain, &[], "\u{1}", "\u{1}").await;
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(want.len(), 1, "{want:#?}");
+        assert_eq!(sent[1], want[0], "the fallback is today's read");
     }
 
     /// **T64-7**: S3-5 (b)'s fixture, `n`'s split lookup given another
@@ -4491,7 +4558,7 @@ mod split_lookup {
 
 // -- issue #983 part 1: a level statement names its series once ------------
 
-mod level_ids {
+mod series_ids {
     use std::sync::Arc;
 
     use pulsus_model::{Fingerprint, LabelSet, Tenant};
@@ -4591,7 +4658,7 @@ mod level_ids {
 
     /// **E1**: the listed route at 256 and 257 series; at 256 the level
     /// statement is today's (the list four times), at 257 it names the IDs
-    /// once, as `level_ids`.
+    /// once, as `series_ids`.
     #[tokio::test]
     async fn e1_a_level_statement_names_its_ids_once_above_256() {
         for n in [256usize, 257] {
@@ -4608,10 +4675,10 @@ mod level_ids {
                 "{n}: the listed route: {sql}"
             );
             if n == 256 {
-                assert!(!sql.contains("level_ids"), "{sql}");
+                assert!(!sql.contains("series_ids"), "{sql}");
                 assert_eq!(sql.matches(ids.as_str()).count(), 4, "{sql}");
             } else {
-                assert_eq!(sql.matches("AS level_ids").count(), 1, "{sql}");
+                assert_eq!(sql.matches("AS series_ids").count(), 1, "{sql}");
                 assert_eq!(sql.matches(ids.as_str()).count(), 1, "{sql}");
             }
         }
@@ -5357,7 +5424,7 @@ mod listed_push {
         );
         assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
         assert_eq!(
-            sent[0].matches("AS level_ids").count(),
+            sent[0].matches("AS series_ids").count(),
             1,
             "{q}: {}",
             sent[0]
@@ -5388,14 +5455,14 @@ mod listed_push {
             assert!(!declined(&stages), "{q}: {stages:#?}");
             assert_eq!(sent.len(), 1, "{q}: {sent:#?}");
             assert_eq!(
-                sent[0].matches("AS level_ids").count(),
+                sent[0].matches("AS series_ids").count(),
                 1,
                 "{q}: {}",
                 sent[0]
             );
         }
         // `without` is keyed (plan section 3.2): no label text, its members'
-        // labels read from the label table by `level_ids`, its groups
+        // labels read from the label table by `series_ids`, its groups
         // numbered, and each key returned once, by the same tenant, name
         // and IDs.
         let q = "sum without (instance) (rate(m[5m]))";
@@ -5417,7 +5484,7 @@ mod listed_push {
             member,
             "org_id = ''",
             "metric_name = 'm'",
-            "fingerprint IN (SELECT arrayJoin(level_ids))",
+            "fingerprint IN (SELECT arrayJoin(series_ids))",
         ] {
             assert!(keys.contains(part), "{q}: the key arm lacks {part}: {keys}");
         }

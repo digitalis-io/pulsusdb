@@ -7405,7 +7405,7 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
 
     // (c) one statement per aggregate; the grouped ones with the JSON
     // members, and (issue #983) the ungrouped ones with their IDs named
-    // once, as `level_ids`, and no members.
+    // once, as `series_ids`, and no members.
     let (ratio, _, f) = pushed_against_in_process(
         &on,
         &off,
@@ -7431,10 +7431,10 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
     if let Some((_, q)) = full
         .iter()
-        .find(|(g, q)| !*g && (q.contains(json_members) || q.matches("AS level_ids").count() != 1))
+        .find(|(g, q)| !*g && (q.contains(json_members) || q.matches("AS series_ids").count() != 1))
     {
         failures.push(format!(
-            "(c) an ungrouped statement with members or without one `level_ids`: {}",
+            "(c) an ungrouped statement with members or without one `series_ids`: {}",
             q.lines().next().unwrap_or("")
         ));
     }
@@ -7458,13 +7458,13 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     }
     let sent = statements(&built.admin, &c_d).await;
     let d_pushed = d.pushed();
-    if sent.len() != 1 || d_pushed.len() != 1 || d_pushed[0].matches("AS level_ids").count() != 1 {
+    if sent.len() != 1 || d_pushed.len() != 1 || d_pushed[0].matches("AS series_ids").count() != 1 {
         let heads: Vec<&str> = sent
             .iter()
             .map(|(q, _)| q.lines().next().unwrap_or(""))
             .collect();
         failures.push(format!(
-            "(d) statements {heads:?}, {} pushed, want one pushed with `AS level_ids` once",
+            "(d) statements {heads:?}, {} pushed, want one pushed with `AS series_ids` once",
             d_pushed.len()
         ));
     }
@@ -7488,10 +7488,10 @@ async fn a_known_side_past_the_syntax_tree_limit_answers_as_in_process() {
     if sent.len() != 1
         || e_pushed.len() != 1
         || e_pushed[0].contains(json_members)
-        || e_pushed[0].matches("AS level_ids").count() != 1
+        || e_pushed[0].matches("AS series_ids").count() != 1
     {
         failures.push(format!(
-            "(e) {} statements, {} pushed, want 1 with one `level_ids` and no members",
+            "(e) {} statements, {} pushed, want 1 with one `series_ids` and no members",
             sent.len(),
             e_pushed.len()
         ));
@@ -8508,7 +8508,7 @@ fn t1_render(
     };
     let list = list_of(own);
     let own_names = if ids_once {
-        Set::LevelIds
+        Set::SeriesIds
     } else {
         Set::List(&list)
     };
