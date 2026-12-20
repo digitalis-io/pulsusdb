@@ -21,9 +21,9 @@
 //!   |     NodeDecline that names why not. The flag is on.
 //!   `-- the phase-1 loop, for each selector a pushed node owns
 //!         resolution = resolver.resolve_labelled(...)   <- the ONE resolve
-//!         grouped::decide (shape B)
-//!           Series(pairs) -> gids from the pairs
-//!           SqlFallback   -> Err(ResolutionNotFingerprints)
+//!         shape::choose (shape B): the naming's list, after any split
+//!           lookup, is the members; no list -> ResolutionNotFingerprints
+//!         grouped::decide (shape B): gids from the members
 //!         grouped::decide_range (shape A)
 //!           any resolution -> the node's statements read the selector's
 //!                             ID statement; the resolution only says how
@@ -42,12 +42,13 @@
 //!
 //! # Where the group key is computed
 //!
-//! Shape B: a group id is assigned here, in this process, by
+//! Shape B over a listed selector: a group id is assigned here, in this process, by
 //! [`pulsus_promql::group_key_of`] — the same function the evaluator's
 //! own aggregation uses, so the pushed route cannot partition series
 //! differently from the unpushed one. `by`, `without` and bare therefore
-//! produce byte-identical statement text for the same assignment; only
-//! the `gids` array moves.
+//! produce byte-identical statement text for the same assignment and
+//! [`RunForm`]; only the `gids` array moves. (The label-index statement
+//! sets the key in SQL.)
 //!
 //! Shape A (issue #579 part 3): the statement computes each series' group
 //! key from its stored labels, by `group_key_of`'s rule

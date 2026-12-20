@@ -708,7 +708,7 @@ async fn every_statement_the_database_received_is_the_one_the_test_wrote_out() {
     // 6 — a concrete metric the cache does not know. The name reaches the
     // resolver, which answers with an empty fingerprint set; the chunker
     // then yields no chunk and the engine sends nothing. An explain
-    // object naming two statements here would describe a read the
+    // object naming two reads here would describe a read the
     // database never performed (code review round 2).
     let mark = now_micros(&h.admin).await;
     let explain = h.explained(MISSING_METRIC).await;
@@ -804,14 +804,14 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
         //              none, its whole chain being the source link
         //   pushed     ONE SQL part, naming `metric_samples` and
         //              additively naming `metric_hist_samples` as read
-        //              inside the same statement; no cut, because there
-        //              is no second statement, and no engine part,
-        //              because every link lowers
+        //              inside the same statement; no cut, because its
+        //              predicate has one source leaf, and, for these
+        //              single-aggregate queries, no engine part
         // ```
         //
         // Which shape a plan has is read FROM THE PLAN, not chosen from
         // the query text: that is the property being asserted — the
-        // explain surface changes exactly when the statement changes.
+        // explain surface changes when the statement or the pushed node does.
         for plan in &explain.plans {
             let json = serde_json::to_value(plan).expect("serialize");
             assert_eq!(json["parts"][0]["name"], "metric_samples", "{query}");
@@ -826,16 +826,16 @@ async fn the_plans_sql_parts_are_the_statements_the_database_received() {
                 assert_eq!(
                     plan.parts.len(),
                     1,
-                    "{query}: the pushed read is one statement, so one part"
+                    "{query}: the pushed read is one source leaf, so one part"
                 );
                 assert_eq!(
                     json["parts"][0]["cut"],
                     serde_json::Value::Null,
-                    "{query}: one statement has nothing to be cut from"
+                    "{query}: one source leaf has nothing to be cut from"
                 );
                 assert!(
                     plan.links.iter().all(|l| l.how == "lowered"),
-                    "{query}: every link of a pushed chain lowers, so there is no engine part"
+                    "{query}: this single-aggregate pushed chain lowers every link, so there is no engine part"
                 );
                 continue;
             }

@@ -69,7 +69,7 @@
 //! the rule selects the last member, not the extremum, so there is no
 //! `argMinIf` variant.
 //!
-//! # The run statement's group key never enters SQL
+//! # The listed run statement's group key never enters SQL
 //!
 //! (The shape-A statement, [`range_aggregate_fetch`], computes its group
 //! key in the statement instead: issue #579 part 3.)
@@ -79,7 +79,8 @@
 //! already returned, and reaches the statement as a parallel array
 //! (`fps`/`gids`) consumed by `transform`. No label name, no label value
 //! and no `by`/`without` list is rendered, so the three grouping forms
-//! produce **byte-identical text** outside the `gids` array.
+//! produce **byte-identical text** outside the `gids` array within one
+//! [`RunForm`].
 
 use pulsus_model::{FpLiteral, Tenant};
 
@@ -100,7 +101,8 @@ use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 /// hoped over.
 const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 
-/// One statement for one fingerprint chunk.
+/// One statement over the whole member list (its caller passes the list
+/// once; past the text cap the push declines).
 ///
 /// `fps` and `gids` are parallel: `gids[i]` is the group id of `fps[i]`.
 /// The caller has already established that the grid arithmetic cannot
@@ -2657,7 +2659,7 @@ mod tests {
     /// The grouping form reaches the statement ONLY through the `gids`
     /// array: `by`, `without` and bare render the same text for the same
     /// gid assignment, and two different assignments differ in that one
-    /// line and nowhere else.
+    /// line and nowhere else, within one `RunForm` (here the per-point one).
     #[test]
     fn only_the_gids_array_carries_the_grouping() {
         let a = grouped_fetch(

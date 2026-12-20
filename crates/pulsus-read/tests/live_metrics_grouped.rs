@@ -14,7 +14,7 @@
 //!             +------------------+------------------+
 //!             |                                     |
 //!   grouped_push: true                    grouped_push: false
-//!   one statement                         two statements per chunk
+//!   one statement                         one paired statement (chunked past the text cap)
 //!   the answer arrives REDUCED            every sample arrives
 //!   metrics::grouped::instant_node        pulsus_promql::evaluate
 //!             |                                     |

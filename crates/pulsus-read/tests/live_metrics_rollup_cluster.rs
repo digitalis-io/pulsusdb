@@ -6615,7 +6615,8 @@ async fn regenerate_p4c_lines() {
 // now): every engine's compile clock and both caches' pass at A + 1 min, so
 // a statement's hour masks are the same literals whatever day it runs.
 // `p4a_answers.tsv` holds the base's answers (written by `regenerate_p4a_lines`
-// on the tests-first commit's build, whose behaviour is the base's);
+// on f43133a6 with this section and the clock seam added; the tests-first
+// commit's stub is not the base everywhere);
 // `p4a_statements.tsv` the sent statements, their kept settings and the
 // explain, each epoch-ms number in [A − 100 d, A + 1 d] written `{A±n}` and
 // each quoted date `{D±k}` (`cc_text`), rendered back from the run's A.
@@ -7175,8 +7176,8 @@ async fn t_p4a_13_one_member_groups_read_per_series() {
     assert!(failures.is_empty(), "T-P4a-13:\n{}", failures.join("\n"));
 }
 
-/// Writes `p4a_answers.tsv` (on the tests-first commit's build, the
-/// base's behaviour) or `p4a_statements.tsv` (on the change's) to
+/// Writes `p4a_answers.tsv` (on f43133a6 with the P4a section and the
+/// clock seam added) or `p4a_statements.tsv` (on the change's) to
 /// `P4A_ANSWERS_OUT` / `P4A_STATEMENTS_OUT`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "writes the P4a lines"]
