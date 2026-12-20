@@ -697,12 +697,12 @@ async fn every_answer_is_todays() {
                     }
                     if w == "A" {
                         for s in &big {
-                            if s.matches("AS level_ids").count() != 1
+                            if s.matches("AS series_ids").count() != 1
                                 || s.matches(list.as_str()).count() != 1
                             {
                                 failures.push(format!(
-                                    "{tag}: the level statement has `AS level_ids` {} times and the list {} times, want 1 and 1",
-                                    s.matches("AS level_ids").count(),
+                                    "{tag}: the level statement has `AS series_ids` {} times and the list {} times, want 1 and 1",
+                                    s.matches("AS series_ids").count(),
                                     s.matches(list.as_str()).count()
                                 ));
                             }
@@ -710,9 +710,9 @@ async fn every_answer_is_todays() {
                     }
                     if histogram {
                         let small: Vec<&String> = sent.iter().filter(small_of).collect();
-                        if small.len() != 1 || small[0].contains("level_ids") {
+                        if small.len() != 1 || small[0].contains("series_ids") {
                             failures.push(format!(
-                                "{tag}: {} h983 statements, want 1 without `level_ids`",
+                                "{tag}: {} h983 statements, want 1 without `series_ids`",
                                 small.len()
                             ));
                         }
@@ -837,7 +837,7 @@ async fn the_lookup_is_read_once() {
 /// three engines whose sample limits are 1,000,000, 3 and 2, each built
 /// for the whole request (as the server's `with_request`). Query 1 over
 /// window A: (1) a miss, kept through step 49; (2) a hit whose one-step
-/// tail is one level statement, `1 AS grid_n`, with `level_ids` and the
+/// tail is one level statement, `1 AS grid_n`, with `series_ids` and the
 /// list once each, answering as the golden lines and as (1); (3) at 2
 /// samples, the tail's charge — one data row and two sentinels — refuses.
 #[tokio::test(flavor = "multi_thread")]
@@ -925,17 +925,17 @@ async fn a_refresh_tail_names_its_ids_once() {
         .collect();
     if level.len() != 1
         || !level[0].contains("1 AS grid_n")
-        || level[0].matches("AS level_ids").count() != 1
+        || level[0].matches("AS series_ids").count() != 1
         || level[0].matches(list.as_str()).count() != 1
     {
         failures.push(format!(
-            "request 2: {} level statements; want one with `1 AS grid_n`, `AS level_ids` and the list once: {:?}",
+            "request 2: {} level statements; want one with `1 AS grid_n`, `AS series_ids` and the list once: {:?}",
             level.len(),
             level
                 .iter()
                 .map(|s| (
                     s.contains("1 AS grid_n"),
-                    s.matches("AS level_ids").count(),
+                    s.matches("AS series_ids").count(),
                     s.matches(list.as_str()).count()
                 ))
                 .collect::<Vec<_>>()

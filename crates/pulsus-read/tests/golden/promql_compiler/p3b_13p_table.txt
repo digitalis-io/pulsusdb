@@ -1,6 +1,6 @@
 WITH 1797387840000 AS grid_start, 1440000 AS grid_step, 181 AS grid_n,
-     (SELECT groupArray(fp) FROM ids_lhs) AS level_ids,
-     ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(level_ids)) AND unix_milli > 1797386100000 AND unix_milli <= 1797647040000))), 0) AS hist_n
+     (SELECT groupArray(fp) FROM ids_lhs) AS series_ids,
+     ifNull((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND ((fingerprint IN (SELECT arrayJoin(series_ids)) AND unix_milli > 1797386100000 AND unix_milli <= 1797647040000))), 0) AS hist_n
 SELECT gid, gi, agg FROM (
 SELECT gid, gi,
   arrayCumSum(arrayPushFront(vs, 0.)) AS t,
@@ -65,7 +65,7 @@ FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32(_shard_num) AS shard
   FROM metric_samples_720s_dist
   WHERE kind = 0 AND org_id = 't2' AND t_end > 1797386100000 AND t_end <= 1797647040000 AND fingerprint GLOBAL IN (
-SELECT arrayJoin(level_ids)
+SELECT arrayJoin(series_ids)
 ) AND hist_n = 0
      OR kind = 1 AND org_id = '' AND fingerprint = 0 AND t_end > 1797386100000 AND t_last < 1797647040000 AND hist_n = 0
 )
@@ -93,7 +93,7 @@ UNION ALL
 SELECT CAST([('', '')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi,
   toFloat64((SELECT count() FROM metric_hist_samples_dist WHERE org_id = 't2' AND unix_milli > 1797386100000 AND unix_milli <= 1797647040000
              AND fingerprint IN (
-SELECT arrayJoin(level_ids)
+SELECT arrayJoin(series_ids)
 ))) AS agg
 UNION ALL
 SELECT CAST([('', 'hist_n')], 'Array(Tuple(String, String))') AS gid, toUInt32(0) AS gi, toFloat64(hist_n) AS agg

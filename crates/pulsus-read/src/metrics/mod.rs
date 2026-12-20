@@ -544,8 +544,24 @@ mod tests {
         // Step 6.2a: the member read's scope is `names::scope`'s, and every
         // set's text is names.rs's (T62-2). The member read calls `scope`,
         // and writes neither form the base wrote: its open, ending a
-        // fragment, and its close under `{ids_sql}`.
+        // fragment, and its close under `{ids_sql}`. Issue #989 step 7: the
+        // member read is `labels_join`'s, written once.
+        let joins = fn_spans(grouped, "labels_join");
+        if joins.len() != 1 {
+            failures.push(format!(
+                "(h) render/grouped.rs: {} `fn labels_join`, want 1",
+                joins.len()
+            ));
+        }
         for f in fn_spans(grouped, "range_aggregate_text") {
+            if !grouped[f.0..f.1].contains("labels_join(") {
+                failures.push(
+                    "(h) render/grouped.rs: the range statement does not call `labels_join`"
+                        .to_string(),
+                );
+            }
+        }
+        for f in joins {
             let body = &grouped[f.0..f.1];
             if !body.contains("scope(") {
                 failures.push(
