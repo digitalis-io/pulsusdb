@@ -7565,19 +7565,23 @@ mod tests {
             .iter()
             .map(|s| (s.id, level.clone()))
             .collect();
-        let listed = |fps: [u128; 2]| {
-            Some(LabelledResolution::Series(
-                fps.iter()
+        // Part W: the first selector's list is the cache's answer; the
+        // second's replaces a miss (`replaced` below), so it is not whole.
+        let listed = |fps: [u128; 2], whole: bool| {
+            Some(LabelledResolution::Series {
+                pairs: fps
+                    .iter()
                     .map(|fp| (Fingerprint::from_raw(*fp), LabelSet::default()))
                     .collect(),
-            ))
+                whole,
+            })
         };
         let miss = LabelledResolution::SqlFallback {
             sql: String::new(),
             reason: super::super::labels::FallbackReason::StaleCache { age_ms: 1 },
         };
         let series = super::super::series::SeriesPlans::from_parts(
-            vec![listed([1, 2]), listed([3, 4])],
+            vec![listed([1, 2], true), listed([3, 4], false)],
             HashMap::from([(1, miss)]),
             HashMap::new(),
         );

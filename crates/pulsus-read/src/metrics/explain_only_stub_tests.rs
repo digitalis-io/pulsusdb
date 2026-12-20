@@ -1124,7 +1124,7 @@ mod split_lookup {
     fn shown(r: Option<&LabelledResolution>) -> String {
         match r {
             None => "-".to_string(),
-            Some(LabelledResolution::Series(pairs)) => {
+            Some(LabelledResolution::Series { pairs, .. }) => {
                 let fps: Vec<String> = pairs
                     .iter()
                     .map(|(fp, _)| fp.sql_literal().to_string())
@@ -1217,8 +1217,26 @@ mod split_lookup {
             "e" => row(S3_1_HELD, &stale, "-"),
             _ => row(S3_1_COLD, "-", "-"),
         };
+        // Issue #989 part W: the cache's answer says whether it is the
+        // metric's whole cached set; a list put in place of a miss (b: the
+        // lookup's rows; e: the retry at now) never does.
+        let want_whole = |case: &str| match case {
+            "a" => Some(true),
+            "b" | "e" => Some(false),
+            _ => None,
+        };
         let mut failures = Vec::new();
         for (case, series) in stage_s_cases().await {
+            let whole = match series.naming_for_test(0) {
+                Some(LabelledResolution::Series { whole, .. }) => Some(*whole),
+                _ => None,
+            };
+            if whole != want_whole(case) {
+                failures.push(format!(
+                    "({case}) whole {whole:?}, want {:?}",
+                    want_whole(case)
+                ));
+            }
             let (got, want) = (plans(series, 1), vec![want(case)]);
             if got != want {
                 failures.push(format!("({case}) got {got:#?}\nwant {want:#?}"));

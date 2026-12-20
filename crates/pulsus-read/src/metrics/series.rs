@@ -68,7 +68,14 @@ impl SeriesPlans {
     /// first answer.
     fn list_in_place(&mut self, id: SelectorId, pairs: Vec<(Fingerprint, LabelSet)>) {
         if let Some(Slot::Concrete(naming)) = self.slots.get_mut(id) {
-            let miss = std::mem::replace(naming, LabelledResolution::Series(pairs));
+            let miss = std::mem::replace(
+                naming,
+                LabelledResolution::Series {
+                    pairs,
+                    // Statement 1's rows: no cache fact about the metric.
+                    whole: false,
+                },
+            );
             self.replaced.insert(id, miss);
         }
     }
@@ -99,7 +106,7 @@ impl SeriesPlans {
     pub(super) fn replaced_reason_for_test(&self, id: SelectorId) -> Option<&FallbackReason> {
         match self.replaced.get(&id)? {
             LabelledResolution::SqlFallback { reason, .. } => Some(reason),
-            LabelledResolution::Series(_) => None,
+            LabelledResolution::Series { .. } => None,
         }
     }
 
@@ -198,7 +205,7 @@ impl SelectorSeries<'_> {
     pub(super) fn note(&self) -> Note<'_> {
         let inside = self.inside.get(&self.id).copied();
         match &self.naming {
-            LabelledResolution::Series(pairs) => {
+            LabelledResolution::Series { pairs, .. } => {
                 if std::ptr::eq(
                     first_answer(self.replaced.get(&self.id), &self.naming),
                     &self.naming,
@@ -219,7 +226,7 @@ impl SelectorSeries<'_> {
     /// What the read names, by move.
     pub(super) fn into_naming(self) -> Naming {
         match self.naming {
-            LabelledResolution::Series(pairs) => Naming::Listed(pairs),
+            LabelledResolution::Series { pairs, .. } => Naming::Listed(pairs),
             LabelledResolution::SqlFallback { sql, .. } => Naming::Lookup(sql),
         }
     }
@@ -228,7 +235,7 @@ impl SelectorSeries<'_> {
 /// A resolution's list, or `None` for a miss.
 fn listed(r: &LabelledResolution) -> Option<&[(Fingerprint, LabelSet)]> {
     match r {
-        LabelledResolution::Series(pairs) => Some(pairs),
+        LabelledResolution::Series { pairs, .. } => Some(pairs),
         LabelledResolution::SqlFallback { .. } => None,
     }
 }

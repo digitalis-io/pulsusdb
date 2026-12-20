@@ -1124,7 +1124,7 @@ impl MetricsEngine {
                                 end_ms: hi,
                             },
                         ) {
-                            LabelledResolution::Series(pairs) => {
+                            LabelledResolution::Series { pairs, .. } => {
                                 // The read path's `info()` cap, refused
                                 // as it refuses it, before any read.
                                 if sel.info_family
