@@ -104,8 +104,8 @@
 use std::collections::HashMap;
 
 use pulsus_promql::{
-    AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams, Point,
-    PromqlError, PushedNode, QueryPlan, QueryValue, RangeSeries, SelectorId, group_key_of,
+    AggOp, Annotations, CancelToken, Grouping, InstantSample, Labels, PlanExpr, PlanParams,
+    PromqlError, PushedNode, QueryPlan, SelectorId, group_key_of,
 };
 
 use pulsus_model::{Fingerprint, LabelSet};
@@ -1308,7 +1308,7 @@ pub fn range_rows_node(
     Ok(RangeOutcome::Node(PushedNode {
         start_ms: push.grid.start_ms,
         step_ms: push.grid.step_ms,
-        steps,
+        answer: pulsus_promql::NodeAnswer::Steps(steps),
         annotations: Annotations::new(),
     }))
 }
@@ -1334,45 +1334,95 @@ pub fn range_node(
     range_rows_node(push, rows, drop_name, cancel)
 }
 
-/// Issue #579: a shape-B node's runs, folded into the node's answer.
+/// Issue #579: a shape-B node's runs, folded into the node's answer, held
+/// as spans: one group at a time, its runs folded into one scratch row over
+/// the cells they cover. Cancellation is checked once per run, before the
+/// sort, and once per group.
 pub fn instant_node(
     push: &GroupedPush,
     chunks: Vec<Vec<Run>>,
     cancel: &CancelToken,
 ) -> Result<PushedNode, PromqlError> {
     let mut annotations = Annotations::new();
-    let value = fold(push, chunks, &mut annotations, cancel)?;
-    let mut steps: Vec<Vec<InstantSample>> = vec![Vec::new(); push.grid.points as usize];
-    let index = |t_ms: i64| ((t_ms - push.grid.start_ms) / push.grid.step_ms) as usize;
-    // `fold`'s output is already in `(labels, name)` order, so each step
-    // receives its samples in that order.
-    match value {
-        QueryValue::Vector(v) => {
-            for s in v {
-                steps[index(s.t_ms)].push(s);
+    let points = push.grid.points as usize;
+    let mut runs: Vec<Run> = if chunks.len() == 1 {
+        chunks.into_iter().next().unwrap_or_default()
+    } else {
+        chunks.into_iter().flatten().collect()
+    };
+    let clip = |r: &Run| -> Option<(usize, usize)> {
+        let lo = r.gi_start as usize;
+        if lo >= points {
+            return None;
+        }
+        let hi = (r.gi_end as usize).min(points - 1);
+        (hi >= lo).then_some((lo, hi))
+    };
+    // Once per run, in arrival order: the cancellation check, and whether a
+    // histogram member reached a grid point of a known group.
+    let mut any_histogram_member = false;
+    for r in &runs {
+        if cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        if (r.gid as usize) < push.groups.len() && clip(r).is_some() {
+            any_histogram_member |= r.flags.is_some_and(|f| f & 2 != 0);
+        }
+    }
+    // Stable: each group's runs keep their arrival order.
+    runs.sort_by_key(|r| r.gid);
+    let mut order: Vec<usize> = (0..push.groups.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (la, na) = &push.groups[a];
+        let (lb, nb) = &push.groups[b];
+        (la, na).cmp(&(lb, nb))
+    });
+    let mut row: Vec<Cell> = Vec::new();
+    let mut out = pulsus_promql::SpanSeries::default();
+    for g in order {
+        if cancel.is_cancelled() {
+            return Err(PromqlError::Cancelled);
+        }
+        let from = runs.partition_point(|r| (r.gid as usize) < g);
+        let to = runs.partition_point(|r| (r.gid as usize) <= g);
+        let rs = &runs[from..to];
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for r in rs {
+            if let Some((l, h)) = clip(r) {
+                lo = lo.min(l);
+                hi = hi.max(h);
             }
         }
-        QueryValue::Matrix(m) => {
-            for series in m {
-                for p in series.points {
-                    steps[index(p.t_ms)].push(InstantSample {
-                        labels: series.labels.clone(),
-                        metric_name: series.metric_name.clone(),
-                        drop_name: series.drop_name,
-                        t_ms: p.t_ms,
-                        v: p.v,
-                        h: None,
-                    });
+        if lo > hi {
+            continue;
+        }
+        row.clear();
+        row.resize(hi - lo + 1, EMPTY_CELL);
+        for r in rs {
+            if let Some((l, h)) = clip(r) {
+                for cell in &mut row[l - lo..=h - lo] {
+                    fold_one(push.op, cell, r);
                 }
             }
         }
-        // `fold` answers a vector or a matrix and nothing else.
-        _ => {}
+        let (labels, name) = &push.groups[g];
+        out.series(labels.clone(), name.clone(), false);
+        for (k, cell) in row.iter().enumerate() {
+            if emits(push.op, cell) {
+                out.point((lo + k) as u32, cell.v);
+            }
+        }
+    }
+    if any_histogram_member && let Some(name) = push.op.ignored_in_aggregation_name() {
+        annotations.info_at(
+            push.expr_pos,
+            pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info(name),
+        );
     }
     Ok(PushedNode {
         start_ms: push.grid.start_ms,
         step_ms: push.grid.step_ms,
-        steps,
+        answer: pulsus_promql::NodeAnswer::Spans(Box::new(out.finish(points as u32))),
         annotations,
     })
 }
@@ -1558,10 +1608,6 @@ fn assign_groups(
     (fingerprints, gids, groups)
 }
 
-/// One output series before it is given a value type: the group's
-/// identity, and its points in ascending grid order.
-type FoldedSeries = (Labels, Option<String>, Vec<(i64, f64)>);
-
 /// One group's answer at one grid index, folded across runs.
 #[derive(Debug, Clone, Copy)]
 struct Cell {
@@ -1575,140 +1621,6 @@ const EMPTY_CELL: Cell = Cell {
     v: 0.0,
     flags: 0,
 };
-
-/// Folds every statement's partial runs into the query's answer.
-///
-/// `chunks` holds one entry per statement and the read sends one, so each
-/// cell takes at most one run; `fold_one` folds any number of entries, as
-/// the tests below do.
-///
-/// # It is CPU-bound, so it is cancellable and belongs off the reactor
-///
-/// The rows arrive already reduced, but reducing them further is not
-/// free: a run covers a stretch of grid points and is EXPANDED into them
-/// one cell at a time, so the work is the sum of the run widths, not the
-/// row count. The sample budget bounds the rows and the grid bounds a
-/// single run, so the worst case is (rows the budget admits) × (points
-/// the grid holds) cell writes — large enough that a client who walks
-/// away must not leave a runtime worker finishing it.
-///
-/// So this mirrors the ordinary evaluator exactly (issue #93, hardened by
-/// issue #101): the caller runs it on the blocking pool behind the shared
-/// `EvalGate`, and passes a [`CancelToken`] that the awaiting request
-/// frame sets when it is dropped. The checkpoint is **once per run** and
-/// **once per group**, never per cell: a run's expansion and a group's
-/// emit are each O(points), so one relaxed atomic load per iteration is
-/// not measurable against them, while a per-cell check would sit in the
-/// innermost loop.
-///
-/// Cancelling answers [`PromqlError::Cancelled`], which is the same
-/// variant the ordinary path raises and reaches the client as `503`
-/// `timeout` through the existing mapping — no new error and no new knob.
-pub fn fold(
-    push: &GroupedPush,
-    chunks: Vec<Vec<Run>>,
-    annotations: &mut Annotations,
-    cancel: &CancelToken,
-) -> Result<QueryValue, PromqlError> {
-    let points = push.grid.points as usize;
-    let mut cells: Vec<Option<Vec<Cell>>> = vec![None; push.groups.len()];
-    let mut any_histogram_member = false;
-
-    for chunk in &chunks {
-        for run in chunk {
-            // Once per run: the body below writes up to `points` cells.
-            if cancel.is_cancelled() {
-                return Err(PromqlError::Cancelled);
-            }
-            let Some(slot) = cells.get_mut(run.gid as usize) else {
-                // Unreachable: every fingerprint the statement reads is in
-                // the `transform` source array, so the `CAST(0,'UInt32')`
-                // default is never taken and every `gid` indexes `groups`.
-                continue;
-            };
-            let lo = run.gi_start as usize;
-            if lo >= points {
-                continue;
-            }
-            let hi = (run.gi_end as usize).min(points - 1);
-            if hi < lo {
-                continue;
-            }
-            any_histogram_member |= run.flags.is_some_and(|f| f & 2 != 0);
-            let row = slot.get_or_insert_with(|| vec![EMPTY_CELL; points]);
-            for cell in &mut row[lo..=hi] {
-                fold_one(push.op, cell, run);
-            }
-        }
-    }
-
-    // The reference raises this per ignored member and its annotation set
-    // de-duplicates, so once per query is the same set. `count`/`group`
-    // raise none.
-    if any_histogram_member && let Some(name) = push.op.ignored_in_aggregation_name() {
-        annotations.info_at(
-            push.expr_pos,
-            pulsus_promql::annotations::messages::histogram_ignored_in_aggregation_info(name),
-        );
-    }
-
-    let mut out: Vec<FoldedSeries> = Vec::new();
-    for (gid, (labels, name)) in push.groups.iter().enumerate() {
-        // Once per group: the body below walks `points` cells.
-        if cancel.is_cancelled() {
-            return Err(PromqlError::Cancelled);
-        }
-        let Some(row) = cells[gid].as_ref() else {
-            continue;
-        };
-        let mut pts: Vec<(i64, f64)> = Vec::new();
-        for (i, cell) in row.iter().enumerate() {
-            if !emits(push.op, cell) {
-                continue;
-            }
-            pts.push((push.grid.start_ms + i as i64 * push.grid.step_ms, cell.v));
-        }
-        if pts.is_empty() {
-            continue;
-        }
-        out.push((labels.clone(), name.clone(), pts));
-    }
-    // The evaluator's own output order for both shapes: `(labels,
-    // metric_name)`.
-    out.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-
-    Ok(if push.instant {
-        QueryValue::Vector(
-            out.into_iter()
-                .map(|(labels, metric_name, pts)| InstantSample {
-                    labels,
-                    metric_name,
-                    // The members are a raw selector's samples, which keep
-                    // their name, so the group's OR of member verdicts is
-                    // false and the terminal cleanup is a no-op.
-                    drop_name: false,
-                    t_ms: pts[0].0,
-                    v: pts[0].1,
-                    h: None,
-                })
-                .collect(),
-        )
-    } else {
-        QueryValue::Matrix(
-            out.into_iter()
-                .map(|(labels, metric_name, pts)| RangeSeries {
-                    labels,
-                    metric_name,
-                    drop_name: false,
-                    points: pts
-                        .into_iter()
-                        .map(|(t_ms, v)| Point { t_ms, v, h: None })
-                        .collect(),
-                })
-                .collect(),
-        )
-    })
-}
 
 fn fold_one(op: GroupedOp, cell: &mut Cell, run: &Run) {
     match op {
@@ -1758,7 +1670,7 @@ fn emits(op: GroupedOp, cell: &Cell) -> bool {
 mod tests {
     use super::*;
 
-    use pulsus_promql::{DEFAULT_LOOKBACK_MS, parse};
+    use pulsus_promql::{DEFAULT_LOOKBACK_MS, Point, QueryValue, RangeSeries, parse};
 
     fn params(start_ms: i64, end_ms: i64, step_ms: i64) -> PlanParams {
         PlanParams {
@@ -2054,6 +1966,256 @@ mod tests {
         let push = decide(&s, &resolution(&[]), s.grid).expect("pushed");
         assert!(push.fingerprints.is_empty());
         assert!(push.groups.is_empty());
+    }
+
+    /// T-P4a-10: today's `fold` contract, answered through
+    /// [`instant_node`]: the node's annotations merged into `annotations`,
+    /// every step read through one `NodeCursors`, and the answer regrouped
+    /// as a vector (instant) or a matrix whose series keep the node's own
+    /// order.
+    fn fold(
+        push: &GroupedPush,
+        chunks: Vec<Vec<Run>>,
+        annotations: &mut Annotations,
+        cancel: &CancelToken,
+    ) -> Result<QueryValue, PromqlError> {
+        let node = instant_node(push, chunks, cancel)?;
+        annotations.merge(node.annotations.clone());
+        let pulsus_promql::NodeAnswer::Spans(spans) = &node.answer else {
+            panic!("a shape B node holds spans");
+        };
+        let keys: Vec<(Labels, Option<String>)> = spans
+            .keys()
+            .map(|(l, n)| (l.clone(), n.map(str::to_string)))
+            .collect();
+        let mut cursors = pulsus_promql::NodeCursors::default();
+        let mut points: Vec<Vec<Point>> = vec![Vec::new(); keys.len()];
+        let mut instant = Vec::new();
+        for i in 0..push.grid.points as i64 {
+            let t = push.grid.start_ms + i * push.grid.step_ms;
+            // A step's samples come in the node's series order.
+            let mut k = 0;
+            for x in node.vector_at(t, &mut cursors).expect("a grid point") {
+                while keys[k].0 != x.labels || keys[k].1 != x.metric_name {
+                    k += 1;
+                }
+                points[k].push(Point {
+                    t_ms: t,
+                    v: x.v,
+                    h: None,
+                });
+                instant.push(x);
+            }
+        }
+        Ok(if push.instant {
+            QueryValue::Vector(instant)
+        } else {
+            QueryValue::Matrix(
+                keys.into_iter()
+                    .zip(points)
+                    .map(|((labels, metric_name), points)| RangeSeries {
+                        labels,
+                        metric_name,
+                        drop_name: false,
+                        points,
+                    })
+                    .collect(),
+            )
+        })
+    }
+
+    /// **T-P4a-10 (b)**: a generated node — 300 groups, three statements'
+    /// runs of 1 to 40 points over a 1,441-point grid, values drawn from
+    /// a few bit patterns (two NaN payloads, ±0, repeats), float, histogram
+    /// and mixed flags, some runs past the grid, some of an unknown group —
+    /// answers what the base's `fold` answered, for each operator, range
+    /// and instant, digested over labels, steps and value bits in order.
+    #[test]
+    fn t_p4a_10_b_a_generated_node_answers_as_the_base() {
+        fn generated(groups: u32, points: u32) -> Vec<Vec<Run>> {
+            let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            };
+            let vals = [
+                1.0,
+                2.0,
+                f64::from_bits(0x7ff8_0000_0000_0001),
+                f64::from_bits(0x7ff8_0000_0000_0002),
+                0.0,
+                -0.0,
+                5.5,
+            ];
+            (0..3)
+                .map(|_| {
+                    let mut out = Vec::new();
+                    for g in 0..groups + 2 {
+                        let mut gi = (next() % 7) as u32;
+                        while gi < points + 3 {
+                            let len = 1 + (next() % 40) as u32;
+                            let v = vals[(next() % vals.len() as u64) as usize];
+                            let flags =
+                                [Some(1), Some(1), Some(2), Some(3), None][(next() % 5) as usize];
+                            out.push(run(g, gi, gi + len - 1, v, flags));
+                            gi += len + (next() % 3) as u32;
+                        }
+                    }
+                    out
+                })
+                .collect()
+        }
+        let mut got = Vec::new();
+        for op in [
+            GroupedOp::Max,
+            GroupedOp::Min,
+            GroupedOp::Count,
+            GroupedOp::Group,
+        ] {
+            for (points, instant) in [(1_441u32, false), (1, true)] {
+                let push = push_of(op, 300, points, instant);
+                let mut annos = Annotations::new();
+                let v = folded(&push, generated(300, points), &mut annos);
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut eat = |b: &[u8]| {
+                    for x in b {
+                        h ^= u64::from(*x);
+                        h = h.wrapping_mul(0x100_0000_01b3);
+                    }
+                };
+                let mut n = 0usize;
+                match v {
+                    QueryValue::Matrix(m) => {
+                        for s in m {
+                            eat(format!("{:?}", s.labels).as_bytes());
+                            for p in s.points {
+                                eat(&p.t_ms.to_le_bytes());
+                                eat(&p.v.to_bits().to_le_bytes());
+                                n += 1;
+                            }
+                        }
+                    }
+                    QueryValue::Vector(vs) => {
+                        for s in vs {
+                            eat(format!("{:?}", s.labels).as_bytes());
+                            eat(&s.t_ms.to_le_bytes());
+                            eat(&s.v.to_bits().to_le_bytes());
+                            n += 1;
+                        }
+                    }
+                    other => panic!("{other:?}"),
+                }
+                eat(format!("{:?}", annos.base_messages()).as_bytes());
+                got.push(format!("{op:?} {points} {n} {h:016x}"));
+            }
+        }
+        println!("T-P4a-10b {got:?}");
+        assert_eq!(got, T_P4A_10B);
+    }
+
+    const T_P4A_10B: [&str; 8] = [
+        "Max 1441 396989 41d2ff87bd157254",
+        "Max 1 70 1c725994fd8ebbcc",
+        "Min 1441 396989 6597c01cafe65ba3",
+        "Min 1 70 6b6c79dd00db34bb",
+        "Count 1441 431838 9d9a5d974e67b90f",
+        "Count 1 106 6d3bcb8fd4699d31",
+        "Group 1441 431838 0348a4f80c661ad6",
+        "Group 1 106 34668ead715d84fc",
+    ];
+
+    /// **T-P4a-9**: 2,000 groups of one ten-point run each on a 1,441-point
+    /// grid hold one span a group and no grid-wide row.
+    #[test]
+    fn t_p4a_9_a_sparse_node_holds_spans_not_rows() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let push = push_of(GroupedOp::Max, 2_000, 1_441, false);
+        let runs: Vec<Run> = (0..2_000u32)
+            .map(|g| {
+                let lo = (g * 7) % 1_431;
+                run(g, lo, lo + 9, f64::from(g), Some(1))
+            })
+            .collect();
+        alloc_meter::watch();
+        let node = instant_node(&push, vec![runs], &CancelToken::never()).expect("node");
+        let peak = alloc_meter::stop();
+        let pulsus_promql::NodeAnswer::Spans(spans) = &node.answer else {
+            panic!("spans");
+        };
+        assert_eq!((spans.keys().count(), spans.spans_len()), (2_000, 2_000));
+        let first: Vec<&str> = spans
+            .keys()
+            .take(4)
+            .map(|(l, _)| l.get("g").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            first,
+            ["0", "1", "10", "100"],
+            "groups in label order, not gid order"
+        );
+        assert!(peak < 1 << 20, "peak {peak} B");
+    }
+
+    /// **T-P4a-14 (b)**: a steps node is read by index with no cursor and
+    /// allocates exactly what cloning each step allocates; a spans node
+    /// gets one cursor.
+    #[test]
+    fn t_p4a_14_a_steps_node_reads_as_before() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let steps: Vec<Vec<InstantSample>> = (0..361i64)
+            .map(|i| {
+                (0..20)
+                    .map(|k| InstantSample {
+                        labels: Labels::new([("g".to_string(), k.to_string())]),
+                        metric_name: None,
+                        drop_name: false,
+                        t_ms: 1_000 + 10 * i,
+                        v: (i * k) as f64,
+                        h: None,
+                    })
+                    .collect()
+            })
+            .collect();
+        alloc_meter::watch();
+        let mut want = Vec::new();
+        for s in &steps {
+            want.push(s.to_vec());
+        }
+        let clone_count = alloc_meter::count();
+        drop(want);
+        let clone_peak = alloc_meter::stop();
+        let node = PushedNode {
+            start_ms: 1_000,
+            step_ms: 10,
+            answer: pulsus_promql::NodeAnswer::Steps(steps),
+            annotations: Annotations::new(),
+        };
+        let mut cursors = pulsus_promql::NodeCursors::default();
+        alloc_meter::watch();
+        let mut got = Vec::new();
+        for i in 0..361i64 {
+            got.push(node.vector_at(1_000 + 10 * i, &mut cursors).expect("point"));
+        }
+        let read_count = alloc_meter::count();
+        drop(got);
+        let read_peak = alloc_meter::stop();
+        assert_eq!((read_count, read_peak), (clone_count, clone_peak));
+        assert!(cursors.is_empty(), "a steps node has no cursor");
+        let push = push_of(GroupedOp::Max, 1, 10, false);
+        let spans = instant_node(
+            &push,
+            vec![vec![run(0, 0, 9, 1.0, Some(1))]],
+            &CancelToken::never(),
+        )
+        .expect("node");
+        for i in 0..10i64 {
+            spans
+                .vector_at(1_000 + 10 * i, &mut cursors)
+                .expect("point");
+        }
+        assert_eq!(cursors.len(), 1);
     }
 
     /// [`fold`] with a token that never fires — every test below is
@@ -2732,7 +2894,7 @@ mod tests {
     /// per step.
     #[allow(clippy::type_complexity)]
     fn flat(node: &PushedNode) -> Vec<Vec<(Vec<(String, String)>, i64, u64, bool)>> {
-        node.steps
+        node.vectors()
             .iter()
             .map(|step| {
                 step.iter()
@@ -2892,7 +3054,7 @@ mod tests {
         };
         assert_eq!((node.start_ms, node.step_ms), (1_000, 10));
         let got: Vec<Vec<(String, i64, u64, bool)>> = node
-            .steps
+            .vectors()
             .iter()
             .map(|v| {
                 v.iter()
@@ -2948,7 +3110,7 @@ mod tests {
         )
         .expect("fold");
         let got: Vec<Vec<(String, i64, u64)>> = node
-            .steps
+            .vectors()
             .iter()
             .map(|v| {
                 v.iter()
@@ -2973,7 +3135,7 @@ mod tests {
                 vec![("1".to_string(), 1_020, 7.0f64.to_bits())],
             ]
         );
-        assert!(node.steps.iter().flatten().all(|s| !s.drop_name));
+        assert!(node.vectors().iter().flatten().all(|s| !s.drop_name));
         assert_eq!(
             node.annotations.base_messages().1,
             vec!["PromQL info: ignored histogram in max aggregation"]
@@ -3500,13 +3662,18 @@ mod tests {
         .expect("read") else {
             panic!("no histogram sample was counted");
         };
-        assert_eq!(node.steps.len(), 1);
-        assert_eq!(node.steps[0].len(), 1, "one group: {:?}", node.steps);
-        assert_eq!(node.steps[0][0].labels.get("mode"), Some("user"));
+        assert_eq!(node.vectors().len(), 1);
+        assert_eq!(
+            node.vectors()[0].len(),
+            1,
+            "one group: {:?}",
+            node.vectors()
+        );
+        assert_eq!(node.vectors()[0][0].labels.get("mode"), Some("user"));
         assert!(
-            node.steps.iter().flatten().all(|s| s.v != 7.0),
+            node.vectors().iter().flatten().all(|s| s.v != 7.0),
             "{:?}",
-            node.steps
+            node.vectors()
         );
     }
 

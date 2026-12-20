@@ -1265,6 +1265,8 @@ struct EvalCaches {
     range_query: Cell<bool>,
     /// Issue #964 part 2: each `Aggregate` node's state, by node address.
     agg_nodes: RefCell<HashMap<*const PlanExpr, Box<agg_state::AggNode>>>,
+    /// Each pushed node's reading place, by node address.
+    node_cursors: RefCell<crate::value::NodeCursors>,
     /// Issue #964 part 2: whether `agg_nodes` is used. `allow_direct`, so the
     /// step-loop route of the tests is today's code.
     node_state: bool,
@@ -4517,7 +4519,8 @@ fn eval_step<N: Nodes>(
             // vector at this step is the answer, and nothing below it is
             // evaluated — the fetch layer read no sample for its selector.
             if let Some(node) = data.pushed(*self_pos, t_ms) {
-                let Some(v) = node.at(t_ms) else {
+                let v = node.vector_at(t_ms, &mut caches.node_cursors.borrow_mut());
+                let Some(v) = v else {
                     return Err(PromqlError::Unsupported {
                         construct: format!(
                             "a pushed aggregate read at {t_ms}, which is not a point of its grid"
@@ -4530,7 +4533,7 @@ fn eval_step<N: Nodes>(
                         .borrow_mut()
                         .merge(node.annotations.clone());
                 }
-                return Ok(StepValue::Vector(v.to_vec()));
+                return Ok(StepValue::Vector(v));
             }
             // Issue #964 part 2: the node keeps its groups from step to
             // step. Over a plain selector it reads the fetched series
@@ -10544,11 +10547,11 @@ mod tests {
             PushedNode {
                 start_ms: 0,
                 step_ms: 60_000,
-                steps: vec![
+                answer: crate::value::NodeAnswer::Steps(vec![
                     vec![pushed_sample("user", 0, 10.0)],
                     vec![],
                     vec![pushed_sample("user", 120_000, 30.0)],
-                ],
+                ]),
                 annotations: Annotations::new(),
             },
         );
@@ -10597,20 +10600,22 @@ mod tests {
         PushedNode {
             start_ms,
             step_ms,
-            steps: values
-                .iter()
-                .enumerate()
-                .map(|(k, v)| {
-                    vec![InstantSample {
-                        labels: Labels::new(Vec::<(String, String)>::new()),
-                        metric_name: None,
-                        drop_name: true,
-                        t_ms: start_ms + k as i64 * step_ms,
-                        v: *v,
-                        h: None,
-                    }]
-                })
-                .collect(),
+            answer: crate::value::NodeAnswer::Steps(
+                values
+                    .iter()
+                    .enumerate()
+                    .map(|(k, v)| {
+                        vec![InstantSample {
+                            labels: Labels::new(Vec::<(String, String)>::new()),
+                            metric_name: None,
+                            drop_name: true,
+                            t_ms: start_ms + k as i64 * step_ms,
+                            v: *v,
+                            h: None,
+                        }]
+                    })
+                    .collect(),
+            ),
             annotations: Annotations::new(),
         }
     }
@@ -10726,7 +10731,9 @@ mod tests {
             PushedNode {
                 start_ms: 1_000,
                 step_ms: 1,
-                steps: vec![vec![pushed_sample("user", 1_000, 1.0)]],
+                answer: crate::value::NodeAnswer::Steps(vec![vec![pushed_sample(
+                    "user", 1_000, 1.0,
+                )]]),
                 annotations: Annotations::new(),
             },
         );
@@ -10755,7 +10762,7 @@ mod tests {
             PushedNode {
                 start_ms: 0,
                 step_ms: 1,
-                steps: vec![vec![pushed_sample("user", 0, 1.0)]],
+                answer: crate::value::NodeAnswer::Steps(vec![vec![pushed_sample("user", 0, 1.0)]]),
                 annotations,
             },
         );
@@ -12315,14 +12322,14 @@ mod tests {
                         )
                         .expect("aggregate");
                         assert_eq!(
-                            sf_vector_bits(&node.steps[k]),
+                            sf_vector_bits(&node.vectors()[k]),
                             sf_vector_bits(&want),
                             "{q}: step {t}"
                         );
                         t += p.step_ms;
                         k += 1;
                     }
-                    assert_eq!(node.steps.len(), k, "{q}: one vector per step");
+                    assert_eq!(node.vectors().len(), k, "{q}: one vector per step");
                 }
             }
         }
@@ -12464,7 +12471,7 @@ mod tests {
                 PushedNode {
                     start_ms: 20_000,
                     step_ms: 1_000,
-                    steps,
+                    answer: crate::value::NodeAnswer::Steps(steps),
                     annotations: Annotations::new(),
                 },
             );

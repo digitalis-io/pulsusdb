@@ -995,7 +995,7 @@ async fn keyed(client: &ChClient, c: &Case, end: i64, sql: &str) -> Result<Vec<A
     };
     match range_rows_node(&push, rows, true, &CancelToken::never()).map_err(|e| format!("{e:?}"))? {
         RangeOutcome::Node(node) => {
-            for step in &node.steps {
+            for step in &node.vectors() {
                 for s in step {
                     out.push(AggRow {
                         gid: s.labels.0.to_vec(),
