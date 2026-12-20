@@ -301,7 +301,7 @@ async fn every_series_read_returns_the_seeded_series_with_their_labels() {
     let mut swept = BTreeSet::new();
     for name in corpus.keys() {
         match cache.resolve_labelled(&no_tenant(), name, &[], window) {
-            LabelledResolution::Series(series) => {
+            LabelledResolution::Series { pairs: series, .. } => {
                 for (fp, labels) in series {
                     swept.insert((name.clone(), fp, pairs(&labels)));
                 }
@@ -467,7 +467,7 @@ async fn every_series_read_returns_the_seeded_series_with_their_labels() {
         .expect("seed an activity row with no label row");
     cache.refresh().await.expect("refresh");
     match cache.resolve_labelled(&no_tenant(), "orphan", &[], window) {
-        LabelledResolution::Series(series) => {
+        LabelledResolution::Series { pairs: series, .. } => {
             assert!(series.is_empty(), "the sweep returned {series:?}")
         }
         other => panic!("the warm cache must answer, got {other:?}"),

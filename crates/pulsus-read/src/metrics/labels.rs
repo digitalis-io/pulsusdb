@@ -202,7 +202,14 @@ pub enum Resolution {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LabelledResolution {
     /// Sorted by fingerprint, fully answered from the current snapshot.
-    Series(Vec<(Fingerprint, LabelSet)>),
+    /// `whole`: the matchers selected every series the snapshot holds for
+    /// the metric (issue #989 part W). A raw read names a list in place of
+    /// its lookup only then: a list that leaves out some of a metric's IDs
+    /// makes every shard read the granules where they sit.
+    Series {
+        pairs: Vec<(Fingerprint, LabelSet)>,
+        whole: bool,
+    },
     /// Identical contract to [`Resolution::SqlFallback`].
     SqlFallback { sql: String, reason: FallbackReason },
 }
@@ -1034,7 +1041,10 @@ pub(crate) fn resolve_labelled_over(
 
     matched.sort_unstable_by_key(|(fp, _)| *fp);
     metrics.hits_total.fetch_add(1, Ordering::Relaxed);
-    LabelledResolution::Series(matched)
+    LabelledResolution::Series {
+        whole: selected.len() == snapshot.metric_len(metric_name),
+        pairs: matched,
+    }
 }
 
 /// The resident label cache: one [`LabelIndex`] and compiled-regex cache
@@ -3186,7 +3196,7 @@ mod tests {
             1,
         );
         match resolve_labelled(&snap, &config(), "up", &[], window(0, 1_000)) {
-            LabelledResolution::Series(series) => {
+            LabelledResolution::Series { pairs: series, .. } => {
                 assert_eq!(series.len(), 2);
                 // Sorted by fingerprint (10, 20).
                 assert_eq!(series[0].0, Fingerprint::from_raw(10));
@@ -3215,7 +3225,7 @@ mod tests {
             value: "api".to_string(),
         };
         match resolve_labelled(&snap, &config(), "up", &[m], window(0, 1_000)) {
-            LabelledResolution::Series(series) => {
+            LabelledResolution::Series { pairs: series, .. } => {
                 assert_eq!(
                     series,
                     vec![(Fingerprint::from_raw(1), labels(&[("job", "api")]))]
@@ -3257,7 +3267,7 @@ mod tests {
     fn resolve_labelled_an_unknown_metric_name_is_an_empty_series_not_a_fallback() {
         let snap = snapshot(vec![], 0, BASE_SWEEP_MS, 1);
         match resolve_labelled(&snap, &config(), "unknown_metric", &[], window(0, 1_000)) {
-            LabelledResolution::Series(series) => assert!(series.is_empty()),
+            LabelledResolution::Series { pairs: series, .. } => assert!(series.is_empty()),
             other => panic!("expected empty Series, got {other:?}"),
         }
     }
@@ -3333,7 +3343,7 @@ mod tests {
         );
         let labelled = resolve_labelled(&snap, &cfg, "http_requests_total", &[m], window(0, 1_000));
         match (plain, labelled) {
-            (Resolution::Fingerprints(fps), LabelledResolution::Series(series)) => {
+            (Resolution::Fingerprints(fps), LabelledResolution::Series { pairs: series, .. }) => {
                 let labelled_fps: Vec<Fingerprint> = series.iter().map(|(fp, _)| *fp).collect();
                 assert_eq!(fps, labelled_fps);
             }
@@ -4089,7 +4099,7 @@ mod tests {
         let previewed =
             cache.resolve_labelled_in(Access::Preview, &t, "m", &[re("a|x")], window(0, 1_000));
         match previewed {
-            LabelledResolution::Series(pairs) => {
+            LabelledResolution::Series { pairs, .. } => {
                 assert_eq!(pairs, vec![(a, labels(&[("job", "a")]))])
             }
             other => panic!("the preview answers in process: {other:?}"),
@@ -4099,10 +4109,127 @@ mod tests {
         let served =
             cache.resolve_labelled_in(Access::Serve, &t, "m", &[re("b|y")], window(0, 1_000));
         match served {
-            LabelledResolution::Series(pairs) => {
+            LabelledResolution::Series { pairs, .. } => {
                 assert_eq!(pairs, vec![(b, labels(&[("job", "b")]))])
             }
             other => panic!("the served read answers in process: {other:?}"),
+        }
+    }
+
+    /// **TW-1** (issue #989 part W): `whole` is true exactly when the
+    /// matchers select every series the tenant's index holds for the
+    /// metric. The same query and the same pairs differ by tenant when the
+    /// tenants hold different series; another metric's series never count.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tw1_whole_is_the_tenants_whole_cached_metric() {
+        use crate::metrics::pass_failure_tests::{cache_config, stub_client};
+        use crate::metrics::stub_server::{Mode, StubServer};
+
+        let stub = StubServer::start(Mode::Code(60));
+        let cache = LabelCache::new(stub_client(&[&stub]).await, cache_config());
+        let default = Tenant::from_header(None, false).expect("the default tenant");
+        let t2 = tenant_named("t2");
+        let fp = Fingerprint::from_raw;
+        *cache.tenant_cache(&default).write_index() = snapshot(
+            vec![
+                ("m", fp(1), &[("i", "a"), ("job", "x")]),
+                ("m", fp(2), &[("i", "b"), ("job", "x")]),
+                ("n", fp(9), &[("i", "a"), ("job", "x")]),
+            ],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        *cache.tenant_cache(&t2).write_index() = snapshot(
+            vec![
+                ("m", fp(1), &[("i", "a"), ("job", "x")]),
+                ("m", fp(2), &[("i", "b"), ("job", "x")]),
+                ("m", fp(3), &[("i", "c"), ("job", "y")]),
+            ],
+            0,
+            BASE_SWEEP_MS,
+            1,
+        );
+        let m = |key: &str, op: MatchOp, value: &str| LabelMatcher {
+            key: key.to_string(),
+            op,
+            value: value.to_string(),
+        };
+        let a = (fp(1), labels(&[("i", "a"), ("job", "x")]));
+        let b = (fp(2), labels(&[("i", "b"), ("job", "x")]));
+        let c = (fp(3), labels(&[("i", "c"), ("job", "y")]));
+        // (tenant, metric, matchers, pairs, whole)
+        type Row<'r> = (
+            &'r Tenant,
+            &'r str,
+            Vec<LabelMatcher>,
+            Vec<(Fingerprint, LabelSet)>,
+            bool,
+        );
+        let rows: Vec<Row<'_>> = vec![
+            (&default, "m", vec![], vec![a.clone(), b.clone()], true),
+            (
+                &t2,
+                "m",
+                vec![],
+                vec![a.clone(), b.clone(), c.clone()],
+                true,
+            ),
+            (
+                &default,
+                "m",
+                vec![m("job", MatchOp::Eq, "x")],
+                vec![a.clone(), b.clone()],
+                true,
+            ),
+            (
+                &t2,
+                "m",
+                vec![m("job", MatchOp::Eq, "x")],
+                vec![a.clone(), b.clone()],
+                false,
+            ),
+            (
+                &default,
+                "m",
+                vec![m("i", MatchOp::Re, "a|c")],
+                vec![a.clone()],
+                false,
+            ),
+            (
+                &t2,
+                "m",
+                vec![m("i", MatchOp::Re, "a|c")],
+                vec![a.clone(), c.clone()],
+                false,
+            ),
+            (
+                &default,
+                "m",
+                vec![m("i", MatchOp::Eq, "none")],
+                vec![],
+                false,
+            ),
+            (&t2, "m", vec![m("i", MatchOp::Eq, "none")], vec![], false),
+            (&default, "absent", vec![], vec![], true),
+            (&t2, "absent", vec![], vec![], true),
+        ];
+        for (tenant, metric, matchers, want_pairs, want_whole) in rows {
+            let got = cache.resolve_labelled_in(
+                Access::Serve,
+                tenant,
+                metric,
+                &matchers,
+                window(0, 1_000),
+            );
+            assert_eq!(
+                got,
+                LabelledResolution::Series {
+                    pairs: want_pairs,
+                    whole: want_whole,
+                },
+                "TW-1 {tenant:?} {metric} {matchers:?}"
+            );
         }
     }
 }
