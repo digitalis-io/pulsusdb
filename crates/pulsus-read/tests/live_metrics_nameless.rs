@@ -1181,9 +1181,9 @@ async fn p6b_pushed_aggregates_over_the_cap() {
 }
 
 /// **P5c (issue #904 part 6): the rows charged are today's**: a pushed
-/// node is charged its runs; one today's threshold declines (fewer than two
-/// series a group) is charged its raw samples, as today's raw read was
-/// (addendum 4). Each answers at its count and refuses one below, in one
+/// node is charged its runs, one unit a run, whatever its series per
+/// group (issue #989 step P4a-2: no node is declined for few series a
+/// group). Each answers at its count and refuses one below, in one
 /// statement; a declined node's charge equals the unpushed read's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6c_charges_are_todays() {
@@ -1215,13 +1215,11 @@ async fn p6c_charges_are_todays() {
         step_ms: MINUTE_MS,
         peer_view: None,
     };
-    let n = rows_in(every.clone(), t - 5 * MINUTE_MS).await;
-    let k = rows_in(every, range.start_ms - 5 * MINUTE_MS).await;
-    let n1 = rows_in(vec![p6_fingerprint(5)], t - 5 * MINUTE_MS).await;
+    let n = rows_in(every, t - 5 * MINUTE_MS).await;
     assert_eq!(n, 55, "the instant's raw rows");
     for (query, p, answers, series, declined) in [
-        (r#"count by (s) ({job="p6"})"#, fx.instant(), n, 11, true),
-        (r#"count by (s) ({job="p6"})"#, range.clone(), k, 11, true),
+        (r#"count by (s) ({job="p6"})"#, fx.instant(), 11, 11, false),
+        (r#"count by (s) ({job="p6"})"#, range.clone(), 11, 11, false),
         (r#"count by (grp) ({job="p6"})"#, fx.instant(), 2, 2, false),
         (
             r#"sum by (grp) (rate({job="p6", s=~"[0-9]"}[5m]))"#,
@@ -1230,7 +1228,7 @@ async fn p6c_charges_are_todays() {
             2,
             false,
         ),
-        (r#"count({job="p6",s="5"})"#, fx.instant(), n1, 1, true),
+        (r#"count({job="p6",s="5"})"#, fx.instant(), 1, 1, false),
     ] {
         for cap in [answers, answers - 1] {
             // A declined node is charged as the unpushed read is; a pushed

@@ -158,7 +158,10 @@ pub enum PqlShape {
     /// one group's answer does not change (issue #549). Set by
     /// [`seed_relation`] only for a selector whose grouped push was
     /// taken.
-    GroupedRuns,
+    GroupedRuns {
+        /// The pushed `Aggregate` node's `self_pos`.
+        node: usize,
+    },
 }
 
 impl Shape for PqlShape {}
@@ -207,7 +210,8 @@ pub enum NodeKind {
     HistogramQuantiles,
     HistogramAccessor(HistogramAccessorFn),
     HistogramFraction,
-    Aggregate(AggOp, Option<Grouping>),
+    /// The operator, its grouping, and the node's `self_pos`.
+    Aggregate(AggOp, Option<Grouping>, usize),
     CountValues,
     Binary(BinOp),
     SetOp(SetOp),
@@ -258,7 +262,7 @@ impl Lang for Pql {
                 | NodeKind::HistogramQuantiles
                 | NodeKind::HistogramAccessor(_)
                 | NodeKind::HistogramFraction
-                | NodeKind::Aggregate(_, _)
+                | NodeKind::Aggregate(_, _, _)
                 | NodeKind::CountValues
                 | NodeKind::Binary(_)
                 | NodeKind::SetOp(_)
@@ -302,7 +306,7 @@ impl Lang for Pql {
     /// what keeps the wire field absent from every plan but that one.
     fn also_reads(rel: &Relation<Pql>) -> Vec<SourceRef> {
         match rel.shape {
-            PqlShape::GroupedRuns => vec![METRIC_HIST_SAMPLES],
+            PqlShape::GroupedRuns { .. } => vec![METRIC_HIST_SAMPLES],
             PqlShape::Samples => Vec::new(),
         }
     }
@@ -345,26 +349,19 @@ impl Lower<Pql> for SelectLower {
 }
 
 impl Lower<Pql> for NodeLower {
-    /// One link lowers, and only over rows the grouped statement
-    /// produced: `min`/`max`/`count`/`group`, when the relation's shape
-    /// is [`PqlShape::GroupedRuns`] (issue #549). Every other link — and
-    /// those four over ordinary sample rows — is `NotYetLowered`.
-    ///
-    /// **The shape is the condition, not the operator.** Reading only the
-    /// operator would claim a lowering for `max by (status) (m)` on every
-    /// route, including the one where the push declined on the threshold
-    /// and the engine still does the reduction.
+    /// One link lowers: the `Aggregate` node the grouped statement was
+    /// sent for, when the relation's shape is [`PqlShape::GroupedRuns`]
+    /// naming it (issue #549; issue #989 step P4a). Every other link — an
+    /// outer aggregate over the pushed one included — is `NotYetLowered`.
+    /// Which operators push is `GroupedOp::of`'s decision, not this one's.
     ///
     /// None of the rest is `Never`: every candidate — `stddev`/`stdvar`,
     /// the binary-operator tree — is unwritten rather than unwritable,
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
     fn capability(&self, s: &PqlLink, rel: &Relation<Pql>) -> Capability {
-        if rel.shape == PqlShape::GroupedRuns
-            && let PqlLink::Node(NodeKind::Aggregate(
-                AggOp::Min | AggOp::Max | AggOp::Count | AggOp::Group,
-                _,
-            )) = s
+        if let PqlShape::GroupedRuns { .. } = rel.shape
+            && let PqlLink::Node(NodeKind::Aggregate(_, _, _)) = s
         {
             return Capability::Yes;
         }
@@ -988,7 +985,12 @@ fn node_kind(e: &PlanExpr) -> Option<NodeKind> {
         PlanExpr::HistogramQuantiles { .. } => NodeKind::HistogramQuantiles,
         PlanExpr::HistogramAccessor { func, .. } => NodeKind::HistogramAccessor(*func),
         PlanExpr::HistogramFraction { .. } => NodeKind::HistogramFraction,
-        PlanExpr::Aggregate { op, grouping, .. } => NodeKind::Aggregate(*op, grouping.clone()),
+        PlanExpr::Aggregate {
+            op,
+            grouping,
+            self_pos,
+            ..
+        } => NodeKind::Aggregate(*op, grouping.clone(), *self_pos),
         PlanExpr::CountValues { .. } => NodeKind::CountValues,
         PlanExpr::Binary { op, .. } => NodeKind::Binary(*op),
         PlanExpr::SetOp { op, .. } => NodeKind::SetOp(*op),
@@ -1043,7 +1045,7 @@ fn stage_name(link: &PqlLink) -> String {
                 format!("HistogramAccessor({})", histogram_accessor_name(*f))
             }
             NodeKind::HistogramFraction => "HistogramFraction".to_string(),
-            NodeKind::Aggregate(op, _) => format!("Aggregate({})", agg_op_name(*op)),
+            NodeKind::Aggregate(op, _, _) => format!("Aggregate({})", agg_op_name(*op)),
             NodeKind::CountValues => "CountValues".to_string(),
             NodeKind::Binary(op) => format!("Binary({})", bin_op_name(*op)),
             NodeKind::SetOp(op) => format!("SetOp({})", set_op_name(*op)),
@@ -1360,7 +1362,7 @@ mod tests {
             NodeKind::HistogramQuantiles,
             NodeKind::HistogramAccessor(HistogramAccessorFn::Count),
             NodeKind::HistogramFraction,
-            NodeKind::Aggregate(AggOp::Max, None),
+            NodeKind::Aggregate(AggOp::Max, None, 0),
             NodeKind::CountValues,
             NodeKind::Binary(BinOp::Mul),
             NodeKind::SetOp(SetOp::And),
@@ -1439,6 +1441,53 @@ mod tests {
         );
     }
 
+    /// **T-P4a-12**: only the pushed node's link lowers. `count(max by (i)
+    /// (m))` with the `max` node pushed: `max` lowered, the outer `count`
+    /// residual; and `capability` names no operator.
+    #[test]
+    fn t_p4a_12_only_the_pushed_node_lowers() {
+        let links = |q: &str| -> Vec<(String, String)> {
+            let shapes = rendered_plan(q);
+            let v = serde_json::to_value(&shapes[0]).expect("serialize");
+            v["links"]
+                .as_array()
+                .expect("links")
+                .iter()
+                .map(|l| {
+                    (
+                        l["stage"].as_str().expect("stage").to_string(),
+                        l["how"].as_str().expect("how").to_string(),
+                    )
+                })
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            links("count(max by (i) (m))"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Aggregate(max)", "lowered"),
+                pair("Aggregate(count)", "residual"),
+            ]
+        );
+        assert_eq!(
+            links("max by (i) (m)"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Aggregate(max)", "lowered")
+            ]
+        );
+        let src = include_str!("compile.rs");
+        let at = src
+            .find("    fn capability(&self, s: &PqlLink")
+            .expect("capability");
+        let end = src[at..]
+            .find("Capability::No(BlockReason::NotYetLowered)")
+            .expect("its end");
+        let body = &src[at..at + end];
+        assert!(!body.contains("AggOp::"), "{body}");
+    }
+
     /// The plan shapes for `query`, with each selector's seed shape taken
     /// from `grouped::pushed_nodes` — the same decision `exec` takes, so a
     /// change to the eligibility rule reaches these literals.
@@ -1446,15 +1495,16 @@ mod tests {
         let plan = planned(query);
         // Shape B is what reads as runs; a shape-A node (issue #579)
         // records the sample read, as `exec` does.
-        let runs: Vec<SelectorId> =
+        let runs: Vec<(SelectorId, usize)> =
             crate::metrics::grouped::pushed_nodes(&plan, &plan_params(), true)
                 .into_iter()
                 .filter(|n| matches!(n.kind, crate::metrics::grouped::PushKind::Instant(_)))
-                .map(|n| n.selector())
+                .map(|n| (n.selector(), n.self_pos))
                 .collect();
         let mut reads = SelectorReads::empty();
         for (i, _) in plan.selectors.iter().enumerate() {
-            let pushed = runs.contains(&i);
+            let node = runs.iter().find(|(s, _)| *s == i).map(|(_, n)| *n);
+            let pushed = node.is_some();
             reads.push(SelectorRead {
                 selector: i,
                 pred: if pushed {
@@ -1465,8 +1515,8 @@ mod tests {
                 } else {
                     pred("http_requests_total")
                 },
-                shape: if pushed {
-                    PqlShape::GroupedRuns
+                shape: if let Some(node) = node {
+                    PqlShape::GroupedRuns { node }
                 } else {
                     PqlShape::Samples
                 },

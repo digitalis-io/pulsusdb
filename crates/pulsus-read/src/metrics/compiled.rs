@@ -442,7 +442,7 @@ impl MetricsEngine {
 
     /// The clock a compile reads.
     fn now_ms(&self) -> i64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(n) = self.fixed_now_ms {
             return n;
         }
@@ -979,14 +979,12 @@ pub(crate) mod tests {
         "metrics/route.rs: step_ms: l.width,",
     ];
     /// U2-10 (d): the compile path's lines that read a point count on 0fbee739.
-    /// Step 4.2: `render_node` reads the grid from its `NodePlan`. Step 5.1:
-    /// statement R's runs carry the grid's point count in their charge rule,
-    /// set in `stage_mem_push`; step 6.3a: bound by `render::grouped_by_mem`.
+    /// Step 4.2: `render_node` reads the grid from its `NodePlan`. Issue
+    /// #989 step P4a: statement R's charge rule carries no point count.
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
         "metrics/exec.rs: node.grid().points > 1",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
-        "metrics/render/mod.rs: grid_n: grid.points,",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];
 }

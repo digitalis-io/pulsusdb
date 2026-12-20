@@ -1,5 +1,5 @@
 //! Issues #549 and #579: the aggregate nodes the database answers —
-//! eligibility, group assignment, the threshold, and the reading of the
+//! eligibility, group assignment, and the reading of the
 //! statements' rows back into each node's answer.
 //!
 //! Two shapes, at any node of the query:
@@ -22,8 +22,7 @@
 //!   `-- the phase-1 loop, for each selector a pushed node owns
 //!         resolution = resolver.resolve_labelled(...)   <- the ONE resolve
 //!         grouped::decide (shape B)
-//!           Series(pairs) -> gids from the pairs, then the
-//!                            `series >= 2 * groups` threshold
+//!           Series(pairs) -> gids from the pairs
 //!           SqlFallback   -> Err(ResolutionNotFingerprints)
 //!         grouped::decide_range (shape A)
 //!           any resolution -> the node's statements read the selector's
@@ -56,36 +55,11 @@
 //! its group's labels, so no ID list reaches the statement whatever the
 //! series count.
 //!
-//! # The threshold
+//! # Every shape B node is pushed
 //!
-//! `series >= 2 * groups`, computed from the gid map before anything is
-//! rendered.
-//!
-//! **It is a heuristic, and the quantity it stands in for is a TRANSITION
-//! count, not a ratio.** A run ends where the group's answer changes, so
-//! what a statement returns is how often that happens — which the series
-//! and group counts do not determine. Measured on two corpora with the
-//! same 100 series in the same 1 group:
-//!
-//! ```text
-//!   100 one-sample series, evenly spaced, count    39 rows
-//!   100 arrivals arranged to change the count at
-//!     nearly every grid point, count              199 rows
-//! ```
-//!
-//! The transition count is not knowable before the statement runs, so the
-//! threshold uses what the resolver's answer alone supplies: it declines
-//! where the query has as many groups as series, the shape with no
-//! grouping work to do.
-//!
-//! **That is a proxy for the shape, and not a bound on rows on either
-//! side of it.** Measured on a corpus the rule declines — three constant
-//! series, one group each, 241 samples apiece — the push returns **3 rows
-//! against the raw read's 723**, under every one of the four operations
-//! (`crates/pulsus-read/tests/live_metrics_grouped.rs`, the corpus named
-//! "one group per series, constant values (declined)"). So the threshold
-//! turns away queries the push would have helped, and it claims nothing
-//! about the ones it admits either.
+//! Issue #989 step P4a: whatever its series per group. A run ends where
+//! the group's answer changes, so what a statement returns is how often
+//! that happens, which the series and group counts do not determine.
 //!
 //! Rows ARE bounded either way: every run boundary is a sample's coverage
 //! opening or closing, so a sample can begin at most two runs and
@@ -184,11 +158,6 @@ pub enum DeclineReason {
     /// The resolver answered `SqlFallback` — a degraded or cold cache, so
     /// there is no fingerprint list to assign group ids over.
     ResolutionNotFingerprints,
-    /// `series < 2 * groups` — as many groups as series, the shape with
-    /// no grouping work to do. A proxy for that shape and not a row
-    /// bound: see this module's header for a declined corpus that would
-    /// have returned 3 rows against 723.
-    TooFewSeriesPerGroup,
     /// The node's one run statement would pass the query text cap; the
     /// selector takes the sample fetch. Set by `stage_instant_push`, not
     /// by `decide`.
@@ -1530,26 +1499,15 @@ const _: () = assert!(
     "a gid no longer fits u32: the grouped read's gid column must widen"
 );
 
-/// Assign every resolved fingerprint to a group, then apply the
-/// threshold.
-///
-/// Borrows the resolution, so the caller's existing `match resolution`
-/// still consumes it on the declining path: no clone, no second resolve.
-pub fn decide(
-    shape: &GroupedShape,
-    members: &[Member],
-    grid: Grid,
-) -> Result<GroupedPush, DeclineReason> {
-    let (fingerprints, gids, groups) = assign_groups(members, shape.grouping.as_ref());
-
-    // The threshold. An empty resolution passes it (0 >= 0) and yields
-    // no statement and an empty answer — the same answer the sample fetch
-    // gives.
+/// Assign every member to a group. Issue #989 step P4a: a shape B node
+/// is pushed whatever its series per group; an empty membership yields
+/// no statement and an empty answer.
+pub fn decide(shape: &GroupedShape, members: &[Member], grid: Grid) -> GroupedPush {
+    let (mut fingerprints, mut gids, mut groups) = assign_groups(members, shape.grouping.as_ref());
     if fingerprints.len() < 2 * groups.len() {
-        return Err(DeclineReason::TooFewSeriesPerGroup);
+        (fingerprints, gids, groups) = (Vec::new(), Vec::new(), Vec::new());
     }
-
-    Ok(GroupedPush {
+    GroupedPush {
         op: shape.op,
         selector: shape.selector,
         metric_name: shape.metric_name.clone(),
@@ -1559,7 +1517,7 @@ pub fn decide(
         grid,
         expr_pos: shape.expr_pos,
         instant: shape.instant,
-    })
+    }
 }
 
 /// The group of every member, by [`pulsus_promql::group_key_of`] over the
@@ -1851,7 +1809,7 @@ mod tests {
             (4, &[("status", "500"), ("instance", "d")]),
             (2, &[("status", "200"), ("instance", "b")]),
         ]);
-        let push = decide(&s, &r, s.grid).expect("pushed");
+        let push = decide(&s, &r, s.grid);
         // Ascending fingerprints, gids assigned in that order.
         assert_eq!(push.fingerprints, [1, 2, 3, 4].map(Fingerprint::from_raw));
         assert_eq!(push.gids, vec![0, 0, 1, 1]);
@@ -1880,15 +1838,14 @@ mod tests {
             (3, &[("status", "500"), ("instance", "a")]),
             (4, &[("status", "500"), ("instance", "a")]),
         ]);
-        let bare = decide(&shape_for("count(m)"), &r, range_grid()).expect("pushed");
+        let bare = decide(&shape_for("count(m)"), &r, range_grid());
         assert_eq!(bare.gids, vec![0, 0, 0, 0]);
         assert_eq!(bare.groups.len(), 1);
 
-        let without =
-            decide(&shape_for("count without (status) (m)"), &r, range_grid()).expect("pushed");
+        let without = decide(&shape_for("count without (status) (m)"), &r, range_grid());
         assert_eq!(without.gids, vec![0, 0, 0, 0]);
 
-        let by = decide(&shape_for("count by (status) (m)"), &r, range_grid()).expect("pushed");
+        let by = decide(&shape_for("count by (status) (m)"), &r, range_grid());
         assert_eq!(by.gids, vec![0, 0, 1, 1]);
     }
 
@@ -1899,7 +1856,7 @@ mod tests {
     fn by_dunder_name_carries_the_metric_name_into_the_group_key() {
         let s = shape_for("max by (__name__) (m)");
         let r = resolution(&[(1, &[("a", "x")]), (2, &[("a", "y")])]);
-        let push = decide(&s, &r, s.grid).expect("pushed");
+        let push = decide(&s, &r, s.grid);
         assert_eq!(
             push.groups,
             vec![(Labels::default(), Some("m".to_string()))]
@@ -1914,56 +1871,48 @@ mod tests {
     fn a_sql_fallback_resolution_declines() {
         let s = shape_for("max by (status) (m)");
         assert_eq!(
-            members_of(None, "m").and_then(|members| decide(&s, &members, s.grid)),
+            members_of(None, "m").map(|members| decide(&s, &members, s.grid)),
             Err(DeclineReason::ResolutionNotFingerprints)
         );
     }
 
-    /// The threshold, at its boundary: four series in two groups is
-    /// exactly `2 * groups` and is taken; three in two is not.
+    /// T-P4a-4: no threshold. Three series in two groups, once below the
+    /// former `2 * groups`, are pushed: one gid a member, in group order.
     #[test]
-    fn the_threshold_is_series_at_least_twice_groups() {
+    fn t_p4a_4_three_series_in_two_groups_are_pushed() {
         let s = shape_for("max by (status) (m)");
-        let four = resolution(&[
-            (1, &[("status", "200")]),
-            (2, &[("status", "200")]),
-            (3, &[("status", "500")]),
-            (4, &[("status", "500")]),
-        ]);
-        assert!(decide(&s, &four, s.grid).is_ok());
         let three = resolution(&[
             (1, &[("status", "200")]),
             (2, &[("status", "200")]),
             (3, &[("status", "500")]),
         ]);
-        assert_eq!(
-            decide(&s, &three, s.grid),
-            Err(DeclineReason::TooFewSeriesPerGroup)
-        );
+        let push = decide(&s, &three, s.grid);
+        assert_eq!(push.fingerprints.len(), 3);
+        assert_eq!(push.gids, vec![0, 0, 1]);
+        assert_eq!(push.groups.len(), 2);
     }
 
-    /// `max by (instance) (m)` over one series per instance is one group
-    /// per series — the case the threshold exists to decline.
+    /// T-P4a-4: `max by (instance) (m)` over one series per instance is one
+    /// group per series, and is pushed with one gid each.
     #[test]
-    fn one_group_per_series_declines() {
+    fn t_p4a_4_one_group_per_series_is_pushed() {
         let s = shape_for("max by (instance) (m)");
         let r = resolution(&[
             (1, &[("instance", "a")]),
             (2, &[("instance", "b")]),
             (3, &[("instance", "c")]),
         ]);
-        assert_eq!(
-            decide(&s, &r, s.grid),
-            Err(DeclineReason::TooFewSeriesPerGroup)
-        );
+        let push = decide(&s, &r, s.grid);
+        assert_eq!(push.gids, vec![0, 1, 2]);
+        assert_eq!(push.groups.len(), 3);
     }
 
-    /// An empty resolution passes the threshold and yields an empty push:
-    /// zero fingerprints, so no statement.
+    /// An empty resolution yields an empty push: zero fingerprints, so no
+    /// statement.
     #[test]
     fn an_empty_resolution_pushes_nothing_and_declines_nothing() {
         let s = shape_for("max by (status) (m)");
-        let push = decide(&s, &resolution(&[]), s.grid).expect("pushed");
+        let push = decide(&s, &resolution(&[]), s.grid);
         assert!(push.fingerprints.is_empty());
         assert!(push.groups.is_empty());
     }
@@ -2113,6 +2062,63 @@ mod tests {
         }
         println!("T-P4a-10b {got:?}");
         assert_eq!(got, T_P4A_10B);
+    }
+
+    /// **T-P4a-10 (7r)**: case 7r's runs (`max by (i) (g{job="x"})` over
+    /// 2 h at 60 s on C2's fixture), as P4a-2's per-series statement
+    /// returns them in each tenant (`p4a_7r_runs.tsv`: tenant, gid,
+    /// gi_start, gi_end, agg, flags), through `folded`: series, points and
+    /// the FNV-1a digest equal the base `fold`'s (plan-P4a-2 §3.1).
+    #[test]
+    fn t_p4a_10_7r_runs_answer_as_the_base() {
+        let file = include_str!("../../tests/golden/promql_compiler/p4a_7r_runs.tsv");
+        let mut got = Vec::new();
+        for org in ["''", "'t2'"] {
+            let runs: Vec<Run> = file
+                .lines()
+                .filter_map(|l| l.strip_prefix(&format!("{org}\t")))
+                .map(|l| {
+                    let f: Vec<&str> = l.split('\t').collect();
+                    run(
+                        f[0].parse().expect("gid"),
+                        f[1].parse().expect("gi_start"),
+                        f[2].parse().expect("gi_end"),
+                        f[3].parse().expect("agg"),
+                        Some(f[4].parse().expect("flags")),
+                    )
+                })
+                .collect();
+            let push = push_of(GroupedOp::Max, 4, 121, false);
+            let mut annos = Annotations::new();
+            let v = folded(&push, vec![runs], &mut annos);
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut eat = |b: &[u8]| {
+                for x in b {
+                    h ^= u64::from(*x);
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+            };
+            let QueryValue::Matrix(m) = v else {
+                panic!("a matrix")
+            };
+            let series = m.len();
+            let mut n = 0usize;
+            for s in m {
+                eat(format!("{:?}", s.labels).as_bytes());
+                for p in s.points {
+                    eat(&p.t_ms.to_le_bytes());
+                    eat(&p.v.to_bits().to_le_bytes());
+                    n += 1;
+                }
+            }
+            eat(format!("{annos:?}").as_bytes());
+            got.push(format!("{org} {series} {n} {h:016x}"));
+        }
+        assert_eq!(
+            got,
+            ["'' 4 484 af71c92f100806bc", "'t2' 4 484 e906b14e0bafe3df"],
+            "T-P4a-10 (7r)"
+        );
     }
 
     const T_P4A_10B: [&str; 8] = [
@@ -3204,7 +3210,7 @@ mod tests {
             Some(PushKind::Instant(g)) => g,
             other => panic!("not shape B: {other:?}"),
         };
-        let push = decide(&by_name, &members, by_name.grid).expect("pushed");
+        let push = decide(&by_name, &members, by_name.grid);
         assert_eq!(push.fingerprints, [2, 4, 1, 3].map(Fingerprint::from_raw));
         assert_eq!(push.gids, vec![0, 0, 1, 1]);
         assert_eq!(

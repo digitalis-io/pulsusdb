@@ -5719,8 +5719,9 @@ a word on a public surface that no code can produce.
 **The condition is the SHAPE of the rows, not the operator.** `Aggregate` lowers only when the
 relation it is asked against carries `PqlShape::GroupedRuns` — which `seed_relation` sets only for a
 selector whose push was taken. Reading the operator alone would claim a lowering for
-`max by (status) (m)` on every route, including the one where the push declined on the threshold and
-the engine still does the reduction. So the explain surface changes exactly when the statement
+`max by (status) (m)` on every route, including the one where the push declined on a cold label
+cache and the engine still does the reduction. The shape also names the node it was sent for
+(`GroupedRuns { node }`), so an outer aggregate over the pushed one stays residual. So the explain surface changes exactly when the statement
 changes, and a query that is eligible but declines has an unchanged plan.
 
 Every variant named in the first column is declared in
@@ -5746,7 +5747,7 @@ address in any case.
 | `HistogramQuantiles` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramAccessor` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramFraction` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
-| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for `min`/`max`/`count`/`group` when the relation's shape is `GroupedRuns`; `NotYetLowered` for every other operator and for those four over ordinary sample rows | **none — the identity** | `Yes` on `GroupedRuns`, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers, because the chain then has no residual link. **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL (issue #549) |
+| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for the node the grouped statement was sent for, when the relation's shape is `GroupedRuns { node }` naming it; `NotYetLowered` for every other link, an outer aggregate over the pushed one included | **none — the identity** | `Yes` on `GroupedRuns`, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers, because the chain then has no residual link. **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL (issue #549) |
 | `CountValues` | `Series` → `Series` grouped | as `Aggregate`, and its parameter is an injected LABEL name | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `Binary` | `Series` × `Series` → `Series` | **a tree, not a chain.** A left fold cannot represent two operands; when both operands bear entries the link is on no chain at all, and when one does it is on that entry's | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `SetOp` | `Series` × `Series` → `Series` | as `Binary` | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
