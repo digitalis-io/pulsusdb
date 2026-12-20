@@ -1503,10 +1503,7 @@ const _: () = assert!(
 /// is pushed whatever its series per group; an empty membership yields
 /// no statement and an empty answer.
 pub fn decide(shape: &GroupedShape, members: &[Member], grid: Grid) -> GroupedPush {
-    let (mut fingerprints, mut gids, mut groups) = assign_groups(members, shape.grouping.as_ref());
-    if fingerprints.len() < 2 * groups.len() {
-        (fingerprints, gids, groups) = (Vec::new(), Vec::new(), Vec::new());
-    }
+    let (fingerprints, gids, groups) = assign_groups(members, shape.grouping.as_ref());
     GroupedPush {
         op: shape.op,
         selector: shape.selector,

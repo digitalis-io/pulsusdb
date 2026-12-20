@@ -360,8 +360,9 @@ impl Lower<Pql> for NodeLower {
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
     fn capability(&self, s: &PqlLink, rel: &Relation<Pql>) -> Capability {
-        if let PqlShape::GroupedRuns { .. } = rel.shape
-            && let PqlLink::Node(NodeKind::Aggregate(_, _, _)) = s
+        if let PqlShape::GroupedRuns { node } = rel.shape
+            && let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = s
+            && *pos == node
         {
             return Capability::Yes;
         }

@@ -235,7 +235,6 @@ pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
 pub(super) fn mem_runs_class(row: &LabelledPairedRow) -> LabelledClass {
     match row.arm {
         6 => LabelledClass::Sentinel,
-        5 if row.h.first().is_some_and(|x| x.labels == "raw") => LabelledClass::Sentinel,
         5 => LabelledClass::Run,
         _ => LabelledClass::Unexpected,
     }

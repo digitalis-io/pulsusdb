@@ -354,13 +354,7 @@ pub(super) fn choose<'s, 'n>(
                 (Some((node, PushKind::Instant(shape))), None) => {
                     match members_of(series.naming_listed(), name)
                         .map(|members| instant_push(shape, members))
-                        .and_then(|p| {
-                            if p.fingerprints.len() < 2 * p.groups.len() {
-                                Err(DeclineReason::ResolutionNotFingerprints)
-                            } else {
-                                Ok(p)
-                            }
-                        }) {
+                    {
                         Ok(push) => chosen(Shape::Instant { node, push, series }),
                         Err(reason) => Choice {
                             shape: Shape::Plain { series },

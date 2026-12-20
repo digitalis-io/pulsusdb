@@ -180,7 +180,7 @@ impl SelectorSeries<'_> {
 
     /// Issue #989 step P4a: the naming's list, a shape B push's members.
     pub(super) fn naming_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
-        listed(first_answer(self.replaced.get(&self.id), &self.naming))
+        listed(&self.naming)
     }
 
     /// The `info()` cap's input: how many series the first answer lists.

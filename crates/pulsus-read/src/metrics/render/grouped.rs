@@ -605,10 +605,6 @@ pub fn grouped_fetch_by_mem(
         is_instant(grid, lower_excl_ms, upper_incl_ms),
         RunForm::PerPoint,
     );
-    let body = body.replace(
-        "WHERE NOT last.3",
-        "WHERE NOT last.3 OR series_n < 2 * groups_n",
-    );
     let Grid {
         start_ms,
         step_ms,
@@ -620,7 +616,7 @@ pub fn grouped_fetch_by_mem(
          {members}\n\
          SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, \
          toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n\
-         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, if(series_n < 2 * groups_n, 'raw', '')), \
+         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, ''), \
          '{HIST_TUPLE_L}')] AS h\n\
          FROM (\n\
          {body}\n\
