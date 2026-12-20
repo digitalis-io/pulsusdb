@@ -224,17 +224,18 @@ fn engine_config(db: &str) -> MetricsConfig {
 /// correct 57 — 12 series silent for >5m were wrongly still counted). The
 /// `cache_answerable()` fast path is deleted from the product
 /// (`pulsus-promql::plan::QueryPlan`) entirely, not merely narrowed
-/// further — every `count`/`group` query, instant or range, now always
-/// resolves -> fetches `metric_samples` -> evaluates, which is correct by
-/// construction (the evaluator applies the real 5-minute lookback per
-/// step, `pulsus-promql::eval::staleness`).
+/// further — here `count by (job) (up)` reads ClickHouse with the suite's
+/// 5-minute lookback applied: pushed, inside the grouped statement (#989
+/// step P4a-2); push off, by fetching `metric_samples` and evaluating (the
+/// evaluator applies the lookback per step, `pulsus-promql::eval::staleness`).
 ///
 /// This replacement proves exactly the silent-series-must-be-excluded case
 /// the old cache-only path could not: two `job="api"` series, one live and
 /// one silent for far longer than the 5-minute lookback, must count as
-/// `1`, not `2` — and the explain trace must show `sample_fetch` (real
-/// ClickHouse I/O), never a `cache_only` stage (that stage name no longer
-/// exists anywhere in this engine).
+/// `1`, not `2`, on both routes: pushed, the explain trace shows
+/// `grouped_fetch` (since #989 step P4a-2 a `count` is pushed whatever its
+/// series per group); push off, `sample_fetch`. Never a `cache_only` stage
+/// (that stage name no longer exists anywhere in this engine).
 #[tokio::test]
 async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
     skip_unless_live!();
@@ -320,7 +321,9 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
     cache.refresh().await.expect("refresh");
     assert!(cache.is_warm());
 
-    let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
+    let push_off_client = ChClient::new(test_config(db))
+        .await
+        .expect("connect (push-off engine client)");
     let expr = parse("count by (job) (up)").expect("parse");
     let params = MetricQueryParams {
         start_ms: recent_bucket,
@@ -328,29 +331,52 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
         step_ms: 0,
         peer_view: None,
     };
-    let (result, _annotations, explain) = engine
-        .query_explained(&no_tenant(), &expr, &params)
-        .await
-        .expect("query_explained");
-    stage(&explain, "sample_fetch");
-    assert!(
-        explain.stages.iter().all(|s| s.name != "cache_only"),
-        "the cache_only stage no longer exists: {:#?}",
-        explain.stages
-    );
-    match result {
-        QueryResult::Vector(mut v) => {
-            v.sort_by(|a, b| a.labels.cmp(&b.labels));
-            assert_eq!(v.len(), 2, "expected two job groups, got {v:?}");
-            assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
-            assert_eq!(
-                v[0].value, 1.0,
-                "fp2 is silent for longer than the lookback and must be excluded"
-            );
-            assert_eq!(v[1].labels, vec![("job".to_string(), "web".to_string())]);
-            assert_eq!(v[1].value, 1.0);
+    // Pushed: the lookback applied in ClickHouse. Push off: the sample read
+    // (the store.rs inventory's window-rendering row) and the evaluator's
+    // lookback. Each must exclude fp2.
+    let engines = [
+        (
+            MetricsEngine::new(engine_client, Arc::clone(&cache), engine_config(db)),
+            "grouped_fetch",
+            "sample_fetch",
+        ),
+        (
+            MetricsEngine::new(push_off_client, Arc::clone(&cache), engine_config(db))
+                .without_push(),
+            "sample_fetch",
+            "grouped_fetch",
+        ),
+    ];
+    for (engine, route, not_route) in engines {
+        let (result, _annotations, explain) = engine
+            .query_explained(&no_tenant(), &expr, &params)
+            .await
+            .expect("query_explained");
+        stage(&explain, route);
+        assert!(
+            explain.stages.iter().all(|s| s.name != not_route),
+            "{route}: no {not_route} stage: {:#?}",
+            explain.stages
+        );
+        assert!(
+            explain.stages.iter().all(|s| s.name != "cache_only"),
+            "the cache_only stage no longer exists: {:#?}",
+            explain.stages
+        );
+        match result {
+            QueryResult::Vector(v) => {
+                assert_eq!(v.len(), 2, "{route}: expected two job groups, got {v:?}");
+                assert_eq!(v[0].labels, vec![("job".to_string(), "api".to_string())]);
+                assert_eq!(
+                    v[0].value.to_bits(),
+                    1.0f64.to_bits(),
+                    "{route}: fp2 is silent for longer than the lookback and must be excluded"
+                );
+                assert_eq!(v[1].labels, vec![("job".to_string(), "web".to_string())]);
+                assert_eq!(v[1].value.to_bits(), 1.0f64.to_bits(), "{route}");
+            }
+            other => panic!("{route}: expected Vector, got {other:?}"),
         }
-        other => panic!("expected Vector, got {other:?}"),
     }
 
     drop_database(&bootstrap, db).await;
@@ -361,8 +387,9 @@ async fn count_by_job_up_is_lookback_correct_and_excludes_a_silent_series() {
 /// carry `__name__` — the label-set propagation seam
 /// (`pulsus_promql::eval` -> `pulsus_read::metrics::exec::exec.rs`'s
 /// `with_metric_name`) exercised through the full fetch+evaluate path,
-/// not just the cache-only fast path the test above covers (which is an
-/// aggregation, `count by (job)`, and correctly has *no* `__name__`).
+/// not just the aggregation the test above covers (`count by (job)`, read
+/// as `grouped_fetch` pushed and `sample_fetch` push off, and correctly
+/// with *no* `__name__`).
 #[tokio::test]
 async fn bare_selector_query_keeps_metric_name_end_to_end() {
     skip_unless_live!();
@@ -807,11 +834,12 @@ async fn count_by_service_up_over_query_range_returns_a_matrix_not_a_vector() {
 /// ratified #31 zero-ClickHouse AC on differential evidence — see
 /// `count_by_job_up_is_lookback_correct_and_excludes_a_silent_series`'s own
 /// doc comment for the underlying bug): now both legs of the identical
-/// selector always take `sample_fetch`, and `cache_only` no longer exists
+/// selector always take `grouped_fetch` (since #989 step P4a-2; before it,
+/// `sample_fetch`), and `cache_only` no longer exists
 /// as an explain stage name anywhere in this engine — this test guards
 /// exactly that routing symmetry.
 #[tokio::test]
-async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
+async fn count_by_service_routes_grouped_fetch_for_both_instant_and_range() {
     skip_unless_live!();
 
     let bootstrap = ChClient::new(test_config("default"))
@@ -875,7 +903,7 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
     let engine = MetricsEngine::new(engine_client, cache, engine_config(db));
     let expr = parse("count by (service) (up)").expect("parse");
 
-    // --- instant leg: sample_fetch, Vector ---
+    // --- instant leg: grouped_fetch, Vector ---
     let instant_params = MetricQueryParams {
         start_ms: t0,
         end_ms: t0,
@@ -886,7 +914,15 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &instant_params)
         .await
         .expect("instant query_explained");
-    stage(&instant_explain, "sample_fetch");
+    stage(&instant_explain, "grouped_fetch");
+    assert!(
+        instant_explain
+            .stages
+            .iter()
+            .all(|s| s.name != "sample_fetch"),
+        "pushed, no sample read: {:#?}",
+        instant_explain.stages
+    );
     assert!(
         instant_explain
             .stages
@@ -898,12 +934,13 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
     match instant_result {
         QueryResult::Vector(v) => {
             assert_eq!(v.len(), 1);
-            assert_eq!(v[0].value, 1.0);
+            assert_eq!(v[0].labels, vec![("service".to_string(), "a".to_string())]);
+            assert_eq!(v[0].value.to_bits(), 1.0f64.to_bits());
         }
         other => panic!("expected Vector for the instant leg, got {other:?}"),
     }
 
-    // --- range leg: sample_fetch, Matrix ---
+    // --- range leg: grouped_fetch, Matrix ---
     let range_params = MetricQueryParams {
         start_ms: t0,
         end_ms: t1,
@@ -914,7 +951,15 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
         .query_explained(&no_tenant(), &expr, &range_params)
         .await
         .expect("range query_explained");
-    stage(&range_explain, "sample_fetch");
+    stage(&range_explain, "grouped_fetch");
+    assert!(
+        range_explain
+            .stages
+            .iter()
+            .all(|s| s.name != "sample_fetch"),
+        "pushed, no sample read: {:#?}",
+        range_explain.stages
+    );
     assert!(
         range_explain.stages.iter().all(|s| s.name != "cache_only"),
         "the cache_only stage no longer exists: {:#?}",
@@ -923,7 +968,10 @@ async fn count_by_service_routes_sample_fetch_for_both_instant_and_range() {
     match range_result {
         QueryResult::Matrix(m) => {
             assert_eq!(m.len(), 1);
-            assert_eq!(m[0].points, vec![(t0, 1.0), (t1, 1.0)]);
+            assert_eq!(m[0].labels, vec![("service".to_string(), "a".to_string())]);
+            let bits: Vec<(i64, u64)> =
+                m[0].points.iter().map(|(t, v)| (*t, v.to_bits())).collect();
+            assert_eq!(bits, vec![(t0, 1.0f64.to_bits()), (t1, 1.0f64.to_bits())]);
         }
         other => panic!("expected Matrix for the range leg, got {other:?}"),
     }

@@ -8390,7 +8390,7 @@ async fn the_cpu_query_sends_groups_not_samples() {
 
 /// Issue #579 part 2, T2: the Series panel over the last 6 h at 15 s sends
 /// only run statements, and fewer than 1,000 rows in all. Without the push
-/// it is the two-statement raw fetch of every sample.
+/// it is the paired raw fetch of every sample.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_series_panel_sends_runs_not_samples() {
     skip_unless_live!();

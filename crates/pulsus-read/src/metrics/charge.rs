@@ -29,8 +29,8 @@ pub(super) enum ChargeRule {
     RoutedRaw,
     /// A keyed level statement: its data and sentinel rows, never a key row.
     KeyedValues,
-    /// Statement R's runs: a pushed node's runs, or a declined one's counts.
-    MemRuns { grid_n: u32 },
+    /// Statement R's runs: one unit a run (issue #989 step P4a).
+    MemRuns,
     /// Statement R's range rows: the data rows, and the histogram count once
     /// the series count shows `0 < n <= cap`, the meter's cap (issue #989
     /// step 6.3a: read through `Limits`, as the statement renders it).
@@ -214,10 +214,8 @@ pub(super) enum LabelledClass {
     Sample,
     /// Arm 6: statement R's sentinel.
     Sentinel,
-    /// Arm 5 at the extra grid index: a declined node's raw sample count.
-    Count(u64),
-    /// Arm 5: a run, charged unless its node was declined (`raw`).
-    Run { charged: bool },
+    /// Arm 5: a run.
+    Run,
     /// Any other row on statement R's route.
     Unexpected,
 }
@@ -232,18 +230,12 @@ pub(super) fn labelled_read_class(row: &LabelledPairedRow) -> LabelledClass {
     }
 }
 
-/// Statement R's row: arm 6 is the sentinel; arm 5 at the extra grid index
-/// `grid_n` is a declined node's raw sample count; any other arm 5 a run,
-/// charged unless its node was declined (`raw`); anything else does not
-/// belong on the route.
-pub(super) fn mem_runs_class(row: &LabelledPairedRow, grid_n: u32) -> LabelledClass {
+/// Statement R's row: arm 6 is the sentinel, arm 5 a run; anything else
+/// does not belong on the route.
+pub(super) fn mem_runs_class(row: &LabelledPairedRow) -> LabelledClass {
     match row.arm {
         6 => LabelledClass::Sentinel,
-        // A count, so whole and non-negative.
-        5 if row.t >> 32 == i64::from(grid_n) => LabelledClass::Count(row.v as u64),
-        5 => LabelledClass::Run {
-            charged: row.h.first().is_none_or(|x| x.labels != "raw"),
-        },
+        5 => LabelledClass::Run,
         _ => LabelledClass::Unexpected,
     }
 }
@@ -262,19 +254,13 @@ impl Metered for LabelledPairedRow {
                 }
                 Ok(class)
             }
-            ChargeRule::MemRuns { grid_n } => {
-                let class = mem_runs_class(self, grid_n);
-                match class {
-                    LabelledClass::Count(n) => {
-                        meter.budget.charge_n(n).map_err(ReadError::QueryTooBroad)?;
-                    }
-                    LabelledClass::Run { charged: true } => {
-                        meter
-                            .budget
-                            .charge_one()
-                            .map_err(ReadError::QueryTooBroad)?;
-                    }
-                    _ => {}
+            ChargeRule::MemRuns => {
+                let class = mem_runs_class(self);
+                if class == LabelledClass::Run {
+                    meter
+                        .budget
+                        .charge_one()
+                        .map_err(ReadError::QueryTooBroad)?;
                 }
                 Ok(class)
             }
@@ -718,7 +704,7 @@ mod tests {
             });
             for (i, l) in lines.iter().enumerate() {
                 let t = l.trim();
-                if (t.contains("charge_one(") || t.contains("charge_n(")) && !within(&owners, i) {
+                if t.contains("charge_one(") && !within(&owners, i) {
                     failures.push(format!("(b) {name}: `{t}`"));
                 }
             }
@@ -942,7 +928,8 @@ mod tests {
                 (IdCount(9), 0)
             ]
         );
-        // Statement R's runs.
+        // Statement R's runs (T-P4a-6): one unit a run, whatever its
+        // index or marker.
         let rows = vec![
             labelled(6, 3, 2.0, Some("[]")),
             labelled(5, 10 << 32, 7.0, Some("")),
@@ -950,13 +937,8 @@ mod tests {
             labelled(5, 1 << 32, 1.0, Some("")),
         ];
         assert_eq!(
-            takes(ChargeRule::MemRuns { grid_n: 10 }, &rows),
-            vec![
-                (Sentinel, 0),
-                (Count(7), 7),
-                (Run { charged: false }, 0),
-                (Run { charged: true }, 1)
-            ]
+            takes(ChargeRule::MemRuns, &rows),
+            vec![(Sentinel, 0), (Run, 1), (Run, 1), (Run, 1)]
         );
         // The routed read, and the read again raw by `Again::charge()`.
         let rows = vec![

@@ -185,6 +185,11 @@ impl SelectorSeries<'_> {
         listed(&self.naming).map(<[_]>::len)
     }
 
+    /// Issue #989 step P4a: the naming's list, a shape B push's members.
+    pub(super) fn naming_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
+        listed(&self.naming)
+    }
+
     /// The `info()` cap's input: how many series the first answer lists.
     /// An `info()` selector keeps its lookup inside (`split`), so its first
     /// answer is its naming.
@@ -194,11 +199,6 @@ impl SelectorSeries<'_> {
             "an info() selector is never replaced"
         );
         listed(&self.naming).map(<[_]>::len)
-    }
-
-    /// The first answer's list: what the grouped instant read is judged on.
-    pub(super) fn basis_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
-        listed(first_answer(self.replaced.get(&self.id), &self.naming))
     }
 
     /// What the selector's explain stage says.
@@ -926,11 +926,12 @@ mod tests {
     }
 
     /// The accessors of a selector's series, as its consumers call them.
-    const ACCESSORS: [&str; 4] = [
+    const ACCESSORS: [&str; 5] = [
         "info_first_answer_len(",
         ".note(",
         "basis_listed(",
         "naming_listed_len(",
+        "naming_listed(",
     ];
 
     /// **S3-8 (U3-2)**: each consumer of a selector's series reads one
@@ -962,7 +963,7 @@ mod tests {
                 "fn basis_listed(&self, id: SelectorId)",
                 &["first_answer(", "listed("][..],
             ),
-            ("fn basis_listed(&self)", &["first_answer(", "listed("][..]),
+            ("fn naming_listed(", &["listed("][..]),
             ("fn naming_listed_len(", &["listed("][..]),
             ("fn info_first_answer_len(", &["listed("][..]),
             ("fn note(", &["first_answer("][..]),
@@ -1032,7 +1033,7 @@ mod tests {
             (
                 "grouped instant",
                 find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
-                "basis_listed(",
+                "naming_listed(",
             ),
             (
                 "level side",

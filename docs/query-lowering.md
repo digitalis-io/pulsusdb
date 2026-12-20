@@ -5670,7 +5670,7 @@ renumbering the two that are already anchored.
 **This section is read from source and carries no measurement.** PromQL's chain model is
 [#548](https://github.com/digitalis-io/pulsusdb/issues/548)'s, and it changes **no statement**: the
 chain is built from the planner's own tree, only when `X-Pulsus-Explain: 1` is set, and every link
-above the source is residual. What it buys is that the piece which writes SQL from it is reviewable
+above the source is residual but the aggregate a grouped statement was sent for (below). What it buys is that the piece which writes SQL from it is reviewable
 as SQL rather than as SQL-and-model at once.
 
 **The chain rule**, stated in `crates/pulsus-read/src/metrics/compile.rs`'s module doc in the same
@@ -5688,8 +5688,8 @@ The chain a PromQL request lowers is one per entry, innermost first:
 Select(i) -> Node -> Node -> ... -> Node
    |          \_____ the nodes whose entry set is exactly {i} _____/
    |
-   the selector's OWN read, which is TWO statements: the float read and
-   its complementary histogram read, one SQL part each
+   the selector's OWN read, the ordinary paired read: TWO reads in one statement, the float
+   read and its complementary histogram read, one SQL part each (a grouped read is one part)
 ```
 
 The planner's tree has **29** `PlanExpr` variants and they decompose without remainder:
@@ -5719,9 +5719,10 @@ a word on a public surface that no code can produce.
 **The condition is the SHAPE of the rows, not the operator.** `Aggregate` lowers only when the
 relation it is asked against carries `PqlShape::GroupedRuns` — which `seed_relation` sets only for a
 selector whose push was taken. Reading the operator alone would claim a lowering for
-`max by (status) (m)` on every route, including the one where the push declined on the threshold and
-the engine still does the reduction. So the explain surface changes exactly when the statement
-changes, and a query that is eligible but declines has an unchanged plan.
+`max by (status) (m)` on every route, including one where the push declined (no list named the
+series, say) and the engine still does the reduction. The shape also names the node it was sent for
+(`GroupedRuns { node }`), so an outer aggregate over the pushed one stays residual. So the explain surface changes when the statement
+changes or the pushed node does, and a query that is eligible but declines has an unchanged plan.
 
 Every variant named in the first column is declared in
 `crates/pulsus-promql/src/plan.rs`; the variant name is the pointer rather than a line number,
@@ -5731,7 +5732,7 @@ address in any case.
 
 | link | accepts → produces | precondition to lower | residual state effect | disposition | continuation |
 |---|---|---|---|---|---|
-| `Selector` → `PqlLink::Select(i)` | — → `Samples`, or → `GroupedRuns` when the push was taken | none; the seed **is** the statements the shipped builders render, so it always emits | **none — the identity.** The seed is always applied, so there is no residual case, and the row asserts that rather than leaving the exemption silent | **always lowers**, `Fidelity::Wider`: `SelectorSpec::fetch_window` subtracts one lookback unconditionally, so the evaluator MUST re-apply | *none* — the entry's two statements are this plan's two SQL parts, the second cut `Cut::DisjointSources`; a **pushed** selector is ONE part, named for the float sample table, with an additive `also_reads` naming the histogram table it unions inside the same statement, no cut, and no engine part |
+| `Selector` → `PqlLink::Select(i)` | — → `Samples`, or → `GroupedRuns` when a grouped push was taken (a pushed rate keeps `Samples`) | none; the seed **is** the statements the shipped builders render, so it always emits | **none — the identity.** The seed is always applied, so there is no residual case, and the row asserts that rather than leaving the exemption silent | **always lowers**, `Fidelity::Wider`: `SelectorSpec::fetch_window` subtracts one lookback unconditionally, so the evaluator MUST re-apply | *none* — the entry's two source leaves are this plan's two SQL parts (one paired statement on the ordinary fetch), the second cut `Cut::DisjointSources`; a selector read by a grouped statement (`GroupedRuns { node }`) is ONE part, named for the float sample table, with an additive `also_reads` naming the histogram table it unions inside the same statement, no cut, and no engine part unless a later link stays residual (an outer aggregate over the pushed one) |
 | `RangeVector` | `Samples` → `Samples` | none today | **none — the identity**: no label name is in the column set, so nothing to rewrite | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `RangeFn` | `Samples` → `Series` | none today: the per-step grid has no SQL form written | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `OverTime` | `Samples` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
@@ -5746,7 +5747,7 @@ address in any case.
 | `HistogramQuantiles` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramAccessor` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `HistogramFraction` | `Series` → `Series` | none today | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
-| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for `min`/`max`/`count`/`group` when the relation's shape is `GroupedRuns`; `NotYetLowered` for every other operator and for those four over ordinary sample rows | **none — the identity** | `Yes` on `GroupedRuns`, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers, because the chain then has no residual link. **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL (issue #549) |
+| `Aggregate` | `Series` → `Series` grouped, or `GroupedRuns` → `GroupedRuns` | **lowers** for the node the grouped statement was sent for, when the relation's shape is `GroupedRuns { node }` naming it; `NotYetLowered` for every other link, an outer aggregate over the pushed one included | **none — the identity** | `Yes` on `GroupedRuns { node }` naming this link, else residual `No(NotYetLowered)` | *none*: the engine part when residual, and **no engine part at all** when it lowers and no later link is residual (an outer aggregate over it keeps the engine part). **A pushed aggregate is not a plain `GROUP BY` over the fetched rows** — the source is `Wider`, so the statement produces the per-step grid itself, from each sample's coverage interval, and the group key never enters the SQL when the read is given group IDs (issue #549); the label-index read sets it in the statement |
 | `CountValues` | `Series` → `Series` grouped | as `Aggregate`, and its parameter is an injected LABEL name | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `Binary` | `Series` × `Series` → `Series` | **a tree, not a chain.** A left fold cannot represent two operands; when both operands bear entries the link is on no chain at all, and when one does it is on that entry's | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
 | `SetOp` | `Series` × `Series` → `Series` | as `Binary` | **none — the identity** | residual, `No(NotYetLowered)` | *none*: the engine part |
@@ -5789,7 +5790,7 @@ sentence above.
 | not represented | why, and who owes it |
 |---|---|
 | **Label names in the column set.** `ColSet` holds the statement's columns (`fingerprint`, `unix_milli`, `value`), and a PromQL group key is a *label*, which is not a column. | So every residual effect above is the identity and no link may lower against a label name. The piece that lowers `by (l)` must first decide how a label enters the column set — an `OpenSource` over the resolved fingerprint-to-labels map is the candidate — and it cannot be done by half. |
-| **The chunk driver.** A selector resolving to more than `CHUNK_THRESHOLD` = 500 fingerprints sends one statement per chunk per table (`crates/pulsus-read/src/metrics/render/sample.rs`); 1,200 fingerprints is 3 + 3. The plan says `issue: once`. | The core attaches a chunk driver only to a *seeded* part, and this seed is a fingerprint set our own cache resolved, not a value an earlier statement produced. Owed by whichever piece first needs the count to be right. |
+| **The chunk driver.** A selector resolving to more than `CHUNK_THRESHOLD` = 500 fingerprints sends one paired statement per chunk when one statement would pass the text cap (`crates/pulsus-read/src/metrics/render/sample.rs`); 1,200 fingerprints is then 3. The plan says `issue: once`. | The core attaches a chunk driver only to a *seeded* part, and this seed is a fingerprint set our own cache resolved, not a value an earlier statement produced. Owed by whichever piece first needs the count to be right. |
 | **The second and later chunks' predicate.** The `Pred` leaf carries the FIRST chunk's fingerprint list. | The rule the explain surface already follows for stage SQL. Same owner as the chunk driver. |
 | **The `info()` cardinality probe.** On the degraded-cache path an `info()` selector sends a `LIMIT`-bounded probe before the fetch. | It is a guard, not part of the answer, and not a part. No piece owes it until a plan drives execution. |
 | **The histogram branch's projection.** `plan_of` clones one relation per branch and only the predicate and the source differ, so both parts carry the float read's three projected columns rather than the histogram read's fifteen. | Invisible today: `PlanShape` has no projection key. Owed by the first piece that renders a statement from the relation. |

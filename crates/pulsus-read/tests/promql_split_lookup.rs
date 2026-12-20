@@ -318,11 +318,13 @@ async fn statement_one_is_not_charged_to_the_sample_cap() {
     exec(&admin, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }
 
-/// **L3.** `count(c)` over a split selector is the raw read, charged by
-/// its 3 samples: at a cap of 3 it answers in two statements, at 2 it is
-/// refused. A grouped read would charge its runs, not the samples.
+/// **L3.** `count(c)` over a split selector is pushed over the lookup's
+/// list (#989 step P4a-2) and charged a unit a run it sends: the count runs
+/// 1, 2, 3, 2, 1 over the grid, five runs, against today's three samples. At
+/// a cap of 5 it answers in two statements, the second the grouped read; at
+/// 4 it is refused.
 #[tokio::test]
-async fn count_over_a_split_selector_is_charged_by_its_samples() {
+async fn count_over_a_split_selector_is_charged_by_its_runs() {
     skip_unless_live!();
     let db = &pulsus_testkit::test_db("pulsus_read_it_promql_split_lookup_l3");
     let (admin, t) = fixture(db).await;
@@ -351,22 +353,35 @@ async fn count_over_a_split_selector_is_charged_by_its_samples() {
             .collect(),
     )];
     let c = comment(db, "l3_at");
-    let e = engine(db, &c, 3).await;
+    let e = engine(db, &c, 5).await;
     let got = ask(&e, "", "count(c)", &p)
         .await
-        .unwrap_or_else(|err| panic!("at 3: {err:?}"));
+        .unwrap_or_else(|err| panic!("at 5: {err:?}"));
     assert_eq!(exact(&got), want);
-    assert_eq!(initiating(&admin, &c).await.len(), 2, "at 3");
-    let e = engine(db, &comment(db, "l3_below"), 2).await;
+    // Oldest first: the lookup, then the grouped read over its list.
+    let sent = initiating(&admin, &c).await;
+    assert_eq!(sent.len(), 2, "at 5: {sent:#?}");
+    assert!(
+        sent[0].contains("FROM metric_labels") && !sent[0].contains("AS gids"),
+        "at 5, the lookup first: {sent:#?}"
+    );
+    assert!(
+        sent[1].contains("'Array(UInt128)') AS fps")
+            && sent[1].contains("AS gids")
+            && sent[1].contains("fingerprint IN fps")
+            && !sent[1].contains("toUInt8(3) AS arm"),
+        "at 5, the grouped read second: {sent:#?}"
+    );
+    let e = engine(db, &comment(db, "l3_below"), 4).await;
     let got = ask(&e, "", "count(c)", &p).await;
     assert!(
         matches!(
             got,
-            Err(ReadError::QueryTooBroad(
-                TooBroadReason::MetricSamples { .. }
-            ))
+            Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
+                cap: 4
+            }))
         ),
-        "at 2: {got:?}"
+        "at 4: {got:?}"
     );
     exec(&admin, &format!("DROP DATABASE IF EXISTS {db}")).await;
 }

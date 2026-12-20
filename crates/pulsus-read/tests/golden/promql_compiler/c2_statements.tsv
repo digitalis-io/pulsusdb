@@ -1102,7 +1102,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "grouped_fetch",
-            sql: "7b3efac5ca0b\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
+            sql: "6bf7cc88a9ab\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
             note: None,
         },
     ],
@@ -1159,7 +1159,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-7b3efac5ca0b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+6bf7cc88a9ab	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 6	tenant 't2': count({job="x"})
 -- explain
 PlanExplain {
@@ -1172,7 +1172,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "grouped_fetch",
-            sql: "1314c4ffc100\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
+            sql: "15e47e9e3908\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl",
             note: None,
         },
     ],
@@ -1229,7 +1229,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-1314c4ffc100	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+15e47e9e3908	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,   (SELECT tupl	["'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
 === case 7	tenant '': max by (i) (g{job="x"})
 -- explain
 PlanExplain {
@@ -1241,15 +1241,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "grouped_push",
-            sql: "6525607a9050\tdeclined: TooFewSeriesPerGroup",
-            note: Some(
-                "issue #549: this selector takes the sample fetch below",
-            ),
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "160c680c91d6\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
+            name: "grouped_fetch",
+            sql: "92148ab414c8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
             note: None,
         },
     ],
@@ -1267,41 +1260,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                        ],
                     },
                 ),
             ],
@@ -1318,13 +1283,13 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(max)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1334,7 +1299,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-160c680c91d6	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["''", "''"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+92148ab414c8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["''", "''"]	max_memory_usage=8589934592
 === case 7	tenant 't2': max by (i) (g{job="x"})
 -- explain
 PlanExplain {
@@ -1346,15 +1311,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "grouped_push",
-            sql: "6525607a9050\tdeclined: TooFewSeriesPerGroup",
-            note: Some(
-                "issue #549: this selector takes the sample fetch below",
-            ),
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "03394ba81784\t(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?",
+            name: "grouped_fetch",
+            sql: "f04c1ba8aa32\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'",
             note: None,
         },
     ],
@@ -1372,41 +1330,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                        ],
                     },
                 ),
             ],
@@ -1423,13 +1353,13 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(max)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1439,7 +1369,7 @@ PlanExplain {
     fetch_started: true,
 }
 -- statements 1
-03394ba81784	(SELECT toUInt8(0) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], '?	["'t2'", "'t2'"]	max_memory_usage=8589934592,max_replica_delay_for_distributed_queries=5
+f04c1ba8aa32	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS lookback,      CAST(['?'	["'t2'", "'t2'"]	max_memory_usage=8589934592
 === case 7b	tenant '': max by (job) (g{job="x"})
 -- explain
 PlanExplain {

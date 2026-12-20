@@ -194,7 +194,7 @@ async fn uncovered_queries_take_todays_route() {
     });
     let h = harness(&db, t, &fx).await;
     let day = h.day(60_000);
-    let cases: [(&str, &str, MetricQueryParams); 6] = [
+    let cases: [(&str, &str, MetricQueryParams); 5] = [
         (
             "F1",
             "stddev by (mode) (rate(node_cpu_seconds_total[5m]))",
@@ -220,7 +220,6 @@ async fn uncovered_queries_take_todays_route() {
             "sum(rate(mixed_counter_total[5m]))",
             h.ten_minutes(15_000),
         ),
-        ("F7", "max by (cpu, mode) (node_cpu_seconds_total)", day),
     ];
     let want = [
         "Aggregation",
@@ -228,7 +227,6 @@ async fn uncovered_queries_take_todays_route() {
         "Selector",
         "NameGrouping",
         "HistogramSamples",
-        "TooFewSeriesPerGroup",
     ];
     for ((f, q, p), reason) in cases.iter().zip(want) {
         let (a, b) = h.both(q, p).await;
@@ -251,6 +249,26 @@ async fn uncovered_queries_take_todays_route() {
         assert!(
             declines.iter().any(|d| d.contains(reason)),
             "{f} {q}: the pushed engine's explain names no {reason} decline: {:?}",
+            a.stages
+        );
+    }
+    // Issue #989 step P4a-2 (T-P4a-7): F7, one series a group, is pushed
+    // whatever its series per group, and answers as the push-off read.
+    {
+        let q = "max by (cpu, mode) (node_cpu_seconds_total)";
+        let (a, b) = h.both(q, &day).await;
+        assert_eq!(a.answer, b.answer, "F7 {q}: the answers differ");
+        assert_eq!(
+            a.annotations, b.annotations,
+            "F7 {q}: the annotations differ"
+        );
+        assert!(
+            a.stages.iter().any(|(name, _)| name == "grouped_fetch")
+                && !a
+                    .stages
+                    .iter()
+                    .any(|(_, sql)| sql.starts_with("declined: ")),
+            "F7 {q}: not pushed: {:?}",
             a.stages
         );
     }
@@ -519,9 +537,9 @@ async fn multi_name_histograms_fall_back() {
     h.finish().await;
 }
 
-/// T9: a multi-name node the threshold declines takes today's route: one
-/// resolution, today's fetch, the same answer; a cold cache answers
-/// today's error.
+/// T9: a multi-name node of one series a group is pushed (issue #989 step
+/// P4a-2, T-P4a-7): one resolution, its runs read, the same answer; a cold
+/// cache answers today's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_name_declines_keep_todays_route() {
     skip_unless_live!();
@@ -534,10 +552,12 @@ async fn multi_name_declines_keep_todays_route() {
     let (a, b) = h.both(q, &p).await;
     assert_eq!(a.answer, b.answer, "{q}: the answers differ");
     assert!(
-        a.stages
-            .iter()
-            .any(|(name, sql)| name == "grouped_push" && sql == "declined: TooFewSeriesPerGroup"),
-        "{q}: {:?}",
+        a.stages.iter().any(|(name, _)| name == "grouped_fetch")
+            && !a
+                .stages
+                .iter()
+                .any(|(_, sql)| sql.starts_with("declined: ")),
+        "{q}: not read by runs: {:?}",
         a.stages
     );
     assert_eq!(
@@ -549,14 +569,6 @@ async fn multi_name_declines_keep_todays_route() {
         "{q}: one resolution: {:?}",
         a.stages
     );
-    let statements = |r: &Routed| -> Vec<(String, String)> {
-        r.stages
-            .iter()
-            .filter(|(name, _)| name != "grouped_push" && name != "pushed_aggregate")
-            .cloned()
-            .collect()
-    };
-    assert_eq!(statements(&a), statements(&b), "{q}: today's statements");
 
     let cold = Arc::new(LabelCache::new(
         ChClient::new(test_config(&db)).await.expect("connect"),

@@ -521,7 +521,6 @@ fn the_grouped_statement_in_schemas_md_is_the_one_the_builder_renders() {
         "`min`, `max`, `count` and `group`",
         "group key never enters the SQL",
         "`pushed_rows <= 2 * raw_rows`",
-        "series >= 2 * groups",
     ] {
         assert!(
             schemas.contains(needle),

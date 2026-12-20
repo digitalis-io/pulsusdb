@@ -41,9 +41,8 @@ pub(in crate::metrics) enum Forms {
 }
 
 /// The four facts in one word: the shape (bit 0), the charge rule's tag
-/// (bits 1–4, 0 for none) and `MemRuns`' grid (bits 8–39), the forms (bit
-/// 40 for two, three bits a form at 41–43 and 44–46), and the label
-/// source (bits 47–48).
+/// (bits 1–4, 0 for none), the forms (bit 40 for two, three bits a form at
+/// 41–43 and 44–46), and the label source (bits 47–48).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Facts(u64);
 
@@ -61,16 +60,16 @@ impl Facts {
             ReadShape::Series => 1,
             _ => 0,
         };
-        let (tag, grid) = match charge {
-            None => (0, 0),
-            Some(ChargeRule::Every) => (1, 0),
-            Some(ChargeRule::SampleArms) => (2, 0),
-            Some(ChargeRule::Routed) => (3, 0),
-            Some(ChargeRule::RoutedRaw) => (4, 0),
-            Some(ChargeRule::KeyedValues) => (5, 0),
-            Some(ChargeRule::MemRuns { grid_n }) => (6, u64::from(grid_n)),
-            Some(ChargeRule::RangeSentinels) => (7, 0),
-            Some(ChargeRule::PerCopy) => (8, 0),
+        let tag: u64 = match charge {
+            None => 0,
+            Some(ChargeRule::Every) => 1,
+            Some(ChargeRule::SampleArms) => 2,
+            Some(ChargeRule::Routed) => 3,
+            Some(ChargeRule::RoutedRaw) => 4,
+            Some(ChargeRule::KeyedValues) => 5,
+            Some(ChargeRule::MemRuns) => 6,
+            Some(ChargeRule::RangeSentinels) => 7,
+            Some(ChargeRule::PerCopy) => 8,
         };
         let form = |f: Form| match f {
             Form::Inline => 0,
@@ -90,7 +89,7 @@ impl Facts {
             LabelSource::Groups => 2,
             LabelSource::PerRead => 3,
         };
-        Facts(shape | (tag << 1) | (grid << 8) | (forms << 40) | (labels << 47))
+        Facts(shape | (tag << 1) | (forms << 40) | (labels << 47))
     }
 
     fn shape(self) -> ReadShape {
@@ -109,9 +108,7 @@ impl Facts {
             3 => ChargeRule::Routed,
             4 => ChargeRule::RoutedRaw,
             5 => ChargeRule::KeyedValues,
-            6 => ChargeRule::MemRuns {
-                grid_n: ((self.0 >> 8) & 0xffff_ffff) as u32,
-            },
+            6 => ChargeRule::MemRuns,
             7 => ChargeRule::RangeSentinels,
             _ => ChargeRule::PerCopy,
         })
@@ -542,9 +539,7 @@ pub(in crate::metrics) fn grouped_by_mem(
             sql,
             one(
                 ReadShape::Series,
-                ChargeRule::MemRuns {
-                    grid_n: grid.points,
-                },
+                ChargeRule::MemRuns,
                 Form::Tuple,
                 LabelSource::Rows,
             ),
@@ -1050,12 +1045,7 @@ mod tests {
                 GroupedOp::Max,
                 9,
             ),
-            (
-                Series,
-                Some(ChargeRule::MemRuns { grid_n: 5 }),
-                one(Tuple),
-                Rows,
-            ),
+            (Series, Some(ChargeRule::MemRuns), one(Tuple), Rows),
             grouped::grouped_fetch_by_mem(
                 &t,
                 "s",
@@ -2350,8 +2340,7 @@ mod tests {
             Some(ChargeRule::Routed),
             Some(ChargeRule::RoutedRaw),
             Some(ChargeRule::KeyedValues),
-            Some(ChargeRule::MemRuns { grid_n: 0 }),
-            Some(ChargeRule::MemRuns { grid_n: u32::MAX }),
+            Some(ChargeRule::MemRuns),
             Some(sentinels()),
             Some(ChargeRule::PerCopy),
         ];

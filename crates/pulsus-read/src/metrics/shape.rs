@@ -311,13 +311,8 @@ pub(super) fn choose<'s, 'n>(
         Taken::Groups(groups) if groups.names_len() == 0 => chosen(Shape::Empty),
         Taken::Groups(groups) => match candidates.owner(id).map(|node| (node, &node.kind)) {
             Some((node, PushKind::Instant(shape))) => {
-                match instant_push(shape, members_of_groups(groups.groups())) {
-                    Ok(push) => chosen(Shape::GroupsInstant { node, push, groups }),
-                    Err(reason) => Choice {
-                        shape: Shape::FanOut(groups),
-                        declined: Some(reason),
-                    },
-                }
+                let push = instant_push(shape, members_of_groups(groups.groups()));
+                chosen(Shape::GroupsInstant { node, push, groups })
             }
             Some((node, PushKind::Range(shape))) => chosen(Shape::GroupsRange {
                 node,
@@ -354,11 +349,11 @@ pub(super) fn choose<'s, 'n>(
                 // Issue #18 part B: a routed selector is never pushed below
                 // a grouped instant read.
                 (_, Some(route)) => chosen(Shape::Routed { route, series }),
-                // Issue #980 part 2: a split selector is judged on its first
-                // answer, so the grouped read declines as before the lookup.
+                // Issue #989 step P4a: the members are the naming's list, a
+                // split lookup's list included.
                 (Some((node, PushKind::Instant(shape))), None) => {
-                    match members_of(series.basis_listed(), name)
-                        .and_then(|members| instant_push(shape, members))
+                    match members_of(series.naming_listed(), name)
+                        .map(|members| instant_push(shape, members))
                     {
                         Ok(push) => chosen(Shape::Instant { node, push, series }),
                         Err(reason) => Choice {
@@ -387,10 +382,7 @@ pub(super) fn choose<'s, 'n>(
 
 /// Issues #549 and #579: a grouped instant read over `members`, or why it
 /// is declined.
-fn instant_push(
-    shape: &GroupedShape,
-    members: Vec<super::grouped::Member>,
-) -> Result<GroupedPush, DeclineReason> {
+fn instant_push(shape: &GroupedShape, members: Vec<super::grouped::Member>) -> GroupedPush {
     super::grouped::decide(shape, &members, shape.grid)
 }
 
