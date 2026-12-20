@@ -473,19 +473,19 @@ c2	12e	len	't2'	-	err 3a50267585b0	0	2	0	-	rollup_lattice,series_resolution,roll
 c2	Sib	default	''	max_samples 9091	ok
 c2	Sib	default	''	max_samples 9092	ok
 c2	Sib	default	''	-	ok	109	3	7	73524b802a0c	rollup_lattice,series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,pushed_aggregate	Lc23b129c294f/8e862e38e2b7,Ld25272e8c297/0a9b57769489,R4c0117182edb/0a9b57769489
-c2	Sib	fixed	''	max_samples 9091	MetricSamples { cap: 9091 }
-c2	Sib	fixed	''	max_samples 9092	MetricSamples { cap: 9092 }
-c2	Sib	fixed	''	-	ok	9180	3	7	73524b802a0c	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece,rollup_piece	L26e0bad716ad/0a9b57769489,L9cbc5a3d9abf/8e862e38e2b7,R4c0117182edb/0a9b57769489
+c2	Sib	under	''	max_samples 9091	MetricSamples { cap: 9091 }
+c2	Sib	under	''	max_samples 9092	MetricSamples { cap: 9092 }
+c2	Sib	under	''	-	ok	9180	3	7	73524b802a0c	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece,rollup_piece	L26e0bad716ad/0a9b57769489,L9cbc5a3d9abf/8e862e38e2b7,R4c0117182edb/0a9b57769489
 c2	Sib	default	't2'	max_samples 9106	ok
 c2	Sib	default	't2'	max_samples 9107	ok
 c2	Sib	default	't2'	-	ok	124	3	8	96c8742f0d18	rollup_lattice,series_resolution,rollup_route,pushed_aggregate,series_resolution,rollup_route,pushed_aggregate	L64cb7c89aebf/8e862e38e2b7,L9e152842be1c/0a9b57769489,Rab324788d8a2/0a9b57769489
-c2	Sib	fixed	't2'	max_samples 9106	MetricSamples { cap: 9106 }
-c2	Sib	fixed	't2'	max_samples 9107	MetricSamples { cap: 9107 }
-c2	Sib	fixed	't2'	-	ok	9210	3	8	96c8742f0d18	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece,rollup_piece	L40c1d1f699c3/8e862e38e2b7,Lf1aeda8e40a0/0a9b57769489,Rab324788d8a2/0a9b57769489
+c2	Sib	under	't2'	max_samples 9106	MetricSamples { cap: 9106 }
+c2	Sib	under	't2'	max_samples 9107	MetricSamples { cap: 9107 }
+c2	Sib	under	't2'	-	ok	9210	3	8	96c8742f0d18	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece,rollup_piece	L40c1d1f699c3/8e862e38e2b7,Lf1aeda8e40a0/0a9b57769489,Rab324788d8a2/0a9b57769489
 c2	SibW	default	''	-	ok	17	1	1	a7795ee19230	rollup_lattice,series_resolution,rollup_route,pushed_aggregate	Ld25272e8c297/0a9b57769489
-c2	SibW	fixed	''	-	ok	9000	1	1	a7795ee19230	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	L26e0bad716ad/0a9b57769489
+c2	SibW	under	''	-	ok	9000	1	1	a7795ee19230	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	L26e0bad716ad/0a9b57769489
 c2	SibW	default	't2'	-	ok	17	1	1	0672d4c5b883	rollup_lattice,series_resolution,rollup_route,pushed_aggregate	L9e152842be1c/0a9b57769489
-c2	SibW	fixed	't2'	-	ok	9000	1	1	0672d4c5b883	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	Lf1aeda8e40a0/0a9b57769489
+c2	SibW	under	't2'	-	ok	9000	1	1	0672d4c5b883	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	Lf1aeda8e40a0/0a9b57769489
 late	late12	default	''	-	ok	182	1	6	d42682f3815f	rollup_lattice,series_resolution,rollup_route,pushed_aggregate	Lc23b129c294f/8e862e38e2b7
 late	late12	len	''	-	ok	180	1	6	d42682f3815f	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	L9cbc5a3d9abf/8e862e38e2b7
 late	late12	one	''	-	ok	210	1	7	8593b42ba9f9	rollup_lattice,series_resolution,rollup_route,pushed_aggregate[declined: StatementTooLarge],rollup_piece	Ld920694fe879/0a9b57769489
