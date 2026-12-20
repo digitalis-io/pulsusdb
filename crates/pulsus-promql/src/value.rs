@@ -416,7 +416,6 @@ pub struct SpanKey {
     pub metric_name: Option<String>,
     pub drop_name: bool,
     /// One past this series' last span in `spans`.
-    #[allow(dead_code)] // TESTS-FIRST STUB: read by `at`, unused until the change.
     end: u32,
 }
 
@@ -440,7 +439,15 @@ impl SpanSeries {
     /// The open series' value at grid index `i`, in ascending `i`. Extends
     /// the last span when `i` follows it with the same bits.
     pub fn point(&mut self, i: u32, v: f64) {
-        // TESTS-FIRST STUB: every point starts a span of its own.
+        let first = self.open.as_ref().map_or(0, |o| o.3) as usize;
+        if self.spans.len() > first
+            && let Some(last) = self.spans.last_mut()
+            && last.end + 1 == i
+            && last.v.to_bits() == v.to_bits()
+        {
+            last.end = i;
+            return;
+        }
         self.spans.push(Span {
             start: i,
             end: i,
@@ -472,7 +479,6 @@ impl SpanSeries {
     /// The vector at grid index `i`. `cursor` holds, per series, the
     /// first span that may cover `i`; it moves forward with `i` and is
     /// found again by binary search when `i` moves back.
-    #[allow(dead_code)] // TESTS-FIRST STUB: unused until the change.
     fn at(&self, i: u32, t_ms: i64, cursor: &mut NodeCursor) -> Vec<InstantSample> {
         if cursor.next.len() != self.series.len() || cursor.last.is_some_and(|l| i < l) {
             let mut from = 0usize;
@@ -537,7 +543,6 @@ impl NodeCursors {
 
 /// A reader's place in one node's spans (see [`PushedNode::vector_at`]).
 #[derive(Debug, Default)]
-#[allow(dead_code)] // TESTS-FIRST STUB: read by `SpanSeries::at`, unused until the change.
 pub struct NodeCursor {
     next: Vec<u32>,
     last: Option<u32>,
@@ -571,10 +576,10 @@ impl PushedNode {
         let i = usize::try_from(offset / self.step_ms).ok()?;
         match &self.answer {
             NodeAnswer::Steps(steps) => steps.get(i).map(|v| v.to_vec()),
-            // TESTS-FIRST STUB: an empty vector, no reading place made.
-            NodeAnswer::Spans(_) => {
-                let _ = cursors;
-                Some(Vec::new())
+            NodeAnswer::Spans(s) => {
+                let i = u32::try_from(i).ok()?;
+                let cursor = cursors.0.entry(self as *const _).or_default();
+                (i < s.points).then(|| s.at(i, t_ms, cursor))
             }
         }
     }
