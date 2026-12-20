@@ -14,7 +14,7 @@
 //!             +------------------+------------------+
 //!             |                                     |
 //!   grouped_push: true                    grouped_push: false
-//!   one statement                         two statements per chunk
+//!   one statement                         one paired statement (chunked past the text cap)
 //!   the answer arrives REDUCED            every sample arrives
 //!   metrics::grouped::instant_node        pulsus_promql::evaluate
 //!             |                                     |
@@ -1110,11 +1110,10 @@ fn row_cases(t: i64) -> Vec<RowCase> {
         });
     }
 
-    // One group per series — the shape `series >= 2 * groups` DECLINES.
-    // It is measured here because the threshold's documentation used to
-    // say the push could not return fewer rows than the raw read on this
-    // shape, and it can: three constant series, each its own group, each
-    // collapsing to a single run.
+    // One group per series, pushed (issue #989 step P4a-2: no node is
+    // declined for few series a group). The bound holds on it: three
+    // constant series, each its own group, each collapsing to a single
+    // run.
     {
         let start = t - 3_600_000;
         let metric = "rows_one_group_per_series";
@@ -1133,7 +1132,7 @@ fn row_cases(t: i64) -> Vec<RowCase> {
             })
             .collect();
         cases.push(RowCase {
-            name: "one group per series, constant values (declined)",
+            name: "one group per series, constant values (pushed)",
             series,
             grid: Grid {
                 start_ms: start,

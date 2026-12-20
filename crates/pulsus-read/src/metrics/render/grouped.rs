@@ -69,7 +69,7 @@
 //! the rule selects the last member, not the extremum, so there is no
 //! `argMinIf` variant.
 //!
-//! # The run statement's group key never enters SQL
+//! # The listed run statement's group key never enters SQL
 //!
 //! (The shape-A statement, [`range_aggregate_fetch`], computes its group
 //! key in the statement instead: issue #579 part 3.)
@@ -79,7 +79,8 @@
 //! already returned, and reaches the statement as a parallel array
 //! (`fps`/`gids`) consumed by `transform`. No label name, no label value
 //! and no `by`/`without` list is rendered, so the three grouping forms
-//! produce **byte-identical text** outside the `gids` array.
+//! produce **byte-identical text** outside the `gids` array within one
+//! [`RunForm`].
 
 use pulsus_model::{FpLiteral, Tenant};
 
@@ -100,7 +101,8 @@ use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
 /// hoped over.
 const STALE_NAN_DECIMAL: u64 = 9_218_868_437_227_405_314;
 
-/// One statement for one fingerprint chunk.
+/// One statement over the whole member list (its caller passes the list
+/// once; past the text cap the push declines).
 ///
 /// `fps` and `gids` are parallel: `gids[i]` is the group id of `fps[i]`.
 /// The caller has already established that the grid arithmetic cannot
@@ -308,7 +310,7 @@ fn cover_end(upper_incl_ms: i64) -> String {
 /// run`, over `fps` and `gids` defined by its caller's `WITH`: issue #549's
 /// text, shared by [`grouped_fetch`] and, issue #904 part 6,
 /// [`grouped_fetch_by_mem`], which passes `cap`: the series cap inside the
-/// `IN` set, and a declined node's raw sample count (addendum 4).
+/// `IN` set (addendum 4).
 /// Also returns the run's flags as the `arm` 5 row carries them.
 ///
 /// Addendum 2 (F3): with `instant` — a one-point grid whose window is
@@ -330,14 +332,11 @@ fn run_body(
     form: RunForm,
 ) -> (String, &'static str) {
     // Addendum 4, `grouped_fetch_by_mem` only (`cap` given): the cap guard
-    // inside the `IN` set, and today's raw count of a node today's
-    // threshold declines (`decl`), at the extra grid index `grid_n`. Every
-    // added term is under `decl`, a constant the analyzer folds.
+    // inside the `IN` set.
     let in_set = match cap {
         Some(cap) => format!("if(series_n <= {cap}, fps, CAST([], 'Array(UInt128)'))"),
         None => "fps".to_string(),
     };
-    let decl = cap.map(|_| "series_n < 2 * groups_n");
     // The four templates differ in exactly these four fragments. Every
     // other character — the union, the coverage arithmetic, the run
     // windowing — is one text for all four.
@@ -381,15 +380,7 @@ fn run_body(
         }
     );
 
-    let agg_projection = match decl {
-        Some(d) => format!("        if({d} AND gi = grid_n, sum(w), {agg_expr}) AS agg{agg_tail}"),
-        None => format!("        {agg_expr} AS agg{agg_tail}"),
-    };
-    // A raw count's row is a run of its own.
-    let new_run = match decl {
-        Some(d) => format!("({d} AND gi = grid_n) OR "),
-        None => String::new(),
-    };
+    let agg_projection = format!("        {agg_expr} AS agg{agg_tail}");
     // F3 reads its window in the table's order (addendum 4).
     let in_order = if instant {
         "\n\x20           ORDER BY fingerprint, ts"
@@ -419,38 +410,22 @@ fn run_body(
         return (per_series_body(&samples, op, upper_incl_ms), flags);
     }
     let coverage = if instant {
-        let (count, index, keep) = match decl {
-            Some(d) => (
-                ", count() AS n".to_string(),
-                format!(
-                    "\n\x20         arrayJoin(if({d}, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), \
-                     [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, \
-                     if(gi = grid_n, n, 0) AS w"
-                ),
-                format!("NOT last.3 OR {d}"),
-            ),
-            None => (
-                String::new(),
-                " toUInt32(0) AS gi".to_string(),
-                "NOT last.3".to_string(),
-            ),
-        };
         format!(
             "\x20     FROM (\n\
              \x20       SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              fingerprint,\n\
-             \x20         last.1 AS v, last.2 AS is_hist,{index}\n\
+             \x20         last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT fingerprint,\n\
              \x20           argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + \
              bitShiftLeft(toUInt128(is_hist), 64)\n\
-             \x20                  + toUInt128(reinterpretAsUInt64(v))) AS last{count}\n\
+             \x20                  + toUInt128(reinterpretAsUInt64(v))) AS last\n\
              \x20         FROM (\n\
              \x20           {samples}\n\
              \x20         )\n\
              \x20         GROUP BY fingerprint\n\
              \x20       )\n\
-             \x20       WHERE {keep}\n\
+             \x20       WHERE NOT last.3\n\
              \x20     )"
         )
     } else {
@@ -463,20 +438,10 @@ fn run_body(
             chart_index("ts", sep),
             chart_index("cover_end", sep)
         );
-        let (index, keep) = match decl {
-            Some(d) => (
-                format!(
-                    "arrayJoin(if({d}, arrayPushBack(if(stale, CAST([], 'Array(UInt32)'), \
-                     {range}), toUInt32(grid_n)), {range})) AS gi, toUInt64(1) AS w"
-                ),
-                format!("NOT stale OR {d}"),
-            ),
-            None => (format!("arrayJoin({range}) AS gi"), "NOT stale".to_string()),
-        };
         format!(
             "\x20     FROM (\n\
              \x20       SELECT gid, fingerprint, v, is_hist,\n\
-             \x20         {index}\n\
+             \x20         arrayJoin({range}) AS gi\n\
              \x20       FROM (\n\
              \x20         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, \
              fingerprint,\n\
@@ -486,7 +451,7 @@ fn run_body(
              \x20           {samples}\n\
              \x20         )\n\
              \x20       )\n\
-             \x20       WHERE {keep}\n\
+             \x20       WHERE NOT stale\n\
              \x20     )",
             cover_end = cover_end(upper_incl_ms),
         )
@@ -500,7 +465,7 @@ fn run_body(
          ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n\
          \x20 FROM (\n\
          \x20   SELECT gid, gi, agg{carried},\n\
-         \x20     toUInt8({new_run}gi != lagInFrame(gi) OVER w + 1{value_term}) AS is_new\n\
+         \x20     toUInt8(gi != lagInFrame(gi) OVER w + 1{value_term}) AS is_new\n\
          \x20   FROM (\n\
          \x20     SELECT gid, gi,\n\
          {agg_projection}\n\
@@ -653,8 +618,8 @@ pub fn grouped_fetch_by_mem(
          {members}\n\
          SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, \
          toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n\
-         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, \
-         if(series_n < 2 * groups_n, 'raw', '')), '{HIST_TUPLE_L}')] AS h\n\
+         \x20 [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], {flags}, ''), \
+         '{HIST_TUPLE_L}')] AS h\n\
          FROM (\n\
          {body}\n\
          )\n\
@@ -3059,7 +3024,7 @@ mod tests {
     /// The grouping form reaches the statement ONLY through the `gids`
     /// array: `by`, `without` and bare render the same text for the same
     /// gid assignment, and two different assignments differ in that one
-    /// line and nowhere else.
+    /// line and nowhere else, within one `RunForm` (here the per-point one).
     #[test]
     fn only_the_gids_array_carries_the_grouping() {
         let a = grouped_fetch(
@@ -4435,43 +4400,86 @@ mod tests {
         }
     }
 
-    /// The name-less statements of [`P4R_OPS`] on P4r's range grid, one
-    /// block an op, each headed `-- <op>`: what `p4r_by_mem.txt` holds.
+    /// The name-less statements of [`P4R_OPS`], each under no grouping,
+    /// `by (i)` and `by (__name__, i)` (the name in the key), on an instant
+    /// grid and on P4r's range grid, one block each, headed `-- <op>
+    /// <grouping> <grid>`: what `p4r_by_mem.txt` holds (T-P4a-5).
     fn p4r_by_mem_text() -> String {
-        let (grid, lo, hi) = p4r_range();
-        P4R_OPS
-            .iter()
-            .map(|op| {
-                let sql = grouped_fetch_by_mem(
-                    &Tenant::from_header(None, false).expect("the empty tenant"),
-                    "metric_samples",
-                    "metric_hist_samples",
-                    "SELECT 2",
-                    "SELECT 1",
-                    None,
-                    false,
-                    grid,
-                    lo,
-                    hi,
-                    *op,
-                    100,
-                );
-                format!("-- {op:?}\n{sql}\n")
-            })
-            .collect()
+        let (range, lo, hi) = p4r_range();
+        let instant = Grid {
+            start_ms: range.start_ms,
+            step_ms: 1,
+            points: 1,
+            lookback_ms: range.lookback_ms,
+        };
+        let grids = [
+            (
+                "instant",
+                instant,
+                range.start_ms - range.lookback_ms,
+                range.start_ms,
+            ),
+            ("range", range, lo, hi),
+        ];
+        let by = |labels: &[&str]| Grouping {
+            without: false,
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+        };
+        let by_i = by(&["i"]);
+        let by_name = by(&["__name__", "i"]);
+        let groupings: [(&str, Option<&Grouping>, bool); 3] = [
+            ("none", None, false),
+            ("by(i)", Some(&by_i), false),
+            ("by(__name__,i)", Some(&by_name), true),
+        ];
+        let mut out = String::new();
+        for op in P4R_OPS {
+            for (gname, grouping, name_in_key) in groupings {
+                for (grid_name, grid, lo, hi) in grids {
+                    let sql = grouped_fetch_by_mem(
+                        &Tenant::from_header(None, false).expect("the empty tenant"),
+                        "metric_samples",
+                        "metric_hist_samples",
+                        "SELECT 2",
+                        "SELECT 1",
+                        grouping,
+                        name_in_key,
+                        grid,
+                        lo,
+                        hi,
+                        op,
+                        100,
+                    );
+                    out.push_str(&format!("-- {op:?} {gname} {grid_name}\n{sql}\n"));
+                }
+            }
+        }
+        out
     }
 
-    /// **T-P4r-6**: the name-less statement, whose membership is unknown
-    /// when its text is written, keeps today's text byte for byte: the
-    /// committed `p4r_by_mem.txt`, written at the base.
+    /// **T-P4a-5** (was T-P4r-6): every name-less statement text equals
+    /// the committed `p4r_by_mem.txt`, and none carries a threshold term.
     #[test]
-    fn t_p4r_6_the_name_less_statement_keeps_the_per_point_body() {
+    fn t_p4a_5_the_name_less_statements_have_no_threshold() {
         let got = p4r_by_mem_text();
         if let Ok(path) = std::env::var("P4R_BY_MEM_WRITE") {
             std::fs::write(path, &got).expect("write the name-less texts");
         }
         let want = include_str!("../../../tests/golden/promql_compiler/p4r_by_mem.txt");
-        assert_eq!(got, want, "T-P4r-6: the name-less texts");
+        assert_eq!(got, want, "T-P4a-5: the name-less texts");
+        let blocks: Vec<&str> = got.split("-- ").skip(1).collect();
+        assert_eq!(blocks.len(), 24);
+        for b in blocks {
+            for gone in ["series_n < 2 * groups_n", "'raw'", "gi = grid_n"] {
+                assert!(!b.contains(gone), "{gone}: {b}");
+            }
+            assert_eq!(
+                b.matches("fingerprint IN if(series_n <= 100, fps, CAST([], 'Array(UInt128)'))")
+                    .count(),
+                2,
+                "the cap guard: {b}"
+            );
+        }
     }
 
     /// **U1 (issue #904 part 6): a run statement reads its members from
@@ -4543,34 +4551,14 @@ mod tests {
                     GroupedOp::Count,
                     RunForm::PerPoint,
                 );
-                // Addendum 4: the cap guard inside the set, and today's raw
-                // count of a declined node at the extra grid index.
+                // Addendum 4: the cap guard inside the set; issue #989 step
+                // P4a: nothing else differs from `grouped_fetch`'s body.
                 let today = &today[today.find("SELECT gid, min(gi)").expect("the run body")
                     ..today.rfind("\nORDER BY gid, gi_start").expect("its order")];
-                let decl = "series_n < 2 * groups_n";
-                let range_text = &today[today.find("arrayJoin(").expect("the coverage") + 10
-                    ..today.find(") AS gi\n").expect("its index")];
-                let body = today
-                    .replace(
-                        "AND fingerprint IN fps",
-                        &format!("AND fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"),
-                    )
-                    .replace(
-                        &format!("arrayJoin({range_text}) AS gi"),
-                        &format!(
-                            "arrayJoin(if({decl}, arrayPushBack(if(stale, CAST([], 'Array(UInt32)'), \
-                             {range_text}), toUInt32(grid_n)), {range_text})) AS gi, toUInt64(1) AS w"
-                        ),
-                    )
-                    .replace("WHERE NOT stale", &format!("WHERE NOT stale OR {decl}"))
-                    .replace(
-                        "toUInt32(count()) AS agg",
-                        &format!("if({decl} AND gi = grid_n, sum(w), toUInt32(count())) AS agg"),
-                    )
-                    .replace(
-                        "toUInt8(gi != lagInFrame(gi) OVER w + 1",
-                        &format!("toUInt8(({decl} AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1"),
-                    );
+                let body = today.replace(
+                    "AND fingerprint IN fps",
+                    &format!("AND fingerprint IN if({guard}, fps, CAST([], 'Array(UInt128)'))"),
+                );
                 let Grid {
                     start_ms,
                     step_ms,
@@ -4593,7 +4581,7 @@ SELECT 1
   length(fps) AS series_n,
   length(keys) AS groups_n
 SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,
-  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), '{HIST_TUPLE_L}')] AS h
+  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), '{HIST_TUPLE_L}')] AS h
 FROM (
 {body}
 )
@@ -4654,11 +4642,11 @@ UNION ALL
                         2,
                         "{what}: the guard inside the set"
                     );
-                    assert!(
-                        sql.contains("if(series_n < 2 * groups_n AND gi = grid_n, sum(w),"),
-                        "{what}: the declined node's raw count"
-                    );
+                    // T-P4a-5: no threshold term.
                     for gone in [
+                        "series_n < 2 * groups_n",
+                        "'raw'",
+                        "gi = grid_n",
                         "IN fps AND series_n",
                         "series_n >= 2 * groups_n",
                         "toUInt8(3)",

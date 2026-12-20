@@ -3320,10 +3320,14 @@ static CC_BASELINE: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceC
 
 /// Every change a step declared to the committed answers (design.md §4):
 /// `(step, case, tenant, field)`. A `c2_declared.tsv` row must name one.
-const CC_DECLARED: [(u32, &str, &str, &str); 2] = [
+const CC_DECLARED: [(&str, &str, &str, &str); 4] = [
     // Issue #989 step 1: case 24, a large listed level sum, is pushed.
-    (1, "24", "''", "charged"),
-    (1, "24", "'t2'", "charged"),
+    ("1", "24", "''", "charged"),
+    ("1", "24", "'t2'", "charged"),
+    // Issue #989 step P4a-2: case 7, one series a group, is pushed and
+    // charged its runs.
+    ("P4a", "7", "''", "charged"),
+    ("P4a", "7", "'t2'", "charged"),
 ];
 
 /// The column of each field an override may name, in a `case …\tok` line.
@@ -3347,7 +3351,6 @@ fn cc_apply_declared(want: &str, declared: &str) -> Result<String, String> {
         let [case, tenant, field, value, step] = cols[..] else {
             return Err(format!("not five fields: {row:?}"));
         };
-        let step: u32 = step.parse().map_err(|_| format!("a step: {row:?}"))?;
         let key = (step, case, tenant, field);
         if !CC_DECLARED.contains(&key) {
             return Err(format!("no step declared {row:?}"));
@@ -3444,6 +3447,8 @@ async fn regenerate_compiler_baseline() {
 
 /// Two `ok` lines in the committed form, and case 24's.
 const CC_DECLARED_WANT: &str = "case 23\ttenant ''\tok\t-\t500\tAllRouted\tfalse\tmatrix\t1\n\
+case 7\ttenant ''\tok\t-\t80\tUnrouted\tfalse\tvector\t4\n\
+case 7\ttenant 't2'\tok\t-\t80\tUnrouted\tfalse\tvector\t4\n\
 case 24\ttenant ''\tok\t-\t1420000\tAllRouted\tfalse\tmatrix\t1\n\
 case 24\ttenant ''\tannotations\t([], [])\n\
 case 24\ttenant 't2'\tok\t-\t1420000\tAllRouted\tfalse\tmatrix\t1\n";
@@ -3453,7 +3458,7 @@ case 24\ttenant 't2'\tok\t-\t1420000\tAllRouted\tfalse\tmatrix\t1\n";
 fn u1_5_an_override_replaces_only_its_field() {
     let got = cc_apply_declared(
         CC_DECLARED_WANT,
-        "24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t349\t1\n",
+        "24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t349\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
     )
     .expect("applies");
     assert_eq!(
@@ -3469,6 +3474,16 @@ fn u1_5_an_override_replaces_only_its_field() {
                 "case 24\ttenant 't2'\tok\t-\t349",
                 1
             )
+            .replacen(
+                "case 7\ttenant ''\tok\t-\t80",
+                "case 7\ttenant ''\tok\t-\t4",
+                1
+            )
+            .replacen(
+                "case 7\ttenant 't2'\tok\t-\t80",
+                "case 7\ttenant 't2'\tok\t-\t4",
+                1
+            )
     );
 }
 
@@ -3479,23 +3494,23 @@ fn u1_5_an_override_replaces_only_its_field() {
 fn u1_5_an_undeclared_or_idle_override_is_refused() {
     for (rows, why) in [
         (
-            "24\t''\tcharged\t348\t2\n24\t't2'\tcharged\t348\t1\n",
+            "24\t''\tcharged\t348\t2\n24\t't2'\tcharged\t348\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
             "a step that declared nothing",
         ),
         (
-            "23\t''\tcharged\t9\t1\n24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t348\t1\n",
+            "23\t''\tcharged\t9\t1\n24\t''\tcharged\t348\t1\n24\t't2'\tcharged\t348\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
             "a case its step did not declare",
         ),
         (
-            "24\t''\tseries\tx\t1\n24\t't2'\tcharged\t348\t1\n",
+            "24\t''\tseries\tx\t1\n24\t't2'\tcharged\t348\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
             "a field its step did not declare",
         ),
         (
-            "24\t''\tcharged\t1420000\t1\n24\t't2'\tcharged\t348\t1\n",
+            "24\t''\tcharged\t1420000\t1\n24\t't2'\tcharged\t348\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
             "a value equal to the committed one",
         ),
         (
-            "24\t't2'\tcharged\t348\t1\n",
+            "24\t't2'\tcharged\t348\t1\n7\t''\tcharged\t4\tP4a\n7\t't2'\tcharged\t4\tP4a\n",
             "a declared change with no row",
         ),
     ] {
@@ -6666,5 +6681,590 @@ async fn regenerate_p4c_lines() {
     assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
     for (key, o) in p4_subject().await {
         println!("P4C\t{}", p4_line(key, o));
+    }
+}
+
+// ----------------------------------------------------------------- P4a
+//
+// Issue #989 step P4a-2 (plan-P4a-2): a shape B node is pushed whatever its
+// series per group, and a split lookup's list is its members. C2's fixture
+// at `CC_TEXT_ANCHOR` (A, the latest 05:36:00 UTC at least a minute before
+// now): every engine's compile clock and both caches' pass at A + 1 min, so
+// a statement's hour masks are the same literals whatever day it runs.
+// `p4a_answers.tsv` holds the base's answers (written by `regenerate_p4a_lines`
+// on f43133a6 with this section and the clock seam added; the tests-first
+// commit's stub is not the base everywhere);
+// `p4a_statements.tsv` the sent statements, their kept settings and the
+// explain, each epoch-ms number in [A − 100 d, A + 1 d] written `{A±n}` and
+// each quoted date `{D±k}` (`cc_text`), rendered back from the run's A.
+
+/// A: the latest 05:36:00 UTC at least a minute before the server's clock,
+/// read once a binary.
+static CC_TEXT_ANCHOR: tokio::sync::OnceCell<i64> = tokio::sync::OnceCell::const_new();
+
+async fn cc_text_anchor() -> i64 {
+    *CC_TEXT_ANCHOR
+        .get_or_init(|| async {
+            let now = count_on(
+                &ChClient::new(shard1_config("default"))
+                    .await
+                    .expect("connect"),
+                "SELECT toUInt64(toUnixTimestamp64Milli(now64(3))) AS n",
+            )
+            .await as i64;
+            let at = (now - MIN).div_euclid(DAY) * DAY + 5 * HOUR + 36 * MIN;
+            if at <= now - MIN { at } else { at - DAY }
+        })
+        .await
+}
+
+/// The UTC date `days` days after 1970-01-01, `YYYY-MM-DD`.
+fn cc_date(days: i64) -> String {
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// `text` with each epoch-ms number in [A − 100 d, A + 1 d] written
+/// `{A±n}` (n its exact offset) and each quoted date `{D±k}` (k days from
+/// A's UTC date); nothing else changed.
+fn cc_text(text: &str, a: i64) -> String {
+    let day0 = a.div_euclid(DAY);
+    let dates: std::collections::HashMap<String, i64> = (-110..=2)
+        .map(|k| (format!("'{}'", cc_date(day0 + k)), k))
+        .collect();
+    let b = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\''
+            && i + 12 <= b.len()
+            && let Some(k) = dates.get(&text[i..i + 12])
+        {
+            out.push_str(&format!("'{{D{k:+}}}'"));
+            i += 12;
+            continue;
+        }
+        if b[i].is_ascii_digit()
+            && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits = &text[i..j];
+            match digits.parse::<i64>() {
+                Ok(v) if (a - 100 * DAY..=a + DAY).contains(&v) => {
+                    out.push_str(&format!("{{A{:+}}}", v - a));
+                }
+                _ => out.push_str(digits),
+            }
+            i = j;
+            continue;
+        }
+        let c = text[i..].chars().next().expect("a char");
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// `text`'s `{A±n}` and `{D±k}` tokens rendered from `a`.
+fn cc_render(text: &str, a: i64) -> String {
+    let day0 = a.div_euclid(DAY);
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let close = tail.find('}');
+        let token = close.map(|c| &tail[1..c]);
+        match token {
+            Some(t) if t.starts_with('A') && t[1..].parse::<i64>().is_ok() => {
+                out.push_str(&(a + t[1..].parse::<i64>().expect("n")).to_string());
+                rest = &tail[close.expect("}") + 1..];
+            }
+            Some(t) if t.starts_with('D') && t[1..].parse::<i64>().is_ok() => {
+                out.push_str(&cc_date(day0 + t[1..].parse::<i64>().expect("k")));
+                rest = &tail[close.expect("}") + 1..];
+            }
+            _ => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One P4a case: its id, query, grid and cache.
+struct P4aCase {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    short: bool,
+    /// The sample caps it also runs at.
+    budgets: &'static [u64],
+}
+
+/// plan-P4a-2 §A's cases (7br for T-P4a-13 only).
+fn p4a_cases(a: i64) -> Vec<P4aCase> {
+    let c = |id, q, p, short, budgets| P4aCase {
+        id,
+        q,
+        p,
+        short,
+        budgets,
+    };
+    let i = || cc_instant(a);
+    let r2h = || cc_range(a, 2 * HOUR, MIN);
+    let g7 = r#"max by (i) (g{job="x"})"#;
+    let g7b = r#"max by (job) (g{job="x"})"#;
+    let g7cb = r#"max by (i) (g{job="x"}) + on(i) m_total{job="x"}"#;
+    let g6m = r#"max by (i) ({__name__=~"g|edge",job="x"})"#;
+    let g6d = r#"max by (instance) ({job="x",instance=~".+"})"#;
+    vec![
+        c("6", r#"count({job="x"})"#, i(), false, &[]),
+        c("7", g7, i(), false, &[3, 4, 79, 80]),
+        c("7b", g7b, i(), false, &[]),
+        c("7c", r#"count by (i) (g{job="x"})"#, i(), false, &[]),
+        c("7g", r#"group by (i) (g{job="x"})"#, i(), false, &[]),
+        c("7n", r#"min by (i) (g{job="x"})"#, i(), false, &[]),
+        c("7r", g7, r2h(), false, &[483, 484, 1_999, 2_000]),
+        c("7f", g7, cc_range(a, HOUR, 5_000), false, &[]),
+        c("6m", g6m, i(), false, &[]),
+        c("6d", g6d, i(), false, &[3, 4, 79, 80]),
+        c("6dr", g6d, r2h(), false, &[]),
+        c("7o", g7b, cc_instant(a - 2 * HOUR), true, &[0, 1, 79, 80]),
+        c("7io", g7, cc_instant(a - 2 * HOUR), true, &[3, 4, 79, 80]),
+        c("7rt", g7, cc_range(a + HOUR, 2 * HOUR, MIN), false, &[]),
+        c(
+            "7cb",
+            g7cb,
+            i(),
+            false,
+            &[123, 124, 143, 144, 199, 200, 219, 220],
+        ),
+        c("7cbr", g7cb, r2h(), false, &[]),
+        c(
+            "6mcb",
+            r#"max by (i) ({__name__=~"g|edge",job="x"}) + on(i) m_total{job="x"}"#,
+            i(),
+            false,
+            &[],
+        ),
+        c(
+            "7nest",
+            r#"count(max by (i) (g{job="x"}))"#,
+            i(),
+            false,
+            &[],
+        ),
+        c(
+            "7bnest",
+            r#"count(max by (job) (g{job="x"}))"#,
+            i(),
+            false,
+            &[],
+        ),
+        c("7br", g7b, r2h(), false, &[]),
+    ]
+}
+
+/// What one run of a case gave.
+#[derive(Default)]
+struct P4aOut {
+    /// `ok` or the error.
+    status: String,
+    charge: u64,
+    /// The answer: its variant, annotations and series lines.
+    answer: String,
+    /// The sent statements, each `query\tsettings`, sorted.
+    sent: Vec<String>,
+    /// The explained run's explain, its `Debug` text.
+    explain: String,
+    /// The explained run's first stage.
+    first_stage: String,
+}
+
+/// One run of `case` in `org` on `f`, under the sample cap `budget` when
+/// given; without one, also its explained run.
+#[allow(clippy::too_many_arguments)]
+async fn p4a_run(
+    f: &Fixture,
+    a: i64,
+    warm: &Arc<LabelCache>,
+    short: &Arc<LabelCache>,
+    slot: &Arc<LevelSlot>,
+    case: &P4aCase,
+    org: &str,
+    budget: Option<u64>,
+) -> P4aOut {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let comment = format!(
+        "{}_p4a_{}_{}_{}",
+        f.db,
+        case.id,
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let cache = if case.short { short } else { warm };
+    let mut cfg = engine_config(&f.db);
+    if let Some(c) = budget {
+        cfg.max_samples = c;
+    }
+    let engine = |comment: String| {
+        let cache = Arc::clone(cache);
+        let slot = Arc::clone(slot);
+        let db = f.db.clone();
+        let cfg = cfg.clone();
+        async move {
+            MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment)
+            .with_now_ms(a + MIN)
+        }
+    };
+    let expr = parse(case.q).expect("parses");
+    let t = cc_tenant(org);
+    let mut out = P4aOut::default();
+    match engine(comment.clone())
+        .await
+        .query_with_facts(&t, &expr, &case.p)
+        .await
+    {
+        Ok((r, ann, facts)) => {
+            let (variant, series) = cc_series(&r, &case.p);
+            out.status = "ok".to_string();
+            out.charge = facts.charged_samples;
+            out.answer = format!(
+                "{variant}\n{:?}\n{}",
+                ann.as_strings(case.q, 10, 10),
+                series.join("\n")
+            );
+        }
+        Err(e) => {
+            let e = format!("{e:?}");
+            out.status = match e.find("MetricSamples") {
+                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {e}"),
+            };
+        }
+    }
+    if budget.is_none() {
+        out.sent = cc_sent(f, &comment)
+            .await
+            .into_iter()
+            .map(|(q, s)| format!("{q}\t{s}"))
+            .collect();
+        out.sent.sort();
+        // An explained run's error is recorded, so the case's line differs
+        // rather than the record stopping.
+        match engine(format!("{comment}_e"))
+            .await
+            .query_explained(&t, &expr, &case.p)
+            .await
+        {
+            Ok((_, _, e)) => {
+                out.first_stage = e
+                    .stages
+                    .first()
+                    .map(|s| {
+                        format!(
+                            "{}\t{}\t{}",
+                            s.name,
+                            s.sql,
+                            s.note.clone().unwrap_or_default()
+                        )
+                    })
+                    .unwrap_or_default();
+                out.explain = format!("{:#?}\n{:#?}", e.stages, e.plans.first());
+            }
+            Err(e) => out.explain = format!("the explained run: {e:?}"),
+        }
+    }
+    out
+}
+
+fn p4a_key(id: &str, org: &str, budget: Option<u64>) -> String {
+    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("case {id}\ttenant '{org}'\t{b}")
+}
+
+/// Every case's runs, keyed by [`p4a_key`], and the anchor.
+async fn p4a_record() -> (i64, std::collections::BTreeMap<String, P4aOut>) {
+    let a = cc_text_anchor().await;
+    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p4a"), a).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
+    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    let mut out = std::collections::BTreeMap::new();
+    for case in p4a_cases(a) {
+        for org in CC_TENANTS {
+            let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, None).await;
+            out.insert(p4a_key(case.id, org, None), o);
+            for b in case.budgets {
+                let o = p4a_run(&f, a, &warm, &short, &slot, &case, org, Some(*b)).await;
+                out.insert(p4a_key(case.id, org, Some(*b)), o);
+            }
+        }
+    }
+    if std::env::var("P4A_KEEP").is_err() {
+        drop_database(&f.bootstrap, &f.db).await;
+    } else {
+        eprintln!("P4A_KEEP: {} kept", f.db);
+    }
+    (a, out)
+}
+
+static P4A_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P4aOut>)> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p4a_subject() -> &'static (i64, std::collections::BTreeMap<String, P4aOut>) {
+    P4A_RECORD.get_or_init(p4a_record).await
+}
+
+/// The answers text of every case without a budget: what
+/// `p4a_answers.tsv` holds.
+fn p4a_answers_text(rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
+    let mut s = String::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        s.push_str(&format!("=== {k}\t{}\n{}\n", o.status, o.answer));
+    }
+    s
+}
+
+/// The statements and explain of every case without a budget, the
+/// anchor's numbers and dates as tokens: what `p4a_statements.tsv` holds.
+fn p4a_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4aOut>) -> String {
+    let mut s = String::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        s.push_str(&format!("=== {k}\n-- statements {}\n", o.sent.len()));
+        for st in &o.sent {
+            s.push_str(st);
+            s.push('\n');
+        }
+        s.push_str("-- explain\n");
+        s.push_str(&o.explain);
+        s.push('\n');
+    }
+    cc_text(&s, a)
+}
+
+/// The first line where two texts differ, for a failure message.
+fn p4a_first_diff(got: &str, want: &str) -> Option<String> {
+    for (n, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        if g != w {
+            return Some(format!("line {}:\n  got  {g}\n  want {w}", n + 1));
+        }
+    }
+    (got.lines().count() != want.lines().count()).then(|| {
+        format!(
+            "{} lines, want {}",
+            got.lines().count(),
+            want.lines().count()
+        )
+    })
+}
+
+/// §3.1's charge and statement count after the change, a case and tenant.
+fn p4a_declared(id: &str, org: &str) -> Option<(u64, usize)> {
+    let t2 = org == "t2";
+    Some(match id {
+        "7" | "7c" | "7g" | "7n" | "7nest" | "6m" | "6d" | "6dr" => (4, 1),
+        "6" | "7b" | "7bnest" => (1, 1),
+        "7r" => (484, 1),
+        "7f" => (964, 1),
+        "7o" => (1, 2),
+        "7io" => (4, 2),
+        "7rt" => (244, 1),
+        "7cb" | "6mcb" => (if t2 { 144 } else { 124 }, 2),
+        "7cbr" => (if t2 { 3_984 } else { 3_484 }, 2),
+        _ => return None,
+    })
+}
+
+/// **T-P4a-2**: §A's cases, both tenants, at `CC_TEXT_ANCHOR`: the base's
+/// answers; §3.1's charges and statement counts; the sent statements with
+/// their settings and the explain equal `p4a_statements.tsv` rendered from
+/// the run's anchor, nothing masked; 7rt's first stage the resident-list
+/// retry's, before any masking.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4a_2_shape_b_is_pushed_whatever_its_series() {
+    if skipping() {
+        return;
+    }
+    let (a, rec) = p4a_subject().await;
+    let mut failures = Vec::new();
+    let answers = p4a_answers_text(rec);
+    let want = include_str!("golden/promql_compiler/p4a_answers.tsv");
+    if let Some(d) = p4a_first_diff(&answers, want) {
+        failures.push(format!("p4a_answers.tsv: {d}"));
+    }
+    let raw: String = {
+        let mut s = String::new();
+        for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+            s.push_str(&format!("=== {k}\n-- statements {}\n", o.sent.len()));
+            for st in &o.sent {
+                s.push_str(st);
+                s.push('\n');
+            }
+            s.push_str("-- explain\n");
+            s.push_str(&o.explain);
+            s.push('\n');
+        }
+        s
+    };
+    let want = cc_render(
+        include_str!("golden/promql_compiler/p4a_statements.tsv"),
+        *a,
+    );
+    if let Some(d) = p4a_first_diff(&raw, &want) {
+        failures.push(format!("p4a_statements.tsv rendered at {a}: {d}"));
+    }
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let f: Vec<&str> = k.split('\t').collect();
+        let id = f[0].trim_start_matches("case ");
+        let org = f[1].trim_start_matches("tenant ").trim_matches('\'');
+        if let Some((charge, statements)) = p4a_declared(id, org)
+            && (o.status.as_str(), o.charge, o.sent.len()) != ("ok", charge, statements)
+        {
+            failures.push(format!(
+                "{k}: {} {} in {} statements, want ok {charge} in {statements}",
+                o.status,
+                o.charge,
+                o.sent.len()
+            ));
+        }
+        if id == "7rt" {
+            if !(o.first_stage.starts_with("series_resolution\t")
+                && o.first_stage
+                    .contains("label cache: 4 matching series (end after now)"))
+            {
+                failures.push(format!("{k}: first stage {:?}", o.first_stage));
+            }
+            // The IDs of its `fps` literal: `CAST(['…', …], 'Array(UInt128)') AS fps`.
+            let ids = o.sent.iter().find_map(|s| {
+                let end = s.find("], 'Array(UInt128)') AS fps")?;
+                let start = s[..end].rfind("CAST([")? + 6;
+                Some(s[start..end].matches('\'').count() / 2)
+            });
+            if ids != Some(4) {
+                failures.push(format!("{k}: {ids:?} IDs in its statement"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P4a-2:\n{}", failures.join("\n"));
+}
+
+/// **T-P4a-3**: §3.2's refusals, both tenants: a case answers at a sample
+/// cap at least its charge (§3.1) and refuses below it with exactly
+/// `MetricSamples { cap }`.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4a_3_the_refusal_moves_with_the_charge() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4a_subject().await;
+    let mut failures = Vec::new();
+    let mut seen = 0;
+    for (k, o) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
+        let f: Vec<&str> = k.split('\t').collect();
+        let id = f[0].trim_start_matches("case ");
+        let org = f[1].trim_start_matches("tenant ").trim_matches('\'');
+        let cap: u64 = f[2]
+            .trim_start_matches("max_samples ")
+            .parse()
+            .expect("a cap");
+        let (charge, _) = p4a_declared(id, org).expect("a declared case");
+        let want = if cap >= charge {
+            "ok".to_string()
+        } else {
+            format!("MetricSamples {{ cap: {cap} }}")
+        };
+        seen += 1;
+        if o.status != want {
+            failures.push(format!("{k}: {}, want {want}", o.status));
+        }
+    }
+    if seen != 2 * (4 + 4 + 4 + 4 + 4 + 8) {
+        failures.push(format!("{seen} budget runs"));
+    }
+    assert!(failures.is_empty(), "T-P4a-3:\n{}", failures.join("\n"));
+}
+
+/// **T-P4a-13**: a listed range node of one-member groups reads per series
+/// (7r, 7f, 7rt, 7cbr); the name-less range node and a node of
+/// several-member groups per point (6dr, 7br). Both tenants.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4a_13_one_member_groups_read_per_series() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4a_subject().await;
+    let mut failures = Vec::new();
+    for (id, per_series) in [
+        ("7r", true),
+        ("7f", true),
+        ("7rt", true),
+        ("7cbr", true),
+        ("6dr", false),
+        ("7br", false),
+    ] {
+        for org in CC_TENANTS {
+            let k = p4a_key(id, org, None);
+            let o = &rec[&k];
+            let grouped: Vec<&String> = o
+                .sent
+                .iter()
+                .filter(|s| s.contains("AS gi_start"))
+                .collect();
+            let ok = grouped.len() == 1
+                && if per_series {
+                    grouped[0].contains("arraySort(groupArray((lo")
+                        && !grouped[0].contains("arrayJoin(range(")
+                } else {
+                    grouped[0].contains("range(")
+                };
+            if !ok {
+                failures.push(format!(
+                    "{k}: {} grouped statements, per series wanted {per_series}",
+                    grouped.len()
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P4a-13:\n{}", failures.join("\n"));
+}
+
+/// Writes `p4a_answers.tsv` (on f43133a6 with the P4a section and the
+/// clock seam added) or `p4a_statements.tsv` (on the change's) to
+/// `P4A_ANSWERS_OUT` / `P4A_STATEMENTS_OUT`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the P4a lines"]
+async fn regenerate_p4a_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let (a, rec) = p4a_subject().await;
+    if let Ok(p) = std::env::var("P4A_ANSWERS_OUT") {
+        std::fs::write(p, p4a_answers_text(rec)).expect("write the answers");
+    }
+    if let Ok(p) = std::env::var("P4A_STATEMENTS_OUT") {
+        std::fs::write(p, p4a_statements_text(*a, rec)).expect("write the statements");
     }
 }

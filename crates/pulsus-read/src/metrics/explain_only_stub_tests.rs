@@ -329,6 +329,26 @@ mod split_lookup {
         ]
     }
 
+    /// A `count`/`group` run statement's answer: one `(gid, gi_start,
+    /// gi_end, agg)` row a run.
+    fn count_runs(rows: &[(u32, u32, u32, u32)]) -> Reply {
+        let mut out = Vec::new();
+        for (gid, lo, hi, agg) in rows {
+            for x in [gid, lo, hi, agg] {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        Reply::Rows(
+            vec![
+                ("gid", "UInt32"),
+                ("gi_start", "UInt32"),
+                ("gi_end", "UInt32"),
+                ("agg", "UInt32"),
+            ],
+            out,
+        )
+    }
+
     /// The cache-hit read's answer: one float sample per `(fp, t, v)`.
     fn paired_rows(rows: &[(u128, i64, f64)]) -> Reply {
         let mut out = Vec::new();
@@ -668,21 +688,20 @@ mod split_lookup {
         }
     }
 
-    /// **E7**: `count(m)` over a split selector reads the plain read with
-    /// the listed IDs, charged per sample as today.
+    /// **E7**: `count(m)` over a split selector pushes over the split's
+    /// list (issue #989 step P4a): the run statement names the listed IDs,
+    /// and its one run is charged 1.
     #[tokio::test(flavor = "multi_thread")]
-    async fn e7_count_over_a_split_selector_reads_samples() {
+    async fn e7_count_pushes_over_the_splits_list() {
         let rows = n_series(3);
-        let samples: Vec<(u128, i64, f64)> =
-            (0..3).map(|k| (FP + k as u128, T - 60_000, 1.0)).collect();
         let a = StubServer::start(Mode::Script(vec![
             series_rows(&rows),
-            paired_rows(&samples),
+            count_runs(&[(0, 0, 0, 3)]),
         ]));
         let b = StubServer::start(Mode::Code(60));
         let t = tenant(None);
         let mut cfg = metrics_config();
-        cfg.max_samples = 3;
+        cfg.max_samples = 1;
         let e = engine_over(&a, cache(&b, None, &t).await, cfg).await;
         let from = a.answered();
         let expr = pulsus_promql::parse(r#"count(m{job="x"})"#).expect("parses");
@@ -702,8 +721,8 @@ mod split_lookup {
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert!((0..3).all(|k| sent[1].contains(&lit(k))), "{}", sent[1]);
         assert!(
-            !sent[1].contains("gid"),
-            "not the grouped statement: {}",
+            sent[1].contains("AS gids") && sent[1].contains("fingerprint IN fps"),
+            "the grouped statement: {}",
             sent[1]
         );
         match got {
@@ -3692,11 +3711,12 @@ mod split_lookup {
         }
     }
 
-    /// SB: shape B over 2,000 short pods, one series a group, push on:
-    /// declined, so the sample read and the in-process fold.
+    /// SB: shape B over 2,000 short pods, one series a group, push off
+    /// (issue #989 step P4a pushes it when on): the sample read and the
+    /// in-process fold, no pushed node.
     fn whole_sb(org: Option<&str>) -> WholeCase {
         WholeCase {
-            push: true,
+            push: false,
             q: "max by (pod) (m)",
             ..whole_sfs(org)
         }
@@ -3931,29 +3951,29 @@ mod split_lookup {
         whole_check("SFS", whole_sfs, WHOLE_SFS);
     }
 
-    /// **T-P4a-15** (SB): shape B declined, one series a group.
+    /// **T-P4a-15** (SB): shape B in process (push off), one series a group.
     #[test]
-    fn t_p4a_15_sb_declined_shape_b_allocates_as_main() {
+    fn t_p4a_15_sb_shape_b_in_process_allocates_as_main() {
         whole_check("SB", whole_sb, WHOLE_SB);
     }
 
     const WHOLE_SB: [WholeWant; 2] = [
         want(
             None,
-            71_570,
-            50_252_975,
-            13_832_856,
-            [218_162, 210_278, 13_832_856],
-            360_244,
+            47_541,
+            48_529_913,
+            13_831_308,
+            [216_630, 208_746, 13_831_308],
+            358_712,
             "series=2000 points=28963 digest=0df9e3d13dfe2b84",
         ),
         want(
             Some("t2"),
-            71_570,
-            50_252_989,
-            13_832_856,
-            [218_162, 210_278, 13_832_856],
-            360_248,
+            47_541,
+            48_529_927,
+            13_831_308,
+            [216_630, 208_746, 13_831_308],
+            358_716,
             "series=2000 points=28963 digest=0f21e3071f7d40c4",
         ),
     ];
@@ -3988,15 +4008,15 @@ mod split_lookup {
     /// build.
     /// Issue #989 step 7: A and AS name their 2,000 whole-listed series in
     /// the statement and write no fallback until it is sent: peaks
-    /// unchanged; A count 242,893 → 242,897, bytes 30,032,313 → 30,783,804,
+    /// unchanged; A count 242,893 → 242,897, bytes 30,032,281 → 30,783,772,
     /// live after the loop 470,926 → 376,512; AS count 114,727 → 118,731,
-    /// bytes 13,137,349 → 14,013,630, live 368,026 → 275,602 (tenant `''`;
+    /// bytes 13,137,317 → 14,013,598, live 368,026 → 275,602 (tenant `''`;
     /// `t2` the same shift).
     const WHOLE_A: [WholeWant; 2] = [
         want(
             None,
             242_897,
-            30_783_804,
+            30_783_772,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_512,
@@ -4005,7 +4025,7 @@ mod split_lookup {
         want(
             Some("t2"),
             242_897,
-            30_783_836,
+            30_783_804,
             7_182_122,
             [321_062, 313_178, 7_182_122],
             376_516,
@@ -4016,7 +4036,7 @@ mod split_lookup {
         want(
             None,
             118_731,
-            14_013_630,
+            14_013_598,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_602,
@@ -4025,7 +4045,7 @@ mod split_lookup {
         want(
             Some("t2"),
             118_731,
-            14_013_662,
+            14_013_630,
             3_557_146,
             [218_162, 210_278, 3_557_146],
             275_606,
@@ -4036,18 +4056,18 @@ mod split_lookup {
         want(
             None,
             11_940,
-            214_381_646,
-            61_640_542,
-            [35_240, 34_156, 61_640_542],
+            214_381_614,
+            61_640_526,
+            [35_240, 34_156, 61_640_526],
             52_706,
             "series=300 points=108300 digest=51ff48849a7e36c0",
         ),
         want(
             Some("t2"),
             11_940,
-            214_381_660,
-            61_640_542,
-            [35_240, 34_156, 61_640_542],
+            214_381_628,
+            61_640_526,
+            [35_240, 34_156, 61_640_526],
             52_710,
             "series=300 points=108300 digest=6729fcd5ea42fc60",
         ),
@@ -4056,7 +4076,7 @@ mod split_lookup {
         want(
             None,
             49_255,
-            67_474_077,
+            67_474_045,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_712,
@@ -4065,7 +4085,7 @@ mod split_lookup {
         want(
             Some("t2"),
             49_255,
-            67_474_091,
+            67_474_059,
             23_585_408,
             [216_630, 208_746, 23_585_408],
             358_716,
@@ -6001,7 +6021,6 @@ mod shapes {
 
     /// T4-1's 20 queries, each with its fixture, its grid and its shapes.
     fn t4_1_cases() -> Vec<(u32, &'static str, Fixture, MetricQueryParams, Expected)> {
-        use DeclineReason::{ResolutionNotFingerprints, TooFewSeriesPerGroup};
         use ShapeKind::*;
         vec![
             (1, "m", Fixture::Cached(d()), hour(), vec![(Plain, None)]),
@@ -6024,14 +6043,14 @@ mod shapes {
                 r#"count(m{job="x"})"#,
                 Fixture::Cold(e7_lookup()),
                 at(T),
-                vec![(Plain, Some(ResolutionNotFingerprints))],
+                vec![(Instant, None)],
             ),
             (
                 5,
                 r#"max by (i) (g{job="x"})"#,
                 Fixture::Cached(g()),
                 at(T),
-                vec![(Plain, Some(TooFewSeriesPerGroup))],
+                vec![(Instant, None)],
             ),
             (
                 6,
@@ -6136,7 +6155,7 @@ mod shapes {
                 r#"count by (i) ({__name__=~"m|n"})"#,
                 Fixture::Cached(d()),
                 at(T),
-                vec![(FanOut, Some(TooFewSeriesPerGroup))],
+                vec![(GroupsInstant, None)],
             ),
         ]
     }

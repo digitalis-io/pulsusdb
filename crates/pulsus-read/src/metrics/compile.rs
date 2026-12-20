@@ -45,15 +45,15 @@
 //!
 //! The two queries differ in one token.
 //!
-//! # A selector's read is TWO statements, so it is two parts
+//! # A raw sample read is TWO reads, so it is two parts
 //!
-//! Every selector that reads sends a float read and its complementary
+//! Every selector read from the raw sample tables (not a grouped read) sends a float read and its complementary
 //! histogram read. They are expressed the way the core already expresses
 //! "one statement per source, merged in our process": a predicate that is
 //! a disjunction whose two leaves name different sources, which
 //! [`plan_of`] partitions into two parts with `cut: disjoint_sources` on
-//! the second. One part would have the plan say one statement where two
-//! are sent, on every PromQL query.
+//! the second. One part would have the plan name one source where two
+//! are read, on every raw sample read (a grouped read is one part, below).
 //!
 //! # `Fidelity::Wider` on the source link
 //!
@@ -88,8 +88,8 @@
 //!   piece that lowers `by (l)` must first decide how a label enters the
 //!   column set.
 //! * **The chunk driver.** A selector resolving to more than
-//!   `CHUNK_THRESHOLD` fingerprints sends one statement per chunk per
-//!   table; the plan says `issue: once`. The core attaches a chunk driver
+//!   `CHUNK_THRESHOLD` fingerprints, past the text cap, sends one paired
+//!   statement per chunk; the plan says `issue: once`. The core attaches a chunk driver
 //!   only to a *seeded* part, and this seed is a fingerprint set our own
 //!   cache resolved, not a value an earlier statement produced.
 //! * **`Never`.** No PromQL link is classified [`Capability::Never`].
@@ -148,8 +148,8 @@ impl SourceName for PqlSource {
 /// The rows a selector's statements return. Two shapes today, and the
 /// shape is what the aggregate link's capability reads: the decision to
 /// push rides in the DATA rather than in a flag the dispatcher consults,
-/// so the explain surface changes exactly when the statement changes and
-/// a query that is eligible but declines has an unchanged plan.
+/// so the explain surface changes when the statement or the pushed node
+/// changes, and a query that is eligible but declines has an unchanged plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PqlShape {
     /// One row per stored sample — `fingerprint, unix_milli, value`.
@@ -158,7 +158,10 @@ pub enum PqlShape {
     /// one group's answer does not change (issue #549). Set by
     /// [`seed_relation`] only for a selector whose grouped push was
     /// taken.
-    GroupedRuns,
+    GroupedRuns {
+        /// The pushed `Aggregate` node's `self_pos`.
+        node: usize,
+    },
 }
 
 impl Shape for PqlShape {}
@@ -175,7 +178,7 @@ pub struct PqlHandoff(pub Vec<u64>);
 /// PromQL's chain link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PqlLink {
-    /// The source: one [`pulsus_promql::SelectorSpec`]'s two statements.
+    /// The source: one [`pulsus_promql::SelectorSpec`]'s two reads.
     /// The payload is the planner's selector-list position, which is what
     /// makes `plans[i]` traceable to a selector on the explain surface.
     Select(SelectorId),
@@ -207,7 +210,8 @@ pub enum NodeKind {
     HistogramQuantiles,
     HistogramAccessor(HistogramAccessorFn),
     HistogramFraction,
-    Aggregate(AggOp, Option<Grouping>),
+    /// The operator, its grouping, and the node's `self_pos`.
+    Aggregate(AggOp, Option<Grouping>, usize),
     CountValues,
     Binary(BinOp),
     SetOp(SetOp),
@@ -258,7 +262,7 @@ impl Lang for Pql {
                 | NodeKind::HistogramQuantiles
                 | NodeKind::HistogramAccessor(_)
                 | NodeKind::HistogramFraction
-                | NodeKind::Aggregate(_, _)
+                | NodeKind::Aggregate(_, _, _)
                 | NodeKind::CountValues
                 | NodeKind::Binary(_)
                 | NodeKind::SetOp(_)
@@ -297,12 +301,12 @@ impl Lang for Pql {
 
     /// The grouped instant read (issue #549) unions `metric_samples` and
     /// `metric_hist_samples` inside ONE statement, so the part named for
-    /// the first also reads the second. Every other PromQL statement
-    /// reads exactly one table and this returns nothing for it, which is
-    /// what keeps the wire field absent from every plan but that one.
+    /// the first also reads the second. Every other PromQL read is a
+    /// predicate of one source leaf a part, and this returns nothing for
+    /// it, which keeps the wire field absent from every plan but that one.
     fn also_reads(rel: &Relation<Pql>) -> Vec<SourceRef> {
         match rel.shape {
-            PqlShape::GroupedRuns => vec![METRIC_HIST_SAMPLES],
+            PqlShape::GroupedRuns { .. } => vec![METRIC_HIST_SAMPLES],
             PqlShape::Samples => Vec::new(),
         }
     }
@@ -345,26 +349,20 @@ impl Lower<Pql> for SelectLower {
 }
 
 impl Lower<Pql> for NodeLower {
-    /// One link lowers, and only over rows the grouped statement
-    /// produced: `min`/`max`/`count`/`group`, when the relation's shape
-    /// is [`PqlShape::GroupedRuns`] (issue #549). Every other link — and
-    /// those four over ordinary sample rows — is `NotYetLowered`.
-    ///
-    /// **The shape is the condition, not the operator.** Reading only the
-    /// operator would claim a lowering for `max by (status) (m)` on every
-    /// route, including the one where the push declined on the threshold
-    /// and the engine still does the reduction.
+    /// One link lowers: the `Aggregate` node the grouped statement was
+    /// sent for, when the relation's shape is [`PqlShape::GroupedRuns`]
+    /// naming it (issue #549; issue #989 step P4a). Every other link — an
+    /// outer aggregate over the pushed one included — is `NotYetLowered`.
+    /// Which operators push is `GroupedOp::of`'s decision, not this one's.
     ///
     /// None of the rest is `Never`: every candidate — `stddev`/`stdvar`,
     /// the binary-operator tree — is unwritten rather than unwritable,
     /// and a `Never` here would put a word on a public surface that no
     /// code can produce.
     fn capability(&self, s: &PqlLink, rel: &Relation<Pql>) -> Capability {
-        if rel.shape == PqlShape::GroupedRuns
-            && let PqlLink::Node(NodeKind::Aggregate(
-                AggOp::Min | AggOp::Max | AggOp::Count | AggOp::Group,
-                _,
-            )) = s
+        if let PqlShape::GroupedRuns { node } = rel.shape
+            && let PqlLink::Node(NodeKind::Aggregate(_, _, pos)) = s
+            && *pos == node
         {
             return Capability::Yes;
         }
@@ -397,7 +395,7 @@ impl Lower<Pql> for NodeLower {
 /// One selector's read, as one predicate: the float read **or** the
 /// histogram read, one leaf each, tagged with the table it reads.
 ///
-/// A disjunction because that is what the two statements mean: they are
+/// A disjunction because that is what the two reads mean: they are
 /// issued together, neither consumes the other, and their rows are merged
 /// in our process — the core's own description of `Cut::DisjointSources`.
 /// `Pred::disjoint_or_branches` then partitions them into two parts.
@@ -425,7 +423,7 @@ fn read_text(names: Option<&str>, window: &str, fps: &str) -> String {
 /// it is one leaf naming the table the part is named for, with the other
 /// carried additively by [`Pql::also_reads`] rather than by a second
 /// branch (a disjunction here would split it into two parts, which is a
-/// plan describing two statements where the engine sends one).
+/// plan describing two source leaves where the statement has one).
 pub fn grouped_selector_pred(window: &str, fps: &str) -> Pred {
     Pred::leaf(read_text(None, window, fps), METRIC_SAMPLES)
 }
@@ -988,7 +986,12 @@ fn node_kind(e: &PlanExpr) -> Option<NodeKind> {
         PlanExpr::HistogramQuantiles { .. } => NodeKind::HistogramQuantiles,
         PlanExpr::HistogramAccessor { func, .. } => NodeKind::HistogramAccessor(*func),
         PlanExpr::HistogramFraction { .. } => NodeKind::HistogramFraction,
-        PlanExpr::Aggregate { op, grouping, .. } => NodeKind::Aggregate(*op, grouping.clone()),
+        PlanExpr::Aggregate {
+            op,
+            grouping,
+            self_pos,
+            ..
+        } => NodeKind::Aggregate(*op, grouping.clone(), *self_pos),
         PlanExpr::CountValues { .. } => NodeKind::CountValues,
         PlanExpr::Binary { op, .. } => NodeKind::Binary(*op),
         PlanExpr::SetOp { op, .. } => NodeKind::SetOp(*op),
@@ -1043,7 +1046,7 @@ fn stage_name(link: &PqlLink) -> String {
                 format!("HistogramAccessor({})", histogram_accessor_name(*f))
             }
             NodeKind::HistogramFraction => "HistogramFraction".to_string(),
-            NodeKind::Aggregate(op, _) => format!("Aggregate({})", agg_op_name(*op)),
+            NodeKind::Aggregate(op, _, _) => format!("Aggregate({})", agg_op_name(*op)),
             NodeKind::CountValues => "CountValues".to_string(),
             NodeKind::Binary(op) => format!("Binary({})", bin_op_name(*op)),
             NodeKind::SetOp(op) => format!("SetOp({})", set_op_name(*op)),
@@ -1360,7 +1363,7 @@ mod tests {
             NodeKind::HistogramQuantiles,
             NodeKind::HistogramAccessor(HistogramAccessorFn::Count),
             NodeKind::HistogramFraction,
-            NodeKind::Aggregate(AggOp::Max, None),
+            NodeKind::Aggregate(AggOp::Max, None, 0),
             NodeKind::CountValues,
             NodeKind::Binary(BinOp::Mul),
             NodeKind::SetOp(SetOp::And),
@@ -1427,8 +1430,8 @@ mod tests {
     /// Issue #549: a PUSHED selector is ONE SQL part, named for
     /// `metric_samples` and additively naming the histogram table it
     /// reads inside the same statement — with no `disjoint_sources` cut,
-    /// because there is no second statement to cut from, and no engine
-    /// part, because the aggregate link lowers.
+    /// because its predicate has one source leaf, and, for this
+    /// single-aggregate query, no engine part, because the aggregate link lowers.
     #[test]
     fn a_pushed_selector_is_one_part_that_also_reads_the_histogram_table() {
         let shapes = rendered_plan("max by (status) (http_requests_total{status=\"500\"})");
@@ -1439,6 +1442,53 @@ mod tests {
         );
     }
 
+    /// **T-P4a-12**: only the pushed node's link lowers. `count(max by (i)
+    /// (m))` with the `max` node pushed: `max` lowered, the outer `count`
+    /// residual; and `capability` names no operator.
+    #[test]
+    fn t_p4a_12_only_the_pushed_node_lowers() {
+        let links = |q: &str| -> Vec<(String, String)> {
+            let shapes = rendered_plan(q);
+            let v = serde_json::to_value(&shapes[0]).expect("serialize");
+            v["links"]
+                .as_array()
+                .expect("links")
+                .iter()
+                .map(|l| {
+                    (
+                        l["stage"].as_str().expect("stage").to_string(),
+                        l["how"].as_str().expect("how").to_string(),
+                    )
+                })
+                .collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            links("count(max by (i) (m))"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Aggregate(max)", "lowered"),
+                pair("Aggregate(count)", "residual"),
+            ]
+        );
+        assert_eq!(
+            links("max by (i) (m)"),
+            vec![
+                pair("Select(0)", "lowered"),
+                pair("Aggregate(max)", "lowered")
+            ]
+        );
+        let src = include_str!("compile.rs");
+        let at = src
+            .find("    fn capability(&self, s: &PqlLink")
+            .expect("capability");
+        let end = src[at..]
+            .find("Capability::No(BlockReason::NotYetLowered)")
+            .expect("its end");
+        let body = &src[at..at + end];
+        assert!(!body.contains("AggOp::"), "{body}");
+    }
+
     /// The plan shapes for `query`, with each selector's seed shape taken
     /// from `grouped::pushed_nodes` — the same decision `exec` takes, so a
     /// change to the eligibility rule reaches these literals.
@@ -1446,15 +1496,16 @@ mod tests {
         let plan = planned(query);
         // Shape B is what reads as runs; a shape-A node (issue #579)
         // records the sample read, as `exec` does.
-        let runs: Vec<SelectorId> =
+        let runs: Vec<(SelectorId, usize)> =
             crate::metrics::grouped::pushed_nodes(&plan, &plan_params(), true)
                 .into_iter()
                 .filter(|n| matches!(n.kind, crate::metrics::grouped::PushKind::Instant(_)))
-                .map(|n| n.selector())
+                .map(|n| (n.selector(), n.self_pos))
                 .collect();
         let mut reads = SelectorReads::empty();
         for (i, _) in plan.selectors.iter().enumerate() {
-            let pushed = runs.contains(&i);
+            let node = runs.iter().find(|(s, _)| *s == i).map(|(_, n)| *n);
+            let pushed = node.is_some();
             reads.push(SelectorRead {
                 selector: i,
                 pred: if pushed {
@@ -1465,8 +1516,8 @@ mod tests {
                 } else {
                     pred("http_requests_total")
                 },
-                shape: if pushed {
-                    PqlShape::GroupedRuns
+                shape: if let Some(node) = node {
+                    PqlShape::GroupedRuns { node }
                 } else {
                     PqlShape::Samples
                 },
@@ -1669,7 +1720,7 @@ mod tests {
                 Part::Engine { .. } => None,
             })
             .collect();
-        assert_eq!(sql.len(), 2, "a selector's read is two statements");
+        assert_eq!(sql.len(), 2, "a selector's read is two parts");
         assert_eq!(sql[0].rel.source_ref(), METRIC_SAMPLES);
         assert_eq!(sql[1].rel.source_ref(), METRIC_HIST_SAMPLES);
         assert!(sql[0].cut.is_none(), "the first part opens the plan");

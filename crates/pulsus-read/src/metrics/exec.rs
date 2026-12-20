@@ -598,40 +598,6 @@ impl SampleBudget {
         Ok(())
     }
 
-    /// Issue #904 part 6, addendum 4: `n` rows at once, admitted or refused
-    /// exactly as `n` calls to [`Self::charge_one`] would end.
-    ///
-    /// Review r2: past the cap it adds only up to the first refused unit,
-    /// where `charge_one` would have stopped.
-    pub(super) fn charge_n(&self, n: u64) -> Result<(), TooBroadReason> {
-        use std::sync::atomic::Ordering::Relaxed;
-        if n == 0 {
-            return Ok(());
-        }
-        let mut prior = self.used.load(Relaxed);
-        loop {
-            let take = if prior.saturating_add(n) > self.cap {
-                // The units still admitted, and the one refused.
-                self.cap.saturating_sub(prior).saturating_add(1).min(n)
-            } else {
-                n
-            };
-            match self.used.compare_exchange_weak(
-                prior,
-                prior.saturating_add(take),
-                Relaxed,
-                Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(now) => prior = now,
-            }
-        }
-        if prior.saturating_add(n) > self.cap {
-            return Err(TooBroadReason::MetricSamples { cap: self.cap });
-        }
-        Ok(())
-    }
-
     /// Issue #778: the rows admitted so far, the request's charge.
     pub(super) fn used(&self) -> u64 {
         self.used.load(std::sync::atomic::Ordering::Relaxed)
@@ -732,7 +698,7 @@ pub struct MetricsEngine {
     #[cfg(test)]
     injected_failure: Option<pulsus_clickhouse::ServerFailure>,
     /// TEST SEAM (issue #989 step 2.1): the clock a compile reads.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fixed_now_ms: Option<i64>,
     /// TEST SEAM (issue #989 step 3.2): run after stage S's split.
     #[cfg(test)]
@@ -918,7 +884,7 @@ impl MetricsEngine {
             evaluations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             injected_failure: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fixed_now_ms: None,
             #[cfg(test)]
             after_split: None,
@@ -1114,8 +1080,9 @@ impl MetricsEngine {
 
     /// TEST SEAM (issue #989 step 2.1): this engine's compiles read `now_ms`
     /// as the clock.
-    #[cfg(test)]
-    pub(crate) fn with_now_ms(mut self, now_ms: i64) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn with_now_ms(mut self, now_ms: i64) -> Self {
         self.fixed_now_ms = Some(now_ms);
         self
     }
@@ -2573,7 +2540,7 @@ impl MetricsEngine {
                         &sample::window_predicate(lower_excl, upper_incl),
                         &sample::fingerprints_predicate(&sql_literals(&push.fingerprints)),
                     ),
-                    shape: compile::PqlShape::GroupedRuns,
+                    shape: compile::PqlShape::GroupedRuns { node: self_pos },
                 });
                 e.push("grouped_fetch", sql.sql().to_string(), None);
             }
@@ -2831,7 +2798,7 @@ impl MetricsEngine {
                             &sample::window_predicate(lower_excl, upper_incl),
                             &sample::subquery_predicate(&ids),
                         ),
-                        shape: compile::PqlShape::GroupedRuns,
+                        shape: compile::PqlShape::GroupedRuns { node: self_pos },
                     });
                     e.push("grouped_fetch", sql.sql().to_string(), None);
                 }
@@ -6528,8 +6495,7 @@ fn no_sentinel() -> ReadError {
 /// stored one at a time as they arrive, by the class `mem_runs_class` gave
 /// each (issue #989 step 5.1: its charge is the statement's `MemRuns`
 /// rule): the sentinel's counts and key text, and each run with its group
-/// index still in the `fingerprint` column. A declined node's raw sample
-/// count is a charge, not a run.
+/// index still in the `fingerprint` column.
 #[derive(Default)]
 struct MemRunsRead {
     /// The sentinel's `(series_n, groups_n, keys text)`.
@@ -6551,8 +6517,7 @@ impl MemRunsRead {
                 // Both counts are lengths, so whole and non-negative.
                 self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
             }
-            LabelledClass::Count(_) => {}
-            LabelledClass::Run { .. } => {
+            LabelledClass::Run => {
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
                 // `t` is `gi_start · 2³² + gi_end`.
                 self.runs.push((
@@ -7774,17 +7739,17 @@ mod tests {
         }
     }
 
-    /// Issue #989 step 5.1: statement R's runs, charged by
-    /// `MemRuns { grid_n }` and stored by class as `run_push` stores them.
+    /// Issue #989 step 5.1: statement R's runs, charged by `MemRuns` and
+    /// stored by class as `run_push` stores them.
     struct MemDrain<'a> {
         meter: super::super::charge::Meter<'a>,
         read: MemRunsRead,
     }
 
     impl<'a> MemDrain<'a> {
-        fn new(budget: &'a SampleBudget, grid_n: u32) -> Self {
+        fn new(budget: &'a SampleBudget) -> Self {
             MemDrain {
-                meter: super::super::charge::Meter::new(ChargeRule::MemRuns { grid_n }, budget),
+                meter: super::super::charge::Meter::new(ChargeRule::MemRuns, budget),
                 read: MemRunsRead::default(),
             }
         }
@@ -7911,7 +7876,7 @@ mod tests {
         };
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = MemDrain::new(&budget, 1);
+        let mut charge = MemDrain::new(&budget);
         let stream = futures::stream::iter(vec![
             Ok(labelled(6, 4, 1.0, "[[]]")),
             Ok(labelled(5, 1, 1.0, "")),
@@ -7933,7 +7898,7 @@ mod tests {
     #[test]
     fn a_name_less_run_statement_keeps_the_runs_route() {
         let budget = SampleBudget::new(100);
-        let mut charge = MemDrain::new(&budget, 1);
+        let mut charge = MemDrain::new(&budget);
         let row = |arm: u8, fp: u128, t: i64, v: f64, text: &str| LabelledPairedRow {
             arm,
             fingerprint: Fingerprint::from_raw(fp),
@@ -8000,11 +7965,10 @@ mod tests {
         }
     }
 
-    /// **Addendum 4 (issue #904 part 6): a node today's threshold declines
-    /// is charged today's raw samples**, carried by each group's row at the
-    /// extra grid index `grid_n`, and its runs are not charged.
+    /// **Issue #989 step P4a: statement R's runs are charged one unit a
+    /// run**, a row at the former count index included.
     #[test]
-    fn mem_charge_takes_todays_raw_count_on_a_decline() {
+    fn mem_charge_takes_one_unit_a_run() {
         let keys = format!(
             "[{}]",
             (0..11)
@@ -8014,70 +7978,43 @@ mod tests {
         );
         let rows = || {
             let mut rows = Vec::new();
-            // Review r2: each run carries its node's mode, `raw` for a
-            // node today's threshold declines.
             for g in 0..11u128 {
-                rows.push(mem_row(5, g, 0, 1.0, "raw"));
-                rows.push(mem_row(5, g, (1i64 << 32) | 1, 5.0, "raw"));
+                rows.push(mem_row(5, g, 0, 1.0, ""));
             }
             rows.push(mem_row(6, 0, 11, 11.0, &keys));
             rows
         };
-        let budget = SampleBudget::new(55);
-        let mut charge = MemDrain::new(&budget, 1);
+        let budget = SampleBudget::new(11);
+        let mut charge = MemDrain::new(&budget);
         for r in rows() {
             charge.row(r).expect("within the budget");
         }
-        assert_eq!(budget.used(), 55);
+        assert_eq!(budget.used(), 11);
         let MemRead { runs, .. } = charge.finish(50_000).expect("the runs");
         assert_eq!(runs.len(), 11);
         assert!(runs.iter().all(|r| r.1 == 0 && r.2 == 0), "{runs:?}");
 
-        let budget = SampleBudget::new(54);
-        let mut charge = MemDrain::new(&budget, 1);
+        let budget = SampleBudget::new(10);
+        let mut charge = MemDrain::new(&budget);
         let got = rows().into_iter().try_for_each(|r| charge.row(r));
         assert!(
             matches!(
                 got,
                 Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
-                    cap: 54
+                    cap: 10
                 }))
             ),
             "{got:?}"
         );
-        // 54 admitted and the refused 55th, as today's row-by-row charge.
-        assert_eq!(budget.used(), 55);
-
-        // Review r2, finding 2: a group's count stops at the first sample
-        // past the cap, where today's charge stopped.
-        let budget = SampleBudget::new(2);
-        let mut charge = MemDrain::new(&budget, 1);
-        let got = charge.row(mem_row(5, 0, (1i64 << 32) | 1, 5.0, "raw"));
-        assert!(
-            matches!(
-                got,
-                Err(ReadError::QueryTooBroad(TooBroadReason::MetricSamples {
-                    cap: 2
-                }))
-            ),
-            "{got:?}"
-        );
-        assert_eq!(budget.used(), 3);
-    }
-
-    /// **Review r2, finding 2: `charge_n` stops at the first unit past the
-    /// cap**, as `n` calls to `charge_one` would.
-    #[test]
-    fn a_batch_charge_stops_at_the_first_refused_unit() {
-        let budget = SampleBudget::new(2);
-        assert!(budget.charge_n(5).is_err());
-        assert_eq!(budget.used(), 3);
-        let budget = SampleBudget::new(10);
-        budget.charge_n(4).expect("within");
-        budget.charge_n(6).expect("at the cap");
-        assert_eq!(budget.used(), 10);
-        assert!(budget.charge_n(3).is_err());
         assert_eq!(budget.used(), 11);
+
+        // A row at the former count index is one run, charged 1.
+        let budget = SampleBudget::new(2);
+        let mut charge = MemDrain::new(&budget);
+        charge
+            .row(mem_row(5, 0, (1i64 << 32) | 1, 5.0, ""))
+            .expect("one run within the budget");
+        assert_eq!(budget.used(), 1);
     }
 
     /// **Review r2, findings 1 and 4 (issue #904 part 6): a pushed node's
@@ -8091,7 +8028,7 @@ mod tests {
 
         let polls = Cell::new(0u32);
         let budget = SampleBudget::new(2);
-        let mut charge = MemDrain::new(&budget, 1);
+        let mut charge = MemDrain::new(&budget);
         let keys = r#"[[["k","a"]],[["k","b"]],[["k","c"]]]"#;
         let stream = futures::stream::iter(vec![
             Ok(mem_row(5, 0, 0, 1.0, "")),

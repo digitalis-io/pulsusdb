@@ -1232,7 +1232,7 @@ WHERE org_id = ''
   length(fps) AS series_n,
   if(series_n > 0, 1, 0) AS groups_n
 SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,
-  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h
+  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h
 FROM (
 SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg
 FROM (
@@ -1240,19 +1240,18 @@ FROM (
     sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
   FROM (
     SELECT gid, gi, agg,
-      toUInt8((series_n < 2 * groups_n AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1
+      toUInt8(gi != lagInFrame(gi) OVER w + 1
               OR agg != lagInFrame(agg) OVER w) AS is_new
     FROM (
       SELECT gid, gi,
-        if(series_n < 2 * groups_n AND gi = grid_n, sum(w), toUInt32(count())) AS agg
+        toUInt32(count()) AS agg
       FROM (
         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-          last.1 AS v, last.2 AS is_hist,
-          arrayJoin(if(series_n < 2 * groups_n, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, if(gi = grid_n, n, 0) AS w
+          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi
         FROM (
           SELECT fingerprint,
             argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)
-                   + toUInt128(reinterpretAsUInt64(v))) AS last, count() AS n
+                   + toUInt128(reinterpretAsUInt64(v))) AS last
           FROM (
             SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
                    reinterpretAsUInt64(value) = 9218868437227405314 AS stale
@@ -1267,7 +1266,7 @@ FROM (
           )
           GROUP BY fingerprint
         )
-        WHERE NOT last.3 OR series_n < 2 * groups_n
+        WHERE NOT last.3
       )
       GROUP BY gi, gid
     )
@@ -1290,7 +1289,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "grouped_fetch",
-            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n  (SELECT tuple(groupArray(fingerprint)) FROM (\n    SELECT DISTINCT fingerprint FROM (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 32, day = '2025-12-06', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value = 'x'\n    ))) AS fingerprint\n  )\n    )\n    LIMIT 50001\n  )) AS ids,\n  ids.1 AS fps,\n  arrayMap(x -> toUInt32(0), fps) AS gids,\n  [CAST([], 'Array(Tuple(String, String))')] AS keys,\n  length(fps) AS series_n,\n  if(series_n > 0, 1, 0) AS groups_n\nSELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h\nFROM (\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg\nFROM (\n  SELECT gid, gi, agg,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg,\n      toUInt8((series_n < 2 * groups_n AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1\n              OR agg != lagInFrame(agg) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        if(series_n < 2 * groups_n AND gi = grid_n, sum(w), toUInt32(count())) AS agg\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist,\n          arrayJoin(if(series_n < 2 * groups_n, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, if(gi = grid_n, n, 0) AS w\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last, count() AS n\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3 OR series_n < 2 * groups_n\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\n)\nUNION ALL\n(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')])",
+            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n  (SELECT tuple(groupArray(fingerprint)) FROM (\n    SELECT DISTINCT fingerprint FROM (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = ''\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 32, day = '2025-12-06', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = '' AND key = 'job' AND value = 'x'\n    ))) AS fingerprint\n  )\n    )\n    LIMIT 50001\n  )) AS ids,\n  ids.1 AS fps,\n  arrayMap(x -> toUInt32(0), fps) AS gids,\n  [CAST([], 'Array(Tuple(String, String))')] AS keys,\n  length(fps) AS series_n,\n  if(series_n > 0, 1, 0) AS groups_n\nSELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h\nFROM (\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg\nFROM (\n  SELECT gid, gi, agg,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg,\n      toUInt8(gi != lagInFrame(gi) OVER w + 1\n              OR agg != lagInFrame(agg) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        toUInt32(count()) AS agg\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\n)\nUNION ALL\n(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')])",
             note: None,
         },
     ],
@@ -1371,7 +1370,7 @@ WHERE org_id = 't2'
   length(fps) AS series_n,
   if(series_n > 0, 1, 0) AS groups_n
 SELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,
-  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h
+  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h
 FROM (
 SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg
 FROM (
@@ -1379,19 +1378,18 @@ FROM (
     sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
   FROM (
     SELECT gid, gi, agg,
-      toUInt8((series_n < 2 * groups_n AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1
+      toUInt8(gi != lagInFrame(gi) OVER w + 1
               OR agg != lagInFrame(agg) OVER w) AS is_new
     FROM (
       SELECT gid, gi,
-        if(series_n < 2 * groups_n AND gi = grid_n, sum(w), toUInt32(count())) AS agg
+        toUInt32(count()) AS agg
       FROM (
         SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
-          last.1 AS v, last.2 AS is_hist,
-          arrayJoin(if(series_n < 2 * groups_n, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, if(gi = grid_n, n, 0) AS w
+          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi
         FROM (
           SELECT fingerprint,
             argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)
-                   + toUInt128(reinterpretAsUInt64(v))) AS last, count() AS n
+                   + toUInt128(reinterpretAsUInt64(v))) AS last
           FROM (
             SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
                    reinterpretAsUInt64(value) = 9218868437227405314 AS stale
@@ -1406,7 +1404,7 @@ FROM (
           )
           GROUP BY fingerprint
         )
-        WHERE NOT last.3 OR series_n < 2 * groups_n
+        WHERE NOT last.3
       )
       GROUP BY gi, gid
     )
@@ -1429,7 +1427,7 @@ PlanExplain {
         },
         ExplainStage {
             name: "grouped_fetch",
-            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n  (SELECT tuple(groupArray(fingerprint)) FROM (\n    SELECT DISTINCT fingerprint FROM (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 32, day = '2025-12-06', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = 't2' AND key = 'job' AND value = 'x'\n    ))) AS fingerprint\n  )\n    )\n    LIMIT 50001\n  )) AS ids,\n  ids.1 AS fps,\n  arrayMap(x -> toUInt32(0), fps) AS gids,\n  [CAST([], 'Array(Tuple(String, String))')] AS keys,\n  length(fps) AS series_n,\n  if(series_n > 0, 1, 0) AS groups_n\nSELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), if(series_n < 2 * groups_n, 'raw', '')), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h\nFROM (\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg\nFROM (\n  SELECT gid, gi, agg,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg,\n      toUInt8((series_n < 2 * groups_n AND gi = grid_n) OR gi != lagInFrame(gi) OVER w + 1\n              OR agg != lagInFrame(agg) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        if(series_n < 2 * groups_n AND gi = grid_n, sum(w), toUInt32(count())) AS agg\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist,\n          arrayJoin(if(series_n < 2 * groups_n, arrayConcat(if(last.3, CAST([], 'Array(UInt32)'), [toUInt32(0)]), [toUInt32(grid_n)]), [toUInt32(0)])) AS gi, if(gi = grid_n, n, 0) AS w\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last, count() AS n\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3 OR series_n < 2 * groups_n\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\n)\nUNION ALL\n(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')])",
+            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n  (SELECT tuple(groupArray(fingerprint)) FROM (\n    SELECT DISTINCT fingerprint FROM (\nSELECT fingerprint\nFROM metric_series\nWHERE org_id = 't2'\n  AND day BETWEEN '2025-12-06' AND '2025-12-06'\n  AND bitAnd(hours, multiIf(day = '2025-12-06' AND day = '2025-12-06', 32, day = '2025-12-06', 16777184, day = '2025-12-06', 63, 16777215)) != 0\n  AND fingerprint IN (\n    SELECT arrayJoin((SELECT groupUniqArray(fingerprint) FROM (\n      SELECT fingerprint FROM metric_label_index WHERE org_id = 't2' AND key = 'job' AND value = 'x'\n    ))) AS fingerprint\n  )\n    )\n    LIMIT 50001\n  )) AS ids,\n  ids.1 AS fps,\n  arrayMap(x -> toUInt32(0), fps) AS gids,\n  [CAST([], 'Array(Tuple(String, String))')] AS keys,\n  length(fps) AS series_n,\n  if(series_n > 0, 1, 0) AS groups_n\nSELECT toUInt8(5) AS arm, toUInt128(gid) AS fingerprint, toInt64(gi_start) * 4294967296 + toInt64(gi_end) AS t, toFloat64(agg) AS v,\n  [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], toUInt8(0), ''), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')] AS h\nFROM (\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg\nFROM (\n  SELECT gid, gi, agg,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg,\n      toUInt8(gi != lagInFrame(gi) OVER w + 1\n              OR agg != lagInFrame(agg) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        toUInt32(count()) AS agg\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN if(series_n <= 50000, fps, CAST([], 'Array(UInt128)'))\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\n)\nUNION ALL\n(SELECT toUInt8(6), toUInt128(0), toInt64(series_n), toFloat64(groups_n), [CAST((0, 0., 0, 0, 0., [], [], [], [], [], [], [], 0, toJSONString(keys)), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8, String)')])",
             note: None,
         },
     ],
@@ -1488,17 +1486,53 @@ PlanExplain {
 -- memory Off
 === case 7 tenant '': max by (i) (g{job="x"})
 -- statements 1
-(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h
-FROM metric_samples
-WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000
-  AND fingerprint IN ('9100012', '9100014', '9100016', '9100018')
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))
-UNION ALL
-(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]
-FROM metric_hist_samples AS hs
-WHERE hs.org_id = '' AND hs.unix_milli > 1764999700000 AND hs.unix_milli <= 1765000000000
-  AND hs.fingerprint IN ('9100012', '9100014', '9100016', '9100018')
-ORDER BY hs.fingerprint, hs.unix_milli)
+WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,
+     CAST(['9100012', '9100014', '9100016', '9100018'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2, 3], 'Array(UInt32)') AS gids
+SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags
+FROM (
+  SELECT gid, gi, agg, flags,
+    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+  FROM (
+    SELECT gid, gi, agg, flags,
+      toUInt8(gi != lagInFrame(gi) OVER w + 1
+              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)
+              OR flags != lagInFrame(flags) OVER w) AS is_new
+    FROM (
+      SELECT gid, gi,
+        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),
+           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,
+        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags
+      FROM (
+        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
+          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi
+        FROM (
+          SELECT fingerprint,
+            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)
+                   + toUInt128(reinterpretAsUInt64(v))) AS last
+          FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps
+            ORDER BY fingerprint, ts
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps
+          )
+          GROUP BY fingerprint
+        )
+        WHERE NOT last.3
+      )
+      GROUP BY gi, gid
+    )
+    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+)
+GROUP BY gid, run
+ORDER BY gid, gi_start
 -- end
 -- explain
 PlanExplain {
@@ -1510,15 +1544,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "grouped_push",
-            sql: "declined: TooFewSeriesPerGroup",
-            note: Some(
-                "issue #549: this selector takes the sample fetch below",
-            ),
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000\n  AND fingerprint IN ('9100012', '9100014', '9100016', '9100018')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = '' AND hs.unix_milli > 1764999700000 AND hs.unix_milli <= 1765000000000\n  AND hs.fingerprint IN ('9100012', '9100014', '9100016', '9100018')\nORDER BY hs.fingerprint, hs.unix_milli)",
+            name: "grouped_fetch",
+            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n     CAST(['9100012', '9100014', '9100016', '9100018'], 'Array(UInt128)') AS fps,\n     CAST([0, 1, 2, 3], 'Array(UInt32)') AS gids\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags\nFROM (\n  SELECT gid, gi, agg, flags,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg, flags,\n      toUInt8(gi != lagInFrame(gi) OVER w + 1\n              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)\n              OR flags != lagInFrame(flags) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,\n        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = '' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\nORDER BY gid, gi_start",
             note: None,
         },
     ],
@@ -1536,41 +1563,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                        ],
                     },
                 ),
             ],
@@ -1587,13 +1586,13 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(max)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },
@@ -1605,17 +1604,53 @@ PlanExplain {
 -- memory Off
 === case 7 tenant 't2': max by (i) (g{job="x"})
 -- statements 1
-(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h
-FROM metric_samples
-WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000
-  AND fingerprint IN ('9100014', '9100016', '9100018', '9100020')
-ORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))
-UNION ALL
-(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]
-FROM metric_hist_samples AS hs
-WHERE hs.org_id = 't2' AND hs.unix_milli > 1764999700000 AND hs.unix_milli <= 1765000000000
-  AND hs.fingerprint IN ('9100014', '9100016', '9100018', '9100020')
-ORDER BY hs.fingerprint, hs.unix_milli)
+WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,
+     CAST(['9100014', '9100016', '9100018', '9100020'], 'Array(UInt128)') AS fps,
+     CAST([0, 1, 2, 3], 'Array(UInt32)') AS gids
+SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags
+FROM (
+  SELECT gid, gi, agg, flags,
+    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run
+  FROM (
+    SELECT gid, gi, agg, flags,
+      toUInt8(gi != lagInFrame(gi) OVER w + 1
+              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)
+              OR flags != lagInFrame(flags) OVER w) AS is_new
+    FROM (
+      SELECT gid, gi,
+        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),
+           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,
+        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags
+      FROM (
+        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,
+          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi
+        FROM (
+          SELECT fingerprint,
+            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)
+                   + toUInt128(reinterpretAsUInt64(v))) AS last
+          FROM (
+            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale
+            FROM metric_samples
+            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps
+            ORDER BY fingerprint, ts
+            UNION ALL
+            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,
+                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale
+            FROM metric_hist_samples
+            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps
+          )
+          GROUP BY fingerprint
+        )
+        WHERE NOT last.3
+      )
+      GROUP BY gi, gid
+    )
+    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+)
+GROUP BY gid, run
+ORDER BY gid, gi_start
 -- end
 -- explain
 PlanExplain {
@@ -1627,15 +1662,8 @@ PlanExplain {
             note: None,
         },
         ExplainStage {
-            name: "grouped_push",
-            sql: "declined: TooFewSeriesPerGroup",
-            note: Some(
-                "issue #549: this selector takes the sample fetch below",
-            ),
-        },
-        ExplainStage {
-            name: "sample_fetch",
-            sql: "(SELECT toUInt8(3) AS arm, fingerprint, unix_milli AS t, value AS v, CAST([], 'Array(Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8))') AS h\nFROM metric_samples\nWHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000\n  AND fingerprint IN ('9100014', '9100016', '9100018', '9100020')\nORDER BY fingerprint, unix_milli, reinterpretAsUInt64(value))\nUNION ALL\n(SELECT toUInt8(1), hs.fingerprint AS fingerprint, hs.unix_milli AS t, 0., [CAST((hs.schema, hs.zero_threshold, hs.zero_count, hs.count, hs.sum, hs.pos_span_offsets, hs.pos_span_lengths, hs.pos_bucket_deltas, hs.neg_span_offsets, hs.neg_span_lengths, hs.neg_bucket_deltas, hs.custom_values, hs.counter_reset_hint), 'Tuple(Int8, Float64, UInt64, UInt64, Float64, Array(Int32), Array(UInt32), Array(Int64), Array(Int32), Array(UInt32), Array(Int64), Array(Float64), UInt8)')]\nFROM metric_hist_samples AS hs\nWHERE hs.org_id = 't2' AND hs.unix_milli > 1764999700000 AND hs.unix_milli <= 1765000000000\n  AND hs.fingerprint IN ('9100014', '9100016', '9100018', '9100020')\nORDER BY hs.fingerprint, hs.unix_milli)",
+            name: "grouped_fetch",
+            sql: "WITH 1765000000000 AS grid_start, 1 AS grid_step, 1 AS grid_n, 300000 AS lookback,\n     CAST(['9100014', '9100016', '9100018', '9100020'], 'Array(UInt128)') AS fps,\n     CAST([0, 1, 2, 3], 'Array(UInt32)') AS gids\nSELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg, any(flags) AS flags\nFROM (\n  SELECT gid, gi, agg, flags,\n    sum(is_new) OVER (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n  FROM (\n    SELECT gid, gi, agg, flags,\n      toUInt8(gi != lagInFrame(gi) OVER w + 1\n              OR reinterpretAsUInt64(agg) != reinterpretAsUInt64(lagInFrame(agg) OVER w)\n              OR flags != lagInFrame(flags) OVER w) AS is_new\n    FROM (\n      SELECT gid, gi,\n        if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           maxIf(v, NOT is_hist AND NOT isNaN(v))) AS agg,\n        toUInt8(if(countIf(NOT is_hist) > 0, 1, 0) + if(countIf(is_hist) > 0, 2, 0)) AS flags\n      FROM (\n        SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, fingerprint,\n          last.1 AS v, last.2 AS is_hist, toUInt32(0) AS gi\n        FROM (\n          SELECT fingerprint,\n            argMax((v, is_hist, stale), bitShiftLeft(toUInt128(ts), 65) + bitShiftLeft(toUInt128(is_hist), 64)\n                   + toUInt128(reinterpretAsUInt64(v))) AS last\n          FROM (\n            SELECT fingerprint, unix_milli AS ts, value AS v, CAST(0, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(value) = 9218868437227405314 AS stale\n            FROM metric_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps\n            ORDER BY fingerprint, ts\n            UNION ALL\n            SELECT fingerprint, unix_milli AS ts, CAST(0, 'Float64') AS v, CAST(1, 'UInt8') AS is_hist,\n                   reinterpretAsUInt64(sum) = 9218868437227405314 AS stale\n            FROM metric_hist_samples\n            WHERE org_id = 't2' AND unix_milli > 1764999700000 AND unix_milli <= 1765000000000 AND fingerprint IN fps\n          )\n          GROUP BY fingerprint\n        )\n        WHERE NOT last.3\n      )\n      GROUP BY gi, gid\n    )\n    WINDOW w AS (PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n  )\n)\nGROUP BY gid, run\nORDER BY gid, gi_start",
             note: None,
         },
     ],
@@ -1653,41 +1681,13 @@ PlanExplain {
                     SqlPartShape {
                         kind: "sql",
                         name: "metric_samples",
-                        also_reads: [],
+                        also_reads: [
+                            "metric_hist_samples",
+                        ],
                         issue: "once",
                         cut: None,
                         seed: None,
                         yields: "candidates",
-                    },
-                ),
-                Sql(
-                    SqlPartShape {
-                        kind: "sql",
-                        name: "metric_hist_samples",
-                        also_reads: [],
-                        issue: "once",
-                        cut: Some(
-                            CutShape {
-                                why: "disjoint_sources",
-                                source: None,
-                                key: None,
-                                sources: [
-                                    "metric_samples",
-                                    "metric_hist_samples",
-                                ],
-                                cost: None,
-                            },
-                        ),
-                        seed: None,
-                        yields: "candidates",
-                    },
-                ),
-                Engine(
-                    EnginePartShape {
-                        kind: "engine",
-                        links: [
-                            1,
-                        ],
                     },
                 ),
             ],
@@ -1704,13 +1704,13 @@ PlanExplain {
                 },
                 LinkShape {
                     i: 1,
-                    part: 2,
+                    part: 0,
                     stage: "Aggregate(max)",
-                    how: "residual",
-                    fidelity: None,
-                    why: Some(
-                        "not_yet_lowered",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
                     ),
+                    why: None,
                 },
             ],
         },

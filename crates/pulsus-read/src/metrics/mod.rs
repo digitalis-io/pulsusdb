@@ -55,7 +55,7 @@
 //!   the chain builder. Built only under `X-Pulsus-Explain: 1`, and it
 //!   changes no statement.
 //! - [`grouped`] *(issue #549)* — the grouped instant read's decision,
-//!   group assignment, threshold and fold: whether `min`/`max`/`count`/
+//!   group assignment and fold: whether `min`/`max`/`count`/
 //!   `group` over a plain instant selector is answered by one statement
 //!   instead of a sample fetch plus an in-process
 //!   reduction.

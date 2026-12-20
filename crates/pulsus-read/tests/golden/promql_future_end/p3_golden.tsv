@@ -286,7 +286,7 @@ org=	route=pushed	q=5	[("job", "x")]	32	4014000000000000	5.0
 org=	route=pushed	q=5	[("job", "x")]	33	4014000000000000	5.0
 org=	route=pushed	q=5	[("job", "x")]	34	4014000000000000	5.0
 org=	route=pushed	q=5	annotations	([], [])
-org=	route=pushed	q=5	facts	charged 700	reads Unrouted	raw false
+org=	route=pushed	q=5	facts	charged 1	reads Unrouted	raw false
 org=	route=pushed	q=6	[]	0	40b6990000000000	5785.0
 org=	route=pushed	q=6	[]	1	40b6d50000000000	5845.0
 org=	route=pushed	q=6	[]	2	40b7110000000000	5905.0
@@ -323,7 +323,7 @@ org=	route=pushed	q=6	[]	32	40bda10000000000	7585.0
 org=	route=pushed	q=6	[]	33	40bda10000000000	7585.0
 org=	route=pushed	q=6	[]	34	40bda10000000000	7585.0
 org=	route=pushed	q=6	annotations	([], [])
-org=	route=pushed	q=6	facts	charged 700	reads Unrouted	raw false
+org=	route=pushed	q=6	facts	charged 31	reads Unrouted	raw false
 org=	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
 org=	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
 org=	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b5090000000000	5385.0
@@ -977,7 +977,7 @@ org=t2	route=pushed	q=5	[("job", "x")]	32	4018000000000000	6.0
 org=t2	route=pushed	q=5	[("job", "x")]	33	4018000000000000	6.0
 org=t2	route=pushed	q=5	[("job", "x")]	34	4018000000000000	6.0
 org=t2	route=pushed	q=5	annotations	([], [])
-org=t2	route=pushed	q=5	facts	charged 840	reads Unrouted	raw false
+org=t2	route=pushed	q=5	facts	charged 1	reads Unrouted	raw false
 org=t2	route=pushed	q=6	[]	0	40bae50000000000	6885.0
 org=t2	route=pushed	q=6	[]	1	40bb210000000000	6945.0
 org=t2	route=pushed	q=6	[]	2	40bb5d0000000000	7005.0
@@ -1014,7 +1014,7 @@ org=t2	route=pushed	q=6	[]	32	40c0f68000000000	8685.0
 org=t2	route=pushed	q=6	[]	33	40c0f68000000000	8685.0
 org=t2	route=pushed	q=6	[]	34	40c0f68000000000	8685.0
 org=t2	route=pushed	q=6	annotations	([], [])
-org=t2	route=pushed	q=6	facts	charged 840	reads Unrouted	raw false
+org=t2	route=pushed	q=6	facts	charged 31	reads Unrouted	raw false
 org=t2	route=pushed	q=7	annotations	([], ["PromQL info: incompatible sample types encountered for binary operator \"+\": float + histogram"])
 org=t2	route=pushed	q=7	facts	charged 197	reads Unrouted	raw false
 org=t2	route=inproc	q=1	[("i", "a"), ("job", "x"), ("__name__", "m")]	0	40b8f10000000000	6385.0
