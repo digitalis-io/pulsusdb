@@ -4182,6 +4182,13 @@ enum P3Cap {
     HistDrop,
     /// A cap a tenant.
     Fixed([u64; 2]),
+    /// The least node statement's escaped length at the default cap, as
+    /// this run wrote it: every node of the request is one byte too long.
+    /// Measured, since a lookup's text (its hour masks) changes length
+    /// with the time of day.
+    Under,
+    /// [`P3Cap::Under`] plus one: the least node fits.
+    Over,
 }
 
 impl P3Cap {
@@ -4192,6 +4199,8 @@ impl P3Cap {
             P3Cap::NoOthers => "noothers",
             P3Cap::HistDrop => "histdrop",
             P3Cap::Fixed(_) => "fixed",
+            P3Cap::Under => "under",
+            P3Cap::Over => "over",
         }
     }
 }
@@ -4308,7 +4317,7 @@ fn p3_golden() -> std::collections::BTreeMap<String, Vec<String>> {
 
 /// P3b's cases (plan-P3b §3, §4).
 fn p3_cases(end: i64) -> Vec<P3Case> {
-    use P3Cap::{Fixed, HistDrop, Len, NoOthers, One};
+    use P3Cap::{Fixed, HistDrop, Len, NoOthers, One, Over, Under};
     use P3Want::{Default, Own, Same};
     let d = || cc_range(end, 48 * HOUR, 12 * MIN);
     let three = || cc_range(end, 72 * HOUR, 24 * MIN);
@@ -4577,7 +4586,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             r#"sum by (i) (rate(m_total{job="x"}[24m])) or sum(rate(w_total[24m]))"#,
             three(),
             Short,
-            vec![(Fixed([5_982, 5_992]), Own)],
+            vec![(Under, Own)],
             Listed([&[9_091, 9_092], &[9_106, 9_107]]),
         ),
         c(
@@ -4585,7 +4594,7 @@ fn p3_cases(end: i64) -> Vec<P3Case> {
             "sum(rate(w_total[24m]))",
             three(),
             Short,
-            vec![(Fixed([5_982, 5_992]), Same)],
+            vec![(Under, Same), (Over, Default)],
             P3Budgets::None,
         ),
     ];
@@ -4978,7 +4987,19 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
             .map(|(_, sql, _)| p3_escaped(sql))
             .max()
     };
+    let least = |o: &P3Out| {
+        o.explained
+            .iter()
+            .filter(|(n, sql, _)| {
+                (n == "pushed_aggregate" || n == "grouped_fetch") && !sql.starts_with("declined")
+            })
+            .map(|(_, sql, _)| p3_escaped(sql))
+            .min()
+            .unwrap_or_else(|| panic!("{}: no node at default", case.id))
+    };
     match cap {
+        P3Cap::Under => least(default),
+        P3Cap::Over => least(default) + 1,
         P3Cap::One => 1,
         P3Cap::Fixed(caps) => caps[t],
         P3Cap::Len => node(default).unwrap_or_else(|| panic!("{}: no node at default", case.id)),
@@ -5067,6 +5088,8 @@ async fn p3_record(mode: PcMode) -> (Vec<P3Line>, Vec<String>) {
             let mut at: Vec<(P3Cap, u64, P3Out)> = Vec::new();
             for (cap, _) in &case.caps {
                 let n = p3_cap_of(&case, *cap, t, &default, len_run.as_ref());
+                // `Under` and `Over` are measured on the run, so their
+                // lengths are no base figure.
                 if matches!(cap, P3Cap::Len | P3Cap::NoOthers | P3Cap::HistDrop) {
                     caps.push(format!(
                         "{db}\t{}\t{}\t'{org}'\tbytes {n}",
@@ -5633,13 +5656,13 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
         return;
     }
     let (lines, _) = p3_subject().await;
-    p3_check(&[("Sib", &[]), ("SibW", &["fixed"])], "T-P3b-19");
+    p3_check(&[("Sib", &[]), ("SibW", &["under", "over"])], "T-P3b-19");
     let golden = p3_golden();
     let mut failures = Vec::new();
     for (org, charge) in [("", 9_092u64), ("t2", 9_107)] {
-        let o = p3_line(lines, "Sib", "fixed", org);
+        let o = p3_line(lines, "Sib", "under", org);
         let base = golden
-            .get(&p3_key("c2", "Sib", "fixed", org, None))
+            .get(&p3_key("c2", "Sib", "under", org, None))
             .cloned()
             .unwrap_or_default();
         let base_sent: Vec<&str> = base
@@ -5669,8 +5692,8 @@ async fn t_p3b_19_each_node_takes_its_own_route() {
             ));
         }
         let (below, at) = (
-            p3_budget(lines, "Sib", "fixed", org, charge - 1),
-            p3_budget(lines, "Sib", "fixed", org, charge),
+            p3_budget(lines, "Sib", "under", org, charge - 1),
+            p3_budget(lines, "Sib", "under", org, charge),
         );
         if below != format!("MetricSamples {{ cap: {} }}", charge - 1) || at != "ok" {
             failures.push(format!("Sib '{org}': {below} below, {at} at the charge"));
@@ -5949,16 +5972,60 @@ async fn p4_land(db: &str, end: i64) -> Fixture {
     f
 }
 
+/// The 60 s and 720 s levels of `f` merged into one part a partition on
+/// both shards, and shard 1's second replica caught up. A level is built an
+/// hour a statement and merged in the background, and the part layout moves
+/// a read's rows: with the anchor across midnight, merging the levels moved
+/// jwmix's `t2` read from 3,485,217 to 3,469,859 rows. Merged here, so
+/// T-P4c-9's rows do not depend on how far the background merges got.
+async fn p4_merge_levels(f: &Fixture) {
+    for r in [60, 720] {
+        for node in [&f.shard1, &f.shard2] {
+            exec(
+                node,
+                &format!("OPTIMIZE TABLE {}.metric_samples_{r}s FINAL", f.db),
+            )
+            .await;
+        }
+        exec(
+            &f.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+        )
+        .await;
+    }
+}
+
+/// P4c's anchor: C2's, down to two hours (on the 1,440 s lattice and on an
+/// hour), and moved to 22:00 the day before when the fixture's six hours,
+/// with the hour its first registration falls in, would cross a UTC day.
+/// A day splits each table's partitions, and a read of a series split over
+/// two partitions reads more rows: jwmix read 3,463,169 and 3,485,217 rows
+/// (`''`, `t2`) with the anchor at 04:24, against 3,440,641 and 3,452,449
+/// at 20:00. T-P4c-9 compares those rows, so they must not depend on the
+/// time of day the fixture is built.
+fn p4_anchor(c2: i64) -> i64 {
+    let end = c2.div_euclid(2 * HOUR) * 2 * HOUR;
+    let day = end.div_euclid(DAY) * DAY;
+    if end - 7 * HOUR < day {
+        day - 2 * HOUR
+    } else {
+        end
+    }
+}
+
 /// Both databases, their levels' newest run ends asserted.
 async fn p4_databases() -> P4Dbs {
-    let end = cc_anchor(
-        &ChClient::new(shard1_config("default"))
-            .await
-            .expect("connect"),
-    )
-    .await;
+    let end = p4_anchor(
+        cc_anchor(
+            &ChClient::new(shard1_config("default"))
+                .await
+                .expect("connect"),
+        )
+        .await,
+    );
     let wide = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_wide"), end).await;
     cc_levels(&wide).await;
+    p4_merge_levels(&wide).await;
     let lag = p4_land(&pulsus_testkit::test_db("pulsus_read_it_p4c_lag"), end).await;
     build_level_to(&lag, end - 48 * MIN).await;
     for node in [&lag.shard1, &lag.shard2] {
@@ -5969,6 +6036,7 @@ async fn p4_databases() -> P4Dbs {
         &format!("SYSTEM SYNC REPLICA {}.metric_samples_720s", lag.db),
     )
     .await;
+    p4_merge_levels(&lag).await;
     assert_eq!(pc_newest_run(&wide, 60).await, [end; 2], "wide 60 s");
     assert_eq!(
         pc_newest_run(&lag, 60).await,
