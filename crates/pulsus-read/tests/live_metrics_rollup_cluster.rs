@@ -4976,7 +4976,10 @@ fn p3_escaped(text: &str) -> u64 {
 /// The cap `cap` stands for in tenant `t`, from the explained runs at
 /// `default` and at `len`.
 fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&P3Out>) -> u64 {
-    let node = |o: &P3Out| {
+    // The one choice of which explained statements are the case's nodes:
+    // a pushed node's statement, not a decline, holding `case.node` when
+    // given; each as its escaped length.
+    let nodes = |o: &P3Out| -> Vec<u64> {
         o.explained
             .iter()
             .filter(|(n, sql, _)| {
@@ -4985,15 +4988,12 @@ fn p3_cap_of(case: &P3Case, cap: P3Cap, t: usize, default: &P3Out, len: Option<&
                     && case.node.is_none_or(|holds| sql.contains(holds))
             })
             .map(|(_, sql, _)| p3_escaped(sql))
-            .max()
+            .collect()
     };
+    let node = |o: &P3Out| nodes(o).into_iter().max();
     let least = |o: &P3Out| {
-        o.explained
-            .iter()
-            .filter(|(n, sql, _)| {
-                (n == "pushed_aggregate" || n == "grouped_fetch") && !sql.starts_with("declined")
-            })
-            .map(|(_, sql, _)| p3_escaped(sql))
+        nodes(o)
+            .into_iter()
             .min()
             .unwrap_or_else(|| panic!("{}: no node at default", case.id))
     };
