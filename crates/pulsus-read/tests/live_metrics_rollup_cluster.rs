@@ -2573,6 +2573,9 @@ struct CcCase {
     route: CcRoute,
     wide: bool,
     cfg: fn(&mut MetricsConfig),
+    /// The engine's statement cap, when the case sets one (issue #989
+    /// step 7).
+    cap: Option<u64>,
 }
 
 fn cc_range(end: i64, span: i64, step: i64) -> MetricQueryParams {
@@ -2612,6 +2615,7 @@ fn cc_cases(end: i64) -> Vec<CcCase> {
         route,
         wide: false,
         cfg: cc_plain,
+        cap: None,
     };
     vec![
         case("1", r#"m_total{job="x"}"#, cc_instant(end), Warm, Raw),
@@ -2775,6 +2779,77 @@ fn cc_cases(end: i64) -> Vec<CcCase> {
             cfg: |c| c.cache_max_series = 299,
             ..case("28-299", r#"sum(rate({job="w"}[5m]))"#, two_h(), Warm, Raw)
         },
+        // Issue #989 step 7: raw range pushes over the cache's list, the
+        // lookup kept out of window, at the cap and for a subset (part W).
+        case(
+            "36",
+            r#"sum(rate(m_total{job="x"}[5m]))"#,
+            two_h(),
+            Short,
+            Raw,
+        ),
+        case("37", "sum by (i) (rate(w_total[5m]))", two_h(), Warm, Raw),
+        case(
+            "38",
+            r#"sum without (i) (rate(m_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "39",
+            "sum without (i) (rate(w_total[5m]))",
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        CcCase {
+            cap: Some(10_000),
+            ..case("40", "sum(rate(w_total[5m]))", two_h(), Warm, Raw)
+        },
+        case(
+            "41",
+            r#"sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "42",
+            r#"sum by (i) (rate(m_total{job="x"}[5m]))"#,
+            cc_instant(end),
+            Warm,
+            Raw,
+        ),
+        case("43", "sum by (i) (rate(w_total[5m]))", two_h(), Short, Raw),
+        case(
+            "44",
+            r#"sum without (i) (rate(m_total{job="x"}[5m]))"#,
+            two_h(),
+            Short,
+            Raw,
+        ),
+        case(
+            "37s",
+            r#"sum by (i) (rate(w_total{i=~"1."}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "10s",
+            r#"sum(rate(w_total{i=~"1."}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "8s",
+            r#"sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
     ]
 }
 
@@ -3019,6 +3094,7 @@ async fn cc_run(
     );
     let c_plain = format!("{}_cc_{what}_plain_{stamp}", f.db);
     let c_explained = format!("{}_cc_{what}_explained_{stamp}", f.db);
+    let cap = case.cap;
     let engine = |comment: String, cfg: MetricsConfig| {
         let cache = Arc::clone(cache);
         let slot = Arc::clone(slot);
@@ -3031,6 +3107,7 @@ async fn cc_run(
             )
             .with_rollup_levels(slot)
             .with_query_log_comment(&comment)
+            .with_statement_cap(cap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
         }
     };
     let expr = parse(case.q).expect("parses");

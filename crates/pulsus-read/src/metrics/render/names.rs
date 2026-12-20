@@ -286,6 +286,12 @@ pub enum SideRole {
     LevelRange,
     /// A level side of a join node.
     LevelJoin,
+    /// Issue #989 step 7, stub until the change: the one side of a range
+    /// node read raw; `whole`: its list is the metric's whole cached set.
+    RawRange { whole: bool },
+    /// Issue #989 step 7, stub until the change: a range node's side over a
+    /// `__name__` regex.
+    NameRegex,
 }
 
 /// A side form's kind, before its builder writes the list and members.
@@ -322,7 +328,16 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         (SideRole::LevelRange, Some(n)) if n > LEVEL_IDS_KNOWN_ABOVE => FormKind::ListedOnce,
         (SideRole::LevelRange, Some(_)) | (SideRole::LevelJoin, Some(_)) => FormKind::Listed,
         (SideRole::LevelRange, None) => FormKind::LookupOnce,
-        (SideRole::LevelJoin, None) | (SideRole::Raw, _) => FormKind::Lookup,
+        (SideRole::LevelJoin, None)
+        | (SideRole::Raw | SideRole::RawRange { .. } | SideRole::NameRegex, _) => FormKind::Lookup,
+    }
+}
+
+impl FormKind {
+    /// Issue #989 step 7, stub until the change: whether the form writes
+    /// the cache's list.
+    pub fn is_listed(self) -> bool {
+        false
     }
 }
 
@@ -1078,6 +1093,40 @@ mod tests {
             (SideRole::LevelJoin, Some(300), FormKind::Listed),
             (SideRole::LevelJoin, None, FormKind::Lookup),
             (SideRole::Raw, None, FormKind::Lookup),
+            // Issue #989 step 7: a raw range side's list when whole (part W).
+            (
+                SideRole::RawRange { whole: true },
+                Some(256),
+                FormKind::Listed,
+            ),
+            (
+                SideRole::RawRange { whole: true },
+                Some(257),
+                FormKind::ListedOnce,
+            ),
+            (
+                SideRole::RawRange { whole: true },
+                Some(4_000),
+                FormKind::ListedOnce,
+            ),
+            (
+                SideRole::RawRange { whole: true },
+                Some(4_001),
+                FormKind::Lookup,
+            ),
+            (
+                SideRole::RawRange { whole: false },
+                Some(3),
+                FormKind::Lookup,
+            ),
+            (
+                SideRole::RawRange { whole: false },
+                Some(257),
+                FormKind::Lookup,
+            ),
+            (SideRole::RawRange { whole: false }, None, FormKind::Lookup),
+            (SideRole::Raw, Some(3), FormKind::Lookup),
+            (SideRole::NameRegex, Some(3), FormKind::Lookup),
         ] {
             let got = side_form(role, listed);
             if got != want {

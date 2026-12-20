@@ -88,7 +88,7 @@ use pulsus_promql::Grouping;
 use crate::logql::escape::ch_string;
 
 use super::super::grouped::{Grid, GroupedOp, JoinOp, PushedRangeFn, RangeAggOp, RunForm};
-use super::names::{self, Col, LevelIdsFrom, Set, level_ids_decl, member, scope};
+use super::names::{self, Col, LevelIdsFrom, Set, SideForm, level_ids_decl, member, scope};
 use super::routed::hist_n;
 use super::sample;
 use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
@@ -769,6 +769,38 @@ pub fn range_aggregate_fetch(
             ids_sql,
             members_scope,
         },
+    )
+}
+
+/// Issue #989 step 7, stub until the change: [`range_aggregate_fetch`]
+/// with the side's series named as `form` says.
+#[allow(clippy::too_many_arguments)]
+pub fn range_aggregate_side(
+    tenant: &Tenant,
+    samples_table: &str,
+    hist_samples_table: &str,
+    labels_table: &str,
+    _form: &SideForm,
+    ids_sql: &str,
+    members_scope: Option<&str>,
+    grouping: Option<&Grouping>,
+    grid: Grid,
+    range_ms: i64,
+    op: RangeAggOp,
+    func: PushedRangeFn,
+) -> String {
+    range_aggregate_fetch(
+        tenant,
+        samples_table,
+        hist_samples_table,
+        labels_table,
+        ids_sql,
+        members_scope,
+        grouping,
+        grid,
+        range_ms,
+        op,
+        func,
     )
 }
 
@@ -2530,6 +2562,17 @@ pub fn listed_members(
     }
 }
 
+/// Issue #989 step 7, stub until the change: a listed side's list and
+/// members.
+pub fn listed_side(
+    _kind: names::FormKind,
+    _pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)>,
+    _grouping: Option<&Grouping>,
+    _level: bool,
+) -> (String, String) {
+    (String::new(), String::new())
+}
+
 /// Issue #983, tests only: the [`members_known_for`] calls on this thread.
 #[cfg(test)]
 pub(crate) mod members_probe {
@@ -2543,6 +2586,260 @@ mod tests {
     use super::*;
     use pulsus_model::Fingerprint;
     use pulsus_promql::BinOp;
+
+    // -- issue #989 step 7: a raw range side named by the range rule ------
+
+    /// `n` series of `m`, IDs `n..=1` (given in descending order),
+    /// labelled `i`, `job` and `k`, their IDs minted.
+    fn u7_pairs(n: u128) -> Vec<(FpLiteral, &'static pulsus_model::LabelSet)> {
+        (1..=n)
+            .rev()
+            .map(|i| {
+                let labels: &'static pulsus_model::LabelSet =
+                    Box::leak(Box::new(pulsus_model::LabelSet::from_verbatim([
+                        ("i".to_string(), format!("v{i}")),
+                        ("job".to_string(), "x".to_string()),
+                        ("k".to_string(), "z".to_string()),
+                    ])));
+                (Fingerprint::from_raw(i).sql_literal(), labels)
+            })
+            .collect()
+    }
+
+    /// The raw range statement for tenant `t2`, the side's list (`n`
+    /// series, `None`: a lookup) whole or not (part W), grouped as
+    /// `grouping` says; and its form.
+    fn u7_render_as(whole: bool, n: Option<u128>, grouping: &str) -> (String, SideForm) {
+        let t2 = crate::metrics::t6_4::t2();
+        let g = grouping_of(grouping);
+        let kind = names::side_form(names::SideRole::RawRange { whole }, n.map(|n| n as usize));
+        let form = SideForm::new(
+            kind,
+            n.filter(|_| kind.is_listed())
+                .map(|n| listed_side(kind, u7_pairs(n), g.as_ref(), false)),
+        );
+        let sql = range_aggregate_side(
+            &t2,
+            "metric_samples",
+            "metric_hist_samples",
+            "metric_labels",
+            &form,
+            "IDS",
+            Some("m"),
+            g.as_ref(),
+            plan_grid(),
+            300_000,
+            RangeAggOp::Sum,
+            PushedRangeFn::Rate,
+        );
+        (sql, form)
+    }
+
+    /// [`u7_render_as`] for a whole list.
+    fn u7_render(n: Option<u128>, grouping: &str) -> (String, SideForm) {
+        u7_render_as(true, n, grouping)
+    }
+
+    /// `'1', '2', …, 'n'`.
+    fn u7_list(n: u128) -> String {
+        (1..=n)
+            .map(|i| format!("'{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// **U7-1**: three listed series, `by (i)`: the list at the sample read
+    /// and the histogram count and as the members' IDs; the members carry
+    /// the `by` label only, ranked by ID; no series or label table; the
+    /// tenant at both table reads.
+    #[test]
+    fn u7_1_a_listed_grouped_raw_node_reads_no_series_table() {
+        let (sql, _) = u7_render(Some(3), "by (i)");
+        let list = u7_list(3);
+        for (what, text, want) in [
+            ("read and count", format!("fingerprint IN ({list})"), 2),
+            (
+                "members' IDs",
+                format!("FROM (SELECT CAST([{list}], 'Array(UInt128)') AS f))"),
+                1,
+            ),
+            (
+                "members' labels",
+                r#"CAST(['{"i":"v1"}', '{"i":"v2"}', '{"i":"v3"}'], 'Array(String)')"#.to_string(),
+                1,
+            ),
+            (
+                "the group key",
+                "SELECT arrayFilter(kv -> kv.1 IN ('i'), m.kv) AS gid, m.rank AS rank".to_string(),
+                1,
+            ),
+            ("tenant", "org_id = 't2'".to_string(), 2),
+            ("no other tenant", "org_id = ''".to_string(), 0),
+            ("no series table", "metric_series".to_string(), 0),
+            ("no label table", "metric_labels".to_string(), 0),
+            ("no ID array", "series_ids".to_string(), 0),
+        ] {
+            assert_eq!(
+                sql.matches(text.as_str()).count(),
+                want,
+                "U7-1 {what}: {sql}"
+            );
+        }
+    }
+
+    /// **U7-2**: no grouping: no join, ranked by ID; at 256 series the list
+    /// at both reads; at 257 the list once, as `series_ids`, read by both.
+    #[test]
+    fn u7_2_an_ungrouped_raw_node_names_its_list_by_count() {
+        for (n, inline, once) in [(256u128, 2, 0), (257, 0, 1)] {
+            let (sql, _) = u7_render(Some(n), "none");
+            let list = u7_list(n);
+            for (what, text, want) in [
+                ("inline", format!("fingerprint IN ({list})"), inline),
+                ("declared", format!("CAST([{list}], 'Array(UInt128)') AS series_ids"), once),
+                (
+                    "read by name",
+                    "fingerprint IN (SELECT arrayJoin(series_ids))".to_string(),
+                    2 * once,
+                ),
+                ("no join", "JOIN".to_string(), 0),
+                (
+                    "rank by ID",
+                    "SELECT CAST([], 'Array(Tuple(String, String))') AS gid, s.fingerprint AS rank, arrayJoin(s.sts) AS st".to_string(),
+                    1,
+                ),
+                ("no labels", "'{\"".to_string(), 0),
+                ("tenant", "org_id = 't2'".to_string(), 2),
+                ("no series table", "metric_series".to_string(), 0),
+            ] {
+                assert_eq!(sql.matches(text.as_str()).count(), want, "U7-2 {n} {what}");
+            }
+        }
+    }
+
+    /// **U7-3**: a raw range side whose list is not whole (part W), is
+    /// whole but longer than [`names::RAW_LISTED_AT_MOST`], or is looked
+    /// up, keeps today's statement byte for byte.
+    #[test]
+    fn u7_3_a_raw_side_not_whole_keeps_its_lookup() {
+        let t2 = crate::metrics::t6_4::t2();
+        for (whole, n) in [
+            (false, Some(3)),
+            (false, Some(300)),
+            (true, Some(4_001)),
+            (true, None),
+            (false, None),
+        ] {
+            for grouping in ["none", "by (i)", "without (i)"] {
+                let (sql, form) = u7_render_as(whole, n, grouping);
+                assert_eq!(form, SideForm::Lookup, "U7-3 {whole} {n:?} {grouping}");
+                let today = range_aggregate_fetch(
+                    &t2,
+                    "metric_samples",
+                    "metric_hist_samples",
+                    "metric_labels",
+                    "IDS",
+                    Some("m"),
+                    grouping_of(grouping).as_ref(),
+                    plan_grid(),
+                    300_000,
+                    RangeAggOp::Sum,
+                    PushedRangeFn::Rate,
+                );
+                assert_eq!(sql, today, "U7-3 {whole} {n:?} {grouping}");
+            }
+        }
+    }
+
+    /// **U7-5**: a listed raw statement reads no table inside an `IN (…)`,
+    /// so the dispatcher keeps its replica-lag settings; a lookup's does,
+    /// so they are dropped, as today.
+    #[test]
+    fn u7_5_a_listed_raw_statement_keeps_the_lag_guard() {
+        for (n, grouping, keeps) in [
+            (Some(3), "by (i)", true),
+            (Some(3), "none", true),
+            (Some(300), "none", true),
+            (Some(300), "by (i)", true),
+            (Some(300), "without (i)", true),
+            (None, "none", false),
+            (None, "by (i)", false),
+        ] {
+            let (sql, _) = u7_render(n, grouping);
+            // An ID statement reads the label table inside an `IN (…)`, as
+            // `historical_series_subquery` does.
+            let sql = sql.replace(
+                "IDS",
+                "SELECT fingerprint FROM metric_series WHERE fingerprint IN (SELECT fingerprint FROM metric_labels)",
+            );
+            assert_eq!(
+                crate::metrics::dispatch::one_table_per_access(&sql, &[]),
+                keeps,
+                "U7-5 {n:?} {grouping}"
+            );
+        }
+    }
+
+    /// **U7-6**: 300 listed series, grouped: the list once, as
+    /// `series_ids`; the members name it and carry the `by` labels only,
+    /// or every label for `without`.
+    #[test]
+    fn u7_6_a_long_grouped_raw_list_is_written_once() {
+        for (grouping, label) in [
+            ("by (i)", r#"'{"i":"v1"}'"#),
+            ("without (i)", r#"'{"i":"v1","job":"x","k":"z"}'"#),
+        ] {
+            let (sql, _) = u7_render(Some(300), grouping);
+            for (what, text, want) in [
+                (
+                    "declared",
+                    format!("CAST([{}], 'Array(UInt128)') AS series_ids", u7_list(300)),
+                    1,
+                ),
+                (
+                    "members by name",
+                    "FROM (SELECT series_ids AS f))".to_string(),
+                    1,
+                ),
+                ("labels", label.to_string(), 1),
+                (
+                    "read by name",
+                    "fingerprint IN (SELECT arrayJoin(series_ids))".to_string(),
+                    2,
+                ),
+                ("one list", "'300'".to_string(), 1),
+                ("no label table", "metric_labels".to_string(), 0),
+            ] {
+                assert_eq!(
+                    sql.matches(text.as_str()).count(),
+                    want,
+                    "U7-6 {grouping} {what}"
+                );
+            }
+        }
+    }
+
+    /// **U7-7**: the list is written in ascending ID order whatever order
+    /// the cache gives, and the members follow it.
+    #[test]
+    fn u7_7_the_list_is_ascending() {
+        let (list, members) = listed_side(
+            names::FormKind::Listed,
+            u7_pairs(3),
+            grouping_of("by (i)").as_ref(),
+            false,
+        );
+        assert_eq!(list, "'1', '2', '3'");
+        assert!(
+            members
+                .contains(r#"CAST(['{"i":"v1"}', '{"i":"v2"}', '{"i":"v3"}'], 'Array(String)')"#),
+            "{members}"
+        );
+        assert!(
+            members.contains("FROM (SELECT CAST(['1', '2', '3'], 'Array(UInt128)') AS f))"),
+            "{members}"
+        );
+    }
 
     /// The single-tenant deployment's tenant: no `X-Scope-OrgID`.
     fn no_tenant() -> Tenant {

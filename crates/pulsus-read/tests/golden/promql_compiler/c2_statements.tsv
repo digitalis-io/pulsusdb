@@ -3996,3 +3996,2679 @@ PlanExplain {
 === case 28-299	tenant 't2': sum(rate({job="w"}[5m]))
 -- statements 1
 0fe0d8ac6b2b	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms,   (SELECT (gro	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 36	tenant '': sum(rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "753d206c6842\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+753d206c6842	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 36	tenant 't2': sum(rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "30c381f9ec69\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+30c381f9ec69	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 37	tenant '': sum by (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "3cd9ef050a02\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+3cd9ef050a02	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 37	tenant 't2': sum by (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "212f48ac8313\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+212f48ac8313	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 38	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "9326277e36fc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+9326277e36fc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 38	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "02c61fe9d632\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+02c61fe9d632	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 39	tenant '': sum without (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "7b9609d6e879\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+7b9609d6e879	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 39	tenant 't2': sum without (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "0690becf69c5\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+0690becf69c5	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 40	tenant '': sum(rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "70ea79c601d7\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+70ea79c601d7	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 40	tenant 't2': sum(rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "6a0cd9b79151\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+6a0cd9b79151	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 41	tenant '': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "407139454ded\tlabel cache: 0 matching series across 0 metric names (name-less selector fan-out",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "ed32ab7c8d9a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+ed32ab7c8d9a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 41	tenant 't2': sum(rate({__name__=~"m_total|n_total",job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "407139454ded\tlabel cache: 0 matching series across 0 metric names (name-less selector fan-out",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "0fcec06d87d2\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+0fcec06d87d2	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 42	tenant '': sum by (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "01d5a10b15b3\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+01d5a10b15b3	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 42	tenant 't2': sum by (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "d5491fcee6b8\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+d5491fcee6b8	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 43	tenant '': sum by (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "7b03d1590488\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "3cd9ef050a02\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+3cd9ef050a02	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 43	tenant 't2': sum by (i) (rate(w_total[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "56590b467eb3\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "212f48ac8313\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+212f48ac8313	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 44	tenant '': sum without (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "963647bc7d30\tSELECT fingerprint FROM metric_series_dist WHERE org_id = ''   AND day BETWEEN '",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "9326277e36fc\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+9326277e36fc	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 44	tenant 't2': sum without (i) (rate(m_total{job="x"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "cfcffc021f65\tSELECT fingerprint FROM metric_series_dist WHERE org_id = 't2'   AND day BETWEEN",
+            note: Some(
+                "OutOfWindow; lookup inside: pushed raw aggregate",
+            ),
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "02c61fe9d632\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+02c61fe9d632	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 37s	tenant '': sum by (i) (rate(w_total{i=~"1."}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "088d4b3c3c4d\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+088d4b3c3c4d	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 37s	tenant 't2': sum by (i) (rate(w_total{i=~"1."}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "069ce1170f2c\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+069ce1170f2c	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 10s	tenant '': sum(rate(w_total{i=~"1."}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "10f685b149be\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+10f685b149be	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 10s	tenant 't2': sum(rate(w_total{i=~"1."}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "b7b85e7cf4e0\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+b7b85e7cf4e0	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 8s	tenant '': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "359292a03a9f\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+359292a03a9f	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["''", "''", "''", "''", "''", "''", "''", "''", "''"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592
+=== case 8s	tenant 't2': sum by (i) (rate(m_total{job="x",i=~"a|b"}[5m]))
+-- explain
+PlanExplain {
+    result_type: "metrics",
+    stages: [
+        ExplainStage {
+            name: "series_resolution",
+            sql: "77cb8e069019\tlabel cache: 0 matching series",
+            note: None,
+        },
+        ExplainStage {
+            name: "pushed_aggregate",
+            sql: "82191c10011a\tWITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,",
+            note: None,
+        },
+    ],
+    routing: Some(
+        RoutingDecision {
+            chosen: Raw,
+            reason: "no rollup level serves the request",
+        },
+    ),
+    plan: None,
+    plans: [
+        PlanShape {
+            parts: [
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: None,
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Sql(
+                    SqlPartShape {
+                        kind: "sql",
+                        name: "metric_hist_samples",
+                        also_reads: [],
+                        issue: "once",
+                        cut: Some(
+                            CutShape {
+                                why: "disjoint_sources",
+                                source: None,
+                                key: None,
+                                sources: [
+                                    "metric_samples",
+                                    "metric_hist_samples",
+                                ],
+                                cost: None,
+                            },
+                        ),
+                        seed: None,
+                        yields: "candidates",
+                    },
+                ),
+                Engine(
+                    EnginePartShape {
+                        kind: "engine",
+                        links: [
+                            1,
+                            2,
+                        ],
+                    },
+                ),
+            ],
+            links: [
+                LinkShape {
+                    i: 0,
+                    part: 0,
+                    stage: "Select(0)",
+                    how: "lowered",
+                    fidelity: Some(
+                        "wider",
+                    ),
+                    why: None,
+                },
+                LinkShape {
+                    i: 1,
+                    part: 2,
+                    stage: "RangeFn(rate)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+                LinkShape {
+                    i: 2,
+                    part: 2,
+                    stage: "Aggregate(sum)",
+                    how: "residual",
+                    fidelity: None,
+                    why: Some(
+                        "not_yet_lowered",
+                    ),
+                },
+            ],
+        },
+    ],
+    rollup: false,
+    undetermined: [
+        "node 0: its selectors are read again if this statement's rows decline it",
+    ],
+    fetch_started: true,
+}
+-- statements 1
+82191c10011a	WITH 0 AS grid_start, 0 AS grid_step, 0 AS grid_n, 0 AS range_ms SELECT gid, gi,	["'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'", "'t2'"]	distributed_product_mode=local,join_algorithm=hash,max_memory_usage=8589934592

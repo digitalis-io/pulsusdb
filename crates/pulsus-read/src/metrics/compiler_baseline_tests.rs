@@ -152,6 +152,9 @@ pub(super) struct Case {
     pub(super) p: MetricQueryParams,
     cache: Cache,
     cfg: fn(&mut MetricsConfig),
+    /// The engine's statement cap, when the case sets one (issue #989
+    /// step 7: the `Legacy` form at the cap).
+    cap: Option<u64>,
 }
 
 fn range(span: i64, step: i64) -> MetricQueryParams {
@@ -187,6 +190,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "2",
@@ -194,6 +198,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "2b",
@@ -201,6 +206,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(s_e + 300_000 - 1),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "3",
@@ -208,6 +214,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "4",
@@ -215,6 +222,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "5",
@@ -222,6 +230,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "6",
@@ -229,6 +238,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "7",
@@ -236,6 +246,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "7b",
@@ -243,6 +254,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "8",
@@ -250,6 +262,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "9",
@@ -257,6 +270,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Lookup,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "10",
@@ -264,6 +278,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "11",
@@ -271,6 +286,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "12",
@@ -278,6 +294,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "13",
@@ -285,6 +302,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(72 * HOUR, 24 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "14",
@@ -292,6 +310,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Lookup,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "15",
@@ -299,6 +318,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(72 * HOUR, 24 * MINUTE),
             cache: Cache::Lookup,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "16",
@@ -306,6 +326,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "17",
@@ -313,6 +334,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(48 * HOUR, 12 * MINUTE),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "18",
@@ -320,6 +342,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "19",
@@ -330,6 +353,7 @@ pub(super) fn cases() -> Vec<Case> {
                 c.experimental_functions = true;
                 c.max_info_series = 3;
             },
+            cap: None,
         },
         Case {
             id: "21",
@@ -337,6 +361,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Any,
             cfg: |c| c.max_metric_fanout = 1,
+            cap: None,
         },
         Case {
             id: "22",
@@ -344,6 +369,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "22b",
@@ -351,6 +377,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "23",
@@ -358,6 +385,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "24",
@@ -365,6 +393,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: range(345 * MINUTE, MINUTE),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "26",
@@ -377,6 +406,7 @@ pub(super) fn cases() -> Vec<Case> {
             },
             cache: Cache::Any,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "27",
@@ -384,6 +414,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: instant(T),
             cache: Cache::Listed,
             cfg: plain,
+            cap: None,
         },
         Case {
             id: "28",
@@ -391,6 +422,7 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Any,
             cfg: |c| c.cache_max_series = 300,
+            cap: None,
         },
         Case {
             id: "28-299",
@@ -398,6 +430,75 @@ pub(super) fn cases() -> Vec<Case> {
             p: two_h(),
             cache: Cache::Any,
             cfg: |c| c.cache_max_series = 299,
+            cap: None,
+        },
+        // Issue #989 step 7: raw pushes over the cache's list, instant (a
+        // 3 h window no level serves), each form and grouping.
+        Case {
+            id: "29",
+            q: r#"sum by (i) (rate(m_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "30",
+            q: "sum(rate(w_total[3h]))",
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "31",
+            q: "sum by (i) (rate(w_total[3h]))",
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "32",
+            q: "sum without (i) (rate(w_total[3h]))",
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "33",
+            q: r#"sum without (i) (rate(m_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "34",
+            q: "sum(rate(w_total[3h]))",
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: Some(8_000),
+        },
+        Case {
+            id: "35",
+            q: r#"sum(rate({__name__=~"m_total|n_total",job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: plain,
+            cap: None,
+        },
+        // Part W: a list that is a subset of its metric (10 of `w_total`'s
+        // 300 series) keeps its lookup.
+        Case {
+            id: "31s",
+            q: r#"sum by (i) (rate(w_total{i=~"1."}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
         },
     ]
 }
@@ -425,6 +526,10 @@ pub(super) async fn case_engine(case: &Case, org: &str) -> (StubServer, StubServ
     )
     .with_rollup_levels(levels())
     .explain_only();
+    let e = match case.cap {
+        Some(cap) => e.with_statement_cap(cap),
+        None => e,
+    };
     (a, b, e)
 }
 
@@ -711,6 +816,10 @@ async fn sent_before_a_reply(case: &Case, org: &str, want: usize) -> Vec<(String
         cfg,
     )
     .with_rollup_levels(levels());
+    let e = match case.cap {
+        Some(cap) => e.with_statement_cap(cap),
+        None => e,
+    };
     let expr = pulsus_promql::parse(case.q).expect("parses");
     let t = tenant(org);
     let query = e.query(&t, &expr, &case.p);
@@ -1012,6 +1121,70 @@ const T63A_5: &[(&str, &str)] = &[
     ),
     (
         "9 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "29 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "29 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "30 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "30 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "31 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "31 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "32 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "32 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "33 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "33 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "34 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "34 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "35 '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "35 't2' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "31s '' #0",
+        "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
+    ),
+    (
+        "31s 't2' #0",
         "compress=1&database=default&default_format=RowBinaryWithNamesAndTypes&distinct_overflow_mode=throw&distributed_group_by_no_merge=0&empty_result_for_aggregation_by_empty_set=0&enable_parallel_replicas=0&group_by_overflow_mode=throw&join_algorithm=hash&join_overflow_mode=throw&max_block_size=65409&max_bytes_before_external_group_by=0&max_execution_time=5.000&max_memory_usage=8589934592&max_parallel_replicas=1&max_query_size=8388608&network_compression_method=lz4&optimize_empty_string_comparisons=0&optimize_skip_unused_shards=0&read_overflow_mode=throw&read_overflow_mode_leaf=throw&result_overflow_mode=throw&set_overflow_mode=throw&skip_unavailable_shards=0&skip_unavailable_shards_mode=unavailable_or_table_missing&sort_overflow_mode=throw&timeout_overflow_mode=throw&timeout_overflow_mode_leaf=throw&transfer_overflow_mode=throw",
     ),
 ];
