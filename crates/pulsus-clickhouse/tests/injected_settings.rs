@@ -87,6 +87,9 @@ const INJECTED_SETTINGS: &[&str] = &[
     "load_balancing",
     "log_comment",
     "materialized_views_ignore_errors",
+    // Issue #989 step P4c (T-P4c-5): a listed node's statement under
+    // `EXPLAIN AST` at ClickHouse's own syntax-tree limit.
+    "max_ast_elements",
     "max_block_size",
     "max_bytes_before_external_group_by",
     "max_bytes_in_set",

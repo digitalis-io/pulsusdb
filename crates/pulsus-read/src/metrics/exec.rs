@@ -236,6 +236,12 @@ impl Limits<'_> {
     pub(super) fn fits_text(&self, sql: &str) -> bool {
         fits_text(sql, self.text_cap)
     }
+    /// P4c: whether a statement holding at least `lower` bytes of literal
+    /// text cannot fit the planning cap. A necessary condition only: a
+    /// statement it passes is rendered and tested by [`Self::fits_text`].
+    pub(super) fn cannot_fit(&self, lower: u64) -> bool {
+        lower >= self.text_cap
+    }
     /// P3b: whether `sql`, finished, fits a request with external tables
     /// (P3a's limit). Not the planning cap: that models `max_query_size`,
     /// and the form limit is below it.
@@ -821,6 +827,9 @@ thread_local! {
     /// TEST SEAM (P3b, T-P3b-11): when set, the length a node's table form
     /// is padded to before its fit is tested.
     pub(crate) static TABLE_FORM_LEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// TEST SEAM (P4c, T-P4c-8b): when set, the counted syntax nodes and
+    /// the series count the split count reads, in place of the sides'.
+    pub(crate) static COUNT_INPUTS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
     /// TEST SEAM (issue #989 step 6.4a): run on this thread as a query's
     /// raw re-reads begin, before the re-read selectors are collected. A
     /// thread-local, so the engine's size (T5-9) is unchanged.
@@ -3391,11 +3400,32 @@ impl MetricsEngine {
         // The count with the others, and without them when there are any.
         let others = with.as_deref();
         let droppable = !other_parts.is_empty();
-        let listed_large =
-            sides.iter().map(|s| s.known_nodes).sum::<usize>() > super::grouped::SPLIT_LISTED_NODES;
+        let known_nodes: usize = sides.iter().map(|s| s.known_nodes).sum();
         let listed: Option<usize> = sides.iter().map(|s| s.series).sum();
-        if listed_large
-            && listed.is_none_or(|n| {
+        #[cfg(test)]
+        let (known_nodes, counted_series) = match COUNT_INPUTS.with(std::cell::Cell::get) {
+            Some((k, n)) => (k, Some(n)),
+            None => (known_nodes, listed),
+        };
+        #[cfg(not(test))]
+        let counted_series = listed;
+        let listed_large = known_nodes > super::grouped::SPLIT_LISTED_NODES;
+        // P4c: each side's literal list length where the label cache lists
+        // it (`SideForm::series`, the one classifier of a side's form).
+        let lists: Vec<Option<u64>> = sides
+            .iter()
+            .map(|s| match s.form.series(&s.ids_sql) {
+                super::render::grouped::SideSeries::Known { list, .. } => Some(list.len() as u64),
+                _ => None,
+            })
+            .collect();
+        // P4c: the count stands in for `max_ast_elements`, which counts a
+        // literal list as one element; a node of listed level sides on a
+        // range grid is not counted (its fit is the text cap's).
+        let counted = !(reads_built_point(&node) && lists.iter().all(Option::is_some));
+        if counted
+            && listed_large
+            && counted_series.is_none_or(|n| {
                 n.max(1).saturating_mul(grid.points as usize)
                     > super::grouped::LISTED_SPLIT_SERIES_STEPS
             })
@@ -3435,18 +3465,26 @@ impl MetricsEngine {
             // statement was written in; step 5.1: and charged by it, a keyed
             // statement's key rows never; step 6.3a: bound with the text by
             // `render::node`, the sides' forms in written order.
-            let mut stmt = render(others);
-            if droppable && too_large(stmt.sql()) {
-                stmt = render(without.as_deref());
-            }
+            // P4c: every table-less form writes each side's list at least
+            // once, so lists that reach the cap need no render of tries 1–2.
+            let lower: u64 = lists.iter().flatten().sum();
+            let mut stmt = if self.limits().cannot_fit(lower) {
+                None
+            } else {
+                let mut stmt = render(others);
+                if droppable && too_large(stmt.sql()) {
+                    stmt = render(without.as_deref());
+                }
+                Some(stmt)
+            };
             let mut note = None;
-            if too_large(stmt.sql()) {
+            if stmt.as_ref().is_none_or(|stmt| too_large(stmt.sql())) {
                 // P3b, try 3: the node with each side's list read from its
                 // table, when it is the in-cap node with its lists moved.
-                drop(stmt);
+                drop(stmt.take());
                 match self.table_form(cq, &mut node, &specs, droppable, scope) {
                     Some((t, n)) => {
-                        stmt = t;
+                        stmt = Some(t);
                         note = Some(n);
                     }
                     None => {
@@ -3455,6 +3493,7 @@ impl MetricsEngine {
                     }
                 }
             }
+            let stmt = stmt.expect("a statement that fits, or the table form");
             if let Some(e) = explain.as_mut() {
                 e.push("pushed_aggregate", stmt.sql().to_string(), note);
             }
@@ -12183,6 +12222,21 @@ pub(crate) mod statement_tests {
     /// over 48 h at 12 m, each side seven listed series, on an explain-only
     /// engine with the 60 s and 720 s levels, under `cap` when given.
     pub(crate) async fn p3b_join_explain_only(cap: Option<u64>) -> ExplainOnly {
+        p4c_explain_only(
+            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
+            None,
+            cap,
+        )
+        .await
+    }
+
+    /// The 12j fixture's cache and levels, `q` over 48 h at 12 m (or the
+    /// one point at its end when `instant`), under `cap` when given.
+    pub(crate) async fn p4c_explain_only(
+        q: &str,
+        instant: Option<bool>,
+        cap: Option<u64>,
+    ) -> ExplainOnly {
         use std::sync::Arc;
 
         use crate::metrics::labels::LabelCache;
@@ -12218,16 +12272,27 @@ pub(crate) mod statement_tests {
         index.covered_from_ms = T - 50 * HOUR;
         index.generation = 1;
         *cache.tenant_cache(&tenant).write_index() = index;
-        let p = MetricQueryParams {
-            start_ms: T - 48 * HOUR,
-            end_ms: T,
-            step_ms: 12 * MIN,
-            peer_view: None,
+        let p = match instant {
+            Some(true) => MetricQueryParams {
+                start_ms: T,
+                end_ms: T,
+                step_ms: 0,
+                peer_view: None,
+            },
+            Some(false) => MetricQueryParams {
+                start_ms: T - 12 * MIN,
+                end_ms: T,
+                step_ms: 12 * MIN,
+                peer_view: None,
+            },
+            None => MetricQueryParams {
+                start_ms: T - 48 * HOUR,
+                end_ms: T,
+                step_ms: 12 * MIN,
+                peer_view: None,
+            },
         };
-        let expr = pulsus_promql::parse(
-            r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#,
-        )
-        .expect("parses");
+        let expr = pulsus_promql::parse(q).expect("parses");
         let a = StubServer::start(Mode::Code(60));
         let slot = LevelSlot::new();
         slot.set(Levels {
@@ -12301,6 +12366,96 @@ pub(crate) mod statement_tests {
     }
 
     const TABLE_QUERY_MAX: usize = pulsus_clickhouse::TABLE_QUERY_TEXT_MAX;
+
+    /// The 12j fixture's two literal lists' total length, as the sides hold
+    /// them.
+    fn p4c_lists_len() -> u64 {
+        [7_000_000u128, 7_001_000]
+            .iter()
+            .map(|base| {
+                let fps: Vec<Fingerprint> =
+                    (0..7).map(|s| Fingerprint::from_raw(base + s)).collect();
+                sample::render_fingerprint_list(&sql_literals(&fps)).len() as u64
+            })
+            .sum()
+    }
+
+    /// **T-P4c-8**: plan-P4c §4.3's seven rows on the 12j fixture, with a
+    /// sibling the cache lists (so no table form is offered) and without:
+    /// per row (renders, `declined: StatementTooLarge` stages, statements,
+    /// statements reading `ids_lhs`). Lists that reach the cap render no
+    /// table-less form; one byte under, tries 1 and 2 are rendered as today;
+    /// at the node's own length the table form follows try 1.
+    #[tokio::test]
+    async fn t_p4c_8_lists_at_the_cap_render_no_table_less_form() {
+        let join = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
+        let sibling = format!("{join} + count(last_over_time(m_total{{job=\"x\"}}[12m]))");
+        // The two figures the rows' caps are taken from, asserted first.
+        assert_eq!(p4c_lists_len(), 150, "the two lists' total length");
+        let uncapped = p4c_explain_only(join, None, None).await;
+        let node: Vec<usize> = uncapped.statements.iter().map(|s| s.sql.len()).collect();
+        assert_eq!(node, vec![11_362], "the uncapped node's length");
+        let mut failures = Vec::new();
+        for (row, q, cap, want) in [
+            (
+                1,
+                sibling.as_str(),
+                149u64,
+                (0usize, 1usize, 3usize, 0usize),
+            ),
+            (2, sibling.as_str(), 150, (0, 1, 3, 0)),
+            (3, sibling.as_str(), 151, (2, 1, 3, 0)),
+            (4, join, 149, (0, 1, 2, 0)),
+            (5, join, 150, (0, 1, 2, 0)),
+            (6, join, 151, (1, 1, 2, 0)),
+            (7, join, 11_362, (2, 0, 1, 1)),
+        ] {
+            NODE_RENDERS.with(|n| n.set(0));
+            let got = p4c_explain_only(q, None, Some(cap)).await;
+            let rendered = NODE_RENDERS.with(|n| n.get());
+            let declined = got
+                .explain
+                .stages
+                .iter()
+                .filter(|s| s.sql == "declined: StatementTooLarge")
+                .count();
+            let tabled = got
+                .statements
+                .iter()
+                .filter(|s| s.sql.contains("ids_lhs"))
+                .count();
+            let have = (rendered, declined, got.statements.len(), tabled);
+            if have != want {
+                failures.push(format!("row {row} (cap {cap}): {have:?}, want {want:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4c-8:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4c-8b**: two listed level sides counted past both limits
+    /// (60,000 syntax nodes, 1,048,577 series) decline on an instant grid
+    /// and are not counted on a range grid.
+    #[tokio::test]
+    async fn t_p4c_8b_the_count_stays_on_an_instant_grid() {
+        let q = r#"sum(rate(m_total{job="x"}[12m]) / rate(n_total{job="x"}[12m]))"#;
+        let mut failures = Vec::new();
+        for (what, instant, split) in [("instant", true, true), ("2-point range", false, false)] {
+            COUNT_INPUTS.with(|c| c.set(Some((60_000, 1_048_577))));
+            let got = p4c_explain_only(q, Some(instant), None).await;
+            COUNT_INPUTS.with(|c| c.set(None));
+            let declined = got
+                .explain
+                .stages
+                .iter()
+                .any(|s| s.sql == "declined: SplitListedMembers");
+            if declined != split {
+                failures.push(format!(
+                    "{what}: SplitListedMembers {declined}, want {split}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4c-8b:\n{}", failures.join("\n"));
+    }
 
     /// A server for T-P3b-8 on a loopback port: it answers the connect
     /// ping, and the one request carrying an external table with the

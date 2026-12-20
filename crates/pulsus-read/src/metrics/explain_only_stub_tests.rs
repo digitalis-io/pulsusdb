@@ -4708,31 +4708,7 @@ mod listed_push {
         q: &str,
         steps: i64,
     ) -> (Vec<String>, Vec<(String, String)>) {
-        let a = StubServer::start(Mode::Code(60));
-        let slot = LevelSlot::new();
-        slot.set(Levels {
-            levels: vec![Level {
-                res_ms: MIN,
-                table: "metric_samples_60s".to_string(),
-                from_ms: 0,
-            }],
-            shards: 1,
-            counter_buckets: 0,
-        });
-        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
-            .with_rollup_levels(Arc::new(slot))
-            .explain_only();
-        let p = MetricQueryParams {
-            start_ms: T - (steps - 1) * MIN,
-            end_ms: T,
-            step_ms: MIN,
-            peer_view: None,
-        };
-        let expr = pulsus_promql::parse(q).expect("parses");
-        let got = e
-            .query_explain_only(&tenant(), &expr, &p, None, false)
-            .await
-            .unwrap_or_else(|err| panic!("{q}: {err:?}"));
+        let got = listed_run(cache, q, steps).await;
         let stages = got
             .explain
             .stages
@@ -4745,6 +4721,58 @@ mod listed_push {
             })
             .collect();
         (got.statements.into_iter().map(|s| s.sql).collect(), stages)
+    }
+
+    /// [`listed`]'s explain-only run, whole.
+    async fn listed_run(
+        cache: Arc<LabelCache>,
+        q: &str,
+        steps: i64,
+    ) -> super::super::exec::ExplainOnly {
+        listed_run_with(cache, q, steps, None, false).await
+    }
+
+    /// [`listed_run`] under a statement cap when given, and as a clustered
+    /// engine when `distributed`.
+    async fn listed_run_with(
+        cache: Arc<LabelCache>,
+        q: &str,
+        steps: i64,
+        cap: Option<u64>,
+        distributed: bool,
+    ) -> super::super::exec::ExplainOnly {
+        let a = StubServer::start(Mode::Code(60));
+        let slot = LevelSlot::new();
+        slot.set(Levels {
+            levels: vec![Level {
+                res_ms: MIN,
+                table: "metric_samples_60s".to_string(),
+                from_ms: 0,
+            }],
+            shards: 1,
+            counter_buckets: 0,
+        });
+        let cfg = super::super::exec::MetricsConfig {
+            distributed,
+            ..metrics_config()
+        };
+        let e = MetricsEngine::new(stub_client(&[&a]).await, cache, cfg)
+            .with_rollup_levels(Arc::new(slot))
+            .explain_only();
+        let e = match cap {
+            Some(c) => e.with_statement_cap(c),
+            None => e,
+        };
+        let p = MetricQueryParams {
+            start_ms: T - (steps - 1) * MIN,
+            end_ms: T,
+            step_ms: MIN,
+            peer_view: None,
+        };
+        let expr = pulsus_promql::parse(q).expect("parses");
+        e.query_explain_only(&tenant(), &expr, &p, None, false)
+            .await
+            .unwrap_or_else(|err| panic!("{q}: {err:?}"))
     }
 
     fn declined(stages: &[(String, String)]) -> bool {
@@ -4846,21 +4874,248 @@ mod listed_push {
         }
     }
 
-    /// **U1-3**: a join of two such sides is still declined. Passes on
-    /// the base by design.
+    /// **U1-3**, amended by P4c (T-P4c-3): a join of two such sides is
+    /// pushed, one statement, no decline; its explain-only `undetermined`
+    /// holds the node's entry and none for its two selectors.
     #[tokio::test]
-    async fn u1_3_a_large_listed_join_is_still_declined() {
+    async fn u1_3_a_large_listed_join_is_pushed() {
         let b = StubServer::start(Mode::Code(60));
         let q = "sum(rate(m[5m]) / rate(m2[5m]))";
-        let (_, stages) = listed(four_thousand(&b, &["m", "m2"]).await, q, 346).await;
-        assert!(declined(&stages), "{q}: {stages:#?}");
+        let got = listed_run(four_thousand(&b, &["m", "m2"]).await, q, 346).await;
+        let stages = &got.explain.stages;
+        let declines: Vec<&str> = stages
+            .iter()
+            .filter(|s| s.sql.starts_with("declined:"))
+            .map(|s| s.sql.as_str())
+            .collect();
+        let pushed = stages
+            .iter()
+            .filter(|s| s.name == "pushed_aggregate")
+            .count();
+        assert!(declines.is_empty(), "{q}: {declines:?}");
+        assert_eq!((pushed, got.statements.len()), (1, 1), "{q}: {stages:#?}");
+        let u = &got.explain.undetermined;
+        let count = |p: &str| u.iter().filter(|e| e.starts_with(p)).count();
+        assert_eq!((count("node "), count("selector ")), (1, 0), "{q}: {u:?}");
     }
 
-    /// **U1-4**: 256 listed series of 200 labels over 4,097 steps (the
-    /// counted members past 50,000, series × steps past 1,048,576) is still
-    /// declined. Passes on the base by design.
+    /// The text inside each `IN (` … `)` of `sql` that opens a sub-select,
+    /// to its matching parenthesis.
+    fn in_subselects(sql: &str) -> impl Iterator<Item = &str> {
+        sql.match_indices(" IN (").filter_map(move |(i, m)| {
+            let start = i + m.len();
+            let rest = &sql[start..];
+            if !rest.trim_start().starts_with("SELECT") {
+                return None;
+            }
+            let mut depth = 1usize;
+            for (j, c) in rest.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(&rest[..j]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        })
+    }
+
+    /// **T-P4c-13**: the replica-lag settings each side form sends, per
+    /// plan-P4c §3.5 (one owner, `scoped`): every withheld statement holds
+    /// the three settings (`5`, `1`, `1`) or none of them, as its row says;
+    /// `distributed_product_mode=local` on every statement that nests a
+    /// table. A clustered explain-only engine, `m` and `m2` of ten labels a
+    /// series, 346 steps of 60 s.
     #[tokio::test]
-    async fn u1_4_a_listed_sum_of_256_is_still_declined() {
+    async fn t_p4c_13_each_side_form_keeps_mains_settings() {
+        const LAG: [(&str, &str); 3] = [
+            ("max_replica_delay_for_distributed_queries", "5"),
+            ("fallback_to_stale_replicas_for_distributed_queries", "1"),
+            ("prefer_localhost_replica", "1"),
+        ];
+        let first = T - 345 * MIN;
+        let covered = T - 346 * MIN - 5 * MIN - HOUR;
+        // `(row, query, series of m, series of m2, covered from, cap)`, and
+        // per statement wanted, in sorted order of `(lag guard)`: `true`
+        // where it holds all three.
+        type Row = (&'static str, &'static str, usize, usize, i64, bool);
+        let rows: [(Row, &[bool]); 9] = [
+            (
+                ("1", "sum(rate(m[5m]) / rate(m2[5m]))", 3, 3, covered, false),
+                &[true],
+            ),
+            (
+                (
+                    "2",
+                    "sum(rate(m[5m]) / rate(m2[5m]))",
+                    4_000,
+                    4_000,
+                    covered,
+                    false,
+                ),
+                &[true],
+            ),
+            (
+                (
+                    "3",
+                    "sum(rate(m[3h]) / rate(m2[6h]))",
+                    3,
+                    129,
+                    first - 4 * HOUR,
+                    false,
+                ),
+                &[false],
+            ),
+            (
+                (
+                    "4",
+                    "sum(rate(m[3h]) / rate(m2[6h]))",
+                    4_000,
+                    4_000,
+                    first - 4 * HOUR,
+                    false,
+                ),
+                &[false, true],
+            ),
+            (
+                (
+                    "5",
+                    "sum(rate(m[3h]) / rate(m2[6h]))",
+                    129,
+                    129,
+                    first - HOUR,
+                    false,
+                ),
+                &[false],
+            ),
+            (
+                (
+                    "6",
+                    "sum(rate(m[5m]) / irate(m2[5m]))",
+                    3,
+                    3,
+                    covered,
+                    false,
+                ),
+                &[false],
+            ),
+            (
+                ("7-covered", "sum(rate(m[5m]))", 3, 0, covered, false),
+                &[true],
+            ),
+            (
+                (
+                    "7-uncovered",
+                    "sum(rate(m[5m]))",
+                    129,
+                    0,
+                    T - 30 * MIN,
+                    false,
+                ),
+                &[false],
+            ),
+            (
+                (
+                    "8",
+                    "sum(rate(m[5m]) / rate(m2[5m]))",
+                    4_000,
+                    4_000,
+                    covered,
+                    true,
+                ),
+                &[true],
+            ),
+        ];
+        let w: Labels<'_> = &w904_labels;
+        let mut failures = Vec::new();
+        let mut nested = Vec::new();
+        for ((row, q, n_m, n_m2, from, tables), want) in rows {
+            let b = StubServer::start(Mode::Code(60));
+            let mut specs: Vec<(&str, usize, Labels<'_>)> = vec![("m", n_m, w)];
+            if n_m2 > 0 {
+                specs.push(("m2", n_m2, w));
+            }
+            let c = cache(&b, &specs, from).await;
+            // Row 8: row 2 at its node's own length, so the node does not
+            // fit and P3b's table form is sent.
+            let cap = if tables {
+                let at = listed_run_with(Arc::clone(&c), q, 346, None, true).await;
+                let len: Vec<u64> = at.statements.iter().map(|s| s.sql.len() as u64).collect();
+                if len.len() != 1 {
+                    failures.push(format!("row {row}: the uncapped node: {len:?}"));
+                    continue;
+                }
+                Some(len[0])
+            } else {
+                None
+            };
+            let got = listed_run_with(c, q, 346, cap, true).await;
+            let declined: Vec<&str> = got
+                .explain
+                .stages
+                .iter()
+                .filter(|s| s.sql.starts_with("declined:"))
+                .map(|s| s.sql.as_str())
+                .collect();
+            let split = declined.contains(&DECLINED);
+            if split != (row == "4") {
+                failures.push(format!("row {row}: declines {declined:?}"));
+            }
+            let mut have = Vec::new();
+            for st in &got.statements {
+                let held: Vec<bool> = LAG
+                    .iter()
+                    .map(|(k, v)| st.params.iter().any(|(pk, pv)| pk == k && pv == v))
+                    .collect();
+                let none = LAG
+                    .iter()
+                    .all(|(k, _)| !st.params.iter().any(|(pk, _)| pk == k));
+                if !(held.iter().all(|h| *h) || none) {
+                    failures.push(format!("row {row}: some of the three: {:?}", st.params));
+                }
+                // A statement nests a table where an `IN` opens a sub-select
+                // reading a stored table (a supplied `ids_` table is none).
+                let nests = in_subselects(&st.sql).any(|sub| sub.contains("FROM metric_"));
+                let local = st
+                    .params
+                    .iter()
+                    .any(|(k, v)| k == "distributed_product_mode" && v == "local");
+                if nests {
+                    nested.push(row);
+                }
+                if nests && !local {
+                    failures.push(format!("row {row}: a nested table without local"));
+                }
+                if tables && !st.sql.contains("ids_lhs") {
+                    failures.push(format!("row {row}: no table form sent"));
+                }
+                have.push(!none);
+            }
+            have.sort();
+            if have != want {
+                failures.push(format!(
+                    "row {row}: {} statements, lag guard {have:?}, want {want:?}",
+                    got.statements.len()
+                ));
+            }
+        }
+        // Every row whose statement holds none of the three nests a lookup.
+        nested.dedup();
+        if nested != ["3", "4", "5", "6", "7-uncovered"] {
+            failures.push(format!("the rows nesting a table: {nested:?}"));
+        }
+        assert!(failures.is_empty(), "T-P4c-13:\n{}", failures.join("\n"));
+    }
+
+    /// The node U1-4 and T-P4c-5 read: 256 listed series of 200 labels,
+    /// `sum(rate(m[5m]))` over 4,097 steps (the counted members past
+    /// 50,000, series × steps past 1,048,576).
+    async fn u1_4_run() -> (Vec<String>, Vec<(String, String)>) {
         let b = StubServer::start(Mode::Code(60));
         let wide: Labels<'_> = &|s: usize| {
             (0..200)
@@ -4868,14 +5123,77 @@ mod listed_push {
                 .collect()
         };
         let c = cache(&b, &[("m", 256, wide)], T - 4_097 * MIN - 5 * MIN - HOUR).await;
-        let (_, stages) = listed(c, "sum(rate(m[5m]))", 4_097).await;
+        listed(c, "sum(rate(m[5m]))", 4_097).await
+    }
+
+    /// **U1-4**, amended by P4c (T-P4c-4): that node, on a range grid of
+    /// listed level sides, is pushed: the count no longer declines it.
+    #[tokio::test]
+    async fn u1_4_a_listed_sum_of_256_is_pushed() {
+        let (sent, stages) = u1_4_run().await;
         assert!(
             stages
                 .iter()
                 .any(|(n, s)| n == "series_resolution" && s.contains("label cache: 256")),
             "{stages:#?}"
         );
-        assert!(declined(&stages), "{stages:#?}");
+        assert!(
+            !stages.iter().any(|(_, s)| s.starts_with("declined:")),
+            "{stages:#?}"
+        );
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+    }
+
+    /// **T-P4c-5**: U1-4's pushed statement is accepted under ClickHouse's
+    /// own syntax-tree limit, `max_ast_elements` 50,000, in under 2,000
+    /// lines of `EXPLAIN AST`. Live only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p4c_5_a_listed_node_is_within_the_syntax_tree_limit() {
+        if !pulsus_testkit::live_clickhouse_enabled() {
+            eprintln!("skipping: set PULSUS_TEST_CLICKHOUSE=1");
+            return;
+        }
+        // The node's own statement, pushed: not a routed read of a decline.
+        let (sent, stages) = u1_4_run().await;
+        assert!(
+            !stages.iter().any(|(_, s)| s.starts_with("declined:")),
+            "{stages:#?}"
+        );
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        let port: u16 = std::env::var("PULSUS_TEST_CH_HTTP_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(19123);
+        let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
+            endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                host: std::env::var("PULSUS_TEST_CH_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+                http_port: port,
+                zone: None,
+            }],
+            database: "default".to_string(),
+            ..pulsus_clickhouse::ChConnConfig::default()
+        })
+        .await
+        .expect("connect");
+        let settings = pulsus_clickhouse::QuerySettings::new()
+            .set("max_ast_elements", "50000")
+            .set("max_query_size", "8388608");
+        #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+        struct Line {
+            explain: String,
+        }
+        let sql = format!("EXPLAIN AST {}", sent[0]).replace('?', "??");
+        use futures::StreamExt;
+        let mut stream = client
+            .query_stream::<Line>(&sql, &settings)
+            .await
+            .unwrap_or_else(|e| panic!("EXPLAIN AST refused: {e}"));
+        let mut lines = 0usize;
+        while let Some(row) = stream.next().await {
+            let _ = row.expect("an EXPLAIN line").explain;
+            lines += 1;
+        }
+        assert!(lines > 0 && lines < 2_000, "{lines} EXPLAIN AST lines");
     }
 }
 
