@@ -3513,6 +3513,537 @@ mod split_lookup {
             }
         }
     }
+    // -- #989 P4a, T-P4a-15: the whole request counted, rows answered ------
+
+    /// One T-P4a-15 case: the stub's replies, the cache's residents (metric
+    /// `m`, fingerprint `FP + 50,000 + k`, labels per series), whether
+    /// shape A is pushed, and the query over `whole_grid()`.
+    struct WholeCase {
+        stub: Mode,
+        residents: Vec<Vec<(&'static str, String)>>,
+        push: bool,
+        q: &'static str,
+    }
+
+    /// `[T − 6 h, T]` at 60 s: 361 steps, inside the cache's 24 h.
+    fn whole_grid() -> MetricQueryParams {
+        range(T - 6 * HOUR, T)
+    }
+
+    /// A pushed range statement's header, `RangeAggRow`'s columns.
+    fn whole_agg_header() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("gid", "Array(Tuple(String, String))"),
+            ("gi", "UInt32"),
+            ("agg", "Nullable(Float64)"),
+        ]
+    }
+
+    /// `RangeAggRow`s: one per `(key value, gi, agg)` under label `key`.
+    fn range_agg_rows(key: &str, rows: impl Iterator<Item = (String, u32, f64)>) -> Reply {
+        let mut out = Vec::new();
+        for (v, gi, agg) in rows {
+            leb(&mut out, 1);
+            string(&mut out, key);
+            string(&mut out, &v);
+            out.extend_from_slice(&gi.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&agg.to_le_bytes());
+        }
+        Reply::Rows(whole_agg_header(), out)
+    }
+
+    /// The value scale of tenant `org`: `t2` reads the same series with
+    /// every value doubled.
+    fn scale(org: Option<&str>) -> f64 {
+        if org.is_some() { 2.0 } else { 1.0 }
+    }
+
+    /// Pod `k`'s first sample: pods start 10.8 s apart over the 6 h.
+    fn pod_start(k: usize) -> i64 {
+        T - 6 * HOUR + k as i64 * 10_800
+    }
+
+    /// Pod `k`'s grid indexes with a rate: from its second sample to five
+    /// minutes after its fortieth, within the grid.
+    fn pod_steps(k: usize) -> std::ops::RangeInclusive<u32> {
+        let off = pod_start(k) - (T - 6 * HOUR);
+        let lo = (off + 15_000 + 59_999) / 60_000;
+        let hi = ((off + 39 * 15_000 + 300_000 - 1) / 60_000).min(360);
+        lo as u32..=hi as u32
+    }
+
+    /// A: `sum by (job) (rate(m[5m]))`, shape A pushed: 2,000 series in 200
+    /// jobs; the statement answers 200 groups at each of the 361 steps.
+    fn whole_a(org: Option<&str>) -> WholeCase {
+        let s = scale(org);
+        let rows = (0..200u32).flat_map(move |g| {
+            (0..361u32).map(move |gi| (format!("j{g}"), gi, f64::from(gi * 7 + g) / 8.0 * s))
+        });
+        WholeCase {
+            stub: Mode::Route {
+                prefix: "",
+                reply: range_agg_rows("job", rows.clone()),
+                otherwise: range_agg_rows("job", rows),
+            },
+            residents: (0..2_000)
+                .map(|k| vec![("job", format!("j{}", k % 200)), ("i", k.to_string())])
+                .collect(),
+            push: true,
+            q: "sum by (job) (rate(m[5m]))",
+        }
+    }
+
+    /// AS: `sum by (pod) (rate(m[5m]))`, shape A pushed: 2,000 pods of ten
+    /// minutes each; one group a pod, answered at its own steps only.
+    fn whole_as(org: Option<&str>) -> WholeCase {
+        let s = scale(org);
+        let rows = (0..2_000usize).flat_map(move |k| {
+            pod_steps(k).map(move |gi| (format!("p{k}"), gi, (k as f64 + f64::from(gi)) / 4.0 * s))
+        });
+        WholeCase {
+            stub: Mode::Route {
+                prefix: "",
+                reply: range_agg_rows("pod", rows.clone()),
+                otherwise: range_agg_rows("pod", rows),
+            },
+            residents: (0..2_000).map(|k| vec![("pod", format!("p{k}"))]).collect(),
+            push: true,
+            q: "sum by (pod) (rate(m[5m]))",
+        }
+    }
+
+    /// Paired sample rows of residents `FP + 50,000 + k`.
+    fn whole_samples(rows: impl Iterator<Item = (usize, i64, f64)>) -> Reply {
+        let rows: Vec<(u128, i64, f64)> = rows
+            .map(|(k, t, v)| (FP + 50_000 + k as u128, t, v))
+            .collect();
+        paired_rows(&rows)
+    }
+
+    /// SF: `sum by (instance) (rate(m[5m]))`, push off: 300 counters every
+    /// 15 s over the grid and its lookback, read as samples and evaluated
+    /// in process.
+    fn whole_sf(org: Option<&str>) -> WholeCase {
+        let s = scale(org);
+        let from = T - 6 * HOUR - 300_000;
+        let n = (6 * HOUR + 300_000) / 15_000;
+        let rows = (0..300usize).flat_map(move |k| {
+            (0..n).map(move |j| {
+                (
+                    k,
+                    from + 15_000 + j * 15_000,
+                    (j * (1 + k as i64 % 7)) as f64 * s,
+                )
+            })
+        });
+        WholeCase {
+            stub: Mode::Route {
+                prefix: "",
+                reply: whole_samples(rows.clone()),
+                otherwise: whole_samples(rows),
+            },
+            residents: (0..300)
+                .map(|k| vec![("instance", format!("n{k}"))])
+                .collect(),
+            push: false,
+            q: "sum by (instance) (rate(m[5m]))",
+        }
+    }
+
+    /// SFS: `sum by (pod) (rate(m[5m]))`, push off: 2,000 pods of 40
+    /// samples each.
+    fn whole_sfs(org: Option<&str>) -> WholeCase {
+        let s = scale(org);
+        let rows = (0..2_000usize).flat_map(move |k| {
+            (0..40i64).map(move |j| (k, pod_start(k) + j * 15_000, (j * 3 + k as i64) as f64 * s))
+        });
+        WholeCase {
+            stub: Mode::Route {
+                prefix: "",
+                reply: whole_samples(rows.clone()),
+                otherwise: whole_samples(rows),
+            },
+            residents: (0..2_000).map(|k| vec![("pod", format!("p{k}"))]).collect(),
+            push: false,
+            q: "sum by (pod) (rate(m[5m]))",
+        }
+    }
+
+    /// SB: shape B over 2,000 short pods, one series a group, push on:
+    /// declined, so the sample read and the in-process fold.
+    fn whole_sb(org: Option<&str>) -> WholeCase {
+        WholeCase {
+            push: true,
+            q: "max by (pod) (m)",
+            ..whole_sfs(org)
+        }
+    }
+
+    /// An answer as one line: its series, points, and a 64-bit FNV-1a over
+    /// every label, every point's step and value bits, in order, and the
+    /// annotations' text.
+    fn whole_answer(
+        q: &str,
+        got: Result<(crate::QueryResult, pulsus_promql::Annotations), crate::ReadError>,
+    ) -> String {
+        let (series, annotations) = match got {
+            Ok((crate::QueryResult::Matrix(v), a)) if !v.is_empty() => (v, a),
+            other => panic!("{q}: want a matrix with series, got {other:?}"),
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut eat = |b: &[u8]| {
+            for x in b {
+                h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mut points = 0;
+        for s in &series {
+            for (k, v) in &s.labels {
+                eat(k.as_bytes());
+                eat(&[0]);
+                eat(v.as_bytes());
+                eat(&[0]);
+            }
+            for (t, v) in &s.points {
+                eat(&t.to_le_bytes());
+                eat(&v.to_bits().to_le_bytes());
+            }
+            eat(&[1]);
+            points += s.points.len();
+        }
+        eat(format!("{annotations:?}").as_bytes());
+        format!("series={} points={points} digest={h:016x}", series.len())
+    }
+
+    /// What one T-P4a-15 case did in one tenant: every metered run's
+    /// values, the statements of the last run, and the answer line.
+    struct Whole {
+        runs: Vec<(Phased, u64)>,
+        sent: Vec<String>,
+        answer: String,
+    }
+
+    /// `case` for tenant `org`, metered from the call into the engine to
+    /// the answer returned, on every thread of the request: the test's
+    /// thread and its runtime's blocking thread join one meter, the
+    /// stub's replies are paced, and the client holds one connection.
+    /// Three unmetered runs, then `n` metered runs, every one answering
+    /// the same.
+    fn whole(case: WholeCase, org: Option<&'static str>, n: usize) -> Whole {
+        use super::super::pass_failure_tests::cache_config;
+        use super::super::promql_recent::tests::alloc_meter::Shared;
+        use super::super::stub_server::Pace;
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let meter = Shared::leak();
+        meter.join();
+        let pace = Arc::new(Pace::default());
+        let (parks, unparks) = (Arc::clone(&pace), Arc::clone(&pace));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            // One blocking thread, made in the first unmetered run and
+            // kept: no metered run starts a thread.
+            .max_blocking_threads(1)
+            .thread_keep_alive(std::time::Duration::from_secs(3_600))
+            .on_thread_start(move || meter.join())
+            .on_thread_park(move || parks.before_park())
+            .on_thread_unpark(move || unparks.after_unpark())
+            .build()
+            .expect("a runtime");
+        rt.block_on(async move {
+            let a = StubServer::start_paced(case.stub, pace);
+            let b = StubServer::start(Mode::Code(60));
+            let t = tenant(org);
+            let mut config = cache_config();
+            config.cache_max_series = 50_000;
+            let c = cache_at(&b, Some(case.residents), &t, T, config).await;
+            let cfg = metrics_config();
+            let live = Arc::new(AtomicI64::new(0));
+            let seen = Arc::clone(&live);
+            let client = pulsus_clickhouse::ChClient::new(pulsus_clickhouse::ChConnConfig {
+                endpoints: vec![pulsus_clickhouse::ChEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    http_port: a.addr.port(),
+                    zone: None,
+                }],
+                database: "default".to_string(),
+                pool_size: 1,
+                query_timeout: std::time::Duration::from_secs(5),
+                ..pulsus_clickhouse::ChConnConfig::default()
+            })
+            .await
+            .expect("connect to the stub");
+            let e = MetricsEngine::new(client, c, cfg)
+                .with_after_resolution(Arc::new(move || {
+                    meter.phase(1);
+                    Box::pin(async {})
+                }))
+                .with_after_split(Arc::new(move || meter.phase(2)))
+                .with_after_loop(Arc::new(move || {
+                    seen.store(meter.live(), Ordering::Relaxed)
+                }));
+            let e = if case.push { e } else { e.without_push() };
+            let expr = pulsus_promql::parse(case.q).expect("parses");
+            let p = whole_grid();
+            let answer = whole_answer(case.q, e.query(&t, &expr, &p).await);
+            for _ in 1..3 {
+                assert_eq!(whole_answer(case.q, e.query(&t, &expr, &p).await), answer);
+            }
+            // Each client's pool sweep task (pulsus-clickhouse tls.rs
+            // `SweepTimer`: the engine's and the label cache's) allocates
+            // once a second by the clock; learned while idle, they are not
+            // counted.
+            meter.learn(true);
+            tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+            meter.learn(false);
+            assert_eq!(
+                meter.background(),
+                2,
+                "{}: the two pools' sweep tasks",
+                case.q
+            );
+            let mut runs = Vec::new();
+            let mut sent = Vec::new();
+            for _ in 0..n {
+                let from = a.answered();
+                live.store(i64::MIN, Ordering::Relaxed);
+                meter.watch();
+                let got = e.query(&t, &expr, &p).await;
+                let count = meter.count();
+                let bytes = meter.bytes();
+                let phases = meter.phase_peaks();
+                let peak = meter.stop();
+                assert_eq!(
+                    whole_answer(case.q, got),
+                    answer,
+                    "{}: the same answer",
+                    case.q
+                );
+                runs.push((
+                    Phased {
+                        count,
+                        peak,
+                        phases,
+                        after_loop: live.load(Ordering::Relaxed),
+                    },
+                    bytes,
+                ));
+                sent = since(&a, from);
+            }
+            Whole { runs, sent, answer }
+        })
+    }
+
+    /// One tenant's T-P4a-15 values on main (5395d7e3): every metered
+    /// run's, and the answer line.
+    struct WholeWant {
+        org: Option<&'static str>,
+        run: (Phased, u64),
+        answer: &'static str,
+    }
+
+    /// `name` in both tenants: every metered run equal to main's, to the
+    /// allocation and the byte; the answer main's; one statement, of the
+    /// case's form, in the tenant.
+    fn whole_check(name: &str, make: fn(Option<&str>) -> WholeCase, want: [WholeWant; 2]) {
+        let mut failures = Vec::new();
+        for w in want {
+            let case = make(w.org);
+            let form = if case.push && !case.q.starts_with("max") {
+                "SELECT gid, gi, agg"
+            } else {
+                "FROM metric_samples"
+            };
+            let mut got = whole(case, w.org, 3);
+            let tn = w.org.unwrap_or("");
+            eprintln!("T-P4a-15 {name} '{tn}' {:?} {}", got.runs, got.answer);
+            // A run off the row (the reply read in other pieces; seen in 3
+            // of some 840 runs, on no fixed case) takes the three metered
+            // runs once more; a change of the counted code moves every run.
+            if got.runs.iter().any(|r| *r != w.run) {
+                got = whole(make(w.org), w.org, 3);
+                eprintln!("T-P4a-15 {name} '{tn}' again {:?} {}", got.runs, got.answer);
+            }
+            for (i, run) in got.runs.iter().enumerate() {
+                if *run != w.run {
+                    failures.push(format!("{name} '{tn}' run {i}: {run:?}, main {:?}", w.run));
+                }
+            }
+            if got.answer != w.answer {
+                failures.push(format!("{name} '{tn}': {}, main {}", got.answer, w.answer));
+            }
+            let tenant = format!("org_id = '{tn}'");
+            if got.sent.len() != 1
+                || !got
+                    .sent
+                    .iter()
+                    .all(|s| s.contains(form) && s.contains(&tenant))
+            {
+                failures.push(format!("{name} '{tn}': statements {:#?}", got.sent));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4a-15:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4a-15** (A): a pushed range aggregate, 200 groups at 361 steps.
+    #[test]
+    fn t_p4a_15_a_dense_pushed_aggregate_allocates_as_main() {
+        whole_check("A", whole_a, WHOLE_A);
+    }
+
+    /// **T-P4a-15** (AS): a pushed range aggregate over 2,000 short pods.
+    #[test]
+    fn t_p4a_15_as_sparse_pushed_aggregate_allocates_as_main() {
+        whole_check("AS", whole_as, WHOLE_AS);
+    }
+
+    /// **T-P4a-15** (SF): series-first over 300 dense counters, push off.
+    #[test]
+    fn t_p4a_15_sf_dense_series_first_allocates_as_main() {
+        whole_check("SF", whole_sf, WHOLE_SF);
+    }
+
+    /// **T-P4a-15** (SFS): series-first over 2,000 short pods, push off.
+    #[test]
+    fn t_p4a_15_sfs_sparse_series_first_allocates_as_main() {
+        whole_check("SFS", whole_sfs, WHOLE_SFS);
+    }
+
+    /// **T-P4a-15** (SB): shape B declined, one series a group.
+    #[test]
+    fn t_p4a_15_sb_declined_shape_b_allocates_as_main() {
+        whole_check("SB", whole_sb, WHOLE_SB);
+    }
+
+    const WHOLE_SB: [WholeWant; 2] = [
+        want(
+            None,
+            71_570,
+            50_252_975,
+            13_832_856,
+            [218_162, 210_278, 13_832_856],
+            360_244,
+            "series=2000 points=28963 digest=0df9e3d13dfe2b84",
+        ),
+        want(
+            Some("t2"),
+            71_570,
+            50_252_989,
+            13_832_856,
+            [218_162, 210_278, 13_832_856],
+            360_248,
+            "series=2000 points=28963 digest=0f21e3071f7d40c4",
+        ),
+    ];
+
+    const fn want(
+        org: Option<&'static str>,
+        count: u64,
+        bytes: u64,
+        peak: i64,
+        phases: [i64; 3],
+        after_loop: i64,
+        answer: &'static str,
+    ) -> WholeWant {
+        WholeWant {
+            org,
+            run: (
+                Phased {
+                    count,
+                    peak,
+                    phases,
+                    after_loop,
+                },
+                bytes,
+            ),
+            answer,
+        }
+    }
+
+    /// T-P4a-15: the base's values (P4r, 11161be2): allocations, their bytes, the
+    /// peak, each phase's peak, the live bytes after the loop; every
+    /// metered run of every process agreeing, alone and beside the P4a
+    /// build.
+    const WHOLE_A: [WholeWant; 2] = [
+        want(
+            None,
+            242_893,
+            30_032_313,
+            7_182_122,
+            [321_062, 313_178, 7_182_122],
+            470_926,
+            "series=200 points=72200 digest=c650259d1e065f02",
+        ),
+        want(
+            Some("t2"),
+            242_893,
+            30_032_405,
+            7_182_122,
+            [321_062, 313_178, 7_182_122],
+            470_948,
+            "series=200 points=72200 digest=7bdb0f8dbbab9988",
+        ),
+    ];
+    const WHOLE_AS: [WholeWant; 2] = [
+        want(
+            None,
+            114_727,
+            13_137_349,
+            3_557_146,
+            [218_162, 210_278, 3_557_146],
+            368_026,
+            "series=1999 points=28443 digest=b1e99c826a630e31",
+        ),
+        want(
+            Some("t2"),
+            114_727,
+            13_137_441,
+            3_557_146,
+            [218_162, 210_278, 3_557_146],
+            368_048,
+            "series=1999 points=28443 digest=88bef2e16714bddd",
+        ),
+    ];
+    const WHOLE_SF: [WholeWant; 2] = [
+        want(
+            None,
+            11_940,
+            214_381_646,
+            61_640_542,
+            [35_240, 34_156, 61_640_542],
+            52_706,
+            "series=300 points=108300 digest=51ff48849a7e36c0",
+        ),
+        want(
+            Some("t2"),
+            11_940,
+            214_381_660,
+            61_640_542,
+            [35_240, 34_156, 61_640_542],
+            52_710,
+            "series=300 points=108300 digest=6729fcd5ea42fc60",
+        ),
+    ];
+    const WHOLE_SFS: [WholeWant; 2] = [
+        want(
+            None,
+            49_255,
+            67_474_077,
+            23_585_408,
+            [216_630, 208_746, 23_585_408],
+            358_712,
+            "series=1999 points=27944 digest=f0ca643b8c66ed01",
+        ),
+        want(
+            Some("t2"),
+            49_255,
+            67_474_091,
+            23_585_408,
+            [216_630, 208_746, 23_585_408],
+            358_716,
+            "series=1999 points=27944 digest=a92d30db73cafce1",
+        ),
+    ];
 
     // ---- Issue #989 step 6.4a: a breach refuses its phase, nothing sent ----
 

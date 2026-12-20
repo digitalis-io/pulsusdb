@@ -2117,6 +2117,8 @@ pub(super) mod tests {
     pub(crate) mod alloc_meter {
         use std::alloc::{GlobalAlloc, Layout, System};
         use std::cell::Cell;
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
 
         struct Meter;
 
@@ -2164,6 +2166,7 @@ pub(super) mod tests {
                 if !p.is_null() {
                     counted();
                     add(layout.size() as i64);
+                    joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
                 p
             }
@@ -2172,11 +2175,13 @@ pub(super) mod tests {
                 if !p.is_null() {
                     counted();
                     add(layout.size() as i64);
+                    joined(|s| s.add(layout.size() as i64, true, task_key(), layout.size()));
                 }
                 p
             }
             unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
                 add(-(layout.size() as i64));
+                joined(|s| s.add(-(layout.size() as i64), false, task_key(), 0));
                 unsafe { System.dealloc(ptr, layout) }
             }
             unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -2184,6 +2189,14 @@ pub(super) mod tests {
                 if !p.is_null() {
                     counted();
                     add(new_size as i64 - layout.size() as i64);
+                    joined(|s| {
+                        s.add(
+                            new_size as i64 - layout.size() as i64,
+                            true,
+                            task_key(),
+                            new_size,
+                        )
+                    });
                 }
                 p
             }
@@ -2223,6 +2236,159 @@ pub(super) mod tests {
         pub fn stop() -> i64 {
             BASE.set(None);
             PEAK.get()
+        }
+
+        /// T-P4a-15: one meter every joined thread counts into: the
+        /// test's thread and its runtime's blocking threads, where pushed
+        /// nodes are built and the query is evaluated.
+        pub struct Shared {
+            live: AtomicI64,
+            base: AtomicI64,
+            on: AtomicBool,
+            peak: AtomicI64,
+            count: AtomicU64,
+            phase: AtomicUsize,
+            phase_peaks: [AtomicI64; PHASES],
+            learning: AtomicBool,
+            background: [AtomicU64; 4],
+            bytes: AtomicU64,
+        }
+
+        /// The running tokio task, as a nonzero key; 0 outside a task.
+        fn task_key() -> u64 {
+            struct Fnv(u64);
+            impl std::hash::Hasher for Fnv {
+                fn finish(&self) -> u64 {
+                    self.0
+                }
+                fn write(&mut self, bytes: &[u8]) {
+                    for b in bytes {
+                        self.0 = (self.0 ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+            match tokio::task::try_id() {
+                Some(id) => {
+                    let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+                    std::hash::Hash::hash(&id, &mut h);
+                    h.0 | 1
+                }
+                None => 0,
+            }
+        }
+
+        thread_local! {
+            static JOINED: Cell<Option<&'static Shared>> = const { Cell::new(None) };
+        }
+
+        fn joined(f: impl FnOnce(&'static Shared)) {
+            if let Ok(Some(s)) = JOINED.try_with(Cell::get) {
+                f(s);
+            }
+        }
+
+        impl Shared {
+            /// A new meter, held for the test binary's life.
+            pub fn leak() -> &'static Shared {
+                Box::leak(Box::new(Shared {
+                    live: AtomicI64::new(0),
+                    base: AtomicI64::new(0),
+                    on: AtomicBool::new(false),
+                    peak: AtomicI64::new(0),
+                    count: AtomicU64::new(0),
+                    phase: AtomicUsize::new(0),
+                    phase_peaks: [const { AtomicI64::new(0) }; PHASES],
+                    learning: AtomicBool::new(false),
+                    background: [const { AtomicU64::new(0) }; 4],
+                    bytes: AtomicU64::new(0),
+                }))
+            }
+
+            /// This thread counts into `self` from now on.
+            pub fn join(&'static self) {
+                JOINED.set(Some(self));
+            }
+
+            fn add(&self, n: i64, counted: bool, task: u64, size: usize) {
+                if task != 0 {
+                    if self.learning.load(Relaxed) {
+                        if counted && !self.background.iter().any(|b| b.load(Relaxed) == task) {
+                            for b in &self.background {
+                                if b.compare_exchange(0, task, Relaxed, Relaxed).is_ok() {
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if self.background.iter().any(|b| b.load(Relaxed) == task) {
+                        return;
+                    }
+                }
+                let live = self.live.fetch_add(n, Relaxed) + n;
+                if self.on.load(Relaxed) {
+                    if counted {
+                        self.count.fetch_add(1, Relaxed);
+                        self.bytes.fetch_add(size as u64, Relaxed);
+                    }
+                    let d = live - self.base.load(Relaxed);
+                    self.peak.fetch_max(d, Relaxed);
+                    self.phase_peaks[self.phase.load(Relaxed)].fetch_max(d, Relaxed);
+                }
+            }
+
+            /// While on, every task that allocates is learned as a
+            /// background task, and its allocations are never counted.
+            pub fn learn(&self, on: bool) {
+                self.learning.store(on, Relaxed);
+            }
+
+            /// How many background tasks were learned.
+            pub fn background(&self) -> usize {
+                self.background
+                    .iter()
+                    .filter(|b| b.load(Relaxed) != 0)
+                    .count()
+            }
+
+            pub fn watch(&self) {
+                self.base.store(self.live.load(Relaxed), Relaxed);
+                self.peak.store(0, Relaxed);
+                self.count.store(0, Relaxed);
+                self.bytes.store(0, Relaxed);
+                self.phase.store(0, Relaxed);
+                for p in &self.phase_peaks {
+                    p.store(0, Relaxed);
+                }
+                self.on.store(true, Relaxed);
+            }
+
+            pub fn phase(&self, phase: usize) {
+                self.phase.store(phase.min(PHASES - 1), Relaxed);
+            }
+
+            pub fn phase_peaks(&self) -> [i64; PHASES] {
+                std::array::from_fn(|i| self.phase_peaks[i].load(Relaxed))
+            }
+
+            pub fn live(&self) -> i64 {
+                self.live.load(Relaxed) - self.base.load(Relaxed)
+            }
+
+            pub fn count(&self) -> u64 {
+                self.count.load(Relaxed)
+            }
+
+            /// The bytes of every counted allocation (a reallocation's new
+            /// size), summed.
+            pub fn bytes(&self) -> u64 {
+                self.bytes.load(Relaxed)
+            }
+
+            pub fn stop(&self) -> i64 {
+                self.on.store(false, Relaxed);
+                self.peak.load(Relaxed)
+            }
         }
     }
 
@@ -2282,6 +2448,27 @@ pub(super) mod tests {
         };
         (r, bound.tripped(), post, bound.held(), bound.charges())
     }
+
+    /// **T-P4a-14 (c)**: the memory route's series-first node charges and
+    /// holds what main's did, and refuses at the same byte.
+    #[test]
+    fn t_p4a_14_c_the_series_first_node_charges_as_main() {
+        let input = mb1c_input_of(e1::QUERIES[1].1);
+        let (_, tripped, _, held, charges) = mb1c_run(&input, u64::MAX);
+        assert!(!tripped);
+        let (r, tripped, _, _, _) = mb1c_run(&input, held - 1);
+        let got = (held, charges, eval_verdict(&r, tripped));
+        println!(
+            "T-P4a-14c {} held={} charges={} verdict={:?}",
+            e1::QUERIES[1].1,
+            got.0,
+            got.1,
+            got.2
+        );
+        assert_eq!(got, (T_P4A_14C.0, T_P4A_14C.1, T_P4A_14C.2));
+    }
+
+    const T_P4A_14C: (u64, u64, Verdict) = (24_680_308, 14_004, Verdict::Refused);
 
     /// **MB1 (c)** (addendum r2): a root `rate` whose last charge, the
     /// finalizer's matrix, passes a limit one byte below what it holds has

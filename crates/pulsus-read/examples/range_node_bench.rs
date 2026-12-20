@@ -120,7 +120,7 @@ fn push() -> RangePush {
 fn digest(nodes: &[PushedNode]) -> u64 {
     let mut h = xxhash_rust::xxh64::Xxh64::new(0);
     for node in nodes {
-        for step in &node.steps {
+        for step in &node.vectors() {
             for s in step {
                 for (k, v) in s.labels.0.iter() {
                     h.update(k.as_bytes());

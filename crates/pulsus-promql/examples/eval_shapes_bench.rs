@@ -622,7 +622,7 @@ fn main() {
             PushedNode {
                 start_ms: p.start_ms,
                 step_ms: p.step_ms,
-                steps,
+                answer: pulsus_promql::NodeAnswer::Steps(steps),
                 annotations: Default::default(),
             },
         );

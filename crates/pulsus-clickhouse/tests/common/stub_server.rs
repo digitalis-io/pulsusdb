@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -128,6 +128,81 @@ struct Shared {
     every: Mutex<Vec<Recorded>>,
     arrived: AtomicUsize,
     stop: AtomicBool,
+    pace: Option<Arc<Pace>>,
+}
+
+/// The bytes of one paced piece: well inside a loopback socket's first
+/// receive buffer, so a piece is written whole while the client waits.
+const PIECE: usize = 16 * 1024;
+
+#[derive(Default)]
+struct PaceState {
+    parked: bool,
+    parks: u64,
+    writing: bool,
+    last: u64,
+}
+
+/// T-P4a-15: replies written in [`PIECE`]-byte pieces, each only while
+/// the client's runtime thread is parked and after it parked again since
+/// the last piece; the thread, woken, waits until the piece is whole. So
+/// every read finds whole pieces, the same on every run. Its two hooks are
+/// the runtime's `on_thread_park` and `on_thread_unpark`.
+#[derive(Default)]
+pub struct Pace {
+    state: Mutex<PaceState>,
+    changed: Condvar,
+}
+
+impl Pace {
+    pub fn before_park(&self) {
+        let mut st = lock(&self.state);
+        st.parked = true;
+        st.parks += 1;
+        self.changed.notify_all();
+    }
+
+    pub fn after_unpark(&self) {
+        let mut st = lock(&self.state);
+        while st.writing {
+            st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.parked = false;
+    }
+
+    fn write(&self, sock: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+        for piece in bytes.chunks(PIECE) {
+            {
+                let mut st = lock(&self.state);
+                while !(st.parked && st.parks > st.last) {
+                    st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                st.writing = true;
+            }
+            let wrote = sock.write_all(piece).and_then(|()| sock.flush());
+            let mut st = lock(&self.state);
+            st.writing = false;
+            st.last = st.parks;
+            self.changed.notify_all();
+            wrote?;
+        }
+        Ok(())
+    }
+}
+
+fn send(sock: &mut TcpStream, shared: &Shared, head: &[u8], body: &[u8]) -> std::io::Result<()> {
+    match &shared.pace {
+        Some(pace) => {
+            let mut all = head.to_vec();
+            all.extend_from_slice(body);
+            pace.write(sock, &all)
+        }
+        None => {
+            sock.write_all(head)?;
+            sock.write_all(body)?;
+            sock.flush()
+        }
+    }
 }
 
 /// A running stub. Dropping it stops the accept loop and every connection.
@@ -139,6 +214,15 @@ pub struct StubServer {
 
 impl StubServer {
     pub fn start(mode: Mode) -> Self {
+        Self::start_with(mode, None)
+    }
+
+    /// [`StubServer::start`], its replies paced by `pace` (T-P4a-15).
+    pub fn start_paced(mode: Mode, pace: Arc<Pace>) -> Self {
+        Self::start_with(mode, Some(pace))
+    }
+
+    fn start_with(mode: Mode, pace: Option<Arc<Pace>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub");
         let addr = listener.local_addr().expect("local_addr");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -154,6 +238,7 @@ impl StubServer {
             every: Mutex::new(Vec::new()),
             arrived: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            pace,
         });
         let accept_shared = Arc::clone(&shared);
         let handle = thread::spawn(move || {
@@ -347,7 +432,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
         shared.arrived.fetch_add(1, Ordering::SeqCst);
         lock(&shared.every).push(recorded.clone());
         if query == "SELECT 1" {
-            if write_result(&mut sock, b"1\n").is_err() {
+            if write_result(&mut sock, shared, b"1\n").is_err() {
                 return;
             }
             continue;
@@ -376,12 +461,12 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
             }
         };
         let sent = match reply {
-            Reply::Code(n) => write_code(&mut sock, n),
-            Reply::Empty(columns) => write_result(&mut sock, &header(&columns)),
+            Reply::Code(n) => write_code(&mut sock, shared, n),
+            Reply::Empty(columns) => write_result(&mut sock, shared, &header(&columns)),
             Reply::Rows(columns, rows) => {
                 let mut body = header(&columns);
                 body.extend_from_slice(&rows);
-                write_result(&mut sock, &body)
+                write_result(&mut sock, shared, &body)
             }
             Reply::Strings(column, values) => {
                 let mut body = header(&[(column, "String")]);
@@ -389,7 +474,7 @@ fn serve_connection(mut sock: TcpStream, shared: &Shared) {
                     body.extend_from_slice(&varint(v.len()));
                     body.extend_from_slice(v.as_bytes());
                 }
-                write_result(&mut sock, &body)
+                write_result(&mut sock, shared, &body)
             }
         };
         if sent.is_err() {
@@ -427,25 +512,21 @@ fn header(columns: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-fn write_result(sock: &mut TcpStream, block: &[u8]) -> std::io::Result<()> {
+fn write_result(sock: &mut TcpStream, shared: &Shared, block: &[u8]) -> std::io::Result<()> {
     let body = clickhouse::_priv::lz4_compress(block).expect("lz4 compress a stub block");
     let head = format!(
         "HTTP/1.1 200 OK\r\nX-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    sock.write_all(head.as_bytes())?;
-    sock.write_all(&body)?;
-    sock.flush()
+    send(sock, shared, head.as_bytes(), &body)
 }
 
-fn write_code(sock: &mut TcpStream, code: i32) -> std::io::Result<()> {
+fn write_code(sock: &mut TcpStream, shared: &Shared, code: i32) -> std::io::Result<()> {
     let body = format!("Code: {code}. DB::Exception: stub");
     let head = format!(
         "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: {code}\r\n\
          X-ClickHouse-Query-Id: {STUB_QUERY_ID}\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    sock.write_all(head.as_bytes())?;
-    sock.write_all(body.as_bytes())?;
-    sock.flush()
+    send(sock, shared, head.as_bytes(), body.as_bytes())
 }

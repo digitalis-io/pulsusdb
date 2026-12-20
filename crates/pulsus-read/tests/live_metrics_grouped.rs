@@ -16,7 +16,7 @@
 //!   grouped_push: true                    grouped_push: false
 //!   one statement                         two statements per chunk
 //!   the answer arrives REDUCED            every sample arrives
-//!   metrics::grouped::fold                pulsus_promql::evaluate
+//!   metrics::grouped::instant_node        pulsus_promql::evaluate
 //!             |                                     |
 //!             +--------> compared as f64::to_bits <-+
 //!                        and as annotation text

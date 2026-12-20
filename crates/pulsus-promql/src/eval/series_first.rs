@@ -545,7 +545,7 @@ fn aggregate_with<A: Fold>(
     Ok(Some(PushedNode {
         start_ms: p.start_ms,
         step_ms: p.step_ms,
-        steps: outer,
+        answer: crate::value::NodeAnswer::Steps(outer),
         annotations: Annotations::new(),
     }))
 }

@@ -382,20 +382,201 @@ impl SeriesData {
 pub struct PushedNode {
     pub start_ms: i64,
     pub step_ms: i64,
-    pub steps: Vec<Vec<InstantSample>>,
+    pub answer: NodeAnswer,
     pub annotations: crate::annotations::Annotations,
 }
 
+/// A pushed node's answer over its grid.
+#[derive(Debug, Clone)]
+pub enum NodeAnswer {
+    /// Every step's vector, as its producer built it.
+    Steps(Vec<Vec<InstantSample>>),
+    /// Each output series once, with the grid spans it holds a value over.
+    /// Boxed, so a `PushedNode` holding `Steps` is the size it was.
+    Spans(Box<SpanSeries>),
+}
+
+impl Default for NodeAnswer {
+    fn default() -> Self {
+        NodeAnswer::Steps(Vec::new())
+    }
+}
+
+/// One span: grid indices `start..=end`, one value.
+#[derive(Debug, Clone, Copy)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+    pub v: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpanKey {
+    pub labels: Labels,
+    pub metric_name: Option<String>,
+    pub drop_name: bool,
+    /// One past this series' last span in `spans`.
+    #[allow(dead_code)] // TESTS-FIRST STUB: read by `at`, unused until the change.
+    end: u32,
+}
+
+/// Series in output order, each with its spans in grid order.
+#[derive(Debug, Clone, Default)]
+pub struct SpanSeries {
+    series: Vec<SpanKey>,
+    spans: Vec<Span>,
+    open: Option<(Labels, Option<String>, bool, u32)>,
+    /// The grid's points.
+    points: u32,
+}
+
+impl SpanSeries {
+    /// Starts the next series; a series that receives no point is dropped.
+    pub fn series(&mut self, labels: Labels, metric_name: Option<String>, drop_name: bool) {
+        self.close();
+        self.open = Some((labels, metric_name, drop_name, self.spans.len() as u32));
+    }
+
+    /// The open series' value at grid index `i`, in ascending `i`. Extends
+    /// the last span when `i` follows it with the same bits.
+    pub fn point(&mut self, i: u32, v: f64) {
+        // TESTS-FIRST STUB: every point starts a span of its own.
+        self.spans.push(Span {
+            start: i,
+            end: i,
+            v,
+        });
+    }
+
+    fn close(&mut self) {
+        if let Some((labels, metric_name, drop_name, first)) = self.open.take()
+            && self.spans.len() as u32 > first
+        {
+            self.series.push(SpanKey {
+                labels,
+                metric_name,
+                drop_name,
+                end: self.spans.len() as u32,
+            });
+        }
+    }
+
+    pub fn finish(mut self, points: u32) -> Self {
+        self.close();
+        self.points = points;
+        self.series.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self
+    }
+
+    /// The vector at grid index `i`. `cursor` holds, per series, the
+    /// first span that may cover `i`; it moves forward with `i` and is
+    /// found again by binary search when `i` moves back.
+    #[allow(dead_code)] // TESTS-FIRST STUB: unused until the change.
+    fn at(&self, i: u32, t_ms: i64, cursor: &mut NodeCursor) -> Vec<InstantSample> {
+        if cursor.next.len() != self.series.len() || cursor.last.is_some_and(|l| i < l) {
+            let mut from = 0usize;
+            cursor.next.clear();
+            for key in &self.series {
+                let spans = &self.spans[from..key.end as usize];
+                cursor
+                    .next
+                    .push((from + spans.partition_point(|s| s.end < i)) as u32);
+                from = key.end as usize;
+            }
+        }
+        cursor.last = Some(i);
+        let mut out = Vec::new();
+        for (key, next) in self.series.iter().zip(cursor.next.iter_mut()) {
+            let mut k = *next as usize;
+            while k < key.end as usize && self.spans[k].end < i {
+                k += 1;
+            }
+            *next = k as u32;
+            if let Some(s) = self.spans.get(k).filter(|_| k < key.end as usize)
+                && s.start <= i
+            {
+                out.push(InstantSample {
+                    labels: key.labels.clone(),
+                    metric_name: key.metric_name.clone(),
+                    drop_name: key.drop_name,
+                    t_ms,
+                    v: s.v,
+                    h: None,
+                });
+            }
+        }
+        out
+    }
+}
+
+impl SpanSeries {
+    /// Each kept series' labels and name, in output order.
+    pub fn keys(&self) -> impl Iterator<Item = (&Labels, Option<&str>)> {
+        self.series
+            .iter()
+            .map(|k| (&k.labels, k.metric_name.as_deref()))
+    }
+
+    /// How many spans the answer holds.
+    pub fn spans_len(&self) -> usize {
+        self.spans.len()
+    }
+}
+
+impl NodeCursors {
+    /// How many nodes have a reading place.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A reader's place in one node's spans (see [`PushedNode::vector_at`]).
+#[derive(Debug, Default)]
+#[allow(dead_code)] // TESTS-FIRST STUB: read by `SpanSeries::at`, unused until the change.
+pub struct NodeCursor {
+    next: Vec<u32>,
+    last: Option<u32>,
+}
+
+/// Every pushed node's reading place, by node address. Only a node
+/// holding spans gets an entry; a `Steps` node is read by index.
+#[derive(Debug, Default)]
+pub struct NodeCursors(std::collections::HashMap<*const PushedNode, NodeCursor>);
+
+const _: () = assert!(size_of::<NodeAnswer>() == size_of::<Vec<Vec<InstantSample>>>());
+
 impl PushedNode {
+    /// Every step's vector (a5 scratch: the tests' reader).
+    pub fn vectors(&self) -> Vec<Vec<InstantSample>> {
+        let mut c = NodeCursors::default();
+        (0..)
+            .map(|i| self.vector_at(self.start_ms + i * self.step_ms, &mut c))
+            .take_while(Option::is_some)
+            .flatten()
+            .collect()
+    }
+
     /// The node's vector at `t_ms`, or `None` when `t_ms` is not a point
     /// of this node's grid.
-    pub fn at(&self, t_ms: i64) -> Option<&[InstantSample]> {
+    pub fn vector_at(&self, t_ms: i64, cursors: &mut NodeCursors) -> Option<Vec<InstantSample>> {
         let offset = t_ms.checked_sub(self.start_ms)?;
         if offset < 0 || self.step_ms <= 0 || offset % self.step_ms != 0 {
             return None;
         }
         let i = usize::try_from(offset / self.step_ms).ok()?;
-        self.steps.get(i).map(Vec::as_slice)
+        match &self.answer {
+            NodeAnswer::Steps(steps) => steps.get(i).map(|v| v.to_vec()),
+            // TESTS-FIRST STUB: an empty vector, no reading place made.
+            NodeAnswer::Spans(_) => {
+                let _ = cursors;
+                Some(Vec::new())
+            }
+        }
     }
 }
 
@@ -699,5 +880,109 @@ mod tests {
         }];
         data.insert(0, series.clone());
         assert_eq!(data.get(0), series.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod t_p4a_11 {
+    use super::*;
+
+    fn sample(i: usize, t_ms: i64, v: f64) -> InstantSample {
+        InstantSample {
+            labels: Labels::new([("s".to_string(), i.to_string())]),
+            metric_name: None,
+            drop_name: false,
+            t_ms,
+            v,
+            h: None,
+        }
+    }
+
+    /// Series 0 dense (values 1,1,2,2,2,3,3,3,3,3), series 1 with a gap
+    /// (points 0-2 and 6-9), series 2 absent before point 4.
+    fn steps() -> Vec<Vec<InstantSample>> {
+        let v0 = [1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0];
+        (0..10usize)
+            .map(|i| {
+                let t = 100 + 10 * i as i64;
+                let mut out = vec![sample(0, t, v0[i])];
+                if i <= 2 || i >= 6 {
+                    out.push(sample(1, t, 5.0));
+                }
+                if i >= 4 {
+                    out.push(sample(2, t, if i % 2 == 0 { f64::NAN } else { -0.0 }));
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn spans_of(steps: &[Vec<InstantSample>]) -> SpanSeries {
+        let mut s = SpanSeries::default();
+        for k in 0..3 {
+            s.series(Labels::new([("s".to_string(), k.to_string())]), None, false);
+            for (i, step) in steps.iter().enumerate() {
+                if let Some(x) = step
+                    .iter()
+                    .find(|x| x.labels.get("s") == Some(&k.to_string()))
+                {
+                    s.point(i as u32, x.v);
+                }
+            }
+        }
+        s.finish(10)
+    }
+
+    fn node(answer: NodeAnswer) -> PushedNode {
+        PushedNode {
+            start_ms: 100,
+            step_ms: 10,
+            answer,
+            annotations: crate::annotations::Annotations::new(),
+        }
+    }
+
+    fn bits(v: Option<Vec<InstantSample>>) -> Option<Vec<(String, i64, u64)>> {
+        v.map(|v| {
+            v.into_iter()
+                .map(|x| {
+                    (
+                        x.labels.get("s").unwrap_or("").to_string(),
+                        x.t_ms,
+                        x.v.to_bits(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// **T-P4a-11**: the spans answer equals the steps answer at every
+    /// index, read forward, backward and out of order through one cursor;
+    /// off-grid and past-the-grid reads are `None`.
+    #[test]
+    fn t_p4a_11_spans_read_as_steps_in_any_order() {
+        let st = steps();
+        let spans = spans_of(&st);
+        assert_eq!(
+            spans.spans_len(),
+            3 + 2 + 6,
+            "series 2's NaN and -0 never merge"
+        );
+        let a = node(NodeAnswer::Steps(st));
+        let b = node(NodeAnswer::Spans(Box::new(spans)));
+        let (mut ca, mut cb) = (NodeCursors::default(), NodeCursors::default());
+        let order: Vec<usize> = (0..10).chain((0..10).rev()).chain([0, 5, 2, 9]).collect();
+        for i in order {
+            let t = 100 + 10 * i as i64;
+            assert_eq!(
+                bits(b.vector_at(t, &mut cb)),
+                bits(a.vector_at(t, &mut ca)),
+                "index {i}"
+            );
+        }
+        for t in [95, 105, 200, 1_000] {
+            assert!(b.vector_at(t, &mut cb).is_none(), "t {t}");
+        }
+        assert_eq!((ca.len(), cb.len()), (0, 1));
     }
 }
