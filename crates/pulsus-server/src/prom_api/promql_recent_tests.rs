@@ -2075,7 +2075,7 @@ impl H2c {
                 end_ms: now_ms(),
             },
         ) {
-            pulsus_read::LabelledResolution::Series(pairs) => {
+            pulsus_read::LabelledResolution::Series { pairs, .. } => {
                 pairs.into_iter().map(|(fp, _)| fp).collect()
             }
             other => panic!("{metric}: not resolved: {other:?}"),
@@ -2649,7 +2649,7 @@ async fn s22_unrequested_ids_the_matchers_exclude_are_served() {
             end_ms: t,
         },
     ) {
-        pulsus_read::LabelledResolution::Series(pairs) => {
+        pulsus_read::LabelledResolution::Series { pairs, .. } => {
             let mut ids: Vec<_> = pairs.into_iter().map(|(fp, _)| fp).collect();
             ids.sort_unstable();
             ids
@@ -2707,7 +2707,7 @@ async fn s23_a_series_listed_between_the_snapshots_declines() {
                 end_ms: now_ms(),
             },
         ) {
-            pulsus_read::LabelledResolution::Series(pairs) => pairs.len(),
+            pulsus_read::LabelledResolution::Series { pairs, .. } => pairs.len(),
             _ => 0,
         };
         assert_eq!(listed, 1, "the pass lists m{{i=\"10\"}}");
