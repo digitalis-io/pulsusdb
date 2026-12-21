@@ -870,7 +870,7 @@ pub fn range_aggregate_side(
             members_scope,
         },
         SideForm::Listed { .. } | SideForm::ListedOnce { .. } => Members::Side { form, ids_sql },
-        SideForm::LookupOnce | SideForm::Table { .. } => {
+        SideForm::LookupOnce | SideForm::Table { .. } | SideForm::ListedIds { .. } => {
             unreachable!("names::side_form gives a raw range side its list or its lookup")
         }
     };
@@ -1510,6 +1510,13 @@ pub enum SideSeries<'a> {
         name: names::TableName,
         ids: &'a str,
     },
+    /// Issue #989 step 8: a raw join side's listed IDs, read where its ID
+    /// statement was, its members from the label table over them; `ids`
+    /// is held for `SideForm::named` only.
+    ListedIds {
+        list: &'a str,
+        ids: &'a str,
+    },
 }
 
 /// Issue #810 (D9): what a pushed statement counts beside its groups:
@@ -1584,21 +1591,27 @@ FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(St
 
 impl<'a> SideSeries<'a> {
     /// Issue #989 step 7: what a statement that names the side's IDs once
-    /// declares `series_ids` from, for level and raw statements alike.
+    /// declares `series_ids` from, for level and raw statements alike: the
+    /// source [`SideSeries::set`] names (step 8: one mapping for the read,
+    /// the members, the declaration and the histogram count).
     pub fn ids_from(&self) -> IdsFrom<'a> {
-        match *self {
-            SideSeries::Known { list, .. } => IdsFrom::List(list),
-            SideSeries::Ids { ids } => IdsFrom::Lookup(ids),
-            SideSeries::Table { name, .. } => IdsFrom::Table(name),
+        match self.set() {
+            Set::List(list) => IdsFrom::List(list),
+            Set::Lookup(ids) => IdsFrom::Lookup(ids),
+            Set::Table(name) => IdsFrom::Table(name),
+            Set::Literals(_) | Set::SeriesIds | Set::Tuple(_) => {
+                unreachable!("a side's set is its list, its ID statement or its table")
+            }
         }
     }
 
     /// The set the side's statements name: the literal list for a known
-    /// side, else its ID statement (issue #989 step 6.2a).
+    /// side, else its ID statement (issue #989 step 6.2a). The one mapping
+    /// from a side to the source of its IDs (step 8).
     pub fn set(&self) -> Set<'a> {
         match *self {
             SideSeries::Ids { ids } => Set::Lookup(ids),
-            SideSeries::Known { list, .. } => Set::List(list),
+            SideSeries::Known { list, .. } | SideSeries::ListedIds { list, .. } => Set::List(list),
             SideSeries::Table { name, .. } => Set::Table(name),
         }
     }
@@ -1861,8 +1874,10 @@ FROM (
 /// Issue #579 part 4: `MEMBERS` — each series' rank in `(name, ID)` order,
 /// the order the evaluator folds in, and its stored label pairs.
 pub fn members(side: &SideSql<'_>) -> String {
-    let ids = match side.series {
-        SideSeries::Ids { ids } => ids,
+    let set = match side.series {
+        // Issue #989 step 8: a listed raw join side's members are read over
+        // its IDs.
+        SideSeries::Ids { .. } | SideSeries::ListedIds { .. } => side.series.set(),
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
         SideSeries::Table { name, .. } => return names::members_from(name),
@@ -1880,7 +1895,7 @@ FROM (
 )",
         r.from(),
         r.org(),
-        scope(Some(&name), Set::Lookup(ids), Some("    "))
+        scope(Some(&name), set, Some("    "))
     ))
 }
 
@@ -2699,11 +2714,19 @@ pub fn listed_side(
     mut pairs: Vec<(FpLiteral, &pulsus_model::LabelSet)>,
     grouping: Option<&Grouping>,
     level: bool,
-) -> (String, String) {
+) -> names::Written {
     pairs.sort_unstable_by_key(|(fp, _)| *fp);
-    let members = listed_members(&pairs, kind, grouping, level);
+    // Issue #989 step 8: a `ListedIds` side's members stay on the label
+    // table, so none are written. The members are built before the list,
+    // as before step 8, so the list is not held while they are built.
+    let members =
+        (kind != names::FormKind::ListedIds).then(|| listed_members(&pairs, kind, grouping, level));
     let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
-    (sample::render_fingerprint_list(&fps), members)
+    let list = sample::render_fingerprint_list(&fps);
+    match members {
+        Some(members) => names::Written::Known { list, members },
+        None => names::Written::Ids { list },
+    }
 }
 
 /// Issue #983, tests only: the [`members_known_for`] calls on this thread.
@@ -2952,16 +2975,60 @@ mod tests {
         }
     }
 
+    /// **U8-6** (issue #989 step 8): every mapping of a `ListedIds` side in
+    /// this module, each asserted directly: its set, its ID declaration's
+    /// source, and the one writer's output for the kind (the list in
+    /// ascending ID order, no members).
+    #[test]
+    fn u8_6_every_listed_ids_side_mapping() {
+        let side = SideSeries::ListedIds {
+            list: "L",
+            ids: "Q",
+        };
+        assert_eq!(
+            member(Col::Fp, side.set()).to_string(),
+            "fingerprint IN (L)"
+        );
+        assert_eq!(
+            series_ids_decl(side.ids_from()).to_string(),
+            "CAST([L], 'Array(UInt128)') AS series_ids"
+        );
+        assert_eq!(
+            listed_side(names::FormKind::ListedIds, u7_pairs(3), None, false),
+            names::Written::Ids {
+                list: "'1', '2', '3'".to_string()
+            }
+        );
+    }
+
+    /// **U8-7** (issue #989 step 8): the one writer's peak for a raw range
+    /// side grouped by `i` over 1,000 series is the base's, 69,784 bytes:
+    /// the members are built before the list, so the list and its IDs are
+    /// not held while the members are (93,976 bytes the other way round).
+    #[test]
+    fn u8_7_the_members_are_built_before_the_list() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let grouping = grouping_of("by (i)");
+        let pairs = u7_pairs(1_000);
+        alloc_meter::watch();
+        let written = listed_side(names::FormKind::ListedOnce, pairs, grouping.as_ref(), false);
+        let peak = alloc_meter::stop();
+        assert!(matches!(written, names::Written::Known { .. }));
+        assert_eq!(peak, 69_784, "U8-7: the writer's peak bytes");
+    }
+
     /// **U7-7**: the list is written in ascending ID order whatever order
     /// the cache gives, and the members follow it.
     #[test]
     fn u7_7_the_list_is_ascending() {
-        let (list, members) = listed_side(
+        let names::Written::Known { list, members } = listed_side(
             names::FormKind::Listed,
             u7_pairs(3),
             grouping_of("by (i)").as_ref(),
             false,
-        );
+        ) else {
+            panic!("a `Listed` side writes its members")
+        };
         assert_eq!(list, "'1', '2', '3'");
         assert!(
             members
@@ -5248,6 +5315,110 @@ UNION ALL
                 && sql.contains("fingerprint IN (SELECT arrayJoin(series_ids))"),
             "labels by series_ids: {sql}"
         );
+    }
+
+    /// **U8-1** (issue #989 step 8): a raw join side named by its listed
+    /// IDs writes them at its read, its members' scope and the histogram
+    /// count, reads its members from the label table over them, and
+    /// leaves no table read inside `IN (…)`; beside a lookup side, the
+    /// lookup's three places are today's.
+    #[test]
+    fn u8_1_a_listed_raw_join_side_names_its_ids() {
+        use super::super::super::grouped::MatchSpec;
+        use pulsus_promql::Group;
+        let t2 = crate::metrics::t6_4::t2();
+        let side = |name: &'static str, series: SideSeries<'static>| SideSql {
+            tenant: &t2,
+            samples_table: "metric_samples",
+            labels_table: "metric_labels",
+            series,
+            metric_name: name,
+            func: PushedRangeFn::Rate,
+            range_ms: 300_000,
+            scale: None,
+            window: T11_WINDOW,
+            level: None,
+        };
+        let lookup = "SELECT fingerprint FROM metric_series";
+        let m = side(
+            "m_total",
+            SideSeries::ListedIds {
+                list: "'1', '2', '3'",
+                ids: "UNUSED",
+            },
+        );
+        let listed_n = SideSeries::ListedIds {
+            list: "'4', '5'",
+            ids: "UNUSED",
+        };
+        let spec = MatchSpec {
+            on: true,
+            labels: vec!["i".to_string()],
+            group: Group::OneToOne,
+        };
+        let render = |rhs: SideSeries<'static>| {
+            let n = side("n_total", rhs);
+            [
+                join_aggregate_fetch(
+                    &m,
+                    &n,
+                    "metric_hist_samples",
+                    None,
+                    t11_grid(),
+                    RangeAggOp::Sum,
+                    JoinOp::of(BinOp::Div).expect("a pushed operator"),
+                    false,
+                    &Counts::default(),
+                ),
+                match_aggregate_fetch(
+                    &m,
+                    &n,
+                    "metric_hist_samples",
+                    None,
+                    t11_grid(),
+                    RangeAggOp::Sum,
+                    JoinOp::of(BinOp::Div).expect("a pushed operator"),
+                    false,
+                    &spec,
+                    &Counts::default(),
+                ),
+            ]
+        };
+        for (b, sql) in render(listed_n).iter().enumerate() {
+            for (text, want) in [
+                ("fingerprint IN ('1', '2', '3')", 3),
+                ("fingerprint IN ('4', '5')", 3),
+                (
+                    "FROM metric_labels\n  WHERE org_id = 't2' AND metric_name = 'm_total'\n    AND fingerprint IN ('1', '2', '3')\n",
+                    1,
+                ),
+                ("metric_labels", 2),
+                ("metric_series", 0),
+                ("UNUSED", 0),
+                ("org_id = 't2'", 5),
+                ("org_id = ''", 0),
+            ] {
+                assert_eq!(
+                    sql.matches(text).count(),
+                    want,
+                    "U8-1 builder {b}: {text:?}\n{sql}"
+                );
+            }
+            assert!(
+                crate::metrics::dispatch::one_table_per_access(sql, &[]),
+                "U8-1 builder {b}: a table read inside IN"
+            );
+        }
+        for (b, sql) in render(SideSeries::Ids { ids: lookup }).iter().enumerate() {
+            assert_eq!(
+                sql.matches("fingerprint IN (\nSELECT fingerprint FROM metric_series\n")
+                    .count(),
+                3,
+                "U8-1 builder {b}, lookup side:\n{sql}"
+            );
+            assert_eq!(sql.matches("fingerprint IN ('1', '2', '3')").count(), 3);
+            assert!(!crate::metrics::dispatch::one_table_per_access(sql, &[]));
+        }
     }
 
     /// U4: at 256 listed series the statement is today's, byte for byte.

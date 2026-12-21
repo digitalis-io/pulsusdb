@@ -2850,6 +2850,111 @@ fn cc_cases(end: i64) -> Vec<CcCase> {
             Warm,
             Raw,
         ),
+        // Issue #989 step 8: raw join sides over the cache's list, each
+        // builder, a subset, a lookup, a list longer than its lookup, a
+        // histogram, a level side, empty sides.
+        case(
+            "45",
+            r#"sum by (i) (rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "46",
+            r#"sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "47",
+            r#"sum(rate(m_total{job="x"}[5m]) / ignoring(job) group_left rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "48",
+            "sum(rate(w_total[5m]) / rate(w_total[5m]))",
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "49",
+            r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Short,
+            Raw,
+        ),
+        CcCase {
+            cfg: |c| c.cache_max_series = 299,
+            ..case(
+                "50",
+                r#"sum(rate(w_total{i=~"1."}[5m]) / rate(w_total[5m]))"#,
+                two_h(),
+                Warm,
+                Raw,
+            )
+        },
+        case("51", "sum(rate(h[5m]) / rate(h[5m]))", two_h(), Warm, Raw),
+        case(
+            "52",
+            r#"sum(rate(m_total{job="x"}[12m]) / irate(n_total{job="x"}[12m]))"#,
+            two_days(),
+            Warm,
+            Unchecked,
+        ),
+        case(
+            "53n",
+            r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{i="none"}[5m]))"#,
+            two_h(),
+            Warm,
+            Unchecked,
+        ),
+        case(
+            "53",
+            r#"sum(rate(m_total{job="x"}[5m]) / rate(absent_total[5m]))"#,
+            two_h(),
+            Warm,
+            Unchecked,
+        ),
+        case(
+            "54",
+            r#"sum by (i) (rate(m_total{job="x"}[5m]) > bool rate(n_total{job="x"}[5m]))"#,
+            cc_instant(end),
+            Warm,
+            Raw,
+        ),
+        case(
+            "55",
+            "sum(rate(w_total[5m]) * on(i) rate(w_total[5m]))",
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "56",
+            r#"sum(rate(w_total{i=~"1."}[5m]) * on(i) rate(w_total{i=~"1."}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        case(
+            "57",
+            r#"sum(rate(m_total{i="none"}[5m]) / rate(n_total{i="none"}[5m]))"#,
+            two_h(),
+            Warm,
+            Unchecked,
+        ),
+        case(
+            "58",
+            r#"sum(rate(n_total{job="x"}[5m]) * on(i) group_right rate(m_total{job="x",i=~"a|b"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
     ]
 }
 
@@ -5882,6 +5987,118 @@ async fn t_p4e_8_the_default_engine_pushes() {
     }
     drop_database(&f.bootstrap, &f.db).await;
     assert!(failures.is_empty(), "T-P4e-8:\n{}", failures.join("\n"));
+}
+
+/// Issue #989 step 8 (T8-C): C2 case 11,
+/// `sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))` over 2 h
+/// at 60 s, at the fixed statement cap `T8C_CAP`, in both tenants: the
+/// answer equals the default cap's, bit for bit; the charge, whether the
+/// node is sent, and whether `max_samples = T8C_BUDGET` answers are
+/// `T8C_WANT`'s.
+const T8C_CAP: u64 = 12_500;
+const T8C_BUDGET: u64 = 122;
+/// `(tenant, charge at the cap, the node sent, answered at the budget)`.
+/// Issue #989 step 8: the node is sent and charged as the node; at commit 1
+/// the cap declined it (charges 6,240 and 7,280, refused at the budget).
+const T8C_WANT: [(&str, u64, bool, bool); 2] = [("", 122, true, true), ("t2", 122, true, true)];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t8_c_case_11_at_a_fixed_cap() {
+    if skipping() {
+        return;
+    }
+    let end = cc_anchor(
+        &ChClient::new(shard1_config("default"))
+            .await
+            .expect("connect"),
+    )
+    .await;
+    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_t8c"), end).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let cache = cc_cache(&f, 16 * 24 * HOUR).await;
+    let expr =
+        parse(r#"sum(rate(m_total{job="x"}[5m]) / rate(n_total{job="x"}[5m]))"#).expect("parses");
+    let p = cc_range(end, 2 * HOUR, MIN);
+    let engine = |cap: Option<u64>, budget: Option<u64>| {
+        let (cache, slot, db) = (Arc::clone(&cache), Arc::clone(&slot), f.db.clone());
+        async move {
+            let mut cfg = engine_config(&db);
+            if let Some(b) = budget {
+                cfg.max_samples = b;
+            }
+            let e = MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot);
+            match cap {
+                Some(c) => e.with_statement_cap(c),
+                None => e,
+            }
+        }
+    };
+    let mut failures = Vec::new();
+    for (org, charge, sent, answered) in T8C_WANT {
+        let t = cc_tenant(org);
+        let (base, _, base_facts) = engine(None, None)
+            .await
+            .query_with_facts(&t, &expr, &p)
+            .await
+            .expect("the default cap answers");
+        let want = cc_series(&base, &p);
+        if base_facts.charged_samples != 122 {
+            failures.push(format!(
+                "'{org}' default cap: charge {}",
+                base_facts.charged_samples
+            ));
+        }
+        let (r, _, facts) = engine(Some(T8C_CAP), None)
+            .await
+            .query_with_facts(&t, &expr, &p)
+            .await
+            .expect("the cap answers");
+        if cc_series(&r, &p) != want {
+            failures.push(format!(
+                "'{org}' cap: the answer differs from the default cap's"
+            ));
+        }
+        if facts.charged_samples != charge {
+            failures.push(format!(
+                "'{org}' cap: charge {}, want {charge}",
+                facts.charged_samples
+            ));
+        }
+        let (_, _, explain) = engine(Some(T8C_CAP), None)
+            .await
+            .query_explained(&t, &expr, &p)
+            .await
+            .expect("the cap answers");
+        let pushed = explain
+            .stages
+            .iter()
+            .any(|s| s.name == "pushed_aggregate" && !s.sql.starts_with("declined"));
+        if pushed != sent {
+            failures.push(format!("'{org}' cap: node sent {pushed}, want {sent}"));
+        }
+        let budget = engine(Some(T8C_CAP), Some(T8C_BUDGET))
+            .await
+            .query_with_facts(&t, &expr, &p)
+            .await;
+        match (&budget, answered) {
+            (Ok((r, _, _)), true) if cc_series(r, &p) == want => {}
+            (Err(e), false) if format!("{e:?}").contains("MetricSamples { cap: 122 }") => {}
+            _ => failures.push(format!(
+                "'{org}' cap, max_samples {T8C_BUDGET}: {:?}, want answered {answered}",
+                budget.as_ref().err()
+            )),
+        }
+    }
+    drop_database(&f.bootstrap, &f.db).await;
+    assert!(failures.is_empty(), "T8-C:\n{}", failures.join("\n"));
 }
 
 // ----------------------------------------------------------------- P4c

@@ -2932,11 +2932,22 @@ mod split_lookup {
         p: MetricQueryParams,
         levels: Option<Levels>,
     ) -> MeterCase {
+        push_case_of(stub, q, p, levels, 200)
+    }
+
+    /// [`push_case`] with `n` series a side (issue #989 step 8).
+    fn push_case_of(
+        stub: Mode,
+        q: &'static str,
+        p: MetricQueryParams,
+        levels: Option<Levels>,
+        n: usize,
+    ) -> MeterCase {
         MeterCase {
             stub,
-            residents: (0..200)
+            residents: (0..n)
                 .map(|k| ("m", k))
-                .chain((200..400).map(|k| ("n", k)))
+                .chain((n..2 * n).map(|k| ("n", k)))
                 .collect(),
             labels: &[("job", "x")],
             cap: 1_000,
@@ -3009,6 +3020,28 @@ mod split_lookup {
                     level,
                 ),
             ),
+            // Issue #989 step 8: two raw join sides, the label cache listing
+            // each whole metric.
+            (
+                "g",
+                push_case_of(
+                    range_rows(),
+                    "sum(rate(m[5m]) / rate(n[5m]))",
+                    range(T - HOUR, T),
+                    None,
+                    6,
+                ),
+            ),
+            (
+                "h",
+                push_case_of(
+                    range_rows(),
+                    "sum(rate(m[5m]) / on(job) rate(n[5m]))",
+                    range(T - HOUR, T),
+                    None,
+                    16,
+                ),
+            ),
         ]
     }
 
@@ -3035,6 +3068,13 @@ mod split_lookup {
                         && s.contains("gid, gi, agg")
                 }),
                 "f" => sent.len() == 1,
+                // Issue #989 step 8: one statement, the join of two raw
+                // sides, each named by its listed IDs.
+                "g" | "h" => {
+                    sent.len() == 1
+                        && sent[0].contains("INNER JOIN")
+                        && !sent[0].contains("metric_series")
+                }
                 "e" => {
                     sent.len() == 1
                         && sent[0] == T4_3_LEVEL_JOIN
@@ -3101,7 +3141,7 @@ mod split_lookup {
     /// when it is sent, 20 runs agreeing: (a) count 2,506 → 1,493, peak
     /// 74,799 → 74,524, live 49,930 → 44,038; (b) count 4,729 → 2,655, peak
     /// 138,301 → 121,329, live 85,637 → 68,665.
-    const T4_3: [Phased; 6] = [
+    const T4_3: [Phased; 8] = [
         Phased {
             count: 1_493,
             peak: 74_524,
@@ -3140,6 +3180,25 @@ mod split_lookup {
             peak: 71_711,
             phases: [34_334, 33_650, 71_711],
             after_loop: 40_752,
+        },
+        // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
+        // series, recorded on 2788450c (step 7 merged), 3 runs agreeing:
+        // (g) count 696, peak 59,602, live 9,696; (h) count 815, peak
+        // 65,445, live 12,797. Step 8 names each side by its IDs, 3 runs
+        // agreeing: (g) count 696 → 720, peak 59,602 → 52,948, live 9,696 →
+        // 9,824; (h) count 815 → 843, peak 65,445 → 60,771, live 12,797 →
+        // 13,309 (each side's list held until the node is staged).
+        Phased {
+            count: 720,
+            peak: 52_948,
+            phases: [5_884, 5_976, 52_948],
+            after_loop: 9_824,
+        },
+        Phased {
+            count: 843,
+            peak: 60_771,
+            phases: [9_025, 9_077, 60_771],
+            after_loop: 13_309,
         },
     ];
     /// T4-3 (b): the join's statement on the base (5395d7e3).
@@ -6259,7 +6318,9 @@ mod listed_push {
                     covered,
                     false,
                 ),
-                &[false],
+                // Issue #989 step 8: the raw side's three IDs replace its
+                // lookup, so the statement keeps the three.
+                &[true],
             ),
             (
                 ("7-covered", "sum(rate(m[5m]))", 3, 0, covered, false),
@@ -6363,7 +6424,7 @@ mod listed_push {
         }
         // Every row whose statement holds none of the three nests a lookup.
         nested.dedup();
-        if nested != ["3", "4", "5", "6", "7-uncovered"] {
+        if nested != ["3", "4", "5", "7-uncovered"] {
             failures.push(format!("the rows nesting a table: {nested:?}"));
         }
         assert!(failures.is_empty(), "T-P4c-13:\n{}", failures.join("\n"));
