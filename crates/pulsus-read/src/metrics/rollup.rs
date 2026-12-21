@@ -968,6 +968,42 @@ pub const FLAG_STALE_END: u8 = 1;
 /// The bucket holds a NaN that is not a stale marker.
 pub const FLAG_NAN: u8 = 2;
 
+/// P4b: one event a level row gives its series under `Last`, in order: the
+/// one definition both the routed read's decoder (`level_points`) and the
+/// pushed level statement (`last_events_sql`) consume.
+#[derive(Debug, Clone, Copy)]
+pub enum LastEvent {
+    /// The bucket's last reading, at `t_last`, when the bucket has one.
+    Reading,
+    /// A stale marker at the bucket's end, when the bucket ended on one.
+    StaleEnd,
+}
+
+/// P4b: `Last`'s events, in the order a series meets them; the statement's
+/// text of each is `render::routed::last_events`'.
+pub const LAST_EVENTS: [LastEvent; 2] = [LastEvent::Reading, LastEvent::StaleEnd];
+
+impl LastEvent {
+    fn present(self, row: &LevelRow) -> bool {
+        match self {
+            LastEvent::Reading => row.t_last > 0,
+            LastEvent::StaleEnd => row.flags & FLAG_STALE_END != 0,
+        }
+    }
+    fn time(self, row: &LevelRow) -> i64 {
+        match self {
+            LastEvent::Reading => row.t_last,
+            LastEvent::StaleEnd => row.t_end,
+        }
+    }
+    fn value(self, row: &LevelRow) -> f64 {
+        match self {
+            LastEvent::Reading => row.last,
+            LastEvent::StaleEnd => f64::from_bits(STALE_NAN_BITS),
+        }
+    }
+}
+
 /// Plan r9 section 3 and r10 section 1: the points one level row gives
 /// for a use other than the counter, so a stale marker and a NaN read as
 /// they do raw.
@@ -975,11 +1011,10 @@ fn level_points(use_: RollupUse, row: &LevelRow, out: &mut Vec<Sample>) {
     let nan = row.flags & FLAG_NAN != 0;
     match use_ {
         RollupUse::Last => {
-            if row.t_last > 0 {
-                out.push(Sample::float(row.t_last, row.last));
-            }
-            if row.flags & FLAG_STALE_END != 0 {
-                out.push(Sample::float(row.t_end, f64::from_bits(STALE_NAN_BITS)));
+            for e in LAST_EVENTS {
+                if e.present(row) {
+                    out.push(Sample::float(e.time(row), e.value(row)));
+                }
             }
         }
         RollupUse::Max | RollupUse::Min => {
@@ -1118,6 +1153,17 @@ pub fn promql_duration_text(ms: i64) -> String {
 }
 
 /// The column a use reads, as explain names it.
+/// The note a level read's explain stage takes once its rows are in: the
+/// level column it served, its window and the built point its rows
+/// observed. The one text, for the routed read and the P4b level node.
+pub(super) fn served_note(route: &Route, (lo, hi): (i64, i64), built: i64) -> String {
+    format!(
+        "{}.{} served ({lo}, {hi}], built to {built}",
+        route.table,
+        column_of(route.use_)
+    )
+}
+
 pub fn column_of(use_: RollupUse) -> &'static str {
     match use_ {
         RollupUse::Last => "last",

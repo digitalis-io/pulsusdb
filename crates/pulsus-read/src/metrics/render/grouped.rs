@@ -95,7 +95,7 @@ use super::super::grouped::{Grid, GroupedOp, JoinOp, PushedRangeFn, RangeAggOp, 
 use super::names::{self, Col, IdsFrom, Set, SideForm, member, scope, series_ids_decl};
 use super::routed::hist_n;
 use super::sample;
-use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
+use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
 
 /// The `reinterpretAsUInt64` bit pattern of Prometheus's stale marker
 /// (`pulsus_model::STALE_NAN_BITS`, `0x7FF0_0000_0000_0002`), as the
@@ -347,23 +347,7 @@ fn run_body(
     // (`RunPolicy`): whether the value compares by its bits, and whether
     // the runs carry flags.
     let policy = RunPolicy::of(op);
-    let agg_expr = match op {
-        GroupedOp::Min | GroupedOp::Max => {
-            let extremum = if matches!(op, GroupedOp::Min) {
-                "minIf"
-            } else {
-                "maxIf"
-            };
-            format!(
-                "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
-                 argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist),\n           \
-                 {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
-            )
-        }
-        // `count` counts a histogram member rather than ignoring it.
-        GroupedOp::Count => "toUInt32(count())".to_string(),
-        GroupedOp::Group => "toUInt32(1)".to_string(),
-    };
+    let agg_expr = point_agg(op, ",\n           ", true);
     let (outer_tail, carried, agg_tail) = if policy.flags {
         (
             ", any(flags) AS flags",
@@ -373,15 +357,7 @@ fn run_body(
     } else {
         ("", "", String::new())
     };
-    let value_term = format!(
-        "\n              OR {}{}",
-        policy.differs("agg", "lagInFrame(agg) OVER w"),
-        if policy.flags {
-            "\n              OR flags != lagInFrame(flags) OVER w"
-        } else {
-            ""
-        }
-    );
+    let is_new = run_start(&policy, "", "\n              ");
 
     let agg_projection = format!("        {agg_expr} AS agg{agg_tail}");
     // F3 reads its window in the table's order (addendum 4).
@@ -460,27 +436,16 @@ fn run_body(
         )
     };
 
-    let body = format!(
-        "SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg{outer_tail}\n\
-         FROM (\n\
-         \x20 SELECT gid, gi, agg{carried},\n\
-         \x20   sum(is_new) OVER (PARTITION BY gid ORDER BY gi \
-         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS run\n\
-         \x20 FROM (\n\
-         \x20   SELECT gid, gi, agg{carried},\n\
-         \x20     toUInt8(gi != lagInFrame(gi) OVER w + 1{value_term}) AS is_new\n\
-         \x20   FROM (\n\
-         \x20     SELECT gid, gi,\n\
-         {agg_projection}\n\
-         {coverage}\n\
-         \x20     GROUP BY gi, gid\n\
-         \x20   )\n\
-         \x20   WINDOW w AS (PARTITION BY gid ORDER BY gi \
-         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)\n\
-         \x20 )\n\
-         )\n\
-         GROUP BY gid, run"
-    );
+    let points = std::fmt::from_fn(|f| {
+        write!(
+            f,
+            "\x20     SELECT gid, gi,\n\
+             {agg_projection}\n\
+             {coverage}\n\
+             \x20     GROUP BY gi, gid"
+        )
+    });
+    let body = run_assembly((outer_tail, carried), &is_new, &points, "");
     (body, flags)
 }
 
@@ -490,6 +455,118 @@ fn run_body(
 /// neighbours merged per group by today's `is_new` test; the same columns
 /// as [`run_body`]'s other forms. `samples` is [`run_samples`]' text.
 fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
+    let runs = per_series_runs(op);
+    let out = runs.out;
+    let zip = runs.zip;
+    let head = std::fmt::from_fn(|f| {
+        write!(
+            f,
+            "SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg{out}"
+        )
+    });
+    let run = std::fmt::from_fn(|f| write!(f, "arrayJoin({zip})"));
+    let source = std::fmt::from_fn(|f| write!(f, "            {samples}"));
+    per_series_assembly(
+        &runs,
+        PerSeriesShape {
+            head: &head,
+            key: "",
+            run: &run,
+            cols: "gid, is_hist, v",
+            extra: "ts, v, is_hist, stale",
+            source: &source,
+            keep: "",
+        },
+        &cover_end(upper_incl_ms),
+    )
+}
+
+/// P4b: the slots of a per-series statement its callers fill: the outer
+/// projection, the extra grouping key, the run expression, the stretch and
+/// reading columns, the readings' source (indented) and a filter prefix.
+struct PerSeriesShape<'a> {
+    head: &'a dyn std::fmt::Display,
+    key: &'a str,
+    run: &'a dyn std::fmt::Display,
+    cols: &'a str,
+    extra: &'a str,
+    source: &'a dyn std::fmt::Display,
+    keep: &'a str,
+}
+
+/// P4b: a per-series statement's one shape, the raw and the level forms:
+/// each reading's stretch over the chart points it covers (`cover_end`,
+/// `chart_index`), the stale readings dropped, the stretches merged into
+/// runs by [`per_series_runs`] one group at a time.
+fn per_series_assembly(runs: &PerSeriesRuns, shape: PerSeriesShape<'_>, cover_end: &str) -> String {
+    let PerSeriesRuns { val, kind, .. } = runs;
+    let merge = runs.merge();
+    let PerSeriesShape {
+        head,
+        key,
+        run,
+        cols,
+        extra,
+        source,
+        keep,
+    } = shape;
+    let (lo, hi) = (chart_index("ts", " "), chart_index("cover_end", " "));
+    format!(
+        "{head}\n\
+         FROM (\n\
+         \x20 SELECT gid{key}, arraySort(groupArray((lo, toUInt32(hi - 1), {val}, {kind}))) AS s,\n\
+         {merge}\
+         \x20   {run} AS run\n\
+         \x20 FROM (\n\
+         \x20   SELECT {cols}, {lo} AS lo, {hi} AS hi\n\
+         \x20   FROM (\n\
+         \x20     SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, {extra},\n\
+         \x20       {cover_end}\n\
+         \x20     FROM (\n\
+         {source}\n\
+         \x20     )\n\
+         \x20   )\n\
+         \x20   WHERE NOT stale\n\
+         \x20 )\n\
+         \x20 WHERE {keep}lo < hi\n\
+         \x20 GROUP BY gid{key}\n\
+         )"
+    )
+}
+
+/// P4b: the per-series form's one merge, read by the raw and the level
+/// statements: each reading's stretch `(lo, hi - 1, value, flag)` in `s`,
+/// sorted; a stretch continues its run when it starts one point after the
+/// run's end with the same value and flag (the op's [`RunPolicy`]).
+struct PerSeriesRuns {
+    val: &'static str,
+    kind: String,
+    out: &'static str,
+    /// The value test of [`PerSeriesRuns::merge`] (`RunPolicy::equals`).
+    same: String,
+    zip: &'static str,
+}
+
+impl PerSeriesRuns {
+    /// The stretches' columns and each stretch's `new` flag, written into
+    /// the caller's statement.
+    fn merge(&self) -> impl std::fmt::Display + '_ {
+        let same = &self.same;
+        std::fmt::from_fn(move |f| {
+            write!(
+                f,
+                "\x20   arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, \
+                 arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,\n\
+                 \x20   arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT ({same}) OR f != pf),\n\
+                 \x20     starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, \
+                 arrayPushFront(arrayPopBack(vals), vals[1]),\n\
+                 \x20     kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,\n"
+            )
+        })
+    }
+}
+
+fn per_series_runs(op: GroupedOp) -> PerSeriesRuns {
     // One member a group: the group's value at a point is its reading.
     let val = match op {
         GroupedOp::Min | GroupedOp::Max => "if(is_hist, 0., v)",
@@ -502,40 +579,110 @@ fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
         ("toUInt8(0)".to_string(), "")
     };
     let same = policy.equals("a", "pa");
-    let (lo, hi) = (chart_index("ts", " "), chart_index("cover_end", " "));
-    let cover_end = cover_end(upper_incl_ms);
-    format!(
-        "SELECT gid, run.1 AS gi_start, run.2 AS gi_end, run.3 AS agg{out}\n\
-         FROM (\n\
-         \x20 SELECT gid, arraySort(groupArray((lo, toUInt32(hi - 1), {val}, {kind}))) AS s,\n\
-         \x20   arrayMap(x -> x.1, s) AS starts, arrayMap(x -> x.2, s) AS ends, \
-         arrayMap(x -> x.3, s) AS vals, arrayMap(x -> x.4, s) AS kinds,\n\
-         \x20   arrayMap((k, pe, a, pa, f, pf) -> toUInt8(k != pe + 1 OR NOT ({same}) OR f != pf),\n\
-         \x20     starts, arrayPushFront(arrayPopBack(ends), toUInt32(4294967295)), vals, \
-         arrayPushFront(arrayPopBack(vals), vals[1]),\n\
-         \x20     kinds, arrayPushFront(arrayPopBack(kinds), toUInt8(255))) AS new,\n\
-         \x20   arrayJoin(arrayZip(arrayFilter((x, n) -> n = 1, starts, new), \
+    let zip = "arrayZip(arrayFilter((x, n) -> n = 1, starts, new), \
          arrayFilter((x, n) -> n = 1, ends, arrayPushBack(arrayPopFront(new), toUInt8(1))),\n\
-         \x20     arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))) AS run\n\
-         \x20 FROM (\n\
-         \x20   SELECT gid, is_hist, v, {lo} AS lo, {hi} AS hi\n\
-         \x20   FROM (\n\
-         \x20     SELECT transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid, ts, v, is_hist, stale,\n\
-         \x20       {cover_end}\n\
-         \x20     FROM (\n\
-         \x20           {samples}\n\
-         \x20     )\n\
-         \x20   )\n\
-         \x20   WHERE NOT stale\n\
-         \x20 )\n\
-         \x20 WHERE lo < hi\n\
-         \x20 GROUP BY gid\n\
-         )"
+         \x20     arrayFilter((x, n) -> n = 1, vals, new), arrayFilter((x, n) -> n = 1, kinds, new))";
+    PerSeriesRuns {
+        val,
+        kind,
+        out,
+        same,
+        zip,
+    }
+}
+
+/// P4b: the frame a per-point statement numbers its runs over: a group's
+/// points in grid order, up to the current one.
+const RUN_FRAME: &str =
+    "PARTITION BY gid ORDER BY gi ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW";
+
+/// P4b: where a run starts, the one rule for the raw and the level
+/// per-point statements: at a point that does not follow its group's
+/// previous point, whose value differs from it (`RunPolicy::differs`), or,
+/// when the runs carry flags, whose flags differ. `lead` names points that
+/// always start one (the level node's carrier); `sep` is the caller's
+/// layout.
+fn run_start(policy: &RunPolicy, lead: &str, sep: &str) -> String {
+    let with_flags = policy.flags;
+    let flags = std::fmt::from_fn(|f| {
+        if with_flags {
+            write!(f, "{sep}OR flags != lagInFrame(flags) OVER w")
+        } else {
+            Ok(())
+        }
+    });
+    format!(
+        "toUInt8({lead}gi != lagInFrame(gi) OVER w + 1{sep}OR {}{flags}) AS is_new",
+        policy.differs("agg", "lagInFrame(agg) OVER w")
     )
 }
 
-/// P4b, tests first: a grouped instant node over a level-routed selector
-/// on a range grid, one statement. A stub: no text yet.
+/// P4b: a per-point statement's runs, the one shape for the raw and the
+/// level statements: `point_rows` (the caller's points, one row a group
+/// and grid index, already indented) numbered into runs where
+/// [`run_start`]'s `is_new` holds, each run one row `gid, gi_start,
+/// gi_end, agg` and the carried columns (`outer`, `carried`). `indent`
+/// prefixes each line this function writes.
+fn run_assembly(
+    (outer, carried): (&str, &str),
+    is_new: &str,
+    point_rows: &dyn std::fmt::Display,
+    indent: &str,
+) -> String {
+    let i = indent;
+    format!(
+        "{i}SELECT gid, min(gi) AS gi_start, max(gi) AS gi_end, any(agg) AS agg{outer}\n\
+         {i}FROM (\n\
+         {i}  SELECT gid, gi, agg{carried},\n\
+         {i}    sum(is_new) OVER ({RUN_FRAME}) AS run\n\
+         {i}  FROM (\n\
+         {i}    SELECT gid, gi, agg{carried},\n\
+         {i}      {is_new}\n\
+         {i}    FROM (\n\
+         {point_rows}\n\
+         {i}    )\n\
+         {i}    WINDOW w AS ({RUN_FRAME})\n\
+         {i}  )\n\
+         {i})\n\
+         {i}GROUP BY gid, run"
+    )
+}
+
+/// P4b: a group's value at one point, the one rule for every op, read by
+/// the raw run statements and the level node: `min`/`max` the extremum of
+/// the float members that are not NaN, or, when every float member is NaN,
+/// the NaN of the last float member in fold order (the highest list
+/// position, `argMaxIf` over `arrayEnumerate(fps)`); `count` every member, a
+/// histogram one included; `group` 1. `sep` is the text between the
+/// all-NaN result and the extremum (the caller's layout); `typed` writes
+/// `count` and `group` as `UInt32`, as the raw rows decode them.
+fn point_agg(op: GroupedOp, sep: &str, typed: bool) -> String {
+    match op {
+        GroupedOp::Min | GroupedOp::Max => {
+            let extremum = if matches!(op, GroupedOp::Min) {
+                "minIf"
+            } else {
+                "maxIf"
+            };
+            format!(
+                "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, \
+                 argMaxIf(v, transform(fingerprint, fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist){sep}\
+                 {extremum}(v, NOT is_hist AND NOT isNaN(v)))"
+            )
+        }
+        GroupedOp::Count if typed => "toUInt32(count())".to_string(),
+        GroupedOp::Count => "count()".to_string(),
+        GroupedOp::Group if typed => "toUInt32(1)".to_string(),
+        GroupedOp::Group => "1".to_string(),
+    }
+}
+
+/// P4b: a grouped instant node over a level-routed selector on a range
+/// grid, one statement: the level's `Last` events ([`super::super::rollup::
+/// last_events_sql`]) in place of the raw samples, the coverage and runs of
+/// the raw run statement in the form `form` names, the built point the
+/// scan's run rows observe at grid index `grid_n` (arm 0), its runs (arm
+/// 5), and `hist_n` (arm 4). Nothing is read past a positive `hist_n`.
 #[allow(clippy::too_many_arguments)]
 pub fn level_runs_fetch(
     tenant: &Tenant,
@@ -547,25 +694,142 @@ pub fn level_runs_fetch(
     fps: &[FpLiteral],
     gids: &[u32],
     grid: Grid,
-    window: (i64, i64),
+    (lo, hi): (i64, i64),
     op: GroupedOp,
     form: RunForm,
 ) -> String {
-    let _ = (
-        tenant,
-        level_table,
-        hist_samples_table,
-        shard,
-        shards,
-        hist_parts,
-        fps,
-        gids,
-        grid,
-        window,
-        op,
-        form,
-    );
-    String::new()
+    let fp_array = sample::render_fingerprint_array(fps);
+    let gid_list = gids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let Grid {
+        start_ms,
+        step_ms,
+        points,
+        lookback_ms,
+    } = grid;
+    let lit = TenantLit::of(tenant);
+    let level = table_read(level_table, None, &lit);
+    let hist = table_read(hist_samples_table, None, &lit);
+    let events = super::routed::last_events();
+    // `IN (fps)`: a literal set, so the statement keeps the replica-lag
+    // settings (`one_table_per_access`), as the routed read does.
+    let set = member(Col::Fp, Set::List("fps"));
+    let source = sql_text(format_args!(
+        "SELECT fingerprint, p.1 AS ts, p.2 AS v, CAST(0, 'UInt8') AS is_hist, p.3 = 1 AS stale, p.4 AS shard\n\
+         \x20     FROM (\n\
+         \x20       SELECT kind, fingerprint, t_end, t_last, last, flags, toUInt32({shard}) AS row_shard\n\
+         \x20       FROM {level_from}\n\
+         \x20       WHERE {rows}\n\
+         \x20          OR {markers}\n\
+         \x20     )\n\
+         \x20     ARRAY JOIN if(kind = 0, {events}, [(t_end, 0., toUInt8(0), row_shard)]) AS p",
+        level_from = level.from(),
+        rows = level_rows(level.org(), (lo, hi), set),
+        markers = level_markers(lo, hi),
+    ));
+    let built = built_point_sql("shard", "ts", shards, lo);
+    let policy = RunPolicy::of(op);
+    let cover_end = cover_end(hi);
+    let gid = "transform(fingerprint, fps, gids, CAST(0, 'UInt32')) AS gid";
+    let body = if form == RunForm::PerSeries {
+        let runs = per_series_runs(op);
+        let flags = if policy.flags { "run.4" } else { "toUInt8(0)" };
+        let carrier_flag = if policy.flags {
+            "toUInt8(1)"
+        } else {
+            "toUInt8(0)"
+        };
+        let zip = runs.zip;
+        let head = std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "SELECT toUInt8(if(c, 0, 5)) AS arm, gid, toUInt32(run.1) AS gi_start, toUInt32(run.2) AS gi_end, \
+                 toFloat64(run.3) AS agg, toUInt8({flags}) AS flags, toInt64(0) AS t"
+            )
+        });
+        let run = std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "arrayJoin(if(c, [(toUInt32(grid_n), toUInt32(grid_n), toFloat64({built}), {carrier_flag})], {zip}))"
+            )
+        });
+        let source = std::fmt::from_fn(|f| write!(f, "      {source}"));
+        per_series_assembly(
+            &runs,
+            PerSeriesShape {
+                head: &head,
+                key: ", c",
+                run: &run,
+                cols: "gid, fingerprint, fingerprint = 0 AS c, is_hist, v, shard, ts",
+                extra: "fingerprint, ts, v, is_hist, stale, shard",
+                source: &source,
+                keep: "c OR ",
+            },
+            &cover_end,
+        )
+    } else {
+        let agg = point_agg(op, ", ", false);
+        let (flags_col, carried, outer_flags, flags) = if policy.flags {
+            (
+                format!(", {} AS flags", RunPolicy::group_flags()),
+                ", flags",
+                ", any(flags) AS flags",
+                "flags",
+            )
+        } else {
+            (String::new(), "", "", "toUInt8(0)")
+        };
+        let is_new = run_start(&policy, "gi = grid_n OR ", " ");
+        let sep = " ";
+        let range = format!(
+            "range({}, {})",
+            chart_index("ts", sep),
+            chart_index("cover_end", sep)
+        );
+        let point_rows = std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "\x20       SELECT gid, gi, if(gi = grid_n, toFloat64({built}), toFloat64({agg})) AS agg{flags_col}\n\
+             \x20       FROM (\n\
+             \x20         SELECT gid, fingerprint, v, is_hist, shard, ts,\n\
+             \x20           arrayJoin(if(fingerprint = 0, [toUInt32(grid_n)], {range})) AS gi\n\
+             \x20         FROM (\n\
+             \x20           SELECT {gid}, fingerprint, ts, v, is_hist, stale, shard,\n\
+             \x20             {cover_end}\n\
+             \x20           FROM (\n\
+             \x20     {source}\n\
+             \x20           )\n\
+             \x20         )\n\
+             \x20         WHERE NOT stale\n\
+             \x20       )\n\
+             \x20       GROUP BY gi, gid"
+            )
+        });
+        format!(
+            "SELECT toUInt8(if(gi_start = grid_n, 0, 5)) AS arm, gid, toUInt32(gi_start) AS gi_start, \
+             toUInt32(gi_end) AS gi_end, toFloat64(agg) AS agg, toUInt8({flags}) AS flags, toInt64(0) AS t\n\
+             FROM (\n\
+             {runs}\n\
+             )",
+            runs = run_assembly((outer_flags, carried), &is_new, &point_rows, "  "),
+        )
+    };
+    sql_text(format_args!(
+        "WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\n\
+         \x20    {fp_array} AS fps,\n\
+         \x20    CAST([{gid_list}], 'Array(UInt32)') AS gids,\n\
+         \x20    {hist_n}\n\
+         SELECT arm, gid, gi_start, gi_end, agg, flags, t FROM (\n\
+         {body}\n\
+         UNION ALL\n\
+         SELECT toUInt8(4), toUInt32(0), toUInt32(0), toUInt32(0), 0., toUInt8(0), toInt64(hist_n)\n\
+         )\n\
+         ORDER BY arm, gid, gi_start",
+        hist_n = hist_n(hist, hist_parts),
+    ))
 }
 
 /// Issue #904 part 6: a shape-B node over a selector with no metric name as
@@ -1711,25 +1975,26 @@ SELECT fingerprint, {e},
 FROM (
   SELECT fingerprint, t_end, t_last, last, inc, toUInt32({shard}) AS shard
   FROM {from}
-  WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
-     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {markers_hi} AND hist_n = 0
+  WHERE {rows}
+     OR {markers}
 )
 GROUP BY fingerprint
 )
 )
 WHERE fingerprint = 0 OR notEmpty(e)",
                 from = r.from(),
-                org = r.org(),
+                rows = level_rows(r.org(), (lo, hi), filter),
+                markers = level_markers(lo, markers_hi),
             ))
         }
         None => sql_text(format_args!(
             "SELECT fingerprint, {e}
 FROM {from}
-WHERE kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {filter} AND hist_n = 0
+WHERE {rows}
 GROUP BY fingerprint
 HAVING notEmpty(e)",
             from = r.from(),
-            org = r.org(),
+            rows = level_rows(r.org(), (lo, hi), filter),
         )),
     }
 }

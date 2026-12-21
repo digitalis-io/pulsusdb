@@ -4,7 +4,7 @@
 use pulsus_model::Tenant;
 
 use super::names::{Col, LabelSource, Named, NamedRef, Set, member};
-use super::tenancy::{SHARED_MARKERS, TenantLit, sql_text, table_read};
+use super::tenancy::{TenantLit, level_markers, level_rows, sql_text, table_read};
 
 /// Issue #810 (D11): the tables one routed statement reads.
 #[derive(Debug, Clone, Copy)]
@@ -278,8 +278,8 @@ SELECT arm, fingerprint, t, t_last, last, min, max, sum, count, inc, flags, h, l
   SELECT toUInt8(0) AS arm, fingerprint, t_end AS t, t_last, last, min, max, sum, count, inc, flags,
          CAST([], '{hist}') AS h, '' AS labels, toUInt32({shard}) AS shard
   FROM {level_from}
-  WHERE kind = 0 AND {level_org} AND t_end > {lo} AND t_end <= {hi} AND {level_filter} AND hist_n = 0
-     OR {SHARED_MARKERS} AND t_end > {lo} AND t_last < {hi} AND hist_n = 0
+  WHERE {rows}
+     OR {markers}
   UNION ALL
 {}{labels_arm}  UNION ALL
   SELECT toUInt8(4) AS arm, toUInt128(0) AS fingerprint, toInt64(hist_n) AS t, toInt64(0) AS t_last, 0. AS last,
@@ -290,15 +290,30 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
         raw_arms(" AND hist_n > 0"),
         hist_n = hist_n(h, &hist_parts),
         level_from = level.from(),
-        level_org = level.org(),
+        rows = level_rows(level.org(), (lo, hi), level_filter),
+        markers = level_markers(lo, hi),
         shard = tables.shard,
     ))
 }
 
-/// P4b, tests first: a level data row's `Last` events as one array of
-/// `(time, value, stale, shard)`. A stub: no text yet.
+/// P4b: a level data row's `Last` events as one array of `(time, value,
+/// stale, shard)`, one element an event of [`super::super::rollup::LAST_EVENTS`]
+/// that the row holds.
 pub fn last_events() -> String {
-    String::new()
+    use super::super::rollup::{FLAG_STALE_END, LAST_EVENTS, LastEvent};
+    let stale = pulsus_model::STALE_NAN_BITS;
+    let parts: Vec<String> = LAST_EVENTS
+        .iter()
+        .map(|e| match e {
+            LastEvent::Reading => format!(
+                "if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = {stale}), toUInt32(0))], [])"
+            ),
+            LastEvent::StaleEnd => format!(
+                "if(bitAnd(flags, {FLAG_STALE_END}) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])"
+            ),
+        })
+        .collect();
+    format!("arrayConcat({})", parts.join(", "))
 }
 
 /// Issue #836: the expression naming a level row's shard: `_shard_num`

@@ -162,6 +162,36 @@ pub(crate) fn sql_text(args: std::fmt::Arguments<'_>) -> String {
 /// tenant, carrying no tenant data.
 pub(crate) const SHARED_MARKERS: &str = "kind = 1 AND org_id = '' AND fingerprint = 0";
 
+/// P4b: a level read's data rows, the one text of their bounds for the
+/// routed read and every level node: the read's tenant `org` (its
+/// [`TableRead::org`]), `(lo, hi]` by bucket end, the members `set`, and
+/// nothing once `hist_n` counts a native histogram. Allocates nothing.
+pub(crate) fn level_rows(
+    org: impl std::fmt::Display,
+    (lo, hi): (i64, i64),
+    set: impl std::fmt::Display,
+) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "kind = 0 AND {org} AND t_end > {lo} AND t_end <= {hi} AND {set} AND hist_n = 0"
+        )
+    })
+}
+
+/// P4b: the level's shared run rows a level read returns beside its data
+/// rows ([`level_rows`]): those ending after `lo` whose last
+/// reading is before `markers_hi`, the one text of that window. Allocates
+/// nothing.
+pub(crate) fn level_markers(lo: i64, markers_hi: i64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(
+            f,
+            "{SHARED_MARKERS} AND t_end > {lo} AND t_last < {markers_hi} AND hist_n = 0"
+        )
+    })
+}
+
 /// Issue #989 step 6.4a: the number of [`SHARED_MARKERS`]' conjuncts.
 pub(crate) const MARKER_CONJUNCTS: usize = conjuncts(SHARED_MARKERS).0;
 
