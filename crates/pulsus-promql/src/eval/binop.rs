@@ -780,11 +780,7 @@ fn emit_pair(
     // [`reference_identity_key`] (upstream `metric.Hash()`, collision-accepted).
     if one_to_one {
         if state.one_to_one_matched.contains(key) {
-            return Err(PromqlError::BadMatching {
-                detail: "multiple matches for labels: many-to-one matching must be explicit \
-                         (group_left/group_right)"
-                    .to_string(),
-            });
+            return Err(one_to_one_error());
         }
         state.one_to_one_matched.insert(key.clone());
     } else {
@@ -799,10 +795,7 @@ fn emit_pair(
             }
         };
         if !inserted {
-            return Err(PromqlError::BadMatching {
-                detail: "multiple matches for labels: grouping labels must ensure unique matches"
-                    .to_string(),
-            });
+            return Err(group_error());
         }
     }
 
@@ -843,6 +836,45 @@ fn fmt_metric(labels: &Labels, metric_name: &Option<String>) -> String {
         .map(|(k, v)| format!("{k}={}", go_quote(v)))
         .collect();
     format!("{{{}}}", body.join(", "))
+}
+
+/// Issue #989 step P2: the one-to-one matching error, one owner of its
+/// text for the step loop, the kept-state route and the reader.
+pub fn one_to_one_error() -> PromqlError {
+    PromqlError::BadMatching {
+        detail: "multiple matches for labels: many-to-one matching must be explicit \
+                 (group_left/group_right)"
+            .to_string(),
+    }
+}
+
+/// Issue #989 step P2: the `group_*` matching error, one owner of its text.
+pub fn group_error() -> PromqlError {
+    PromqlError::BadMatching {
+        detail: "multiple matches for labels: grouping labels must ensure unique matches"
+            .to_string(),
+    }
+}
+
+/// Issue #989 step P2: [`duplicate_one_side`] from label pairs, as the
+/// reader holds them: the match group's labels and name component, the
+/// later sample's and the earlier duplicate's labels with their side's
+/// metric name.
+pub fn duplicate_one_side_of(
+    key: (Labels, Option<String>),
+    swapped: bool,
+    sample: (Labels, Option<String>),
+    duplicate: (Labels, Option<String>),
+) -> PromqlError {
+    let at = |(labels, metric_name): (Labels, Option<String>)| InstantSample {
+        labels,
+        metric_name,
+        drop_name: false,
+        t_ms: 0,
+        v: 0.0,
+        h: None,
+    };
+    duplicate_one_side(&key, swapped, &at(sample), &at(duplicate))
 }
 
 /// The upstream duplicate-"one"-side error (verbatim message shape,

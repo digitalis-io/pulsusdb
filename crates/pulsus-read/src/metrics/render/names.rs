@@ -372,14 +372,21 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         // Issue #989 step 8: a raw join side writes its IDs where its ID
         // statement was when they are few enough and their text is no
         // longer than the statement's.
-        (
-            SideRole::RawJoin {
-                whole: true,
-                list_len,
-                ids_len,
-            },
-            Some(n),
-        ) if n <= RAW_JOIN_LISTED_AT_MOST && list_len <= ids_len => FormKind::ListedIds,
+        // Step P2: a verdict's side names its fallback's list whatever its
+        // text, so the verdict reads the series the fallback reads.
+        (role @ (SideRole::RawJoin { .. } | SideRole::Verdict), Some(n))
+            if n <= RAW_JOIN_LISTED_AT_MOST
+                && match role {
+                    SideRole::RawJoin {
+                        whole,
+                        list_len,
+                        ids_len,
+                    } => whole && list_len <= ids_len,
+                    _ => true,
+                } =>
+        {
+            FormKind::ListedIds
+        }
         (SideRole::Range | SideRole::RawRange { whole: true }, Some(n))
             if n > SERIES_IDS_KNOWN_ABOVE =>
         {

@@ -758,11 +758,7 @@ pub(in crate::metrics) fn node(
                 ),
                 // Part 5: S3c, its sides in (many, one) order.
                 Some(spec) => {
-                    let (many, one) = if matches!(spec.group, pulsus_promql::Group::Right(_)) {
-                        (&rhs, &lhs)
-                    } else {
-                        (&lhs, &rhs)
-                    };
+                    let (many, one) = spec.many_one(&lhs, &rhs);
                     grouped::match_aggregate_fetch(
                         many,
                         one,
@@ -792,6 +788,32 @@ pub(in crate::metrics) fn node(
         Statement::new(
             rendered.sql,
             Facts::new(ReadShape::Series, Some(rule), forms, LabelSource::Rows),
+        ),
+    )
+}
+
+/// Issue #989 step P2: an S3c node's verdict at one step, over its sides
+/// as their fallbacks name them. Uncharged: its one row is no sample.
+pub(in crate::metrics) fn match_verdict(
+    cq: &CompiledQuery<'_>,
+    spec: &super::grouped::MatchSpec,
+    bin: super::grouped::JoinOp,
+    sides: &[NodeSide<'_>],
+    at: Grid,
+) -> Statement {
+    let (lhs, rhs) = (sides[0].sql(), sides[1].sql());
+    let (many, one) = spec.many_one(&lhs, &rhs);
+    let sql = grouped::match_verdict_fetch(many, one, at, bin, spec);
+    built(
+        cq,
+        Statement::new(
+            sql,
+            Facts::new(
+                ReadShape::Series,
+                None,
+                Forms::Two(sides[0].form.form(), sides[1].form.form()),
+                LabelSource::Rows,
+            ),
         ),
     )
 }
@@ -1386,6 +1408,31 @@ mod tests {
                 Forms::Two(Inline, Inline),
                 Rows,
             ),
+            text,
+        );
+        // Issue #989 step P2: a verdict over a listed left side (step 8's
+        // `ListedIds`) and a looked-up right side: uncharged, each side's
+        // form as sent.
+        let spec_on = super::super::grouped::MatchSpec {
+            on: true,
+            labels: vec!["job".to_string()],
+            group: pulsus_promql::Group::OneToOne,
+        };
+        let at = grid().point(0);
+        let verdict_sides = [node_side(&ids, None), node_side(&SideForm::Lookup, None)];
+        let bin = crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Div)
+            .expect("a pushed operator");
+        let text = grouped::match_verdict_fetch(
+            &verdict_sides[0].sql(),
+            &verdict_sides[1].sql(),
+            at,
+            bin,
+            &spec_on,
+        );
+        row(
+            "verdict, a listed raw side and a looked-up side",
+            match_verdict(&cq, &spec_on, bin, &verdict_sides, at),
+            (Series, None, Forms::Two(Inline, Lookup), Rows),
             text,
         );
         let tables = routed::RoutedTables {
@@ -2971,6 +3018,8 @@ mod tests {
                     "routed",
                     "routed_again",
                     "split_lookup",
+                    // Issue #989 step P2: the verdict.
+                    "match_verdict",
                 ][..],
             ),
             (
@@ -3055,6 +3104,8 @@ mod tests {
                     "fetch_raw_again",
                     "grouped_statement",
                     "fan_out_plan",
+                    // Issue #989 step P2: the verdict's sides.
+                    "render_verdict",
                 ][..],
             ),
             ("series.rs", &["take_series", "split"][..]),

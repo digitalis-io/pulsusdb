@@ -11,7 +11,8 @@ use std::sync::Weak;
 use pulsus_model::FloatHistogram;
 
 use super::binop::{
-    MatchKey, duplicate_one_side, name_kept, reference_identity_key, vector_elem_binop_hist,
+    MatchKey, duplicate_one_side, group_error, name_kept, one_to_one_error, reference_identity_key,
+    vector_elem_binop_hist,
 };
 use super::ordinals::{AddressMap, NONE, Pairs, weak};
 use crate::annotations::Annotations;
@@ -484,21 +485,6 @@ fn strip_metadata(ctx: &Ctx<'_>, labels: &mut Labels) {
 fn drop_empty(labels: &mut Labels) {
     if labels.0.iter().any(|(_, v)| v.is_empty()) {
         labels.make_mut().retain(|(_, v)| !v.is_empty());
-    }
-}
-
-fn one_to_one_error() -> PromqlError {
-    PromqlError::BadMatching {
-        detail: "multiple matches for labels: many-to-one matching must be explicit \
-                 (group_left/group_right)"
-            .to_string(),
-    }
-}
-
-fn group_error() -> PromqlError {
-    PromqlError::BadMatching {
-        detail: "multiple matches for labels: grouping labels must ensure unique matches"
-            .to_string(),
     }
 }
 

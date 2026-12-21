@@ -937,6 +937,11 @@ pub(crate) mod tests {
         "metrics/grouped.rs: step_ms: push.grid.step_ms,",
         "metrics/grouped.rs: step_ms: push.grid.step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, \\",
+        // Issue #989 step P2: the one-point grid at a step, and the
+        // verdict's header.
+        "metrics/grouped.rs: start_ms: self.start_ms + i64::from(index) * self.step_ms,",
+        "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n",
+        "metrics/render/grouped.rs: step_ms,",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {lookback_ms} AS lookback,\\n\\",
         "metrics/render/grouped.rs: \"WITH {start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n, {range_ms} AS range_ms{with_tail}",
         "metrics/render/grouped.rs: \"{start_ms} AS grid_start, {step_ms} AS grid_step, {points} AS grid_n,\\n     {ids}\"",
