@@ -20,6 +20,10 @@ pub const SERIES_IDS_KNOWN_ABOVE: usize = 256;
 /// statement even when the label cache lists its whole metric: the
 /// database's work on the literal list then outweighs the lookups it saves.
 pub const RAW_LISTED_AT_MOST: usize = 4_000;
+/// Issue #989 step 8: above this many series a raw join side keeps its ID
+/// statement: the join writes each side's list three times, and the
+/// database's work on those literals then outweighs the lookups they save.
+pub const RAW_JOIN_LISTED_AT_MOST: usize = 500;
 
 /// The column a set is tested on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,8 +303,14 @@ pub enum SideRole {
     /// its list is every series the label cache holds for the metric
     /// (part W).
     RawRange { whole: bool },
-    /// A raw side of a join node.
-    RawJoin,
+    /// A raw side of a join node (issue #989 step 8): `whole`, part W's
+    /// fact; `list_len`, the text length of its listed IDs (0 when not
+    /// listed); `ids_len`, its ID statement's.
+    RawJoin {
+        whole: bool,
+        list_len: usize,
+        ids_len: usize,
+    },
     /// A level side of a join node.
     LevelJoin,
     /// A range node's side over a `__name__` regex: today's ID statement,
@@ -315,6 +325,9 @@ pub enum FormKind {
     LookupOnce,
     Listed,
     ListedOnce,
+    /// Issue #989 step 8: the cache's IDs written where the ID statement
+    /// was; the members still read from the label table.
+    ListedIds,
 }
 
 /// A pushed side's form, decided once where the side is built.
@@ -328,6 +341,10 @@ pub enum SideForm {
     Listed { list: String, members: String },
     /// The cache's list, named once in [`SERIES_IDS`], and compact members.
     ListedOnce { list: String, members: String },
+    /// Issue #989 step 8: a raw join side's listed IDs, written in each
+    /// place its ID statement was; its members read from the label table
+    /// over them.
+    ListedIds { list: String },
     /// P3b: a listed side whose list and members are read from the
     /// external table `name`; `once` as `ListedOnce`.
     Table { once: bool, name: TableName },
@@ -356,7 +373,7 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
         }
         (SideRole::Range, None) => FormKind::LookupOnce,
         (SideRole::LevelJoin, None)
-        | (SideRole::RawRange { .. } | SideRole::RawJoin | SideRole::NameRegex, _) => {
+        | (SideRole::RawRange { .. } | SideRole::RawJoin { .. } | SideRole::NameRegex, _) => {
             FormKind::Lookup
         }
     }
@@ -369,15 +386,28 @@ impl FormKind {
     }
 }
 
+/// What a side's builder wrote for a listed kind ([`FormKind::is_listed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Written {
+    /// The list and the members (`Listed`, `ListedOnce`).
+    Known { list: String, members: String },
+    /// Issue #989 step 8: the list alone (`ListedIds`).
+    Ids { list: String },
+}
+
 impl SideForm {
-    /// The form of `kind`, with the list and members its builder wrote for
-    /// a listed kind (`listed`, `Some` exactly when the naming is a list).
-    pub fn new(kind: FormKind, listed: Option<(String, String)>) -> Self {
-        match (kind, listed) {
-            (FormKind::Listed, Some((list, members))) => SideForm::Listed { list, members },
-            (FormKind::ListedOnce, Some((list, members))) => SideForm::ListedOnce { list, members },
+    /// The form of `kind`, with what its builder wrote for a listed kind
+    /// (`written`, `Some` exactly when the naming is a list).
+    pub fn new(kind: FormKind, written: Option<Written>) -> Self {
+        match (kind, written) {
+            (FormKind::Listed, Some(Written::Known { list, members })) => {
+                SideForm::Listed { list, members }
+            }
+            (FormKind::ListedOnce, Some(Written::Known { list, members })) => {
+                SideForm::ListedOnce { list, members }
+            }
             (FormKind::ListedOnce | FormKind::LookupOnce, _) => SideForm::LookupOnce,
-            (FormKind::Listed | FormKind::Lookup, _) => SideForm::Lookup,
+            (FormKind::Listed | FormKind::ListedIds | FormKind::Lookup, _) => SideForm::Lookup,
         }
     }
 
@@ -387,6 +417,7 @@ impl SideForm {
     pub fn form(&self) -> Form {
         match self {
             SideForm::Listed { .. } => Form::Inline,
+            SideForm::ListedIds { .. } => Form::Lookup,
             SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
             SideForm::Lookup => Form::Lookup,
             SideForm::Table { once, .. } => Form::Table { once: *once },
@@ -403,8 +434,12 @@ impl SideForm {
                 list: list.to_string(),
             },
             // A table side holds no list; it is a level side, and only a
-            // raw side is asked how a routed read names it.
-            SideSeries::Ids { ids } | SideSeries::Table { ids, .. } => Named::Lookup {
+            // raw side is asked how a routed read names it. Issue #989 step
+            // 8: a listed raw join side holds no members, so its re-read
+            // keeps its ID statement and reads its labels from its rows.
+            SideSeries::Ids { ids }
+            | SideSeries::Table { ids, .. }
+            | SideSeries::ListedIds { ids, .. } => Named::Lookup {
                 ids: ids.to_string(),
             },
         }
@@ -416,7 +451,9 @@ impl SideForm {
             SideForm::Listed { list, members } | SideForm::ListedOnce { list, members } => {
                 SideSeries::Known { list, members }
             }
-            SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
+            SideForm::ListedIds { .. } | SideForm::Lookup | SideForm::LookupOnce => {
+                SideSeries::Ids { ids: ids_sql }
+            }
             SideForm::Table { name, .. } => SideSeries::Table {
                 name: *name,
                 ids: ids_sql,
@@ -442,7 +479,7 @@ impl SideForm {
         match self {
             SideForm::Listed { list, .. } => Set::List(list),
             SideForm::Table { name, .. } => Set::Table(*name),
-            SideForm::Lookup => Set::Lookup(ids_sql),
+            SideForm::Lookup | SideForm::ListedIds { .. } => Set::Lookup(ids_sql),
             SideForm::LookupOnce | SideForm::ListedOnce { .. } => {
                 unreachable!("series_ids() holds for the once forms")
             }
@@ -1115,6 +1152,64 @@ mod tests {
         );
     }
 
+    /// **U8-5** (issue #989 step 8): every mapping of the `ListedIds` form
+    /// in this module, each asserted directly: what its builder wrote,
+    /// whether it writes a list, its recorded form, its table form, its
+    /// ID declaration and its count set.
+    #[test]
+    fn u8_5_every_listed_ids_mapping() {
+        let ids = |list: &str| Written::Ids {
+            list: list.to_string(),
+        };
+        let known = || Written::Known {
+            list: "L".to_string(),
+            members: "M".to_string(),
+        };
+        let mut failures = Vec::new();
+        for (kind, written, want) in [
+            (
+                FormKind::ListedIds,
+                Some(ids("L")),
+                SideForm::ListedIds {
+                    list: "L".to_string(),
+                },
+            ),
+            (FormKind::ListedIds, None, SideForm::Lookup),
+            (FormKind::ListedIds, Some(known()), SideForm::Lookup),
+            (FormKind::Listed, Some(ids("L")), SideForm::Lookup),
+            (FormKind::ListedOnce, Some(ids("L")), SideForm::LookupOnce),
+        ] {
+            let got = SideForm::new(kind, written.clone());
+            if got != want {
+                failures.push(format!(
+                    "new({kind:?}, {written:?}): {got:?}, want {want:?}"
+                ));
+            }
+        }
+        if !FormKind::ListedIds.is_listed() {
+            failures.push("ListedIds: is_listed false".to_string());
+        }
+        let form = SideForm::ListedIds {
+            list: "L".to_string(),
+        };
+        if form.form() != Form::Inline {
+            failures.push(format!("form {:?}", form.form()));
+        }
+        if form.series_ids() {
+            failures.push("series_ids true".to_string());
+        }
+        for first in [false, true] {
+            if let Some(t) = form.to_table(first, TableName::Lhs) {
+                failures.push(format!("to_table({first}): {t:?}"));
+            }
+        }
+        let set = member(Col::Fp, form.count_set("Q")).to_string();
+        if set != "fingerprint IN (L)" {
+            failures.push(format!("count set {set:?}"));
+        }
+        assert!(failures.is_empty(), "U8-5:\n{}", failures.join("\n"));
+    }
+
     /// **T62b-7**: a pushed side's routed form follows its side form: the
     /// lookup forms name the ID statement, the listed forms the list, and
     /// the form and label source agree.
@@ -1152,6 +1247,16 @@ mod tests {
                 listed(true),
                 Named::Inline {
                     list: "L".to_string(),
+                },
+            ),
+            // Issue #989 step 8 (U8-3): a listed raw join side holds no
+            // members, so its re-read keeps the ID statement.
+            (
+                SideForm::ListedIds {
+                    list: "L".to_string(),
+                },
+                Named::Lookup {
+                    ids: "Q".to_string(),
                 },
             ),
         ] {
@@ -1229,6 +1334,11 @@ mod tests {
     /// what each form names.
     #[test]
     fn t62_3_the_side_form_is_decided_once() {
+        let join = |whole, list_len, ids_len| SideRole::RawJoin {
+            whole,
+            list_len,
+            ids_len,
+        };
         let mut failures = Vec::new();
         for (role, listed, want) in [
             (SideRole::Range, Some(256), FormKind::Listed),
@@ -1268,8 +1378,16 @@ mod tests {
                 FormKind::Lookup,
             ),
             (SideRole::RawRange { whole: false }, None, FormKind::Lookup),
-            (SideRole::RawJoin, None, FormKind::Lookup),
-            (SideRole::RawJoin, Some(3), FormKind::Lookup),
+            // Issue #989 step 8: a raw join side's IDs when whole, no
+            // longer than its ID statement and at most 500.
+            (join(true, 8, 9), Some(3), FormKind::ListedIds),
+            (join(true, 9, 9), Some(3), FormKind::ListedIds),
+            (join(true, 10, 9), Some(3), FormKind::Lookup),
+            (join(true, 0, 9), Some(0), FormKind::ListedIds),
+            (join(true, 0, 9), None, FormKind::Lookup),
+            (join(false, 9, 9), Some(3), FormKind::Lookup),
+            (join(true, 9, 9), Some(500), FormKind::ListedIds),
+            (join(true, 9, 9), Some(501), FormKind::Lookup),
             (SideRole::NameRegex, Some(3), FormKind::Lookup),
         ] {
             let got = side_form(role, listed);
@@ -1289,6 +1407,9 @@ mod tests {
                 let (list, members) = strings();
                 SideForm::ListedOnce { list, members }
             },
+            SideForm::ListedIds {
+                list: "'1'".to_string(),
+            },
         ];
         let wants = [
             (false, "fingerprint IN (\nIDS\n)", "Ids"),
@@ -1299,6 +1420,7 @@ mod tests {
                 "fingerprint IN (SELECT arrayJoin(series_ids))",
                 "Known",
             ),
+            (false, "fingerprint IN ('1')", "ListedIds"),
         ];
         for (form, (once, count, series)) in forms.iter().zip(wants) {
             if form.series_ids() != once {
@@ -1311,6 +1433,10 @@ mod tests {
             let got = match form.series("IDS") {
                 SideSeries::Ids { ids: "IDS" } => "Ids",
                 SideSeries::Known { list, members } if list == "'1'" && members == "M" => "Known",
+                SideSeries::ListedIds {
+                    list: "'1'",
+                    ids: "IDS",
+                } => "ListedIds",
                 _ => "other",
             };
             if got != series {

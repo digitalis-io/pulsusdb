@@ -177,6 +177,10 @@ fn instant(at: i64) -> MetricQueryParams {
 
 fn plain(_: &mut MetricsConfig) {}
 
+/// Issue #989 step 8: case 36cap's statement cap, between case 36's
+/// listed statement and its lookup statement.
+const CAP_36: u64 = 12_000;
+
 /// §4's cases that C1 records. Case 20 needs a measured charge and is C2's
 /// alone; case 25 is case 2, 8 and 14 again, as C1 runs every case
 /// explain-only.
@@ -495,6 +499,120 @@ pub(super) fn cases() -> Vec<Case> {
         Case {
             id: "31s",
             q: r#"sum by (i) (rate(w_total{i=~"1."}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        // Issue #989 step 8: raw join sides over the cache's list, instant
+        // (a 3 h window no level serves).
+        Case {
+            id: "36",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "37",
+            q: r#"sum by (i) (rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "38",
+            q: r#"sum(rate(m_total{job="x"}[3h]) * on(i) rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "39",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / ignoring(job) group_left rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "40",
+            q: r#"sum(rate(w_total[3h]) / rate(w_total[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "41",
+            q: r#"sum(rate(w_total{i=~"1."}[3h]) / rate(w_total[3h]))"#,
+            p: instant(T),
+            cache: Cache::Any,
+            cfg: |c| c.cache_max_series = 299,
+            cap: None,
+        },
+        Case {
+            id: "42",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Lookup,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "43",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / on(job) rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "44",
+            q: r#"sum(rate(w_total[3h]) * on(i) rate(w_total[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "44s",
+            q: r#"sum(rate(w_total{i=~"1."}[3h]) * on(i) rate(w_total{i=~"1."}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "36cap",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(n_total{job="x"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: Some(CAP_36),
+        },
+        Case {
+            id: "53a",
+            q: r#"sum(rate(m_total{job="x"}[3h]) / rate(absent_total[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "53e",
+            q: r#"sum(rate(m_total{i="none"}[3h]) / rate(n_total{i="none"}[3h]))"#,
+            p: instant(T),
+            cache: Cache::Listed,
+            cfg: plain,
+            cap: None,
+        },
+        Case {
+            id: "47r",
+            q: r#"sum(rate(n_total{job="x"}[3h]) * on(i) group_right rate(m_total{job="x",i=~"a|b"}[3h]))"#,
             p: instant(T),
             cache: Cache::Listed,
             cfg: plain,

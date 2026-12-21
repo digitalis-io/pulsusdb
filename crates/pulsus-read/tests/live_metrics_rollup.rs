@@ -773,6 +773,7 @@ static H: Shared = Shared::new(
         "a_kept_node_is_refused_as_before",
         "an_unrouted_join_over_histograms_falls_back",
         "a_mixed_join_falls_back_on_its_raw_side",
+        "t8_j_a_mixed_node_at_fixed_caps",
         "a_level_node_is_read_again_on_another_selectors_histograms",
         "a_mixed_node_is_read_again_one_statement_a_side",
         "a_raw_only_node_stays_pushed_in_a_raw_query",
@@ -6763,6 +6764,147 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
         failures.push("differs from routing off".to_string());
     }
     assert!(failures.is_empty(), "T42:\n{}", failures.join("\n"));
+}
+
+/// Issue #989 step 8 (T8-J): T42's mixed node, tenant `''` (corpus H's),
+/// at a fixed statement cap in every band between its shortest and longest
+/// form on either build, and at every sample budget that answers on one
+/// build and refuses on the other (plan §A.2). `(cap, max_samples, outcome)`.
+/// Issue #989 step 8: the node is 10,451 bytes with `c`'s count and
+/// 10,241 without, against the entry's 11,643 and 11,433, so each band
+/// between them sends a different form, charges differently, and switches
+/// answer and refusal at the budgets shown (commit 1 holds the entry's).
+/// Commit 1's values (the entry): with `c`'s count above 11,643 bytes,
+/// without it above 11,433, declined below; step 8's are in commit 2.
+const T8J: [(u64, Option<u64>, T8jOutcome); 8] = [
+    (
+        pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
+        None,
+        T8jOutcome::Answered("with", 4, 2, 6_722),
+    ),
+    (11_540, None, T8jOutcome::Answered("without", 4, 2, 6_961)),
+    (11_540, Some(6_722), T8jOutcome::Refused),
+    (11_000, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
+    (
+        11_000,
+        Some(6_720),
+        T8jOutcome::Answered("declined", 3, 0, 6_720),
+    ),
+    (10_346, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
+    (
+        10_346,
+        Some(6_720),
+        T8jOutcome::Answered("declined", 3, 0, 6_720),
+    ),
+    (10_000, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn t8_j_a_mixed_node_at_fixed_caps() {
+    skip_unless_live!();
+    let (built, end) = H.lease("t8_j_a_mixed_node_at_fixed_caps").await;
+    let db = built.db().to_string();
+    let p = h_four_hours(end);
+    let t = no_tenant();
+    let q = "sum(rate(d[5m]) + irate(e[5m])) + count(last_over_time(c[1m]))";
+    let expr = parse(q).expect("parse");
+    let off = built.engine(false, None).await;
+    let want_answer = ask(&off, &t, q, &p).await;
+    let mut failures = Vec::new();
+    let mut lengths = Vec::new();
+    for (k, (cap, budget, want)) in T8J.iter().enumerate() {
+        let comment = comment_for(&db, &format!("t8j{k}"));
+        let got = match t8j_engine(&built, *cap, *budget, None)
+            .await
+            .query_with_facts(&t, &expr, &p)
+            .await
+        {
+            Err(e) if format!("{e:?}").contains("MetricSamples") => T8jOutcome::Refused,
+            Err(e) => panic!("cap {cap}: {e:?}"),
+            Ok((result, _, facts)) => {
+                if vector_or_matrix(&Answer {
+                    result,
+                    explain: PlanExplain::new("metrics"),
+                    annotations: Default::default(),
+                }) != vector_or_matrix(&want_answer)
+                {
+                    failures.push(format!("cap {cap} {budget:?}: differs from routing off"));
+                }
+                let a = ask(
+                    &t8j_engine(&built, *cap, *budget, Some(&comment)).await,
+                    &t,
+                    q,
+                    &p,
+                )
+                .await;
+                let sent = logged(&built.admin, &comment).await;
+                // The node's stage: `d`'s and `e`'s, not `c`'s own.
+                let node: Vec<&str> = a
+                    .explain
+                    .stages
+                    .iter()
+                    .filter(|s| s.name == "pushed_aggregate")
+                    .map(|s| s.sql.as_str())
+                    .filter(|s| {
+                        s.starts_with("declined: StatementTooLarge")
+                            || s.contains("metric_name = 'e'")
+                    })
+                    .collect();
+                lengths.push((*cap, node.iter().map(|s| s.len()).collect::<Vec<_>>()));
+                let form = match node.as_slice() {
+                    [s] if s.starts_with("declined: StatementTooLarge") => "declined",
+                    // `c`'s first ID, in its listed count.
+                    [s] if s.contains("24000000000000000000000000000000810001") => "with",
+                    [_] => "without",
+                    _ => "other",
+                };
+                let sends = sent.len();
+                let again = sent.iter().filter(|r| is_raw_again(&r.query)).count();
+                T8jOutcome::Answered(form, sends, again, facts.charged_samples)
+            }
+        };
+        if got != *want {
+            failures.push(format!(
+                "cap {cap}, max_samples {budget:?}: {got:?}, want {want:?}"
+            ));
+        }
+    }
+    built.finish().await;
+    assert!(
+        failures.is_empty(),
+        "T8-J (node lengths {lengths:?}):\n{}",
+        failures.join("\n")
+    );
+}
+
+/// T8-J's engine: the pushed engine at statement cap `cap`, with the sample
+/// budget `budget` when given, logging under `comment` when given.
+async fn t8j_engine(
+    built: &Built,
+    cap: u64,
+    budget: Option<u64>,
+    comment: Option<&str>,
+) -> MetricsEngine {
+    let mut cfg = engine_config(built.db());
+    if let Some(b) = budget {
+        cfg.max_samples = b;
+    }
+    let e = MetricsEngine::new(built.client().await, Arc::clone(&built.cache), cfg)
+        .with_rollup_levels(Arc::clone(&built.slot))
+        .with_statement_cap(cap);
+    match comment {
+        Some(c) => e.with_query_log_comment(c),
+        None => e,
+    }
+}
+
+/// T8-J's outcome of one request.
+#[derive(Debug, PartialEq, Eq)]
+enum T8jOutcome {
+    /// `(form, statements, raw re-reads, charge)`.
+    Answered(&'static str, usize, usize, u64),
+    /// Refused at its sample budget.
+    Refused,
 }
 
 /// **T27 (issue #810, D9): a raw-only node stays pushed in a raw query.**

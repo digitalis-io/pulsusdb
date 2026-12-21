@@ -1332,6 +1332,41 @@ mod tests {
             ),
             text,
         );
+        // Issue #989 step 8 (U8-4): the raw side's IDs written where its
+        // lookup was: the statement records the raw side `Inline`.
+        let ids = SideForm::ListedIds {
+            list: "'7', '8'".to_string(),
+        };
+        let text = grouped::join_aggregate_fetch(
+            &side(lhs.series("IDS")),
+            &raw(ids.series("IDS")),
+            "h",
+            None,
+            grid(),
+            RangeAggOp::Sum,
+            crate::metrics::grouped::JoinOp::of(pulsus_promql::BinOp::Add)
+                .expect("a pushed operator"),
+            false,
+            &counts,
+        );
+        row(
+            "node, a join of a listed level side and a listed raw side",
+            node(
+                &cq,
+                &NodeForm::Join(&join),
+                &[node_side(&lhs, Some(level)), node_side(&ids, None)],
+                "h",
+                grid(),
+                &counts,
+            ),
+            (
+                Series,
+                Some(ChargeRule::Every),
+                Forms::Two(Inline, Inline),
+                Rows,
+            ),
+            text,
+        );
         let tables = routed::RoutedTables {
             level: "metric_samples_60s",
             samples: "s",

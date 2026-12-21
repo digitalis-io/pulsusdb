@@ -998,6 +998,7 @@ mod tests {
             // Step 6.2a: the threshold is compared inside `names::side_form`.
             ("SERIES_IDS_KNOWN_ABOVE", 0),
             ("RAW_LISTED_AT_MOST", 0),
+            ("RAW_JOIN_LISTED_AT_MOST", 0),
             ("TooBroadReason::InfoCardinality {", 1),
         ] {
             if count(exec, token) != want {
@@ -1010,7 +1011,11 @@ mod tests {
         let names = file("render/names.rs");
         let side_form = find(names, 0, |l| l.starts_with("pub fn side_form("))
             .map_or(&[][..], |at| block(names, at));
-        for threshold in ["SERIES_IDS_KNOWN_ABOVE", "RAW_LISTED_AT_MOST"] {
+        for threshold in [
+            "SERIES_IDS_KNOWN_ABOVE",
+            "RAW_LISTED_AT_MOST",
+            "RAW_JOIN_LISTED_AT_MOST",
+        ] {
             if count(side_form, threshold) != 1 {
                 failures.push(format!(
                     "names.rs: `{threshold}` {} in `fn side_form`, want 1",

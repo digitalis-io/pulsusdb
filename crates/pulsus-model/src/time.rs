@@ -174,6 +174,14 @@ impl FpSet<'_> {
             .sum();
         digits + 2 * self.0.len().saturating_sub(1)
     }
+
+    /// [`FpSet::rendered_len`] of the set `lits` would make, without
+    /// collecting it (issue #989 step 8: a raw join side's list is measured
+    /// before it is written). Stub until step 8's change.
+    pub fn rendered_len_of(lits: impl IntoIterator<Item = FpLiteral>) -> usize {
+        let _ = lits;
+        0
+    }
 }
 
 impl std::fmt::Display for FpSet<'_> {
@@ -379,6 +387,26 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **U8-2** (issue #989 step 8): the length of a set measured from its
+    /// IDs, without collecting them, is the set's own length and its
+    /// text's.
+    #[test]
+    fn a_set_measured_from_its_ids_is_its_texts_length() {
+        for ids in [&[][..], &[7u128][..], &[9, 10, 1u128 << 64, u128::MAX][..]] {
+            let lits: Vec<FpLiteral> = ids
+                .iter()
+                .map(|v| Fingerprint::from_raw(*v).sql_literal())
+                .collect();
+            let text = FpSet(&lits).to_string();
+            assert_eq!(
+                FpSet::rendered_len_of(lits.iter().copied()),
+                text.len(),
+                "{text}"
+            );
+            assert_eq!(FpSet(&lits).rendered_len(), text.len(), "{text}");
+        }
+    }
 
     #[test]
     fn unix_milli_stores_the_value_verbatim() {
