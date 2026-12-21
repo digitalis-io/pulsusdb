@@ -32,7 +32,7 @@ pub(super) fn folds(op: AggOp) -> bool {
 
 /// `by (…)` naming `__name__`: the key then depends on the name too.
 fn by_name(grouping: Option<&Grouping>) -> bool {
-    grouping.is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"))
+    grouping.is_some_and(Grouping::keeps_name)
 }
 
 /// The groups kept: one ordinal per key; each ordinal's rank in
