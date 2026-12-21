@@ -3304,6 +3304,16 @@ async fn cc_run(
         ));
     }
     let sent = cc_sent(f, &c_plain).await;
+    // Issue #989 step P2: the explained request sends the plain request's
+    // statements, text and settings.
+    let mut a = sent.clone();
+    let mut b = cc_sent(f, &c_explained).await;
+    a.sort();
+    b.sort();
+    assert_eq!(
+        a, b,
+        "{head}: the explained request sends the plain one's statements"
+    );
     statements.push_str(&format!("-- statements {}\n", sent.len()));
     // Order-independent: concurrent sends have no fixed start order.
     let mut lines: Vec<String> = sent
@@ -7866,4 +7876,1375 @@ async fn t_p4a2_3_the_lookup_has_no_series_cap() {
         }
     }
     assert!(failures.is_empty(), "T-P4a2-3:\n{}", failures.join("\n"));
+}
+
+// ===== P2 (plan-P2 §A, §A.1, §A.2): a pushed join's matching error from its first bad step =====
+
+/// Series `s` of `name` with `labels`, sampled every 15 s over `(first − 15 s, last]`, in `org`;
+/// value `n * (k + s)` with `k` 3 in `''` and 5 in `t2`.
+async fn p2_series(
+    f: &Fixture,
+    org: &str,
+    name: &str,
+    s: usize,
+    labels: &str,
+    first: i64,
+    last: i64,
+) {
+    exec(
+        &f.shard1,
+        &cc_register(org, name, s, labels, 0, first, last),
+    )
+    .await;
+    let n = (last - first) / CC_SCRAPE + 1;
+    let k = if org.is_empty() { 3 } else { 5 };
+    exec(
+        &f.shard1,
+        &format!(
+            "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+             {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, '{name}', {}, \
+                    toInt64({first}) + toInt64(n) * {CC_SCRAPE}, toFloat64((n + 1) * ({k} + {s})) \
+             FROM (SELECT number AS n FROM numbers({n}))",
+            cc_fp(name, s),
+        ),
+    )
+    .await;
+}
+
+async fn p2_extra(f: &Fixture) {
+    let (lo, hi) = (f.lo + CC_SCRAPE, f.hi);
+    for org in CC_TENANTS {
+        p2_series(f, org, "pl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        p2_series(
+            f,
+            org,
+            "pl_total",
+            1,
+            r#"{"i":"b","job":"x"}"#,
+            hi - 90 * MIN,
+            hi,
+        )
+        .await;
+        p2_series(f, org, "ql_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        p2_series(
+            f,
+            org,
+            "ql_total",
+            1,
+            r#"{"i":"b","job":"x"}"#,
+            hi - 40 * MIN,
+            hi,
+        )
+        .await;
+        p2_series(f, org, "rl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        p2_series(f, org, "sl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        p2_series(
+            f,
+            org,
+            "sl_total",
+            1,
+            r#"{"i":"b","job":"x"}"#,
+            hi - 80 * MIN,
+            hi - 60 * MIN,
+        )
+        .await;
+        p2_series(
+            f,
+            org,
+            "sl_total",
+            2,
+            r#"{"i":"c","job":"x"}"#,
+            hi - 50 * MIN,
+            hi,
+        )
+        .await;
+        p2_series(f, org, "gl_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        for (s, l) in [
+            r#"{"i":"a","k":"1"}"#,
+            r#"{"i":"b","k":"1"}"#,
+            r#"{"i":"c","k":"2"}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            p2_series(f, org, "pm_total", s, l, lo, hi).await;
+        }
+        for (s, l) in [
+            r#"{"i":"x","k":"1"}"#,
+            r#"{"i":"y","k":"2"}"#,
+            r#"{"i":"z","k":"2"}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            p2_series(f, org, "qm_total", s, l, lo, hi).await;
+        }
+        for (s, l) in [
+            r#"{"i":"u","k":"1"}"#,
+            r#"{"i":"v","k":"1"}"#,
+            r#"{"i":"y","k":"2"}"#,
+            r#"{"i":"z","k":"2"}"#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            p2_series(f, org, "qn_total", s, l, lo, hi).await;
+        }
+        p2_series(f, org, "gl_total", 1, r#"{"i":"z","job":"y"}"#, lo, hi).await;
+        // The cache-gap cases' cached series.
+        p2_series(f, org, "ge_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi).await;
+        p2_series(f, org, "gr_total", 0, r#"{"i":"z","job":"y"}"#, lo, hi).await;
+        p2_series(f, org, "gx_total", 0, r#"{"i":"a","job":"x"}"#, lo, hi).await;
+        p2_series(
+            f,
+            org,
+            "gx_total",
+            1,
+            r#"{"i":"b","job":"x"}"#,
+            hi - 40 * MIN,
+            hi,
+        )
+        .await;
+        p2_series(f, org, "gx_total", 2, r#"{"i":"z","job":"y"}"#, lo, hi).await;
+    }
+}
+
+/// Written after the cache's pass: a series its list does not hold.
+async fn p2_late(f: &Fixture) {
+    for org in CC_TENANTS {
+        p2_series(
+            f,
+            org,
+            "gl_total",
+            2,
+            r#"{"i":"b","job":"x"}"#,
+            f.hi - 30 * MIN,
+            f.hi,
+        )
+        .await;
+        // Written after the cache's pass, as `gl_total`'s `b`.
+        p2_series(
+            f,
+            org,
+            "ge_total",
+            1,
+            r#"{"i":"a","job":"x"}"#,
+            f.hi - 30 * MIN,
+            f.hi,
+        )
+        .await;
+        p2_series(
+            f,
+            org,
+            "gr_total",
+            1,
+            r#"{"i":"a","job":"x"}"#,
+            f.hi - 30 * MIN,
+            f.hi,
+        )
+        .await;
+        p2_series(
+            f,
+            org,
+            "gr_total",
+            2,
+            r#"{"i":"b","job":"x"}"#,
+            f.hi - 30 * MIN,
+            f.hi,
+        )
+        .await;
+        p2_series(
+            f,
+            org,
+            "gx_total",
+            3,
+            r#"{"i":"c","job":"x"}"#,
+            f.hi - 60 * MIN,
+            f.hi,
+        )
+        .await;
+    }
+}
+
+/// One P2 case: its id, query, grid, cache and the read it asserts.
+struct P2Case {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    cache: P2Cache,
+    route: CcRoute,
+}
+
+/// Which cache a P2 case reads: the warm one; one whose window misses the
+/// query's, so both sides are looked up (p1short); one admitting 299
+/// series a selector, so `w_total`'s 300 are looked up (plk).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum P2Cache {
+    Warm,
+    Short,
+    Capped,
+}
+
+/// plan-P2 §A and §A.1: every case, at the anchor `end`.
+fn p2_cases(end: i64) -> Vec<P2Case> {
+    let two_h = || cc_range(end, 2 * HOUR, MIN);
+    let two_days = || cc_range(end, 48 * HOUR, 12 * MIN);
+    let mk = |id: &'static str,
+              q: &'static str,
+              p: MetricQueryParams,
+              cache: P2Cache,
+              route: CcRoute| P2Case {
+        id,
+        q,
+        p,
+        cache,
+        route,
+    };
+    use CcRoute::{Raw, Unchecked};
+    use P2Cache::{Capped, Short, Warm};
+    vec![
+        mk(
+            "p1",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1i",
+            r#"sum(rate(m_total{job="x"}[5m]) / ignoring(i) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1l",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) group_left rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1r",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) group_right rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1inst",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            cc_instant(end),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1lvl",
+            r#"sum(rate(m_total{job="x"}[12m]) / on(job) rate(n_total{job="x"}[12m]))"#,
+            two_days(),
+            Warm,
+            Unchecked,
+        ),
+        mk(
+            "p1by",
+            r#"sum by (i) (rate(m_total{job="x"}[5m]) - on(job) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1irate",
+            r#"sum(irate(m_total{job="x"}[5m]) / on(job) increase(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p2",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p2inst",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            cc_instant(end),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p2c",
+            r#"count(rate(m_total{job="x"}[5m]) > on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p2b",
+            r#"sum(rate(m_total{job="x"}[5m]) > bool on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p2t",
+            r#"sum(rate(m_total{job="x",i=~"f|g"}[5m]) / on(job) rate(n_total{job="x",i="f"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p3",
+            r#"sum(rate(m_total{job="x"}[5m]) * on(job) group_left(i) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p3r",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) * on(job) group_right(i) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pl",
+            r#"sum(rate(pl_total{job="x"}[5m]) / on(job) rate(ql_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "ps",
+            r#"sum(rate(rl_total{job="x"}[5m]) / on(job) rate(sl_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pg",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) / on(job) rate(gl_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pg2",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) / on(job) rate(gl_total{job="x"}[5m])) + sum(rate(gl_total{job="x"}[5m]) / on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pgL",
+            r#"sum(rate(gl_total{job="x"}[5m]) / on(job) rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pgLR",
+            r#"sum(rate(gl_total{job="x"}[5m]) / on(job) irate(gl_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pge",
+            r#"sum(rate(ge_total{job="x"}[5m]) / on() rate(m_total{job="x",i=~"a|b"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pgr",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) / on(job) rate(gr_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pgb",
+            r#"sum(rate(ge_total{job="x"}[5m]) / on() rate(gr_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pgx",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) / on(job) rate(gx_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "ph",
+            r#"sum(rate(h[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Unchecked,
+        ),
+        mk(
+            "pk",
+            r#"sum(rate(pm_total[5m]) / on(k) rate(qm_total[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pk2",
+            r#"sum(rate(pm_total[5m]) / on(k) rate(qn_total[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pn2",
+            r#"sum(rate(rl_total{job="x"}[5m]) / on(job) rate(sl_total{job="x"}[5m])) + sum(rate(pl_total{job="x"}[5m]) / on(job) rate(ql_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pw",
+            r#"sum(rate(w_total{job="w"}[5m]) / on(job) rate(w_total[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "p1short",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Short,
+            Raw,
+        ),
+        mk(
+            "plk",
+            r#"sum(rate(m_total{job="x",i="a"}[5m]) / on() rate(w_total[5m]))"#,
+            two_h(),
+            Capped,
+            Raw,
+        ),
+        mk(
+            "pok",
+            r#"sum by (i) (rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pokl",
+            r#"sum(rate(m_total{job="x"}[5m]) * on(job) group_left rate(n_total{job="x",i="a"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pok2",
+            r#"sum(rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x",i="a"}[5m])) + sum(rate(m_total{job="x"}[5m]) * on(i) rate(n_total{job="x"}[5m]))"#,
+            two_h(),
+            Warm,
+            Raw,
+        ),
+        mk(
+            "pnp",
+            r#"rate(m_total{job="x"}[5m]) / on(job) rate(n_total{job="x"}[5m])"#,
+            two_h(),
+            Warm,
+            Unchecked,
+        ),
+    ]
+}
+/// plan-P2 §A's and §A.1's statement counts after the change: `(case,
+/// tenant '', tenant 't2')`.
+const P2_STATEMENTS: [(&str, usize, usize); 36] = [
+    ("p1", 2, 2),
+    ("p1i", 2, 2),
+    ("p1l", 2, 2),
+    ("p1r", 2, 2),
+    ("p1inst", 2, 2),
+    ("p1lvl", 3, 3),
+    ("p1by", 2, 2),
+    ("p1irate", 2, 2),
+    ("p2", 2, 2),
+    ("p2inst", 2, 2),
+    ("p2c", 2, 2),
+    ("p2b", 2, 2),
+    ("p2t", 1, 2),
+    ("p3", 2, 2),
+    ("p3r", 2, 2),
+    ("pl", 2, 2),
+    ("ps", 2, 2),
+    ("pg", 4, 4),
+    ("pg2", 8, 8),
+    ("pgL", 4, 4),
+    ("pgLR", 4, 4),
+    ("pge", 3, 3),
+    ("pgr", 3, 3),
+    ("pgb", 0, 0),
+    ("pgx", 4, 4),
+    ("ph", 3, 3),
+    ("pk", 2, 2),
+    ("pk2", 2, 2),
+    ("pn2", 4, 4),
+    ("pw", 2, 2),
+    ("p1short", 2, 2),
+    ("plk", 2, 2),
+    ("pok", 1, 1),
+    ("pokl", 1, 1),
+    ("pok2", 3, 3),
+    ("pnp", 1, 1),
+];
+
+/// plan-P2 §A.2: each form's sample caps, run in both tenants: below the
+/// node's charge `R`, at it, and at each tenant's `R + F − 1` and `R + F`.
+const P2_CAPS: [(&str, &[u64]); 32] = [
+    ("p1", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p1i", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p1l", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p1r", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p1inst", &[1, 2, 481, 482, 561, 562]),
+    ("p1lvl", &[121, 122, 499, 500, 559, 560]),
+    ("p1by", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p1irate", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("p2", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("p2inst", &[1, 2, 281, 282, 321, 322]),
+    ("p2c", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("p2b", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("p2t", &[121, 122, 1681, 1682]),
+    ("p3", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("p3r", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("pl", &[121, 122, 1683, 1684]),
+    ("ps", &[121, 122, 1443, 1444]),
+    ("pg", &[121, 122, 1161, 1162]),
+    ("pg2", &[243, 244, 2323, 2324]),
+    ("pgL", &[121, 122, 1161, 1162]),
+    ("pgLR", &[121, 122, 1161, 1162]),
+    ("pge", &[30, 31, 1070, 1071]),
+    ("pgr", &[30, 31, 550, 551]),
+    ("pgx", &[121, 122, 1322, 1323]),
+    ("ph", &[121, 122, 3761, 3762, 4281, 4282]),
+    ("pk", &[121, 122, 3241, 3242]),
+    ("pk2", &[121, 122, 3761, 3762]),
+    ("pn2", &[243, 244, 3127, 3128]),
+    ("pw", &[121, 122, 312_121, 312_122]),
+    ("pok2", &[243, 244, 3883, 3884, 4403, 4404]),
+    ("p1short", &[121, 122, 6361, 6362, 7401, 7402]),
+    ("plk", &[121, 122, 156_641, 156_642]),
+];
+
+/// **T-P2-C**'s fixed list, after the change: `case, cap, tenant, outcome,
+/// statements`; the outcome `MetricSamples`, the matching error's kind
+/// (`match:m2m`, `match:m2o`, `match:grp`) or `ok:<charge>`.
+const P2_CAP_WANT: &str = "\
+p1	121	''	MetricSamples	1\n\
+p1	121	't2'	MetricSamples	1\n\
+p1	122	''	match:m2m	2\n\
+p1	122	't2'	match:m2m	2\n\
+p1	6361	''	match:m2m	2\n\
+p1	6361	't2'	match:m2m	2\n\
+p1	6362	''	match:m2m	2\n\
+p1	6362	't2'	match:m2m	2\n\
+p1	7401	''	match:m2m	2\n\
+p1	7401	't2'	match:m2m	2\n\
+p1	7402	''	match:m2m	2\n\
+p1	7402	't2'	match:m2m	2\n\
+p1i	121	''	MetricSamples	1\n\
+p1i	121	't2'	MetricSamples	1\n\
+p1i	122	''	match:m2m	2\n\
+p1i	122	't2'	match:m2m	2\n\
+p1i	6361	''	match:m2m	2\n\
+p1i	6361	't2'	match:m2m	2\n\
+p1i	6362	''	match:m2m	2\n\
+p1i	6362	't2'	match:m2m	2\n\
+p1i	7401	''	match:m2m	2\n\
+p1i	7401	't2'	match:m2m	2\n\
+p1i	7402	''	match:m2m	2\n\
+p1i	7402	't2'	match:m2m	2\n\
+p1l	121	''	MetricSamples	1\n\
+p1l	121	't2'	MetricSamples	1\n\
+p1l	122	''	match:m2m	2\n\
+p1l	122	't2'	match:m2m	2\n\
+p1l	6361	''	match:m2m	2\n\
+p1l	6361	't2'	match:m2m	2\n\
+p1l	6362	''	match:m2m	2\n\
+p1l	6362	't2'	match:m2m	2\n\
+p1l	7401	''	match:m2m	2\n\
+p1l	7401	't2'	match:m2m	2\n\
+p1l	7402	''	match:m2m	2\n\
+p1l	7402	't2'	match:m2m	2\n\
+p1r	121	''	MetricSamples	1\n\
+p1r	121	't2'	MetricSamples	1\n\
+p1r	122	''	match:m2m	2\n\
+p1r	122	't2'	match:m2m	2\n\
+p1r	6361	''	match:m2m	2\n\
+p1r	6361	't2'	match:m2m	2\n\
+p1r	6362	''	match:m2m	2\n\
+p1r	6362	't2'	match:m2m	2\n\
+p1r	7401	''	match:m2m	2\n\
+p1r	7401	't2'	match:m2m	2\n\
+p1r	7402	''	match:m2m	2\n\
+p1r	7402	't2'	match:m2m	2\n\
+p1inst	1	''	MetricSamples	1\n\
+p1inst	1	't2'	MetricSamples	1\n\
+p1inst	2	''	match:m2m	2\n\
+p1inst	2	't2'	match:m2m	2\n\
+p1inst	481	''	match:m2m	2\n\
+p1inst	481	't2'	match:m2m	2\n\
+p1inst	482	''	match:m2m	2\n\
+p1inst	482	't2'	match:m2m	2\n\
+p1inst	561	''	match:m2m	2\n\
+p1inst	561	't2'	match:m2m	2\n\
+p1inst	562	''	match:m2m	2\n\
+p1inst	562	't2'	match:m2m	2\n\
+p1lvl	121	''	MetricSamples	3\n\
+p1lvl	121	't2'	MetricSamples	3\n\
+p1lvl	122	''	MetricSamples	3\n\
+p1lvl	122	't2'	MetricSamples	3\n\
+p1lvl	499	''	match:m2m	3\n\
+p1lvl	499	't2'	match:m2m	3\n\
+p1lvl	500	''	match:m2m	3\n\
+p1lvl	500	't2'	match:m2m	3\n\
+p1lvl	559	''	match:m2m	3\n\
+p1lvl	559	't2'	match:m2m	3\n\
+p1lvl	560	''	match:m2m	3\n\
+p1lvl	560	't2'	match:m2m	3\n\
+p1by	121	''	MetricSamples	1\n\
+p1by	121	't2'	MetricSamples	1\n\
+p1by	122	''	match:m2m	2\n\
+p1by	122	't2'	match:m2m	2\n\
+p1by	6361	''	match:m2m	2\n\
+p1by	6361	't2'	match:m2m	2\n\
+p1by	6362	''	match:m2m	2\n\
+p1by	6362	't2'	match:m2m	2\n\
+p1by	7401	''	match:m2m	2\n\
+p1by	7401	't2'	match:m2m	2\n\
+p1by	7402	''	match:m2m	2\n\
+p1by	7402	't2'	match:m2m	2\n\
+p1irate	121	''	MetricSamples	1\n\
+p1irate	121	't2'	MetricSamples	1\n\
+p1irate	122	''	match:m2m	2\n\
+p1irate	122	't2'	match:m2m	2\n\
+p1irate	6361	''	match:m2m	2\n\
+p1irate	6361	't2'	match:m2m	2\n\
+p1irate	6362	''	match:m2m	2\n\
+p1irate	6362	't2'	match:m2m	2\n\
+p1irate	7401	''	match:m2m	2\n\
+p1irate	7401	't2'	match:m2m	2\n\
+p1irate	7402	''	match:m2m	2\n\
+p1irate	7402	't2'	match:m2m	2\n\
+p2	121	''	MetricSamples	1\n\
+p2	121	't2'	MetricSamples	1\n\
+p2	122	''	match:m2o	2\n\
+p2	122	't2'	match:m2o	2\n\
+p2	3761	''	match:m2o	2\n\
+p2	3761	't2'	match:m2o	2\n\
+p2	3762	''	match:m2o	2\n\
+p2	3762	't2'	match:m2o	2\n\
+p2	4281	''	match:m2o	2\n\
+p2	4281	't2'	match:m2o	2\n\
+p2	4282	''	match:m2o	2\n\
+p2	4282	't2'	match:m2o	2\n\
+p2inst	1	''	MetricSamples	1\n\
+p2inst	1	't2'	MetricSamples	1\n\
+p2inst	2	''	match:m2o	2\n\
+p2inst	2	't2'	match:m2o	2\n\
+p2inst	281	''	match:m2o	2\n\
+p2inst	281	't2'	match:m2o	2\n\
+p2inst	282	''	match:m2o	2\n\
+p2inst	282	't2'	match:m2o	2\n\
+p2inst	321	''	match:m2o	2\n\
+p2inst	321	't2'	match:m2o	2\n\
+p2inst	322	''	match:m2o	2\n\
+p2inst	322	't2'	match:m2o	2\n\
+p2c	121	''	MetricSamples	1\n\
+p2c	121	't2'	MetricSamples	1\n\
+p2c	122	''	match:m2o	2\n\
+p2c	122	't2'	match:m2o	2\n\
+p2c	3761	''	match:m2o	2\n\
+p2c	3761	't2'	match:m2o	2\n\
+p2c	3762	''	match:m2o	2\n\
+p2c	3762	't2'	match:m2o	2\n\
+p2c	4281	''	match:m2o	2\n\
+p2c	4281	't2'	match:m2o	2\n\
+p2c	4282	''	match:m2o	2\n\
+p2c	4282	't2'	match:m2o	2\n\
+p2b	121	''	MetricSamples	1\n\
+p2b	121	't2'	MetricSamples	1\n\
+p2b	122	''	match:m2o	2\n\
+p2b	122	't2'	match:m2o	2\n\
+p2b	3761	''	match:m2o	2\n\
+p2b	3761	't2'	match:m2o	2\n\
+p2b	3762	''	match:m2o	2\n\
+p2b	3762	't2'	match:m2o	2\n\
+p2b	4281	''	match:m2o	2\n\
+p2b	4281	't2'	match:m2o	2\n\
+p2b	4282	''	match:m2o	2\n\
+p2b	4282	't2'	match:m2o	2\n\
+p2t	121	''	MetricSamples	1\n\
+p2t	121	't2'	MetricSamples	1\n\
+p2t	122	''	ok:122	1\n\
+p2t	122	't2'	match:m2o	2\n\
+p2t	1681	''	ok:122	1\n\
+p2t	1681	't2'	match:m2o	2\n\
+p2t	1682	''	ok:122	1\n\
+p2t	1682	't2'	match:m2o	2\n\
+p3	121	''	MetricSamples	1\n\
+p3	121	't2'	MetricSamples	1\n\
+p3	122	''	match:grp	2\n\
+p3	122	't2'	match:grp	2\n\
+p3	3761	''	match:grp	2\n\
+p3	3761	't2'	match:grp	2\n\
+p3	3762	''	match:grp	2\n\
+p3	3762	't2'	match:grp	2\n\
+p3	4281	''	match:grp	2\n\
+p3	4281	't2'	match:grp	2\n\
+p3	4282	''	match:grp	2\n\
+p3	4282	't2'	match:grp	2\n\
+p3r	121	''	MetricSamples	1\n\
+p3r	121	't2'	MetricSamples	1\n\
+p3r	122	''	match:grp	2\n\
+p3r	122	't2'	match:grp	2\n\
+p3r	3761	''	match:grp	2\n\
+p3r	3761	't2'	match:grp	2\n\
+p3r	3762	''	match:grp	2\n\
+p3r	3762	't2'	match:grp	2\n\
+p3r	4281	''	match:grp	2\n\
+p3r	4281	't2'	match:grp	2\n\
+p3r	4282	''	match:grp	2\n\
+p3r	4282	't2'	match:grp	2\n\
+pl	121	''	MetricSamples	1\n\
+pl	121	't2'	MetricSamples	1\n\
+pl	122	''	match:m2o	2\n\
+pl	122	't2'	match:m2o	2\n\
+pl	1683	''	match:m2o	2\n\
+pl	1683	't2'	match:m2o	2\n\
+pl	1684	''	match:m2o	2\n\
+pl	1684	't2'	match:m2o	2\n\
+ps	121	''	MetricSamples	1\n\
+ps	121	't2'	MetricSamples	1\n\
+ps	122	''	match:m2m	2\n\
+ps	122	't2'	match:m2m	2\n\
+ps	1443	''	match:m2m	2\n\
+ps	1443	't2'	match:m2m	2\n\
+ps	1444	''	match:m2m	2\n\
+ps	1444	't2'	match:m2m	2\n\
+pg	121	''	MetricSamples	1\n\
+pg	121	't2'	MetricSamples	1\n\
+pg	122	''	MetricSamples	4\n\
+pg	122	't2'	MetricSamples	4\n\
+pg	1161	''	MetricSamples	4\n\
+pg	1161	't2'	MetricSamples	4\n\
+pg	1162	''	ok:1162	4\n\
+pg	1162	't2'	ok:1162	4\n\
+pg2	243	''	MetricSamples	2\n\
+pg2	243	't2'	MetricSamples	2\n\
+pg2	244	''	MetricSamples	8\n\
+pg2	244	't2'	MetricSamples	8\n\
+pg2	2323	''	MetricSamples	8\n\
+pg2	2323	't2'	MetricSamples	8\n\
+pg2	2324	''	ok:2324	8\n\
+pg2	2324	't2'	ok:2324	8\n\
+pgL	121	''	MetricSamples	1\n\
+pgL	121	't2'	MetricSamples	1\n\
+pgL	122	''	MetricSamples	4\n\
+pgL	122	't2'	MetricSamples	4\n\
+pgL	1161	''	MetricSamples	4\n\
+pgL	1161	't2'	MetricSamples	4\n\
+pgL	1162	''	ok:1162	4\n\
+pgL	1162	't2'	ok:1162	4\n\
+pgLR	121	''	MetricSamples	1\n\
+pgLR	121	't2'	MetricSamples	1\n\
+pgLR	122	''	MetricSamples	4\n\
+pgLR	122	't2'	MetricSamples	4\n\
+pgLR	1161	''	MetricSamples	4\n\
+pgLR	1161	't2'	MetricSamples	4\n\
+pgLR	1162	''	ok:1162	4\n\
+pgLR	1162	't2'	ok:1162	4\n\
+pge	30	''	MetricSamples	1\n\
+pge	30	't2'	MetricSamples	1\n\
+pge	31	''	MetricSamples	3\n\
+pge	31	't2'	MetricSamples	3\n\
+pge	1070	''	MetricSamples	3\n\
+pge	1070	't2'	MetricSamples	3\n\
+pge	1071	''	ok:1071	3\n\
+pge	1071	't2'	ok:1071	3\n\
+pgr	30	''	MetricSamples	1\n\
+pgr	30	't2'	MetricSamples	1\n\
+pgr	31	''	MetricSamples	3\n\
+pgr	31	't2'	MetricSamples	3\n\
+pgr	550	''	MetricSamples	3\n\
+pgr	550	't2'	MetricSamples	3\n\
+pgr	551	''	ok:551	3\n\
+pgr	551	't2'	ok:551	3\n\
+pgx	121	''	MetricSamples	1\n\
+pgx	121	't2'	MetricSamples	1\n\
+pgx	122	''	MetricSamples	4\n\
+pgx	122	't2'	MetricSamples	4\n\
+pgx	1322	''	MetricSamples	4\n\
+pgx	1322	't2'	MetricSamples	4\n\
+pgx	1323	''	match:m2m	4\n\
+pgx	1323	't2'	match:m2m	4\n\
+ph	121	''	MetricSamples	3\n\
+ph	121	't2'	MetricSamples	3\n\
+ph	122	''	MetricSamples	3\n\
+ph	122	't2'	MetricSamples	3\n\
+ph	3761	''	match:m2m	3\n\
+ph	3761	't2'	MetricSamples	3\n\
+ph	3762	''	match:m2m	3\n\
+ph	3762	't2'	MetricSamples	3\n\
+ph	4281	''	match:m2m	3\n\
+ph	4281	't2'	match:m2m	3\n\
+ph	4282	''	match:m2m	3\n\
+ph	4282	't2'	match:m2m	3\n\
+pk	121	''	MetricSamples	1\n\
+pk	121	't2'	MetricSamples	1\n\
+pk	122	''	match:m2m	2\n\
+pk	122	't2'	match:m2m	2\n\
+pk	3241	''	match:m2m	2\n\
+pk	3241	't2'	match:m2m	2\n\
+pk	3242	''	match:m2m	2\n\
+pk	3242	't2'	match:m2m	2\n\
+pk2	121	''	MetricSamples	1\n\
+pk2	121	't2'	MetricSamples	1\n\
+pk2	122	''	match:m2m	2\n\
+pk2	122	't2'	match:m2m	2\n\
+pk2	3761	''	match:m2m	2\n\
+pk2	3761	't2'	match:m2m	2\n\
+pk2	3762	''	match:m2m	2\n\
+pk2	3762	't2'	match:m2m	2\n\
+pn2	243	''	MetricSamples	2\n\
+pn2	243	't2'	MetricSamples	2\n\
+pn2	244	''	match:m2o	4\n\
+pn2	244	't2'	match:m2o	4\n\
+pn2	3127	''	match:m2o	4\n\
+pn2	3127	't2'	match:m2o	4\n\
+pn2	3128	''	match:m2o	4\n\
+pn2	3128	't2'	match:m2o	4\n\
+pw	121	''	MetricSamples	1\n\
+pw	121	't2'	MetricSamples	1\n\
+pw	122	''	match:m2m	2\n\
+pw	122	't2'	match:m2m	2\n\
+pw	312121	''	match:m2m	2\n\
+pw	312121	't2'	match:m2m	2\n\
+pw	312122	''	match:m2m	2\n\
+pw	312122	't2'	match:m2m	2\n\
+pok2	243	''	MetricSamples	2\n\
+pok2	243	't2'	MetricSamples	2\n\
+pok2	244	''	match:m2o	3\n\
+pok2	244	't2'	match:m2o	3\n\
+pok2	3883	''	match:m2o	3\n\
+pok2	3883	't2'	match:m2o	3\n\
+pok2	3884	''	match:m2o	3\n\
+pok2	3884	't2'	match:m2o	3\n\
+pok2	4403	''	match:m2o	3\n\
+pok2	4403	't2'	match:m2o	3\n\
+pok2	4404	''	match:m2o	3\n\
+pok2	4404	't2'	match:m2o	3\n\
+p1short	121	''	MetricSamples	1\n\
+p1short	121	't2'	MetricSamples	1\n\
+p1short	122	''	match:m2m	2\n\
+p1short	122	't2'	match:m2m	2\n\
+p1short	6361	''	match:m2m	2\n\
+p1short	6361	't2'	match:m2m	2\n\
+p1short	6362	''	match:m2m	2\n\
+p1short	6362	't2'	match:m2m	2\n\
+p1short	7401	''	match:m2m	2\n\
+p1short	7401	't2'	match:m2m	2\n\
+p1short	7402	''	match:m2m	2\n\
+p1short	7402	't2'	match:m2m	2\n\
+plk	121	''	MetricSamples	1\n\
+plk	121	't2'	MetricSamples	1\n\
+plk	122	''	match:m2m	2\n\
+plk	122	't2'	match:m2m	2\n\
+plk	156641	''	match:m2m	2\n\
+plk	156641	't2'	match:m2m	2\n\
+plk	156642	''	match:m2m	2\n\
+plk	156642	't2'	match:m2m	2\n";
+
+/// What one P2 run gave.
+#[derive(Default)]
+struct P2Out {
+    /// The answer's lines: its status (`ok` and the charge, or the error),
+    /// annotations and series.
+    answer: String,
+    /// T-P2-C's outcome.
+    outcome: String,
+    /// The explained run's stages, `name\tdigest\thead` each; its error
+    /// when it failed.
+    explain: Vec<String>,
+    /// The sent statements of the plain request, `query\tsettings` each,
+    /// sorted; the explained request's alike.
+    sent: Vec<String>,
+    explain_sent: Vec<String>,
+}
+
+/// A statement's text with the anchor's numbers and dates as tokens: its
+/// sha256's first 12 hex digits.
+fn p2_digest(text: &str, a: i64) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(cc_text(text, a).as_bytes());
+    digest.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `query` is a matching node's verdict statement.
+fn p2_is_verdict(query: &str) -> bool {
+    query.contains("SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate")
+}
+
+/// A run's outcome as T-P2-C pins it.
+fn p2_outcome(r: &Result<(u64,), String>) -> String {
+    match r {
+        Ok((charge,)) => format!("ok:{charge}"),
+        Err(e) if e.contains("MetricSamples") => "MetricSamples".to_string(),
+        Err(e) if e.contains("many-to-many matching not allowed") => "match:m2m".to_string(),
+        Err(e) if e.contains("many-to-one matching must be explicit") => "match:m2o".to_string(),
+        Err(e) if e.contains("grouping labels must ensure unique matches") => {
+            "match:grp".to_string()
+        }
+        Err(e) => format!("err {e}"),
+    }
+}
+
+/// Every initial statement sent under a comment starting `prefix`, after
+/// every node's logs are flushed: `comment -> [(query, settings)]`, each in
+/// start order.
+async fn p2_sent_all(
+    f: &Fixture,
+    prefix: &str,
+) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Logged {
+        comment: String,
+        query: String,
+        settings: String,
+    }
+    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+        exec(node, "SYSTEM FLUSH LOGS").await;
+    }
+    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
+    settle_query_log(&[&f.shard1], &filter, 0).await;
+    let keys = CC_SETTINGS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT log_comment AS comment, query, \
+                arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
+                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings \
+         FROM system.query_log \
+         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
+           AND {filter} \
+         ORDER BY query_start_time_microseconds"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<Logged>(&sql, &QuerySettings::new())
+        .await
+        .expect("query_log");
+    let mut out: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    while let Some(row) = stream.next().await {
+        let row = row.expect("decode");
+        out.entry(row.comment)
+            .or_default()
+            .push((row.query, row.settings));
+    }
+    out
+}
+
+/// One run of `case` in `org`, under the sample cap `budget` when given,
+/// and without one also its explained run; the statements are read after
+/// every run, by `comment`.
+#[allow(clippy::too_many_arguments)]
+async fn p2_run(
+    f: &Fixture,
+    a: i64,
+    cache: &Arc<LabelCache>,
+    slot: &Arc<LevelSlot>,
+    case: &P2Case,
+    org: &str,
+    budget: Option<u64>,
+    comment: &str,
+) -> P2Out {
+    let mut cfg = engine_config(&f.db);
+    if let Some(c) = budget {
+        cfg.max_samples = c;
+    }
+    let engine = |comment: String| {
+        let cache = Arc::clone(cache);
+        let slot = Arc::clone(slot);
+        let db = f.db.clone();
+        let cfg = cfg.clone();
+        async move {
+            MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment)
+            .with_now_ms(a + MIN)
+        }
+    };
+    let expr = parse(case.q).expect("parses");
+    let t = cc_tenant(org);
+    let head = format!("case {}\ttenant '{org}'", case.id);
+    let mut out = P2Out::default();
+    let plain = engine(comment.to_string())
+        .await
+        .query_with_facts(&t, &expr, &case.p)
+        .await;
+    let render = |r: &QueryResult, ann: &pulsus_promql::Annotations| {
+        let (variant, series) = cc_series(r, &case.p);
+        format!(
+            "{variant}\n{:?}\n{}",
+            ann.as_strings(case.q, 10, 10),
+            series.join("\n")
+        )
+    };
+    let result = match &plain {
+        Ok((r, ann, facts)) => {
+            if case.route == CcRoute::Raw {
+                assert_eq!(
+                    facts.reads,
+                    pulsus_read::metrics::exec::ReadMix::Unrouted,
+                    "{head}: a raw read"
+                );
+            }
+            out.answer = format!("ok\t{}\n{}", facts.charged_samples, render(r, ann));
+            Ok((facts.charged_samples,))
+        }
+        Err(e) => {
+            out.answer = format!("err\t{e:?}");
+            Err(format!("{e:?}"))
+        }
+    };
+    out.outcome = p2_outcome(&result);
+    if budget.is_some() {
+        return out;
+    }
+    match engine(format!("{comment}_e"))
+        .await
+        .query_explained(&t, &expr, &case.p)
+        .await
+    {
+        Ok((r, ann, e)) => {
+            let Ok((pr, pann, _)) = &plain else {
+                panic!("{head}: the explained run answers where the plain run failed")
+            };
+            assert_eq!(
+                render(&r, &ann),
+                render(pr, pann),
+                "{head}: explained alike"
+            );
+            out.explain = e
+                .stages
+                .iter()
+                .map(|s| {
+                    let text = cc_text(&s.sql, a);
+                    let head: String = text.chars().take(40).collect();
+                    format!(
+                        "{}\t{}\t{}",
+                        s.name,
+                        p2_digest(&s.sql, a),
+                        head.replace(['\n', '\t'], " ")
+                    )
+                })
+                .collect();
+        }
+        Err(e) => {
+            assert_eq!(
+                Err(format!("{e:?}")),
+                result.map(|_| ()),
+                "{head}: the explained run's error"
+            );
+            out.explain = vec![format!("err\t{e:?}")];
+        }
+    }
+    out
+}
+
+fn p2_key(id: &str, org: &str, budget: Option<u64>) -> String {
+    let b = budget.map_or("-".to_string(), |b| format!("max_samples {b}"));
+    format!("case {id}\ttenant '{org}'\t{b}")
+}
+
+/// Every P2 run, keyed by [`p2_key`], and the anchor: C2's fixture plus
+/// the cases' series, the late ones written after the caches' pass.
+async fn p2_record() -> (i64, std::collections::BTreeMap<String, P2Out>) {
+    let a = cc_text_anchor().await;
+    let f = cc_database(&pulsus_testkit::test_db("pulsus_read_it_p2"), a).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    p2_extra(&f).await;
+    cc_levels(&f).await;
+    let slot = cc_slot(&f).await;
+    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
+    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    let capped = {
+        let mut config = cache_config(&f.db);
+        config.window_ms = 16 * 24 * HOUR;
+        config.cache_max_series = 299;
+        let cache = Arc::new(LabelCache::new(
+            ChClient::new(shard1_config(&f.db)).await.expect("connect"),
+            config,
+        ));
+        for org in CC_TENANTS {
+            cache
+                .refresh_tenant_at_for_test(&cc_tenant(org), a + MIN)
+                .await
+                .expect("refresh");
+        }
+        cache
+    };
+    p2_late(&f).await;
+    let prefix = format!("{}_p2_{}_", f.db, std::process::id());
+    let mut runs: Vec<(String, String, P2Out)> = Vec::new();
+    for case in p2_cases(a) {
+        let cache = match case.cache {
+            P2Cache::Warm => &warm,
+            P2Cache::Short => &short,
+            P2Cache::Capped => &capped,
+        };
+        let budgets = P2_CAPS
+            .iter()
+            .find(|(id, _)| *id == case.id)
+            .map_or(&[][..], |(_, b)| *b);
+        for org in CC_TENANTS {
+            for budget in std::iter::once(None).chain(budgets.iter().copied().map(Some)) {
+                let comment = format!("{prefix}{}", runs.len());
+                let o = p2_run(&f, a, cache, &slot, &case, org, budget, &comment).await;
+                runs.push((p2_key(case.id, org, budget), comment, o));
+            }
+        }
+    }
+    let mut sent = p2_sent_all(&f, &prefix).await;
+    let mut take = |comment: &str| -> Vec<String> {
+        let mut s: Vec<String> = sent
+            .remove(comment)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(q, s)| format!("{q}\t{s}"))
+            .collect();
+        s.sort();
+        s
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, comment, mut o) in runs {
+        o.sent = take(&comment);
+        o.explain_sent = take(&format!("{comment}_e"));
+        out.insert(key, o);
+    }
+    if std::env::var("P2_KEEP").is_err() {
+        drop_database(&f.bootstrap, &f.db).await;
+    } else {
+        eprintln!("P2_KEEP: {} kept", f.db);
+    }
+    (a, out)
+}
+
+static P2_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P2Out>)> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p2_subject() -> &'static (i64, std::collections::BTreeMap<String, P2Out>) {
+    P2_RECORD.get_or_init(p2_record).await
+}
+
+/// What `p2_answers.tsv` holds, the runs without a cap: each answer, the
+/// explained run's stages, and each sent statement's digest and settings.
+fn p2_answers_text(a: i64, rec: &std::collections::BTreeMap<String, P2Out>) -> String {
+    let mut s = String::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        s.push_str(&format!("=== {k}\n{}\n-- explain\n", o.answer));
+        for stage in &o.explain {
+            s.push_str(stage);
+            s.push('\n');
+        }
+        s.push_str(&format!("-- statements {}\n", o.sent.len()));
+        for st in &o.sent {
+            let (q, settings) = st.rsplit_once('\t').expect("query\tsettings");
+            s.push_str(&format!("{}\t{settings}\n", p2_digest(q, a)));
+        }
+    }
+    s
+}
+
+/// The committed record's block for `key`: its answer, stages and sent
+/// statements.
+fn p2_golden(key: &str) -> (String, Vec<String>, Vec<String>) {
+    let want = include_str!("golden/promql_compiler/p2_answers.tsv");
+    let block = want
+        .split("=== ")
+        .find(|b| b.starts_with(&format!("{key}\n")))
+        .unwrap_or_else(|| panic!("{key}: no committed block"));
+    let body = &block[key.len() + 1..];
+    let (answer, rest) = body.split_once("\n-- explain\n").expect("an explain");
+    let (explain, sent) = rest.split_once("-- statements ").expect("statements");
+    let sent: Vec<String> = sent.lines().skip(1).map(str::to_string).collect();
+    (
+        answer.to_string(),
+        explain.lines().map(str::to_string).collect(),
+        sent,
+    )
+}
+
+/// **T-P2-C2** (plan-P2 §A, §A.1): every case, both tenants, plain and
+/// explained, at `CC_TEXT_ANCHOR`: each answer or error equal to the
+/// committed record's (`p2_answers.tsv`, the base's); the statements as
+/// §A's and §A.1's counts; the plain and explained requests send the same
+/// statements, text and settings; every statement but a verdict is one the
+/// base sent for the request, by its text's digest and settings; each
+/// verdict's settings as the dispatcher's rule gives them; each explain
+/// the base's stages with a `match_verdict` stage after each matching
+/// decline.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p2_c2_a_matching_error_reads_no_side() {
+    if skipping() {
+        return;
+    }
+    let (a, rec) = p2_subject().await;
+    let mut failures = Vec::new();
+    for (id, d, t2) in P2_STATEMENTS {
+        for (org, want_count) in [("", d), ("t2", t2)] {
+            let key = p2_key(id, org, None);
+            let o = rec.get(&key).unwrap_or_else(|| panic!("{key}: not run"));
+            let (answer, explain, sent) = p2_golden(&key);
+            if o.answer != answer {
+                failures.push(format!(
+                    "{key}: the answer\n  got  {}\n  want {answer}",
+                    o.answer
+                ));
+            }
+            if o.sent.len() != want_count {
+                failures.push(format!(
+                    "{key}: {} statements, want {want_count}",
+                    o.sent.len()
+                ));
+            }
+            if o.sent != o.explain_sent {
+                failures.push(format!(
+                    "{key}: the explained request sent {:?}, the plain {:?}",
+                    o.explain_sent, o.sent
+                ));
+            }
+            // Every statement but a verdict is one the base sent.
+            let mut base = sent.clone();
+            for st in &o.sent {
+                let (q, settings) = st.rsplit_once('\t').expect("query\tsettings");
+                if p2_is_verdict(q) {
+                    for want in [
+                        "distributed_product_mode=local",
+                        "join_algorithm=hash",
+                        "max_memory_usage=",
+                    ] {
+                        if !settings.contains(want) {
+                            failures.push(format!("{key}: a verdict without {want}: {settings}"));
+                        }
+                    }
+                    // The lag guard on every verdict whose sides are
+                    // listed; none on a verdict that nests a lookup.
+                    let lookup = matches!(id, "p1short" | "plk");
+                    if settings.contains("max_replica_delay_for_distributed_queries=") == lookup {
+                        failures.push(format!("{key}: a verdict's lag guard: {settings}"));
+                    }
+                    continue;
+                }
+                let line = format!("{}\t{settings}", p2_digest(q, *a));
+                match base.iter().position(|b| *b == line) {
+                    Some(i) => {
+                        base.remove(i);
+                    }
+                    None => {
+                        failures.push(format!("{key}: a statement the base did not send: {line}"))
+                    }
+                }
+            }
+            // The base's stages, a `match_verdict` after each matching
+            // decline.
+            let mut want_explain = Vec::new();
+            for stage in &explain {
+                want_explain.push(stage.clone());
+                if stage.starts_with("pushed_aggregate\t")
+                    && stage.ends_with("\tdeclined: MatchCardinality")
+                {
+                    want_explain.push("match_verdict".to_string());
+                }
+            }
+            let got_explain: Vec<String> = o
+                .explain
+                .iter()
+                .map(|s| {
+                    if s.starts_with("match_verdict\t") {
+                        "match_verdict".to_string()
+                    } else {
+                        s.clone()
+                    }
+                })
+                .collect();
+            if got_explain != want_explain {
+                failures.push(format!(
+                    "{key}: the explain\n  got  {got_explain:?}\n  want {want_explain:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P2-C2:\n{}", failures.join("\n"));
+}
+
+/// **T-P2-C** (plan-P2 §A.2): each form at its sample caps, both tenants:
+/// the outcome and statement count of the fixed list.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p2_c_each_cap_band_takes_the_verdict() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p2_subject().await;
+    let mut got = String::new();
+    for (id, caps) in P2_CAPS {
+        for &cap in caps {
+            for org in CC_TENANTS {
+                let o = rec
+                    .get(&p2_key(id, org, Some(cap)))
+                    .unwrap_or_else(|| panic!("{id} {cap}: not run"));
+                got.push_str(&format!(
+                    "{id}\t{cap}\t'{org}'\t{}\t{}\n",
+                    o.outcome,
+                    o.sent.len()
+                ));
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for (g, w) in got.lines().zip(P2_CAP_WANT.lines()) {
+        if g != w {
+            failures.push(format!("  got  {g}\n  want {w}"));
+        }
+    }
+    assert_eq!(
+        got.lines().count(),
+        P2_CAP_WANT.lines().count(),
+        "T-P2-C: one line a run"
+    );
+    assert!(failures.is_empty(), "T-P2-C:\n{}", failures.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the P2 record"]
+async fn regenerate_p2_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let (a, rec) = p2_subject().await;
+    if let Ok(p) = std::env::var("P2_ANSWERS_OUT") {
+        std::fs::write(p, p2_answers_text(*a, rec)).expect("write");
+    }
+    if let Ok(p) = std::env::var("P2_CAPS_OUT") {
+        let mut s = String::new();
+        for (k, o) in rec.iter().filter(|(k, _)| !k.ends_with("\t-")) {
+            s.push_str(&format!("{k}\t{}\t{}\n", o.outcome, o.sent.len()));
+        }
+        std::fs::write(p, s).expect("write");
+    }
 }

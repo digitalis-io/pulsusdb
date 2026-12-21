@@ -1230,6 +1230,12 @@ impl RangeRows {
         self.matched
     }
 
+    /// Issue #989 step P2: the first grid index at which the matching
+    /// sentinel came. Stub: tests first.
+    pub fn first_bad(&self) -> Option<u32> {
+        None
+    }
+
     /// No data cell and no count.
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty()
@@ -3645,6 +3651,37 @@ mod tests {
             Err(NodeDecline::Operator)
         );
     }
+
+    /// **U-P2-2 (issue #989 step P2): the first bad step is the least grid
+    /// index of the matching sentinel's rows, in any arrival order; the
+    /// rows keep their size.**
+    #[test]
+    fn u_p2_2_the_first_bad_step_is_the_least() {
+        let row = |gid: &[(&str, &str)], gi: u32, agg: Option<f64>| {
+            super::super::grouped_rows::RangeAggRow {
+                gid: gid
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                gi,
+                agg,
+            }
+        };
+        let mut rows = RangeRows::default();
+        rows.push_plain(row(&[("job", "x")], 0, Some(1.0)));
+        assert_eq!((rows.matched(), rows.first_bad()), (false, None));
+        for gi in [9, 4, 6] {
+            rows.push_plain(row(&[("", "match")], gi, Some(f64::NAN)));
+        }
+        assert_eq!((rows.matched(), rows.first_bad()), (true, Some(4)));
+        let mut zero = RangeRows::default();
+        zero.push_plain(row(&[("", "match")], 0, Some(f64::NAN)));
+        assert_eq!(zero.first_bad(), Some(0));
+        assert_eq!(std::mem::size_of::<RangeRows>(), RANGE_ROWS_SIZE);
+    }
+
+    /// `RangeRows`'s size on the entry (881f2e7d).
+    const RANGE_ROWS_SIZE: usize = 160;
 
     /// **U3 (issue #579 part 5): the match sentinel is its own key.**
     #[test]

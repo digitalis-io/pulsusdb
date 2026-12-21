@@ -2413,6 +2413,20 @@ impl MetricsEngine {
         }
     }
 
+    /// Issue #989 step P2: a matching node's verdict statement on the
+    /// one-point grid `at`. Stub: tests first.
+    #[allow(dead_code)]
+    fn render_verdict(
+        &self,
+        _cq: &CompiledQuery<'_>,
+        _j: &super::grouped::JoinShape,
+        _spec: &super::grouped::MatchSpec,
+        _fallbacks: &[(SelectorId, Fallback)],
+        _at: super::grouped::Grid,
+    ) -> Option<Statement> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn concrete_fetch_plan(
         &self,
@@ -5871,6 +5885,17 @@ fn raw_side(
         fallback,
         level: None,
     }
+}
+
+/// Issue #989 step P2: the evaluator's error from a verdict row. Stub:
+/// tests first.
+#[allow(dead_code)]
+fn verdict_error(
+    _spec: &super::grouped::MatchSpec,
+    _one_name: &str,
+    _row: super::grouped_rows::MatchVerdictRow,
+) -> pulsus_promql::PromqlError {
+    unimplemented!("issue #989 step P2: verdict_error")
 }
 
 /// Issue #989 step 7: a pushed side's fallback, today's fetch for its
@@ -11988,6 +12013,111 @@ mod routed_form_tests {
             }
         }
         assert!(failures.is_empty(), "T62b-6:\n{}", failures.join("\n"));
+    }
+}
+
+/// **U-P2-3 (issue #989 step P2)**: a verdict row's error is the
+/// evaluator's own text, by kind and side.
+#[cfg(test)]
+mod verdict_tests {
+    use super::super::grouped::MatchSpec;
+    use super::super::grouped_rows::MatchVerdictRow;
+    use super::verdict_error;
+    use pulsus_promql::{Group, PromqlError};
+
+    fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn row(e1: u8) -> MatchVerdictRow {
+        MatchVerdictRow {
+            e1,
+            sig: kv(&[("job", "x")]),
+            sample: kv(&[("i", "e"), ("job", "x")]),
+            duplicate: kv(&[("i", "d"), ("job", "x")]),
+        }
+    }
+
+    fn text(spec: &MatchSpec, name: &str, r: MatchVerdictRow) -> String {
+        match verdict_error(spec, name, r) {
+            PromqlError::BadMatching { detail } => detail,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// **U-P2-5**: `render_verdict` takes every side's form from
+    /// `names::side_form` through `SideForm::new`, and builds no variant
+    /// itself.
+    #[test]
+    fn u_p2_5_the_verdict_builds_no_side_form_itself() {
+        let text = include_str!("exec.rs");
+        let from = text
+            .find("    fn render_verdict(")
+            .expect("fn render_verdict");
+        let body = &text[from..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let built: Vec<&str> = regex::Regex::new(r"SideForm::(\w+)")
+            .expect("a pattern")
+            .captures_iter(body)
+            .map(|c| c.get(1).expect("a name").as_str())
+            .filter(|v| *v != "new")
+            .collect();
+        assert!(built.is_empty(), "U-P2-5: render_verdict builds {built:?}");
+        assert_eq!(
+            body.matches("SideForm::new(").count(),
+            1,
+            "U-P2-5: one construction"
+        );
+        assert_eq!(
+            body.matches("side_form(").count(),
+            1,
+            "U-P2-5: one decision"
+        );
+    }
+
+    #[test]
+    fn u_p2_3_a_verdict_row_is_the_evaluators_error() {
+        let on = |group: Group| MatchSpec {
+            on: true,
+            labels: vec!["job".to_string()],
+            group,
+        };
+        assert_eq!(
+            text(&on(Group::OneToOne), "n_total", row(1)),
+            "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"e\", job=\"x\"}, {__name__=\"n_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        assert_eq!(
+            text(&on(Group::Right(Vec::new())), "m_total", row(1)),
+            "found duplicate series for the match group {job=\"x\"} on the left hand-side of the operation: [{__name__=\"m_total\", i=\"e\", job=\"x\"}, {__name__=\"m_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        assert_eq!(
+            text(&on(Group::OneToOne), "n_total", row(0)),
+            "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)"
+        );
+        // A match group that holds the name (`on (__name__, job)`): the
+        // name comes from the row's signature.
+        let named = MatchVerdictRow {
+            sig: kv(&[("__name__", "n_total"), ("job", "x")]),
+            ..row(1)
+        };
+        let on_name = MatchSpec {
+            on: true,
+            labels: vec!["__name__".to_string(), "job".to_string()],
+            group: Group::OneToOne,
+        };
+        assert_eq!(
+            text(&on_name, "n_total", named),
+            "found duplicate series for the match group {__name__=\"n_total\", job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"e\", job=\"x\"}, {__name__=\"n_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        for g in [Group::Left(Vec::new()), Group::Right(vec!["i".to_string()])] {
+            assert_eq!(
+                text(&on(g), "n_total", row(0)),
+                "multiple matches for labels: grouping labels must ensure unique matches"
+            );
+        }
     }
 }
 

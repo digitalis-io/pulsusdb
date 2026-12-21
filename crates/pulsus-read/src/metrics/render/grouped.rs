@@ -2547,6 +2547,18 @@ pub fn match_aggregate_fetch(
     )
 }
 
+/// Issue #989 step P2: the verdict at one step of an S3c node whose pushed
+/// statement returned the matching sentinel. Stub: tests first.
+pub fn match_verdict_fetch(
+    _many: &SideSql<'_>,
+    _one: &SideSql<'_>,
+    _at: Grid,
+    _bin: JoinOp,
+    _spec: &super::super::grouped::MatchSpec,
+) -> String {
+    String::new()
+}
+
 /// Issue #579 part 4: shape C (S3b): both sides' steps,
 /// their series paired by label set, the operator, and the aggregate over
 /// the left member's rank. Arithmetic drops `__type__`/`__unit__` from the
@@ -4458,6 +4470,48 @@ mod tests {
                 ),
                 want,
                 "{key}"
+            );
+            // U-P2-1 (issue #989 step P2): the verdict at grid index 5 reads
+            // the node's own relation, on that one point.
+            let at = Grid {
+                start_ms: T11_START + 5 * 120_000,
+                points: 1,
+                ..t11_grid()
+            };
+            let section = join_section(key);
+            let lines: Vec<&str> = section.lines().collect();
+            let from = lines
+                .iter()
+                .position(|l| l.starts_with("      SELECT gi, sig, many, one, any_many,"))
+                .expect("the relation");
+            let to = lines
+                .iter()
+                .position(|l| l.starts_with("    ARRAY JOIN if(bad"))
+                .expect("the outputs")
+                - 1;
+            let relation = lines[from..to]
+                .join("\n")
+                .replace("{SERIES_STEPS(M)}", &series_steps(many, at))
+                .replace("{MEMBERS(M)}", &members(many))
+                .replace("{SERIES_STEPS(O)}", &series_steps(one, at))
+                .replace("{MEMBERS(O)}", &members(one));
+            let verdict = format!(
+                "WITH {} AS grid_start, 120000 AS grid_step, 1 AS grid_n\n\
+                 SELECT e1, sig, o[2].3 AS sample, o[1].3 AS duplicate\n\
+                 FROM (\n  SELECT sig, (length(one) >= 2 AND any_many = 1) AS e1, arraySort(x -> x.1, one) AS o\n  FROM (\n{relation}\n  )\n  WHERE bad\n)\n\
+                 ORDER BY e1 DESC, o[2].1\nLIMIT 1",
+                T11_START + 5 * 120_000
+            );
+            assert_eq!(
+                match_verdict_fetch(
+                    many,
+                    one,
+                    at,
+                    JoinOp::of(*bin).expect("a pushed operator"),
+                    spec
+                ),
+                verdict,
+                "U-P2-1 {key}"
             );
         }
     }
