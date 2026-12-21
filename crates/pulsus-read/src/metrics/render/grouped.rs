@@ -1591,19 +1591,23 @@ FROM (SELECT arrayJoin(arrayZip(f, arrayEnumerate(f), CAST([{labels}], 'Array(St
 
 impl<'a> SideSeries<'a> {
     /// Issue #989 step 7: what a statement that names the side's IDs once
-    /// declares `series_ids` from, for level and raw statements alike.
+    /// declares `series_ids` from, for level and raw statements alike: the
+    /// source [`SideSeries::set`] names (step 8: one mapping for the read,
+    /// the members, the declaration and the histogram count).
     pub fn ids_from(&self) -> IdsFrom<'a> {
-        match *self {
-            SideSeries::Known { list, .. } | SideSeries::ListedIds { list, .. } => {
-                IdsFrom::List(list)
+        match self.set() {
+            Set::List(list) => IdsFrom::List(list),
+            Set::Lookup(ids) => IdsFrom::Lookup(ids),
+            Set::Table(name) => IdsFrom::Table(name),
+            Set::Literals(_) | Set::SeriesIds | Set::Tuple(_) => {
+                unreachable!("a side's set is its list, its ID statement or its table")
             }
-            SideSeries::Ids { ids } => IdsFrom::Lookup(ids),
-            SideSeries::Table { name, .. } => IdsFrom::Table(name),
         }
     }
 
     /// The set the side's statements name: the literal list for a known
-    /// side, else its ID statement (issue #989 step 6.2a).
+    /// side, else its ID statement (issue #989 step 6.2a). The one mapping
+    /// from a side to the source of its IDs (step 8).
     pub fn set(&self) -> Set<'a> {
         match *self {
             SideSeries::Ids { ids } => Set::Lookup(ids),
@@ -2712,16 +2716,16 @@ pub fn listed_side(
     level: bool,
 ) -> names::Written {
     pairs.sort_unstable_by_key(|(fp, _)| *fp);
+    // Issue #989 step 8: a `ListedIds` side's members stay on the label
+    // table, so none are written. The members are built before the list,
+    // as before step 8, so the list is not held while they are built.
+    let members =
+        (kind != names::FormKind::ListedIds).then(|| listed_members(&pairs, kind, grouping, level));
     let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
     let list = sample::render_fingerprint_list(&fps);
-    // Issue #989 step 8: a `ListedIds` side's members stay on the label
-    // table, so none are written.
-    if kind == names::FormKind::ListedIds {
-        return names::Written::Ids { list };
-    }
-    names::Written::Known {
-        members: listed_members(&pairs, kind, grouping, level),
-        list,
+    match members {
+        Some(members) => names::Written::Known { list, members },
+        None => names::Written::Ids { list },
     }
 }
 
@@ -2995,6 +2999,22 @@ mod tests {
                 list: "'1', '2', '3'".to_string()
             }
         );
+    }
+
+    /// **U8-7** (issue #989 step 8): the one writer's peak for a raw range
+    /// side grouped by `i` over 1,000 series is the base's, 69,784 bytes:
+    /// the members are built before the list, so the list and its IDs are
+    /// not held while the members are (93,976 bytes the other way round).
+    #[test]
+    fn u8_7_the_members_are_built_before_the_list() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let grouping = grouping_of("by (i)");
+        let pairs = u7_pairs(1_000);
+        alloc_meter::watch();
+        let written = listed_side(names::FormKind::ListedOnce, pairs, grouping.as_ref(), false);
+        let peak = alloc_meter::stop();
+        assert!(matches!(written, names::Written::Known { .. }));
+        assert_eq!(peak, 69_784, "U8-7: the writer's peak bytes");
     }
 
     /// **U7-7**: the list is written in ascending ID order whatever order

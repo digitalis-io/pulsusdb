@@ -486,19 +486,13 @@ impl SideForm {
 
     /// The set the statement's histogram count reads: `series_ids` exactly
     /// when [`SideForm::series_ids`] declares it (issue #989 step 7: the
-    /// declaration and its readers follow one decision).
+    /// declaration and its readers follow one decision). Otherwise the set
+    /// [`SideSeries::set`] names, the one source mapping (step 8).
     pub fn count_set<'a>(&'a self, ids_sql: &'a str) -> Set<'a> {
         if self.series_ids() {
             return Set::SeriesIds;
         }
-        match self {
-            SideForm::Listed { list, .. } | SideForm::ListedIds { list } => Set::List(list),
-            SideForm::Table { name, .. } => Set::Table(*name),
-            SideForm::Lookup => Set::Lookup(ids_sql),
-            SideForm::LookupOnce | SideForm::ListedOnce { .. } => {
-                unreachable!("series_ids() holds for the once forms")
-            }
-        }
+        self.series(ids_sql).set()
     }
 
     /// P3b, the one eligibility check: this listed side read from table
