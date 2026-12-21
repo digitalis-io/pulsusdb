@@ -22,7 +22,8 @@
 //!   `-- the phase-1 loop, for each selector a pushed node owns
 //!         resolution = resolver.resolve_labelled(...)   <- the ONE resolve
 //!         shape::choose (shape B): the naming's list, after any split
-//!           lookup, is the members; no list -> ResolutionNotFingerprints
+//!           lookup, is the members; a lookup -> the lookup inside the
+//!           statement (P4a2)
 //!         grouped::decide (shape B): gids from the members
 //!         grouped::decide_range (shape A)
 //!           any resolution -> the node's statements read the selector's
@@ -100,7 +101,7 @@ impl RunForm {
     /// The one decision of a run statement's form: `PerSeries` when every
     /// one of `groups` holds exactly one of `members`.
     pub fn of(members: usize, groups: usize) -> Self {
-        if members > 0 && members == groups {
+        if every_group_one_member(members, groups) {
             RunForm::PerSeries
         } else {
             RunForm::PerPoint
@@ -184,9 +185,6 @@ impl GroupedOp {
 /// after naming the line that returns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclineReason {
-    /// The resolver answered `SqlFallback` — a degraded or cold cache, so
-    /// there is no fingerprint list to assign group ids over.
-    ResolutionNotFingerprints,
     /// The node's one run statement would pass the query text cap; the
     /// selector takes the sample fetch. Set by `stage_instant_push`, not
     /// by `decide`.

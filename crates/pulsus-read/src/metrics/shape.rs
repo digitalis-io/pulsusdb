@@ -242,7 +242,6 @@ pub(super) enum Shape<'s, 'n> {
     /// P4a2: a concrete name whose naming is a lookup, under a pushed
     /// grouped read: statement R, scoped by the name, inside the node's
     /// statement.
-    #[allow(dead_code)] // P4a2 stub: never chosen.
     LookupPush {
         node: &'n PushShape,
         shape: &'n GroupedShape,
@@ -367,11 +366,12 @@ pub(super) fn choose<'s, 'n>(
                         let push = instant_push(shape, members_of(list, name));
                         chosen(Shape::Instant { node, push, series })
                     }
-                    // P4a2 stub: a lookup declines, as the base does.
-                    NamingRef::Lookup(_) => Choice {
-                        shape: Shape::Plain { series },
-                        declined: Some(super::grouped::DeclineReason::ResolutionNotFingerprints),
-                    },
+                    NamingRef::Lookup(ids) => chosen(Shape::LookupPush {
+                        node,
+                        shape,
+                        ids: ids.to_string(),
+                        name,
+                    }),
                 },
                 (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
                     node,

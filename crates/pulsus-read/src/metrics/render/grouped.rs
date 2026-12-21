@@ -72,7 +72,10 @@
 //! # The listed run statement's group key never enters SQL
 //!
 //! (The shape-A statement, [`range_aggregate_fetch`], computes its group
-//! key in the statement instead: issue #579 part 3.)
+//! key in the statement instead: issue #579 part 3. So does a read whose
+//! members statement R reads, the label index or a lookup,
+//! [`grouped_fetch_by_mem`]: it computes its keys and group IDs inside the
+//! statement, issue #989 step P4a2.)
 //!
 //! `gid` is assigned in our process by
 //! [`pulsus_promql::group_key_of`] over the label sets the resolver
@@ -599,8 +602,10 @@ pub fn grouped_fetch_by_mem(
     let instant = is_instant(grid, lower_excl_ms, upper_incl_ms);
     // P4a2: on a range grid nothing is read when every group has one
     // member; the sentinel then also returns the members' IDs, in gid order.
-    // P4a2 stub: no gate.
-    let guard = MemGuard { cap, gated: false };
+    let guard = MemGuard {
+        cap,
+        gated: !instant,
+    };
     let guard_text = (cap.is_some() || guard.gated).then_some(&guard as &dyn std::fmt::Display);
     let (body, flags) = run_body(
         tenant,
@@ -716,9 +721,12 @@ impl super::super::grouped::MemberCounts for SqlCount {
 /// sentinel's `series_n` and `groups_n`: [`RunForm::of`]'s rule, written
 /// by its one definition.
 pub fn sql_condition(form: RunForm) -> String {
-    // P4a2 stub.
-    let _ = (form, SqlCount("series_n"));
-    "0".to_string()
+    let one =
+        super::super::grouped::every_group_one_member(SqlCount("series_n"), SqlCount("groups_n"));
+    match form {
+        RunForm::PerSeries => one,
+        RunForm::PerPoint => format!("NOT {one}"),
+    }
 }
 
 /// Issue #904 part 6: [`range_aggregate_fetch`] over a selector with no

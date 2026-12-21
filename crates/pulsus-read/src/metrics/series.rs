@@ -139,7 +139,6 @@ pub(super) enum Naming {
 /// [`Naming`], borrowed from the selector (P4a2).
 pub(super) enum NamingRef<'a> {
     Listed(&'a [(Fingerprint, LabelSet)]),
-    #[allow(dead_code)] // P4a2 stub: the lookup declines.
     Lookup(&'a str),
 }
 

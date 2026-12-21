@@ -2149,6 +2149,23 @@ impl MetricsEngine {
                 });
         let pushes = pending.into_iter().map(|p| self.run_push(p, budget));
         let (fetched, pushed) = join(join_all(fetches), join_all(pushes)).await;
+        // P4a2: the listed reads the first statements showed are needed,
+        // sent after the join; boxed, so a request with none holds nothing
+        // more. Borrowed only inside this block, so the list is not held
+        // across a later await.
+        let pushed = {
+            // Load-bearing: the borrow below ends with this block.
+            #[allow(clippy::redundant_locals)]
+            let pushed = pushed;
+            if pushed
+                .iter()
+                .any(|r| matches!(r, Ok(PushResult::Follow { .. })))
+            {
+                Box::pin(self.follow_listed(cq, pushed, budget, explain.as_deref_mut())).await?
+            } else {
+                pushed
+            }
+        };
 
         // Issue #836: the earliest built point of the reads served from a
         // level.
@@ -2863,8 +2880,8 @@ impl MetricsEngine {
             e.push("grouped_fetch", sql.sql().to_string(), None);
         }
         // The same test the statement's gate is written under.
-        // P4a2 stub: never followed up.
-        let then_listed: Option<Box<(i64, i64)>> = None;
+        let then_listed = (!super::render::grouped::is_instant(shape.grid, lower_excl, upper_incl))
+            .then(|| Box::new((lower_excl, upper_incl)));
         pending.push(PendingPush::Mem {
             self_pos,
             shape: shape.clone(),
@@ -4170,6 +4187,57 @@ impl MetricsEngine {
                 })
             }
         }
+    }
+
+    /// P4a2: the listed per-series read of every node whose first
+    /// statement showed one member a group, rendered from the push that
+    /// statement's keys and IDs built, checked as one phase (6.4a), and
+    /// sent together; a node with no member answers with no runs.
+    async fn follow_listed(
+        &self,
+        cq: &CompiledQuery<'_>,
+        pushed: Vec<Result<PushResult, ReadError>>,
+        budget: &SampleBudget,
+        mut explain: Option<&mut PlanExplain>,
+    ) -> Result<Vec<Result<PushResult, ReadError>>, ReadError> {
+        let stmts: Vec<Option<Statement>> = pushed
+            .iter()
+            .map(|r| match r {
+                Ok(PushResult::Follow {
+                    push,
+                    window: (lo, hi),
+                    ..
+                }) => grouped_statement(
+                    cq,
+                    &self.config.samples_table,
+                    &self.config.hist_samples_table,
+                    push,
+                    *lo,
+                    *hi,
+                ),
+                _ => None,
+            })
+            .collect();
+        super::render::check::phase(stmts.iter().flatten(), cq)?;
+        if let Some(e) = explain.as_mut() {
+            for stmt in stmts.iter().flatten() {
+                e.push(
+                    "grouped_fetch",
+                    stmt.sql().to_string(),
+                    Some("sent: every group has one member".to_string()),
+                );
+            }
+        }
+        let sends = pushed.iter().zip(stmts).map(|(r, stmt)| async move {
+            match (r, stmt) {
+                (Ok(PushResult::Follow { push, .. }), Some(stmt)) => {
+                    self.fetch_grouped_runs(push, stmt, budget).await
+                }
+                _ => Ok(Vec::new()),
+            }
+        });
+        let runs = join_all(sends).await;
+        Ok(follow_results(pushed, runs))
     }
 
     /// A range node's rows, read by its statement's own rule, with
@@ -5961,7 +6029,6 @@ enum PushResult {
     /// P4a2: a statement-R-fed node whose first statement showed one
     /// member a group on a range grid; `follow_listed` sends its listed
     /// per-series read over `window` and makes it an `Instant`.
-    #[allow(dead_code)] // P4a2 stub: never built.
     Follow {
         self_pos: usize,
         push: super::grouped::GroupedPush,
@@ -6627,14 +6694,22 @@ impl MemMembers {
 /// P4a2: each pushed node's result after the follow-ups: a `Follow` takes
 /// the runs sent for it, by position, and becomes an `Instant`; every other
 /// result is kept as it was.
-#[allow(dead_code)] // P4a2 stub: never called.
 fn follow_results(
     pushed: Vec<Result<PushResult, ReadError>>,
     runs: Vec<Result<Vec<super::grouped::Run>, ReadError>>,
 ) -> Vec<Result<PushResult, ReadError>> {
-    // P4a2 stub.
-    let _ = (pushed, runs);
-    Vec::new()
+    pushed
+        .into_iter()
+        .zip(runs)
+        .map(|(r, runs)| match r {
+            Ok(PushResult::Follow { self_pos, push, .. }) => runs.map(|runs| PushResult::Instant {
+                self_pos,
+                push,
+                runs,
+            }),
+            other => other,
+        })
+        .collect()
 }
 
 /// Issue #904 part 6 and P4a2: a statement-R-fed node's result from its
