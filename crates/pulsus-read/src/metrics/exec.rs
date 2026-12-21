@@ -2706,10 +2706,9 @@ impl MetricsEngine {
         // window in the routing-off plan, as `hist_scope` writes a listed
         // routed selector's condition, and the other listed routed
         // selectors'.
-        let mut fps = push.fingerprints.clone();
-        fps.sort_unstable();
-        let list = sample::render_fingerprint_list(&sql_literals(&fps));
-        drop(fps);
+        // `push.fingerprints` is in member order, ascending fingerprint for
+        // one name (`assign_groups`): the list's order already.
+        let list = sample::render_fingerprint_list(&sql_literals(&push.fingerprints));
         let own = super::render::routed::hist_part(
             super::render::names::Set::List(&list),
             scope.raw_window(sel.id).unwrap_or(window),
@@ -4499,10 +4498,7 @@ impl MetricsEngine {
         use super::grouped_rows::LevelRunRow;
         let (sql, settings, mut meter) = self.charged(sql, budget)?;
         let rows: Vec<LevelRunRow> = self.fetch_charged(sql, &settings, &mut meter).await?;
-        let flagged = matches!(
-            push.op,
-            super::grouped::GroupedOp::Min | super::grouped::GroupedOp::Max
-        );
+        let flagged = push.op.carries_flags();
         let (mut hist_n, mut built) = (0, None);
         let mut runs = Vec::with_capacity(rows.len());
         for r in rows {
@@ -4528,24 +4524,22 @@ impl MetricsEngine {
         sql: Statement,
         budget: &SampleBudget,
     ) -> Result<Vec<super::grouped::Run>, ReadError> {
-        use super::grouped::GroupedOp;
         use super::grouped_rows::{GroupedCountRow, GroupedRunRow};
 
         // Issue #989 step 6.3a: the rule `render::grouped` bound.
         let (sql, settings, mut meter) = self.charged(sql, budget)?;
-        Ok(match push.op {
-            GroupedOp::Min | GroupedOp::Max => self
-                .fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
+        Ok(if push.op.carries_flags() {
+            self.fetch_charged::<GroupedRunRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedRunRow::into_run)
-                .collect(),
-            GroupedOp::Count | GroupedOp::Group => self
-                .fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
+                .collect()
+        } else {
+            self.fetch_charged::<GroupedCountRow>(sql, &settings, &mut meter)
                 .await?
                 .into_iter()
                 .map(GroupedCountRow::into_run)
-                .collect(),
+                .collect()
         })
     }
 

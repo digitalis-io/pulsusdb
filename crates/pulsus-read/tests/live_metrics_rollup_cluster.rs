@@ -9196,6 +9196,14 @@ async fn t_p4b_2_the_refusal_moves_with_the_charge() {
         if o.status != "ok" || charge == 0 {
             continue;
         }
+        // Every answer, at a statement cap or not, is the uncapped run's
+        // (main's, T-P4b-1).
+        let main = rec
+            .get(&p4b_key(db, id, org, None, None))
+            .map(|m| m.answer.as_str());
+        if main != Some(o.answer.as_str()) {
+            failures.push(format!("{k}: its answer is not the uncapped run's"));
+        }
         for (cap, want) in [
             (charge, "ok".to_string()),
             (
@@ -9206,7 +9214,8 @@ async fn t_p4b_2_the_refusal_moves_with_the_charge() {
             seen += 1;
             let ck = p4b_key(db, id, org, scap, Some(cap));
             match rec.get(&ck) {
-                Some(c) if c.status == want && (want != "ok" || c.answer == o.answer) => {}
+                Some(c)
+                    if c.status == want && (want != "ok" || Some(c.answer.as_str()) == main) => {}
                 Some(c) => failures.push(format!("{ck}: {}, want {want}", c.status)),
                 None => failures.push(format!("{ck}: not run")),
             }
@@ -10759,7 +10768,7 @@ async fn t_p4b_12_a_level_node_over_the_cap_declines_once() {
 /// rendered from the same inputs returns the same rows in the same order,
 /// `agg` by bits and flags. Several members (b3, b4, b13, bg): sent per
 /// point, main's answer at each step the run of the node's first grid
-/// point at or after it (bg: 1 every run). Every node
+/// point at or after it, which every such step has (bg: 1 every run). Every node
 /// re-renders from its inputs byte for byte, and its run rows are its
 /// charge.
 #[tokio::test(flavor = "multi_thread")]
@@ -10837,6 +10846,7 @@ async fn t_p4b_10_both_forms_answer_alike() {
                 .iter()
                 .find(|r| r.0 == 5 && i64::from(r.2) <= gi && gi <= i64::from(r.3))
             else {
+                failures.push(format!("{k}: main's step {t} has no run"));
                 continue;
             };
             matched += 1;

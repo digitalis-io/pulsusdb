@@ -235,15 +235,13 @@ const HIST_FLAG: u8 = 2;
 
 impl RunPolicy {
     fn of(op: GroupedOp) -> Self {
-        match op {
-            GroupedOp::Min | GroupedOp::Max => RunPolicy {
-                flags: true,
-                bitwise: true,
-            },
-            GroupedOp::Count | GroupedOp::Group => RunPolicy {
-                flags: false,
-                bitwise: false,
-            },
+        let bitwise = match op {
+            GroupedOp::Min | GroupedOp::Max => true,
+            GroupedOp::Count | GroupedOp::Group => false,
+        };
+        RunPolicy {
+            flags: op.carries_flags(),
+            bitwise,
         }
     }
 

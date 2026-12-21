@@ -298,22 +298,44 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
 
 /// P4b: a level data row's `Last` events as one array of `(time, value,
 /// stale, shard)`, one element an event of [`super::super::rollup::LAST_EVENTS`]
-/// that the row holds.
+/// that the row holds: its condition and time column are the event's own
+/// (`LastEvent::when`, `LastEvent::time`), as the routed decoder reads them.
 pub fn last_events() -> String {
-    use super::super::rollup::{FLAG_STALE_END, LAST_EVENTS, LastEvent};
+    use super::super::rollup::{LAST_EVENTS, LastEvent};
     let stale = pulsus_model::STALE_NAN_BITS;
     let parts: Vec<String> = LAST_EVENTS
         .iter()
-        .map(|e| match e {
-            LastEvent::Reading => format!(
-                "if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = {stale}), toUInt32(0))], [])"
-            ),
-            LastEvent::StaleEnd => format!(
-                "if(bitAnd(flags, {FLAG_STALE_END}) != 0, [(t_end, last, toUInt8(1), toUInt32(0))], [])"
-            ),
+        .map(|e| {
+            let when = level_when(e.when());
+            let time = level_time(e.time());
+            let is_stale = match e {
+                LastEvent::Reading => {
+                    format!("toUInt8(reinterpretAsUInt64(last) = {stale})")
+                }
+                LastEvent::StaleEnd => "toUInt8(1)".to_string(),
+            };
+            format!("if({when}, [({time}, last, {is_stale}, toUInt32(0))], [])")
         })
         .collect();
     format!("arrayConcat({})", parts.join(", "))
+}
+
+/// P4b: a level row's time column, by name.
+pub fn level_time(t: super::super::rollup::LevelTime) -> &'static str {
+    use super::super::rollup::LevelTime;
+    match t {
+        LevelTime::Last => "t_last",
+        LevelTime::End => "t_end",
+    }
+}
+
+/// P4b: the text of when a level row holds an event.
+pub fn level_when(w: super::super::rollup::LevelWhen) -> String {
+    use super::super::rollup::LevelWhen;
+    match w {
+        LevelWhen::Set(t) => format!("{} > 0", level_time(t)),
+        LevelWhen::Flag(bit) => format!("bitAnd(flags, {bit}) != 0"),
+    }
 }
 
 /// Issue #836: the expression naming a level row's shard: `_shard_num`

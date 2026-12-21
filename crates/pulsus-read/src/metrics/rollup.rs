@@ -970,7 +970,9 @@ pub const FLAG_NAN: u8 = 2;
 
 /// P4b: one event a level row gives its series under `Last`, in order: the
 /// one definition both the routed read's decoder (`level_points`) and the
-/// pushed level statement (`last_events_sql`) consume.
+/// pushed level statement (`render::routed::last_events`) consume. Each
+/// event's presence condition ([`LastEvent::when`]) and time column
+/// ([`LastEvent::time`]) are defined here once, as data both paths read.
 #[derive(Debug, Clone, Copy)]
 pub enum LastEvent {
     /// The bucket's last reading, at `t_last`, when the bucket has one.
@@ -979,23 +981,64 @@ pub enum LastEvent {
     StaleEnd,
 }
 
-/// P4b: `Last`'s events, in the order a series meets them; the statement's
-/// text of each is `render::routed::last_events`'.
+/// P4b: `Last`'s events, in the order a series meets them.
 pub const LAST_EVENTS: [LastEvent; 2] = [LastEvent::Reading, LastEvent::StaleEnd];
 
+/// P4b: a level row's time column an event reads (its text:
+/// `render::routed::level_time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelTime {
+    /// `t_last`: the bucket's last reading.
+    Last,
+    /// `t_end`: the bucket's end.
+    End,
+}
+
+impl LevelTime {
+    fn of(self, row: &LevelRow) -> i64 {
+        match self {
+            LevelTime::Last => row.t_last,
+            LevelTime::End => row.t_end,
+        }
+    }
+}
+
+/// P4b: when a level row holds an event: a time column is set, or a flag
+/// bit is (its text: `render::routed::level_when`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LevelWhen {
+    /// The column is above 0.
+    Set(LevelTime),
+    /// `flags` has this bit.
+    Flag(u8),
+}
+
+impl LevelWhen {
+    fn holds(self, row: &LevelRow) -> bool {
+        match self {
+            LevelWhen::Set(t) => t.of(row) > 0,
+            LevelWhen::Flag(bit) => row.flags & bit != 0,
+        }
+    }
+}
+
 impl LastEvent {
-    fn present(self, row: &LevelRow) -> bool {
+    /// When a row holds this event.
+    pub const fn when(self) -> LevelWhen {
         match self {
-            LastEvent::Reading => row.t_last > 0,
-            LastEvent::StaleEnd => row.flags & FLAG_STALE_END != 0,
+            LastEvent::Reading => LevelWhen::Set(LevelTime::Last),
+            LastEvent::StaleEnd => LevelWhen::Flag(FLAG_STALE_END),
         }
     }
-    fn time(self, row: &LevelRow) -> i64 {
+
+    /// The column this event's time is.
+    pub const fn time(self) -> LevelTime {
         match self {
-            LastEvent::Reading => row.t_last,
-            LastEvent::StaleEnd => row.t_end,
+            LastEvent::Reading => LevelTime::Last,
+            LastEvent::StaleEnd => LevelTime::End,
         }
     }
+
     fn value(self, row: &LevelRow) -> f64 {
         match self {
             LastEvent::Reading => row.last,
@@ -1012,8 +1055,8 @@ fn level_points(use_: RollupUse, row: &LevelRow, out: &mut Vec<Sample>) {
     match use_ {
         RollupUse::Last => {
             for e in LAST_EVENTS {
-                if e.present(row) {
-                    out.push(Sample::float(e.time(row), e.value(row)));
+                if e.when().holds(row) {
+                    out.push(Sample::float(e.time().of(row), e.value(row)));
                 }
             }
         }
@@ -1321,6 +1364,65 @@ mod tests {
              9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, \
              [(t_end, last, toUInt8(1), toUInt32(0))], []))"
         );
+    }
+
+    /// **T-P4b-3 (one definition)**: each `Last` event's condition and time
+    /// column are read from its definition on both paths. The decoder gives
+    /// a row's events exactly where `when()` holds, at `time()`'s column,
+    /// and the statement writes each event's element from the same two; a
+    /// path that picks either on its own fails here.
+    #[test]
+    fn t_p4b_3_both_paths_read_each_events_definition() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let defined: Vec<i64> = LAST_EVENTS
+                .iter()
+                .filter(|e| e.when().holds(&level))
+                .map(|e| e.time().of(&level))
+                .collect();
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let decoded: Vec<i64> = out.iter().map(|s| s.t_ms).collect();
+            let pinned: Vec<i64> = want.iter().map(|w| w.0).collect();
+            if decoded != defined || defined != pinned {
+                failures.push(format!(
+                    "{row:?}: decoded {decoded:?}, defined {defined:?}, pinned {pinned:?}"
+                ));
+            }
+        }
+        let text = crate::metrics::render::routed::last_events();
+        let body = text
+            .strip_prefix("arrayConcat(")
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or("");
+        let parts: Vec<&str> = body.split("], []), ").collect();
+        if parts.len() != LAST_EVENTS.len() {
+            failures.push(format!("{} elements in {text}", parts.len()));
+        }
+        for (e, part) in LAST_EVENTS.iter().zip(&parts) {
+            let head = format!(
+                "if({}, [({}, last, ",
+                crate::metrics::render::routed::level_when(e.when()),
+                crate::metrics::render::routed::level_time(e.time())
+            );
+            if !part.starts_with(&head) {
+                failures.push(format!("{e:?}: {part:?} does not open with {head:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
     }
 
     /// A UTC midnight: on every level's grid.

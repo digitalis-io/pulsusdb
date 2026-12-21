@@ -17,7 +17,7 @@ The read path hands the engine pseudo-samples built from the level's rows, in ti
 | `Counter` | `rate`, `increase` |
 | none | every other function: the selector reads raw |
 
-The points each level row gives (`level_points`, `crates/pulsus-read/src/metrics/rollup.rs:1007`; `counter`, `crates/pulsus-read/src/metrics/rollup.rs:1050`):
+The points each level row gives (`level_points`, `crates/pulsus-read/src/metrics/rollup.rs:1050`; `counter`, `crates/pulsus-read/src/metrics/rollup.rs:1050`):
 
 | `RollupUse` | points from one level row |
 |---|---|
