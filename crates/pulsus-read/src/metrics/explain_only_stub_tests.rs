@@ -6657,6 +6657,8 @@ mod shapes {
         Cached(Vec<Resident>),
         Cold(Reply),
         Level(Vec<Resident>),
+        /// A cold cache, with the level (T-P4b-5).
+        ColdLevel(Reply),
     }
 
     async fn engine(a: &StubServer, b: &StubServer, fixture: &Fixture) -> MetricsEngine {
@@ -6664,6 +6666,7 @@ mod shapes {
             Fixture::Cached(r) => (Some(r.clone()), false),
             Fixture::Level(r) => (Some(r.clone()), true),
             Fixture::Cold(_) => (None, false),
+            Fixture::ColdLevel(_) => (None, true),
         };
         let cache = match residents {
             Some(r) => cache(b, r).await,
@@ -6876,6 +6879,372 @@ mod shapes {
             }
         }
         assert!(failures.is_empty(), "T4-1:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-5 (allocations)**: `choose` copies a lookup's text only for
+    /// the raw instant push that reads it (`LookupPush`), as the base did;
+    /// a plain or routed read of a lookup, and a listed read, allocate
+    /// nothing in it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p4b_5_choose_copies_a_lookup_only_for_its_push() {
+        use super::super::shape::ChoiceCount;
+        use ShapeKind::*;
+        let cases = [
+            ("m", Fixture::Cached(d()), hour(), (Plain, false, 0)),
+            (
+                r#"m{job="x"}"#,
+                Fixture::Cold(lookup_n(257)),
+                hour(),
+                (Plain, true, 0),
+            ),
+            (
+                r#"rate(m{job="x"}[12m])"#,
+                Fixture::ColdLevel(lookup_n(257)),
+                four_hours(),
+                (Routed, true, 0),
+            ),
+            (
+                r#"count by (i) (m{job="x"})"#,
+                Fixture::Cold(lookup_n(257)),
+                hour(),
+                (LookupPush, true, 1),
+            ),
+            // The level arm's push costs what the raw arm's costs.
+            (
+                "max by (i) (m)",
+                Fixture::Cached(d()),
+                four_hours(),
+                (Instant, false, 3219),
+            ),
+            (
+                "max by (i) (m)",
+                Fixture::Level(d()),
+                four_hours(),
+                (LevelInstant, false, 3219),
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (q, fixture, p, (kind, lookup, allocations)) in cases {
+            let stub = match &fixture {
+                Fixture::Cold(reply) | Fixture::ColdLevel(reply) => {
+                    Mode::Script(vec![reply.clone()])
+                }
+                _ => Mode::Code(60),
+            };
+            let a = StubServer::start(stub);
+            let b = StubServer::start(Mode::Code(60));
+            let e = engine(&a, &b, &fixture).await;
+            let expr = pulsus_promql::parse(q).expect("parses");
+            let want = vec![ChoiceCount {
+                kind,
+                declined: None,
+                lookup,
+                allocations,
+            }];
+            match e.shape_allocations_for(&tenant(), &expr, &p).await {
+                Ok(got) if got == want => {}
+                other => failures.push(format!("{q}: {other:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-5**: `choose` for a grouped instant read's selector: a level
+    /// arm over the cache's list on a range grid is the level node; the raw
+    /// arm over a list is the raw push; a level arm over a lookup, and a
+    /// level arm on a one-point grid, keep the routed read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p4b_5_a_level_list_on_a_range_grid_is_the_level_node() {
+        use ShapeKind::*;
+        let cases = [
+            (
+                "max by (i) (m)",
+                Fixture::Level(d()),
+                four_hours(),
+                LevelInstant,
+            ),
+            (
+                "max by (i) (m)",
+                Fixture::Cached(d()),
+                four_hours(),
+                Instant,
+            ),
+            (
+                r#"count by (i) (m{job="x"})"#,
+                Fixture::ColdLevel(lookup_n(257)),
+                four_hours(),
+                Routed,
+            ),
+            (
+                "count by (i) (m)",
+                Fixture::Level(d()),
+                at(ROUTED_END),
+                Routed,
+            ),
+        ];
+        let mut failures = Vec::new();
+        for (q, fixture, p, kind) in cases {
+            let stub = match &fixture {
+                Fixture::Cold(reply) | Fixture::ColdLevel(reply) => {
+                    Mode::Script(vec![reply.clone()])
+                }
+                _ => Mode::Code(60),
+            };
+            let a = StubServer::start(stub);
+            let b = StubServer::start(Mode::Code(60));
+            let e = engine(&a, &b, &fixture).await;
+            let expr = pulsus_promql::parse(q).expect("parses");
+            let want = vec![(kind, None)];
+            match e.shapes_for(&tenant(), &expr, &p).await {
+                Ok(got) if got == want => {}
+                other => failures.push(format!("{q} {p:?}: {other:?}, want {want:?}")),
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-5:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-6**: explain-only over a level-routed list, both tenants: a
+    /// grouped instant read (b13's `max by (job)`, b9's `count`) lists the
+    /// level node, staged after its `rollup_route` as `grouped_fetch`, with
+    /// the three lag settings, and leaves `node 0` undetermined; a list of
+    /// no series (b7e's) declines `NoSeriesListed` and lists the routed
+    /// read, `selector 0` undetermined.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p4b_6_explain_only_lists_the_level_node() {
+        let lag = [
+            "fallback_to_stale_replicas_for_distributed_queries=1",
+            "max_replica_delay_for_distributed_queries=5",
+            "prefer_localhost_replica=1",
+        ];
+        let mut failures = Vec::new();
+        for org in [None, Some("t2")] {
+            let header = org.map(http::HeaderValue::from_static);
+            let t = Tenant::from_header(header.as_ref(), false).expect("a tenant");
+            for (q, node) in [
+                ("max by (job) (m)", true),
+                ("count(m)", true),
+                (r#"count(m{i="nope"}) or vector(1)"#, false),
+            ] {
+                let head = format!("{q} {org:?}");
+                let a = StubServer::start(Mode::Code(60));
+                let b = StubServer::start(Mode::Code(60));
+                let mut config = cache_config();
+                config.cache_max_series = 1_000;
+                let cache = Arc::new(LabelCache::new(stub_client(&[&b]).await, config));
+                let mut index = LabelIndex::default();
+                for (k, (name, labels)) in d().into_iter().enumerate() {
+                    index.apply(
+                        Fingerprint::from_raw(FP + 60_000 + k as u128),
+                        name,
+                        T - HOUR,
+                        0,
+                        || {
+                            LabelSet::from_normalized(
+                                labels.iter().map(|(k, v)| (k.to_string(), v.clone())),
+                            )
+                            .0
+                        },
+                    );
+                }
+                index.sweep_time_ms = T;
+                index.covered_from_ms = T - 24 * HOUR;
+                index.generation = 1;
+                *cache.tenant_cache(&t).write_index() = index;
+                let e = MetricsEngine::new(stub_client(&[&a]).await, cache, metrics_config())
+                    .with_rollup_levels(level())
+                    .explain_only();
+                let expr = pulsus_promql::parse(q).expect("parses");
+                let got = match e
+                    .query_explain_only(&t, &expr, &four_hours(), None, false)
+                    .await
+                {
+                    Ok(got) => got,
+                    Err(err) => {
+                        failures.push(format!("{head}: {err:?}"));
+                        continue;
+                    }
+                };
+                let names: Vec<&str> = got.explain.stages.iter().map(|s| s.name).collect();
+                let u = &got.explain.undetermined;
+                if !a.recorded().is_empty() {
+                    failures.push(format!("{head}: {} statements sent", a.recorded().len()));
+                }
+                if node {
+                    let route = names.iter().position(|n| *n == "rollup_route");
+                    let fetch =
+                        got.explain.stages.iter().position(|s| {
+                            s.name == "grouped_fetch" && s.sql.contains("AS gi_start")
+                        });
+                    let ok = matches!((route, fetch), (Some(r), Some(f)) if f == r + 1)
+                        && !names.contains(&"rollup_piece")
+                        && u.len() == 1
+                        && u[0].starts_with("node 0: ")
+                        && got.statements.len() == 1
+                        && fetch
+                            .is_some_and(|f| got.explain.stages[f].sql == got.statements[0].sql);
+                    if !ok {
+                        failures.push(format!("{head}: stages {names:?}, undetermined {u:?}"));
+                    }
+                } else {
+                    let declined = got.explain.stages.iter().any(|s| {
+                        s.name == "pushed_aggregate" && s.sql == "declined: NoSeriesListed"
+                    });
+                    let ok = declined
+                        && names.contains(&"rollup_piece")
+                        && u.len() == 1
+                        && u[0].starts_with("selector 0: ")
+                        && got.statements.len() == 1;
+                    if !ok {
+                        failures.push(format!("{head}: stages {names:?}, undetermined {u:?}"));
+                    }
+                }
+                for w in &got.statements {
+                    let mut set: Vec<String> = w
+                        .params
+                        .iter()
+                        .filter(|(k, _)| lag.iter().any(|l| l.starts_with(&format!("{k}="))))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    set.sort();
+                    if set != lag {
+                        failures.push(format!("{head}: settings {set:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-6:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-4 (c)**: past what explain-only reaches, C21's sequence on
+    /// the stub: two level nodes (`m`'s and `n`'s), one of which counts a
+    /// native histogram and declines, its routed read, then the kept node's
+    /// raw re-read by its list. Each carries the three lag settings with the
+    /// config's values (the query log records only the delay).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn t_p4b_4_the_node_and_its_reread_keep_the_lag_settings() {
+        let header = vec![
+            ("arm", "UInt8"),
+            ("gid", "UInt32"),
+            ("gi_start", "UInt32"),
+            ("gi_end", "UInt32"),
+            ("agg", "Float64"),
+            ("flags", "UInt8"),
+            ("t", "Int64"),
+        ];
+        let row = |arm: u8, agg: f64, t: i64| {
+            let mut v = vec![arm];
+            for x in [0u32, 0, 0] {
+                v.extend_from_slice(&x.to_le_bytes());
+            }
+            v.extend_from_slice(&agg.to_le_bytes());
+            v.push(0);
+            v.extend_from_slice(&t.to_le_bytes());
+            v
+        };
+        let hist: &'static str = Box::leak(
+            format!("Array({})", super::super::render::routed::HIST_TUPLE).into_boxed_str(),
+        );
+        let routed = vec![
+            ("arm", "UInt8"),
+            ("fingerprint", "UInt128"),
+            ("t", "Int64"),
+            ("t_last", "Int64"),
+            ("last", "Float64"),
+            ("min", "Float64"),
+            ("max", "Float64"),
+            ("sum", "Float64"),
+            ("count", "UInt32"),
+            ("inc", "Float64"),
+            ("flags", "UInt8"),
+            ("h", hist),
+            ("labels", "String"),
+            ("shard", "UInt32"),
+        ];
+        // Whichever node is answered first is kept; the other declines.
+        let kept = Reply::Rows(
+            header.clone(),
+            [row(0, ROUTED_END as f64, 0), row(4, 0.0, 0)].concat(),
+        );
+        let declined = Reply::Rows(header, row(4, 0.0, 5));
+        // The declined node's routed read counts the histogram too (its
+        // `hist_n` row), so it reads raw itself.
+        let mut hist_n = vec![4u8];
+        hist_n.extend_from_slice(&0u128.to_le_bytes());
+        hist_n.extend_from_slice(&5i64.to_le_bytes());
+        hist_n.extend_from_slice(&0i64.to_le_bytes());
+        for _ in 0..4 {
+            hist_n.extend_from_slice(&0f64.to_le_bytes());
+        }
+        hist_n.extend_from_slice(&0u32.to_le_bytes());
+        hist_n.extend_from_slice(&0f64.to_le_bytes());
+        hist_n.extend_from_slice(&[0, 0, 0]);
+        hist_n.extend_from_slice(&0u32.to_le_bytes());
+        let a = StubServer::start(Mode::Script(vec![
+            kept,
+            declined,
+            Reply::Rows(routed.clone(), hist_n),
+            Reply::Empty(routed),
+        ]));
+        let b = StubServer::start(Mode::Code(60));
+        let e = engine(&a, &b, &Fixture::Level(d())).await;
+        let expr = pulsus_promql::parse("max by (job) (m) or count(n)").expect("parses");
+        let got = e.query(&tenant(), &expr, &four_hours()).await;
+        let sent: Vec<(String, Vec<String>)> = a
+            .recorded()
+            .into_iter()
+            .map(|r| {
+                let mut set: Vec<String> = r
+                    .url_pairs()
+                    .into_iter()
+                    .filter(|(k, _)| {
+                        [
+                            "max_replica_delay_for_distributed_queries",
+                            "fallback_to_stale_replicas_for_distributed_queries",
+                            "prefer_localhost_replica",
+                        ]
+                        .contains(&k.as_str())
+                    })
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                set.sort();
+                (r.text(), set)
+            })
+            .collect();
+        let kind = |sql: &str| {
+            if sql.contains("AS gi_start") && sql.contains(") AS arm") {
+                "node"
+            } else if sql.contains(") AS hist_n") && sql.contains("metric_samples_720s") {
+                "routed list"
+            } else if sql.starts_with("SELECT arm, fingerprint, t, t_last") {
+                "re-read list"
+            } else {
+                "other"
+            }
+        };
+        let kinds: Vec<&str> = sent.iter().map(|(q, _)| kind(q)).collect();
+        let lag = [
+            "fallback_to_stale_replicas_for_distributed_queries=1",
+            "max_replica_delay_for_distributed_queries=5",
+            "prefer_localhost_replica=1",
+        ];
+        let mut failures = Vec::new();
+        if let Err(err) = &got {
+            failures.push(format!("the query: {err:?}"));
+        }
+        let mut tail = kinds.get(2..).unwrap_or_default().to_vec();
+        tail.sort_unstable();
+        if kinds.len() != 4
+            || kinds[..2] != ["node", "node"]
+            || tail != ["re-read list", "routed list"]
+        {
+            failures.push(format!("sent {kinds:?}"));
+        }
+        for (q, set) in &sent {
+            if set != &lag {
+                failures.push(format!("{}: {set:?}", kind(q)));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-4 (c):\n{}", failures.join("\n"));
     }
 
     /// **T4-7**: a raw range whose naming lists no series sends nothing: no

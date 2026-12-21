@@ -1844,6 +1844,26 @@ impl MetricsEngine {
                     scope,
                     shards,
                 ),
+                // P4b: a grouped instant node over a level-routed list.
+                Shape::LevelInstant {
+                    node,
+                    push,
+                    route,
+                    series,
+                } => self.stage_level_instant(
+                    cq,
+                    sel,
+                    node.self_pos,
+                    push,
+                    route,
+                    series,
+                    (lower_excl, upper_incl),
+                    &plan_params,
+                    explain.as_deref_mut(),
+                    scope,
+                    shards,
+                    &mut pending,
+                ),
                 // Issue #579 part 4: a range node's level side is staged
                 // now; the node then reads the levels and the raw samples.
                 Shape::LevelRange {
@@ -2598,6 +2618,39 @@ impl MetricsEngine {
             sql,
         });
         true
+    }
+
+    /// P4b, tests first: a grouped instant node over a level-routed
+    /// selector's list. A stub: the selector's routed read, as
+    /// `Shape::Routed` builds it.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_level_instant(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        self_pos: usize,
+        push: super::grouped::GroupedPush,
+        route: &super::rollup::Route,
+        series: super::series::SelectorSeries<'_>,
+        window: (i64, i64),
+        p: &pulsus_promql::PlanParams,
+        explain: Option<&mut PlanExplain>,
+        scope: &HistScope,
+        shards: u32,
+        pending: &mut Vec<PendingPush>,
+    ) -> SelectorFetchPlan {
+        let _ = (self_pos, push, pending);
+        self.rollup_fetch_plan(
+            cq,
+            sel,
+            route.clone(),
+            rollup_series(series.into_naming()),
+            window,
+            p,
+            explain,
+            scope,
+            shards,
+        )
     }
 
     /// Issue #85 (M6-08c): a name-less selector's groups read in ONE flat
@@ -3564,7 +3617,7 @@ impl MetricsEngine {
         // P4c: the count stands in for `max_ast_elements`, which counts a
         // literal list as one element; a node of listed level sides on a
         // range grid is not counted (its fit is the text cap's).
-        let counted = !(reads_built_point(&node) && lists.iter().all(Option::is_some));
+        let counted = !(reads_built_point(grid) && lists.iter().all(Option::is_some));
         if counted
             && listed_large
             && counted_series.is_none_or(|n| {
@@ -3578,7 +3631,7 @@ impl MetricsEngine {
         // P3-cut: with a level side on a grid that reads its built point,
         // the least window start of those sides, the node's point when its
         // scan sees no run row.
-        let level_lo = reads_built_point(&node)
+        let level_lo = reads_built_point(grid)
             .then(|| {
                 sides
                     .iter()
@@ -3714,7 +3767,7 @@ impl MetricsEngine {
         others_offered: bool,
         scope: &HistScope,
     ) -> Option<(Statement, String)> {
-        if others_offered || !reads_built_point(node) {
+        if others_offered || !reads_built_point(node.grid()) {
             return None;
         }
         let forms: Vec<super::render::names::SideForm> = node
@@ -3805,7 +3858,7 @@ impl MetricsEngine {
                             served: (l.window.0, grid_end.min(l.window.1)),
                             // Issue #836: on a range grid, no step after the
                             // side's built point.
-                            built: reads_built_point(node).then(|| {
+                            built: reads_built_point(node.grid()).then(|| {
                                 super::render::grouped::BuiltCut {
                                     shard: render::routed::shard_expr(self.config.distributed),
                                     shards: l.shards,
@@ -5936,8 +5989,8 @@ pub(super) struct LevelSide {
 /// built point: a grid of more than one point. A one-point grid (an instant
 /// query's, or a one-point range request) keeps main's statement and
 /// reports none. The one owner of that decision.
-fn reads_built_point(node: &NodePlan<'_>) -> bool {
-    node.grid().points > 1
+pub(super) fn reads_built_point(grid: super::grouped::Grid) -> bool {
+    grid.points > 1
 }
 
 /// One side of a [`NodePlan`], in side order.

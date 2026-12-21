@@ -534,6 +534,40 @@ fn per_series_body(samples: &str, op: GroupedOp, upper_incl_ms: i64) -> String {
     )
 }
 
+/// P4b, tests first: a grouped instant node over a level-routed selector
+/// on a range grid, one statement. A stub: no text yet.
+#[allow(clippy::too_many_arguments)]
+pub fn level_runs_fetch(
+    tenant: &Tenant,
+    level_table: &str,
+    hist_samples_table: &str,
+    shard: &str,
+    shards: u32,
+    hist_parts: &str,
+    fps: &[FpLiteral],
+    gids: &[u32],
+    grid: Grid,
+    window: (i64, i64),
+    op: GroupedOp,
+    form: RunForm,
+) -> String {
+    let _ = (
+        tenant,
+        level_table,
+        hist_samples_table,
+        shard,
+        shards,
+        hist_parts,
+        fps,
+        gids,
+        grid,
+        window,
+        op,
+        form,
+    );
+    String::new()
+}
+
 /// Issue #904 part 6: a shape-B node over a selector with no metric name as
 /// one statement: statement R (`r_sql`) as a scalar subquery supplies the
 /// members and their group keys, and the runs are read under the series
@@ -3081,6 +3115,150 @@ mod tests {
     fn the_stale_literal_is_the_models_stale_marker() {
         assert_eq!(STALE_NAN_DECIMAL, pulsus_model::STALE_NAN_BITS);
         assert!(sql(GroupedOp::Max).contains("= 9218868437227405314 AS stale"));
+    }
+
+    /// The base's figures (881f2e7d; 313b5279's are the same): allocations,
+    /// peak bytes, length.
+    const BASE_P4B_13: [(&str, u64, i64, usize); 4] = [
+        ("max per-point", 40, 10209, 2729),
+        ("count per-point", 35, 8645, 2338),
+        ("max per-series", 36, 9331, 2541),
+        ("count per-series", 30, 9181, 2466),
+    ];
+
+    /// **T-P4b-13**: the raw grouped statements allocate as the base's:
+    /// the allocation count and the peak bytes `grouped_fetch` holds while
+    /// it writes each form (P4b's shared shapes write into the statement,
+    /// copying no fragment).
+    #[test]
+    fn t_p4b_13_raw_grouped_statements_allocate_as_the_base() {
+        use crate::metrics::promql_recent::tests::alloc_meter;
+        let cases = [
+            ("max per-point", GroupedOp::Max, RunForm::PerPoint),
+            ("count per-point", GroupedOp::Count, RunForm::PerPoint),
+            ("max per-series", GroupedOp::Max, RunForm::PerSeries),
+            ("count per-series", GroupedOp::Count, RunForm::PerSeries),
+        ];
+        let mut got = Vec::new();
+        for (name, op, form) in cases {
+            let fps = [
+                Fingerprint::from_raw(101).sql_literal(),
+                Fingerprint::from_raw(205).sql_literal(),
+                Fingerprint::from_raw(990).sql_literal(),
+            ];
+            let t = no_tenant();
+            alloc_meter::watch();
+            let s = grouped_fetch(
+                &t,
+                "metric_samples",
+                "metric_hist_samples",
+                &fps,
+                &[0, 1, 0],
+                grid(),
+                1_782_906_900_000,
+                1_782_910_800_000,
+                op,
+                form,
+            );
+            let count = alloc_meter::count();
+            let peak = alloc_meter::stop();
+            got.push((name, count, peak, s.len()));
+        }
+        eprintln!("T-P4b-13 {got:?}");
+        let over: Vec<_> = got
+            .iter()
+            .zip(BASE_P4B_13.iter())
+            .filter(|(g, b)| g.0 != b.0 || g.1 > b.1 || g.2 > b.2 || g.3 != b.3)
+            .collect();
+        assert!(over.is_empty(), "T-P4b-13: above the base: {over:?}");
+    }
+
+    /// A level node's statement for four members over a 60 s level: `b1`'s
+    /// layout (`gids` one a member, per series) or `b13`'s (one group, per
+    /// point).
+    fn p4b_level(op: GroupedOp, gids: &[u32], form: RunForm) -> String {
+        let fps: Vec<FpLiteral> = [11u128, 12, 13, 14]
+            .iter()
+            .map(|n| Fingerprint::from_raw(*n).sql_literal())
+            .collect();
+        level_runs_fetch(
+            &no_tenant(),
+            "metric_samples_60s_dist",
+            "metric_hist_samples_dist",
+            "_shard_num",
+            2,
+            "fingerprint IN ('11') AND unix_milli > 5 AND unix_milli <= 9",
+            &fps,
+            gids,
+            Grid {
+                start_ms: 1_782_907_260_000,
+                step_ms: 60_000,
+                points: 240,
+                lookback_ms: 300_000,
+            },
+            (1_782_906_900_000, 1_782_921_600_000),
+            op,
+            form,
+        )
+    }
+
+    /// **T-P4b-11 (b)**: the level node's value, run-start and row-bound
+    /// texts are the raw statements': `max`'s value and run start as the
+    /// raw per-point statement writes them (its layout aside), the level
+    /// rows and markers as the routed read bounds them.
+    #[test]
+    fn t_p4b_11_the_level_node_writes_the_shared_texts() {
+        let value = "if(countIf(NOT is_hist AND NOT isNaN(v)) = 0, argMaxIf(v, transform(fingerprint, \
+                     fps, arrayEnumerate(fps), toUInt32(0)), NOT is_hist)SEP\
+                     maxIf(v, NOT is_hist AND NOT isNaN(v)))";
+        let start = "toUInt8(LEADgi != lagInFrame(gi) OVER w + 1SEPOR reinterpretAsUInt64(agg) != \
+                     reinterpretAsUInt64(lagInFrame(agg) OVER w)SEPOR flags != lagInFrame(flags) \
+                     OVER w) AS is_new";
+        let rows = "WHERE kind = 0 AND org_id = '' AND t_end > 1782906900000 AND \
+                    t_end <= 1782921600000 AND fingerprint IN (fps) AND hist_n = 0";
+        let markers = "OR kind = 1 AND org_id = '' AND fingerprint = 0 AND \
+                       t_end > 1782906900000 AND t_last < 1782921600000 AND hist_n = 0";
+        let raw = sql(GroupedOp::Max);
+        let level = p4b_level(GroupedOp::Max, &[0, 0, 0, 0], RunForm::PerPoint);
+        let series = p4b_level(GroupedOp::Max, &[0, 1, 2, 3], RunForm::PerSeries);
+        let mut failures = Vec::new();
+        let raw_layout = ",\n           ";
+        let raw_start = "\n              ";
+        for (what, text, needle) in [
+            ("raw value", &raw, value.replace("SEP", raw_layout)),
+            ("level value", &level, value.replace("SEP", ", ")),
+            (
+                "raw run start",
+                &raw,
+                start.replace("LEAD", "").replace("SEP", raw_start),
+            ),
+            (
+                "level run start",
+                &level,
+                start.replace("LEAD", "gi = grid_n OR ").replace("SEP", " "),
+            ),
+            ("per-point rows", &level, rows.to_string()),
+            ("per-point markers", &level, markers.to_string()),
+            ("per-series rows", &series, rows.to_string()),
+            ("per-series markers", &series, markers.to_string()),
+        ] {
+            if !text.contains(&needle) {
+                failures.push(format!("{what}: no {needle:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-11:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-10 (text)**: one member a group reads per series: no
+    /// per-point `range(`, one `GROUP BY gid, c`; several, per point.
+    #[test]
+    fn t_p4b_10_one_member_a_group_reads_per_series() {
+        let series = p4b_level(GroupedOp::Max, &[0, 1, 2, 3], RunForm::PerSeries);
+        let point = p4b_level(GroupedOp::Max, &[0, 0, 0, 0], RunForm::PerPoint);
+        assert!(!series.contains("range("), "per series: {series}");
+        assert_eq!(series.matches("GROUP BY gid, c").count(), 1, "{series}");
+        assert!(point.contains("range("), "per point: {point}");
+        assert!(!point.contains("GROUP BY gid, c"), "{point}");
     }
 
     /// The whole statement, byte for byte, once — so a change to any

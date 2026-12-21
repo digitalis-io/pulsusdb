@@ -1200,6 +1200,83 @@ mod tests {
         assert_eq!(slot.failures(), 1);
     }
 
+    /// T-P4b-3's level rows `(t_end, t_last, last bits, flags)`: `flags` 0,
+    /// 1, 2 and 3, `t_last` 0, and a reading that is a stale marker; the
+    /// cluster suite sends the same rows through `last_events()`.
+    pub(crate) const P4B_3_ROWS: [(i64, i64, u64, u8); 7] = [
+        (60_000, 45_000, 0x3ff8_0000_0000_0000, 0),
+        (120_000, 105_000, 0x4004_0000_0000_0000, 1),
+        (180_000, 165_000, 0x7ff8_0000_0000_0001, 2),
+        (240_000, 225_000, 0x7ff8_0000_0000_0001, 3),
+        (300_000, 0, 0, 1),
+        (360_000, 0, 0, 0),
+        (420_000, 405_000, STALE_NAN_BITS, 0),
+    ];
+
+    /// T-P4b-3: each row's `Last` events `(time, value bits, stale)`, in
+    /// order: the reading at `t_last` when `t_last > 0` (stale iff its bits
+    /// are the stale marker), then a stale event at `t_end` when `flags & 1`.
+    pub(crate) const P4B_3_EVENTS: [&[(i64, u64, bool)]; 7] = [
+        &[(45_000, 0x3ff8_0000_0000_0000, false)],
+        &[
+            (105_000, 0x4004_0000_0000_0000, false),
+            (120_000, STALE_NAN_BITS, true),
+        ],
+        &[(165_000, 0x7ff8_0000_0000_0001, false)],
+        &[
+            (225_000, 0x7ff8_0000_0000_0001, false),
+            (240_000, STALE_NAN_BITS, true),
+        ],
+        &[(300_000, STALE_NAN_BITS, true)],
+        &[],
+        &[(405_000, STALE_NAN_BITS, true)],
+    ];
+
+    /// **T-P4b-3**: `level_points(Last)` gives each row's events as
+    /// [`P4B_3_EVENTS`] holds them: the same times, the value bits on value
+    /// rows, the stale events.
+    #[test]
+    fn t_p4b_3_last_gives_each_rows_events() {
+        let mut failures = Vec::new();
+        for (row, want) in P4B_3_ROWS.iter().zip(P4B_3_EVENTS) {
+            let (t_end, t_last, bits, flags) = *row;
+            let level = LevelRow {
+                fingerprint: Fingerprint::from_raw(7),
+                t_end,
+                t_last,
+                last: f64::from_bits(bits),
+                min: 0.0,
+                max: 0.0,
+                sum: 0.0,
+                count: 1,
+                inc: 0.0,
+                flags,
+            };
+            let mut out = Vec::new();
+            level_points(RollupUse::Last, &level, &mut out);
+            let got: Vec<(i64, u64, bool)> = out
+                .iter()
+                .map(|s| (s.t_ms, s.v.to_bits(), s.v.to_bits() == STALE_NAN_BITS))
+                .collect();
+            if got != want {
+                failures.push(format!("{row:?}: {got:x?}, want {want:x?}"));
+            }
+        }
+        assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P4b-3**: the statement's text of `Last`'s events, one element an
+    /// event of `LAST_EVENTS`, as plan-P4b §2 writes it.
+    #[test]
+    fn t_p4b_3_last_events_text() {
+        assert_eq!(
+            crate::metrics::render::routed::last_events(),
+            "arrayConcat(if(t_last > 0, [(t_last, last, toUInt8(reinterpretAsUInt64(last) = \
+             9218868437227405314), toUInt32(0))], []), if(bitAnd(flags, 1) != 0, \
+             [(t_end, last, toUInt8(1), toUInt32(0))], []))"
+        );
+    }
+
     /// A UTC midnight: on every level's grid.
     const BASE: i64 = 1_788_825_600_000;
     const MIN: i64 = 60_000;

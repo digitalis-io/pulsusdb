@@ -983,7 +983,7 @@ pub(crate) mod tests {
     /// #989 step P4a: statement R's charge rule carries no point count.
     const POINT_LINES: &[&str] = &[
         // P3-cut: the one owner of a node's built-point decision.
-        "metrics/exec.rs: node.grid().points > 1",
+        "metrics/exec.rs: grid.points > 1",
         "metrics/exec.rs: let grid_end = grid.start_ms + (i64::from(grid.points) - 1) * grid.step_ms;",
         "metrics/exec.rs: n.max(1).saturating_mul(grid.points as usize)",
     ];

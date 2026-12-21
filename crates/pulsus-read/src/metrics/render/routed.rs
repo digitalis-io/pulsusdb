@@ -295,6 +295,12 @@ ORDER BY arm, fingerprint, t, reinterpretAsUInt64(last)",
     ))
 }
 
+/// P4b, tests first: a level data row's `Last` events as one array of
+/// `(time, value, stale, shard)`. A stub: no text yet.
+pub fn last_events() -> String {
+    String::new()
+}
+
 /// Issue #836: the expression naming a level row's shard: `_shard_num`
 /// over the distributed tables, else `1`.
 pub(in crate::metrics) fn shard_expr(distributed: bool) -> &'static str {

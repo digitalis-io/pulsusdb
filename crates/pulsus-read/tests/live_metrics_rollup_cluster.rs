@@ -7867,3 +7867,2990 @@ async fn t_p4a2_3_the_lookup_has_no_series_cap() {
     }
     assert!(failures.is_empty(), "T-P4a2-3:\n{}", failures.join("\n"));
 }
+
+// ===== P4b (plan-P4b): a grouped query over a level-routed selector =====
+
+/// plan-P4b §4's `gs`, both tenants (`t2` other values): four series
+/// `{i="a"…"d", job="x"}` every 15 s for 6 h; `b` has a 3-minute and a
+/// 20-minute gap, `c` a stale marker then 10 minutes empty, `d` 30 minutes
+/// of NaN.
+async fn p4b_land(f: &Fixture) {
+    let n = 6 * HOUR / CC_SCRAPE;
+    for (t, org) in CC_TENANTS.iter().enumerate() {
+        let k = if t == 0 { 13 } else { 17 };
+        for (s, i) in ["a", "b", "c", "d"].iter().enumerate() {
+            let labels = format!(r#"{{"i":"{i}","job":"x"}}"#);
+            exec(
+                &f.shard1,
+                &cc_register(org, "gs", s, &labels, 0, f.lo + CC_SCRAPE, f.hi),
+            )
+            .await;
+            exec(
+                &f.shard1,
+                &format!(
+                    "INSERT INTO metric_landing_dist (org_id, received_ms, kind, metric_name, fingerprint, unix_milli, value) \
+                     {CC_DIST}SELECT '{org}', toInt64(toUnixTimestamp64Milli(now64(3))), 0, 'gs', {fp}, \
+                            toInt64({lo}) + toInt64(n) * {CC_SCRAPE}, \
+                            multiIf(s = 2 AND n = 1160, reinterpretAsFloat64(toUInt64({stale})), \
+                                    s = 3 AND n >= 1240 AND n < 1360, nan, toFloat64(({k} * n + s) % 50)) \
+                     FROM (SELECT number AS n, {s} AS s FROM numbers(1, {n})) \
+                     WHERE NOT (s = 1 AND ((n >= 840 AND n < 852) OR (n >= 1024 AND n < 1104))) \
+                       AND NOT (s = 2 AND n > 1160 AND n < 1200)",
+                    fp = cc_fp("gs", s),
+                    lo = f.lo,
+                    stale = pulsus_model::STALE_NAN_BITS,
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// The 60 s level built to `until`, then the 720 s level, on both shards.
+async fn p4b_levels_to(f: &Fixture, until: i64) {
+    build_level_to(f, until).await;
+    for node in [&f.shard1, &f.shard2] {
+        until_idle_on(node, &f.db, 720).await;
+    }
+    for r in [60, 720] {
+        exec(
+            &f.shard1b,
+            &format!("SYSTEM SYNC REPLICA {}.metric_samples_{r}s", f.db),
+        )
+        .await;
+    }
+}
+
+/// One plan-P4b §4 request: its id, query, grid, whether it reads the short
+/// cache, and the databases it runs on.
+struct P4bCase {
+    id: &'static str,
+    q: &'static str,
+    p: MetricQueryParams,
+    short: bool,
+    full: bool,
+    cut: bool,
+}
+
+/// The two databases' names, as keys.
+const P4B_DBS: [&str; 2] = ["full", "cut"];
+
+/// plan-P4b §4's requests, by the sweep's ids.
+fn p4b_cases(a: i64) -> Vec<P4bCase> {
+    let c = |id, q, p, short, full, cut| P4bCase {
+        id,
+        q,
+        p,
+        short,
+        full,
+        cut,
+    };
+    let four_h = || cc_range(a, 4 * HOUR, MIN);
+    let four_h_off = || MetricQueryParams {
+        start_ms: a - 4 * HOUR + 20_000,
+        end_ms: a,
+        step_ms: 30_000,
+        peer_view: None,
+    };
+    let two_d = || cc_range(a, 48 * HOUR, 12 * MIN);
+    let two_d_off = || cc_range(a, 48 * HOUR, 5 * MIN);
+    let b10 = "max by (job) (gs) or count(h)";
+    vec![
+        c("b1", "max by (i) (gs)", four_h(), false, true, true),
+        c("b2", "max by (i) (gs)", four_h_off(), false, true, true),
+        c(
+            "b3",
+            "count by (job) (gs)",
+            four_h_off(),
+            false,
+            true,
+            false,
+        ),
+        c("b4", "min by (job) (gs)", two_d(), false, true, false),
+        c("b5", "max by (i) (gs)", two_d_off(), false, true, true),
+        c("b6", "group by (i) (gs)", two_d_off(), false, true, false),
+        c("b7", "count(gs)", four_h(), true, true, false),
+        c(
+            "b8",
+            "max by (i) (gs) + on(i) g",
+            four_h_off(),
+            false,
+            true,
+            true,
+        ),
+        c("b9", "count(h)", four_h(), false, true, false),
+        c("b10", b10, four_h(), false, true, false),
+        c("b11", "max by (job) (gs)", cc_instant(a), false, true, true),
+        c(
+            "b12",
+            "max by (i) (gs) or vector(1)",
+            four_h_off(),
+            false,
+            true,
+            true,
+        ),
+        c("b13", "max by (job) (gs)", two_d_off(), false, true, true),
+        c(
+            "b14",
+            r#"max by (i) (gs) + on(i) {__name__=~"g",job="x"}"#,
+            four_h(),
+            false,
+            true,
+            true,
+        ),
+        c("b15", b10, two_d_off(), false, true, false),
+        c("b10s", b10, four_h(), true, true, false),
+        c(
+            "b7e",
+            r#"count(gs{i="nope"}) or vector(1)"#,
+            four_h_off(),
+            false,
+            true,
+            true,
+        ),
+        c(
+            "b16",
+            "max by (i) (w_total)",
+            two_d_off(),
+            false,
+            true,
+            false,
+        ),
+        c("b17", "count by (i) (gs)", four_h_off(), false, true, true),
+        c("b18", "min by (i) (gs)", two_d(), false, true, true),
+        c(
+            "b11c",
+            r#"max by (job) (gs) or sum(rate(m_total{job="x"}[3h]))"#,
+            cc_instant(a),
+            false,
+            true,
+            true,
+        ),
+        c("b11i", "max by (i) (gs)", cc_instant(a), false, true, true),
+        c(
+            "b2tail",
+            "count by (job) (gs)",
+            four_h_off(),
+            false,
+            true,
+            true,
+        ),
+        c(
+            "b13tail",
+            "max by (job) (gs)",
+            two_d_off(),
+            false,
+            true,
+            true,
+        ),
+        c("b5tail", "max by (i) (gs)", two_d_off(), false, true, true),
+        c(
+            "b4gaptail",
+            "max by (i) (gs)",
+            cc_range(a - 96 * MIN, 48 * HOUR, 12 * MIN),
+            false,
+            true,
+            true,
+        ),
+        c("b29", "gs or count(h)", four_h(), true, true, false),
+        c(
+            "bcc",
+            "count(max by (i) (gs))",
+            four_h(),
+            false,
+            true,
+            false,
+        ),
+        c(
+            "wb",
+            "max by (job) (w_total)",
+            two_d_off(),
+            false,
+            true,
+            false,
+        ),
+        c(
+            "wbg",
+            "max by (job) (w_total) or count(gs)",
+            two_d_off(),
+            false,
+            true,
+            false,
+        ),
+        c(
+            "wbi",
+            "max by (i) (w_total)",
+            two_d_off(),
+            false,
+            true,
+            false,
+        ),
+        c(
+            "wbig",
+            "max by (i) (w_total) or count(h)",
+            two_d_off(),
+            false,
+            true,
+            false,
+        ),
+        c("b10s2", b10, four_h_off(), true, true, false),
+        c("bg", "group by (job) (gs)", four_h(), false, true, true),
+        c(
+            "b2one",
+            "count by (job) (gs)",
+            MetricQueryParams {
+                start_ms: a - 6 * MIN,
+                end_ms: a - 6 * MIN,
+                step_ms: 12 * MIN,
+                peer_view: None,
+            },
+            false,
+            true,
+            true,
+        ),
+    ]
+}
+
+/// plan-P4b §6's pinned statement caps on `full`, a request and tenant
+/// (T-P4b-8, T-P4b-9, T-P4b-12).
+fn p4b_pins(id: &str, org: &str) -> &'static [u64] {
+    let t2 = org == "t2";
+    match (id, t2) {
+        ("b1", false) => &[3_000, 3_505, 3_506, 3_600, 3_698, 3_699],
+        ("b1", true) => &[3_000, 3_513, 3_514, 3_600, 3_702, 3_703],
+        ("b13", false) => &[3_000, 3_700, 3_879, 3_880],
+        ("b13", true) => &[3_000, 3_700, 3_883, 3_884],
+        ("wbi", false) => &[30_000, 30_300, 30_301, 40_000],
+        ("wbi", true) => &[30_000, 30_304, 30_305, 40_000],
+        ("wb", _) => &[29_500, 40_000],
+        ("wbg", false) => &[
+            3_000, 3_516, 3_517, 6_100, 10_000, 16_000, 16_383, 16_384, 29_500, 29_989, 29_990,
+            30_100, 30_245, 30_246, 54_000,
+        ],
+        ("wbg", true) => &[
+            3_000, 3_520, 3_521, 6_100, 10_000, 16_000, 16_387, 16_388, 29_500, 29_993, 29_994,
+            30_100, 30_249, 30_250, 54_000,
+        ],
+        ("wbig", false) => &[
+            2_500, 3_000, 3_379, 3_380, 6_000, 10_000, 16_000, 16_246, 16_247, 30_000, 30_350,
+            30_427, 30_428, 54_000,
+        ],
+        ("wbig", true) => &[
+            2_500, 3_000, 3_383, 3_384, 6_000, 10_000, 16_000, 16_250, 16_251, 30_000, 30_350,
+            30_431, 30_432, 54_000,
+        ],
+        ("b9", false) => &[2_500, 2_989, 2_990, 3_377, 3_378],
+        ("b9", true) => &[2_500, 2_997, 2_998, 3_381, 3_382],
+        ("b8", false) => &[
+            3_000, 3_500, 3_600, 3_698, 3_699, 3_754, 3_760, 3_952, 3_953,
+        ],
+        ("b8", true) => &[
+            3_000, 3_508, 3_600, 3_702, 3_703, 3_762, 3_768, 3_956, 3_957,
+        ],
+        ("b14", false) => &[1_402, 1_452, 1_453, 3_506, 3_698, 3_699],
+        ("b14", true) => &[1_406, 1_456, 1_457, 3_514, 3_702, 3_703],
+        ("b10s" | "b10s2", false) => &[
+            744, 794, 795, 796, 797, 1_889, 1_890, 2_439, 2_989, 2_990, 3_183, 3_377, 3_378, 3_441,
+            3_505, 3_506, 3_691, 3_877, 3_878,
+        ],
+        ("b10s" | "b10s2", true) => &[
+            750, 800, 801, 802, 803, 1_893, 1_894, 2_445, 2_997, 2_998, 3_189, 3_381, 3_382, 3_447,
+            3_513, 3_514, 3_697, 3_881, 3_882,
+        ],
+        ("b29", false) => &[
+            744, 794, 795, 796, 797, 1_889, 1_890, 2_439, 2_989, 2_990, 3_183, 3_377, 3_378, 3_441,
+            3_505, 3_506,
+        ],
+        ("b29", true) => &[
+            750, 800, 801, 802, 803, 1_893, 1_894, 2_445, 2_997, 2_998, 3_189, 3_381, 3_382, 3_447,
+            3_513, 3_514,
+        ],
+        _ => &[],
+    }
+}
+
+/// The sample caps a request runs at beside its charge and one below
+/// (T-P4b-8).
+fn p4b_sample_caps(id: &str) -> &'static [u64] {
+    match id {
+        "b10s" => &[5_500],
+        _ => &[],
+    }
+}
+
+/// One run's key: database, request, tenant, statement cap, sample cap.
+fn p4b_key(db: &str, id: &str, org: &str, scap: Option<u64>, cap: Option<u64>) -> String {
+    let s = scap.map_or("-".to_string(), |c| format!("text {c}"));
+    let b = cap.map_or("-".to_string(), |c| format!("max_samples {c}"));
+    format!("{db}\t{id}\ttenant '{org}'\t{s}\t{b}")
+}
+
+/// What one run of a request gave.
+#[derive(Default, Clone)]
+struct P4bOut {
+    /// `ok`, `MetricSamples { cap: n }` or the error.
+    status: String,
+    charge: u64,
+    /// The answer: its variant, annotations and series lines.
+    answer: String,
+    /// Each statement sent, with its kept settings, in send order.
+    sent: Vec<(String, String)>,
+    /// The executed explain's stages (name, text, note), when it ran.
+    stages: Option<Vec<(String, String, Option<String>)>>,
+    /// The executed explain's `rollup` and `plans`, or its error.
+    rollup: bool,
+    plans: String,
+    /// The executed explain run's statements, as `sent`.
+    explained_sent: Vec<(String, String)>,
+    /// The explain-only run: its `undetermined`, its stages (name, text),
+    /// and its statements (text, the lag settings it carries), or its error.
+    undetermined: Vec<String>,
+    eo_stages: Vec<(String, String)>,
+    eo_statements: Vec<(String, Vec<String>)>,
+    eo_status: String,
+    /// The statements the explain-only run sent.
+    eo_sent: usize,
+    /// T-P4b-10: the sent node's forms, on its requests.
+    forms: Option<P4bForms>,
+}
+
+/// The three replica-lag settings (`one_table_per_access`).
+const P4B_LAG: [&str; 3] = [
+    "max_replica_delay_for_distributed_queries",
+    "fallback_to_stale_replicas_for_distributed_queries",
+    "prefer_localhost_replica",
+];
+
+/// One run's comments, by role.
+struct P4bComments {
+    plain: String,
+    explained: Option<String>,
+    only: Option<String>,
+}
+
+/// A request's database and caches.
+struct P4bDb {
+    f: Fixture,
+    slot: Arc<LevelSlot>,
+    warm: Arc<LabelCache>,
+    short: Arc<LabelCache>,
+}
+
+/// One run of `case` in `org` on `d` at statement cap `scap` and sample cap
+/// `cap`; with `detail`, also its explained and explain-only runs. A tail
+/// (an id ending `tail`) is one point at its parent's last step, through
+/// `query_whole` and `query_explain_only_whole` with its parent's compile.
+#[allow(clippy::too_many_arguments)]
+async fn p4b_run(
+    d: &P4bDb,
+    a: i64,
+    case: &P4bCase,
+    org: &str,
+    scap: Option<u64>,
+    cap: Option<u64>,
+    detail: bool,
+    out: &mut P4bOut,
+) -> P4bComments {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let comment = format!(
+        "{}_p4b_{}_{}_{}",
+        d.f.db,
+        case.id,
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    let cache = if case.short { &d.short } else { &d.warm };
+    let mut cfg = engine_config(&d.f.db);
+    if let Some(c) = cap {
+        cfg.max_samples = c;
+    }
+    let engine = |comment: String| {
+        let cache = Arc::clone(cache);
+        let slot = Arc::clone(&d.slot);
+        let db = d.f.db.clone();
+        let cfg = cfg.clone();
+        async move {
+            MetricsEngine::new(
+                ChClient::new(shard1_config(&db)).await.expect("connect"),
+                cache,
+                cfg,
+            )
+            .with_rollup_levels(slot)
+            .with_query_log_comment(&comment)
+            .with_now_ms(a + MIN)
+            .with_statement_cap(scap.unwrap_or(pulsus_read::querytext::MAX_QUERY_TEXT_BYTES))
+        }
+    };
+    let expr = parse(case.q).expect("parses");
+    let t = cc_tenant(org);
+    let tail = case.id.ends_with("tail");
+    let p = &case.p;
+    let last = p.start_ms + (p.end_ms - p.start_ms) / p.step_ms.max(1) * p.step_ms;
+    let tp = MetricQueryParams {
+        start_ms: last,
+        end_ms: last,
+        step_ms: p.step_ms,
+        peer_view: None,
+    };
+    let answered = if tail { &tp } else { p };
+    let plain = {
+        let e = engine(comment.clone()).await;
+        if tail {
+            let whole = e.compile_whole(&expr, p);
+            e.query_whole(&t, &expr, &whole, &tp).await
+        } else {
+            e.query_with_facts(&t, &expr, p).await
+        }
+    };
+    match plain {
+        Ok((r, ann, facts)) => {
+            let (variant, series) = cc_series(&r, answered);
+            out.status = "ok".to_string();
+            out.charge = facts.charged_samples;
+            out.answer = format!(
+                "{variant}\n{:?}\n{}",
+                ann.as_strings(case.q, 10, 10),
+                series.join("\n")
+            );
+        }
+        Err(e) => {
+            let e = format!("{e:?}");
+            out.status = match e.find("MetricSamples") {
+                Some(i) => e[i..].split(')').next().unwrap_or("").to_string(),
+                None => format!("err {e}"),
+            };
+        }
+    }
+    let mut comments = P4bComments {
+        plain: comment.clone(),
+        explained: None,
+        only: None,
+    };
+    if !detail {
+        return comments;
+    }
+    // A tail runs through `query_whole`, which takes no explain.
+    if !tail {
+        let ec = format!("{comment}_e");
+        match engine(ec.clone()).await.query_explained(&t, &expr, p).await {
+            Ok((_, _, e)) => {
+                out.stages = Some(
+                    e.stages
+                        .iter()
+                        .map(|s| (s.name.to_string(), s.sql.clone(), s.note.clone()))
+                        .collect(),
+                );
+                out.rollup = e.rollup;
+                out.plans = serde_json::to_string(&e.plans).expect("plans");
+            }
+            Err(e) => out.plans = format!("err {e:?}"),
+        }
+        comments.explained = Some(ec);
+    }
+    let oc = format!("{comment}_o");
+    let e = engine(oc.clone()).await.explain_only();
+    let got = if tail {
+        let whole = e.compile_whole(&expr, p);
+        e.query_explain_only_whole(&t, &expr, &whole, &tp, None, false)
+            .await
+    } else {
+        e.query_explain_only(&t, &expr, p, None, false).await
+    };
+    match got {
+        Ok(eo) => {
+            out.eo_status = "ok".to_string();
+            out.undetermined = eo.explain.undetermined.clone();
+            out.eo_stages = eo
+                .explain
+                .stages
+                .iter()
+                .map(|s| (s.name.to_string(), s.sql.clone()))
+                .collect();
+            out.eo_statements = eo
+                .statements
+                .iter()
+                .map(|w| {
+                    let mut set: Vec<String> = w
+                        .params
+                        .iter()
+                        .filter(|(k, _)| P4B_LAG.contains(&k.as_str()))
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect();
+                    set.sort();
+                    (w.sql.clone(), set)
+                })
+                .collect();
+        }
+        Err(e) => out.eo_status = format!("err {e:?}"),
+    }
+    comments.only = Some(oc);
+    comments
+}
+
+/// Every statement each comment under `prefix` sent, in send order, with
+/// its kept settings: one settled read of the query log for the record.
+async fn p4b_logged(
+    f: &Fixture,
+    prefix: &str,
+) -> std::collections::HashMap<String, Vec<(String, String)>> {
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Logged {
+        log_comment: String,
+        query: String,
+        settings: String,
+    }
+    for node in [&f.shard1, &f.shard2, &f.shard1b] {
+        exec(node, "SYSTEM FLUSH LOGS").await;
+    }
+    let filter = format!("is_initial_query AND startsWith(log_comment, '{prefix}')");
+    settle_query_log(&[&f.shard1], &filter, 0).await;
+    let keys = CC_SETTINGS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT log_comment, query, arrayStringConcat(arrayMap(k -> concat(k, '=', Settings[k]), \
+                arraySort(arrayFilter(k -> k IN ({keys}), mapKeys(Settings)))), ',') AS settings \
+         FROM system.query_log \
+         WHERE type IN ('QueryFinish', 'ExceptionWhileProcessing', 'ExceptionBeforeStart') \
+           AND {filter} \
+         ORDER BY log_comment, query_start_time_microseconds"
+    );
+    let mut stream = f
+        .shard1
+        .query_stream::<Logged>(&sql, &QuerySettings::new())
+        .await
+        .expect("query_log");
+    let mut out: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    while let Some(row) = stream.next().await {
+        let row = row.expect("decode");
+        out.entry(row.log_comment)
+            .or_default()
+            .push((row.query, row.settings));
+    }
+    out
+}
+
+/// One P4b database: created, landed (C2's fixture and `gs`), levels built
+/// to `until_off` before the anchor's end, slot and caches read.
+async fn p4b_database(db: &str, a: i64, until_off: i64) -> P4bDb {
+    let f = cc_database(db, a).await;
+    let rows = cc_land(&f).await;
+    cc_check_rows(&f, rows).await;
+    p4b_land(&f).await;
+    p4b_levels_to(&f, f.hi - until_off).await;
+    let slot = cc_slot(&f).await;
+    let warm = cc_cache_at(&f, 16 * 24 * HOUR, a + MIN).await;
+    let short = cc_cache_at(&f, HOUR, a + MIN).await;
+    P4bDb {
+        f,
+        slot,
+        warm,
+        short,
+    }
+}
+
+/// Every P4b run, keyed by [`p4b_key`], and the anchor: each §4 request on
+/// its databases, both tenants, plain, explained and explain-only, then at
+/// its charge and one below; each §6 pin on `full` the same; the extra
+/// sample caps of [`p4b_sample_caps`].
+async fn p4b_record() -> (i64, std::collections::BTreeMap<String, P4bOut>) {
+    let a = cc_text_anchor().await;
+    let mut out = std::collections::BTreeMap::new();
+    for db in P4B_DBS {
+        let until_off = if db == "cut" { 40 * MIN } else { 0 };
+        let name = if db == "cut" {
+            pulsus_testkit::test_db("pulsus_read_it_p4b_cut")
+        } else {
+            pulsus_testkit::test_db("pulsus_read_it_p4b_full")
+        };
+        let d = p4b_database(&name, a, until_off).await;
+        let mut runs: Vec<(String, P4bOut, P4bComments)> = Vec::new();
+        for case in p4b_cases(a) {
+            if !(if db == "cut" { case.cut } else { case.full }) {
+                continue;
+            }
+            if p4b_only().is_some_and(|only| !only.iter().any(|o| o == case.id)) {
+                continue;
+            }
+            for org in CC_TENANTS {
+                let pinned = if db == "full" {
+                    p4b_pins(case.id, org)
+                } else {
+                    &[]
+                };
+                let pins: Vec<Option<u64>> = std::iter::once(None)
+                    .chain(pinned.iter().map(|c| Some(*c)))
+                    .collect();
+                for scap in pins {
+                    let mut o = P4bOut::default();
+                    let c = p4b_run(&d, a, &case, org, scap, None, true, &mut o).await;
+                    let charge = (o.status == "ok").then_some(o.charge);
+                    runs.push((p4b_key(db, case.id, org, scap, None), o, c));
+                    let mut caps: Vec<u64> = charge
+                        .filter(|c| *c > 0)
+                        .map(|c| vec![c, c - 1])
+                        .unwrap_or_default();
+                    if scap.is_none() {
+                        caps.extend(p4b_sample_caps(case.id));
+                    }
+                    caps.sort_unstable();
+                    caps.dedup();
+                    for cap in caps {
+                        let mut o = P4bOut::default();
+                        let c = p4b_run(&d, a, &case, org, scap, Some(cap), false, &mut o).await;
+                        runs.push((p4b_key(db, case.id, org, scap, Some(cap)), o, c));
+                    }
+                }
+            }
+        }
+        let logged = p4b_logged(&d.f, &format!("{}_p4b_", d.f.db)).await;
+        let get = |c: &str| logged.get(c).cloned().unwrap_or_default();
+        for (k, mut o, c) in runs {
+            o.sent = get(&c.plain);
+            if let Some(e) = &c.explained {
+                o.explained_sent = get(e);
+            }
+            if let Some(e) = &c.only {
+                o.eo_sent = get(e).len();
+            }
+            let (_, id, org) = p4b_fields(&k);
+            if k.ends_with("\t-\t-")
+                && let Some((op, several)) = p4b_form_case(id)
+                && let Some((node, _)) = o.sent.iter().find(|(q, _)| p4b_is_node(q))
+            {
+                o.forms = p4b_forms(&d.f, org, node, op, several).await;
+            }
+            out.insert(k, o);
+        }
+        if std::env::var("P4B_KEEP").is_err() {
+            drop_database(&d.f.bootstrap, &d.f.db).await;
+        } else {
+            eprintln!("P4B_KEEP: {} kept", d.f.db);
+        }
+    }
+    (a, out)
+}
+
+/// `P4B_ONLY`: the request ids a break run records (all when unset).
+fn p4b_only() -> Option<Vec<String>> {
+    std::env::var("P4B_ONLY")
+        .ok()
+        .map(|v| v.split(',').map(str::to_string).collect())
+}
+
+static P4B_RECORD: tokio::sync::OnceCell<(i64, std::collections::BTreeMap<String, P4bOut>)> =
+    tokio::sync::OnceCell::const_new();
+
+async fn p4b_subject() -> &'static (i64, std::collections::BTreeMap<String, P4bOut>) {
+    P4B_RECORD.get_or_init(p4b_record).await
+}
+
+/// A node statement: a level node's text (its arm column).
+fn p4b_is_node(sql: &str) -> bool {
+    sql.contains("toUInt8(if(c, 0, 5)) AS arm")
+        || sql.contains("toUInt8(if(gi_start = grid_n, 0, 5)) AS arm")
+}
+
+/// Whether `sql` reads a level table (`metric_samples_<n>s_dist`).
+fn p4b_reads_level(sql: &str) -> bool {
+    sql.match_indices("metric_samples_").any(|(i, m)| {
+        let rest = &sql[i + m.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with("s_dist")
+    })
+}
+
+/// A statement's kind (sweep §5): `node`, `routed list`, `routed lookup`,
+/// `re-read list`, `re-read lookup`, `label lookup`, a sample read
+/// (`float`, `histogram`, `paired`), main's raw pushes (`raw instant push`,
+/// `raw range push`), or `other`.
+fn p4b_kind(sql: &str) -> &'static str {
+    let lookup = sql.contains("FROM metric_series_dist");
+    if p4b_is_node(sql) {
+        "node"
+    } else if sql.starts_with("SELECT fingerprint, any(name)") {
+        "label lookup"
+    } else if sql.starts_with("WITH ifNull(") && sql.contains(") AS hist_n") && p4b_reads_level(sql)
+    {
+        if lookup {
+            "routed lookup"
+        } else {
+            "routed list"
+        }
+    } else if sql.starts_with("SELECT arm, fingerprint, t, t_last") {
+        if lookup {
+            "re-read lookup"
+        } else {
+            "re-read list"
+        }
+    } else if sql.starts_with("(SELECT toUInt8(3) AS arm") {
+        "paired"
+    } else if sql.starts_with("SELECT fingerprint, unix_milli, value") {
+        "float"
+    } else if sql.starts_with("SELECT fingerprint, unix_milli, schema") {
+        "histogram"
+    } else if sql.contains(" AS range_ms") {
+        "raw range push"
+    } else if sql.contains(" AS lookback") && sql.contains(" 1 AS grid_n") {
+        "raw instant push"
+    } else {
+        "other"
+    }
+}
+
+/// A statement's `kind:length`, its length the escaped text's.
+fn p4b_form(sql: &str) -> String {
+    format!("{}:{}", p4b_kind(sql), sql.len())
+}
+
+/// The record's per-run lines (statements by form, settings and hash;
+/// executed explain stages; explain-only list) and the distinct node
+/// statements, the anchor's numbers and dates as tokens: what
+/// `p4b_statements.tsv` holds.
+fn p4b_statements_text(a: i64, rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
+    use sha2::Digest;
+    let hash = |s: &str| -> String {
+        let t = cc_text(s, a);
+        sha2::Sha256::digest(t.as_bytes())
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let mut s = String::new();
+    let mut nodes = std::collections::BTreeMap::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        s.push_str(&format!("=== {k}\t{}\t{}\n", o.status, o.charge));
+        let mut sent: Vec<String> = o
+            .sent
+            .iter()
+            .map(|(q, set)| format!("{}\t{}\t{set}", p4b_form(q), hash(q)))
+            .collect();
+        // Concurrent reads have no fixed start order.
+        sent.sort();
+        for l in sent {
+            s.push_str(&format!("sent\t{l}\n"));
+        }
+        for (q, _) in &o.sent {
+            if p4b_is_node(q) {
+                nodes.insert(hash(q), cc_text(q, a));
+            }
+        }
+        if let Some(stages) = &o.stages {
+            s.push_str(&format!(
+                "explain\trollup {}\tplans {}\n",
+                o.rollup, o.plans
+            ));
+            for (name, sql, note) in stages {
+                let text = if sql.is_empty() {
+                    "-".to_string()
+                } else if sql.contains("SELECT") {
+                    format!("{}\t{}", p4b_form(sql), hash(sql))
+                } else {
+                    cc_text(sql, a)
+                };
+                s.push_str(&format!(
+                    "stage\t{name}\t{text}\t{}\n",
+                    note.as_deref().map(|n| cc_text(n, a)).unwrap_or_default()
+                ));
+            }
+        }
+        s.push_str(&format!(
+            "explain_only\t{}\tundetermined {}\tsent {}\n",
+            o.eo_status,
+            cc_text(&format!("{:?}", o.undetermined), a),
+            o.eo_sent
+        ));
+        for (name, sql) in &o.eo_stages {
+            let text = if sql.is_empty() {
+                "-".to_string()
+            } else if sql.contains("SELECT") {
+                format!("{}\t{}", p4b_form(sql), hash(sql))
+            } else {
+                cc_text(sql, a)
+            };
+            s.push_str(&format!("eo_stage\t{name}\t{text}\n"));
+        }
+        let mut listed: Vec<String> = o
+            .eo_statements
+            .iter()
+            .map(|(q, set)| format!("{}\t{}\t{}", p4b_form(q), hash(q), set.join(",")))
+            .collect();
+        listed.sort();
+        for l in listed {
+            s.push_str(&format!("eo_statement\t{l}\n"));
+        }
+    }
+    for (h, text) in nodes {
+        s.push_str(&format!("=== node {h}\n{text}\n"));
+    }
+    s
+}
+
+/// Each uncapped run's status and answer, an answer past 64 KiB as its
+/// line count and the sha256 of its text: what `p4b_answers.tsv` holds
+/// (main's answers; the change keeps them).
+fn p4b_answers_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
+    use sha2::Digest;
+    let mut s = String::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let answer = if o.answer.len() > 64 * 1024 {
+            let digest: String = sha2::Sha256::digest(o.answer.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            format!("{} lines, sha256 {digest}", o.answer.lines().count())
+        } else {
+            o.answer.clone()
+        };
+        s.push_str(&format!("=== {k}\t{}\n{answer}\n", o.status));
+    }
+    s
+}
+
+/// A one-line summary of every run: status, charge, statements by form and
+/// lag, the executed explain's stage names, the explain-only list by form
+/// and its lag keys.
+fn p4b_summary_text(rec: &std::collections::BTreeMap<String, P4bOut>) -> String {
+    let mut s = String::new();
+    for (k, o) in rec {
+        let lag = |set: &str| {
+            if set.contains("max_replica_delay_for_distributed_queries=5") {
+                "lag"
+            } else {
+                "nolag"
+            }
+        };
+        let sent: Vec<String> = o
+            .sent
+            .iter()
+            .map(|(q, set)| format!("{}:{}", p4b_form(q), lag(set)))
+            .collect();
+        let stages: Vec<String> = o
+            .stages
+            .iter()
+            .flatten()
+            .map(|(n, sql, note)| {
+                format!(
+                    "{n}{}{}",
+                    if sql.contains("SELECT") {
+                        format!("<{}>", p4b_form(sql))
+                    } else {
+                        String::new()
+                    },
+                    note.as_deref()
+                        .map(|n| format!("[{n}]"))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        let eo: Vec<String> = o
+            .eo_statements
+            .iter()
+            .map(|(q, set)| format!("{}:{}", p4b_form(q), set.len()))
+            .collect();
+        s.push_str(&format!(
+            "{k}\t{}\t{}\t{}\t{}\t{}\teo {} {:?} sent {}\n",
+            o.status,
+            o.charge,
+            sent.join(" "),
+            stages.join(" | "),
+            o.rollup,
+            eo.join(" "),
+            o.undetermined,
+            o.eo_sent
+        ));
+    }
+    s
+}
+
+/// Writes the P4b record's answers, statements and summary to
+/// `P4B_ANSWERS_OUT`, `P4B_STATEMENTS_OUT` and `P4B_SUMMARY_OUT`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "writes the P4b lines"]
+async fn regenerate_p4b_lines() {
+    assert!(should_run(), "set PULSUS_TEST_CLICKHOUSE=1");
+    let (a, rec) = p4b_subject().await;
+    if let Ok(p) = std::env::var("P4B_ANSWERS_OUT") {
+        std::fs::write(p, p4b_answers_text(rec)).expect("write");
+    }
+    if let Ok(p) = std::env::var("P4B_STATEMENTS_OUT") {
+        std::fs::write(p, p4b_statements_text(*a, rec)).expect("write");
+    }
+    if let Ok(p) = std::env::var("P4B_SUMMARY_OUT") {
+        std::fs::write(p, p4b_summary_text(rec)).expect("write");
+    }
+    if let Ok(p) = std::env::var("P4B_BANDS_OUT") {
+        let mut s = String::new();
+        for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+            let (db, id, org) = p4b_fields(k);
+            let Some(cap) = k.split('\t').nth(3).and_then(|c| c.strip_prefix("text ")) else {
+                continue;
+            };
+            let mut forms: Vec<String> = o.sent.iter().map(|(q, _)| p4b_form(q)).collect();
+            forms.sort();
+            s.push_str(&format!(
+                "    (\"{id}\", \"{org}\", {cap}, {}, \"{}\"), // {db}\n",
+                o.charge,
+                forms.join(" ")
+            ));
+        }
+        std::fs::write(p, s).expect("write");
+    }
+}
+
+/// T-P4b-10's requests: the op, and whether a group has several members.
+fn p4b_form_case(id: &str) -> Option<(pulsus_read::metrics::grouped::GroupedOp, bool)> {
+    use pulsus_read::metrics::grouped::GroupedOp;
+    Some(match id {
+        "b1" | "b5" | "b16" => (GroupedOp::Max, false),
+        "b17" => (GroupedOp::Count, false),
+        "b3" => (GroupedOp::Count, true),
+        "b4" => (GroupedOp::Min, true),
+        "b13" => (GroupedOp::Max, true),
+        "bg" => (GroupedOp::Group, true),
+        _ => return None,
+    })
+}
+
+/// One level node row: arm, gid, gi_start, gi_end, `agg`'s bits, flags, t.
+type P4bRow = (u8, u32, u32, u32, u64, u8, i64);
+
+/// T-P4b-10's record of one sent node: whether it re-renders from the
+/// inputs read back from its text, its form, its grid (start, step), its
+/// rows, and (one member a group) the other form's rows.
+#[derive(Clone)]
+struct P4bForms {
+    rerendered: bool,
+    per_series: bool,
+    grid: (i64, i64),
+    rows: Vec<P4bRow>,
+    other: Option<Vec<P4bRow>>,
+}
+
+/// The text between `start` and the next `end` after it.
+fn p4b_between<'s>(s: &'s str, start: &str, end: &str) -> Option<&'s str> {
+    let i = s.find(start)? + start.len();
+    let j = s[i..].find(end)? + i;
+    Some(&s[i..j])
+}
+
+/// A node statement's inputs, read back from its text: its grid, members,
+/// group IDs, histogram condition, level table, window, shard expression
+/// and shard count.
+#[allow(clippy::type_complexity)]
+fn p4b_node_inputs(
+    sql: &str,
+) -> Option<(
+    pulsus_read::metrics::grouped::Grid,
+    Vec<pulsus_model::FpLiteral>,
+    Vec<u32>,
+    String,
+    String,
+    (i64, i64),
+    String,
+    u32,
+)> {
+    let num = |start: &str, end: &str| p4b_between(sql, start, end)?.trim().parse::<i64>().ok();
+    let grid = pulsus_read::metrics::grouped::Grid {
+        start_ms: num("WITH ", " AS grid_start")?,
+        step_ms: num("AS grid_start, ", " AS grid_step")?,
+        points: num("AS grid_step, ", " AS grid_n")? as u32,
+        lookback_ms: num("AS grid_n, ", " AS lookback")?,
+    };
+    let fps = p4b_between(sql, "CAST([", "], 'Array(UInt128)') AS fps")?
+        .split(", ")
+        .map(|f| {
+            f.trim_matches('\'')
+                .parse::<u128>()
+                .ok()
+                .map(|v| pulsus_model::Fingerprint::from_raw(v).sql_literal())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let gids = p4b_between(sql, "AS fps,\n     CAST([", "], 'Array(UInt32)') AS gids")?
+        .split(", ")
+        .map(|g| g.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let hist = p4b_between(
+        sql,
+        "FROM metric_hist_samples_dist WHERE ",
+        ")), 0) AS hist_n",
+    )?;
+    let hist_parts = hist.split_once(" AND (")?.1.to_string();
+    let level = p4b_between(sql, "AS row_shard\n", "\n")?
+        .trim()
+        .trim_start_matches("FROM ")
+        .to_string();
+    let shard = p4b_between(sql, "flags, toUInt32(", ") AS row_shard")?.to_string();
+    let window = (
+        num("AND t_end > ", " AND t_end <= ")?,
+        num(" AND t_end <= ", " AND fingerprint IN (fps)")?,
+    );
+    let shards = num("maxMapIf([shard], [ts], fingerprint = 0).1) < ", ",")? as u32;
+    Some((grid, fps, gids, hist_parts, level, window, shard, shards))
+}
+
+/// T-P4b-10 on the record's database: `sent` re-rendered from its inputs,
+/// run, and (one member a group) its per-point form run beside it.
+async fn p4b_forms(
+    f: &Fixture,
+    org: &str,
+    sent: &str,
+    op: pulsus_read::metrics::grouped::GroupedOp,
+    several: bool,
+) -> Option<P4bForms> {
+    use pulsus_read::metrics::grouped::RunForm;
+    use pulsus_read::metrics::grouped_rows::LevelRunRow;
+    let (grid, fps, gids, hist_parts, level, window, shard, shards) = p4b_node_inputs(sent)?;
+    let per_series = sent.contains("GROUP BY gid, c");
+    let render = |form| {
+        pulsus_read::metrics::render::grouped::level_runs_fetch(
+            &cc_tenant(org),
+            &level,
+            "metric_hist_samples_dist",
+            &shard,
+            shards,
+            &hist_parts,
+            &fps,
+            &gids,
+            grid,
+            window,
+            op,
+            form,
+        )
+    };
+    let form = if per_series {
+        RunForm::PerSeries
+    } else {
+        RunForm::PerPoint
+    };
+    let run = |sql: String| async move {
+        let mut st = f
+            .shard1
+            .query_stream::<LevelRunRow>(&sql, &QuerySettings::new())
+            .await
+            .expect("the node statement");
+        let mut rows = Vec::new();
+        while let Some(r) = st.next().await {
+            let r = r.expect("decode");
+            rows.push((
+                r.arm,
+                r.gid,
+                r.gi_start,
+                r.gi_end,
+                r.agg.to_bits(),
+                r.flags,
+                r.t,
+            ));
+        }
+        rows
+    };
+    let rows = run(sent.to_string()).await;
+    let other = if several {
+        None
+    } else {
+        Some(run(render(RunForm::PerPoint)).await)
+    };
+    Some(P4bForms {
+        rerendered: render(form) == sent,
+        per_series,
+        grid: (grid.start_ms, grid.step_ms),
+        rows,
+        other,
+    })
+}
+
+/// A golden text's blocks, each from its `=== ` line, keyed by that line's
+/// first five fields (a run's key) or the whole line (a node's text).
+fn p4b_blocks(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut key: Option<String> = None;
+    let mut block = String::new();
+    for line in text.lines() {
+        if let Some(head) = line.strip_prefix("=== ") {
+            if let Some(k) = key.take() {
+                out.insert(k, std::mem::take(&mut block));
+            }
+            let f: Vec<&str> = head.split('\t').collect();
+            key = Some(if f.len() >= 5 {
+                f[..5].join("\t")
+            } else {
+                head.to_string()
+            });
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    if let Some(k) = key {
+        out.insert(k, block);
+    }
+    out
+}
+
+/// `got` against the golden `want` block by block: every recorded block
+/// equals the golden's of its key, each that differs named with its first
+/// differing line; without `P4B_ONLY`, no golden block is missing.
+fn p4b_compare(got: &str, want: &str, file: &str, failures: &mut Vec<String>) {
+    let (got, want) = (p4b_blocks(got), p4b_blocks(want));
+    for (k, g) in &got {
+        match want.get(k) {
+            Some(w) if w == g => {}
+            Some(w) => failures.push(format!(
+                "{file} {k}: {}",
+                p4a_first_diff(g, w).unwrap_or_default()
+            )),
+            None => failures.push(format!("{file}: {k} is not in the file")),
+        }
+    }
+    if p4b_only().is_none() {
+        for k in want.keys().filter(|k| !got.contains_key(*k)) {
+            failures.push(format!("{file}: {k} was not recorded"));
+        }
+    }
+}
+
+/// plan-P4b §4's charge and statement count after the change, a run's
+/// database, request and tenant (uncapped).
+fn p4b_declared(db: &str, id: &str, org: &str) -> Option<(u64, usize)> {
+    let cut = db == "cut";
+    let t2 = org == "t2";
+    Some(match id {
+        "b1" | "bcc" => (if cut { 763 } else { 904 }, 1),
+        "b2" | "b12" => (if cut { 759 } else { 896 }, 1),
+        "b5" | "b18" => (if cut { 103 } else { 117 }, 1),
+        "b17" => (6, 1),
+        "b6" | "b3" => (5, 1),
+        "b16" | "wbi" => (9_000, 1),
+        "b4" => (30, 1),
+        "b13" => (if cut { 26 } else { 30 }, 1),
+        "b7" => (5, 2),
+        "b8" => (if cut { 1_575 } else { 1_868 }, 2),
+        "b14" => (if cut { 4_683 } else { 4_824 }, 2),
+        "b2tail" => (if cut { 0 } else { 16 }, 1),
+        "b13tail" | "b5tail" => (if cut { 0 } else { 4 }, 1),
+        "b4gaptail" => (4, 1),
+        "b2one" | "b11" => (1, 1),
+        "b11i" => (4, 1),
+        "b11c" => (3, 2),
+        "b9" => (980, 2),
+        "b10" => (4_769, 4),
+        "b15" => (7_069, 4),
+        "wbig" => (433_440, 4),
+        "b10s" => (if t2 { 5_008 } else { 5_002 }, 6),
+        "b10s2" => (if t2 { 5_001 } else { 4_995 }, 6),
+        "b7e" => (0, 1),
+        "b29" => (5_719, 6),
+        "wb" => (30, 1),
+        "bg" => (1, 1),
+        "wbg" => (33, 2),
+        _ => return None,
+    })
+}
+
+/// The requests whose level node is kept (plan-P4b §4, the node sent and
+/// not declined on `hist_n`), a database: its explained run's node stage
+/// carries main's served note.
+fn p4b_kept(db: &str, id: &str) -> bool {
+    let both = [
+        "b1", "b2", "b5", "b8", "b12", "b13", "b14", "b17", "b18", "bg",
+    ];
+    both.contains(&id)
+        || (db == "full"
+            && ["b3", "b4", "b6", "b7", "b16", "bcc", "wb", "wbg", "wbi"].contains(&id))
+}
+
+/// `key`'s fields: database, request, tenant.
+fn p4b_fields(key: &str) -> (&str, &str, &str) {
+    let f: Vec<&str> = key.split('\t').collect();
+    (
+        f[0],
+        f[1],
+        f[2].trim_start_matches("tenant ").trim_matches('\''),
+    )
+}
+
+/// **T-P4b-1**: §4's requests on both databases, both tenants, each through
+/// the entry point §4 names: main's answers (`p4b_answers.tsv`), §4's
+/// charges and statement counts, every run's statements, executed explain
+/// and explain-only list as `p4b_statements.tsv` holds them (each distinct
+/// node statement byte for byte), the kept node's note as main's routed
+/// read writes it, `rollup` set, `plans` main's.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_1_a_level_node_answers_as_main() {
+    if skipping() {
+        return;
+    }
+    let (a, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    p4b_compare(
+        &p4b_answers_text(rec),
+        include_str!("golden/promql_compiler/p4b_answers.tsv"),
+        "p4b_answers.tsv",
+        &mut failures,
+    );
+    p4b_compare(
+        &p4b_statements_text(*a, rec),
+        include_str!("golden/promql_compiler/p4b_statements.tsv"),
+        "p4b_statements.tsv",
+        &mut failures,
+    );
+    let mut seen = 0;
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let (db, id, org) = p4b_fields(k);
+        seen += 1;
+        let Some((charge, n)) = p4b_declared(db, id, org) else {
+            failures.push(format!("{k}: no declared row"));
+            continue;
+        };
+        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", charge, n) {
+            failures.push(format!(
+                "{k}: {} {} in {} statements, want ok {charge} in {n}",
+                o.status,
+                o.charge,
+                o.sent.len()
+            ));
+        }
+        if o.eo_status != "ok" || o.eo_sent != 0 {
+            failures.push(format!(
+                "{k}: explain-only {} sent {}",
+                o.eo_status, o.eo_sent
+            ));
+        }
+        let Some(stages) = &o.stages else {
+            if !id.ends_with("tail") {
+                failures.push(format!("{k}: no executed explain {}", o.plans));
+            }
+            continue;
+        };
+        let nodes: Vec<&(String, String, Option<String>)> = stages
+            .iter()
+            .filter(|(n, sql, _)| n == "grouped_fetch" && p4b_is_node(sql))
+            .collect();
+        if p4b_kept(db, id) {
+            // Main's routed note on the kept node's stage, its built point
+            // the level's: full, the end; cut, the level's last bucket end
+            // at or before 40 minutes before it (the 60 s level is built to
+            // there, the 720 s level from it).
+            let note_ok = nodes.iter().any(|(_, _, note)| {
+                note.as_deref().is_some_and(|n| {
+                    let res = n
+                        .strip_prefix("metric_samples_")
+                        .and_then(|r| r.split_once("s_dist.last served ("))
+                        .and_then(|(r, _)| r.parse::<i64>().ok());
+                    let built = match (db, res) {
+                        ("cut", Some(r)) => (a - 40 * MIN).div_euclid(r * 1000) * r * 1000,
+                        _ => *a,
+                    };
+                    res.is_some() && n.ends_with(&format!("], built to {built}"))
+                })
+            });
+            if !note_ok || !o.rollup {
+                failures.push(format!(
+                    "{k}: kept node note {:?}, rollup {}",
+                    nodes.iter().map(|n| &n.2).collect::<Vec<_>>(),
+                    o.rollup
+                ));
+            }
+            if stages
+                .iter()
+                .any(|(n, sql, _)| n == "rollup_piece" && sql.contains("metric_name = 'gs'"))
+            {
+                failures.push(format!("{k}: a routed read of the node's selector"));
+            }
+        }
+        // `plans`: none for a routed selector, as main's.
+        if o.plans != "[]" && !id.starts_with("b11") && !id.starts_with("b2one") && id != "b14" {
+            failures.push(format!("{k}: plans {}", o.plans));
+        }
+    }
+    if p4b_only().is_none() && seen != 2 * 54 {
+        failures.push(format!("{seen} uncapped runs, want 108"));
+    }
+    assert!(failures.is_empty(), "T-P4b-1:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-2**: every uncapped run and every §6 pin with a positive charge
+/// answers at its charge, with the uncapped answer, and refuses one below
+/// with exactly `MetricSamples { cap }`; b10s answers at 5,500 (T-P4b-8).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_2_the_refusal_moves_with_the_charge() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    let mut seen = 0;
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        let (db, id, org) = p4b_fields(k);
+        let text = k.split('\t').nth(3).expect("the text cap");
+        let scap = text
+            .strip_prefix("text ")
+            .map(|c| c.parse::<u64>().expect("a cap"));
+        let charge = match (scap, p4b_declared(db, id, org)) {
+            (None, Some((c, _))) => c,
+            _ => o.charge,
+        };
+        if o.status != "ok" || charge == 0 {
+            continue;
+        }
+        for (cap, want) in [
+            (charge, "ok".to_string()),
+            (
+                charge - 1,
+                format!("MetricSamples {{ cap: {} }}", charge - 1),
+            ),
+        ] {
+            seen += 1;
+            let ck = p4b_key(db, id, org, scap, Some(cap));
+            match rec.get(&ck) {
+                Some(c) if c.status == want && (want != "ok" || c.answer == o.answer) => {}
+                Some(c) => failures.push(format!("{ck}: {}, want {want}", c.status)),
+                None => failures.push(format!("{ck}: not run")),
+            }
+        }
+    }
+    for org in CC_TENANTS.iter().filter(|_| p4b_only().is_none()) {
+        let ck = p4b_key("full", "b10s", org, None, Some(5_500));
+        if rec.get(&ck).map(|c| c.status.as_str()) != Some("ok") {
+            failures.push(format!("{ck}: not answered"));
+        }
+    }
+    if p4b_only().is_none() && seen < 2 * 100 {
+        failures.push(format!("{seen} cap runs"));
+    }
+    assert!(failures.is_empty(), "T-P4b-2:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-3**: the level rows of the lib test (`flags` 0 to 3, `t_last`
+/// 0, a stale reading) through `last_events()` on the cluster give each
+/// row's `Last` events as `level_points` does: the same times, the value
+/// bits on value rows, the stale events.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_3_the_statements_last_events_are_the_decoders() {
+    if skipping() {
+        return;
+    }
+    const STALE: u64 = pulsus_model::STALE_NAN_BITS;
+    let rows: [(i64, i64, u64, u8); 7] = [
+        (60_000, 45_000, 0x3ff8_0000_0000_0000, 0),
+        (120_000, 105_000, 0x4004_0000_0000_0000, 1),
+        (180_000, 165_000, 0x7ff8_0000_0000_0001, 2),
+        (240_000, 225_000, 0x7ff8_0000_0000_0001, 3),
+        (300_000, 0, 0, 1),
+        (360_000, 0, 0, 0),
+        (420_000, 405_000, STALE, 0),
+    ];
+    let want: [&[(i64, u64, bool)]; 7] = [
+        &[(45_000, 0x3ff8_0000_0000_0000, false)],
+        &[(105_000, 0x4004_0000_0000_0000, false), (120_000, 0, true)],
+        &[(165_000, 0x7ff8_0000_0000_0001, false)],
+        &[(225_000, 0x7ff8_0000_0000_0001, false), (240_000, 0, true)],
+        &[(300_000, 0, true)],
+        &[],
+        &[(405_000, 0, true)],
+    ];
+    let values = rows
+        .iter()
+        .map(|(e, l, b, f)| format!("({e}, {l}, reinterpretAsFloat64(toUInt64({b})), {f})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT arrayStringConcat(arrayMap(p -> concat(toString(p.1), ':', \
+                toString(reinterpretAsUInt64(p.2)), ':', toString(p.3), ':', toString(p.4)), {}), ' ') AS ev \
+         FROM (SELECT t_end, t_last, last, flags FROM values('t_end Int64, t_last Int64, last Float64, flags UInt8', {values})) \
+         ORDER BY t_end",
+        pulsus_read::metrics::render::routed::last_events()
+    );
+    let client = ChClient::new(shard1_config("default"))
+        .await
+        .expect("connect");
+    #[derive(pulsus_clickhouse::Row, serde::Serialize, serde::Deserialize)]
+    struct Ev {
+        ev: String,
+    }
+    let got: Vec<String> = match client.query_stream::<Ev>(&sql, &QuerySettings::new()).await {
+        Ok(mut st) => {
+            let mut v = Vec::new();
+            while let Some(r) = st.next().await {
+                match r {
+                    Ok(r) => v.push(r.ev),
+                    Err(e) => {
+                        v.push(format!("the statement failed: {e}"));
+                        break;
+                    }
+                }
+            }
+            v
+        }
+        Err(e) => vec![format!("the statement failed: {e}")],
+    };
+    let mut failures = Vec::new();
+    if got.len() != rows.len() {
+        failures.push(format!("{} rows: {got:?}", got.len()));
+    }
+    for ((row, want), got) in rows
+        .iter()
+        .zip(want)
+        .zip(&got)
+        .filter(|_| got.len() == rows.len())
+    {
+        let events: Vec<(i64, u64, bool)> = got
+            .split(' ')
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                let f: Vec<&str> = e.split(':').collect();
+                let stale = f[2] == "1";
+                // A stale event's value is never read (the statement drops it).
+                let bits = if stale {
+                    0
+                } else {
+                    f[1].parse().expect("bits")
+                };
+                (f[0].parse().expect("time"), bits, stale)
+            })
+            .collect();
+        if events != want {
+            failures.push(format!("{row:x?}: {events:x?}, want {want:x?}"));
+        }
+    }
+    assert!(failures.is_empty(), "T-P4b-3:\n{}", failures.join("\n"));
+}
+
+/// The three lag settings with the test config's delay, as the query log
+/// and the explain-only list record them.
+const P4B_LAG_SET: [&str; 3] = [
+    "fallback_to_stale_replicas_for_distributed_queries=1",
+    "max_replica_delay_for_distributed_queries=5",
+    "prefer_localhost_replica=1",
+];
+
+/// Whether a statement of `kind` keeps the lag settings (plan-P4b §6,
+/// settings by kind): a routed list, a node, a listed re-read and the
+/// sample reads do; a routed lookup, a lookup re-read and a label lookup
+/// carry none.
+fn p4b_keeps_lag(kind: &str) -> Option<bool> {
+    match kind {
+        "node" | "routed list" | "re-read list" | "float" | "histogram" | "paired" => Some(true),
+        "routed lookup" | "re-read lookup" | "label lookup" => Some(false),
+        // Main's raw pushes, unchanged: the range node keeps them, the
+        // instant push is sent without them (docs/configuration.md).
+        "raw range push" => Some(true),
+        "raw instant push" => Some(false),
+        _ => None,
+    }
+}
+
+/// **T-P4b-4**: every run, uncapped or at a §6 pin, both tenants: each
+/// statement's kind decides its settings. In the explain-only list, a kept
+/// kind carries the three lag keys with the test config's values and the
+/// others none; in the query log of the plain run, a kept kind carries
+/// `max_replica_delay_for_distributed_queries=5` and the others not (the
+/// log records only settings that differ from the server's).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_4_each_statement_kind_keeps_its_settings() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        for (q, set) in &o.sent {
+            let kind = p4b_kind(q);
+            *kinds.entry(kind).or_default() += 1;
+            let delay = set
+                .split(',')
+                .any(|s| s == "max_replica_delay_for_distributed_queries=5");
+            match p4b_keeps_lag(kind) {
+                Some(keep) if keep == delay => {}
+                _ => failures.push(format!("{k}: sent {kind}:{} with {set:?}", q.len())),
+            }
+        }
+        for (q, set) in &o.eo_statements {
+            let kind = p4b_kind(q);
+            let want: Vec<String> = match p4b_keeps_lag(kind) {
+                Some(true) => P4B_LAG_SET.iter().map(|s| s.to_string()).collect(),
+                Some(false) => Vec::new(),
+                None => vec!["a known kind".to_string()],
+            };
+            if *set != want {
+                failures.push(format!("{k}: listed {kind}:{} with {set:?}", q.len()));
+            }
+        }
+    }
+    for kind in [
+        "node",
+        "routed list",
+        "routed lookup",
+        "re-read list",
+        "re-read lookup",
+        "label lookup",
+        "float",
+        "histogram",
+        "paired",
+    ] {
+        if p4b_only().is_none() && kinds.get(kind).copied().unwrap_or(0) == 0 {
+            failures.push(format!("no {kind} statement was sent"));
+        }
+    }
+    assert!(failures.is_empty(), "T-P4b-4:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-6**: every run, uncapped or at a §6 pin, both tenants: the
+/// explain-only list sends nothing, and each statement it lists, by text
+/// and settings, is one its plain run sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_6_explain_only_lists_what_the_run_sends() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-")) {
+        if o.eo_status != "ok" || o.eo_sent != 0 {
+            failures.push(format!(
+                "{k}: explain-only {} sent {}",
+                o.eo_status, o.eo_sent
+            ));
+        }
+        for (q, _) in &o.eo_statements {
+            if !o.sent.iter().any(|(s, _)| s == q) {
+                failures.push(format!("{k}: listed {} the run did not send", p4b_form(q)));
+            }
+        }
+    }
+    let (_, rec) = p4b_subject().await;
+    for org in CC_TENANTS {
+        for (id, node) in [("b13", true), ("b9", true), ("b7e", false)] {
+            let k = p4b_key("full", id, org, None, None);
+            let Some(o) = rec.get(&k) else {
+                if p4b_only().is_none() {
+                    failures.push(format!("{k}: not recorded"));
+                }
+                continue;
+            };
+            let names: Vec<&str> = o.eo_stages.iter().map(|(n, _)| n.as_str()).collect();
+            let entry = if node { "node 0: " } else { "selector 0: " };
+            let ok = o.undetermined.len() == 1
+                && o.undetermined[0].starts_with(entry)
+                && if node {
+                    o.eo_stages
+                        .iter()
+                        .any(|(n, sql)| n == "grouped_fetch" && p4b_is_node(sql))
+                        && names.contains(&"rollup_route")
+                } else {
+                    names.contains(&"rollup_piece")
+                        && o.eo_stages.iter().any(|(n, sql)| {
+                            n == "pushed_aggregate" && sql == "declined: NoSeriesListed"
+                        })
+                };
+            if !ok {
+                failures.push(format!("{k}: {names:?} {:?}", o.undetermined));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "T-P4b-6:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-8**: C21's late histogram: b10s and b10s2, both tenants, six
+/// statements, the node kept then dropped for the raw re-read, §4's
+/// charges and main's answers (b10s at 5,500: T-P4b-2); wbig at 30,350:
+/// four statements, charge 442,440, refused at 442,439; at 54,000 the
+/// five, nodes first, the two fallbacks in either order, the re-read last.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_8_a_late_histogram_drops_the_kept_node() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let answers = p4b_blocks(include_str!("golden/promql_compiler/p4b_answers.tsv"));
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        for id in ["b10s", "b10s2"] {
+            let k = p4b_key("full", id, org, None, None);
+            let Some(o) = rec.get(&k) else {
+                if p4b_only().is_none() {
+                    failures.push(format!("{k}: not recorded"));
+                }
+                continue;
+            };
+            let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
+            let last = forms.last().copied();
+            let nodes = forms.iter().filter(|f| **f == "node").count();
+            if (forms.len(), nodes, last) != (6, 2, Some("re-read list")) {
+                failures.push(format!("{k}: {forms:?}"));
+            }
+            // §4's charge, and main's answer (b10s2's grid is not the
+            // level's, so a node kept past the histogram answers otherwise).
+            let charge = p4b_declared("full", id, org).map(|(c, _)| c);
+            let answer = format!("=== {k}\t{}\n{}\n", o.status, o.answer);
+            if o.status != "ok" || Some(o.charge) != charge || answers.get(&k) != Some(&answer) {
+                failures.push(format!(
+                    "{k}: {} {}, want ok {charge:?} and main's answer",
+                    o.status, o.charge
+                ));
+            }
+        }
+        let Some(o) = rec.get(&p4b_key("full", "wbig", org, Some(30_350), None)) else {
+            if p4b_only().is_none() {
+                failures.push(format!("wbig 30,350 '{org}': not recorded"));
+            }
+            continue;
+        };
+        let refused = rec
+            .get(&p4b_key("full", "wbig", org, Some(30_350), Some(442_439)))
+            .map(|c| c.status.as_str());
+        if refused != Some("MetricSamples { cap: 442439 }") {
+            failures.push(format!("wbig 30,350 '{org}' at 442,439: {refused:?}"));
+        }
+        if (o.status.as_str(), o.charge, o.sent.len()) != ("ok", 442_440, 4) {
+            failures.push(format!(
+                "wbig 30,350 '{org}': {} {} in {}",
+                o.status,
+                o.charge,
+                o.sent.len()
+            ));
+        }
+        let Some(o) = rec.get(&p4b_key("full", "wbig", org, Some(54_000), None)) else {
+            continue;
+        };
+        let forms: Vec<&str> = o.sent.iter().map(|(q, _)| p4b_kind(q)).collect();
+        let ok = forms.len() == 5
+            && forms[..2] == ["node", "node"]
+            && forms[2..4].iter().all(|f| *f == "routed list")
+            && forms[4] == "re-read list";
+        if !ok {
+            failures.push(format!("wbig 54,000 '{org}': {forms:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "T-P4b-8:\n{}", failures.join("\n"));
+}
+
+/// plan-P4b §6's bands after the change, a pinned cap on `full`: the
+/// request, tenant, cap, charge and each statement sent as `kind:length`,
+/// sorted (T-P4b-9).
+const P4B_BANDS: &[(&str, &str, u64, u64, &str)] = &[
+    ("b1", "", 3000, 950, "routed lookup:5955"),
+    ("b1", "", 3505, 950, "routed lookup:5955"),
+    ("b1", "", 3506, 950, "routed list:3505"),
+    ("b1", "", 3600, 950, "routed list:3505"),
+    ("b1", "", 3698, 950, "routed list:3505"),
+    ("b1", "", 3699, 904, "node:3698"),
+    ("b1", "t2", 3000, 950, "routed lookup:5985"),
+    ("b1", "t2", 3513, 950, "routed lookup:5985"),
+    ("b1", "t2", 3514, 950, "routed list:3513"),
+    ("b1", "t2", 3600, 950, "routed list:3513"),
+    ("b1", "t2", 3702, 950, "routed list:3513"),
+    ("b1", "t2", 3703, 904, "node:3702"),
+    (
+        "b10s",
+        "",
+        1889,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        1890,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        2439,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        2989,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        2990,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3183,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3377,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3378,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3441,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3505,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        3506,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s",
+        "",
+        3691,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s",
+        "",
+        3877,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s",
+        "",
+        3878,
+        5002,
+        "label lookup:792 label lookup:794 node:3377 node:3877 re-read list:1889 routed list:2989",
+    ),
+    (
+        "b10s",
+        "",
+        744,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        794,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        795,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        796,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "",
+        797,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s",
+        "t2",
+        1893,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        1894,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        2445,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        2997,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        2998,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3189,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3381,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3382,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3447,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3513,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        3514,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s",
+        "t2",
+        3697,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s",
+        "t2",
+        3881,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s",
+        "t2",
+        3882,
+        5008,
+        "label lookup:798 label lookup:800 node:3381 node:3881 re-read list:1893 routed list:2997",
+    ),
+    (
+        "b10s",
+        "t2",
+        750,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        800,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        801,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        802,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s",
+        "t2",
+        803,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "",
+        1889,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        1890,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        2439,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        2989,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        2990,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3183,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3377,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3378,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3441,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3505,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        3506,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s2",
+        "",
+        3691,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s2",
+        "",
+        3877,
+        5706,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b10s2",
+        "",
+        3878,
+        4995,
+        "label lookup:792 label lookup:794 node:3377 node:3877 re-read list:1889 routed list:2989",
+    ),
+    (
+        "b10s2",
+        "",
+        744,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        794,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        795,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        796,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "",
+        797,
+        5706,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b10s2",
+        "t2",
+        1893,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        1894,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        2445,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        2997,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        2998,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3189,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3381,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3382,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3447,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3513,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3514,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3697,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3881,
+        5706,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b10s2",
+        "t2",
+        3882,
+        5001,
+        "label lookup:798 label lookup:800 node:3381 node:3881 re-read list:1893 routed list:2997",
+    ),
+    (
+        "b10s2",
+        "t2",
+        750,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        800,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        801,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        802,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b10s2",
+        "t2",
+        803,
+        5706,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    ("b13", "", 3000, 120, "routed lookup:5951"),
+    ("b13", "", 3700, 120, "routed list:3506"),
+    ("b13", "", 3879, 120, "routed list:3506"),
+    ("b13", "", 3880, 30, "node:3879"),
+    ("b13", "t2", 3000, 120, "routed lookup:5981"),
+    ("b13", "t2", 3700, 120, "routed list:3514"),
+    ("b13", "t2", 3883, 120, "routed list:3514"),
+    ("b13", "t2", 3884, 30, "node:3883"),
+    (
+        "b14",
+        "",
+        1402,
+        4870,
+        "float:396 histogram:559 routed lookup:5955",
+    ),
+    (
+        "b14",
+        "",
+        1452,
+        4870,
+        "float:396 histogram:559 routed lookup:5955",
+    ),
+    ("b14", "", 1453, 4870, "paired:1452 routed lookup:5955"),
+    ("b14", "", 3506, 4870, "paired:1452 routed list:3505"),
+    ("b14", "", 3698, 4870, "paired:1452 routed list:3505"),
+    ("b14", "", 3699, 4824, "node:3698 paired:1452"),
+    (
+        "b14",
+        "t2",
+        1406,
+        4870,
+        "float:398 histogram:561 routed lookup:5985",
+    ),
+    (
+        "b14",
+        "t2",
+        1456,
+        4870,
+        "float:398 histogram:561 routed lookup:5985",
+    ),
+    ("b14", "t2", 1457, 4870, "paired:1456 routed lookup:5985"),
+    ("b14", "t2", 3514, 4870, "paired:1456 routed list:3513"),
+    ("b14", "t2", 3702, 4870, "paired:1456 routed list:3513"),
+    ("b14", "t2", 3703, 4824, "node:3702 paired:1456"),
+    (
+        "b29",
+        "",
+        1889,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        1890,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        2439,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        2989,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        2990,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3183,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3377,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3378,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3441,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3505,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read lookup:3714 routed list:2989 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        3506,
+        5719,
+        "label lookup:792 label lookup:794 node:3377 re-read list:1889 routed list:2989 routed list:3505",
+    ),
+    (
+        "b29",
+        "",
+        744,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        794,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        795,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        796,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "",
+        797,
+        5719,
+        "label lookup:792 label lookup:794 re-read lookup:3714 routed lookup:5949 routed lookup:5955",
+    ),
+    (
+        "b29",
+        "t2",
+        1893,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        1894,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        2445,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        2997,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        2998,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3189,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3381,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3382,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3447,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3513,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read lookup:3732 routed list:2997 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        3514,
+        5719,
+        "label lookup:798 label lookup:800 node:3381 re-read list:1893 routed list:2997 routed list:3513",
+    ),
+    (
+        "b29",
+        "t2",
+        750,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        800,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        801,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        802,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b29",
+        "t2",
+        803,
+        5719,
+        "label lookup:798 label lookup:800 re-read lookup:3732 routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b8",
+        "",
+        3000,
+        1914,
+        "routed lookup:5949 routed lookup:5955",
+    ),
+    ("b8", "", 3500, 1914, "routed list:3497 routed lookup:5955"),
+    ("b8", "", 3600, 1914, "routed list:3497 routed list:3505"),
+    ("b8", "", 3698, 1914, "routed list:3497 routed list:3505"),
+    ("b8", "", 3699, 1868, "node:3698 routed list:3497"),
+    ("b8", "", 3754, 1868, "node:3698 routed list:3753"),
+    ("b8", "", 3760, 1868, "node:3698 routed list:3753"),
+    ("b8", "", 3952, 1868, "node:3698 routed list:3753"),
+    ("b8", "", 3953, 1868, "node:3952 routed list:3753"),
+    (
+        "b8",
+        "t2",
+        3000,
+        1914,
+        "routed lookup:5979 routed lookup:5985",
+    ),
+    (
+        "b8",
+        "t2",
+        3508,
+        1914,
+        "routed list:3505 routed lookup:5985",
+    ),
+    ("b8", "t2", 3600, 1914, "routed list:3505 routed list:3513"),
+    ("b8", "t2", 3702, 1914, "routed list:3505 routed list:3513"),
+    ("b8", "t2", 3703, 1868, "node:3702 routed list:3505"),
+    ("b8", "t2", 3762, 1868, "node:3702 routed list:3761"),
+    ("b8", "t2", 3768, 1868, "node:3702 routed list:3761"),
+    ("b8", "t2", 3956, 1868, "node:3702 routed list:3761"),
+    ("b8", "t2", 3957, 1868, "node:3956 routed list:3761"),
+    ("b9", "", 2500, 980, "routed lookup:5949"),
+    ("b9", "", 2989, 980, "routed lookup:5949"),
+    ("b9", "", 2990, 980, "routed list:2989"),
+    ("b9", "", 3377, 980, "routed list:2989"),
+    ("b9", "", 3378, 980, "node:3377 routed list:2989"),
+    ("b9", "t2", 2500, 980, "routed lookup:5979"),
+    ("b9", "t2", 2997, 980, "routed lookup:5979"),
+    ("b9", "t2", 2998, 980, "routed list:2997"),
+    ("b9", "t2", 3381, 980, "routed list:2997"),
+    ("b9", "t2", 3382, 980, "node:3381 routed list:2997"),
+    ("wb", "", 29500, 9000, "routed lookup:5981"),
+    ("wb", "", 40000, 30, "node:29989"),
+    ("wb", "t2", 29500, 9000, "routed lookup:6011"),
+    ("wb", "t2", 40000, 30, "node:29993"),
+    ("wbg", "", 10000, 9003, "node:3516 routed lookup:6237"),
+    ("wbg", "", 16000, 9003, "node:3516 routed lookup:6237"),
+    ("wbg", "", 16383, 9003, "node:3516 routed lookup:6237"),
+    ("wbg", "", 16384, 9003, "node:16383 routed lookup:6237"),
+    ("wbg", "", 29500, 9003, "node:16383 routed lookup:6237"),
+    ("wbg", "", 29989, 9003, "node:16383 routed lookup:6237"),
+    ("wbg", "", 29990, 33, "node:16383 node:29989"),
+    (
+        "wbg",
+        "",
+        3000,
+        9120,
+        "routed lookup:5951 routed lookup:5981",
+    ),
+    ("wbg", "", 30100, 33, "node:16383 node:29989"),
+    ("wbg", "", 30245, 33, "node:16383 node:29989"),
+    ("wbg", "", 30246, 33, "node:16383 node:30245"),
+    ("wbg", "", 3516, 9120, "routed list:3506 routed lookup:5981"),
+    ("wbg", "", 3517, 9003, "node:3516 routed lookup:5981"),
+    ("wbg", "", 54000, 33, "node:16383 node:30245"),
+    ("wbg", "", 6100, 9003, "node:3516 routed lookup:5981"),
+    ("wbg", "t2", 10000, 9003, "node:3520 routed lookup:6267"),
+    ("wbg", "t2", 16000, 9003, "node:3520 routed lookup:6267"),
+    ("wbg", "t2", 16387, 9003, "node:3520 routed lookup:6267"),
+    ("wbg", "t2", 16388, 9003, "node:16387 routed lookup:6267"),
+    ("wbg", "t2", 29500, 9003, "node:16387 routed lookup:6267"),
+    ("wbg", "t2", 29993, 9003, "node:16387 routed lookup:6267"),
+    ("wbg", "t2", 29994, 33, "node:16387 node:29993"),
+    (
+        "wbg",
+        "t2",
+        3000,
+        9120,
+        "routed lookup:5981 routed lookup:6011",
+    ),
+    ("wbg", "t2", 30100, 33, "node:16387 node:29993"),
+    ("wbg", "t2", 30249, 33, "node:16387 node:29993"),
+    ("wbg", "t2", 30250, 33, "node:16387 node:30249"),
+    (
+        "wbg",
+        "t2",
+        3520,
+        9120,
+        "routed list:3514 routed lookup:6011",
+    ),
+    ("wbg", "t2", 3521, 9003, "node:3520 routed lookup:6011"),
+    ("wbg", "t2", 54000, 33, "node:16387 node:30249"),
+    ("wbg", "t2", 6100, 9003, "node:3520 routed lookup:6011"),
+    ("wbi", "", 30000, 9000, "routed lookup:5981"),
+    ("wbi", "", 30300, 9000, "routed lookup:5981"),
+    ("wbi", "", 30301, 9000, "node:30300"),
+    ("wbi", "", 40000, 9000, "node:30300"),
+    ("wbi", "t2", 30000, 9000, "routed lookup:6011"),
+    ("wbi", "t2", 30304, 9000, "routed lookup:6011"),
+    ("wbi", "t2", 30305, 9000, "node:30304"),
+    ("wbi", "t2", 40000, 9000, "node:30304"),
+    (
+        "wbig",
+        "",
+        10000,
+        433440,
+        "node:3379 routed list:2990 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        16000,
+        433440,
+        "node:3379 routed list:15857 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        16246,
+        433440,
+        "node:3379 routed list:15857 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        16247,
+        433440,
+        "node:16246 routed list:15857 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        2500,
+        442440,
+        "re-read lookup:3731 routed lookup:5945 routed lookup:5981",
+    ),
+    (
+        "wbig",
+        "",
+        3000,
+        442440,
+        "re-read lookup:3731 routed list:2990 routed lookup:5981",
+    ),
+    (
+        "wbig",
+        "",
+        30000,
+        433440,
+        "node:16246 routed list:15857 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        30350,
+        442440,
+        "node:16246 node:30300 re-read lookup:3731 routed list:15857",
+    ),
+    (
+        "wbig",
+        "",
+        30427,
+        442440,
+        "node:16246 node:30300 re-read lookup:3731 routed list:15857",
+    ),
+    (
+        "wbig",
+        "",
+        30428,
+        433440,
+        "node:16246 node:30427 routed list:15857 routed lookup:6108",
+    ),
+    (
+        "wbig",
+        "",
+        3379,
+        442440,
+        "re-read lookup:3731 routed list:2990 routed lookup:5981",
+    ),
+    (
+        "wbig",
+        "",
+        3380,
+        442440,
+        "node:3379 re-read lookup:3731 routed list:2990 routed lookup:5981",
+    ),
+    (
+        "wbig",
+        "",
+        54000,
+        442440,
+        "node:16246 node:30427 re-read list:27111 routed list:15857 routed list:53950",
+    ),
+    (
+        "wbig",
+        "",
+        6000,
+        442440,
+        "node:3379 re-read lookup:3731 routed list:2990 routed lookup:5981",
+    ),
+    (
+        "wbig",
+        "t2",
+        10000,
+        433440,
+        "node:3383 routed list:2998 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        16000,
+        433440,
+        "node:3383 routed list:15865 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        16250,
+        433440,
+        "node:3383 routed list:15865 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        16251,
+        433440,
+        "node:16250 routed list:15865 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        2500,
+        442440,
+        "re-read lookup:3749 routed lookup:5975 routed lookup:6011",
+    ),
+    (
+        "wbig",
+        "t2",
+        3000,
+        442440,
+        "re-read lookup:3749 routed list:2998 routed lookup:6011",
+    ),
+    (
+        "wbig",
+        "t2",
+        30000,
+        433440,
+        "node:16250 routed list:15865 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        30350,
+        442440,
+        "node:16250 node:30304 re-read lookup:3749 routed list:15865",
+    ),
+    (
+        "wbig",
+        "t2",
+        30431,
+        442440,
+        "node:16250 node:30304 re-read lookup:3749 routed list:15865",
+    ),
+    (
+        "wbig",
+        "t2",
+        30432,
+        433440,
+        "node:16250 node:30431 routed list:15865 routed lookup:6138",
+    ),
+    (
+        "wbig",
+        "t2",
+        3383,
+        442440,
+        "re-read lookup:3749 routed list:2998 routed lookup:6011",
+    ),
+    (
+        "wbig",
+        "t2",
+        3384,
+        442440,
+        "node:3383 re-read lookup:3749 routed list:2998 routed lookup:6011",
+    ),
+    (
+        "wbig",
+        "t2",
+        54000,
+        442440,
+        "node:16250 node:30431 re-read list:27115 routed list:15865 routed list:53958",
+    ),
+    (
+        "wbig",
+        "t2",
+        6000,
+        442440,
+        "node:3383 re-read lookup:3749 routed list:2998 routed lookup:6011",
+    ),
+];
+
+/// **T-P4b-9**: every pinned cap of §6, each tenant at its own caps: the
+/// statements sent (kind and length; T-P4b-4 holds their settings), the
+/// charge, and the explain: below the node's length its
+/// `declined: StatementTooLarge` stage then the fallback's stages; above it
+/// the node's `grouped_fetch`.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_9_each_cap_band_takes_its_form() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    let mut seen = 0;
+    for (id, org, cap, charge, forms) in P4B_BANDS {
+        let k = p4b_key("full", id, org, Some(*cap), None);
+        let Some(o) = rec.get(&k) else {
+            if p4b_only().is_none() {
+                failures.push(format!("{k}: not run"));
+            }
+            continue;
+        };
+        seen += 1;
+        let mut got: Vec<String> = o.sent.iter().map(|(q, _)| p4b_form(q)).collect();
+        got.sort();
+        if (o.status.as_str(), o.charge, got.join(" ").as_str()) != ("ok", *charge, *forms) {
+            failures.push(format!(
+                "{k}: {} {} [{}], want ok {charge} [{forms}]",
+                o.status,
+                o.charge,
+                got.join(" ")
+            ));
+        }
+        let stages = o.stages.as_deref().unwrap_or_default();
+        let sent_nodes = o.sent.iter().filter(|(q, _)| p4b_is_node(q)).count();
+        let staged_nodes = stages
+            .iter()
+            .filter(|(n, sql, _)| n == "grouped_fetch" && p4b_is_node(sql))
+            .count();
+        if sent_nodes != staged_nodes {
+            failures.push(format!(
+                "{k}: {staged_nodes} node stages, {sent_nodes} sent"
+            ));
+        }
+    }
+    let pins: usize = p4b_cases(0)
+        .iter()
+        .map(|c| {
+            CC_TENANTS
+                .iter()
+                .map(|o| p4b_pins(c.id, o).len())
+                .sum::<usize>()
+        })
+        .sum();
+    if p4b_only().is_none() && seen != pins {
+        failures.push(format!("{seen} bands checked, {pins} pins"));
+    }
+    assert!(failures.is_empty(), "T-P4b-9:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-12**: b13 at cap 3,700 (inside the routed list's band, below
+/// the node): one `declined: StatementTooLarge` stage from the one fit
+/// order, then the fallback's routed read; P3b's committed lines hold the
+/// range nodes' fit order (T-P3b-1, T-P3b-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_12_a_level_node_over_the_cap_declines_once() {
+    if skipping() {
+        return;
+    }
+    let (_, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    for org in CC_TENANTS {
+        let k = p4b_key("full", "b13", org, Some(3_700), None);
+        let Some(o) = rec.get(&k) else {
+            if p4b_only().is_none() {
+                failures.push(format!("{k}: not recorded"));
+            }
+            continue;
+        };
+        let stages = o.stages.as_deref().unwrap_or_default();
+        let declines: Vec<usize> = stages
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, sql, _))| n == "pushed_aggregate" && sql.starts_with("declined:"))
+            .map(|(i, _)| i)
+            .collect();
+        let ok = declines.len() == 1
+            && stages[declines[0]].1 == "declined: StatementTooLarge"
+            && stages[declines[0] + 1..]
+                .iter()
+                .any(|(n, sql, _)| n == "rollup_piece" && p4b_kind(sql) == "routed list")
+            && !stages.iter().any(|(_, sql, _)| p4b_is_node(sql));
+        if !ok {
+            failures.push(format!(
+                "{k}: {:?}",
+                stages
+                    .iter()
+                    .map(|(n, sql, _)| format!("{n} {}", &sql[..sql.len().min(40)]))
+                    .collect::<Vec<_>>()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "T-P4b-12:\n{}", failures.join("\n"));
+}
+
+/// **T-P4b-10**: the level node's two forms on the cluster, both tenants
+/// and databases ([`p4b_forms`], run by the record). One member a group
+/// (b1, b5, b16, b17): sent per series, and the per-point statement
+/// rendered from the same inputs returns the same rows in the same order,
+/// `agg` by bits and flags. Several members (b3, b4, b13, bg): sent per
+/// point, main's answer at each step the run of the node's first grid
+/// point at or after it (bg: 1 every run). Every node
+/// re-renders from its inputs byte for byte, and its run rows are its
+/// charge.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_p4b_10_both_forms_answer_alike() {
+    if skipping() {
+        return;
+    }
+    let (a, rec) = p4b_subject().await;
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for (k, o) in rec.iter().filter(|(k, _)| k.ends_with("\t-\t-")) {
+        let (_, id, _) = p4b_fields(k);
+        let Some((_, several)) = p4b_form_case(id) else {
+            continue;
+        };
+        compared += 1;
+        let Some(f) = &o.forms else {
+            failures.push(format!("{k}: no node sent"));
+            continue;
+        };
+        if !f.rerendered {
+            failures.push(format!("{k}: the sent node does not re-render"));
+        }
+        let runs = f.rows.iter().filter(|r| r.0 == 5).count() as u64;
+        if runs != o.charge {
+            failures.push(format!("{k}: {runs} run rows, charge {}", o.charge));
+        }
+        if f.per_series == several {
+            failures.push(format!("{k}: per series {}", f.per_series));
+        }
+        if !several {
+            if f.other.as_ref() != Some(&f.rows) {
+                failures.push(format!(
+                    "{k}: the forms differ ({} and {:?} rows)",
+                    f.rows.len(),
+                    f.other.as_ref().map(Vec::len)
+                ));
+            }
+            continue;
+        }
+        // One group: main's series, its points by step index.
+        let p = &p4b_cases(*a)
+            .into_iter()
+            .find(|c| c.id == id)
+            .expect("a case")
+            .p;
+        let points: std::collections::HashMap<i64, u64> = o
+            .answer
+            .lines()
+            .skip(2)
+            .flat_map(|l| l.split('\t').nth(1).unwrap_or("").split(' '))
+            .filter_map(|pt| {
+                let (i, b) = pt.split_once(':')?;
+                Some((
+                    p.start_ms + i.parse::<i64>().ok()? * p.step_ms,
+                    u64::from_str_radix(b, 16).ok()?,
+                ))
+            })
+            .collect();
+        // Each of main's steps reads the node's first grid point at or
+        // after it (the request's steps on the level's lattice).
+        let mut matched = 0;
+        for r in f.rows.iter().filter(|r| r.0 == 5) {
+            if id == "bg" && f64::from_bits(r.4) != 1.0 {
+                failures.push(format!("{k}: a group run of {}", f64::from_bits(r.4)));
+            }
+        }
+        for (t, want) in &points {
+            if *t < f.grid.0 {
+                continue;
+            }
+            let gi = (t - f.grid.0 + f.grid.1 - 1).div_euclid(f.grid.1);
+            let Some(r) = f
+                .rows
+                .iter()
+                .find(|r| r.0 == 5 && i64::from(r.2) <= gi && gi <= i64::from(r.3))
+            else {
+                continue;
+            };
+            matched += 1;
+            if *want != r.4 {
+                failures.push(format!("{k}: at {t} {:x}, main {want:x}", r.4));
+            }
+        }
+        if matched == 0 {
+            failures.push(format!("{k}: no run point on main's steps"));
+        }
+    }
+    // b1, b5, b13, b17, bg on both databases; b3, b4, b16 on full.
+    if p4b_only().is_none() && compared != 2 * (5 * 2 + 3) {
+        failures.push(format!("{compared} nodes compared"));
+    }
+    assert!(failures.is_empty(), "T-P4b-10:\n{}", failures.join("\n"));
+}
