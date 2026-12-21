@@ -135,6 +135,13 @@ pub fn historical_resolution_query(
         .with_labels(lookup_tables(series_table, labels_table))
 }
 
+/// Issue #989 step P4a2: statement R of one concrete name: the labels of
+/// the series `ids_sql` returns, scoped by `name`. The plain labelled read
+/// and the pushed lookup read their members by this one text.
+pub fn one_name_labels(tenant: &Tenant, labels_table: &str, name: &str, ids_sql: &str) -> String {
+    series_labels_by_fingerprint(tenant, labels_table, &[name.to_string()], ids_sql)
+}
+
 /// Statement 4 (issue #623): `fingerprint, metric_name, labels` for the
 /// series an ID statement selects (mirrors `logql::exec`'s stage-2
 /// hydration precedent). Used only to hydrate the `SqlFallback` sample
@@ -309,12 +316,7 @@ pub(crate) fn split_lookup_query(
     );
     format!(
         "{}\nLIMIT {}",
-        super::series::series_labels_by_fingerprint(
-            tenant,
-            labels_table,
-            &[metric_name.to_string()],
-            &ids
-        ),
+        one_name_labels(tenant, labels_table, metric_name, &ids),
         cap.saturating_add(1)
     )
 }

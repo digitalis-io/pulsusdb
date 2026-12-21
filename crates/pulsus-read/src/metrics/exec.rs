@@ -731,11 +731,6 @@ pub(crate) fn selector_entry(i: usize) -> String {
     format!("selector {i}: what it sends after this statement depends on its rows")
 }
 
-/// Issue #914: the `undetermined` entry of pushed node `p`.
-fn node_entry(p: usize) -> String {
-    format!("node {p}: its selectors are read again if this statement's rows decline it")
-}
-
 /// Issue #914: an explain-only answer: the trace, every statement the run
 /// built before it stopped, sorted by text, and the memory route's verdict.
 #[derive(Debug, Clone)]
@@ -1695,16 +1690,70 @@ impl MetricsEngine {
                 // one statement, statement R inside it; R is not sent.
                 Shape::IndexPush {
                     node,
+                    kind: PushedKind::Instant(shape),
+                    by_index,
+                } => {
+                    let members = self
+                        .mem_of_index(
+                            cq,
+                            sel,
+                            by_index,
+                            (lower_excl, upper_incl),
+                            explain.as_deref_mut(),
+                        )
+                        .into();
+                    self.stage_mem_instant(
+                        cq,
+                        selector_id,
+                        node.self_pos,
+                        shape,
+                        members,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    );
+                    SelectorFetchPlan::Empty
+                }
+                Shape::IndexPush {
+                    node,
                     kind,
                     by_index,
                 } => {
+                    let members = self.mem_of_index(
+                        cq,
+                        sel,
+                        by_index,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                    );
                     self.stage_mem_push(
                         cq,
                         selector_id,
-                        sel,
                         node.self_pos,
                         kind,
-                        by_index,
+                        members,
+                        (lower_excl, upper_incl),
+                        explain.as_deref_mut(),
+                        &mut reads,
+                        &mut pending,
+                    );
+                    SelectorFetchPlan::Empty
+                }
+                // P4a2: a concrete name's lookup, inside the statement.
+                Shape::LookupPush {
+                    node,
+                    shape,
+                    ids,
+                    name,
+                } => {
+                    let members = MemMembers::of_lookup(cq, &self.config.labels_table, ids, name);
+                    self.stage_mem_instant(
+                        cq,
+                        selector_id,
+                        node.self_pos,
+                        shape,
+                        members,
                         (lower_excl, upper_incl),
                         explain.as_deref_mut(),
                         &mut reads,
@@ -2061,13 +2110,8 @@ impl MetricsEngine {
                 }
             }
             for push in &pending {
-                if let PendingPush::Range {
-                    self_pos,
-                    sql: Some(_),
-                    ..
-                } = push
-                {
-                    e.undetermined.push(node_entry(*self_pos));
+                if let Some(c) = push.undetermined() {
+                    e.undetermined.push(render::continuation_entry(c));
                 }
             }
         }
@@ -2164,7 +2208,7 @@ impl MetricsEngine {
             // its `Level` sides' and the other listed routed selectors'.
             let (own, hist_n) = match &result {
                 PushResult::Range { rows, .. } => (rows.histograms(), rows.hist_n()),
-                PushResult::Instant { .. } => (0.0, 0.0),
+                PushResult::Instant { .. } | PushResult::Follow { .. } => (0.0, 0.0),
             };
             // `hist_n` counts the node's `Level` sides and the other listed
             // routed selectors; its own sentinel also counts a `Raw` side.
@@ -2302,7 +2346,7 @@ impl MetricsEngine {
                 kept_again.iter().map(|(pos, _)| *pos).collect();
             kept.retain(|r| match r {
                 PushResult::Range { self_pos, .. } => !reread.contains(self_pos),
-                PushResult::Instant { .. } => true,
+                PushResult::Instant { .. } | PushResult::Follow { .. } => true,
             });
             again.extend(kept_again.into_iter().flat_map(|(_, a)| a));
             #[cfg(test)]
@@ -2478,10 +2522,10 @@ impl MetricsEngine {
                     &self.config.samples_table,
                     &self.config.hist_samples_table,
                     &sql,
-                    &super::render::series::series_labels_by_fingerprint(
+                    &super::render::series::one_name_labels(
                         cq.tenant(),
                         &self.config.labels_table,
-                        &[name.to_string()],
+                        name,
                         &sql,
                     ),
                     "labels",
@@ -2732,6 +2776,104 @@ impl MetricsEngine {
         }
     }
 
+    /// Issue #904 part 6 and P4a2: a name-less shape B node's members over
+    /// the label index: its ID statement, statement R (capped) and the cap,
+    /// and its `series_resolution` stage; one construction for both grids.
+    fn mem_of_index(
+        &self,
+        cq: &CompiledQuery<'_>,
+        sel: &SelectorSpec,
+        by_index: ByIndex,
+        (lower_excl, upper_incl): (i64, i64),
+        explain: Option<&mut PlanExplain>,
+    ) -> IndexMembers {
+        let ByIndex { ids_sql, cap } = by_index;
+        if let Some(e) = explain {
+            e.push(
+                "series_resolution",
+                format!(
+                    "label index: read in the pushed statement (name-less selector, cap {cap})"
+                ),
+                None,
+            );
+        }
+        let r_sql = super::render::series::nameless_resolution_query(
+            cq.tenant(),
+            self.series_tables(),
+            &sel.matchers,
+            DataWindow {
+                start_ms: lower_excl,
+                end_ms: upper_incl,
+            },
+            cap,
+        );
+        IndexMembers {
+            ids_sql,
+            r_sql,
+            cap,
+        }
+    }
+
+    /// Issue #904 part 6 and P4a2: a shape B node whose members statement
+    /// R reads inside its statement. On a range grid the statement's sample
+    /// reads are gated shut when every group has one member, and the
+    /// completion then sends the listed per-series read (`then_listed`).
+    #[allow(clippy::too_many_arguments)]
+    fn stage_mem_instant(
+        &self,
+        cq: &CompiledQuery<'_>,
+        selector_id: SelectorId,
+        self_pos: usize,
+        shape: &super::grouped::GroupedShape,
+        members: MemMembers,
+        (lower_excl, upper_incl): (i64, i64),
+        explain: Option<&mut PlanExplain>,
+        reads: &mut compile::SelectorReads,
+        pending: &mut Vec<PendingPush>,
+    ) {
+        let name_in_key = super::grouped::by_name(shape.grouping.as_ref());
+        let MemMembers {
+            ids_sql,
+            r_sql,
+            cap,
+        } = members;
+        let sql = render::grouped_by_mem(
+            cq,
+            &self.config.samples_table,
+            &self.config.hist_samples_table,
+            &ids_sql,
+            &r_sql,
+            shape.grouping.as_ref(),
+            name_in_key,
+            shape.grid,
+            lower_excl,
+            upper_incl,
+            shape.op,
+            cap,
+        );
+        if let Some(e) = explain {
+            reads.push(compile::SelectorRead {
+                selector: selector_id,
+                pred: compile::grouped_selector_pred(
+                    &sample::window_predicate(lower_excl, upper_incl),
+                    &sample::subquery_predicate(&ids_sql),
+                ),
+                shape: compile::PqlShape::GroupedRuns { node: self_pos },
+            });
+            e.push("grouped_fetch", sql.sql().to_string(), None);
+        }
+        // The same test the statement's gate is written under.
+        // P4a2 stub: never followed up.
+        let then_listed: Option<Box<(i64, i64)>> = None;
+        pending.push(PendingPush::Mem {
+            self_pos,
+            shape: shape.clone(),
+            sql,
+            cap,
+            then_listed,
+        });
+    }
+
     /// Issue #904 part 6: a pushed node over a selector with no metric name
     /// and no `__name__` matcher, as one statement reading statement R
     /// inside it: shape B's reads its runs; shape A's falls back
@@ -2741,74 +2883,21 @@ impl MetricsEngine {
         &self,
         cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
-        sel: &SelectorSpec,
         self_pos: usize,
         kind: PushedKind<'_>,
-        by_index: ByIndex,
+        members: IndexMembers,
         (lower_excl, upper_incl): (i64, i64),
-        mut explain: Option<&mut PlanExplain>,
+        explain: Option<&mut PlanExplain>,
         reads: &mut compile::SelectorReads,
         pending: &mut Vec<PendingPush>,
     ) {
-        let window = DataWindow {
-            start_ms: lower_excl,
-            end_ms: upper_incl,
-        };
-        let ByIndex { ids_sql: ids, cap } = by_index;
-        let r_sql = super::render::series::nameless_resolution_query(
-            cq.tenant(),
-            self.series_tables(),
-            &sel.matchers,
-            window,
+        let IndexMembers {
+            ids_sql: ids,
+            r_sql,
             cap,
-        );
-        if let Some(e) = explain.as_mut() {
-            e.push(
-                "series_resolution",
-                format!(
-                    "label index: read in the pushed statement (name-less selector, cap {cap})"
-                ),
-                None,
-            );
-        }
+        } = members;
         match kind {
-            PushedKind::Instant(shape) => {
-                let name_in_key = shape
-                    .grouping
-                    .as_ref()
-                    .is_some_and(|g| !g.without && g.labels.iter().any(|l| l == "__name__"));
-                let sql = render::grouped_by_mem(
-                    cq,
-                    &self.config.samples_table,
-                    &self.config.hist_samples_table,
-                    &ids,
-                    &r_sql,
-                    shape.grouping.as_ref(),
-                    name_in_key,
-                    shape.grid,
-                    lower_excl,
-                    upper_incl,
-                    shape.op,
-                    cap,
-                );
-                if let Some(e) = explain {
-                    reads.push(compile::SelectorRead {
-                        selector: selector_id,
-                        pred: compile::grouped_selector_pred(
-                            &sample::window_predicate(lower_excl, upper_incl),
-                            &sample::subquery_predicate(&ids),
-                        ),
-                        shape: compile::PqlShape::GroupedRuns { node: self_pos },
-                    });
-                    e.push("grouped_fetch", sql.sql().to_string(), None);
-                }
-                pending.push(PendingPush::Mem {
-                    self_pos,
-                    shape: shape.clone(),
-                    sql,
-                    cap,
-                });
-            }
+            PushedKind::Instant(_) => unreachable!("P4a2: staged by stage_mem_instant"),
             PushedKind::Range(shape) => {
                 let push = super::grouped::decide_range(shape);
                 let sql = render::range_by_mem(
@@ -4012,6 +4101,7 @@ impl MetricsEngine {
                 shape,
                 sql,
                 cap,
+                then_listed,
             } => {
                 // Issue #904 part 6: each row charged as it arrives; the
                 // cap and the route judged after the stream.
@@ -4025,14 +4115,7 @@ impl MetricsEngine {
                     |row, class| read.row(row, class),
                 )
                 .await?;
-                let MemRead { keys_json, runs } = read.finish(cap)?;
-                let (push, runs) = super::grouped::push_from_mem(&shape, &keys_json, runs)
-                    .map_err(ReadError::Promql)?;
-                Ok(PushResult::Instant {
-                    self_pos,
-                    push,
-                    runs,
-                })
+                mem_result(self_pos, &shape, read.finish(cap)?, then_listed)
             }
             PendingPush::Range {
                 self_pos,
@@ -5842,8 +5925,30 @@ enum PendingPush {
         self_pos: usize,
         shape: super::grouped::GroupedShape,
         sql: Statement,
-        cap: u64,
+        cap: Option<u64>,
+        /// P4a2: on a range grid, the window the listed per-series read
+        /// covers when the sentinel shows one member a group.
+        then_listed: Option<Box<(i64, i64)>>,
     },
+}
+
+impl PendingPush {
+    /// P4a2: what an explain-only run cannot settle about this push.
+    fn undetermined(&self) -> Option<render::Continuation> {
+        match self {
+            PendingPush::Range {
+                self_pos,
+                sql: Some(_),
+                ..
+            } => Some(render::Continuation::Rereads(*self_pos)),
+            PendingPush::Mem {
+                self_pos,
+                then_listed: Some(_),
+                ..
+            } => Some(render::Continuation::Follows(*self_pos)),
+            _ => None,
+        }
+    }
 }
 
 /// A [`PendingPush`] whose statements have run.
@@ -5852,6 +5957,15 @@ enum PushResult {
         self_pos: usize,
         push: super::grouped::GroupedPush,
         runs: Vec<super::grouped::Run>,
+    },
+    /// P4a2: a statement-R-fed node whose first statement showed one
+    /// member a group on a range grid; `follow_listed` sends its listed
+    /// per-series read over `window` and makes it an `Instant`.
+    #[allow(dead_code)] // P4a2 stub: never built.
+    Follow {
+        self_pos: usize,
+        push: super::grouped::GroupedPush,
+        window: (i64, i64),
     },
     Range {
         self_pos: usize,
@@ -6316,6 +6430,7 @@ async fn nodes_offloaded(
                     self_pos,
                     push,
                     runs,
+                    ..
                 } => out.push((
                     self_pos,
                     super::grouped::instant_node(&push, vec![runs], &token)?,
@@ -6336,6 +6451,13 @@ async fn nodes_offloaded(
                         });
                     }
                 },
+                // P4a2: `follow_listed` made every follow-up an `Instant`
+                // after the join.
+                PushResult::Follow { .. } => {
+                    return Err(pulsus_promql::PromqlError::Unsupported {
+                        construct: "a pushed node whose listed read was not sent".to_string(),
+                    });
+                }
             }
         }
         Ok(out)
@@ -6462,12 +6584,115 @@ struct Labelled {
     ids_seen: Option<u64>,
 }
 
+/// P4a2: where a statement-R-fed shape B node's members come from: the
+/// ID statement, statement R, and the cap (`None`: a concrete lookup,
+/// which has none).
+struct MemMembers {
+    ids_sql: String,
+    r_sql: String,
+    cap: Option<u64>,
+}
+
+/// Issue #904 part 6 and P4a2: a name-less node's members, read from the
+/// label index: [`MetricsEngine::mem_of_index`]'s, for either grid.
+struct IndexMembers {
+    ids_sql: String,
+    r_sql: String,
+    cap: u64,
+}
+
+impl From<IndexMembers> for MemMembers {
+    fn from(m: IndexMembers) -> Self {
+        MemMembers {
+            ids_sql: m.ids_sql,
+            r_sql: m.r_sql,
+            cap: Some(m.cap),
+        }
+    }
+}
+
+impl MemMembers {
+    /// A concrete name's lookup: statement R scoped by the name.
+    fn of_lookup(cq: &CompiledQuery<'_>, labels_table: &str, ids_sql: String, name: &str) -> Self {
+        let r_sql =
+            super::render::series::one_name_labels(cq.tenant(), labels_table, name, &ids_sql);
+        MemMembers {
+            ids_sql,
+            r_sql,
+            cap: None,
+        }
+    }
+}
+
+/// P4a2: each pushed node's result after the follow-ups: a `Follow` takes
+/// the runs sent for it, by position, and becomes an `Instant`; every other
+/// result is kept as it was.
+#[allow(dead_code)] // P4a2 stub: never called.
+fn follow_results(
+    pushed: Vec<Result<PushResult, ReadError>>,
+    runs: Vec<Result<Vec<super::grouped::Run>, ReadError>>,
+) -> Vec<Result<PushResult, ReadError>> {
+    // P4a2 stub.
+    let _ = (pushed, runs);
+    Vec::new()
+}
+
+/// Issue #904 part 6 and P4a2: a statement-R-fed node's result from its
+/// statement's read: on a range grid of one member a group, the listed
+/// read that follows over the window; else the statement's runs.
+fn mem_result(
+    self_pos: usize,
+    shape: &super::grouped::GroupedShape,
+    read: MemRead,
+    then_listed: Option<Box<(i64, i64)>>,
+) -> Result<PushResult, ReadError> {
+    use super::grouped::RunForm;
+    let MemRead {
+        series_n,
+        groups_n,
+        keys_json,
+        ids_json,
+        runs,
+    } = read;
+    let form = RunForm::of(
+        usize::try_from(series_n).unwrap_or(usize::MAX),
+        usize::try_from(groups_n).unwrap_or(usize::MAX),
+    );
+    match (form, then_listed) {
+        (RunForm::PerSeries, Some(window)) => {
+            drop(runs);
+            let (push, _) =
+                super::grouped::push_from_mem(shape, &keys_json, ids_json.as_deref(), Vec::new())
+                    .map_err(ReadError::Promql)?;
+            Ok(PushResult::Follow {
+                self_pos,
+                push,
+                window: *window,
+            })
+        }
+        _ => {
+            let (push, runs) = super::grouped::push_from_mem(shape, &keys_json, None, runs)
+                .map_err(ReadError::Promql)?;
+            Ok(PushResult::Instant {
+                self_pos,
+                push,
+                runs,
+            })
+        }
+    }
+}
+
 /// Issue #904 part 6: what a statement-R-fed shape-B statement
 /// ([`super::render::grouped::grouped_fetch_by_mem`]) read: the group keys,
 /// `toJSONString(keys)`, and each run as `(gid, gi_start, gi_end, agg,
 /// flags)`.
 struct MemRead {
+    series_n: u64,
+    groups_n: u64,
     keys_json: String,
+    /// P4a2: the members' IDs in gid order, when the statement returned
+    /// them (one member a group, on a range grid).
+    ids_json: Option<String>,
     runs: Vec<(u32, u32, u32, f64, u8)>,
 }
 
@@ -6498,8 +6723,8 @@ fn no_sentinel() -> ReadError {
 /// index still in the `fingerprint` column.
 #[derive(Default)]
 struct MemRunsRead {
-    /// The sentinel's `(series_n, groups_n, keys text)`.
-    sentinel: Option<(u64, u64, String)>,
+    /// The sentinel's `(series_n, groups_n, keys text, IDs text)`.
+    sentinel: Option<(u64, u64, String, Option<String>)>,
     /// Each run with its group index still in the `fingerprint` column.
     runs: Vec<(Fingerprint, u32, u32, f64, u8)>,
 }
@@ -6508,14 +6733,11 @@ impl MemRunsRead {
     fn row(&mut self, row: LabelledPairedRow, class: LabelledClass) -> Result<(), ReadError> {
         match class {
             LabelledClass::Sentinel => {
-                let text = row
-                    .h
-                    .into_iter()
-                    .next()
-                    .map(|x| x.labels)
-                    .unwrap_or_default();
+                let mut h = row.h.into_iter().map(|x| x.labels);
+                let text = h.next().unwrap_or_default();
+                let ids = h.next();
                 // Both counts are lengths, so whole and non-negative.
-                self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text));
+                self.sentinel = Some((u64::try_from(row.t).unwrap_or(0), row.v as u64, text, ids));
             }
             LabelledClass::Run => {
                 let flags = row.h.first().map_or(0, |x| x.hist.counter_reset_hint);
@@ -6540,9 +6762,11 @@ impl MemRunsRead {
 
     /// After the stream: today's `OverCardinality` past `cap`, else the
     /// runs.
-    fn finish(self, cap: u64) -> Result<MemRead, ReadError> {
-        let (series_n, groups_n, keys_json) = self.sentinel.ok_or_else(no_sentinel)?;
-        if series_n > cap {
+    fn finish(self, cap: Option<u64>) -> Result<MemRead, ReadError> {
+        let (series_n, groups_n, keys_json, ids_json) = self.sentinel.ok_or_else(no_sentinel)?;
+        if let Some(cap) = cap
+            && series_n > cap
+        {
             return Err(over_cardinality(series_n, cap));
         }
         // The group index, read back from the `UInt128` column it rode in.
@@ -6561,7 +6785,13 @@ impl MemRunsRead {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(MemRead { keys_json, runs })
+        Ok(MemRead {
+            series_n,
+            groups_n,
+            keys_json,
+            ids_json,
+            runs,
+        })
     }
 }
 
@@ -7770,7 +8000,7 @@ mod tests {
         }
 
         fn finish(self, cap: u64) -> Result<MemRead, ReadError> {
-            self.read.finish(cap)
+            self.read.finish(Some(cap))
         }
     }
 
@@ -7932,7 +8162,9 @@ mod tests {
         ] {
             charge.row(r).expect("charged");
         }
-        let MemRead { keys_json, runs } = charge.finish(50_000).expect("the runs");
+        let MemRead {
+            keys_json, runs, ..
+        } = charge.finish(50_000).expect("the runs");
         assert_eq!(keys_json, keys);
         assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1, 2]);
     }
@@ -8071,6 +8303,77 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// **T-P4a2-13**: each follow-up's runs go to the node they were sent
+    /// for. Two `Follow`s (nodes 0 and 2) around a node that answered
+    /// directly (node 1): node 0 takes runs of 7, node 2 runs of 2, node 1
+    /// keeps its own.
+    #[test]
+    fn t_p4a2_13_each_follow_up_keeps_its_own_runs() {
+        use super::super::grouped::{Grid, GroupedOp, GroupedPush, Run};
+        let push = |n: u128| GroupedPush {
+            op: GroupedOp::Count,
+            selector: 0,
+            metric_name: Some("m".to_string()),
+            gids: vec![0],
+            fingerprints: vec![Fingerprint::from_raw(n)],
+            groups: vec![(pulsus_promql::Labels::default(), None::<String>)],
+            grid: Grid {
+                start_ms: 0,
+                step_ms: 60_000,
+                points: 3,
+                lookback_ms: 300_000,
+            },
+            expr_pos: 0,
+            instant: false,
+        };
+        let run = |agg: f64| Run {
+            gid: 0,
+            gi_start: 0,
+            gi_end: 2,
+            agg,
+            flags: None,
+        };
+        let follow = |p: usize, n: u128| {
+            Ok(PushResult::Follow {
+                self_pos: p,
+                push: push(n),
+                window: (0, 120_000),
+            })
+        };
+        let direct = Ok(PushResult::Instant {
+            self_pos: 1,
+            push: push(11),
+            runs: vec![run(5.0)],
+        });
+        let got = follow_results(
+            vec![follow(0, 10), direct, follow(2, 12)],
+            vec![Ok(vec![run(7.0)]), Ok(Vec::new()), Ok(vec![run(2.0)])],
+        );
+        let seen: Vec<(usize, Fingerprint, Vec<u64>)> = got
+            .into_iter()
+            .map(|r| match r {
+                Ok(PushResult::Instant {
+                    self_pos,
+                    push,
+                    runs,
+                }) => (
+                    self_pos,
+                    push.fingerprints[0],
+                    runs.iter().map(|r| r.agg.to_bits()).collect(),
+                ),
+                _ => panic!("every result an Instant"),
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (0, Fingerprint::from_raw(10), vec![7f64.to_bits()]),
+                (1, Fingerprint::from_raw(11), vec![5f64.to_bits()]),
+                (2, Fingerprint::from_raw(12), vec![2f64.to_bits()]),
+            ]
+        );
     }
 
     /// **T-P4r-5**: a push of four members in four groups, on a range grid,
@@ -12059,6 +12362,28 @@ pub(crate) mod statement_tests {
         assert!(
             charged_n <= 1_528 && each_n <= 1_416 && lookup_n <= 1_440,
             "charged {charged_n} (base 1,528), each {each_n} (base 1,416), lookup {lookup_n} (base 1,440)"
+        );
+    }
+
+    /// **T-P4a2-14** (futures): the follow-up phase adds nothing to the
+    /// futures of a request that sends none: `read_selectors` and
+    /// `query_inner_facts` are no larger than the base's (2788450c, this
+    /// toolchain, the test profile: 3,136 and 5,184 B).
+    #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
+    #[tokio::test]
+    async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
+        fn size<F: FnOnce() -> Fut, Fut>(_: &F) -> usize {
+            std::mem::size_of::<Fut>()
+        }
+        let a = StubServer::start(Mode::Code(60));
+        let e = engine(&a).await;
+        let budget = SampleBudget::new(10);
+        let rs = || e.read_selectors(todo!(), todo!(), &budget, None);
+        let qf = || e.query_inner_facts(todo!(), None, None);
+        let (rs, qf) = (size(&rs), size(&qf));
+        assert!(
+            rs <= 3_136 && qf <= 5_184,
+            "read_selectors {rs} (base 3,136), query_inner_facts {qf} (base 5,184)"
         );
     }
 

@@ -11,7 +11,7 @@ use super::grouped::{
     PushShape, RangePush, RangeShape, members_of, members_of_groups,
 };
 use super::labels::MetricGroups;
-use super::series::{ByIndex, SelectorSeries, Taken};
+use super::series::{ByIndex, NamingRef, SelectorSeries, Taken};
 use crate::logql::explain::PlanExplain;
 
 /// The candidate nodes (design part 1 §4.3): `node_verdicts`' output,
@@ -239,6 +239,16 @@ pub(super) enum Shape<'s, 'n> {
         series: SelectorSeries<'s>,
         name: &'n str,
     },
+    /// P4a2: a concrete name whose naming is a lookup, under a pushed
+    /// grouped read: statement R, scoped by the name, inside the node's
+    /// statement.
+    #[allow(dead_code)] // P4a2 stub: never chosen.
+    LookupPush {
+        node: &'n PushShape,
+        shape: &'n GroupedShape,
+        ids: String,
+        name: &'n str,
+    },
     /// A concrete name under a pushed grouped instant read.
     Instant {
         node: &'n PushShape,
@@ -351,17 +361,18 @@ pub(super) fn choose<'s, 'n>(
                 (_, Some(route)) => chosen(Shape::Routed { route, series }),
                 // Issue #989 step P4a: the members are the naming's list, a
                 // split lookup's list included.
-                (Some((node, PushKind::Instant(shape))), None) => {
-                    match members_of(series.naming_listed(), name)
-                        .map(|members| instant_push(shape, members))
-                    {
-                        Ok(push) => chosen(Shape::Instant { node, push, series }),
-                        Err(reason) => Choice {
-                            shape: Shape::Plain { series },
-                            declined: Some(reason),
-                        },
+                // P4a2: a lookup reads its members inside the statement.
+                (Some((node, PushKind::Instant(shape))), None) => match series.naming_ref() {
+                    NamingRef::Listed(list) => {
+                        let push = instant_push(shape, members_of(list, name));
+                        chosen(Shape::Instant { node, push, series })
                     }
-                }
+                    // P4a2 stub: a lookup declines, as the base does.
+                    NamingRef::Lookup(_) => Choice {
+                        shape: Shape::Plain { series },
+                        declined: Some(super::grouped::DeclineReason::ResolutionNotFingerprints),
+                    },
+                },
                 (Some((node, PushKind::Range(shape))), None) => chosen(Shape::RawRange {
                     node,
                     shape,
@@ -393,6 +404,7 @@ pub(super) enum ShapeKind {
     Empty,
     IndexRead,
     IndexPush,
+    LookupPush,
     FanOut,
     GroupsInstant,
     GroupsRange,
@@ -412,6 +424,7 @@ impl Shape<'_, '_> {
             Shape::Empty => ShapeKind::Empty,
             Shape::IndexRead(_) => ShapeKind::IndexRead,
             Shape::IndexPush { .. } => ShapeKind::IndexPush,
+            Shape::LookupPush { .. } => ShapeKind::LookupPush,
             Shape::FanOut(_) => ShapeKind::FanOut,
             Shape::GroupsInstant { .. } => ShapeKind::GroupsInstant,
             Shape::GroupsRange { .. } => ShapeKind::GroupsRange,

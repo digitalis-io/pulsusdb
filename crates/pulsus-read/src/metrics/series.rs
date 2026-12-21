@@ -136,6 +136,13 @@ pub(super) enum Naming {
     Lookup(String),
 }
 
+/// [`Naming`], borrowed from the selector (P4a2).
+pub(super) enum NamingRef<'a> {
+    Listed(&'a [(Fingerprint, LabelSet)]),
+    #[allow(dead_code)] // P4a2 stub: the lookup declines.
+    Lookup(&'a str),
+}
+
 /// What a selector's explain stage says (issue #980 part 2).
 #[derive(Debug, PartialEq)]
 pub(super) enum Note<'a> {
@@ -185,9 +192,13 @@ impl SelectorSeries<'_> {
         listed(&self.naming).map(<[_]>::len)
     }
 
-    /// Issue #989 step P4a: the naming's list, a shape B push's members.
-    pub(super) fn naming_listed(&self) -> Option<&[(Fingerprint, LabelSet)]> {
-        listed(&self.naming)
+    /// Issue #989 steps P4a and P4a2: what the naming names, borrowed: a
+    /// shape B push's members, or the statement that looks them up.
+    pub(super) fn naming_ref(&self) -> NamingRef<'_> {
+        match &self.naming {
+            LabelledResolution::Series { pairs, .. } => NamingRef::Listed(pairs),
+            LabelledResolution::SqlFallback { sql, .. } => NamingRef::Lookup(sql),
+        }
     }
 
     /// Issue #989 step 7: whether the read's list is every series the
@@ -938,7 +949,7 @@ mod tests {
         ".note(",
         "basis_listed(",
         "naming_listed_len(",
-        "naming_listed(",
+        "naming_ref(",
         "naming_whole(",
     ];
 
@@ -971,7 +982,7 @@ mod tests {
                 "fn basis_listed(&self, id: SelectorId)",
                 &["first_answer(", "listed("][..],
             ),
-            ("fn naming_listed(", &["listed("][..]),
+            ("fn naming_ref(", &[][..]),
             ("fn naming_listed_len(", &["listed("][..]),
             ("fn info_first_answer_len(", &["listed("][..]),
             ("fn note(", &["first_answer("][..]),
@@ -1044,7 +1055,7 @@ mod tests {
             (
                 "grouped instant",
                 find(shape, 0, |l| l.starts_with("pub(super) fn choose")).map(|at| (shape, at)),
-                &["naming_listed("],
+                &["naming_ref("],
             ),
             (
                 "level side",

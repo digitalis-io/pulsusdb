@@ -649,6 +649,39 @@ async fn the_twelve_query_and_grouping_combinations_agree_bit_for_bit() {
     h.finish().await;
 }
 
+/// **T-P4a2-5**: the statement text of each run form is `RunForm::of`'s
+/// rule. ClickHouse evaluates `sql_condition(form)` over `series_n` and
+/// `groups_n` bound to five pairs; it is true exactly where `RunForm::of`
+/// returns `form`, and `(0, 0)` is `PerPoint`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t_p4a2_5_the_run_form_condition_is_run_forms_rule() {
+    if !should_run() {
+        return;
+    }
+    let client = ChClient::new(test_config("default"))
+        .await
+        .expect("connect");
+    assert_eq!(RunForm::of(0, 0), RunForm::PerPoint);
+    for form in [RunForm::PerPoint, RunForm::PerSeries] {
+        let cond = grouped::sql_condition(form);
+        for (s, g) in [(0u64, 0u64), (1, 1), (3, 3), (3, 2), (4, 5)] {
+            let sql = format!(
+                "SELECT toString(toUInt8({cond})) AS s FROM (SELECT toUInt64({s}) AS series_n, toUInt64({g}) AS groups_n)"
+            );
+            let got = client
+                .query_strings(&sql, &QuerySettings::new())
+                .await
+                .expect("evaluates");
+            let want = RunForm::of(s as usize, g as usize) == form;
+            assert_eq!(
+                got,
+                vec![u8::from(want).to_string()],
+                "{form:?} ({s}, {g}): {cond}"
+            );
+        }
+    }
+}
+
 /// Issue #904 part 2: a pushed `min`/`max`/`count`/`group` node is ONE
 /// statement over all 606 series, where it was one per 500, and answers
 /// what the in-process route answers.
