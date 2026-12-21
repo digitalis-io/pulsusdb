@@ -1494,8 +1494,10 @@ impl<'a> SideSeries<'a> {
     /// declares `series_ids` from, for level and raw statements alike.
     pub fn ids_from(&self) -> IdsFrom<'a> {
         match *self {
-            SideSeries::Known { list, .. } => IdsFrom::List(list),
-            SideSeries::Ids { ids } | SideSeries::ListedIds { ids, .. } => IdsFrom::Lookup(ids),
+            SideSeries::Known { list, .. } | SideSeries::ListedIds { list, .. } => {
+                IdsFrom::List(list)
+            }
+            SideSeries::Ids { ids } => IdsFrom::Lookup(ids),
             SideSeries::Table { name, .. } => IdsFrom::Table(name),
         }
     }
@@ -1504,8 +1506,8 @@ impl<'a> SideSeries<'a> {
     /// side, else its ID statement (issue #989 step 6.2a).
     pub fn set(&self) -> Set<'a> {
         match *self {
-            SideSeries::Ids { ids } | SideSeries::ListedIds { ids, .. } => Set::Lookup(ids),
-            SideSeries::Known { list, .. } => Set::List(list),
+            SideSeries::Ids { ids } => Set::Lookup(ids),
+            SideSeries::Known { list, .. } | SideSeries::ListedIds { list, .. } => Set::List(list),
             SideSeries::Table { name, .. } => Set::Table(name),
         }
     }
@@ -1768,8 +1770,10 @@ FROM (
 /// Issue #579 part 4: `MEMBERS` — each series' rank in `(name, ID)` order,
 /// the order the evaluator folds in, and its stored label pairs.
 pub fn members(side: &SideSql<'_>) -> String {
-    let ids = match side.series {
-        SideSeries::Ids { ids } | SideSeries::ListedIds { ids, .. } => ids,
+    let set = match side.series {
+        // Issue #989 step 8: a listed raw join side's members are read over
+        // its IDs.
+        SideSeries::Ids { .. } | SideSeries::ListedIds { .. } => side.series.set(),
         // Issue #18 part 2c: the label cache's own members.
         SideSeries::Known { members, .. } => return members.to_string(),
         SideSeries::Table { name, .. } => return names::members_from(name),
@@ -1787,7 +1791,7 @@ FROM (
 )",
         r.from(),
         r.org(),
-        scope(Some(&name), Set::Lookup(ids), Some("    "))
+        scope(Some(&name), set, Some("    "))
     ))
 }
 
@@ -2610,6 +2614,11 @@ pub fn listed_side(
     pairs.sort_unstable_by_key(|(fp, _)| *fp);
     let fps: Vec<FpLiteral> = pairs.iter().map(|(fp, _)| *fp).collect();
     let list = sample::render_fingerprint_list(&fps);
+    // Issue #989 step 8: a `ListedIds` side's members stay on the label
+    // table, so none are written.
+    if kind == names::FormKind::ListedIds {
+        return names::Written::Ids { list };
+    }
     names::Written::Known {
         members: listed_members(&pairs, kind, grouping, level),
         list,

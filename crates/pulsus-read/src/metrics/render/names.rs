@@ -350,19 +350,32 @@ pub enum SideForm {
     Table { once: bool, name: TableName },
 }
 
-/// The one comparison against [`SERIES_IDS_KNOWN_ABOVE`] (issue #983): a
-/// level range side names its IDs once, as a list above the threshold and
-/// always as a lookup; a raw range side the same when its list is whole and
-/// at most [`RAW_LISTED_AT_MOST`] series, else by its ID statement (issue
-/// #989 step 7, part W); a level join side
-/// names them in place; a raw join side and a `__name__` regex by the ID
-/// statement.
+/// The one comparison against [`SERIES_IDS_KNOWN_ABOVE`] (issue #983),
+/// [`RAW_LISTED_AT_MOST`] and [`RAW_JOIN_LISTED_AT_MOST`]: a level range
+/// side names its IDs once, as a list above the threshold and always as a
+/// lookup; a raw range side the same when its list is whole and at most
+/// [`RAW_LISTED_AT_MOST`] series, else by its ID statement (issue #989 step
+/// 7, part W); a level join side names them in place; a raw join side by
+/// its IDs where its ID statement was when its list is whole, at most
+/// [`RAW_JOIN_LISTED_AT_MOST`] series and its text no longer than the
+/// statement's (step 8), else by the ID statement, as a `__name__` regex.
 pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
     // Issue #989 part W: a raw side names a list only when it is the
     // metric's whole cached set; any other raw side keeps its ID statement,
     // which each shard evaluates over its own series.
     match (role, listed) {
         (SideRole::RawRange { whole: true }, Some(n)) if n > RAW_LISTED_AT_MOST => FormKind::Lookup,
+        // Issue #989 step 8: a raw join side writes its IDs where its ID
+        // statement was when they are few enough and their text is no
+        // longer than the statement's.
+        (
+            SideRole::RawJoin {
+                whole: true,
+                list_len,
+                ids_len,
+            },
+            Some(n),
+        ) if n <= RAW_JOIN_LISTED_AT_MOST && list_len <= ids_len => FormKind::ListedIds,
         (SideRole::Range | SideRole::RawRange { whole: true }, Some(n))
             if n > SERIES_IDS_KNOWN_ABOVE =>
         {
@@ -382,7 +395,10 @@ pub fn side_form(role: SideRole, listed: Option<usize>) -> FormKind {
 impl FormKind {
     /// Whether the form writes the cache's list.
     pub fn is_listed(self) -> bool {
-        matches!(self, FormKind::Listed | FormKind::ListedOnce)
+        matches!(
+            self,
+            FormKind::Listed | FormKind::ListedOnce | FormKind::ListedIds
+        )
     }
 }
 
@@ -406,6 +422,7 @@ impl SideForm {
             (FormKind::ListedOnce, Some(Written::Known { list, members })) => {
                 SideForm::ListedOnce { list, members }
             }
+            (FormKind::ListedIds, Some(Written::Ids { list })) => SideForm::ListedIds { list },
             (FormKind::ListedOnce | FormKind::LookupOnce, _) => SideForm::LookupOnce,
             (FormKind::Listed | FormKind::ListedIds | FormKind::Lookup, _) => SideForm::Lookup,
         }
@@ -416,8 +433,7 @@ impl SideForm {
     /// lookup.
     pub fn form(&self) -> Form {
         match self {
-            SideForm::Listed { .. } => Form::Inline,
-            SideForm::ListedIds { .. } => Form::Lookup,
+            SideForm::Listed { .. } | SideForm::ListedIds { .. } => Form::Inline,
             SideForm::ListedOnce { .. } | SideForm::LookupOnce => Form::Array,
             SideForm::Lookup => Form::Lookup,
             SideForm::Table { once, .. } => Form::Table { once: *once },
@@ -451,9 +467,8 @@ impl SideForm {
             SideForm::Listed { list, members } | SideForm::ListedOnce { list, members } => {
                 SideSeries::Known { list, members }
             }
-            SideForm::ListedIds { .. } | SideForm::Lookup | SideForm::LookupOnce => {
-                SideSeries::Ids { ids: ids_sql }
-            }
+            SideForm::ListedIds { list } => SideSeries::ListedIds { list, ids: ids_sql },
+            SideForm::Lookup | SideForm::LookupOnce => SideSeries::Ids { ids: ids_sql },
             SideForm::Table { name, .. } => SideSeries::Table {
                 name: *name,
                 ids: ids_sql,
@@ -477,9 +492,9 @@ impl SideForm {
             return Set::SeriesIds;
         }
         match self {
-            SideForm::Listed { list, .. } => Set::List(list),
+            SideForm::Listed { list, .. } | SideForm::ListedIds { list } => Set::List(list),
             SideForm::Table { name, .. } => Set::Table(*name),
-            SideForm::Lookup | SideForm::ListedIds { .. } => Set::Lookup(ids_sql),
+            SideForm::Lookup => Set::Lookup(ids_sql),
             SideForm::LookupOnce | SideForm::ListedOnce { .. } => {
                 unreachable!("series_ids() holds for the once forms")
             }

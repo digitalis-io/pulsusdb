@@ -167,20 +167,20 @@ impl FpSet<'_> {
     /// per element its decimal digit count plus the two quotes, plus two
     /// bytes per `", "` separator.
     pub fn rendered_len(&self) -> usize {
-        let digits: usize = self
-            .0
-            .iter()
-            .map(|lit| lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1) + 2)
-            .sum();
-        digits + 2 * self.0.len().saturating_sub(1)
+        Self::rendered_len_of(self.0.iter().copied())
     }
 
     /// [`FpSet::rendered_len`] of the set `lits` would make, without
     /// collecting it (issue #989 step 8: a raw join side's list is measured
-    /// before it is written). Stub until step 8's change.
+    /// before it is written).
     pub fn rendered_len_of(lits: impl IntoIterator<Item = FpLiteral>) -> usize {
-        let _ = lits;
-        0
+        let (digits, n) = lits.into_iter().fold((0usize, 0usize), |(d, n), lit| {
+            (
+                d + lit.0.0.checked_ilog10().map_or(1, |d| d as usize + 1) + 2,
+                n + 1,
+            )
+        });
+        digits + 2 * n.saturating_sub(1)
     }
 }
 

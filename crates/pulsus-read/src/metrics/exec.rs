@@ -2593,19 +2593,6 @@ impl MetricsEngine {
     ) -> PushSide {
         let listed = series.naming_listed_len();
         let whole = series.naming_whole();
-        // Issue #989 step 7: a range node's raw side names its series by
-        // the range rule (design part 2 §5.1) when its list is the metric's
-        // whole cached set (part W); a join side by its ID statement.
-        let role = match range {
-            Some(_) => super::render::names::SideRole::RawRange { whole },
-            // Issue #989 step 8 stub: the lengths are measured by the change.
-            None => super::render::names::SideRole::RawJoin {
-                whole,
-                list_len: 0,
-                ids_len: 0,
-            },
-        };
-        let kind = super::render::names::side_form(role, listed);
         let ids_sql = super::render::series::historical_series_subquery(
             cq.tenant(),
             &self.config.series_table,
@@ -2615,6 +2602,24 @@ impl MetricsEngine {
             &sel.matchers,
         );
         let naming = series.into_naming();
+        // Issue #989 step 7: a range node's raw side names its series by
+        // the range rule (design part 2 §5.1) when its list is the metric's
+        // whole cached set (part W); step 8: a join side by its IDs when
+        // their text is no longer than its ID statement's.
+        let role = match range {
+            Some(_) => super::render::names::SideRole::RawRange { whole },
+            None => super::render::names::SideRole::RawJoin {
+                whole,
+                list_len: match &naming {
+                    Naming::Listed(pairs) => pulsus_model::FpSet::rendered_len_of(
+                        pairs.iter().map(|(fp, _)| fp.sql_literal()),
+                    ),
+                    Naming::Lookup(_) => 0,
+                },
+                ids_len: ids_sql.len(),
+            },
+        };
+        let kind = super::render::names::side_form(role, listed);
         let known = match &naming {
             Naming::Listed(pairs) if kind.is_listed() => Some(super::render::grouped::listed_side(
                 kind,

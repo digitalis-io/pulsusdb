@@ -6774,28 +6774,22 @@ async fn a_mixed_node_is_read_again_one_statement_a_side() {
 /// 10,241 without, against the entry's 11,643 and 11,433, so each band
 /// between them sends a different form, charges differently, and switches
 /// answer and refusal at the budgets shown (commit 1 holds the entry's).
-/// Commit 1's values (the entry): with `c`'s count above 11,643 bytes,
-/// without it above 11,433, declined below; step 8's are in commit 2.
 const T8J: [(u64, Option<u64>, T8jOutcome); 8] = [
     (
         pulsus_read::querytext::MAX_QUERY_TEXT_BYTES,
         None,
         T8jOutcome::Answered("with", 4, 2, 6_722),
     ),
-    (11_540, None, T8jOutcome::Answered("without", 4, 2, 6_961)),
-    (11_540, Some(6_722), T8jOutcome::Refused),
-    (11_000, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
+    (11_540, None, T8jOutcome::Answered("with", 4, 2, 6_722)),
     (
-        11_000,
-        Some(6_720),
-        T8jOutcome::Answered("declined", 3, 0, 6_720),
+        11_540,
+        Some(6_722),
+        T8jOutcome::Answered("with", 4, 2, 6_722),
     ),
-    (10_346, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
-    (
-        10_346,
-        Some(6_720),
-        T8jOutcome::Answered("declined", 3, 0, 6_720),
-    ),
+    (11_000, None, T8jOutcome::Answered("with", 4, 2, 6_722)),
+    (11_000, Some(6_720), T8jOutcome::Refused),
+    (10_346, None, T8jOutcome::Answered("without", 4, 2, 6_961)),
+    (10_346, Some(6_720), T8jOutcome::Refused),
     (10_000, None, T8jOutcome::Answered("declined", 3, 0, 6_720)),
 ];
 

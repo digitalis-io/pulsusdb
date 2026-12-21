@@ -5998,8 +5998,9 @@ async fn t_p4e_8_the_default_engine_pushes() {
 const T8C_CAP: u64 = 12_500;
 const T8C_BUDGET: u64 = 122;
 /// `(tenant, charge at the cap, the node sent, answered at the budget)`.
-const T8C_WANT: [(&str, u64, bool, bool); 2] =
-    [("", 6_240, false, false), ("t2", 7_280, false, false)];
+/// Issue #989 step 8: the node is sent and charged as the node; at commit 1
+/// the cap declined it (charges 6,240 and 7,280, refused at the budget).
+const T8C_WANT: [(&str, u64, bool, bool); 2] = [("", 122, true, true), ("t2", 122, true, true)];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn t8_c_case_11_at_a_fixed_cap() {

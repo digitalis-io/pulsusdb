@@ -3069,8 +3069,12 @@ mod split_lookup {
                 }),
                 "f" => sent.len() == 1,
                 // Issue #989 step 8: one statement, the join of two raw
-                // sides.
-                "g" | "h" => sent.len() == 1 && sent[0].contains("INNER JOIN"),
+                // sides, each named by its listed IDs.
+                "g" | "h" => {
+                    sent.len() == 1
+                        && sent[0].contains("INNER JOIN")
+                        && !sent[0].contains("metric_series")
+                }
                 "e" => {
                     sent.len() == 1
                         && sent[0] == T4_3_LEVEL_JOIN
@@ -3178,18 +3182,23 @@ mod split_lookup {
             after_loop: 40_752,
         },
         // (g), (h), issue #989 step 8: two raw join sides of 6 and 16
-        // series, recorded on 2788450c (step 7 merged), 3 runs agreeing.
+        // series, recorded on 2788450c (step 7 merged), 3 runs agreeing:
+        // (g) count 696, peak 59,602, live 9,696; (h) count 815, peak
+        // 65,445, live 12,797. Step 8 names each side by its IDs, 3 runs
+        // agreeing: (g) count 696 → 720, peak 59,602 → 52,948, live 9,696 →
+        // 9,824; (h) count 815 → 843, peak 65,445 → 60,771, live 12,797 →
+        // 13,309 (each side's list held until the node is staged).
         Phased {
-            count: 696,
-            peak: 59_602,
-            phases: [5_884, 5_976, 59_602],
-            after_loop: 9_696,
+            count: 720,
+            peak: 52_948,
+            phases: [5_884, 5_976, 52_948],
+            after_loop: 9_824,
         },
         Phased {
-            count: 815,
-            peak: 65_445,
-            phases: [9_025, 9_077, 65_445],
-            after_loop: 12_797,
+            count: 843,
+            peak: 60_771,
+            phases: [9_025, 9_077, 60_771],
+            after_loop: 13_309,
         },
     ];
     /// T4-3 (b): the join's statement on the base (5395d7e3).
