@@ -234,12 +234,7 @@ fn routed_statement(
 {}
   )
 ",
-            super::series::series_labels_by_fingerprint(
-                tenant,
-                tables.labels,
-                &[name.to_string()],
-                named.text()
-            )
+            super::series::one_name_labels(tenant, tables.labels, name, named.text())
         ),
         LabelSource::List | LabelSource::Groups | LabelSource::PerRead => String::new(),
     };

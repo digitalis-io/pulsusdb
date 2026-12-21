@@ -96,7 +96,7 @@ pub fn group_key_of(
         Some(g) if g.without => (labels.without(&g.labels), None),
         Some(g) => (
             labels.only(&g.labels),
-            if g.labels.iter().any(|l| l == "__name__") {
+            if g.keeps_name() {
                 metric_name.map(str::to_string)
             } else {
                 None

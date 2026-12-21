@@ -983,6 +983,17 @@ fn tenant_named(name: &str) -> pulsus_model::Tenant {
     pulsus_model::Tenant::from_header(Some(&header), false).expect("a valid tenant")
 }
 
+/// P4a2: the statements a pushed name-less node sends: one, and on a range
+/// grid where every group holds one series a second, the listed read of the
+/// IDs the first returned.
+fn statements_sent(one_series_a_group: bool, p: &MetricQueryParams) -> usize {
+    if one_series_a_group && p.step_ms > 0 {
+        2
+    } else {
+        1
+    }
+}
+
 /// **P5 (issue #904 part 6): the pushed aggregates over a name-less
 /// selector are one statement each, statement R inside it**, in each
 /// tenant, and answer as the evaluator does.
@@ -1018,10 +1029,18 @@ async fn p5_pushed_aggregates_over_a_name_less_selector() {
                     .await
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 let queries: Vec<&str> = statements.iter().map(|s| s.query.as_str()).collect();
-                assert_eq!(statements.len(), 1, "{what}: {queries:#?}");
+                let want = statements_sent(matches!(case, "count_by_s" | "max_by_s"), &p);
+                assert_eq!(statements.len(), want, "{what}: {queries:#?}");
                 assert!(
                     !ends_with_limit(&statements[0].query, 50_001)
                         && statements[0].query.contains("series_n"),
+                    "{what}: {queries:#?}"
+                );
+                assert!(
+                    statements[1..]
+                        .iter()
+                        .all(|s| s.query.contains("arraySort(groupArray((lo")
+                            && !s.query.contains("series_n")),
                     "{what}: {queries:#?}"
                 );
                 assert_eq!(
@@ -1262,7 +1281,8 @@ async fn p6c_charges_are_todays() {
                 }
                 if push {
                     let statements = started_since(&fx, &marker).await;
-                    assert_eq!(statements.len(), 1, "{what}: {statements:#?}");
+                    let want = statements_sent(query == r#"count by (s) ({job="p6"})"#, &p);
+                    assert_eq!(statements.len(), want, "{what}: {statements:#?}");
                 }
             }
         }
