@@ -59,6 +59,17 @@ pub struct RangeAggRow {
     pub agg: Option<f64>,
 }
 
+/// Issue #989 step P2: the verdict statement's one row
+/// ([`super::grouped_sql::match_verdict_fetch`]): `e1` 1 for a duplicate
+/// signature on the "one" side, with the signature and the pair.
+#[derive(Debug, Clone, Row, Serialize, Deserialize)]
+pub struct MatchVerdictRow {
+    pub e1: u8,
+    pub sig: Vec<(String, String)>,
+    pub sample: Vec<(String, String)>,
+    pub duplicate: Vec<(String, String)>,
+}
+
 /// Issue #989 step 1: one row of a keyed `without` level statement
 /// (`level_aggregate_fetch`'s keyed form). `arm` 0: a data row, its group
 /// by number `gx`, `gid` empty; 1: a sentinel, keyed by `gid` as in

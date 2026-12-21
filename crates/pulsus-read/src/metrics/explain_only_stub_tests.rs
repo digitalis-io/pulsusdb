@@ -1344,6 +1344,429 @@ mod split_lookup {
         index
     }
 
+    /// Issue #989 step P2: a RowBinary string.
+    fn rb_str(out: &mut Vec<u8>, s: &str) {
+        out.push(u8::try_from(s.len()).expect("a short string"));
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    /// Issue #989 step P2: a RowBinary `Array(Tuple(String, String))`.
+    fn rb_pairs(out: &mut Vec<u8>, pairs: &[(&str, &str)]) {
+        out.push(u8::try_from(pairs.len()).expect("a short array"));
+        for (k, v) in pairs {
+            rb_str(out, k);
+            rb_str(out, v);
+        }
+    }
+
+    const PAIRS: &str = "Array(Tuple(String, String))";
+
+    /// Issue #989 step P2: the pushed node's rows: the matching sentinel
+    /// at grid indexes 7 then 3, nothing else.
+    fn sentinel_rows() -> Reply {
+        let mut out = Vec::new();
+        for gi in [7u32, 3] {
+            rb_pairs(&mut out, &[("", "match")]);
+            out.extend_from_slice(&gi.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(&f64::NAN.to_le_bytes());
+        }
+        Reply::Rows(
+            vec![
+                ("gid", PAIRS),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            out,
+        )
+    }
+
+    fn verdict_header() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("e1", "UInt8"),
+            ("sig", PAIRS),
+            ("sample", PAIRS),
+            ("duplicate", PAIRS),
+        ]
+    }
+
+    /// Issue #989 step P2: the verdict's one row: `n`'s series 3 after its
+    /// series 2 under `job="x"`.
+    fn verdict_row() -> Reply {
+        let mut out = vec![1];
+        rb_pairs(&mut out, &[("job", "x")]);
+        rb_pairs(&mut out, &[("i", "3"), ("job", "x")]);
+        rb_pairs(&mut out, &[("i", "2"), ("job", "x")]);
+        Reply::Rows(verdict_header(), out)
+    }
+
+    const P2_Q: &str = "sum(rate(m[5m]) / on(job) rate(n[5m]))";
+    const P2_E1: &str = "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n\", i=\"3\", job=\"x\"}, {__name__=\"n\", i=\"2\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side";
+
+    /// Issue #989 step P2: `P2_Q` over residents `m` 0–1 and `n` 2–3, all
+    /// `job="x"`, against `verdict`; the error and what was sent.
+    async fn p2_run(verdict: Reply) -> (crate::ReadError, Vec<String>) {
+        p2_run_over(verdict, Reply::Code(241)).await
+    }
+
+    /// `p2_run` with every other statement answered by `otherwise`.
+    async fn p2_run_over(verdict: Reply, otherwise: Reply) -> (crate::ReadError, Vec<String>) {
+        let a = StubServer::start(Mode::Needles {
+            routes: vec![("AS e1", verdict), ("SELECT gid, gi, agg", sentinel_rows())],
+            otherwise,
+        });
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(
+            &b,
+            &[("m", 0), ("m", 1), ("n", 2), ("n", 3)],
+            1_000,
+            &[("job", "x")],
+        )
+        .await;
+        let e = engine_over(&a, c, metrics_config()).await;
+        let from = a.answered();
+        let expr = pulsus_promql::parse(P2_Q).expect("parses");
+        let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
+        (got.expect_err("an error"), since(&a, from))
+    }
+
+    /// **T-P2-F (a)**: the side reads would fail; the verdict's error is
+    /// returned and they are never sent.
+    #[tokio::test]
+    async fn t_p2_f_a_the_verdict_replaces_failing_side_reads() {
+        let (err, sent) = p2_run(verdict_row()).await;
+        match err {
+            crate::ReadError::Promql(pulsus_promql::PromqlError::BadMatching { detail }) => {
+                assert_eq!(detail, P2_E1)
+            }
+            other => panic!("want the matching error, got {other:?}"),
+        }
+        assert_eq!(sent.len(), 2, "the node and its verdict: {sent:#?}");
+        assert!(sent[0].contains("SELECT gid, gi, agg"), "the node first");
+        assert!(
+            sent[1].starts_with(
+                "WITH 1764996580000 AS grid_start, 60000 AS grid_step, 1 AS grid_n\nSELECT e1, sig, o[2].3 AS sample"
+            ),
+            "the verdict at grid index 3: {}",
+            sent[1]
+        );
+    }
+
+    /// **T-P2-F (b)**: the verdict fails: its error, though the side reads
+    /// would have answered (the entry answers this request, empty, from
+    /// three statements).
+    #[tokio::test]
+    async fn t_p2_f_b_a_failing_verdict_is_the_error() {
+        let (err, sent) = p2_run_over(Reply::Code(241), Reply::Empty(paired_header())).await;
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "{err:?}"
+        );
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+    }
+
+    /// **T-P2-F (c)**: the verdict finds nothing at the step on the
+    /// fallbacks' series: the side reads are sent, as before.
+    #[tokio::test]
+    async fn t_p2_f_c_no_verdict_reads_the_sides() {
+        let (err, sent) = p2_run(Reply::Empty(verdict_header())).await;
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "{err:?}"
+        );
+        assert_eq!(sent.len(), 4, "{sent:#?}");
+    }
+
+    /// **T-P2-K** (step 6.4a's check over P2's two rounds): (a) the verdict
+    /// given another tenant: refused before round 1 is sent, the node the
+    /// only statement sent; (b) the verdict finds nothing and `n`'s side
+    /// read is given another tenant: refused before round 2 is sent, the
+    /// node and the verdict the only statements sent.
+    #[tokio::test]
+    async fn t_p2_k_each_round_is_checked_before_it_is_sent() {
+        use super::super::render::{alteration, check};
+        let breach = |e: &crate::ReadError| {
+            matches!(
+                e,
+                crate::ReadError::Contract(check::Breach {
+                    rule: check::Rule::Tenancy,
+                    ..
+                })
+            )
+        };
+        let mut failures = Vec::new();
+        alteration::set(&["AS e1"], "org_id = ''", "org_id = 't9'");
+        let (err, sent) = p2_run(verdict_row()).await;
+        alteration::clear();
+        if !breach(&err) || sent.len() != 1 || !sent[0].contains("SELECT gid, gi, agg") {
+            failures.push(format!("(a): {err:?}, sent {sent:#?}"));
+        }
+        let n = resident_lit(2);
+        alteration::set(
+            &[&n, "ORDER BY fingerprint, unix_milli"],
+            "org_id = ''",
+            "org_id = 't9'",
+        );
+        let (err, sent) = p2_run(Reply::Empty(verdict_header())).await;
+        alteration::clear();
+        if !breach(&err) || sent.len() != 2 || !sent[1].contains("AS e1") {
+            failures.push(format!("(b): {err:?}, sent {sent:#?}"));
+        }
+        assert!(failures.is_empty(), "T-P2-K:\n{}", failures.join("\n"));
+    }
+
+    /// **T-P2-F (e)**: the node's rows count a histogram sample and carry
+    /// the matching sentinel: F6 first, the side reads sent, no verdict.
+    #[tokio::test]
+    async fn t_p2_f_e_histograms_decline_first() {
+        let mut out = Vec::new();
+        rb_pairs(&mut out, &[("", "")]);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(&1.0f64.to_le_bytes());
+        rb_pairs(&mut out, &[("", "match")]);
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(&f64::NAN.to_le_bytes());
+        let node = Reply::Rows(
+            vec![
+                ("gid", PAIRS),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            out,
+        );
+        let a = StubServer::start(Mode::Needles {
+            routes: vec![("AS e1", verdict_row()), ("SELECT gid, gi, agg", node)],
+            otherwise: Reply::Code(241),
+        });
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(
+            &b,
+            &[("m", 0), ("m", 1), ("n", 2), ("n", 3)],
+            1_000,
+            &[("job", "x")],
+        )
+        .await;
+        let e = engine_over(&a, c, metrics_config()).await;
+        let from = a.answered();
+        let expr = pulsus_promql::parse(P2_Q).expect("parses");
+        let err = e
+            .query(&tenant(None), &expr, &range(T - HOUR, T))
+            .await
+            .expect_err("an error");
+        let sent = since(&a, from);
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "{err:?}"
+        );
+        assert_eq!(sent.len(), 3, "the node and its two side reads: {sent:#?}");
+        assert!(sent.iter().all(|q| !q.contains("AS e1")), "no verdict sent");
+    }
+
+    /// **T-P2-F (f)**: one round holds a verdict (node 1) and a fallback
+    /// read (node 2 counted a histogram: F6), and both fail: the fallback
+    /// read's error (code 241) is returned, not the verdict's (code 60),
+    /// though the verdict's node comes first.
+    #[tokio::test]
+    async fn t_p2_f_f_a_failing_fallback_read_precedes_a_failing_verdict() {
+        let mut hist = Vec::new();
+        rb_pairs(&mut hist, &[("", "")]);
+        hist.extend_from_slice(&0u32.to_le_bytes());
+        hist.push(0);
+        hist.extend_from_slice(&1.0f64.to_le_bytes());
+        let node2 = Reply::Rows(
+            vec![
+                ("gid", PAIRS),
+                ("gi", "UInt32"),
+                ("agg", "Nullable(Float64)"),
+            ],
+            hist,
+        );
+        let a = StubServer::start(Mode::Needles {
+            routes: vec![
+                ("AS e1", Reply::Code(60)),
+                ("metric_name = 'p'", node2),
+                ("SELECT gid, gi, agg", sentinel_rows()),
+            ],
+            otherwise: Reply::Code(241),
+        });
+        let b = StubServer::start(Mode::Code(60));
+        let c = cache_labelled(
+            &b,
+            &[
+                ("m", 0),
+                ("m", 1),
+                ("n", 2),
+                ("n", 3),
+                ("p", 4),
+                ("p", 5),
+                ("q", 6),
+                ("q", 7),
+            ],
+            1_000,
+            &[("job", "x")],
+        )
+        .await;
+        let e = engine_over(&a, c, metrics_config()).await;
+        let from = a.answered();
+        let expr = pulsus_promql::parse(
+            "sum(rate(m[5m]) / on(job) rate(n[5m])) + sum(rate(p[5m]) / on(job) rate(q[5m]))",
+        )
+        .expect("parses");
+        let err = e
+            .query(&tenant(None), &expr, &range(T - HOUR, T))
+            .await
+            .expect_err("an error");
+        let sent = since(&a, from);
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "the fallback read's error: {err:?}"
+        );
+        assert_eq!(
+            (
+                sent.len(),
+                sent.iter().filter(|q| q.contains("AS e1")).count()
+            ),
+            (5, 1),
+            "two nodes, node 1's verdict, node 2's two side reads: {sent:#?}"
+        );
+    }
+
+    /// **T-P2-F (d)**: a verdict longer than the statement cap is not
+    /// sent; the node takes today's route.
+    #[tokio::test]
+    async fn t_p2_f_d_a_verdict_over_the_cap_is_not_sent() {
+        let residents: Vec<(&str, usize)> = (0..200)
+            .map(|k| ("m", k))
+            .chain((200..400).map(|k| ("n", k)))
+            .collect();
+        let run = |cap: Option<u64>| {
+            let residents = residents.clone();
+            async move {
+                let a = StubServer::start(Mode::Needles {
+                    routes: vec![
+                        ("AS e1", verdict_row()),
+                        ("SELECT gid, gi, agg", sentinel_rows()),
+                    ],
+                    otherwise: Reply::Code(241),
+                });
+                let b = StubServer::start(Mode::Code(60));
+                let c = cache_labelled(&b, &residents, 1_000, &[("job", "x")]).await;
+                let mut e = engine_over(&a, c, metrics_config()).await;
+                if let Some(cap) = cap {
+                    e = e.with_statement_cap(cap);
+                }
+                let from = a.answered();
+                let expr = pulsus_promql::parse(P2_Q).expect("parses");
+                let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
+                (got.expect_err("an error"), since(&a, from))
+            }
+        };
+        let (_, sent) = run(None).await;
+        assert_eq!(sent.len(), 2, "the node and its verdict at the default cap");
+        // The cap is strict (`fits_text`): a statement fits when its escaped
+        // length is below it. At the verdict's length the verdict does not
+        // fit and the node does; one above, both fit.
+        let escaped = |q: &str| crate::logql::exec::escape_query_placeholders(q).len() as u64;
+        let (node, verdict) = (escaped(&sent[0]), escaped(&sent[1]));
+        assert!(
+            node < verdict,
+            "the node ({node}) is shorter than the verdict ({verdict})"
+        );
+        let (_, sent) = run(Some(verdict + 1)).await;
+        assert_eq!(
+            sent.len(),
+            2,
+            "cap {}: the node and its verdict",
+            verdict + 1
+        );
+        assert!(
+            sent[1].contains("AS e1"),
+            "cap {}: the verdict second",
+            verdict + 1
+        );
+        let cap = verdict;
+        let (err, sent) = run(Some(cap)).await;
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "{err:?}"
+        );
+        assert_eq!(sent.len(), 3, "the node and its two side reads: {sent:#?}");
+        assert!(sent.iter().all(|q| !q.contains("AS e1")), "no verdict sent");
+    }
+
+    /// **T-P2-F (g)**: a listed side of at most `RAW_JOIN_LISTED_AT_MOST`
+    /// series is named in the verdict; one more, and the node takes
+    /// today's route (`names::side_form`, `SideRole::Verdict`).
+    #[tokio::test]
+    async fn t_p2_f_g_a_verdict_names_at_most_500_listed_series() {
+        let run = |n: usize| async move {
+            let residents: Vec<(&str, usize)> = [("m", 0), ("m", 1)]
+                .into_iter()
+                .chain((2..2 + n).map(|k| ("n", k)))
+                .collect();
+            let a = StubServer::start(Mode::Needles {
+                routes: vec![
+                    ("AS e1", verdict_row()),
+                    ("SELECT gid, gi, agg", sentinel_rows()),
+                ],
+                otherwise: Reply::Code(241),
+            });
+            let b = StubServer::start(Mode::Code(60));
+            let c = cache_labelled(&b, &residents, 2_000, &[("job", "x")]).await;
+            let e = engine_over(&a, c, metrics_config()).await;
+            let from = a.answered();
+            let expr = pulsus_promql::parse(P2_Q).expect("parses");
+            let got = e.query(&tenant(None), &expr, &range(T - HOUR, T)).await;
+            (got.expect_err("an error"), since(&a, from))
+        };
+        let (err, sent) = run(500).await;
+        assert!(
+            matches!(&err, crate::ReadError::Promql(pulsus_promql::PromqlError::BadMatching { detail }) if detail == P2_E1),
+            "500: {err:?}"
+        );
+        assert_eq!(sent.len(), 2, "500: the node and its verdict");
+        assert!(sent[1].contains("AS e1"), "500: the verdict second");
+        let (err, sent) = run(501).await;
+        assert!(
+            matches!(
+                err,
+                crate::ReadError::QueryTooBroad(
+                    crate::logql::TooBroadReason::PromqlReadMemory { .. }
+                )
+            ),
+            "501: {err:?}"
+        );
+        assert_eq!(sent.len(), 3, "501: the node and its two side reads");
+        assert!(sent.iter().all(|q| !q.contains("AS e1")), "501: no verdict");
+    }
+
     /// Every statement answered with no rows.
     fn empty_reads() -> Mode {
         Mode::Route {
@@ -1798,6 +2221,12 @@ mod split_lookup {
     /// bytes the most. Every run must answer. Also the statements of the
     /// last run.
     async fn phased(case: MeterCase) -> (Phased, Vec<String>) {
+        phased_as(case, false).await
+    }
+
+    /// [`phased`], the query explained when `explained`: its explain is
+    /// held until the metering stops.
+    async fn phased_as(case: MeterCase, explained: bool) -> (Phased, Vec<String>) {
         use super::super::promql_recent::tests::alloc_meter;
         use std::sync::atomic::{AtomicI64, Ordering};
         let a = StubServer::start(case.stub);
@@ -1829,11 +2258,17 @@ mod split_lookup {
             let from = a.answered();
             live.store(i64::MIN, Ordering::Relaxed);
             alloc_meter::watch();
-            let got = e.query(&t, &expr, &case.p).await;
+            let got = if explained {
+                e.query_explained(&t, &expr, &case.p)
+                    .await
+                    .map(|(r, a, x)| ((r, a), Some(x)))
+            } else {
+                e.query(&t, &expr, &case.p).await.map(|r| (r, None))
+            };
             let count = alloc_meter::count();
             let phases = alloc_meter::phase_peaks();
             let peak = alloc_meter::stop();
-            answered_empty(case.q, got);
+            answered_empty(case.q, got.map(|(r, _)| r));
             assert_ne!(
                 live.load(Ordering::Relaxed),
                 i64::MIN,
@@ -3044,6 +3479,172 @@ mod split_lookup {
             ),
         ]
     }
+
+    /// T-P2-M: the float rows of residents `from..to`, one sample a minute
+    /// over the hour and its 5 m range (`v` the minute's index).
+    fn p2_side_rows(from: usize, to: usize) -> Reply {
+        let mut out = Vec::new();
+        for k in from..to {
+            for i in 1..=65i64 {
+                out.push(3);
+                out.extend_from_slice(&(FP + 60_000 + k as u128).to_le_bytes());
+                out.extend_from_slice(&(T - 65 * 60_000 + i * 60_000).to_le_bytes());
+                out.extend_from_slice(&(i as f64).to_le_bytes());
+                out.push(0);
+            }
+        }
+        Reply::Rows(paired_header(), out)
+    }
+
+    /// T-P2-M: `sum(rate(m[5m]) * on(i) rate(n[5m]))` over residents `m`
+    /// 0..`k`, `n` `k`..2`k`, `job="x"` (no `i` in common, so the answer is
+    /// empty), their indexes from `base`: 0, or 10^19 for 20-digit IDs. The
+    /// node returns the matching sentinel, the verdict (P2) finds nothing,
+    /// and each side read returns its series' rows, or none when `empty`.
+    fn p2_gap_case(k: usize, empty: bool, base: usize) -> MeterCase {
+        let side = |from, to| {
+            if empty {
+                Reply::Empty(paired_header())
+            } else {
+                p2_side_rows(from, to)
+            }
+        };
+        let (m, n): (&'static str, &'static str) = (
+            Box::leak(format!("'{}'", FP + 60_000 + base as u128).into_boxed_str()),
+            Box::leak(format!("'{}'", FP + 60_000 + (base + k) as u128).into_boxed_str()),
+        );
+        MeterCase {
+            stub: Mode::Needles {
+                routes: vec![
+                    ("AS e1", Reply::Empty(verdict_header())),
+                    ("SELECT gid, gi, agg", sentinel_rows()),
+                    (m, side(base, base + k)),
+                    (n, side(base + k, base + 2 * k)),
+                ],
+                otherwise: Reply::Code(241),
+            },
+            residents: (base..base + k)
+                .map(|i| ("m", i))
+                .chain((base + k..base + 2 * k).map(|i| ("n", i)))
+                .collect(),
+            ..push_case(
+                range_rows(),
+                "sum(rate(m[5m]) * on(i) rate(n[5m]))",
+                range(T - HOUR, T),
+                None,
+            )
+        }
+    }
+
+    /// **T-P2-M**: a request whose verdict finds nothing holds no more
+    /// than the entry held for it (node, then the side reads), plain and
+    /// explained, at 200 and 16 series a side, each side read returning
+    /// its series' rows: every peak and the live bytes after the loop at
+    /// most the entry's; the verdict was sent, second.
+    #[tokio::test]
+    async fn t_p2_m_a_verdict_that_finds_nothing_holds_no_more() {
+        let mut failures = Vec::new();
+        const WIDE: usize = 10_000_000_000_000_000_000;
+        let rows = [
+            (200, false, 0),
+            (200, true, 0),
+            (16, false, 0),
+            (16, true, 0),
+            (200, false, WIDE),
+            (200, true, WIDE),
+        ];
+        for (row, (k, explained, from)) in rows.into_iter().enumerate() {
+            let (got, sent) = phased_as(p2_gap_case(k, false, from), explained).await;
+            let base = T_P2_M[row];
+            let k = format!("{k}{}", if from == 0 { "" } else { " wide" });
+            eprintln!(
+                "T-P2-M ({k}, {explained}) {got:?} lens {:?}",
+                sent.iter().map(|s| s.len()).collect::<Vec<_>>()
+            );
+            if sent.len() != 4 || !sent[1].contains("AS e1") {
+                failures.push(format!("({k}, {explained}) statements: {sent:#?}"));
+                continue;
+            }
+            // D9: an explained request's `match_verdict` stage holds the
+            // verdict's text until the request answers.
+            let stage = if explained { sent[1].len() as i64 } else { 0 };
+            let base = Phased {
+                peak: base.peak + stage,
+                phases: [base.phases[0], base.phases[1], base.phases[2] + stage],
+                after_loop: base.after_loop,
+                ..base
+            };
+            if got.peak > base.peak {
+                failures.push(format!(
+                    "({k}, {explained}) peak {}, entry {}",
+                    got.peak, base.peak
+                ));
+            }
+            for (i, (g, b)) in got.phases.iter().zip(base.phases).enumerate() {
+                if *g > b {
+                    failures.push(format!("({k}, {explained}) phase {i} peak {g}, entry {b}"));
+                }
+            }
+            if got.after_loop > base.after_loop {
+                failures.push(format!(
+                    "({k}, {explained}) live after the loop {}, entry {}",
+                    got.after_loop, base.after_loop
+                ));
+            }
+        }
+        if std::env::var("P2_EMPTY").is_ok() {
+            for (k, explained, base) in rows {
+                let (got, sent) = phased_as(p2_gap_case(k, true, base), explained).await;
+                eprintln!(
+                    "T-P2-M empty ({k}, {explained}) {got:?} lens {:?}",
+                    sent.iter().map(|s| s.len()).collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(failures.is_empty(), "T-P2-M:\n{}", failures.join("\n"));
+    }
+
+    /// T-P2-M: the entry's values for the same requests (3 statements),
+    /// the most of three runs on 881f2e7d plus these tests (peaks move in
+    /// steps of 32,768 bytes).
+    const T_P2_M: [Phased; 6] = [
+        Phased {
+            count: 10_688,
+            peak: 2_702_717,
+            phases: [65_623, 64_939, 2_702_717],
+            after_loop: 68_659,
+        },
+        Phased {
+            count: 10_902,
+            peak: 2_733_178,
+            phases: [65_639, 64_955, 2_733_178],
+            after_loop: 69_047,
+        },
+        Phased {
+            count: 2_227,
+            peak: 280_041,
+            phases: [9_019, 9_071, 280_041],
+            after_loop: 13_303,
+        },
+        Phased {
+            count: 2_440,
+            peak: 300_634,
+            phases: [9_035, 9_087, 300_634],
+            after_loop: 13_691,
+        },
+        Phased {
+            count: 10_689,
+            peak: 2_709_627,
+            phases: [72_533, 71_849, 2_709_627],
+            after_loop: 75_569,
+        },
+        Phased {
+            count: 10_894,
+            peak: 2_750_488,
+            phases: [72_549, 71_865, 2_750_488],
+            after_loop: 75_957,
+        },
+    ];
 
     /// **T4-3**: choosing each selector's shape once holds no more than the
     /// base held: four push shapes, each answered and its statements

@@ -2225,6 +2225,9 @@ impl MetricsEngine {
         // Addendum r6: a node kept on its level answer keeps its fallbacks,
         // its `Level` sides' re-reads.
         let mut fallbacks: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
+        // Issue #989 step P2: the matching nodes asked for their verdict
+        // at their first bad step, in node order.
+        let mut asks: Vec<VerdictAsk> = Vec::new();
         for result in pushed {
             let result = result?;
             // P4b: a level node's rows decline it on any histogram its count
@@ -2298,7 +2301,7 @@ impl MetricsEngine {
                 // Part 5, F12: a step of the vector match raises today's
                 // matching error.
                 PushResult::Range { rows, .. } if rows.matched() => Some((
-                    "declined: MatchCardinality",
+                    MATCH_DECLINE,
                     "issue #579 part 5: a step of the vector match raises today's matching \
                          error; the node's selectors take today's route",
                 )),
@@ -2318,6 +2321,45 @@ impl MetricsEngine {
                 kept.push(result);
                 continue;
             };
+            // Issue #989 step P2: a matching node whose sides are both read
+            // raw asks for its verdict at its first bad step instead of
+            // reading its sides in.
+            if matches!(reason, Some((d, _)) if d == MATCH_DECLINE)
+                && let Some(at) = rows.first_bad()
+                && node_fallbacks
+                    .iter()
+                    .all(|(_, f)| matches!(f, Fallback::Raw { .. }))
+                && let Some((j, spec)) = candidates.matching_join(self_pos)
+            {
+                // The first bad step's one-point grid, built once: the
+                // verdict reads it and the request's errors are ordered by it.
+                let at = j.grid.point(at);
+                if let Some(stmt) = self.render_verdict(cq, j, spec, &node_fallbacks, at)
+                    && self.limits().fits_text(stmt.sql())
+                {
+                    let stage = match (explain.as_mut(), reason) {
+                        (Some(e), Some((declined, note))) => {
+                            e.push(
+                                "pushed_aggregate",
+                                declined.to_string(),
+                                Some(note.to_string()),
+                            );
+                            e.push("match_verdict", stmt.sql().to_string(), None);
+                            Some(e.stages.len())
+                        }
+                        _ => None,
+                    };
+                    asks.push(VerdictAsk {
+                        stmt,
+                        stage,
+                        t_ms: at.start_ms,
+                        spec: spec.clone(),
+                        one_name: spec.many_one(&j.lhs, &j.rhs).1.metric_name.clone(),
+                        fallbacks: node_fallbacks,
+                    });
+                    continue;
+                }
+            }
             let Some((declined, note)) = reason else {
                 // P3-cut: a kept node's observed point, folded as a routed
                 // read's (a pushed selector has no offset and no `@`).
@@ -2369,44 +2411,84 @@ impl MetricsEngine {
             fallbacks.extend(node_fallbacks);
         }
         // Issue #989 step 6.4a: the fallbacks' phase, checked before any
-        // fallback is sent (step 7: a raw side's is written at F6, above).
+        // fallback is sent (step 7: a raw side's is written at F6, above);
+        // step P2: the round's verdicts with them.
         super::render::check::phase(
             fallbacks
                 .iter()
-                .flat_map(|(_, fallback)| fallback.statements()),
+                .flat_map(|(_, fallback)| fallback.statements())
+                .chain(asks.iter().map(|a| &a.stmt)),
             cq,
         )?;
-        let refetched: Vec<Result<FetchedWithTrace, ReadError>> =
-            join_all(fallbacks.iter_mut().map(|(selector, fallback)| {
-                let fetch_plan = std::mem::replace(fallback, SelectorFetchPlan::Empty);
-                self.execute_fetch_plan(&plan.selectors[*selector], fetch_plan, None, budget, scope)
-            }))
-            .await;
-        for ((selector, _), series) in fallbacks.into_iter().zip(refetched) {
-            let (series, trace) = series?;
-            // Part 4: a `Level` side's fallback is today's level route, whose
-            // pieces and flag reach explain as the routed selectors' do.
-            if let Some(mut trace) = trace {
-                if let Some(a) = trace.again.take() {
-                    again.push((selector, *a));
-                }
-                if let Some(b) = trace
-                    .built
-                    .filter(|_| plan.selectors[selector].at_ms.is_none())
-                {
-                    let b = b.saturating_add(plan.selectors[selector].offset_ms);
-                    built = Some(built.map_or(b, |x: i64| x.min(b)));
-                }
-                if let Some(e) = explain.as_mut() {
-                    let sel = &plan.selectors[selector];
-                    for (sql, note) in trace.stages {
-                        e.push("rollup_piece", sql, Some(note));
+        // Issue #989 step P2 (D6): the round's fallback reads and verdicts
+        // go out together; the fallbacks' read errors are checked first, in
+        // node order, then each verdict's, then the earliest verdict's
+        // matching error is returned.
+        let (refetched, verdicts) = join(
+            self.send_fallbacks(plan, &mut fallbacks, budget, scope),
+            join_all(
+                asks.iter()
+                    .map(|a| self.fetch_lookup::<super::grouped_rows::MatchVerdictRow>(&a.stmt)),
+            ),
+        )
+        .await;
+        take_fallbacks(
+            plan,
+            fallbacks,
+            refetched,
+            &mut again,
+            &mut built,
+            explain.as_deref_mut(),
+            &mut data,
+        )?;
+        // A node whose step raises nothing on its fallbacks' series reads
+        // them in, as before, in a second round.
+        let mut raised: Option<(i64, pulsus_promql::PromqlError)> = None;
+        let mut gap: Vec<(SelectorId, SelectorFetchPlan)> = Vec::new();
+        // Stages inserted so far, which move later nodes' places.
+        let mut moved = 0;
+        for (ask, rows) in asks.into_iter().zip(verdicts) {
+            match rows?.into_iter().next() {
+                Some(row) => {
+                    if raised.as_ref().is_none_or(|(t, _)| ask.t_ms < *t) {
+                        raised = Some((ask.t_ms, verdict_error(&ask.spec, &ask.one_name, row)));
                     }
-                    e.rollup |= trace.served_from_level || sel.written_range_ms != sel.range_ms;
+                }
+                None => {
+                    // The node's side-read stages go where today's are:
+                    // right after its own stages.
+                    let mut stages = ask.stage.map(|_| PlanExplain::new("metrics"));
+                    for (s, f) in ask.fallbacks {
+                        let f = self.fallback_plan(cq, &plan.selectors[s], f);
+                        if let Some(stages) = stages.as_mut() {
+                            push_fallback_stages(stages, &f);
+                        }
+                        gap.push((s, f));
+                    }
+                    if let (Some(e), Some(at), Some(stages)) = (explain.as_mut(), ask.stage, stages)
+                    {
+                        let n = stages.stages.len();
+                        e.stages.splice(at + moved..at + moved, stages.stages);
+                        moved += n;
+                    }
                 }
             }
-            data.insert(selector, series);
         }
+        if let Some((_, e)) = raised {
+            return Err(ReadError::Promql(e));
+        }
+        // Step 6.4a: round 2's phase, checked before it is sent.
+        super::render::check::phase(gap.iter().flat_map(|(_, f)| f.statements()), cq)?;
+        let regap = self.send_fallbacks(plan, &mut gap, budget, scope).await;
+        take_fallbacks(
+            plan,
+            gap,
+            regap,
+            &mut again,
+            &mut built,
+            explain.as_deref_mut(),
+            &mut data,
+        )?;
         // Addendum r6: a statement counted a histogram. Every read that
         // returned level rows, and every node kept on its level answer, is
         // read again raw, one statement a selector; the node is then
@@ -2481,6 +2563,89 @@ impl MetricsEngine {
                 window: (lo, hi),
             } => self.concrete_fetch_plan(cq, sel.id, sel, naming, lo, hi, None, None),
         }
+    }
+
+    /// Declined nodes' fallbacks, sent together; each read's result in
+    /// the fallbacks' order.
+    async fn send_fallbacks(
+        &self,
+        plan: &pulsus_promql::QueryPlan,
+        fallbacks: &mut [(SelectorId, SelectorFetchPlan)],
+        budget: &SampleBudget,
+        scope: &HistScope,
+    ) -> Vec<Result<FetchedWithTrace, ReadError>> {
+        join_all(fallbacks.iter_mut().map(|(selector, fallback)| {
+            let fetch_plan = std::mem::replace(fallback, SelectorFetchPlan::Empty);
+            self.execute_fetch_plan(&plan.selectors[*selector], fetch_plan, None, budget, scope)
+        }))
+        .await
+    }
+
+    /// Issue #989 step P2: a matching node's verdict statement on the
+    /// one-point grid `at`, each side named by its fallback's series: a
+    /// listed fallback by its IDs where the ID statement was (step 8's
+    /// `ListedIds`, members from the label table), a lookup fallback by its
+    /// lookup. `None` when a side's form is not one the verdict can name
+    /// its fallback's series in (`names::side_form`, `SideRole::Verdict`).
+    fn render_verdict(
+        &self,
+        cq: &CompiledQuery<'_>,
+        j: &super::grouped::JoinShape,
+        spec: &super::grouped::MatchSpec,
+        fallbacks: &[(SelectorId, Fallback)],
+        at: super::grouped::Grid,
+    ) -> Option<Statement> {
+        use super::render::names::{self, SideForm};
+        let named = |sel: SelectorId| -> Option<(SideForm, &str, (i64, i64))> {
+            let Some(Fallback::Raw { naming, window }) =
+                fallbacks.iter().find(|(s, _)| *s == sel).map(|(_, f)| f)
+            else {
+                unreachable!("a verdict's sides are read raw")
+            };
+            let listed = match naming {
+                Naming::Listed(pairs) => Some(pairs.len()),
+                Naming::Lookup(_) => None,
+            };
+            let kind = names::side_form(names::SideRole::Verdict, listed);
+            // A listed fallback the form does not list (over the limit) has
+            // no text the verdict can name its series by.
+            if listed.is_some() && !kind.is_listed() {
+                return None;
+            }
+            let (written, ids) = match naming {
+                Naming::Listed(pairs) => (
+                    Some(super::render::grouped::listed_side(
+                        kind,
+                        minted_pairs(pairs),
+                        None,
+                        false,
+                    )),
+                    "",
+                ),
+                Naming::Lookup(ids) => (None, ids.as_str()),
+            };
+            Some((SideForm::new(kind, written), ids, *window))
+        };
+        let (lf, lids, lw) = named(j.lhs.selector)?;
+        let (rf, rids, rw) = named(j.rhs.selector)?;
+        let (ls, rs) = (
+            super::shape::join_spec(&j.lhs),
+            super::shape::join_spec(&j.rhs),
+        );
+        let side = |form, ids, spec, window| {
+            render::NodeSide::new(
+                form,
+                ids,
+                cq,
+                &self.config.samples_table,
+                &self.config.labels_table,
+                spec,
+                window,
+                None,
+            )
+        };
+        let sides = [side(&lf, lids, &ls, lw), side(&rf, rids, &rs, rw)];
+        Some(render::match_verdict(cq, spec, j.bin, &sides, at))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6093,6 +6258,95 @@ fn raw_side(
         fallback,
         level: None,
     }
+}
+
+/// The `MatchCardinality` decline's stage text: the arm F6 precedes.
+const MATCH_DECLINE: &str = "declined: MatchCardinality";
+
+/// Declined nodes' fallback reads taken in, in the fallbacks' order: the
+/// first read error is returned; a `Level` side's fallback is today's level
+/// route, whose pieces and flag reach explain as the routed selectors' do.
+#[allow(clippy::too_many_arguments)]
+fn take_fallbacks(
+    plan: &pulsus_promql::QueryPlan,
+    fallbacks: Vec<(SelectorId, SelectorFetchPlan)>,
+    reads: Vec<Result<FetchedWithTrace, ReadError>>,
+    again: &mut Vec<(SelectorId, Again)>,
+    built: &mut Option<i64>,
+    mut explain: Option<&mut PlanExplain>,
+    data: &mut SeriesData,
+) -> Result<(), ReadError> {
+    for ((selector, _), series) in fallbacks.into_iter().zip(reads) {
+        let (series, trace) = series?;
+        if let Some(mut trace) = trace {
+            if let Some(a) = trace.again.take() {
+                again.push((selector, *a));
+            }
+            if let Some(b) = trace
+                .built
+                .filter(|_| plan.selectors[selector].at_ms.is_none())
+            {
+                let b = b.saturating_add(plan.selectors[selector].offset_ms);
+                *built = Some(built.map_or(b, |x: i64| x.min(b)));
+            }
+            if let Some(e) = explain.as_mut() {
+                let sel = &plan.selectors[selector];
+                for (sql, note) in trace.stages {
+                    e.push("rollup_piece", sql, Some(note));
+                }
+                e.rollup |= trace.served_from_level || sel.written_range_ms != sel.range_ms;
+            }
+        }
+        data.insert(selector, series);
+    }
+    Ok(())
+}
+
+/// Issue #989 step P2: a matching node's verdict statement and what its
+/// row is read with: its step, its matching, the one side's name and its
+/// fallbacks.
+struct VerdictAsk {
+    stmt: Statement,
+    /// Under explain, where the node's round-2 stages go.
+    stage: Option<usize>,
+    t_ms: i64,
+    spec: super::grouped::MatchSpec,
+    one_name: String,
+    fallbacks: Vec<(SelectorId, Fallback)>,
+}
+
+/// Issue #989 step P2: the evaluator's error from a verdict row.
+fn verdict_error(
+    spec: &super::grouped::MatchSpec,
+    one_name: &str,
+    row: super::grouped_rows::MatchVerdictRow,
+) -> pulsus_promql::PromqlError {
+    use pulsus_promql::eval::binop;
+    let swapped = spec.one_is_left();
+    if row.e1 == 0 {
+        return match spec.grouping() {
+            None => binop::one_to_one_error(),
+            Some(_) => binop::group_error(),
+        };
+    }
+    // The match group's name is the one the statement put in `sig`.
+    let key_name = row
+        .sig
+        .iter()
+        .find(|(k, _)| k == "__name__")
+        .map(|(_, v)| v.clone());
+    let named = |kv: Vec<(String, String)>| {
+        (
+            pulsus_promql::Labels::new(kv),
+            Some(one_name.to_string()).filter(|n| !n.is_empty()),
+        )
+    };
+    binop::duplicate_one_side_of(
+        (pulsus_promql::Labels::new(row.sig), key_name),
+        swapped,
+        named(row.sample),
+        named(row.duplicate),
+    )
 }
 
 /// Issue #989 step 7: a pushed side's fallback, today's fetch for its
@@ -12344,6 +12598,111 @@ mod routed_form_tests {
     }
 }
 
+/// **U-P2-3 (issue #989 step P2)**: a verdict row's error is the
+/// evaluator's own text, by kind and side.
+#[cfg(test)]
+mod verdict_tests {
+    use super::super::grouped::MatchSpec;
+    use super::super::grouped_rows::MatchVerdictRow;
+    use super::verdict_error;
+    use pulsus_promql::{Group, PromqlError};
+
+    fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    fn row(e1: u8) -> MatchVerdictRow {
+        MatchVerdictRow {
+            e1,
+            sig: kv(&[("job", "x")]),
+            sample: kv(&[("i", "e"), ("job", "x")]),
+            duplicate: kv(&[("i", "d"), ("job", "x")]),
+        }
+    }
+
+    fn text(spec: &MatchSpec, name: &str, r: MatchVerdictRow) -> String {
+        match verdict_error(spec, name, r) {
+            PromqlError::BadMatching { detail } => detail,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// **U-P2-5**: `render_verdict` takes every side's form from
+    /// `names::side_form` through `SideForm::new`, and builds no variant
+    /// itself.
+    #[test]
+    fn u_p2_5_the_verdict_builds_no_side_form_itself() {
+        let text = include_str!("exec.rs");
+        let from = text
+            .find("    fn render_verdict(")
+            .expect("fn render_verdict");
+        let body = &text[from..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        let built: Vec<&str> = regex::Regex::new(r"SideForm::(\w+)")
+            .expect("a pattern")
+            .captures_iter(body)
+            .map(|c| c.get(1).expect("a name").as_str())
+            .filter(|v| *v != "new")
+            .collect();
+        assert!(built.is_empty(), "U-P2-5: render_verdict builds {built:?}");
+        assert_eq!(
+            body.matches("SideForm::new(").count(),
+            1,
+            "U-P2-5: one construction"
+        );
+        assert_eq!(
+            body.matches("side_form(").count(),
+            1,
+            "U-P2-5: one decision"
+        );
+    }
+
+    #[test]
+    fn u_p2_3_a_verdict_row_is_the_evaluators_error() {
+        let on = |group: Group| MatchSpec {
+            on: true,
+            labels: vec!["job".to_string()],
+            group,
+        };
+        assert_eq!(
+            text(&on(Group::OneToOne), "n_total", row(1)),
+            "found duplicate series for the match group {job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"e\", job=\"x\"}, {__name__=\"n_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        assert_eq!(
+            text(&on(Group::Right(Vec::new())), "m_total", row(1)),
+            "found duplicate series for the match group {job=\"x\"} on the left hand-side of the operation: [{__name__=\"m_total\", i=\"e\", job=\"x\"}, {__name__=\"m_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        assert_eq!(
+            text(&on(Group::OneToOne), "n_total", row(0)),
+            "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)"
+        );
+        // A match group that holds the name (`on (__name__, job)`): the
+        // name comes from the row's signature.
+        let named = MatchVerdictRow {
+            sig: kv(&[("__name__", "n_total"), ("job", "x")]),
+            ..row(1)
+        };
+        let on_name = MatchSpec {
+            on: true,
+            labels: vec!["__name__".to_string(), "job".to_string()],
+            group: Group::OneToOne,
+        };
+        assert_eq!(
+            text(&on_name, "n_total", named),
+            "found duplicate series for the match group {__name__=\"n_total\", job=\"x\"} on the right hand-side of the operation: [{__name__=\"n_total\", i=\"e\", job=\"x\"}, {__name__=\"n_total\", i=\"d\", job=\"x\"}];many-to-many matching not allowed: matching labels must be unique on one side"
+        );
+        for g in [Group::Left(Vec::new()), Group::Right(vec!["i".to_string()])] {
+            assert_eq!(
+                text(&on(g), "n_total", row(0)),
+                "multiple matches for labels: grouping labels must ensure unique matches"
+            );
+        }
+    }
+}
+
 /// Issue #989 step 6.3a: a statement sent through its own meter.
 #[cfg(test)]
 pub(crate) mod statement_tests {
@@ -12786,7 +13145,8 @@ pub(crate) mod statement_tests {
     /// **T-P4a2-14** (futures): the follow-up phase adds nothing to the
     /// futures of a request that sends none: `read_selectors` and
     /// `query_inner_facts` are no larger than the base's (2788450c, this
-    /// toolchain, the test profile: 3,136 and 5,184 B).
+    /// toolchain, the test profile: 3,136 and 5,184 B). Issue #989 step P2:
+    /// its two rounds add 96 B to each (3,232 and 5,280 B).
     #[allow(unreachable_code, unused_variables, clippy::diverging_sub_expression)]
     #[tokio::test]
     async fn t_p4a2_14_the_follow_up_phase_keeps_the_futures() {
@@ -12800,8 +13160,8 @@ pub(crate) mod statement_tests {
         let qf = || e.query_inner_facts(todo!(), None, None);
         let (rs, qf) = (size(&rs), size(&qf));
         assert!(
-            rs <= 3_136 && qf <= 5_184,
-            "read_selectors {rs} (base 3,136), query_inner_facts {qf} (base 5,184)"
+            rs <= 3_232 && qf <= 5_280,
+            "read_selectors {rs} (P2 3,232), query_inner_facts {qf} (P2 5,280)"
         );
     }
 
