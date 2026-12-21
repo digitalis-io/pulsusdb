@@ -1690,33 +1690,6 @@ impl MetricsEngine {
                 // one statement, statement R inside it; R is not sent.
                 Shape::IndexPush {
                     node,
-                    kind: PushedKind::Instant(shape),
-                    by_index,
-                } => {
-                    let members = self
-                        .mem_of_index(
-                            cq,
-                            sel,
-                            by_index,
-                            (lower_excl, upper_incl),
-                            explain.as_deref_mut(),
-                        )
-                        .into();
-                    self.stage_mem_instant(
-                        cq,
-                        selector_id,
-                        node.self_pos,
-                        shape,
-                        members,
-                        (lower_excl, upper_incl),
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
-                    SelectorFetchPlan::Empty
-                }
-                Shape::IndexPush {
-                    node,
                     kind,
                     by_index,
                 } => {
@@ -1727,17 +1700,30 @@ impl MetricsEngine {
                         (lower_excl, upper_incl),
                         explain.as_deref_mut(),
                     );
-                    self.stage_mem_push(
-                        cq,
-                        selector_id,
-                        node.self_pos,
-                        kind,
-                        members,
-                        (lower_excl, upper_incl),
-                        explain.as_deref_mut(),
-                        &mut reads,
-                        &mut pending,
-                    );
+                    match kind {
+                        PushedKind::Instant(shape) => self.stage_mem_instant(
+                            cq,
+                            selector_id,
+                            node.self_pos,
+                            shape,
+                            members.into(),
+                            (lower_excl, upper_incl),
+                            explain.as_deref_mut(),
+                            &mut reads,
+                            &mut pending,
+                        ),
+                        PushedKind::Range(shape) => self.stage_mem_push(
+                            cq,
+                            selector_id,
+                            node.self_pos,
+                            shape,
+                            members,
+                            (lower_excl, upper_incl),
+                            explain.as_deref_mut(),
+                            &mut reads,
+                            &mut pending,
+                        ),
+                    }
                     SelectorFetchPlan::Empty
                 }
                 // P4a2: a concrete name's lookup, inside the statement.
@@ -2891,17 +2877,17 @@ impl MetricsEngine {
         });
     }
 
-    /// Issue #904 part 6: a pushed node over a selector with no metric name
-    /// and no `__name__` matcher, as one statement reading statement R
-    /// inside it: shape B's reads its runs; shape A's falls back
-    /// to part 5's read on F6.
+    /// Issue #904 part 6: a shape A node over a selector with no metric
+    /// name and no `__name__` matcher, as one statement reading statement R
+    /// inside it, falling back to part 5's read on F6 (shape B's is
+    /// [`Self::stage_mem_instant`]).
     #[allow(clippy::too_many_arguments)]
     fn stage_mem_push(
         &self,
         cq: &CompiledQuery<'_>,
         selector_id: SelectorId,
         self_pos: usize,
-        kind: PushedKind<'_>,
+        shape: &super::grouped::RangeShape,
         members: IndexMembers,
         (lower_excl, upper_incl): (i64, i64),
         explain: Option<&mut PlanExplain>,
@@ -2913,70 +2899,65 @@ impl MetricsEngine {
             r_sql,
             cap,
         } = members;
-        match kind {
-            PushedKind::Instant(_) => unreachable!("P4a2: staged by stage_mem_instant"),
-            PushedKind::Range(shape) => {
-                let push = super::grouped::decide_range(shape);
-                let sql = render::range_by_mem(
-                    cq,
-                    &self.config.samples_table,
-                    &self.config.hist_samples_table,
-                    push.grouping.as_ref(),
-                    push.grid,
-                    push.range_ms,
-                    push.op,
-                    push.func,
-                    &r_sql,
-                    cap,
-                );
-                // F6: part 5's read of the selector, sent only if the
-                // statement counts a histogram sample.
-                let labels = super::render::series::nameless_series_labels(
-                    cq.tenant(),
-                    &self.config.labels_table,
-                    &ids,
-                    cap,
-                );
-                let fallback = SelectorFetchPlan::Nameless {
-                    sql: render::labelled(
-                        cq,
-                        &self.config.samples_table,
-                        &self.config.hist_samples_table,
-                        &ids,
-                        &labels,
-                        "concat(labels, '\\n', metric_name)",
-                        None,
-                        lower_excl,
-                        upper_incl,
-                    ),
-                    cap,
-                    info: false,
-                };
-                if let Some(e) = explain {
-                    let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
-                    reads.push(compile::SelectorRead {
-                        selector: selector_id,
-                        pred: compile::selector_pred(
-                            None,
-                            &sample::window_predicate(lo, hi),
-                            &sample::subquery_predicate(&ids),
-                        ),
-                        shape: compile::PqlShape::Samples,
-                    });
-                    e.push("pushed_aggregate", sql.sql().to_string(), None);
-                }
-                pending.push(PendingPush::Range {
-                    self_pos,
-                    push,
-                    sql: Some(sql),
-                    fallbacks: vec![(selector_id, Fallback::Plan(fallback))],
-                    drop_name: true,
-                    level_sides: Vec::new(),
-                    again: Vec::new(),
-                    level_lo: None,
-                });
-            }
+        let push = super::grouped::decide_range(shape);
+        let sql = render::range_by_mem(
+            cq,
+            &self.config.samples_table,
+            &self.config.hist_samples_table,
+            push.grouping.as_ref(),
+            push.grid,
+            push.range_ms,
+            push.op,
+            push.func,
+            &r_sql,
+            cap,
+        );
+        // F6: part 5's read of the selector, sent only if the
+        // statement counts a histogram sample.
+        let labels = super::render::series::nameless_series_labels(
+            cq.tenant(),
+            &self.config.labels_table,
+            &ids,
+            cap,
+        );
+        let fallback = SelectorFetchPlan::Nameless {
+            sql: render::labelled(
+                cq,
+                &self.config.samples_table,
+                &self.config.hist_samples_table,
+                &ids,
+                &labels,
+                "concat(labels, '\\n', metric_name)",
+                None,
+                lower_excl,
+                upper_incl,
+            ),
+            cap,
+            info: false,
+        };
+        if let Some(e) = explain {
+            let (lo, hi) = super::render::grouped::range_window(push.grid, push.range_ms);
+            reads.push(compile::SelectorRead {
+                selector: selector_id,
+                pred: compile::selector_pred(
+                    None,
+                    &sample::window_predicate(lo, hi),
+                    &sample::subquery_predicate(&ids),
+                ),
+                shape: compile::PqlShape::Samples,
+            });
+            e.push("pushed_aggregate", sql.sql().to_string(), None);
         }
+        pending.push(PendingPush::Range {
+            self_pos,
+            push,
+            sql: Some(sql),
+            fallbacks: vec![(selector_id, Fallback::Plan(fallback))],
+            drop_name: true,
+            level_sides: Vec::new(),
+            again: Vec::new(),
+            level_lo: None,
+        });
     }
 
     /// Issue #579: a shape-A node — its statement, its read and its
