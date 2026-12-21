@@ -46,7 +46,7 @@ jobs:
       - if: ${{ !cancelled() }}
         run: ci/security/scan-source.sh
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: security-source, path: out/, if-no-files-found: warn }
   codeql:
     name: codeql (${{ matrix.language }})
@@ -88,7 +88,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - if: ${{ !cancelled() && (inputs.mode == 'release') }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: "digests-${{ matrix.arch }}", path: in/digests }
       - name: Image input
         id: input
@@ -102,7 +102,7 @@ jobs:
           elif [ "$MODE" = release ]; then echo "fallback=true"; echo "ref=docker-archive:in/smoke/image.tar"
           else echo "build=true"; echo "ref=docker-archive:$RUNNER_TEMP/image.tar"; fi >> "$GITHUB_OUTPUT"
       - if: ${{ !cancelled() && steps.input.outputs.fallback == 'true' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: "smoke-image-${{ matrix.arch }}", path: in/smoke }
       - if: ${{ !cancelled() && steps.input.outputs.build == 'true' }}
         uses: ./.github/actions/pins  # the build pins
@@ -122,7 +122,7 @@ jobs:
         if: ${{ !cancelled() && steps.input.outputs.fallback == 'true' }}
         run: echo "::error::no pushed digest for linux/$ARCH; the smoke-tested image was scanned instead" && exit 1
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "security-image-${{ matrix.arch }}", path: out/, if-no-files-found: warn }
   binary:
     needs: targets
@@ -141,7 +141,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
       - if: ${{ !cancelled() }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: "packages-${{ matrix.arch }}", path: in/ }
       - if: ${{ !cancelled() }}
         run: ci/security/install-tools.sh syft grype
@@ -150,5 +150,5 @@ jobs:
           a="$(ls in/pulsusdb-*-linux-"$ARCH".tar.gz 2>/dev/null | head -n1)"
           ci/security/scan-binary.sh "${a:-missing archive}" "$(basename "${a:-x}" .tar.gz)/pulsusdb" "binary-linux-$ARCH" "$PKG_TYPE"
       - if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "security-binary-${{ matrix.arch }}", path: out/, if-no-files-found: warn }
