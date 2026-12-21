@@ -1155,6 +1155,15 @@ jobs:
           (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build -p pulsus-server --bin pulsusdb)
           cp "$GITHUB_WORKSPACE/target/debug/pulsusdb" "$RUNNER_TEMP/pulsusdb-base"
           echo "PULSUS_TEST_BASE_BIN=$RUNNER_TEMP/pulsusdb-base" >> "$GITHUB_ENV"
+          # The base's workspace crates now sit in the shared target
+          # directory under the same unit hashes as this commit's, newer
+          # than this checkout's files, so cargo would treat them as fresh
+          # and link this commit against the base's libraries (#1052:
+          # `pulsus-read` built against the base's `pulsus-model`). Every
+          # tracked file is made newer than the base build, so each path
+          # crate and test binary is rebuilt from this checkout; the
+          # dependencies the cache holds are still reused.
+          git ls-files -z | xargs -0 touch -c --
 
       # Issue #843 part 3: this job's live suites, 4 at a time, from
       # ci/suites/schema-it-promql-p3.tsv; the format and the rules are in
